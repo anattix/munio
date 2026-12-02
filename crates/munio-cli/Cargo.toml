@@ -1,0 +1,17 @@
+[package]
+name = "munio-cli"
+description = "Operator command dispatch library for Munio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
+
+[lints]
+workspace = true

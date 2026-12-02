@@ -1,0 +1,486 @@
+//! MCJ-1 (RFC 8785 JCS integer-safe subset) canonical JSON parser, validator, and serializer.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt;
+
+/// Minimum IEEE-754 exact integer admitted by MCJ-1 (`-(2^53 - 1)`).
+pub const MCJ1_MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
+
+/// Maximum IEEE-754 exact integer admitted by MCJ-1 (`2^53 - 1`).
+pub const MCJ1_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+
+/// Maximum nesting depth permitted by the bounded MCJ-1 parser.
+pub const MCJ1_MAX_DEPTH: usize = 64;
+
+/// Typed error produced during MCJ-1 parsing or validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mcj1Error {
+    /// Unexpected end of input.
+    UnexpectedEof,
+    /// Unexpected token or syntax at byte offset.
+    UnexpectedByte {
+        /// Zero-based byte offset where the syntax error occurred.
+        offset: usize,
+    },
+    /// Trailing non-whitespace bytes remained after the root JSON value.
+    TrailingData,
+    /// Duplicate key detected in a JSON object.
+    DuplicateKey(String),
+    /// Integer falls outside `[MCJ1_MIN_SAFE_INT, MCJ1_MAX_SAFE_INT]`.
+    IntegerOutOfRange,
+    /// Floating-point or exponent numbers are forbidden in MCJ-1.
+    NonIntegerNumber,
+    /// Invalid escape sequence or surrogate pair in a JSON string.
+    InvalidEscape,
+    /// Unescaped control character (`< 0x20`) in a JSON string.
+    UnescapedControlChar,
+    /// Nesting depth exceeded [`MCJ1_MAX_DEPTH`].
+    MaxDepthExceeded,
+}
+
+impl fmt::Display for Mcj1Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedEof => f.write_str("mcj1: unexpected end of input"),
+            Self::UnexpectedByte { offset } => {
+                write!(f, "mcj1: unexpected byte at offset {offset}")
+            }
+            Self::TrailingData => f.write_str("mcj1: trailing data after root value"),
+            Self::DuplicateKey(k) => write!(f, "mcj1: duplicate object key `{k}`"),
+            Self::IntegerOutOfRange => f.write_str("mcj1: integer outside safe 53-bit range"),
+            Self::NonIntegerNumber => f.write_str("mcj1: floating-point numbers are not allowed"),
+            Self::InvalidEscape => f.write_str("mcj1: invalid string escape sequence"),
+            Self::UnescapedControlChar => f.write_str("mcj1: unescaped control character"),
+            Self::MaxDepthExceeded => f.write_str("mcj1: maximum nesting depth exceeded"),
+        }
+    }
+}
+
+/// Canonical MCJ-1 JSON value tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonValue {
+    /// JSON `null`.
+    Null,
+    /// JSON boolean.
+    Bool(bool),
+    /// Exact integer within `[MCJ1_MIN_SAFE_INT, MCJ1_MAX_SAFE_INT]`.
+    Int(i64),
+    /// UTF-8 string.
+    String(String),
+    /// Ordered JSON array.
+    Array(Vec<JsonValue>),
+    /// JSON object keyed by UTF-8 string (serialized in RFC 8785 UTF-16 code-unit order).
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    /// Serialize this value into canonical MCJ-1 JSON text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Mcj1Error::IntegerOutOfRange`] if any integer node is outside the safe 53-bit range.
+    pub fn to_canonical_string(&self) -> Result<String, Mcj1Error> {
+        let mut out = String::new();
+        self.write_canonical(&mut out)?;
+        Ok(out)
+    }
+
+    fn write_canonical(&self, out: &mut String) -> Result<(), Mcj1Error> {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Int(n) => {
+                if !(MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(n) {
+                    return Err(Mcj1Error::IntegerOutOfRange);
+                }
+                out.push_str(&n.to_string());
+            }
+            Self::String(s) => write_canonical_string(s, out),
+            Self::Array(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    item.write_canonical(out)?;
+                }
+                out.push(']');
+            }
+            Self::Object(map) => {
+                let mut entries: Vec<(&String, &JsonValue)> = map.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
+                out.push('{');
+                for (idx, (k, v)) in entries.into_iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_canonical_string(k, out);
+                    out.push(':');
+                    v.write_canonical(out)?;
+                }
+                out.push('}');
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Compare two UTF-8 strings by RFC 8785 §3.2.3 UTF-16 code-unit order.
+#[must_use]
+pub fn cmp_utf16_code_units(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+fn write_canonical_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Parse a JSON document under strict MCJ-1 rules.
+///
+/// # Errors
+///
+/// Returns [`Mcj1Error`] on syntax errors, duplicate keys, non-integer numbers, out-of-range
+/// integers, invalid escapes, or excessive nesting depth.
+pub fn parse(input: &str) -> Result<JsonValue, Mcj1Error> {
+    let mut parser = Parser::new(input);
+    parser.skip_ws();
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(Mcj1Error::TrailingData);
+    }
+    Ok(val)
+}
+
+/// Parse and immediately re-serialize `input` into canonical MCJ-1 JSON text.
+///
+/// # Errors
+///
+/// Returns [`Mcj1Error`] if `input` is not a valid MCJ-1 document.
+pub fn canonicalize(input: &str) -> Result<String, Mcj1Error> {
+    parse(input)?.to_canonical_string()
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, Mcj1Error> {
+        if depth > MCJ1_MAX_DEPTH {
+            return Err(Mcj1Error::MaxDepthExceeded);
+        }
+        let b = self.peek().ok_or(Mcj1Error::UnexpectedEof)?;
+        match b {
+            b'n' => self.parse_literal(b"null", JsonValue::Null),
+            b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
+            b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b'[' => self.parse_array(depth + 1),
+            b'{' => self.parse_object(depth + 1),
+            b'-' | b'0'..=b'9' => self.parse_int(),
+            _ => Err(Mcj1Error::UnexpectedByte { offset: self.pos }),
+        }
+    }
+
+    fn parse_literal(&mut self, expected: &[u8], val: JsonValue) -> Result<JsonValue, Mcj1Error> {
+        let end = self.pos + expected.len();
+        if self.bytes.get(self.pos..end) == Some(expected) {
+            self.pos = end;
+            Ok(val)
+        } else {
+            Err(Mcj1Error::UnexpectedByte { offset: self.pos })
+        }
+    }
+
+    fn parse_int(&mut self) -> Result<JsonValue, Mcj1Error> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(Mcj1Error::UnexpectedByte { offset: self.pos });
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(Mcj1Error::UnexpectedByte { offset: self.pos }),
+        }
+        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+            return Err(Mcj1Error::NonIntegerNumber);
+        }
+        let raw = &self.src[start..self.pos];
+        if raw == "-0" {
+            return Ok(JsonValue::Int(0));
+        }
+        let n = raw
+            .parse::<i64>()
+            .map_err(|_| Mcj1Error::IntegerOutOfRange)?;
+        if !(MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(&n) {
+            return Err(Mcj1Error::IntegerOutOfRange);
+        }
+        Ok(JsonValue::Int(n))
+    }
+
+    fn parse_string(&mut self) -> Result<String, Mcj1Error> {
+        self.pos += 1; // opening '"'
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek().ok_or(Mcj1Error::UnexpectedEof)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err(Mcj1Error::InvalidEscape);
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(Mcj1Error::InvalidEscape);
+                                }
+                                let combined = 0x10000
+                                    + ((u32::from(code) - 0xD800) << 10)
+                                    + (u32::from(low) - 0xDC00);
+                                let ch =
+                                    char::from_u32(combined).ok_or(Mcj1Error::InvalidEscape)?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(Mcj1Error::InvalidEscape);
+                            } else {
+                                let ch = char::from_u32(u32::from(code))
+                                    .ok_or(Mcj1Error::InvalidEscape)?;
+                                out.push(ch);
+                            }
+                        }
+                        _ => return Err(Mcj1Error::InvalidEscape),
+                    }
+                }
+                c if c < 0x20 => return Err(Mcj1Error::UnescapedControlChar),
+                _ => {
+                    let ch = self.src[self.pos..]
+                        .chars()
+                        .next()
+                        .ok_or(Mcj1Error::UnexpectedEof)?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err(Mcj1Error::UnexpectedEof)
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, Mcj1Error> {
+        let end = self.pos + 4;
+        let slice = self
+            .src
+            .get(self.pos..end)
+            .ok_or(Mcj1Error::InvalidEscape)?;
+        let val = u16::from_str_radix(slice, 16).map_err(|_| Mcj1Error::InvalidEscape)?;
+        self.pos = end;
+        Ok(val)
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, Mcj1Error> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            self.skip_ws();
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                Some(_) => return Err(Mcj1Error::UnexpectedByte { offset: self.pos }),
+                None => return Err(Mcj1Error::UnexpectedEof),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, Mcj1Error> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(Mcj1Error::UnexpectedByte { offset: self.pos });
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(Mcj1Error::UnexpectedByte { offset: self.pos });
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let val = self.parse_value(depth)?;
+            if map.contains_key(&key) {
+                return Err(Mcj1Error::DuplicateKey(key));
+            }
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(map));
+                }
+                Some(_) => return Err(Mcj1Error::UnexpectedByte { offset: self.pos }),
+                None => return Err(Mcj1Error::UnexpectedEof),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_object_keys_in_utf16_code_unit_order() {
+        // RFC 8785 §3.2.3: U+E000 sorts BEFORE U+1F600 in UTF-16 (0xE000 > 0xD83D, wait: 0xD83D < 0xE000!)
+        // U+1F600 encodes as [0xD83D, 0xDE00]; U+E000 encodes as [0xE000].
+        // In UTF-8, U+E000 (0xEE 0x80 0x80) < U+1F600 (0xF0 0x9F 0x98 0x80),
+        // whereas in UTF-16, U+1F600 (0xD83D) < U+E000 (0xE000)!
+        let input = "{\"\u{E000}\":1,\"\u{1F600}\":2,\"b\":3,\"a\":4}";
+        let expected = "{\"a\":4,\"b\":3,\"\u{1F600}\":2,\"\u{E000}\":1}";
+        assert_eq!(canonicalize(input).as_deref(), Ok(expected));
+    }
+
+    #[test]
+    fn enforces_mcj1_safe_integer_bounds_and_rejects_floats() {
+        assert_eq!(
+            canonicalize("9007199254740991").as_deref(),
+            Ok("9007199254740991")
+        );
+        assert_eq!(
+            canonicalize("-9007199254740991").as_deref(),
+            Ok("-9007199254740991")
+        );
+        assert_eq!(canonicalize("-0").as_deref(), Ok("0"));
+        assert_eq!(
+            canonicalize("9007199254740992"),
+            Err(Mcj1Error::IntegerOutOfRange)
+        );
+        assert_eq!(
+            canonicalize("-9007199254740992"),
+            Err(Mcj1Error::IntegerOutOfRange)
+        );
+        assert_eq!(canonicalize("1.5"), Err(Mcj1Error::NonIntegerNumber));
+        assert_eq!(canonicalize("1e3"), Err(Mcj1Error::NonIntegerNumber));
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_trailing_data_and_invalid_escapes() {
+        assert_eq!(
+            canonicalize(r#"{"a":1,"a":2}"#),
+            Err(Mcj1Error::DuplicateKey("a".to_string()))
+        );
+        assert_eq!(canonicalize("true false"), Err(Mcj1Error::TrailingData));
+        assert_eq!(canonicalize(r#""\uD800""#), Err(Mcj1Error::InvalidEscape));
+        assert_eq!(canonicalize(r#""\uDC00""#), Err(Mcj1Error::InvalidEscape));
+        assert_eq!(
+            canonicalize("\"\u{0007}\""),
+            Err(Mcj1Error::UnescapedControlChar)
+        );
+        assert_eq!(
+            canonicalize(r#""\uD83D\uDE00""#).as_deref(),
+            Ok("\"\u{1F600}\"")
+        );
+    }
+
+    #[test]
+    fn handles_control_escapes_and_depth_limit() {
+        let escaped = canonicalize(r#""\b\f\n\r\t\"\\\/\u0001""#);
+        assert_eq!(escaped.as_deref(), Ok(r#""\b\f\n\r\t\"\\/\u0001""#));
+
+        let mut deep = String::new();
+        for _ in 0..=MCJ1_MAX_DEPTH + 1 {
+            deep.push('[');
+        }
+        for _ in 0..=MCJ1_MAX_DEPTH + 1 {
+            deep.push(']');
+        }
+        assert_eq!(parse(&deep), Err(Mcj1Error::MaxDepthExceeded));
+    }
+}

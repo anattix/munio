@@ -15,6 +15,11 @@ owner = "lead"
 github_handle = "@romainwager"
 
 [[paths]]
+pattern = "/crates/"
+owner = "lead"
+github_handle = "@romainwager"
+
+[[paths]]
 pattern = "/docs/"
 owner = "lead"
 github_handle = "@romainwager"

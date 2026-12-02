@@ -1,5 +1,12 @@
 [workspace]
-members = ["xtask"]
+members = [
+    "crates/munio",
+    "crates/munio-cli",
+    "crates/munio-contracts",
+    "crates/munio-crypto",
+    "crates/munio-kernel",
+    "xtask",
+]
 resolver = "3"
 
 [workspace.package]
