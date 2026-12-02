@@ -1,0 +1,6 @@
+schema_version = 1
+train = "0.1.x"
+first_public_release_cut = false
+supported_releases = []
+minimum_support_window_releases = 3
+minimum_support_window_days = 180

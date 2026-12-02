@@ -1,0 +1,29 @@
+# ADR-0001: Monorepo Topology and Bounded Contexts
+
+- **Status:** Ratified
+- **Owner:** `lead`
+- **Decision ID:** `ADR-0001`
+
+## Decision
+
+Munio uses a single Cargo workspace monorepo (`resolver = "3"`, single `Cargo.lock`) organized
+in strict downward hexagonal layers (`L0` contracts, `L1` pure kernel/evidence/support-profiles,
+`L2` crypto/custody/authz boundaries, `L3` isolated bounded contexts with zero inter-context
+edges, `L4` bundle/application, `L5` adapters, `L6` thin composition roots).
+
+No empty placeholder directories or stub crates are committed ahead of their first executable
+vertical slice. Commit 1 contains only `xtask` as a workspace member; product crates enter
+incrementally across Waves 0 through 5.
+
+## Alternatives Considered
+
+- Multi-repo split per binary/context: rejected due to lockfile drift and cross-repo breaking
+  changes.
+- Flat single crate: rejected because dependency firewalls (`no_std` kernel, FTO isolation,
+  WASM boundary, custody split) cannot be mechanically enforced by `cargo metadata`.
+
+## Migration & Rollback
+
+Adding new bounded-context crates (`munio-inventory`, `munio-execution` in Wave 3) requires an
+explicit ADR-0001 amendment. Every crate addition updates `governance/ownership.toml` and
+passes `cargo xtask hygiene`.

@@ -1,0 +1,131 @@
+{
+  "required_policy_check_cases": [
+    {
+      "id": "ban-package-spec-positive",
+      "deny_toml": "[bans]\ndeny = [{ crate = \"openssl-sys\", reason = \"ADR-0005: no bundled native code\" }]\n",
+      "expected_exit": 0
+    },
+    {
+      "id": "B3-F01-name-keyed-ban",
+      "deny_toml": "[bans]\ndeny = [{ name = \"openssl-sys\", reason = \"legacy selector\" }]\n",
+      "expected_exit": 1,
+      "expected_reason": "deprecated-ban-package-spec"
+    },
+    {
+      "id": "B3-F01-mixed-name-and-crate",
+      "deny_toml": "[bans]\ndeny = [{ name = \"openssl-sys\", crate = \"openssl-sys\", reason = \"mixed selector\" }]\n",
+      "expected_exit": 1,
+      "expected_reason": "deprecated-ban-package-spec"
+    },
+    {
+      "id": "cooldown-projection-positive",
+      "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"7 days\"\n",
+      "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 7\n",
+      "expected_exit": 0
+    },
+    {
+      "id": "B3-F08-cargo-older-than-planner",
+      "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"14 days\"\n",
+      "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 7\n",
+      "expected_exit": 1,
+      "expected_reason": "dependency-cooldown-projection-mismatch"
+    },
+    {
+      "id": "B3-F08-cargo-younger-than-planner",
+      "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"7 days\"\n",
+      "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 14\n",
+      "expected_exit": 1,
+      "expected_reason": "dependency-cooldown-projection-mismatch"
+    },
+    {
+      "id": "seed-governance-positive",
+      "command": ["cargo", "xtask", "policy-check"],
+      "gates_input": "ci/gates.toml",
+      "adr_inputs": [
+        "docs/decisions/0001-topology.md",
+        "docs/decisions/0002-gatekeeper.md",
+        "docs/decisions/0003-compatibility.md",
+        "docs/decisions/0004-rust.md",
+        "docs/decisions/0005-supply-chain.md",
+        "docs/decisions/0006-quality-proofs.md"
+      ],
+      "context": "complete-valid-seed-with-registered-identities-and-config",
+      "expected_exit": 0,
+      "expected_unmapped_governance_roles": 0
+    },
+    {
+      "id": "signer-flags-mutually-exclusive",
+      "expected_exit": 1,
+      "expected_reason": "mutually-exclusive-signer-flags",
+      "command": ["cargo", "xtask", "policy-check"],
+      "gatekeeper_toml": "[release_provenance]\nverifier_args = [\"--signer-repo\", \"approved-owner/approved-signer\", \"--signer-workflow\", \"github.com/approved-owner/approved-signer/.github/workflows/sign.yml\"]\n"
+    },
+    {
+      "id": "cooldown-singular-positive",
+      "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"1 day\"\n",
+      "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 1\n",
+      "expected_exit": 0
+    },
+    {
+      "id": "ban-blank-reason",
+      "deny_toml": "[bans]\ndeny = [{ crate = \"ring\", reason = \"\" }]\n",
+      "expected_exit": 1,
+      "expected_reason": "deprecated-ban-package-spec"
+    },
+    {
+      "id": "ban-version-selector",
+      "deny_toml": "[bans]\ndeny = [{ crate = \"ring\", version = \"0.17\", reason = \"legacy version selector\" }]\n",
+      "expected_exit": 1,
+      "expected_reason": "deprecated-ban-package-spec"
+    },
+    {
+      "id": "cooldown-absent",
+      "cargo_config_toml": "[resolver]\nincompatible-publish-age = \"deny\"\n",
+      "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 7\n",
+      "expected_exit": 1,
+      "expected_reason": "dependency-cooldown-projection-mismatch"
+    },
+    {
+      "id": "cooldown-malformed",
+      "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"7d\"\n",
+      "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 7\n",
+      "expected_exit": 1,
+      "expected_reason": "dependency-cooldown-projection-mismatch"
+    },
+    {
+      "id": "cooldown-noncanonical-plural",
+      "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"1 days\"\n",
+      "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 1\n",
+      "expected_exit": 1,
+      "expected_reason": "dependency-cooldown-projection-mismatch"
+    },
+    {
+      "id": "cooldown-noncanonical-singular",
+      "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"7 day\"\n",
+      "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 7\n",
+      "expected_exit": 1,
+      "expected_reason": "dependency-cooldown-projection-mismatch"
+    },
+    {
+      "id": "seed-governance-invented-role",
+      "command": ["cargo", "xtask", "policy-check"],
+      "gates_input": "ci/gates.toml",
+      "adr_inputs": [
+        "docs/decisions/0001-topology.md",
+        "docs/decisions/0002-gatekeeper.md",
+        "docs/decisions/0003-compatibility.md",
+        "docs/decisions/0004-rust.md",
+        "docs/decisions/0005-supply-chain.md",
+        "docs/decisions/0006-quality-proofs.md"
+      ],
+      "mutation": {
+        "file": "ci/gates.toml",
+        "field": "coverage.xtask_decisions.owner",
+        "value": "second-human-safety-approver"
+      },
+      "context": "complete-valid-seed-with-one-role-field-mutated",
+      "expected_exit": 1,
+      "expected_reason": "unmapped-governance-role"
+    }
+  ]
+}

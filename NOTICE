@@ -1,0 +1,11 @@
+Munio
+Copyright 2026 Anattix (Romain Wager)
+
+This product includes software developed at Anattix (https://github.com/anattix/munio).
+Licensed under the Apache License, Version 2.0 (the "License").
+
+Third-Party Dependency Notices
+------------------------------
+Resolved third-party Cargo crates in this bootstrap commit: none (0).
+This section is deterministically regenerated and verified against Cargo.lock
+and governance/legal-register.toml as dependencies are admitted.

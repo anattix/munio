@@ -1,0 +1,47 @@
+schema_version = 1
+
+[coverage.xtask_decisions]
+owner = "lead"
+decision = "ADR-0006"
+paths = ["xtask/src/policy.rs", "xtask/src/hygiene.rs", "xtask/src/evidence.rs"]
+minimum_line_percent_per_file = 95
+maximum_surviving_viable_non_equivalent_mutants_per_file = 0
+
+[coverage.xtask_glue]
+owner = "lead"
+decision = "ADR-0006"
+paths = ["xtask/src/quality.rs", "xtask/src/main.rs", "xtask/src/lib.rs"]
+measurement = "include-in-all-files-report"
+numeric_floor = "none"
+mutation_requirement = "none"
+decision_logic = "forbidden"
+scope_guard = "hygiene-glue-ownership"
+
+[gates.hygiene_glue_ownership]
+command = ["cargo", "xtask", "hygiene"]
+network = "none"
+required_at = ["bootstrap", "every-change", "release"]
+expected_exit = 0
+
+[gates.offline_decision_fixtures]
+command = ["cargo", "nextest", "run", "--workspace", "--locked", "--profile", "ci"]
+network = "none"
+precondition = "locked-toolchain-tools-and-dependency-cache-provisioned"
+required_at = ["bootstrap", "every-change", "release"]
+expected_exit = 0
+minimum_test_count = 1
+
+[gates.license_graph_integration]
+executor = "ci-wrapper-license-fixture"
+network = "declared-mirror"
+mirror_policy = "read-only-crates-io-source-replacement"
+fixture_pin_source = "ci/tools.lock.toml"
+required_at = ["bootstrap", "license-policy-or-generator-change", "release"]
+positive_expected_exit = 0
+negative_expected_reason = "unicode-license-admission-removed"
+missing_input_result = "blocked"
+
+[dependency_updates]
+schedule = "weekly"
+minimum_publish_age_days = 7
+pending_vet_stubs_are_approval = false

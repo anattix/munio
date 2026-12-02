@@ -1,0 +1,89 @@
+schema_version = 1
+
+[[targets]]
+target = "x86_64-unknown-linux-gnu"
+rust_tier = "tier-1-host"
+host_runner = "ubuntu-24.04"
+execution_mode = "native"
+tools = ["nextest", "doctest", "llvm-cov", "mutants"]
+feature_profile = "default"
+activation_consumer = "xtask"
+active = true
+coverage_scope = "xtask_decisions"
+
+[[targets]]
+target = "aarch64-unknown-linux-gnu"
+rust_tier = "tier-1-host"
+host_runner = "linux-arm64"
+execution_mode = "native"
+tools = ["nextest", "doctest"]
+feature_profile = "default"
+activation_consumer = "munio-contracts"
+active = false
+coverage_scope = "planned"
+
+[[targets]]
+target = "x86_64-pc-windows-msvc"
+rust_tier = "tier-1-host"
+host_runner = "windows-2022"
+execution_mode = "native"
+tools = ["nextest", "doctest"]
+feature_profile = "default"
+activation_consumer = "munio-contracts"
+active = false
+coverage_scope = "planned"
+
+[[targets]]
+target = "aarch64-pc-windows-msvc"
+rust_tier = "tier-1-host"
+host_runner = "windows-11-arm"
+execution_mode = "native"
+tools = ["nextest", "doctest"]
+feature_profile = "agent"
+activation_consumer = "munio-agent"
+active = false
+coverage_scope = "planned"
+
+[[targets]]
+target = "i686-pc-windows-msvc"
+rust_tier = "tier-1-no-host"
+host_runner = "windows-2022"
+execution_mode = "cross-wow64"
+tools = ["nextest"]
+feature_profile = "agent-i686"
+activation_consumer = "munio-agent"
+active = false
+coverage_scope = "planned"
+
+[[targets]]
+target = "aarch64-apple-darwin"
+rust_tier = "tier-1-host"
+host_runner = "macos-15"
+execution_mode = "native"
+tools = ["nextest", "doctest"]
+feature_profile = "agent"
+activation_consumer = "munio-agent"
+active = false
+coverage_scope = "planned"
+
+[[targets]]
+target = "x86_64-apple-darwin"
+rust_tier = "tier-2-host"
+host_runner = "macos-15-intel"
+execution_mode = "cross-best-effort"
+tools = ["build"]
+feature_profile = "agent"
+activation_consumer = "munio-agent"
+active = false
+coverage_scope = "planned"
+
+[[targets]]
+target = "wasm32-unknown-unknown"
+rust_tier = "tier-2-no-host"
+host_runner = "ubuntu-24.04-browser"
+execution_mode = "browser-wasm"
+tools = ["wasm-bindgen-test"]
+feature_profile = "wasm"
+activation_consumer = "munio-ui"
+active = false
+coverage_scope = "wasm-browser-only"

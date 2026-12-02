@@ -1,0 +1,320 @@
+//! Public-boundary governance integration tests for the Commit-1 seed.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn repo_root() -> Result<PathBuf, String> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "missing-repo-root".to_owned())
+}
+
+fn make_temp_seed(label: &str) -> Result<PathBuf, String> {
+    let root = repo_root()?;
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "munio-xtask-test-{label}-{}-{id}",
+        std::process::id()
+    ));
+    if tmp.exists() {
+        fs::remove_dir_all(&tmp).map_err(|e| format!("cleanup-failed: {e}"))?;
+    }
+    copy_seed_files(&root, &tmp)?;
+    Ok(tmp)
+}
+
+fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+    let files = [
+        "deny.toml",
+        ".cargo/config.toml",
+        "ci/gates.toml",
+        "governance/identities.toml",
+        "governance/gatekeeper.toml",
+        "governance/ownership.toml",
+        ".github/CODEOWNERS",
+        "xtask/src/quality.rs",
+        "docs/decisions/0001-topology.md",
+        "docs/decisions/0002-gatekeeper.md",
+        "docs/decisions/0003-compatibility.md",
+        "docs/decisions/0004-rust.md",
+        "docs/decisions/0005-supply-chain.md",
+        "docs/decisions/0006-quality-proofs.md",
+    ];
+    for rel in files {
+        let src = src_root.join(rel);
+        let dst = dst_root.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir-failed: {e}"))?;
+        }
+        fs::copy(&src, &dst).map_err(|e| format!("copy-failed for {rel}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Minimal JSON string unescaper for reading `governance-cases.json` without external deps.
+fn parse_json_string_field(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let rest = &obj[pos + needle.len()..];
+    let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
+    let after_open = after_colon.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in after_open.chars() {
+        if escaped {
+            match ch {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => out.push(other),
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_json_i32_field(obj: &str, key: &str) -> Option<i32> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let rest = &obj[pos + needle.len()..];
+    let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
+    let end = after_colon
+        .find(|c: char| !c.is_ascii_digit() && c != '-')
+        .unwrap_or(after_colon.len());
+    after_colon[..end].parse::<i32>().ok()
+}
+
+/// Split top-level objects inside `"required_policy_check_cases": [ ... ]`.
+fn split_case_objects(json: &str) -> Result<Vec<String>, String> {
+    let start = json
+        .find('[')
+        .ok_or_else(|| "missing-cases-array".to_owned())?;
+    let mut objects = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut obj_start = None;
+
+    for (idx, ch) in json[start + 1..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(start + 1 + idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unbalanced-json-braces".to_owned())?;
+                if depth == 0
+                    && let Some(s) = obj_start.take()
+                {
+                    objects.push(json[s..=start + 1 + idx].to_owned());
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    Ok(objects)
+}
+
+#[test]
+fn normative_governance_cases_fixture_has_16_cases_and_all_match() -> Result<(), String> {
+    let root = repo_root()?;
+    let fixture_path = root.join("xtask/tests/fixtures/governance-cases.json");
+    let raw = fs::read_to_string(&fixture_path).map_err(|e| format!("read-fixture: {e}"))?;
+    let cases = split_case_objects(&raw)?;
+    if cases.len() != 16 {
+        return Err(format!(
+            "expected 16 normative cases, found {}",
+            cases.len()
+        ));
+    }
+
+    for case in &cases {
+        let id = parse_json_string_field(case, "id").ok_or_else(|| "case-missing-id".to_owned())?;
+        let expected_exit = parse_json_i32_field(case, "expected_exit")
+            .ok_or_else(|| format!("case {id} missing expected_exit"))?;
+        let expected_reason = parse_json_string_field(case, "expected_reason");
+
+        let seed = make_temp_seed(&id)?;
+        if let Some(deny) = parse_json_string_field(case, "deny_toml") {
+            fs::write(seed.join("deny.toml"), deny).map_err(|e| format!("write deny: {e}"))?;
+        }
+        if let Some(cfg) = parse_json_string_field(case, "cargo_config_toml") {
+            fs::write(seed.join(".cargo/config.toml"), cfg)
+                .map_err(|e| format!("write cargo config: {e}"))?;
+        }
+        if let Some(gates) = parse_json_string_field(case, "gates_toml") {
+            fs::write(seed.join("ci/gates.toml"), gates)
+                .map_err(|e| format!("write gates: {e}"))?;
+        }
+        if let Some(gk) = parse_json_string_field(case, "gatekeeper_toml") {
+            fs::write(seed.join("governance/gatekeeper.toml"), gk)
+                .map_err(|e| format!("write gatekeeper: {e}"))?;
+        }
+        if id == "seed-governance-invented-role" {
+            let gates_path = seed.join("ci/gates.toml");
+            let current =
+                fs::read_to_string(&gates_path).map_err(|e| format!("read gates: {e}"))?;
+            let mutated = current.replacen(
+                "owner = \"lead\"",
+                "owner = \"second-human-safety-approver\"",
+                1,
+            );
+            fs::write(&gates_path, mutated).map_err(|e| format!("mutate gates: {e}"))?;
+        }
+
+        let seed_str = seed
+            .to_str()
+            .ok_or_else(|| "non-utf8-temp-path".to_owned())?;
+        let result = xtask::run(["policy-check", "--root", seed_str]);
+        let _ = fs::remove_dir_all(&seed);
+
+        match (expected_exit, result) {
+            (0, Ok(())) => {}
+            (1, Err(err)) => {
+                if let Some(reason) = expected_reason
+                    && err.reason() != reason
+                {
+                    return Err(format!(
+                        "case {id}: expected reason `{reason}`, got `{}`",
+                        err.reason()
+                    ));
+                }
+            }
+            (0, Err(err)) => {
+                return Err(format!("case {id}: expected exit 0, got error `{err}`"));
+            }
+            (other, Ok(())) => {
+                return Err(format!("case {id}: expected exit {other}, got Ok"));
+            }
+            (other, Err(err)) => {
+                return Err(format!(
+                    "case {id}: unexpected expected_exit {other} (err={err})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn real_seed_passes_policy_check_and_hygiene() -> Result<(), String> {
+    let root = repo_root()?;
+    let root_str = root.to_str().ok_or_else(|| "non-utf8-root".to_owned())?;
+    xtask::run(["policy-check", "--root", root_str]).map_err(|e| e.to_string())?;
+    xtask::run(["hygiene", "--root", root_str]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn evidence_check_and_ruleset_drift_cli_paths_work() -> Result<(), String> {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let payload = format!(
+        r#"{{"lane":"codex","verdict":"PASS","score":97,"commit_sha":"{sha}","expired":false}}"#
+    );
+    xtask::run(["evidence-check", "--payload", &payload]).map_err(|e| e.to_string())?;
+
+    let root = repo_root()?;
+    let branches = root.join(".github/rulesets/branches.json");
+    let branches_str = branches
+        .to_str()
+        .ok_or_else(|| "non-utf8-branches-path".to_owned())?;
+    xtask::run([
+        "ruleset-drift",
+        "--expected",
+        branches_str,
+        "--observed",
+        branches_str,
+    ])
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn intentionally_invalid_rust_fixtures_are_rejected_by_lints() -> Result<(), String> {
+    let root = repo_root()?;
+    let out_dir = std::env::temp_dir().join(format!("munio-bad-fixtures-{}", std::process::id()));
+    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir out_dir: {e}"))?;
+
+    let rustc_cases = [
+        (
+            "bad-unsafe.rs",
+            vec!["--crate-type=lib", "--edition=2024", "-F", "unsafe-code"],
+        ),
+        (
+            "bad-unfulfilled-expect.rs",
+            vec![
+                "--crate-type=lib",
+                "--edition=2024",
+                "-D",
+                "unfulfilled-lint-expectations",
+            ],
+        ),
+    ];
+    for (fixture, flags) in rustc_cases {
+        let path = root.join("xtask/tests/fixtures").join(fixture);
+        let output = Command::new("rustc")
+            .args(&flags)
+            .arg(&path)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .output()
+            .map_err(|e| format!("spawn rustc for {fixture}: {e}"))?;
+        if output.status.success() {
+            return Err(format!("fixture {fixture} unexpectedly compiled cleanly"));
+        }
+    }
+
+    let clippy_cases = [
+        ("bad-unwrap.rs", "-Dclippy::unwrap_used"),
+        ("bad-expect.rs", "-Dclippy::expect_used"),
+        ("bad-allow.rs", "-Dclippy::allow_attributes"),
+    ];
+    for (fixture, lint_flag) in clippy_cases {
+        let path = root.join("xtask/tests/fixtures").join(fixture);
+        let output = Command::new("clippy-driver")
+            .args(["--crate-type=lib", "--edition=2024", lint_flag])
+            .arg(&path)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .output()
+            .map_err(|e| format!("spawn clippy-driver for {fixture}: {e}"))?;
+        if output.status.success() {
+            return Err(format!("fixture {fixture} unexpectedly passed clippy"));
+        }
+    }
+
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}

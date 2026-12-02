@@ -1,0 +1,7 @@
+schema_version = 1
+activation_enabled = false
+required_check_context = "munio/gatekeeper"
+expected_app_id = 5978459
+required_provider_lanes = ["claudecode", "codex"]
+emergency_sec_deadline_hours = 72
+allowed_ruleset_source_type = "Repository"

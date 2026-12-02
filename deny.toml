@@ -1,0 +1,44 @@
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+maximum-db-staleness = "P1D"
+unused-ignored-advisory = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.95
+include-dev = true
+include-build = true
+unused-allowed-license = "deny"
+allow = ["Apache-2.0"]
+exceptions = []
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = false
+highlight = "all"
+deny = [
+    { crate = "openssl-sys", reason = "ADR-0005: no bundled native code" },
+    { crate = "libgit2-sys", reason = "ADR-0005: no bundled native code" },
+    { crate = "libssh2-sys", reason = "ADR-0005: no bundled native code" },
+    { crate = "libsqlite3-sys", reason = "ADR-0005: no bundled native code" },
+    { crate = "aws-lc-sys", reason = "ADR-0005: no bundled native code" },
+    { crate = "aws-lc-fips-sys", reason = "ADR-0005: no bundled native code" },
+    { crate = "zstd-sys", reason = "ADR-0005: no bundled native code" },
+    { crate = "bzip2-sys", reason = "ADR-0005: no bundled native code" },
+    { crate = "lzma-sys", reason = "ADR-0005: no bundled native code" },
+    { crate = "ring", reason = "ADR-0005/RFC-0002: single crypto provider family" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+required-git-spec = "rev"

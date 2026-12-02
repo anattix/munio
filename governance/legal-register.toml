@@ -1,0 +1,18 @@
+schema_version = 1
+first_party_license = "Apache-2.0"
+approved_license_catalogue = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib"]
+active_used_licenses = ["Apache-2.0"]
+
+[[records]]
+id = "LIC-001"
+subject = "Unicode-3.0"
+status = "pending-legal-signoff"
+owner = "legal"
+scope = "Data-table license required if unicode-ident enters the resolved Cargo graph"
+
+[[records]]
+id = "FTO-000"
+subject = "Tanium linear-chain exclusion"
+status = "permanent-exclusion"
+owner = "legal"
+scope = "Permanent architectural exclusion of Tanium linear-chain topology"

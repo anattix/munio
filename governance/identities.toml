@@ -1,0 +1,49 @@
+schema_version = 1
+
+[principals.romain]
+github_login = "romainwager"
+github_user_id = 67913657
+email = "0x@romainwager.com"
+pgp_primary_fingerprint = "EACCF763B30C0E738D3C51170A0B32E96FB31A79"
+pgp_signing_subkey = "FA1C295CF3054DE2"
+
+[apps.gatekeeper]
+slug = "anattix-munio-gatekeeper"
+app_id = 5978459
+required_check_context = "munio/gatekeeper"
+permissions = ["contents:write", "pull_requests:write", "issues:write", "checks:write", "statuses:write"]
+
+[apps.observer]
+slug = "anattix-munio-observer"
+provisioned = false
+permissions = ["administration:write", "metadata:read"]
+allowed_http_methods = ["GET"]
+
+[apps.admin_collector]
+slug = "anattix-munio-collector"
+provisioned = false
+permissions = ["administration:read", "actions:read", "metadata:read"]
+
+[apps.release_dispatch]
+slug = "anattix-munio-release-dispatch"
+provisioned = false
+permissions = ["actions:write", "metadata:read"]
+
+[roles]
+registered = [
+  "lead",
+  "security",
+  "supply-chain",
+  "safety",
+  "independent-safety-review",
+  "legal",
+  "security-legal",
+  "maintainer-review",
+  "release-audit",
+  "qualified-advice",
+  "gatekeeper-service",
+  "observation-service",
+  "admin-collector",
+  "release-dispatch",
+  "registry-runner",
+]

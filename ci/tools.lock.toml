@@ -1,0 +1,40 @@
+schema_version = 1
+
+[toolchain]
+channel = "1.100.1"
+edition = "2024"
+rust_version = "1.100"
+
+[tools.cargo-deny]
+version = "0.22.2"
+active = true
+
+[tools.cargo-nextest]
+version = "0.9.152"
+active = true
+
+[tools.cargo-vet]
+version = "0.10.3"
+active = true
+
+[tools.cargo-machete]
+version = "0.10.1"
+active = true
+
+[tools.cargo-llvm-cov]
+version = "0.9.2"
+active = true
+
+[tools.cargo-mutants]
+version = "27.1.0"
+active = true
+
+[wasm_test]
+active = false
+allowed_selections = ["cargo-target-runner", "wasm-pack"]
+selection_required_at = "first-ui-consumer"
+maintenance_review_required = true
+advisory_review_required = true
+recheck_at = ["tool-update", "before-release"]
+matching_wasm_bindgen_cli_and_library_required = true
+browser_and_webdriver_pins_required = true

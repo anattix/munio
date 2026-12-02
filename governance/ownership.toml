@@ -1,0 +1,38 @@
+schema_version = 1
+
+[default]
+owner = "lead"
+github_handle = "@romainwager"
+
+[[paths]]
+pattern = "/.github/"
+owner = "lead"
+github_handle = "@romainwager"
+
+[[paths]]
+pattern = "/ci/"
+owner = "lead"
+github_handle = "@romainwager"
+
+[[paths]]
+pattern = "/docs/"
+owner = "lead"
+github_handle = "@romainwager"
+
+[[paths]]
+pattern = "/governance/"
+owner = "lead"
+github_handle = "@romainwager"
+
+[[paths]]
+pattern = "/supply-chain/"
+owner = "supply-chain"
+github_handle = "@romainwager"
+
+[[paths]]
+pattern = "/xtask/"
+owner = "lead"
+github_handle = "@romainwager"
+
+[unsafe_boundary]
+admitted_crates = []

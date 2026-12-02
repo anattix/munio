@@ -1,0 +1,7 @@
+/target/
+/mutants.out/
+/mutants.out.old/
+/junit.xml
+*.profraw
+*.profdata
+.DS_Store

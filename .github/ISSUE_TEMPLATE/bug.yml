@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a reproducible defect in Munio
+labels: ["kind/bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Defect Summary
+      description: Clear description of expected vs observed behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction
+      description: Exact commands, versions, target platform, and fixture inputs.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, Rust toolchain / Munio version.
+    validations:
+      required: true

@@ -1,0 +1,24 @@
+schema_version = 1
+
+[generated]
+files = [".github/CODEOWNERS", "NOTICE"]
+
+[fixtures]
+files = [
+  "xtask/tests/fixtures/governance-cases.json",
+  "xtask/tests/fixtures/bad-unwrap.rs",
+  "xtask/tests/fixtures/bad-expect.rs",
+  "xtask/tests/fixtures/bad-unsafe.rs",
+  "xtask/tests/fixtures/bad-allow.rs",
+  "xtask/tests/fixtures/bad-unfulfilled-expect.rs",
+]
+
+[docs]
+adrs = [
+  "docs/decisions/0001-topology.md",
+  "docs/decisions/0002-gatekeeper.md",
+  "docs/decisions/0003-compatibility.md",
+  "docs/decisions/0004-rust.md",
+  "docs/decisions/0005-supply-chain.md",
+  "docs/decisions/0006-quality-proofs.md",
+]

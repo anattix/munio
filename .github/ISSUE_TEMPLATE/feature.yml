@@ -1,0 +1,25 @@
+name: Feature / Work Package
+description: Propose a feature or track a ratified architecture work package
+labels: ["kind/feature"]
+body:
+  - type: input
+    id: reference
+    attributes:
+      label: Architecture / ADR / Wave Reference
+      description: Stage 1 capability ID, Stage 2 contract, Stage 3 wave, or RFC ID.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Verifiable tests, invariants, and gates required for completion.
+    validations:
+      required: true
+  - type: textarea
+    id: risk
+    attributes:
+      label: Security, License, and FTO Notes
+      description: Trust boundaries, dependencies, or legal register items impacted.
+    validations:
+      required: true
