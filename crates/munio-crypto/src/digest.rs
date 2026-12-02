@@ -106,25 +106,108 @@ mod tests {
     }
 
     #[test]
-    fn domain_separated_digests_differ_from_raw_digests() {
+    fn domain_separated_digests_match_exact_independent_kats() {
+        assert_eq!(
+            digest_plan_canonical(b"").to_hex(),
+            "5250a024edc716c4576a4de376b73b349989bb72b6dc2bb94568970e493bb1d149c48ec1329df7e7c8e923bf237e5823db679e666f7a77aaf89128b6abb93831"
+        );
         let payload = b"{\"schema_version\":1}";
+        assert_eq!(
+            digest_plan_canonical(payload).to_hex(),
+            "8717b820fdf2bbc0fed0faf98805b43a9915ea68d45307183e0295de4ec71a3e230d8a80835039d90090d5c71230380dacca82dd0cfd71a6b9882c7fb4b157c8"
+        );
         assert_ne!(digest_plan_canonical(payload), sha512(payload));
+
+        assert_eq!(
+            digest_cas_object(b"").to_hex(),
+            "607bf03f48054224b037ab4ad40dfee7d603576ffba07e50e94c87a843cad2d9"
+        );
+        assert_eq!(
+            digest_cas_object(b"hello").to_hex(),
+            "c3ac29c9ae9d7b2be464ea2767ade435b66e56bc27233607db7bc34158912138"
+        );
         assert_ne!(digest_cas_object(payload), sha256(payload));
     }
 
     #[test]
-    fn streaming_multi_chunk_updates_match_single_shot() {
+    fn padding_and_rate_boundary_lengths_match_independent_kats() {
+        assert_eq!(
+            sha256(&[b'a'; 55]).to_hex(),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        assert_eq!(
+            sha256(&[b'a'; 56]).to_hex(),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        assert_eq!(
+            sha256(&[b'a'; 63]).to_hex(),
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+        );
+        assert_eq!(
+            sha256(&[b'a'; 64]).to_hex(),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+        assert_eq!(
+            sha256(&[b'a'; 65]).to_hex(),
+            "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"
+        );
+
+        assert_eq!(
+            sha512(&[b'b'; 111]).to_hex(),
+            "419c4a5a61a60515b115bc4c67f412b9d5e3a9b044451cccf91fd9cf917ff1488c05942ea6598d2fc40183befd85786cff8ac0bcd5fd7fff666968a198f22e21"
+        );
+        assert_eq!(
+            sha512(&[b'b'; 112]).to_hex(),
+            "fd29e3caf85c0e469f0f157a3d8dad942e776c4cf8fcd1e10fc5592af6024ade7e2c163a127cee9f6053311cae50c40d682260c8f1d4d2b63608a55a66e44f1d"
+        );
+        assert_eq!(
+            sha512(&[b'b'; 127]).to_hex(),
+            "1fb5054735807a95088312066bdd2acec2eb8f65454bf77873cdf93998f79c75fc0f229ab4a8ffe0bfd5310a3357272adcecb378d1f310ee43ed4a0634c6e5b8"
+        );
+        assert_eq!(
+            sha512(&[b'b'; 128]).to_hex(),
+            "fef679bea370b59c774dc497fa4435b9bd0e1d7f54dc24b4d0a55c16190d6e17da48c744ce7475b13565f533aab813430258db6734fb6acabc8549f9c35a7d1a"
+        );
+        assert_eq!(
+            sha512(&[b'b'; 129]).to_hex(),
+            "f2614faf8a38a9f4a8724556fb3757459e1e8a4780edb8cd071b5c57177019225fb06a530b88d0ab3639a62bf9b8e80bbe127cb23ce7e836c10cf8dbada192d5"
+        );
+
+        assert_eq!(
+            sha3_512(&[b'c'; 71]).to_hex(),
+            "1ce902a1b74ff0bae8f074e36b67823b15330dde7ca5c06bca266afecbaf5c6549c55e95be2cf6598b32358b79efcdc2a9d8685b554731b127f18c88834659c0"
+        );
+        assert_eq!(
+            sha3_512(&[b'c'; 72]).to_hex(),
+            "5f8bf33d230993483383cb13309189a753a339ed96790f79b456e1ae0bc3666006c566223cb44b6cfad75d5d8a582016360fb287c836f603a6735731e3866082"
+        );
+        assert_eq!(
+            sha3_512(&[b'c'; 73]).to_hex(),
+            "4f79776137117fd4dfbf65adbb1249af2309351f187193ece1f2ab6fe803597556a35d148debf1d303942fdfc0d06e157051cd10b5322ca2f11e8e42f1d9906b"
+        );
+    }
+
+    #[test]
+    fn streaming_multi_chunk_and_empty_updates_match_single_shot() {
         let data = b"0123456789abcdef".repeat(20);
-        let mut h256 = Sha256Hasher::new();
-        let mut h512 = Sha512Hasher::new();
-        let mut h3 = Sha3_512Hasher::new();
-        for chunk in data.chunks(13) {
-            h256.update(chunk);
-            h512.update(chunk);
-            h3.update(chunk);
+        for chunk_size in [1usize, 7, 13, 64, 72, 128] {
+            let mut h256 = Sha256Hasher::new();
+            let mut h512 = Sha512Hasher::new();
+            let mut h3 = Sha3_512Hasher::new();
+            h256.update(b"");
+            h512.update(b"");
+            h3.update(b"");
+            for chunk in data.chunks(chunk_size) {
+                h256.update(chunk);
+                h256.update(b"");
+                h512.update(chunk);
+                h512.update(b"");
+                h3.update(chunk);
+                h3.update(b"");
+            }
+            assert_eq!(Sha256Digest::from_bytes(h256.finalize()), sha256(&data));
+            assert_eq!(Sha512Digest::from_bytes(h512.finalize()), sha512(&data));
+            assert_eq!(Sha3_512Digest::from_bytes(h3.finalize()), sha3_512(&data));
         }
-        assert_eq!(Sha256Digest::from_bytes(h256.finalize()), sha256(&data));
-        assert_eq!(Sha512Digest::from_bytes(h512.finalize()), sha512(&data));
-        assert_eq!(Sha3_512Digest::from_bytes(h3.finalize()), sha3_512(&data));
     }
 }

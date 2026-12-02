@@ -82,14 +82,18 @@ impl JsonValue {
     ///
     /// # Errors
     ///
-    /// Returns [`Mcj1Error::IntegerOutOfRange`] if any integer node is outside the safe 53-bit range.
+    /// Returns [`Mcj1Error::IntegerOutOfRange`] if any integer node is outside the safe 53-bit range,
+    /// or [`Mcj1Error::MaxDepthExceeded`] if nesting exceeds [`MCJ1_MAX_DEPTH`].
     pub fn to_canonical_string(&self) -> Result<String, Mcj1Error> {
         let mut out = String::new();
-        self.write_canonical(&mut out)?;
+        self.write_canonical(&mut out, 0)?;
         Ok(out)
     }
 
-    fn write_canonical(&self, out: &mut String) -> Result<(), Mcj1Error> {
+    fn write_canonical(&self, out: &mut String, depth: usize) -> Result<(), Mcj1Error> {
+        if depth > MCJ1_MAX_DEPTH {
+            return Err(Mcj1Error::MaxDepthExceeded);
+        }
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
@@ -107,7 +111,7 @@ impl JsonValue {
                     if idx > 0 {
                         out.push(',');
                     }
-                    item.write_canonical(out)?;
+                    item.write_canonical(out, depth + 1)?;
                 }
                 out.push(']');
             }
@@ -121,7 +125,7 @@ impl JsonValue {
                     }
                     write_canonical_string(k, out);
                     out.push(':');
-                    v.write_canonical(out)?;
+                    v.write_canonical(out, depth + 1)?;
                 }
                 out.push('}');
             }
@@ -344,6 +348,9 @@ impl<'a> Parser<'a> {
             .src
             .get(self.pos..end)
             .ok_or(Mcj1Error::InvalidEscape)?;
+        if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Mcj1Error::InvalidEscape);
+        }
         let val = u16::from_str_radix(slice, 16).map_err(|_| Mcj1Error::InvalidEscape)?;
         self.pos = end;
         Ok(val)
@@ -467,12 +474,42 @@ mod tests {
             canonicalize(r#""\uD83D\uDE00""#).as_deref(),
             Ok("\"\u{1F600}\"")
         );
+        // Reject signed or non-hexadecimal Unicode escape digits in every position.
+        for bad in [
+            r#""\u+041""#,
+            r#""\u-041""#,
+            r#""\u0+41""#,
+            r#""\u00+1""#,
+            r#""\u004+""#,
+            r#""\u004g""#,
+        ] {
+            assert_eq!(parse(bad), Err(Mcj1Error::InvalidEscape), "input: {bad}");
+        }
+        assert_eq!(canonicalize(r#""\u004a\u004A""#).as_deref(), Ok(r#""JJ""#));
     }
 
     #[test]
     fn handles_control_escapes_and_depth_limit() {
         let escaped = canonicalize(r#""\b\f\n\r\t\"\\\/\u0001""#);
         assert_eq!(escaped.as_deref(), Ok(r#""\b\f\n\r\t\"\\/\u0001""#));
+
+        // Programmatically constructed tree at exact MCJ1_MAX_DEPTH round-trips cleanly.
+        let mut at_limit = JsonValue::Null;
+        for _ in 0..MCJ1_MAX_DEPTH {
+            at_limit = JsonValue::Array(alloc::vec![at_limit]);
+        }
+        let encoded = at_limit.to_canonical_string();
+        assert!(encoded.is_ok());
+        if let Ok(s) = encoded {
+            assert_eq!(parse(&s), Ok(at_limit.clone()));
+        }
+
+        // One level past MCJ1_MAX_DEPTH is rejected by both serializer and parser.
+        let over_limit = JsonValue::Array(alloc::vec![at_limit]);
+        assert_eq!(
+            over_limit.to_canonical_string(),
+            Err(Mcj1Error::MaxDepthExceeded)
+        );
 
         let mut deep = String::new();
         for _ in 0..=MCJ1_MAX_DEPTH + 1 {
@@ -482,5 +519,34 @@ mod tests {
             deep.push(']');
         }
         assert_eq!(parse(&deep), Err(Mcj1Error::MaxDepthExceeded));
+    }
+
+    #[test]
+    fn covers_primitives_arrays_spaces_and_object_depth() {
+        assert_eq!(
+            canonicalize(r#"[false, true, null, -42, 0, "a b\u001f"]"#).as_deref(),
+            Ok(r#"[false,true,null,-42,0,"a b\u001f"]"#)
+        );
+
+        // Nested objects at exact MCJ1_MAX_DEPTH round-trip; one level deeper is rejected.
+        let mut obj_at_limit = JsonValue::Bool(false);
+        for _ in 0..MCJ1_MAX_DEPTH {
+            let mut map = BTreeMap::new();
+            map.insert("k".to_string(), obj_at_limit);
+            obj_at_limit = JsonValue::Object(map);
+        }
+        let encoded = obj_at_limit.to_canonical_string();
+        assert!(encoded.is_ok());
+        if let Ok(s) = encoded {
+            assert_eq!(parse(&s), Ok(obj_at_limit.clone()));
+        }
+
+        let mut obj_over_limit = BTreeMap::new();
+        obj_over_limit.insert("k".to_string(), obj_at_limit);
+        let obj_over_limit = JsonValue::Object(obj_over_limit);
+        assert_eq!(
+            obj_over_limit.to_canonical_string(),
+            Err(Mcj1Error::MaxDepthExceeded)
+        );
     }
 }

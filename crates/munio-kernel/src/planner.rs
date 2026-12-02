@@ -3,23 +3,32 @@
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 
-use munio_contracts::plan::{ActionKind, CompiledPlan, PLAN_SCHEMA_VERSION, PlanSnapshot};
+use munio_contracts::plan::{
+    ActionKind, CompiledPlan, PLAN_SCHEMA_VERSION, PlanCodecError, PlanSnapshot,
+};
 
 use crate::KernelError;
 
 /// Compile and normalize an explicit [`PlanSnapshot`] into canonical MCJ-1 bytes.
 ///
-/// Actions are sorted deterministically by `(priority, action_id)`. Duplicate `action_id`
-/// values and conflicting `converge` actions on the same target are rejected.
+/// Actions are sorted deterministically by `(priority, action_id)`. Blank identifiers,
+/// duplicate `action_id` values, and conflicting `converge` actions on the same target
+/// are rejected consistently with [`validate_plan_bytes`].
 ///
 /// # Errors
 ///
-/// Returns [`KernelError`] if schema version, action invariants, or MCJ-1 bounds fail.
+/// Returns [`KernelError`] if schema version, field invariants, action invariants,
+/// or MCJ-1 bounds fail.
 pub fn compile_plan(snapshot: &PlanSnapshot) -> Result<CompiledPlan, KernelError> {
     if snapshot.schema_version != PLAN_SCHEMA_VERSION {
         return Err(KernelError::UnsupportedSchemaVersion {
             found: snapshot.schema_version,
         });
+    }
+    if snapshot.plan_id.trim().is_empty() {
+        return Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
+            "plan_id",
+        )));
     }
     if snapshot.actions.is_empty() {
         return Err(KernelError::EmptyActionList);
@@ -28,6 +37,16 @@ pub fn compile_plan(snapshot: &PlanSnapshot) -> Result<CompiledPlan, KernelError
     let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     let mut converge_targets: BTreeSet<&str> = BTreeSet::new();
     for action in &snapshot.actions {
+        if action.action_id.trim().is_empty() {
+            return Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
+                "action_id",
+            )));
+        }
+        if action.target.trim().is_empty() {
+            return Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
+                "target",
+            )));
+        }
         if !seen_ids.insert(action.action_id.as_str()) {
             return Err(KernelError::DuplicateActionId(action.action_id.clone()));
         }
@@ -131,5 +150,85 @@ mod tests {
             validate_plan_bytes(&[0xFF, 0xFE]),
             Err(KernelError::InvalidUtf8)
         );
+    }
+
+    #[test]
+    fn typed_compile_plan_agrees_with_byte_validation_on_blank_fields() {
+        use alloc::collections::BTreeMap;
+        use munio_contracts::ids::TenantId;
+        use munio_contracts::plan::PlanAction;
+
+        let tenant = match TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab") {
+            Ok(id) => id,
+            Err(_) => return,
+        };
+        let valid_action = PlanAction {
+            action_id: String::from("a1"),
+            target: String::from("pkg:curl"),
+            kind: ActionKind::Observe,
+            priority: 1,
+            extra_fields: BTreeMap::new(),
+        };
+
+        let blank_plan_id = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("   "),
+            actions: alloc::vec![valid_action.clone()],
+            extra_fields: BTreeMap::new(),
+        };
+        assert_eq!(
+            compile_plan(&blank_plan_id),
+            Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
+                "plan_id"
+            )))
+        );
+
+        let blank_action_id = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("p1"),
+            actions: alloc::vec![PlanAction {
+                action_id: String::from("  "),
+                ..valid_action.clone()
+            }],
+            extra_fields: BTreeMap::new(),
+        };
+        assert_eq!(
+            compile_plan(&blank_action_id),
+            Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
+                "action_id"
+            )))
+        );
+
+        let blank_target = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("p1"),
+            actions: alloc::vec![PlanAction {
+                target: String::new(),
+                ..valid_action.clone()
+            }],
+            extra_fields: BTreeMap::new(),
+        };
+        assert_eq!(
+            compile_plan(&blank_target),
+            Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
+                "target"
+            )))
+        );
+
+        let valid_snapshot = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant,
+            plan_id: String::from("p-valid"),
+            actions: alloc::vec![valid_action],
+            extra_fields: BTreeMap::new(),
+        };
+        let compiled = compile_plan(&valid_snapshot);
+        assert!(compiled.is_ok());
+        if let Ok(plan) = compiled {
+            assert_eq!(validate_plan_bytes(&plan.canonical_bytes), Ok(plan));
+        }
     }
 }
