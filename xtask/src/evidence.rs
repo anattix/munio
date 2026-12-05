@@ -162,69 +162,345 @@ pub(crate) fn mutation_target_paths(gates_toml: &str) -> Result<Vec<String>, Str
     Ok(targets)
 }
 
-fn extract_json_u64_field(slice: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let pos = slice.find(&needle)?;
-    let after_key = &slice[pos + needle.len()..];
-    let colon = after_key.find(':')?;
-    let digits = after_key[colon + 1..].trim_start();
-    let end = digits
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(digits.len());
-    if end == 0 {
-        return None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonNumber {
+    Uint(u64),
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(JsonNumber),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+const MAX_JSON_DEPTH: usize = 64;
+
+struct JsonParser<'a> {
+    rest: &'a str,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\r', '\n']);
     }
-    digits[..end].parse::<u64>().ok()
+
+    fn next_char(&mut self) -> Option<char> {
+        let mut chars = self.rest.chars();
+        let ch = chars.next()?;
+        self.rest = chars.as_str();
+        Some(ch)
+    }
+
+    fn consume(&mut self, expected: char) -> bool {
+        if let Some(after) = self.rest.strip_prefix(expected) {
+            self.rest = after;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn consume_keyword(&mut self, keyword: &str) -> Result<(), String> {
+        if let Some(after) = self.rest.strip_prefix(keyword) {
+            self.rest = after;
+            Ok(())
+        } else {
+            Err(format!("malformed llvm-cov json: expected `{keyword}`"))
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("malformed llvm-cov json: nesting depth exceeded".to_owned());
+        }
+        self.skip_ws();
+        match self.rest.chars().next() {
+            Some('{') => self.parse_object(depth + 1),
+            Some('[') => self.parse_array(depth + 1),
+            Some('"') => self.parse_string().map(JsonValue::String),
+            Some('t') => {
+                self.consume_keyword("true")?;
+                Ok(JsonValue::Bool(true))
+            }
+            Some('f') => {
+                self.consume_keyword("false")?;
+                Ok(JsonValue::Bool(false))
+            }
+            Some('n') => {
+                self.consume_keyword("null")?;
+                Ok(JsonValue::Null)
+            }
+            Some('-' | '0'..='9') => self.parse_number().map(JsonValue::Number),
+            _ => Err("malformed llvm-cov json: unexpected token".to_owned()),
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if !self.consume('{') {
+            return Err("malformed llvm-cov json: expected `{`".to_owned());
+        }
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.consume('}') {
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if !self.consume(':') {
+                return Err("malformed llvm-cov json: expected `:`".to_owned());
+            }
+            let val = self.parse_value(depth)?;
+            if map.insert(key, val).is_some() {
+                return Err("malformed llvm-cov json: duplicate object key".to_owned());
+            }
+            self.skip_ws();
+            if self.consume(',') {
+                continue;
+            }
+            if self.consume('}') {
+                return Ok(JsonValue::Object(map));
+            }
+            return Err("malformed llvm-cov json: expected `,` or `}`".to_owned());
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if !self.consume('[') {
+            return Err("malformed llvm-cov json: expected `[`".to_owned());
+        }
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.consume(']') {
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            if self.consume(',') {
+                continue;
+            }
+            if self.consume(']') {
+                return Ok(JsonValue::Array(items));
+            }
+            return Err("malformed llvm-cov json: expected `,` or `]`".to_owned());
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let mut value: u16 = 0;
+        for _ in 0..4 {
+            let ch = self
+                .next_char()
+                .ok_or_else(|| "malformed llvm-cov json: truncated unicode escape".to_owned())?;
+            let digit = ch
+                .to_digit(16)
+                .ok_or_else(|| "malformed llvm-cov json: invalid unicode escape".to_owned())?;
+            let nibble = u16::try_from(digit)
+                .map_err(|_| "malformed llvm-cov json: invalid unicode escape".to_owned())?;
+            value = value.saturating_mul(16).saturating_add(nibble);
+        }
+        Ok(value)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if !self.consume('"') {
+            return Err("malformed llvm-cov json: expected string".to_owned());
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '"' => return Ok(out),
+                '\\' => {
+                    let esc = self
+                        .next_char()
+                        .ok_or_else(|| "malformed llvm-cov json: truncated escape".to_owned())?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                self.consume_keyword("\\u")?;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("malformed llvm-cov json: invalid surrogate pair"
+                                        .to_owned());
+                                }
+                                let hi_part = u32::from(code - 0xD800) << 10;
+                                let lo_part = u32::from(low - 0xDC00);
+                                let combined =
+                                    0x10000_u32.saturating_add(hi_part).saturating_add(lo_part);
+                                let decoded = char::from_u32(combined).ok_or_else(|| {
+                                    "malformed llvm-cov json: invalid unicode scalar".to_owned()
+                                })?;
+                                out.push(decoded);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(
+                                    "malformed llvm-cov json: unpaired low surrogate".to_owned()
+                                );
+                            } else {
+                                let decoded = char::from_u32(u32::from(code)).ok_or_else(|| {
+                                    "malformed llvm-cov json: invalid unicode scalar".to_owned()
+                                })?;
+                                out.push(decoded);
+                            }
+                        }
+                        _ => return Err("malformed llvm-cov json: invalid escape".to_owned()),
+                    }
+                }
+                c if (c as u32) < 0x20 => {
+                    return Err("malformed llvm-cov json: unescaped control character".to_owned());
+                }
+                c => out.push(c),
+            }
+        }
+        Err("malformed llvm-cov json: unterminated string".to_owned())
+    }
+
+    fn consume_digits(&mut self) -> usize {
+        let before = self.rest.len();
+        self.rest = self.rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        before.saturating_sub(self.rest.len())
+    }
+
+    fn parse_number(&mut self) -> Result<JsonNumber, String> {
+        let raw = self.rest;
+        let negative = self.consume('-');
+        if self.consume('0') {
+            if self.rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Err("malformed llvm-cov json: leading zero in number".to_owned());
+            }
+        } else if self.consume_digits() == 0 {
+            return Err("malformed llvm-cov json: invalid number".to_owned());
+        }
+
+        let mut has_frac = false;
+        if self.consume('.') {
+            has_frac = true;
+            if self.consume_digits() == 0 {
+                return Err("malformed llvm-cov json: missing fractional digits".to_owned());
+            }
+        }
+
+        let mut has_exp = false;
+        if self.consume('e') || self.consume('E') {
+            has_exp = true;
+            let _ = self.consume('+') || self.consume('-');
+            if self.consume_digits() == 0 {
+                return Err("malformed llvm-cov json: missing exponent digits".to_owned());
+            }
+        }
+
+        let consumed = raw.len().saturating_sub(self.rest.len());
+        let token = &raw[..consumed];
+        if !negative && !has_frac && !has_exp {
+            token
+                .parse::<u64>()
+                .map(JsonNumber::Uint)
+                .map_err(|_| "malformed llvm-cov json: unsigned integer overflow".to_owned())
+        } else {
+            Ok(JsonNumber::Other)
+        }
+    }
+}
+
+fn parse_json_strict(input: &str) -> Result<JsonValue, String> {
+    let mut parser = JsonParser { rest: input };
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if !parser.rest.is_empty() {
+        return Err("malformed llvm-cov json: trailing tokens".to_owned());
+    }
+    Ok(value)
+}
+
+fn require_object<'a>(
+    value: &'a JsonValue,
+    context: &str,
+) -> Result<&'a BTreeMap<String, JsonValue>, String> {
+    match value {
+        JsonValue::Object(map) => Ok(map),
+        _ => Err(format!(
+            "malformed llvm-cov json: expected object for {context}"
+        )),
+    }
+}
+
+fn require_u64_field(
+    map: &BTreeMap<String, JsonValue>,
+    key: &str,
+    filename: &str,
+) -> Result<u64, String> {
+    match map.get(key) {
+        Some(JsonValue::Number(JsonNumber::Uint(val))) => Ok(*val),
+        _ => Err(format!(
+            "malformed llvm-cov json: invalid or missing unsigned integer `lines.{key}` for `{filename}`"
+        )),
+    }
 }
 
 /// Extract per-file `(count, covered)` line totals from `cargo llvm-cov --json --summary-only`.
 fn parse_llvm_cov_file_lines(json_report: &str) -> Result<BTreeMap<String, (u64, u64)>, String> {
+    let root = parse_json_strict(json_report)?;
+    let root_map = require_object(&root, "root")?;
+    let Some(JsonValue::Array(data_entries)) = root_map.get("data") else {
+        return Err("malformed llvm-cov json: missing `data` array".to_owned());
+    };
+    if data_entries.is_empty() {
+        return Err("malformed llvm-cov json: empty `data` array".to_owned());
+    }
+
     let mut results = BTreeMap::new();
-    let mut cursor = json_report;
-    let marker = "\"filename\"";
+    for entry in data_entries {
+        let entry_map = require_object(entry, "data entry")?;
+        let Some(JsonValue::Array(files)) = entry_map.get("files") else {
+            return Err("malformed llvm-cov json: missing `files` array".to_owned());
+        };
+        for file_val in files {
+            let file_map = require_object(file_val, "file entry")?;
+            let Some(JsonValue::String(raw_filename)) = file_map.get("filename") else {
+                return Err("malformed llvm-cov json: missing `filename` string".to_owned());
+            };
+            if raw_filename.is_empty() {
+                return Err("malformed llvm-cov json: empty `filename`".to_owned());
+            }
+            let filename = raw_filename.replace('\\', "/");
 
-    while let Some((_, after_marker)) = cursor.split_once(marker) {
-        let Some((_, after_colon_raw)) = after_marker.split_once(':') else {
-            return Err("malformed llvm-cov json: missing colon after filename".to_owned());
-        };
-        let after_colon = after_colon_raw.trim_start();
-        let Some(name_rest) = after_colon.strip_prefix('"') else {
-            cursor = after_colon;
-            continue;
-        };
-        let Some((raw_filename, after_name)) = name_rest.split_once('"') else {
-            return Err("malformed llvm-cov json: unterminated filename string".to_owned());
-        };
-        let filename = raw_filename.replace('\\', "/");
+            let summary_val = file_map.get("summary").ok_or_else(|| {
+                format!("malformed llvm-cov json: missing `summary` for `{filename}`")
+            })?;
+            let summary_map = require_object(summary_val, "summary")?;
+            let lines_val = summary_map.get("lines").ok_or_else(|| {
+                format!("malformed llvm-cov json: missing `lines` summary for `{filename}`")
+            })?;
+            let lines_map = require_object(lines_val, "lines")?;
 
-        // Bound search to this file entry (up to the next `"filename"` entry, if any).
-        let entry_end = after_name.find(marker).unwrap_or(after_name.len());
-        let entry_slice = &after_name[..entry_end];
-
-        let Some((_, lines_slice)) = entry_slice.split_once("\"lines\"") else {
-            return Err(format!(
-                "malformed llvm-cov json: missing `lines` summary for `{filename}`"
-            ));
-        };
-        let Some((_, lines_body)) = lines_slice.split_once('{') else {
-            return Err(format!(
-                "malformed llvm-cov json: missing `lines` object for `{filename}`"
-            ));
-        };
-        let Some((obj, _)) = lines_body.split_once('}') else {
-            return Err(format!(
-                "malformed llvm-cov json: unterminated `lines` object for `{filename}`"
-            ));
-        };
-        let count = extract_json_u64_field(obj, "count").ok_or_else(|| {
-            format!("malformed llvm-cov json: missing `lines.count` for `{filename}`")
-        })?;
-        let covered = extract_json_u64_field(obj, "covered").ok_or_else(|| {
-            format!("malformed llvm-cov json: missing `lines.covered` for `{filename}`")
-        })?;
-
-        results.insert(filename, (count, covered));
-        cursor = &after_name[entry_end..];
+            let count = require_u64_field(lines_map, "count", &filename)?;
+            let covered = require_u64_field(lines_map, "covered", &filename)?;
+            if covered > count {
+                return Err(format!(
+                    "malformed llvm-cov json: covered ({covered}) exceeds count ({count}) for `{filename}`"
+                ));
+            }
+            if results.insert(filename.clone(), (count, covered)).is_some() {
+                return Err(format!(
+                    "malformed llvm-cov json: duplicate file entry `{filename}`"
+                ));
+            }
+        }
     }
 
     if results.is_empty() {
@@ -242,15 +518,26 @@ pub(crate) fn verify_llvm_cov_json(gates_toml: &str, json_report: &str) -> Resul
 
     for rule in &rules {
         let suffix = format!("/{}", rule.path);
-        let matched = measured
+        let matches: Vec<_> = measured
             .iter()
-            .find(|(path, _)| path.as_str() == rule.path || path.ends_with(&suffix));
-        let Some((_, &(count, covered))) = matched else {
-            violations.push(format!(
-                "[{}] `{}` missing from llvm-cov report (required >= {}%)",
-                rule.section, rule.path, rule.min_line_percent
-            ));
-            continue;
+            .filter(|(path, _)| path.as_str() == rule.path || path.ends_with(&suffix))
+            .collect();
+        let &(_, &(count, covered)) = match matches.as_slice() {
+            [] => {
+                violations.push(format!(
+                    "[{}] `{}` missing from llvm-cov report (required >= {}%)",
+                    rule.section, rule.path, rule.min_line_percent
+                ));
+                continue;
+            }
+            [single] => single,
+            _ => {
+                violations.push(format!(
+                    "[{}] `{}` matched multiple ambiguous entries in llvm-cov report",
+                    rule.section, rule.path
+                ));
+                continue;
+            }
         };
         let passes = count > 0
             && covered.checked_mul(100).is_some_and(|lhs| {
@@ -592,20 +879,127 @@ mutation_requirement = "none"
             ("crates/munio-contracts/src/ids.rs", 200, 200),
             ("crates/munio-kernel/src/trust.rs", 100, 100),
         ]);
-        assert!(verify_llvm_cov_json(SAMPLE_GATES, &missing_cli).is_err());
+        let missing_err = verify_llvm_cov_json(SAMPLE_GATES, &missing_cli);
+        assert!(missing_err.is_err());
+        if let Err(msg) = missing_err {
+            assert!(msg.contains("missing from llvm-cov report"));
+        }
 
         for bad_json in [
             "{}",
-            r#"{"filename"}"#,
-            r#"{"filename":"unterminated"#,
-            r#"{"filename":"a.rs"}"#,
-            r#"{"filename":"a.rs","lines":123}"#,
-            r#"{"filename":"a.rs","lines":{"count":10}"#,
-            r#"{"filename":"a.rs","lines":{"covered":10}}"#,
-            r#"{"filename":"a.rs","lines":{"count":10}}"#,
-            r#"{"filename":"a.rs","lines":{"count":"x","covered":1}}"#,
+            r#"{"data":[]}"#,
+            r#"{"data":[{}]}"#,
+            r#"{"data":[{"files":[]}]}"#,
+            r#"{"data":[{"files":[123]}]}"#,
+            r#"{"data":[{"files":[{"filename":""}]}]}"#,
+            r#"{"data":[{"files":[{"filename":123}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs"}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":123}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":10,"covered":11}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":10.0,"covered":10}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":1e2,"covered":95}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":100,"covered":95.5}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":-1,"covered":0}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":01,"covered":0}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":99999999999999999999999,"covered":0}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":100,"count":100,"covered":95}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":100,"covered":95}}}]}]} trailing"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":100,"covered":95}}}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":100,"covered":95}}},{"filename":"a.rs","summary":{"lines":{"count":100,"covered":95}}}]}]}"#,
         ] {
-            assert!(verify_llvm_cov_json(SAMPLE_GATES, bad_json).is_err());
+            assert!(
+                verify_llvm_cov_json(SAMPLE_GATES, bad_json).is_err(),
+                "expected rejection for: {bad_json}"
+            );
+        }
+
+        // Truncated valid report must be rejected (no partial-prefix acceptance).
+        let truncated = &passing[..passing.len().saturating_sub(2)];
+        assert!(verify_llvm_cov_json(SAMPLE_GATES, truncated).is_err());
+
+        // Ambiguous suffix match across two roots must fail closed.
+        let ambiguous = make_report(&[
+            ("a/xtask/src/policy.rs", 100, 100),
+            ("b/xtask/src/policy.rs", 100, 100),
+            ("xtask/src/evidence.rs", 100, 100),
+            ("crates/munio-contracts/src/ids.rs", 200, 200),
+            ("crates/munio-kernel/src/trust.rs", 100, 100),
+            ("crates/munio-cli/src/lib.rs", 100, 100),
+        ]);
+        let amb_err = verify_llvm_cov_json(SAMPLE_GATES, &ambiguous);
+        assert!(amb_err.is_err());
+        if let Err(msg) = amb_err {
+            assert!(msg.contains("ambiguous"));
+        }
+
+        // Escaped Windows paths, forward-slash escapes, and \uXXXX filename escapes decode cleanly.
+        let escaped_report = r#"{
+            "data": [{
+                "files": [
+                    {"filename": "C:\\repo\\xtask\\src\\\u0070olicy.rs", "summary": {"lines": {"count": 100, "covered": 96, "percent": 96.0}, "meta": [true, false, null, -1.5e+2, 1E-2, {}, []]}},
+                    {"filename": "\/repo\/xtask\/src\/evidence.rs", "summary": {"lines": {"count": 100, "covered": 96, "percent": 96.0}}},
+                    {"filename": "/repo/crates/munio-contracts/src/ids.rs", "summary": {"lines": {"count": 200, "covered": 195, "percent": 97.5}}},
+                    {"filename": "/repo/crates/munio-kernel/src/trust.rs", "summary": {"lines": {"count": 100, "covered": 95, "percent": 95.0}}},
+                    {"filename": "/repo/crates/munio-cli/src/lib.rs", "summary": {"lines": {"count": 100, "covered": 90, "percent": 90.0}}}
+                ]
+            }]
+        }"#;
+        assert_eq!(verify_llvm_cov_json(SAMPLE_GATES, escaped_report), Ok(()));
+    }
+
+    #[test]
+    fn strict_json_parser_handles_escapes_surrogates_and_malformed_inputs() {
+        assert_eq!(
+            parse_json_strict(r#"" \"\\\/\b\f\n\r\t\u0041\uD83D\uDE00""#),
+            Ok(JsonValue::String(
+                " \"\\/\u{0008}\u{000C}\n\r\tA😀".to_owned()
+            ))
+        );
+        assert_eq!(parse_json_strict("true"), Ok(JsonValue::Bool(true)));
+        assert_eq!(parse_json_strict("false"), Ok(JsonValue::Bool(false)));
+        assert_eq!(parse_json_strict("null"), Ok(JsonValue::Null));
+        assert_eq!(
+            parse_json_strict("0"),
+            Ok(JsonValue::Number(JsonNumber::Uint(0)))
+        );
+        assert_eq!(
+            parse_json_strict("-0.5"),
+            Ok(JsonValue::Number(JsonNumber::Other))
+        );
+
+        let exact_array_depth = format!("{}0{}", "[".repeat(64), "]".repeat(64));
+        assert!(parse_json_strict(&exact_array_depth).is_ok());
+        let too_deep_array = format!("{}0{}", "[".repeat(65), "]".repeat(65));
+        assert!(parse_json_strict(&too_deep_array).is_err());
+        let too_deep_object = format!("{}0{}", r#"{"a":"#.repeat(65), "}".repeat(65));
+        assert!(parse_json_strict(&too_deep_object).is_err());
+
+        for bad in [
+            "",
+            "tru",
+            "fals",
+            "nul",
+            "{1:2}",
+            r#"{"a" 1}"#,
+            r#"{"a":1 "b":2}"#,
+            "[1 2]",
+            r#""unterminated"#,
+            "\"raw\nnewline\"",
+            r#""\x""#,
+            r#""\"#,
+            r#""\u123""#,
+            r#""\uZZZZ""#,
+            r#""\uDC00""#,
+            r#""\uD83D""#,
+            r#""\uD83D\u0041""#,
+            "-",
+            "1.",
+            "1e",
+            "1e+",
+            "00",
+        ] {
+            assert!(parse_json_strict(bad).is_err(), "expected error for: {bad}");
         }
     }
 }
