@@ -18,8 +18,15 @@ pub const MCJ1_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 /// Maximum nesting depth permitted by the bounded MCJ-1 parser.
 pub const MCJ1_MAX_DEPTH: usize = 64;
 
+/// Maximum total JSON value nodes admitted in a single MCJ-1 document.
+pub const MCJ1_MAX_NODES: usize = 65_536;
+
+/// Maximum cumulative decoded UTF-8 string bytes (keys and values) in a single MCJ-1 document.
+pub const MCJ1_MAX_STRING_BYTES: usize = 1024 * 1024;
+
 /// Typed error produced during MCJ-1 parsing or validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mcj1Error {
     /// Unexpected end of input.
     UnexpectedEof,
@@ -42,6 +49,11 @@ pub enum Mcj1Error {
     UnescapedControlChar,
     /// Nesting depth exceeded [`MCJ1_MAX_DEPTH`].
     MaxDepthExceeded,
+    /// Parser resource budget exceeded (node count or total decoded string bytes).
+    LimitExceeded {
+        /// Identifier of the exceeded parser budget.
+        limit: &'static str,
+    },
 }
 
 impl fmt::Display for Mcj1Error {
@@ -61,9 +73,14 @@ impl fmt::Display for Mcj1Error {
             Self::InvalidEscape => f.write_str("mcj1: invalid string escape sequence"),
             Self::UnescapedControlChar => f.write_str("mcj1: unescaped control character"),
             Self::MaxDepthExceeded => f.write_str("mcj1: maximum nesting depth exceeded"),
+            Self::LimitExceeded { limit } => {
+                write!(f, "mcj1: parser budget `{limit}` exceeded")
+            }
         }
     }
 }
+
+impl core::error::Error for Mcj1Error {}
 
 /// Canonical MCJ-1 JSON value tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +212,8 @@ struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    node_count: usize,
+    string_bytes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -203,6 +222,8 @@ impl<'a> Parser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            node_count: 0,
+            string_bytes: 0,
         }
     }
 
@@ -223,6 +244,10 @@ impl<'a> Parser<'a> {
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, Mcj1Error> {
         if depth > MCJ1_MAX_DEPTH {
             return Err(Mcj1Error::MaxDepthExceeded);
+        }
+        self.node_count += 1;
+        if self.node_count > MCJ1_MAX_NODES {
+            return Err(Mcj1Error::LimitExceeded { limit: "max_nodes" });
         }
         let b = self.peek().ok_or(Mcj1Error::UnexpectedEof)?;
         match b {
@@ -295,15 +320,15 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let esc = self.peek().ok_or(Mcj1Error::UnexpectedEof)?;
                     self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                    let ch = match esc {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{0008}',
+                        b'f' => '\u{000C}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
                         b'u' => {
                             let code = self.parse_hex4()?;
                             if (0xD800..=0xDBFF).contains(&code) {
@@ -318,19 +343,17 @@ impl<'a> Parser<'a> {
                                 let combined = 0x10000
                                     + ((u32::from(code) - 0xD800) << 10)
                                     + (u32::from(low) - 0xDC00);
-                                let ch =
-                                    char::from_u32(combined).ok_or(Mcj1Error::InvalidEscape)?;
-                                out.push(ch);
+                                char::from_u32(combined).ok_or(Mcj1Error::InvalidEscape)?
                             } else if (0xDC00..=0xDFFF).contains(&code) {
                                 return Err(Mcj1Error::InvalidEscape);
                             } else {
-                                let ch = char::from_u32(u32::from(code))
-                                    .ok_or(Mcj1Error::InvalidEscape)?;
-                                out.push(ch);
+                                char::from_u32(u32::from(code)).ok_or(Mcj1Error::InvalidEscape)?
                             }
                         }
                         _ => return Err(Mcj1Error::InvalidEscape),
-                    }
+                    };
+                    self.account_string_bytes(ch.len_utf8())?;
+                    out.push(ch);
                 }
                 c if c < 0x20 => return Err(Mcj1Error::UnescapedControlChar),
                 _ => {
@@ -338,12 +361,25 @@ impl<'a> Parser<'a> {
                         .chars()
                         .next()
                         .ok_or(Mcj1Error::UnexpectedEof)?;
+                    let len = ch.len_utf8();
+                    self.account_string_bytes(len)?;
                     out.push(ch);
-                    self.pos += ch.len_utf8();
+                    self.pos += len;
                 }
             }
         }
         Err(Mcj1Error::UnexpectedEof)
+    }
+
+    fn account_string_bytes(&mut self, added: usize) -> Result<(), Mcj1Error> {
+        let next = self.string_bytes.saturating_add(added);
+        if next > MCJ1_MAX_STRING_BYTES {
+            return Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes",
+            });
+        }
+        self.string_bytes = next;
+        Ok(())
     }
 
     fn parse_hex4(&mut self) -> Result<u16, Mcj1Error> {
@@ -662,8 +698,96 @@ mod tests {
             Mcj1Error::InvalidEscape,
             Mcj1Error::UnescapedControlChar,
             Mcj1Error::MaxDepthExceeded,
+            Mcj1Error::LimitExceeded { limit: "max_nodes" },
         ] {
             assert!(format!("{err}").starts_with("mcj1:"));
+            let std_err: &dyn core::error::Error = &err;
+            assert!(std_err.source().is_none());
         }
+    }
+
+    #[test]
+    fn enforces_node_and_string_byte_budgets_on_large_flat_inputs() {
+        // 16 MiB flat array of zeros (~8 million nodes) must fail fast at MCJ1_MAX_NODES.
+        let mut huge_array = String::with_capacity(16 * 1024 * 1024 + 2);
+        huge_array.push('[');
+        for i in 0..8_388_608usize {
+            if i > 0 {
+                huge_array.push(',');
+            }
+            huge_array.push('0');
+        }
+        huge_array.push(']');
+        assert!(huge_array.len() >= 16 * 1024 * 1024);
+        assert_eq!(
+            parse(&huge_array),
+            Err(Mcj1Error::LimitExceeded { limit: "max_nodes" })
+        );
+
+        // Exactly MCJ1_MAX_NODES - 1 elements inside 1 root array = MCJ1_MAX_NODES nodes succeeds.
+        let mut at_limit = String::with_capacity(MCJ1_MAX_NODES * 2);
+        at_limit.push('[');
+        for i in 0..(MCJ1_MAX_NODES - 1) {
+            if i > 0 {
+                at_limit.push(',');
+            }
+            at_limit.push('0');
+        }
+        at_limit.push(']');
+        assert!(parse(&at_limit).is_ok());
+
+        assert_eq!(MCJ1_MAX_STRING_BYTES, 1_048_576);
+
+        // String at exact MCJ1_MAX_STRING_BYTES succeeds.
+        let mut exact_str = String::with_capacity(MCJ1_MAX_STRING_BYTES + 2);
+        exact_str.push('"');
+        for _ in 0..MCJ1_MAX_STRING_BYTES {
+            exact_str.push('a');
+        }
+        exact_str.push('"');
+        assert!(parse(&exact_str).is_ok());
+
+        // String exceeding MCJ1_MAX_STRING_BYTES is rejected.
+        let mut over_str = String::with_capacity(MCJ1_MAX_STRING_BYTES + 4);
+        over_str.push('"');
+        for _ in 0..=MCJ1_MAX_STRING_BYTES {
+            over_str.push('a');
+        }
+        over_str.push('"');
+        assert_eq!(
+            parse(&over_str),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes"
+            })
+        );
+
+        // Multi-byte UTF-8 character crossing MCJ1_MAX_STRING_BYTES by > 1 byte is rejected.
+        let mut over_multibyte = String::with_capacity(MCJ1_MAX_STRING_BYTES + 6);
+        over_multibyte.push('"');
+        for _ in 0..(MCJ1_MAX_STRING_BYTES - 1) {
+            over_multibyte.push('a');
+        }
+        over_multibyte.push('é');
+        over_multibyte.push('"');
+        assert_eq!(
+            parse(&over_multibyte),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes"
+            })
+        );
+
+        // Escaped character pushing total string bytes past MCJ1_MAX_STRING_BYTES is also rejected.
+        let mut over_escaped = String::with_capacity(MCJ1_MAX_STRING_BYTES + 6);
+        over_escaped.push('"');
+        for _ in 0..MCJ1_MAX_STRING_BYTES {
+            over_escaped.push('a');
+        }
+        over_escaped.push_str("\\n\"");
+        assert_eq!(
+            parse(&over_escaped),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes"
+            })
+        );
     }
 }

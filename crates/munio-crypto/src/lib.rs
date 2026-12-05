@@ -1,7 +1,9 @@
 //! Pure-Rust cryptographic digest primitives and domain-separated hash helpers for Munio.
 //!
-//! `munio-crypto` is `#![no_std]`, forbids `unsafe` code, and implements FIPS 180-4
-//! (SHA-256, SHA-512) and FIPS 202 (SHA3-512) without external C FFI dependencies.
+//! `munio-crypto` is `#![no_std]`, forbids `unsafe` code, and provides a provisional pure-Rust
+//! implementation of the SHA-256, SHA-512 (FIPS 180-4 algorithms), and SHA3-512 (FIPS 202
+//! algorithm) specifications without external C FFI dependencies. This provisional backend is
+//! **not CMVP-validated** and precedes formal cryptographic provider ratification under RFC-0002.
 //!
 //! # Example
 //!

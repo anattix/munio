@@ -8,12 +8,42 @@ use crate::KernelError;
 
 /// Outcome of a distinct-human quorum evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QuorumDecision {
     /// Distinct canonical approvers met or exceeded the required threshold.
     Met {
         /// Number of unique valid approvers counted.
         distinct_approvers: usize,
     },
+}
+
+/// Evaluate whether `approver_ids` contains at least `required` distinct ordered keys.
+///
+/// # Errors
+///
+/// Returns [`KernelError::InvalidQuorumThreshold`] if `required == 0`, or
+/// [`KernelError::QuorumNotMet`] if fewer than `required` distinct keys approved.
+pub fn evaluate_quorum_keys<K: Ord>(
+    required: usize,
+    approver_ids: &[K],
+) -> Result<QuorumDecision, KernelError> {
+    if required == 0 {
+        return Err(KernelError::InvalidQuorumThreshold);
+    }
+    let mut distinct: BTreeSet<&K> = BTreeSet::new();
+    for principal in approver_ids {
+        distinct.insert(principal);
+    }
+    if distinct.len() >= required {
+        Ok(QuorumDecision::Met {
+            distinct_approvers: distinct.len(),
+        })
+    } else {
+        Err(KernelError::QuorumNotMet {
+            required,
+            distinct: distinct.len(),
+        })
+    }
 }
 
 /// Evaluate whether `approver_ids` contains at least `required` distinct canonical principals.
@@ -31,23 +61,7 @@ pub fn evaluate_quorum(
     required: usize,
     approver_ids: &[PrincipalId],
 ) -> Result<QuorumDecision, KernelError> {
-    if required == 0 {
-        return Err(KernelError::InvalidQuorumThreshold);
-    }
-    let mut distinct: BTreeSet<&PrincipalId> = BTreeSet::new();
-    for principal in approver_ids {
-        distinct.insert(principal);
-    }
-    if distinct.len() >= required {
-        Ok(QuorumDecision::Met {
-            distinct_approvers: distinct.len(),
-        })
-    } else {
-        Err(KernelError::QuorumNotMet {
-            required,
-            distinct: distinct.len(),
-        })
-    }
+    evaluate_quorum_keys(required, approver_ids)
 }
 
 #[cfg(kani)]
@@ -55,26 +69,25 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(cadical)]
     fn quorum_rejects_zero_threshold_and_bounds_distinct_count() {
         let required: usize = kani::any();
         kani::assume(required <= 4);
-        let a_choice: bool = kani::any();
-        let b_choice: bool = kani::any();
-        let p0 = match PrincipalId::parse(if a_choice { "alice" } else { "bob" }) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        let p1 = match PrincipalId::parse(if b_choice { "alice" } else { "bob" }) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        let approvers = [p0, p1];
-        let res = evaluate_quorum(required, &approvers);
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+        let approvers = [a, b];
+        let res = evaluate_quorum_keys(required, &approvers);
         if required == 0 {
             assert_eq!(res, Err(KernelError::InvalidQuorumThreshold));
         } else if let Ok(QuorumDecision::Met { distinct_approvers }) = res {
             assert!(distinct_approvers >= required);
             assert!(distinct_approvers <= approvers.len());
+            if a == b {
+                assert_eq!(distinct_approvers, 1);
+            } else {
+                assert_eq!(distinct_approvers, 2);
+            }
         } else if let Err(KernelError::QuorumNotMet {
             required: r,
             distinct,

@@ -11,6 +11,7 @@ pub const DOMAIN_CAS_OBJECT_SHA256: &[u8] = b"munio:cas:object:sha256:v1\0";
 
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DigestParseError {
     /// Hex string length did not match `2 * N`.
     InvalidLength {
@@ -42,6 +43,8 @@ impl fmt::Display for DigestParseError {
     }
 }
 
+impl core::error::Error for DigestParseError {}
+
 fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -72,7 +75,7 @@ fn decode_lower_hex<const N: usize>(hex: &str) -> Result<[u8; N], DigestParseErr
     for (idx, slot) in out.iter_mut().enumerate() {
         let hi = decode_nibble(raw[idx * 2], idx * 2)?;
         let lo = decode_nibble(raw[idx * 2 + 1], idx * 2 + 1)?;
-        *slot = (hi << 4) | lo;
+        *slot = hi * 16 + lo;
     }
     Ok(out)
 }

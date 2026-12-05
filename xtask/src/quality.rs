@@ -101,7 +101,50 @@ pub(crate) fn run_ci(
                 &["test", "--workspace", "--doc", "--locked"],
             )?;
             run_step(repo_root, &cargo, &["deny", "--all-features", "check"])?;
-            run_step(repo_root, &cargo, &["vet"])?;
+            run_step(repo_root, &cargo, &["vet", "--locked"])?;
+            run_step(
+                repo_root,
+                &cargo,
+                &[
+                    "llvm-cov",
+                    "--package",
+                    "munio-contracts",
+                    "--package",
+                    "munio-kernel",
+                    "--package",
+                    "munio-crypto",
+                    "--locked",
+                    "--fail-under-lines",
+                    "95",
+                ],
+            )?;
+            run_step(
+                repo_root,
+                &cargo,
+                &[
+                    "mutants",
+                    "--no-times",
+                    "--timeout",
+                    "60",
+                    "-f",
+                    "crates/munio-contracts/src/ids.rs",
+                    "-f",
+                    "crates/munio-contracts/src/mcj1.rs",
+                    "-f",
+                    "crates/munio-contracts/src/plan.rs",
+                    "-f",
+                    "crates/munio-contracts/src/digest.rs",
+                    "-f",
+                    "crates/munio-crypto/src/digest.rs",
+                    "-f",
+                    "crates/munio-kernel/src/planner.rs",
+                    "-f",
+                    "crates/munio-kernel/src/quorum.rs",
+                    "-f",
+                    "crates/munio-kernel/src/trust.rs",
+                ],
+            )?;
+            run_step(repo_root, &cargo, &["kani", "--workspace"])?;
             Ok(())
         }
         other => Err(format!("unknown-ci-tier: {other}")),

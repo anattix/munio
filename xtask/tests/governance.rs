@@ -319,3 +319,81 @@ fn intentionally_invalid_rust_fixtures_are_rejected_by_lints() -> Result<(), Str
     let _ = fs::remove_dir_all(&out_dir);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = repo_root()?;
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("clock: {e}"))?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("munio-xtask-ci-{}-{uniq}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+
+    let log_path = dir.join("cargo-invocations.log");
+    let fake_cargo = dir.join("fake-cargo.sh");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nexit 0\n",
+        log_path.display()
+    );
+    fs::write(&fake_cargo, script).map_err(|e| format!("write fake-cargo: {e}"))?;
+    fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod fake-cargo: {e}"))?;
+
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    let root_str = root
+        .to_str()
+        .ok_or_else(|| "non-utf8-repo-root".to_owned())?;
+
+    // Full tier succeeds when every required tool succeeds and logs every declared gate.
+    let ok_out = Command::new(xtask_bin)
+        .args(["ci", "--tier", "full", "--root", root_str])
+        .env("CARGO", &fake_cargo)
+        .output()
+        .map_err(|e| format!("spawn xtask ci full: {e}"))?;
+    if !ok_out.status.success() {
+        return Err(format!(
+            "xtask ci full unexpectedly failed: {}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        ));
+    }
+    let logged = fs::read_to_string(&log_path).map_err(|e| format!("read log: {e}"))?;
+    for expected in [
+        "fmt --all -- --check",
+        "clippy --workspace --all-targets --locked -- -D warnings",
+        "nextest run --workspace --locked --profile ci",
+        "test --workspace --doc --locked",
+        "deny --all-features check",
+        "vet --locked",
+        "llvm-cov --package munio-contracts --package munio-kernel --package munio-crypto --locked --fail-under-lines 95",
+        "mutants --no-times --timeout 60",
+        "kani --workspace",
+    ] {
+        if !logged.contains(expected) {
+            return Err(format!(
+                "missing expected gate `{expected}` in log:\n{logged}"
+            ));
+        }
+    }
+
+    // Fail-closed propagation: failure in deny, vet, llvm-cov, mutants, or kani must fail xtask.
+    for failing_subcmd in ["deny", "vet", "llvm-cov", "mutants", "kani"] {
+        let fail_out = Command::new(xtask_bin)
+            .args(["ci", "--tier", "full", "--root", root_str])
+            .env("CARGO", &fake_cargo)
+            .env("FAIL_ON_SUBCOMMAND", failing_subcmd)
+            .output()
+            .map_err(|e| format!("spawn xtask ci full ({failing_subcmd}): {e}"))?;
+        if fail_out.status.success() {
+            return Err(format!(
+                "xtask ci full did not fail closed when `{failing_subcmd}` returned non-zero"
+            ));
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

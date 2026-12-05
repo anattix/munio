@@ -3,7 +3,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::hint::black_box;
 use core::marker::PhantomData;
+use core::sync::atomic::{Ordering, compiler_fence};
 
 /// Maximum byte length for a canonical [`PrincipalId`].
 pub const MAX_PRINCIPAL_ID_LEN: usize = 128;
@@ -17,6 +19,7 @@ pub struct TenantId(String);
 
 /// Error returned when parsing a [`TenantId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TenantIdError {
     /// Input did not match the canonical 36-character lowercase UUID format.
     InvalidFormat,
@@ -27,6 +30,8 @@ impl fmt::Display for TenantIdError {
         f.write_str("tenant id must be a canonical lowercase UUID (8-4-4-4-12)")
     }
 }
+
+impl core::error::Error for TenantIdError {}
 
 impl TenantId {
     /// Parse a canonical lowercase UUID tenant identifier.
@@ -74,6 +79,7 @@ pub struct PrincipalId(String);
 
 /// Error returned when parsing a [`PrincipalId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PrincipalIdError {
     /// Input was empty, exceeded [`MAX_PRINCIPAL_ID_LEN`], or contained non-canonical characters.
     InvalidFormat,
@@ -84,6 +90,8 @@ impl fmt::Display for PrincipalIdError {
         f.write_str("principal id must be 1..=128 canonical lowercase ASCII bytes ([a-z0-9._:@/-])")
     }
 }
+
+impl core::error::Error for PrincipalIdError {}
 
 impl PrincipalId {
     /// Parse a canonical lowercase ASCII principal identifier without trimming or case folding.
@@ -159,9 +167,10 @@ pub fn format_escaped_bounded(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Logical transaction-scoped context binding operations (storage adapters supply backend SQL).
+/// Logical transaction-scoped context binding operations (storage adapters supply backend statements).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContextGucStatement {
+#[non_exhaustive]
+pub enum TenantContextBinding {
     /// Bind the active tenant identifier for the current transaction.
     SetTenantId,
     /// Bind the active principal identifier for the current transaction.
@@ -170,6 +179,7 @@ pub enum ContextGucStatement {
 
 /// Stable Munio CLI exit-code registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 #[repr(u8)]
 pub enum MunioExitCode {
     /// Operation completed successfully.
@@ -202,6 +212,7 @@ impl MunioExitCode {
 
 /// Payload sensitivity classification for protection carriers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PayloadClass {
     /// Non-sensitive operational metadata.
     PublicMetadata,
@@ -213,17 +224,60 @@ pub enum PayloadClass {
     EvidenceWithPii,
 }
 
-/// Explicit cleartext value carrier whose [`fmt::Debug`] output is always redacted.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Clear<T>(T);
+/// Best-effort safe zeroization contract for cleartext buffers held inside [`Clear`].
+pub trait ClearZeroize {
+    /// Overwrite sensitive bytes in place before deallocation.
+    fn zeroize_clear(&mut self);
+}
 
-impl<T> fmt::Debug for Clear<T> {
+impl ClearZeroize for Vec<u8> {
+    fn zeroize_clear(&mut self) {
+        for byte in self.iter_mut() {
+            *byte = 0;
+        }
+        black_box(self.as_mut_slice());
+        compiler_fence(Ordering::SeqCst);
+        self.clear();
+    }
+}
+
+impl ClearZeroize for String {
+    fn zeroize_clear(&mut self) {
+        let mut bytes = core::mem::take(self).into_bytes();
+        bytes.zeroize_clear();
+    }
+}
+
+impl<const N: usize> ClearZeroize for [u8; N] {
+    fn zeroize_clear(&mut self) {
+        for byte in self.iter_mut() {
+            *byte = 0;
+        }
+        black_box(self.as_mut_slice());
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Explicit cleartext value carrier whose [`fmt::Debug`] output is always redacted and whose
+/// underlying storage is zeroized on drop.
+///
+/// Intentionally does not implement `Clone`, `PartialEq`, or `Eq` to prevent accidental secret
+/// duplication or variable-time comparisons; use [`Clear::ct_eq`] for byte-bearing values.
+pub struct Clear<T: ClearZeroize>(T);
+
+impl<T: ClearZeroize> Drop for Clear<T> {
+    fn drop(&mut self) {
+        self.0.zeroize_clear();
+    }
+}
+
+impl<T: ClearZeroize> fmt::Debug for Clear<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Clear(<redacted>)")
     }
 }
 
-impl<T> Clear<T> {
+impl<T: ClearZeroize> Clear<T> {
     /// Wrap a cleartext value.
     #[must_use]
     pub const fn new(value: T) -> Self {
@@ -235,11 +289,22 @@ impl<T> Clear<T> {
     pub const fn as_inner(&self) -> &T {
         &self.0
     }
+}
 
-    /// Consume the carrier and return the inner value.
+impl<T: ClearZeroize + AsRef<[u8]>> Clear<T> {
+    /// Compare two cleartext byte buffers in constant time over equal-length inputs.
     #[must_use]
-    pub fn into_inner(self) -> T {
-        self.0
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        let a = self.0.as_ref();
+        let b = other.0.as_ref();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        black_box(diff) == 0
     }
 }
 
@@ -320,6 +385,35 @@ impl<C: PayloadClassification> Sealed<C> {
             class: C::CLASS,
             ciphertext,
             _marker: PhantomData,
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::solver(cadical)]
+    fn principal_id_parse_admits_only_canonical_ascii() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        if let Ok(s) = core::str::from_utf8(slice) {
+            if let Ok(parsed) = PrincipalId::parse(s) {
+                let bytes = parsed.as_str().as_bytes();
+                assert!(!bytes.is_empty());
+                assert!(bytes.len() <= MAX_PRINCIPAL_ID_LEN);
+                for &b in bytes {
+                    assert!(
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'.' | b'_' | b'-' | b'@' | b':' | b'/')
+                    );
+                }
+            }
         }
     }
 }
@@ -421,6 +515,7 @@ mod tests {
         assert!(!is_canonical_identifier("pkg:curl\u{200b}"));
 
         assert_eq!(format_escaped_bounded("a b", 16), "a b");
+        assert_eq!(format_escaped_bounded("a\"b\\c'", 16), "a\"b\\c'");
         let sanitized = format_escaped_bounded("ok\x1b[31m\r\n", 16);
         assert!(!sanitized.contains('\x1b'));
         assert!(!sanitized.contains('\r'));
@@ -432,10 +527,10 @@ mod tests {
     }
 
     #[test]
-    fn context_guc_exit_codes_and_protection_carriers_hold_invariants() {
+    fn tenant_context_exit_codes_and_protection_carriers_hold_invariants() {
         assert_ne!(
-            ContextGucStatement::SetTenantId,
-            ContextGucStatement::SetPrincipalId
+            TenantContextBinding::SetTenantId,
+            TenantContextBinding::SetPrincipalId
         );
         assert_eq!(MunioExitCode::Ok.code(), 0);
         assert_eq!(MunioExitCode::GeneralError.code(), 1);
@@ -447,10 +542,44 @@ mod tests {
         assert_eq!(MunioExitCode::PolicyRefused.code(), 7);
         assert_eq!(MunioExitCode::CryptoProfileUnavailable.code(), 8);
 
-        let secret = Clear::new("super-secret-token");
+        let secret = Clear::new(String::from("super-secret-token"));
+        let same = Clear::new(String::from("super-secret-token"));
+        let diff = Clear::new(String::from("super-secret-tokem"));
+        let short = Clear::new(String::from("short"));
         assert_eq!(format!("{secret:?}"), "Clear(<redacted>)");
-        assert_eq!(*secret.as_inner(), "super-secret-token");
-        assert_eq!(secret.into_inner(), "super-secret-token");
+        assert_eq!(secret.as_inner(), "super-secret-token");
+        assert!(secret.ct_eq(&same));
+        assert!(!secret.ct_eq(&diff));
+        assert!(!secret.ct_eq(&short));
+
+        let mut vec_buf = alloc::vec![0xAAu8, 0xBBu8, 0xCCu8];
+        vec_buf.zeroize_clear();
+        assert!(vec_buf.is_empty());
+
+        let mut arr_buf = [0x11u8, 0x22u8, 0x33u8];
+        arr_buf.zeroize_clear();
+        assert_eq!(arr_buf, [0, 0, 0]);
+
+        let mut str_buf = String::from("secret");
+        str_buf.zeroize_clear();
+        assert!(str_buf.is_empty());
+
+        struct TrackZeroize<'a>(&'a core::cell::Cell<bool>);
+        impl ClearZeroize for TrackZeroize<'_> {
+            fn zeroize_clear(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let zeroized = core::cell::Cell::new(false);
+        {
+            let tracked = Clear::new(TrackZeroize(&zeroized));
+            assert!(!tracked.as_inner().0.get());
+        }
+        assert!(zeroized.get());
+
+        let clear_arr = Clear::new([1u8, 2, 3]);
+        assert_eq!(clear_arr.as_inner(), &[1, 2, 3]);
+        drop(clear_arr);
 
         let sealed = Sealed::<SecretMaterialMarker>::from_verified_test_bytes(alloc::vec![1, 2, 3]);
         assert_eq!(sealed.class(), PayloadClass::SecretMaterial);
@@ -458,5 +587,10 @@ mod tests {
         assert_eq!(PublicMetadataMarker::CLASS, PayloadClass::PublicMetadata);
         assert_eq!(BundleAtRestMarker::CLASS, PayloadClass::BundleAtRest);
         assert_eq!(EvidenceWithPiiMarker::CLASS, PayloadClass::EvidenceWithPii);
+
+        let err: &dyn core::error::Error = &TenantIdError::InvalidFormat;
+        assert!(err.source().is_none());
+        let perr: &dyn core::error::Error = &PrincipalIdError::InvalidFormat;
+        assert!(perr.source().is_none());
     }
 }

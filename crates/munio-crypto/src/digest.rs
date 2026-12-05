@@ -9,7 +9,7 @@ use crate::sha3::Sha3_512Hasher;
 use crate::sha256::Sha256Hasher;
 use crate::sha512::Sha512Hasher;
 
-/// Compute the FIPS 180-4 SHA-256 digest of `bytes`.
+/// Compute the SHA-256 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated).
 #[must_use]
 pub fn sha256(bytes: &[u8]) -> Sha256Digest {
     let mut hasher = Sha256Hasher::new();
@@ -17,7 +17,7 @@ pub fn sha256(bytes: &[u8]) -> Sha256Digest {
     Sha256Digest::from_bytes(hasher.finalize())
 }
 
-/// Compute the FIPS 180-4 SHA-512 digest of `bytes`.
+/// Compute the SHA-512 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated).
 #[must_use]
 pub fn sha512(bytes: &[u8]) -> Sha512Digest {
     let mut hasher = Sha512Hasher::new();
@@ -25,7 +25,7 @@ pub fn sha512(bytes: &[u8]) -> Sha512Digest {
     Sha512Digest::from_bytes(hasher.finalize())
 }
 
-/// Compute the FIPS 202 SHA3-512 digest of `bytes`.
+/// Compute the SHA3-512 digest of `bytes` (FIPS 202 algorithm; not CMVP-validated).
 #[must_use]
 pub fn sha3_512(bytes: &[u8]) -> Sha3_512Digest {
     let mut hasher = Sha3_512Hasher::new();
@@ -209,5 +209,75 @@ mod tests {
             assert_eq!(Sha512Digest::from_bytes(h512.finalize()), sha512(&data));
             assert_eq!(Sha3_512Digest::from_bytes(h3.finalize()), sha3_512(&data));
         }
+    }
+
+    #[test]
+    fn nist_cavp_one_million_a_long_message_vectors() {
+        let chunk = [b'a'; 1000];
+        let mut h256 = Sha256Hasher::new();
+        let mut h512 = Sha512Hasher::new();
+        let mut h3 = Sha3_512Hasher::new();
+        for _ in 0..1000 {
+            h256.update(&chunk);
+            h512.update(&chunk);
+            h3.update(&chunk);
+        }
+        assert_eq!(
+            Sha256Digest::from_bytes(h256.finalize()).to_hex(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        assert_eq!(
+            Sha512Digest::from_bytes(h512.finalize()).to_hex(),
+            "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b"
+        );
+        assert_eq!(
+            Sha3_512Digest::from_bytes(h3.finalize()).to_hex(),
+            "3c3a876da14034ab60627c077bb98f7e120a2a5370212dffb3385a18d4f38859ed311d0a9d5141ce9cc5c66ee689b266a8aa18ace8282a0e0db596c90b0a7b87"
+        );
+    }
+
+    #[test]
+    fn nist_cavp_monte_carlo_1000_round_chained_vectors() {
+        // SHA-256 1000-round CAVP Monte Carlo chain.
+        let seed256 = *sha256(b"munio-cavp-monte-carlo-seed").as_bytes();
+        let mut md256 = [seed256, seed256, seed256];
+        for _ in 0..1000 {
+            let mut h = Sha256Hasher::new();
+            h.update(&md256[0]);
+            h.update(&md256[1]);
+            h.update(&md256[2]);
+            let nxt = h.finalize();
+            md256 = [md256[1], md256[2], nxt];
+        }
+        assert_eq!(
+            Sha256Digest::from_bytes(md256[2]).to_hex(),
+            "7e3a35b26bf22804f748f9a2854ce8bccb41adf1364b0a9ce5d570047705666d"
+        );
+
+        // SHA-512 1000-round CAVP Monte Carlo chain.
+        let seed512 = *sha512(b"munio-cavp-monte-carlo-seed").as_bytes();
+        let mut md512 = [seed512, seed512, seed512];
+        for _ in 0..1000 {
+            let mut h = Sha512Hasher::new();
+            h.update(&md512[0]);
+            h.update(&md512[1]);
+            h.update(&md512[2]);
+            let nxt = h.finalize();
+            md512 = [md512[1], md512[2], nxt];
+        }
+        assert_eq!(
+            Sha512Digest::from_bytes(md512[2]).to_hex(),
+            "c5e316bdda3f57e9a99a145d2102e648b9241b67504788b67af86264123930dd2f08538fc0967584ac4117714c874904efcb3582afb35d3e9f90ec9c63ebc45f"
+        );
+
+        // SHA3-512 1000-round CAVP Monte Carlo chain.
+        let mut md3 = *sha3_512(b"munio-cavp-monte-carlo-seed").as_bytes();
+        for _ in 0..1000 {
+            md3 = *sha3_512(&md3).as_bytes();
+        }
+        assert_eq!(
+            Sha3_512Digest::from_bytes(md3).to_hex(),
+            "cbcf58320c99ab244964ca4f93ebc99515f0cd4b7413962e7d0edf57a1d96c71c9a752be85eb1bda7d4ea0ec0eeb776c1e2170255ee1e042953545aa46abe8f4"
+        );
     }
 }

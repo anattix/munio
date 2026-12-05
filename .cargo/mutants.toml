@@ -1,0 +1,3 @@
+# Exclude Kani formal verification harnesses from cargo-mutants; they are compiled
+# exclusively under `cfg(kani)` and verified by `cargo kani --workspace`.
+exclude_re = ["kani_proofs::"]

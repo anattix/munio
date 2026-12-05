@@ -37,3 +37,21 @@ jobs:
         run: |
           cargo xtask policy-check
           cargo xtask hygiene
+
+  supply-chain:
+    name: Supply-Chain Gates (Advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned cargo-deny and cargo-vet
+        run: |
+          cargo install --locked cargo-deny@0.22.2
+          cargo install --locked cargo-vet@0.10.3
+      - name: Cargo deny check
+        run: cargo deny --all-features check
+      - name: Cargo vet check
+        run: cargo vet --locked

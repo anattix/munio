@@ -239,3 +239,223 @@ fn gated_command_module_dispatch_and_usage_errors_work() {
     let (code, _out, _err) = invoke(&[], b"", &modules);
     assert_eq!(code, MunioExitCode::UsageError);
 }
+
+struct NamedModule(&'static str);
+
+impl GatedCommandModule for NamedModule {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn summary(&self) -> &'static str {
+        "Test module"
+    }
+
+    fn execute(&self, _args: &[String], _io: &mut CliIo<'_>) -> MunioExitCode {
+        MunioExitCode::Ok
+    }
+}
+
+#[test]
+fn module_registry_rejects_builtin_collisions_duplicates_and_invalid_names() {
+    let builtin_conflict = NamedModule("version");
+    let (code, _out, err) = invoke(&["version"], b"", &[&builtin_conflict]);
+    assert_eq!(code, MunioExitCode::GeneralError);
+    assert!(err.contains("collides with a built-in"));
+
+    let dup_a = NamedModule("alpha");
+    let dup_b = NamedModule("alpha");
+    let (code, _out, err) = invoke(&["alpha"], b"", &[&dup_a, &dup_b]);
+    assert_eq!(code, MunioExitCode::GeneralError);
+    assert!(err.contains("duplicate gated module"));
+
+    let bad_name = NamedModule("Bad Name");
+    let (code, _out, err) = invoke(&["version"], b"", &[&bad_name]);
+    assert_eq!(code, MunioExitCode::GeneralError);
+    assert!(err.contains("invalid gated module"));
+}
+
+#[test]
+fn regular_file_oversize_file_and_equals_flag_forms_behave_deterministically()
+-> Result<(), Box<dyn std::error::Error>> {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("munio-cli-test-{}-{uniq}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+
+    let plan_path = dir.join("plan.json");
+    let plan = br#"{
+        "schema_version": 1,
+        "tenant_id": "0193a8b2-7c4d-7e01-8a9b-0123456789ab",
+        "plan_id": "plan-file-001",
+        "actions": [
+            {"action_id": "a", "target": "pkg:a", "kind": "observe", "priority": 1}
+        ]
+    }"#;
+    std::fs::write(&plan_path, plan)?;
+    let path_str = plan_path.to_string_lossy().into_owned();
+
+    let (code, out, err) = invoke(&["self", "plan", "inspect", &path_str], b"", &[]);
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    let JsonValue::Object(map) = parse(out.trim())? else {
+        return Err("expected JSON object".into());
+    };
+    let Some(JsonValue::String(expected_sha512)) = map.get("plan_canonical_sha512") else {
+        return Err("missing plan_canonical_sha512".into());
+    };
+
+    // Validate regular file with `--expected-sha512=<hex>` equals form.
+    let eq_flag = format!("--expected-sha512={expected_sha512}");
+    let (code, out, err) = invoke(&["self", "plan", "validate", &path_str, &eq_flag], b"", &[]);
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains(r#""status":"valid""#));
+
+    // Duplicate via equals form.
+    let (code, _out, err) = invoke(
+        &["self", "plan", "validate", &path_str, &eq_flag, &eq_flag],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::UsageError);
+    assert!(err.contains("duplicate"));
+
+    // Oversize regular file (> 16 MiB) rejected before reading into memory.
+    let big_path = dir.join("oversize.json");
+    let big_file = std::fs::File::create(&big_path)?;
+    big_file.set_len(MAX_PLAN_INPUT_BYTES + 1)?;
+    drop(big_file);
+    let big_str = big_path.to_string_lossy().into_owned();
+    let (code, _out, err) = invoke(&["self", "plan", "validate", &big_str], b"", &[]);
+    assert_eq!(code, MunioExitCode::ValidationError);
+    assert!(err.contains("exceeds maximum size"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn version_and_self_plan_usage_errors_are_covered() {
+    let (code, out, err) = invoke(&["version", "--output=text"], b"", &[]);
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.starts_with("munio "));
+
+    let (code, out, err) = invoke(&["version", "--output=json"], b"", &[]);
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains(r#""name":"munio""#));
+
+    for bad_args in [
+        &["version", "--output"][..],
+        &["version", "--output", "yaml"][..],
+        &["version", "--output=yaml"][..],
+        &["version", "--bogus"][..],
+        &["self"][..],
+        &["self", "bogus"][..],
+        &["self", "plan"][..],
+        &["self", "plan", "bogus"][..],
+        &["self", "plan", "inspect"][..],
+        &["self", "plan", "inspect", "-", "extra"][..],
+        &["self", "plan", "validate"][..],
+        &["self", "plan", "validate", "--expected-sha512"][..],
+        &["self", "plan", "validate", "--bogus", "-"][..],
+        &["self", "plan", "validate", "-", "extra"][..],
+        &["self", "plan", "validate", "--expected-sha512=bad", "-"][..],
+    ] {
+        let (code, _out, err) = invoke(bad_args, b"", &[]);
+        assert_eq!(
+            code,
+            MunioExitCode::UsageError,
+            "args={bad_args:?} stderr={err}"
+        );
+        assert!(err.contains("error:"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_input_is_rejected_immediately_without_blocking() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("munio-fifo-test-{}-{uniq}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let fifo_path = dir.join("plan.fifo");
+    let status = Command::new("mkfifo").arg(&fifo_path).status()?;
+    assert!(status.success(), "mkfifo failed");
+
+    let fifo_str = fifo_path.to_string_lossy().into_owned();
+    let started = Instant::now();
+    let (code, _out, err) = invoke(&["self", "plan", "validate", &fifo_str], b"", &[]);
+    let elapsed = started.elapsed();
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "FIFO rejection took too long: {elapsed:?}"
+    );
+    assert_eq!(code, MunioExitCode::ValidationError);
+    assert!(err.contains("regular file"), "stderr: {err}");
+    Ok(())
+}
+
+struct FailingIo;
+
+impl std::io::Read for FailingIo {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("injected read failure"))
+    }
+}
+
+impl std::io::Write for FailingIo {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("injected write failure"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected flush failure"))
+    }
+}
+
+#[test]
+fn io_write_and_read_failures_return_general_error() {
+    let mut stdin = FailingIo;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut io = CliIo {
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+    };
+    let args: Vec<String> = ["self", "plan", "inspect", "-"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        run_with_args(&args, &[], &mut io),
+        MunioExitCode::GeneralError
+    );
+
+    for cmd in [
+        &["help"][..],
+        &["version"][..],
+        &["version", "--output=json"][..],
+    ] {
+        let mut ok_in = Cursor::new(b"".as_slice());
+        let mut bad_out = FailingIo;
+        let mut err_buf = Vec::new();
+        let mut io = CliIo {
+            stdin: &mut ok_in,
+            stdout: &mut bad_out,
+            stderr: &mut err_buf,
+        };
+        let owned: Vec<String> = cmd.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            run_with_args(&owned, &[], &mut io),
+            MunioExitCode::GeneralError,
+            "cmd={cmd:?}"
+        );
+    }
+}

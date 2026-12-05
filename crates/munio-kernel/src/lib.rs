@@ -36,6 +36,7 @@ use munio_contracts::plan::PlanCodecError;
 
 /// Deterministic error returned by `munio-kernel` decision functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KernelError {
     /// Input bytes were not valid UTF-8.
     InvalidUtf8,
@@ -68,6 +69,10 @@ pub enum KernelError {
         /// Rejected candidate epoch.
         candidate: u64,
     },
+    /// Candidate checkpoint at the anchor's epoch does not match the anchor's committed digest.
+    AnchorDigestMismatch,
+    /// Checkpoint tenant identifier does not match the local floor or freshness anchor tenant.
+    TenantMismatch,
     /// Trust-floor epoch reached the reserved `u64::MAX` sentinel and cannot be admitted.
     EpochExhausted,
     /// Quorum threshold must be at least 1.
@@ -107,6 +112,12 @@ impl fmt::Display for KernelError {
                 f,
                 "kernel: candidate epoch {candidate} lags behind freshness anchor {anchor}"
             ),
+            Self::AnchorDigestMismatch => f.write_str(
+                "kernel: candidate checkpoint digest does not match freshness anchor at equal epoch",
+            ),
+            Self::TenantMismatch => {
+                f.write_str("kernel: checkpoint tenant_id does not match current floor or anchor")
+            }
             Self::EpochExhausted => {
                 f.write_str("kernel: trust-floor epoch u64::MAX sentinel is reserved and refused")
             }
@@ -119,6 +130,27 @@ impl fmt::Display for KernelError {
                     "kernel: quorum not met ({distinct}/{required} distinct approvers)"
                 )
             }
+        }
+    }
+}
+
+impl core::error::Error for KernelError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::PlanCodec(err) => Some(err),
+            Self::Mcj1(err) => Some(err),
+            Self::InvalidUtf8
+            | Self::UnsupportedSchemaVersion { .. }
+            | Self::EmptyActionList
+            | Self::DuplicateActionId(_)
+            | Self::ConflictingConvergeTarget(_)
+            | Self::TrustFloorDowngrade { .. }
+            | Self::AnchorEpochAhead { .. }
+            | Self::AnchorDigestMismatch
+            | Self::TenantMismatch
+            | Self::EpochExhausted
+            | Self::InvalidQuorumThreshold
+            | Self::QuorumNotMet { .. } => None,
         }
     }
 }
@@ -147,6 +179,8 @@ mod tests {
                 anchor: 7,
                 candidate: 6,
             },
+            KernelError::AnchorDigestMismatch,
+            KernelError::TenantMismatch,
             KernelError::EpochExhausted,
             KernelError::InvalidQuorumThreshold,
             KernelError::QuorumNotMet {
@@ -159,6 +193,8 @@ mod tests {
             assert!(rendered.starts_with("kernel:"));
             assert!(!rendered.contains('\x1b'));
             assert!(!rendered.contains('\r'));
+            let has_source = matches!(err, KernelError::PlanCodec(_) | KernelError::Mcj1(_));
+            assert_eq!(core::error::Error::source(&err).is_some(), has_source);
         }
     }
 }

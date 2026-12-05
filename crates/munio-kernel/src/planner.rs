@@ -20,7 +20,7 @@ use crate::KernelError;
 ///
 /// Returns [`KernelError`] if schema version, field invariants, action invariants,
 /// or MCJ-1 bounds fail.
-pub fn compile_plan(snapshot: &PlanSnapshot) -> Result<CompiledPlan, KernelError> {
+pub fn compile_plan(mut snapshot: PlanSnapshot) -> Result<CompiledPlan, KernelError> {
     if snapshot.schema_version != PLAN_SCHEMA_VERSION {
         return Err(KernelError::UnsupportedSchemaVersion {
             found: snapshot.schema_version,
@@ -35,44 +35,47 @@ pub fn compile_plan(snapshot: &PlanSnapshot) -> Result<CompiledPlan, KernelError
         return Err(KernelError::EmptyActionList);
     }
 
-    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
-    let mut converge_targets: BTreeSet<&str> = BTreeSet::new();
-    for action in &snapshot.actions {
-        if !is_canonical_identifier(&action.action_id) {
-            return Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
-                "action_id",
-            )));
-        }
-        if !is_canonical_identifier(&action.target) {
-            return Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
-                "target",
-            )));
-        }
-        if !seen_ids.insert(action.action_id.as_str()) {
-            return Err(KernelError::DuplicateActionId(action.action_id.clone()));
-        }
-        if action.kind == ActionKind::Converge && !converge_targets.insert(action.target.as_str()) {
-            return Err(KernelError::ConflictingConvergeTarget(
-                action.target.clone(),
-            ));
+    {
+        let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut converge_targets: BTreeSet<&str> = BTreeSet::new();
+        for action in &snapshot.actions {
+            if !is_canonical_identifier(&action.action_id) {
+                return Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
+                    "action_id",
+                )));
+            }
+            if !is_canonical_identifier(&action.target) {
+                return Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
+                    "target",
+                )));
+            }
+            if !seen_ids.insert(action.action_id.as_str()) {
+                return Err(KernelError::DuplicateActionId(action.action_id.clone()));
+            }
+            if action.kind == ActionKind::Converge
+                && !converge_targets.insert(action.target.as_str())
+            {
+                return Err(KernelError::ConflictingConvergeTarget(
+                    action.target.clone(),
+                ));
+            }
         }
     }
 
-    let mut normalized = snapshot.clone();
-    normalized.actions.sort_by(|a, b| {
+    snapshot.actions.sort_by(|a, b| {
         a.priority
             .cmp(&b.priority)
             .then_with(|| a.action_id.cmp(&b.action_id))
     });
 
-    let canonical_str = normalized
+    let canonical_str = snapshot
         .to_json_value()
         .map_err(KernelError::PlanCodec)?
         .to_canonical_string()
         .map_err(KernelError::Mcj1)?;
 
     Ok(CompiledPlan {
-        snapshot: normalized,
+        snapshot,
         canonical_bytes: String::into_bytes(canonical_str),
     })
 }
@@ -85,7 +88,7 @@ pub fn compile_plan(snapshot: &PlanSnapshot) -> Result<CompiledPlan, KernelError
 pub fn validate_plan_bytes(raw: &[u8]) -> Result<CompiledPlan, KernelError> {
     let text = core::str::from_utf8(raw).map_err(|_| KernelError::InvalidUtf8)?;
     let snapshot = PlanSnapshot::from_json_str(text).map_err(KernelError::PlanCodec)?;
-    compile_plan(&snapshot)
+    compile_plan(snapshot)
 }
 
 #[cfg(test)]
@@ -202,7 +205,7 @@ mod tests {
             extra_fields: BTreeMap::new(),
         };
         assert_eq!(
-            compile_plan(&blank_plan_id),
+            compile_plan(blank_plan_id),
             Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
                 "plan_id"
             )))
@@ -219,7 +222,7 @@ mod tests {
             extra_fields: BTreeMap::new(),
         };
         assert_eq!(
-            compile_plan(&non_canonical_action_id),
+            compile_plan(non_canonical_action_id),
             Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
                 "action_id"
             )))
@@ -236,7 +239,7 @@ mod tests {
             extra_fields: BTreeMap::new(),
         };
         assert_eq!(
-            compile_plan(&non_canonical_target),
+            compile_plan(non_canonical_target),
             Err(KernelError::PlanCodec(PlanCodecError::InvalidField(
                 "target"
             )))
@@ -255,7 +258,7 @@ mod tests {
             extra_fields: reserved_extra,
         };
         assert_eq!(
-            compile_plan(&reserved_plan),
+            compile_plan(reserved_plan),
             Err(KernelError::PlanCodec(PlanCodecError::ReservedExtraField(
                 "tenant_id"
             )))
@@ -268,7 +271,7 @@ mod tests {
             actions: alloc::vec![valid_action],
             extra_fields: BTreeMap::new(),
         };
-        let compiled = compile_plan(&valid_snapshot);
+        let compiled = compile_plan(valid_snapshot);
         assert!(compiled.is_ok());
         if let Ok(plan) = compiled {
             assert_eq!(validate_plan_bytes(&plan.canonical_bytes), Ok(plan));

@@ -6,12 +6,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::fs::File;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::path::Path;
 
 use munio_contracts::digest::Sha512Digest;
-use munio_contracts::ids::{MunioExitCode, format_escaped_bounded};
+use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
 use munio_crypto::digest::{digest_cas_object, digest_plan_canonical};
@@ -67,6 +68,29 @@ pub fn run(modules: &[&dyn GatedCommandModule]) -> MunioExitCode {
     run_with_args(&args, modules, &mut streams)
 }
 
+/// Built-in top-level command names reserved by the CLI core.
+const BUILTIN_COMMANDS: [&str; 5] = ["-h", "--help", "help", "version", "self"];
+
+fn validate_module_registry(modules: &[&dyn GatedCommandModule]) -> Result<(), String> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for module in modules {
+        let name = module.name();
+        if !is_canonical_identifier(name) {
+            let safe = format_escaped_bounded(name, 64);
+            return Err(format!("invalid gated module command name `{safe}`"));
+        }
+        if BUILTIN_COMMANDS.contains(&name) {
+            return Err(format!(
+                "gated module command `{name}` collides with a built-in command"
+            ));
+        }
+        if !seen.insert(name) {
+            return Err(format!("duplicate gated module command `{name}`"));
+        }
+    }
+    Ok(())
+}
+
 /// Execute the CLI with explicit arguments and injected IO streams.
 #[must_use]
 pub fn run_with_args(
@@ -74,6 +98,11 @@ pub fn run_with_args(
     modules: &[&dyn GatedCommandModule],
     io: &mut CliIo<'_>,
 ) -> MunioExitCode {
+    if let Err(err) = validate_module_registry(modules) {
+        let _ = writeln!(io.stderr, "error: {err}");
+        return MunioExitCode::GeneralError;
+    }
+
     let Some((first, rest)) = args.split_first() else {
         let _ = write_usage(io.stderr, modules);
         return MunioExitCode::UsageError;
@@ -240,6 +269,40 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     }
 }
 
+#[cfg(unix)]
+fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NONBLOCK: i32 = 0x0004;
+
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "input path must be a regular file",
+        ));
+    }
+    OpenOptions::new().read(true).open(path)
+}
+
 fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, MunioExitCode> {
     if path_arg == "-" {
         let mut buf = Vec::new();
@@ -259,11 +322,18 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
     }
 
     let safe_path = format_escaped_bounded(path_arg, 128);
-    let file = match File::open(path_arg) {
+    let file = match open_nonblocking_readonly(Path::new(path_arg)) {
         Ok(f) => f,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let _ = writeln!(io.stderr, "error: plan file not found: `{safe_path}`");
             return Err(MunioExitCode::NotFound);
+        }
+        Err(err) if err.kind() == ErrorKind::InvalidInput => {
+            let _ = writeln!(
+                io.stderr,
+                "error: plan input `{safe_path}` must be a regular file"
+            );
+            return Err(MunioExitCode::ValidationError);
         }
         Err(err) => {
             let _ = writeln!(io.stderr, "error: failed to open `{safe_path}`: {err}");

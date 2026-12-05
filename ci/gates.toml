@@ -49,12 +49,31 @@ paths = [
     "crates/munio-contracts/src/mcj1.rs",
     "crates/munio-contracts/src/plan.rs",
     "crates/munio-contracts/src/digest.rs",
+    "crates/munio-crypto/src/digest.rs",
     "crates/munio-kernel/src/planner.rs",
     "crates/munio-kernel/src/quorum.rs",
     "crates/munio-kernel/src/trust.rs",
 ]
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0
+
+[coverage.cli_surface]
+owner = "lead"
+decision = "ADR-0006"
+paths = ["crates/munio-cli/src/lib.rs"]
+minimum_line_percent_per_file = 90
+mutation_requirement = "none"
+
+[gates.supply_chain]
+commands = [
+    ["cargo", "deny", "--all-features", "check"],
+    ["cargo", "vet", "--locked"],
+]
+network = "none"
+precondition = "advisory-db-and-supply-chain-audits-provisioned"
+required_at = ["every-change", "release"]
+expected_exit = 0
+missing_input_result = "blocked"
 
 [gates.kani_proofs]
 command = ["cargo", "kani", "--workspace"]
@@ -63,6 +82,15 @@ precondition = "kani-verifier-provisioned"
 required_at = ["every-change", "release"]
 expected_exit = 0
 missing_input_result = "blocked"
+harness_timeout_seconds = 120
+solver = "cadical"
+harnesses = [
+    "munio_contracts::digest::kani_proofs::sha256_hex_roundtrip_preserves_bytes",
+    "munio_contracts::ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii",
+    "munio_contracts::mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip",
+    "munio_kernel::quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count",
+    "munio_kernel::trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest",
+]
 
 [dependency_updates]
 schedule = "weekly"
