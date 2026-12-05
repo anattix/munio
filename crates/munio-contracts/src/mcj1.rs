@@ -101,13 +101,27 @@ pub enum JsonValue {
 
 /// Shared node-count and cumulative decoded string-byte budget enforced identically by both
 /// MCJ-1 parsing and MCJ-1 canonical serialization.
-#[derive(Default)]
 struct Budget {
     node_count: usize,
     string_bytes: usize,
+    max_string_bytes: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::with_max_string_bytes(MCJ1_MAX_STRING_BYTES)
+    }
 }
 
 impl Budget {
+    const fn with_max_string_bytes(max_string_bytes: usize) -> Self {
+        Self {
+            node_count: 0,
+            string_bytes: 0,
+            max_string_bytes,
+        }
+    }
+
     fn account_node(&mut self) -> Result<(), Mcj1Error> {
         self.node_count = self.node_count.saturating_add(1);
         if self.node_count > MCJ1_MAX_NODES {
@@ -118,7 +132,7 @@ impl Budget {
 
     fn account_string_bytes(&mut self, added: usize) -> Result<(), Mcj1Error> {
         let next = self.string_bytes.saturating_add(added);
-        if next > MCJ1_MAX_STRING_BYTES {
+        if next > self.max_string_bytes {
             return Err(Mcj1Error::LimitExceeded {
                 limit: "max_string_bytes",
             });
@@ -141,8 +155,29 @@ impl JsonValue {
     /// [`Mcj1Error::MaxDepthExceeded`] if nesting exceeds [`MCJ1_MAX_DEPTH`], or
     /// [`Mcj1Error::LimitExceeded`] if node count or cumulative string bytes exceed MCJ-1 budgets.
     pub fn to_canonical_string(&self) -> Result<String, Mcj1Error> {
+        self.to_canonical_string_with_max_string_bytes(MCJ1_MAX_STRING_BYTES)
+    }
+
+    /// Serialize this value into canonical MCJ-1 JSON text with an explicit cumulative decoded
+    /// string-byte ceiling (`max_string_bytes`).
+    ///
+    /// Intended for outer wrapper envelopes (such as CLI inspection responses) that embed an
+    /// already-validated MCJ-1 canonical document as a JSON string alongside response metadata.
+    /// Depth ([`MCJ1_MAX_DEPTH`]), node-count ([`MCJ1_MAX_NODES`]), and safe 53-bit integer
+    /// bounds remain strictly enforced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Mcj1Error::IntegerOutOfRange`] if any integer node is outside the safe 53-bit range,
+    /// [`Mcj1Error::MaxDepthExceeded`] if nesting exceeds [`MCJ1_MAX_DEPTH`], or
+    /// [`Mcj1Error::LimitExceeded`] if node count exceeds [`MCJ1_MAX_NODES`] or cumulative string
+    /// bytes exceed `max_string_bytes`.
+    pub fn to_canonical_string_with_max_string_bytes(
+        &self,
+        max_string_bytes: usize,
+    ) -> Result<String, Mcj1Error> {
         let mut out = String::new();
-        let mut budget = Budget::default();
+        let mut budget = Budget::with_max_string_bytes(max_string_bytes);
         self.write_canonical(&mut out, 0, &mut budget)?;
         Ok(out)
     }
@@ -509,7 +544,8 @@ mod kani_proofs {
         let depth: usize = kani::any();
         kani::assume(depth <= MCJ1_MAX_DEPTH + 4);
         let mut out = String::new();
-        let res = JsonValue::Null.write_canonical(&mut out, depth);
+        let mut budget = Budget::default();
+        let res = JsonValue::Null.write_canonical(&mut out, depth, &mut budget);
         if depth > MCJ1_MAX_DEPTH {
             assert_eq!(res, Err(Mcj1Error::MaxDepthExceeded));
         } else {

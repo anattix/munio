@@ -13,7 +13,7 @@ use std::path::Path;
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
-use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
 use munio_crypto::digest::{digest_cas_object, digest_plan_canonical};
 use munio_kernel::planner::validate_plan_bytes;
@@ -422,6 +422,10 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         }
     };
 
+    let envelope_max_string_bytes = MCJ1_MAX_STRING_BYTES
+        .saturating_add(canonical_str.len())
+        .saturating_add(4096);
+
     let mut obj = BTreeMap::new();
     obj.insert(
         "schema_version".to_owned(),
@@ -449,7 +453,7 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         JsonValue::String(canonical_str),
     );
 
-    write_json_line(io, &JsonValue::Object(obj))
+    write_json_line_with_max_string_bytes(io, &JsonValue::Object(obj), envelope_max_string_bytes)
 }
 
 fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
@@ -552,7 +556,15 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
 }
 
 fn write_json_line(io: &mut CliIo<'_>, value: &JsonValue) -> MunioExitCode {
-    match value.to_canonical_string() {
+    write_json_line_with_max_string_bytes(io, value, MCJ1_MAX_STRING_BYTES)
+}
+
+fn write_json_line_with_max_string_bytes(
+    io: &mut CliIo<'_>,
+    value: &JsonValue,
+    max_string_bytes: usize,
+) -> MunioExitCode {
+    match value.to_canonical_string_with_max_string_bytes(max_string_bytes) {
         Ok(rendered) => {
             if let Err(err) = writeln!(io.stdout, "{rendered}") {
                 let _ = writeln!(io.stderr, "error: failed to write JSON output: {err}");

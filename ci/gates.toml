@@ -85,7 +85,7 @@ missing_input_result = "blocked"
 harness_timeout_seconds = 120
 solver = "cadical"
 harnesses = [
-    "munio_contracts::digest::kani_proofs::sha256_hex_roundtrip_preserves_bytes",
+    "munio_contracts::digest::kani_proofs::digest_byte_hex_roundtrip",
     "munio_contracts::ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii",
     "munio_contracts::mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip",
     "munio_kernel::quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count",

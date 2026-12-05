@@ -459,3 +459,108 @@ fn io_write_and_read_failures_return_general_error() {
         );
     }
 }
+
+#[test]
+fn inspect_and_validate_both_succeed_at_mcj1_string_escape_and_node_limits() {
+    use munio_contracts::mcj1::MCJ1_MAX_STRING_BYTES;
+
+    let tenant = "0193a8b2-7c4d-7e01-8a9b-0123456789ab";
+
+    // 1. Exact MCJ1_MAX_STRING_BYTES decoded string budget in a single valid plan.
+    // Fixed string bytes: keys ("schema_version", "tenant_id", "plan_id", "actions", "action_id",
+    // "kind", "target", "priority", "x_payload") + values (tenant, "exact-limit-plan", "a1",
+    // "observe", "svc.a").
+    let fixed_bytes = "schema_version".len()
+        + "tenant_id".len()
+        + tenant.len()
+        + "plan_id".len()
+        + "exact-limit-plan".len()
+        + "actions".len()
+        + "action_id".len()
+        + "a1".len()
+        + "kind".len()
+        + "observe".len()
+        + "target".len()
+        + "svc.a".len()
+        + "priority".len()
+        + "x_payload".len();
+    let exact_payload = "x".repeat(MCJ1_MAX_STRING_BYTES - fixed_bytes);
+    let exact_plan = format!(
+        r#"{{"schema_version":1,"tenant_id":"{tenant}","plan_id":"exact-limit-plan","x_payload":"{exact_payload}","actions":[{{"action_id":"a1","kind":"observe","target":"svc.a","priority":10}}]}}"#
+    );
+    let (v_code, v_out, v_err) = invoke(
+        &["self", "plan", "validate", "-"],
+        exact_plan.as_bytes(),
+        &[],
+    );
+    assert_eq!(v_code, MunioExitCode::Ok, "validate stderr: {v_err}");
+    assert!(v_out.contains("\"status\":\"valid\""));
+
+    let (i_code, i_out, i_err) = invoke(
+        &["self", "plan", "inspect", "-"],
+        exact_plan.as_bytes(),
+        &[],
+    );
+    assert_eq!(i_code, MunioExitCode::Ok, "inspect stderr: {i_err}");
+    assert!(i_out.contains("\"canonical_json\":\"{"));
+    assert!(i_out.contains("\"action_count\":1"));
+
+    // 2. Heavily escaped strings (quotes + backslashes) near MCJ1_MAX_STRING_BYTES.
+    let escaped_unit_len = 512 * 1024;
+    let escaped_raw = "\\\"".repeat(escaped_unit_len / 2);
+    let escaped_plan = format!(
+        r#"{{"schema_version":1,"tenant_id":"{tenant}","plan_id":"escaped-limit-plan","x_payload":"{escaped_raw}","actions":[{{"action_id":"a1","kind":"observe","target":"svc.a","priority":10}}]}}"#
+    );
+    let (v_code, _, v_err) = invoke(
+        &["self", "plan", "validate", "-"],
+        escaped_plan.as_bytes(),
+        &[],
+    );
+    assert_eq!(
+        v_code,
+        MunioExitCode::Ok,
+        "validate escaped stderr: {v_err}"
+    );
+    let (i_code, i_out, i_err) = invoke(
+        &["self", "plan", "inspect", "-"],
+        escaped_plan.as_bytes(),
+        &[],
+    );
+    assert_eq!(i_code, MunioExitCode::Ok, "inspect escaped stderr: {i_err}");
+    assert!(i_out.contains("\"plan_id\":\"escaped-limit-plan\""));
+
+    // 3. High-node-count plan (2,000 actions = 10,005 JSON nodes, well into multi-thousand scale).
+    let mut actions = String::new();
+    for idx in 0..2_000usize {
+        if idx > 0 {
+            actions.push(',');
+        }
+        actions.push_str(&format!(
+            r#"{{"action_id":"a{idx:04}","kind":"observe","target":"t{idx:04}","priority":10}}"#
+        ));
+    }
+    let high_node_plan = format!(
+        r#"{{"schema_version":1,"tenant_id":"{tenant}","plan_id":"high-node-plan","actions":[{actions}]}}"#
+    );
+    let (v_code, _, v_err) = invoke(
+        &["self", "plan", "validate", "-"],
+        high_node_plan.as_bytes(),
+        &[],
+    );
+    assert_eq!(
+        v_code,
+        MunioExitCode::Ok,
+        "validate high-node stderr: {v_err}"
+    );
+    let (i_code, i_out, i_err) = invoke(
+        &["self", "plan", "inspect", "-"],
+        high_node_plan.as_bytes(),
+        &[],
+    );
+    assert_eq!(
+        i_code,
+        MunioExitCode::Ok,
+        "inspect high-node stderr: {i_err}"
+    );
+    assert!(i_out.contains("\"action_count\":2000"));
+}

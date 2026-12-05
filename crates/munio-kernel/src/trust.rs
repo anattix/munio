@@ -67,6 +67,12 @@ fn evaluate_trust_floor_core(
                 candidate: candidate_epoch,
             });
         }
+        if candidate_epoch == 0 {
+            return Err(KernelError::TrustFloorDowngrade {
+                current: 0,
+                candidate: 0,
+            });
+        }
         if candidate_epoch == anchor_epoch {
             if !same_digest {
                 return Err(KernelError::AnchorDigestMismatch);
@@ -75,7 +81,7 @@ fn evaluate_trust_floor_core(
                 new_epoch: candidate_epoch,
             });
         }
-    } else if current.is_none() && candidate_epoch == 0 {
+    } else if candidate_epoch == 0 {
         return Err(KernelError::TrustFloorDowngrade {
             current: 0,
             candidate: 0,
@@ -218,6 +224,14 @@ mod tests {
         );
         assert_eq!(
             evaluate_trust_floor(None, None, &c0),
+            Err(KernelError::TrustFloorDowngrade {
+                current: 0,
+                candidate: 0,
+            })
+        );
+        // Zero-epoch equal-anchor recovery must also be rejected so new_epoch >= 1 always holds.
+        assert_eq!(
+            evaluate_trust_floor(None, Some(&c0), &c0),
             Err(KernelError::TrustFloorDowngrade {
                 current: 0,
                 candidate: 0,

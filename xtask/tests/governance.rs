@@ -431,6 +431,18 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             ));
         }
     }
+    let mutants_line = logged
+        .lines()
+        .find(|line| line.starts_with("mutants --no-times --timeout 60"))
+        .ok_or_else(|| format!("missing mutants invocation in log:\n{logged}"))?;
+    for required_target in all_core {
+        let selector = format!("-f {required_target}");
+        if !mutants_line.contains(&selector) {
+            return Err(format!(
+                "mutants invocation missing required selector `{selector}`:\n{mutants_line}"
+            ));
+        }
+    }
 
     // Negative coverage fixtures: aggregate > 95% with one core file at 94%, and CLI at 89%.
     for (label, cov_path, expected_file) in [
