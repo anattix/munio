@@ -73,7 +73,8 @@ pub fn evaluate_quorum_keys<K: Eq>(
 ///
 /// # Errors
 ///
-/// Returns [`KernelError::InvalidQuorumThreshold`] if `required == 0`, or
+/// Returns [`KernelError::InvalidQuorumThreshold`] if `required == 0`,
+/// [`KernelError::TooManyQuorumApprovers`] if `approver_ids.len() > MAX_QUORUM_APPROVERS`, or
 /// [`KernelError::QuorumNotMet`] if fewer than `required` distinct principals approved.
 pub fn evaluate_quorum(
     required: usize,

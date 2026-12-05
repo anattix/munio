@@ -700,63 +700,40 @@ fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-/// Extract a flat JSON string field value `"key": "value"`.
-fn extract_json_string<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
-    let after_open = after_colon.strip_prefix('"')?;
-    let end = after_open.find('"')?;
-    Some(&after_open[..end])
-}
-
-/// Extract a flat JSON bare token value `"key": <token>` (integer or boolean).
-fn extract_json_bare<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
-    let end = after_colon
-        .find(|c: char| c == ',' || c == '}' || c.is_ascii_whitespace())
-        .unwrap_or(after_colon.len());
-    let token = &after_colon[..end];
-    if token.is_empty() { None } else { Some(token) }
-}
-
-/// Validate a dual-lane maintainer evidence payload against Stage-0 ADR-0002 invariants.
+/// Validate a dual-lane maintainer evidence payload against ADR-0002 invariants.
 pub(crate) fn validate_evidence_payload(json: &str) -> Result<(), String> {
-    let lane =
-        extract_json_string(json, "lane").ok_or_else(|| "untrusted-provider-lane".to_owned())?;
-    if lane != "claudecode" && lane != "codex" {
-        return Err("untrusted-provider-lane".to_owned());
+    let root = parse_json_strict(json).map_err(|_| "invalid-evidence-json".to_owned())?;
+    let JsonValue::Object(map) = root else {
+        return Err("invalid-evidence-json".to_owned());
+    };
+
+    match map.get("lane") {
+        Some(JsonValue::String(lane)) if lane == "claudecode" || lane == "codex" => {}
+        _ => return Err("untrusted-provider-lane".to_owned()),
     }
 
-    let verdict = extract_json_string(json, "verdict")
-        .ok_or_else(|| "evidence-verdict-not-pass".to_owned())?;
-    if verdict != "PASS" {
-        return Err("evidence-verdict-not-pass".to_owned());
+    match map.get("verdict") {
+        Some(JsonValue::String(verdict)) if verdict == "PASS" => {}
+        _ => return Err("evidence-verdict-not-pass".to_owned()),
     }
 
-    let score_raw = extract_json_bare(json, "score")
-        .ok_or_else(|| "evidence-score-below-threshold".to_owned())?;
-    let score = score_raw
-        .parse::<u8>()
-        .map_err(|_| "evidence-score-below-threshold".to_owned())?;
-    if !(95..=100).contains(&score) {
-        return Err("evidence-score-below-threshold".to_owned());
+    match map.get("score") {
+        Some(JsonValue::Number(JsonNumber::Uint(score))) if (95..=100).contains(score) => {}
+        _ => return Err("evidence-score-below-threshold".to_owned()),
     }
 
-    let sha = extract_json_string(json, "commit_sha")
-        .ok_or_else(|| "invalid-evidence-commit-sha".to_owned())?;
-    if sha.len() != 40 || !sha.bytes().all(is_lower_hex) {
-        return Err("invalid-evidence-commit-sha".to_owned());
+    match map.get("commit_sha") {
+        Some(JsonValue::String(sha)) if sha.len() == 40 && sha.bytes().all(is_lower_hex) => {}
+        _ => return Err("invalid-evidence-commit-sha".to_owned()),
     }
 
-    let expired =
-        extract_json_bare(json, "expired").ok_or_else(|| "evidence-expired".to_owned())?;
-    if expired != "false" {
-        return Err("evidence-expired".to_owned());
+    match map.get("expired") {
+        Some(JsonValue::Bool(false)) => {}
+        _ => return Err("evidence-expired".to_owned()),
+    }
+
+    if map.len() != 5 {
+        return Err("unexpected-evidence-fields".to_owned());
     }
 
     Ok(())
@@ -860,7 +837,11 @@ mod tests {
         );
         assert_eq!(
             validate_evidence_payload(r#"{"lane":"claudecode","verdict":"PASS","score":}"#),
-            Err("evidence-score-below-threshold".to_owned())
+            Err("invalid-evidence-json".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_payload("[]"),
+            Err("invalid-evidence-json".to_owned())
         );
         assert_eq!(
             validate_evidence_payload(r#"{"lane":"claudecode","verdict":"PASS","score":"nan"}"#),
@@ -875,6 +856,29 @@ mod tests {
                 r#"{{"lane":"claudecode","verdict":"PASS","score":96,"commit_sha":"{sha}"}}"#
             )),
             Err("evidence-expired".to_owned())
+        );
+
+        // Reject nested spoofed keys, duplicate keys, and unexpected extra fields.
+        let nested_spoof = format!(
+            r#"{{"meta":{{"verdict":"PASS","score":99,"expired":false}},"lane":"claudecode","verdict":"FAIL","score":40,"commit_sha":"{sha}","expired":true}}"#
+        );
+        assert_eq!(
+            validate_evidence_payload(&nested_spoof),
+            Err("evidence-verdict-not-pass".to_owned())
+        );
+        let duplicate_key = format!(
+            r#"{{"lane":"claudecode","verdict":"PASS","verdict":"FAIL","score":96,"commit_sha":"{sha}","expired":false}}"#
+        );
+        assert_eq!(
+            validate_evidence_payload(&duplicate_key),
+            Err("invalid-evidence-json".to_owned())
+        );
+        let extra_field = format!(
+            r#"{{"lane":"claudecode","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":false,"extra":1}}"#
+        );
+        assert_eq!(
+            validate_evidence_payload(&extra_field),
+            Err("unexpected-evidence-fields".to_owned())
         );
     }
 

@@ -321,6 +321,35 @@ fn intentionally_invalid_rust_fixtures_are_rejected_by_lints() -> Result<(), Str
 }
 
 #[cfg(unix)]
+fn is_process_alive(pid: &str) -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{pid}/stat");
+        match fs::read_to_string(&stat_path) {
+            Ok(contents) => {
+                // Format: "<pid> (<comm>) <state> ..."
+                // Use rsplit_once(')') because <comm> may contain spaces or parentheses.
+                let Some((_, after_comm)) = contents.rsplit_once(')') else {
+                    return Err(format!("malformed {stat_path}: {contents}"));
+                };
+                let state = after_comm.trim_start().chars().next();
+                Ok(!matches!(state, Some('Z' | 'X' | 'x')))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(format!("read {stat_path}: {err}")),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(Command::new("/bin/kill")
+            .args(["-0", pid])
+            .status()
+            .map_err(|e| format!("check process liveness for {pid}: {e}"))?
+            .success())
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Result<(), String> {
     use std::io::Write;
@@ -338,8 +367,9 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     let descendant_pid_path = dir.join("descendant.pid");
     let fake_cargo = dir.join("fake-cargo.sh");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nexit 0\n",
         log_path.display(),
+        descendant_pid_path.display(),
         descendant_pid_path.display()
     );
     // Create directly with mode 0o755 via open(O_CREAT) so no post-hoc chmod(2) syscall is used.
@@ -432,6 +462,8 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "kani -p munio-contracts --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
         "kani -p munio-contracts --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
         "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
+        "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit --solver cadical",
+        "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_short_ascii_never_panics_and_roundtrips --solver cadical",
         "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip --solver cadical",
         "kani -p munio-kernel --harness quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
         "kani -p munio-kernel --harness trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
@@ -526,17 +558,46 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     if descendant_pid.is_empty() {
         return Err("timeout fixture did not record a descendant pid".to_owned());
     }
-    // Give the kernel a brief moment to reap the killed process-group descendant, then verify dead.
+    // Sanity check: the current test process must be detected as alive.
+    if !is_process_alive(&std::process::id().to_string())? {
+        return Err("is_process_alive failed to detect current live process".to_owned());
+    }
+    // Give the kernel a brief moment to terminate the process-group descendant, then verify dead.
     std::thread::sleep(std::time::Duration::from_millis(100));
-    let still_alive = Command::new("kill")
-        .args(["-0", descendant_pid])
-        .status()
-        .map_err(|e| format!("check descendant liveness: {e}"))?
-        .success();
-    if still_alive {
-        let _ = Command::new("kill").args(["-9", descendant_pid]).status();
+    if is_process_alive(descendant_pid)? {
+        let _ = Command::new("/bin/kill")
+            .args(["-9", descendant_pid])
+            .status();
         return Err(format!(
             "kani timeout left descendant process {descendant_pid} alive"
+        ));
+    }
+
+    // Non-zero leader exit must also terminate any background descendant in the process group.
+    let _ = fs::remove_file(&descendant_pid_path);
+    let nonzero_out = Command::new(xtask_bin)
+        .args(["ci", "--tier", "full", "--root", root_str])
+        .env("CARGO", &fake_cargo)
+        .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
+        .env("FAIL_WITH_DESCENDANT_ON_SUBCOMMAND", "kani")
+        .output()
+        .map_err(|e| format!("spawn xtask ci full (kani-nonzero-descendant): {e}"))?;
+    if nonzero_out.status.success() {
+        return Err("xtask ci full unexpectedly passed when kani exited 42".to_owned());
+    }
+    let nonzero_descendant = fs::read_to_string(&descendant_pid_path)
+        .map_err(|e| format!("read nonzero descendant pid: {e}"))?;
+    let nonzero_descendant = nonzero_descendant.trim();
+    if nonzero_descendant.is_empty() {
+        return Err("nonzero-exit fixture did not record a descendant pid".to_owned());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if is_process_alive(nonzero_descendant)? {
+        let _ = Command::new("/bin/kill")
+            .args(["-9", nonzero_descendant])
+            .status();
+        return Err(format!(
+            "kani non-zero exit left descendant process {nonzero_descendant} alive"
         ));
     }
 

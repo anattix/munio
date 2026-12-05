@@ -392,4 +392,72 @@ mod tests {
             "cbcf58320c99ab244964ca4f93ebc99515f0cd4b7413962e7d0edf57a1d96c71c9a752be85eb1bda7d4ea0ec0eeb776c1e2170255ee1e042953545aa46abe8f4"
         );
     }
+
+    #[test]
+    fn nist_shavs_and_sha3vs_multi_checkpoint_monte_carlo_vectors() {
+        // Two consecutive 1000-iteration NIST SHAVS §6.4 checkpoints for SHA-256.
+        let mut seed256: [u8; 32] = [
+            0x69, 0x91, 0x16, 0x75, 0x80, 0x94, 0x27, 0x01, 0x2c, 0x94, 0x93, 0x34, 0x17, 0x63,
+            0x21, 0x00, 0x69, 0x91, 0x16, 0x75, 0x80, 0x94, 0x27, 0x01, 0x2c, 0x94, 0x93, 0x34,
+            0x17, 0x63, 0x21, 0x00,
+        ];
+        let expected_sha256 = [
+            "c996be5f524873b0f309c10afec2b71f5f4e9eb5f0b54f18041fddc2deb64dc0",
+            "b712698e9866048d66f62e22aa6f4df83d73edfbe2ee1963dce4b8d920b15324",
+        ];
+        for expected in expected_sha256 {
+            let mut md = [seed256, seed256, seed256];
+            for _ in 0..1000 {
+                let mut h = Sha256Hasher::new();
+                h.update(&md[0]);
+                h.update(&md[1]);
+                h.update(&md[2]);
+                let nxt = h.finalize();
+                md = [md[1], md[2], nxt];
+            }
+            seed256 = md[2];
+            assert_eq!(Sha256Digest::from_bytes(seed256).to_hex(), expected);
+        }
+
+        // Two consecutive 1000-iteration NIST SHAVS §6.4 checkpoints for SHA-512.
+        let mut seed512 = [0u8; 64];
+        for (idx, slot) in seed512.iter_mut().enumerate() {
+            *slot = u8::try_from(idx).unwrap_or(0);
+        }
+        let expected_sha512 = [
+            "705eb05e5ead3dc93a48ae3cd520a4e55039d211c5c918b01acc9dc771a975e373db56450bd86669d91bc778d0ff787126d65a7c4488726d282ddec806e579a7",
+            "6509b027d011a9040c8f5f950a03a9deded7394f4cc76dc19d8d41a42971903f7853def9853f2a2ac3fb44d3333fcc5e90d79ab785b6d2f8e334e51a9ec80dea",
+        ];
+        for expected in expected_sha512 {
+            let mut md = [seed512, seed512, seed512];
+            for _ in 0..1000 {
+                let mut h = Sha512Hasher::new();
+                h.update(&md[0]);
+                h.update(&md[1]);
+                h.update(&md[2]);
+                let nxt = h.finalize();
+                md = [md[1], md[2], nxt];
+            }
+            seed512 = md[2];
+            assert_eq!(Sha512Digest::from_bytes(seed512).to_hex(), expected);
+        }
+
+        // Two consecutive 1000-iteration NIST SHA3VS §6.2.3 checkpoints for SHA3-512.
+        let mut seed3 = [0u8; 64];
+        for (idx, slot) in seed3.iter_mut().enumerate() {
+            *slot = u8::try_from(idx).unwrap_or(0);
+        }
+        let expected_sha3 = [
+            "02f6ddb90085c1b49d453884477f50264b8cfbaa52a8c8d82fe9aa1adc4704ecd13b03cf2c3779d2746084b9089cc4d23cb66b704dac16263c3603f3ad6914b6",
+            "744feace4870ebc43fd4b585bee10752de228184bfc78c78227a4fc015c55cc6ef473661206ee284327f39b62eb1b67d12ee6c2cc886ea119f723607619330e9",
+        ];
+        for expected in expected_sha3 {
+            let mut md = seed3;
+            for _ in 0..1000 {
+                md = *sha3_512(&md).as_bytes();
+            }
+            seed3 = md;
+            assert_eq!(Sha3_512Digest::from_bytes(seed3).to_hex(), expected);
+        }
+    }
 }

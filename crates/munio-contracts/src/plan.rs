@@ -143,9 +143,16 @@ impl PlanAction {
     ///
     /// # Errors
     ///
-    /// Returns [`PlanCodecError::ReservedExtraField`] if `extra_fields` contains any reserved
-    /// action key (`action_id`, `target`, `kind`, `priority`).
+    /// Returns [`PlanCodecError::InvalidField`] if `action_id` or `target` is not a canonical
+    /// identifier, or [`PlanCodecError::ReservedExtraField`] if `extra_fields` contains any
+    /// reserved action key (`action_id`, `target`, `kind`, `priority`).
     pub fn to_json_value(&self) -> Result<JsonValue, PlanCodecError> {
+        if !is_canonical_identifier(&self.action_id) {
+            return Err(PlanCodecError::InvalidField("action_id"));
+        }
+        if !is_canonical_identifier(&self.target) {
+            return Err(PlanCodecError::InvalidField("target"));
+        }
         for reserved in RESERVED_ACTION_KEYS {
             if self.extra_fields.contains_key(reserved) {
                 return Err(PlanCodecError::ReservedExtraField(reserved));
@@ -207,9 +214,13 @@ impl PlanSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns [`PlanCodecError::ReservedExtraField`] if top-level or action `extra_fields`
-    /// contains any reserved schema key.
+    /// Returns [`PlanCodecError::InvalidField`] if `plan_id` or any action `action_id`/`target`
+    /// is not a canonical identifier, or [`PlanCodecError::ReservedExtraField`] if top-level or
+    /// action `extra_fields` contains any reserved schema key.
     pub fn to_json_value(&self) -> Result<JsonValue, PlanCodecError> {
+        if !is_canonical_identifier(&self.plan_id) {
+            return Err(PlanCodecError::InvalidField("plan_id"));
+        }
         for reserved in RESERVED_PLAN_KEYS {
             if self.extra_fields.contains_key(reserved) {
                 return Err(PlanCodecError::ReservedExtraField(reserved));
@@ -414,6 +425,33 @@ mod tests {
             ),
             Err(PlanCodecError::InvalidField("priority"))
         );
+        // Programmatically constructed non-canonical identifiers must be rejected on encode too.
+        let mut bad_action_id = base_action.clone();
+        bad_action_id.action_id = "BAD-ACTION".to_string();
+        assert_eq!(
+            bad_action_id.to_json_value(),
+            Err(PlanCodecError::InvalidField("action_id"))
+        );
+
+        let mut bad_target = base_action.clone();
+        bad_target.target = "pkg:curl ".to_string();
+        assert_eq!(
+            bad_target.to_json_value(),
+            Err(PlanCodecError::InvalidField("target"))
+        );
+
+        let bad_plan_snap = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: "BAD-PLAN".to_string(),
+            actions: alloc::vec![base_action.clone()],
+            extra_fields: BTreeMap::new(),
+        };
+        assert_eq!(
+            bad_plan_snap.to_json_value(),
+            Err(PlanCodecError::InvalidField("plan_id"))
+        );
+
         let wrapped = PlanCodecError::Mcj1(Mcj1Error::UnexpectedEof);
         assert!(core::error::Error::source(&wrapped).is_some());
         for err in [

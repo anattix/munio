@@ -393,16 +393,20 @@ mod kani_proofs {
         kani::assume(len <= raw.len());
         let slice = &raw[..len];
         if let Ok(s) = core::str::from_utf8(slice) {
-            if let Ok(parsed) = PrincipalId::parse(s) {
-                let bytes = parsed.as_str().as_bytes();
-                assert!(!bytes.is_empty());
-                assert!(bytes.len() <= MAX_PRINCIPAL_ID_LEN);
-                for &b in bytes {
-                    assert!(
-                        b.is_ascii_lowercase()
-                            || b.is_ascii_digit()
-                            || matches!(b, b'.' | b'_' | b'-' | b'@' | b':' | b'/')
-                    );
+            let is_canonical = !slice.is_empty()
+                && slice.len() <= MAX_PRINCIPAL_ID_LEN
+                && slice.iter().all(|&b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'.' | b'_' | b'-' | b'@' | b':' | b'/')
+                });
+            match PrincipalId::parse(s) {
+                Ok(parsed) => {
+                    assert!(is_canonical);
+                    assert_eq!(parsed.as_str(), s);
+                }
+                Err(PrincipalIdError::InvalidFormat) => {
+                    assert!(!is_canonical);
                 }
             }
         }

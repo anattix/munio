@@ -57,15 +57,45 @@ fn run_step_capture_stdout(
 }
 
 #[cfg(unix)]
-fn terminate_process_group(pgid: u32) {
+fn terminate_process_group(pgid: u32) -> Result<(), String> {
     let target = format!("-{pgid}");
-    let _ = Command::new("kill").args(["-s", "TERM", &target]).status();
+    let term_out = Command::new("/bin/kill")
+        .args(["-s", "TERM", "--", &target])
+        .output()
+        .map_err(|e| format!("failed to spawn `/bin/kill -s TERM -- {target}`: {e}"))?;
+    if !term_out.status.success() {
+        let stderr = String::from_utf8_lossy(&term_out.stderr);
+        if stderr.to_ascii_lowercase().contains("no such process") {
+            return Ok(());
+        }
+        return Err(format!(
+            "`/bin/kill -s TERM -- {target}` failed with {}: {}",
+            term_out.status,
+            stderr.trim()
+        ));
+    }
     std::thread::sleep(Duration::from_millis(50));
-    let _ = Command::new("kill").args(["-s", "KILL", &target]).status();
+    let kill_out = Command::new("/bin/kill")
+        .args(["-s", "KILL", "--", &target])
+        .output()
+        .map_err(|e| format!("failed to spawn `/bin/kill -s KILL -- {target}`: {e}"))?;
+    if !kill_out.status.success() {
+        let stderr = String::from_utf8_lossy(&kill_out.stderr);
+        if !stderr.to_ascii_lowercase().contains("no such process") {
+            return Err(format!(
+                "`/bin/kill -s KILL -- {target}` failed with {}: {}",
+                kill_out.status,
+                stderr.trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn terminate_process_group(_pgid: u32) {}
+fn terminate_process_group(_pgid: u32) -> Result<(), String> {
+    Ok(())
+}
 
 fn build_bounded_command(
     repo_root: &Path,
@@ -125,34 +155,48 @@ fn run_step_with_timeout(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let cleanup = terminate_process_group(pgid);
                 if status.success() {
+                    cleanup.map_err(|e| format!("blocked: {e}"))?;
                     return Ok(());
                 }
-                return Err(format!(
+                let mut msg = format!(
                     "blocked: command `{program} {}` failed with {status}",
                     args.join(" ")
-                ));
+                );
+                if let Err(cleanup_err) = cleanup {
+                    msg.push_str(&format!(" (process-group cleanup error: {cleanup_err})"));
+                }
+                return Err(msg);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    terminate_process_group(pgid);
+                    let cleanup = terminate_process_group(pgid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
+                    let mut msg = format!(
                         "blocked: command `{program} {}` exceeded timeout of {timeout_secs}s",
                         args.join(" ")
-                    ));
+                    );
+                    if let Err(cleanup_err) = cleanup {
+                        msg.push_str(&format!(" (process-group cleanup error: {cleanup_err})"));
+                    }
+                    return Err(msg);
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                terminate_process_group(pgid);
+                let cleanup = terminate_process_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
+                let mut msg = format!(
                     "blocked: failed waiting on `{program} {}`: {e}",
                     args.join(" ")
-                ));
+                );
+                if let Err(cleanup_err) = cleanup {
+                    msg.push_str(&format!(" (process-group cleanup error: {cleanup_err})"));
+                }
+                return Err(msg);
             }
         }
     }

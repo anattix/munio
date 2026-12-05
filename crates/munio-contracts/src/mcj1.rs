@@ -142,12 +142,16 @@ impl Budget {
     }
 }
 
-const fn validate_depth(depth: usize) -> Result<(), Mcj1Error> {
-    if depth > MCJ1_MAX_DEPTH {
+const fn validate_depth_against(depth: usize, max_depth: usize) -> Result<(), Mcj1Error> {
+    if depth > max_depth {
         Err(Mcj1Error::MaxDepthExceeded)
     } else {
         Ok(())
     }
+}
+
+const fn validate_depth(depth: usize) -> Result<(), Mcj1Error> {
+    validate_depth_against(depth, MCJ1_MAX_DEPTH)
 }
 
 const fn validate_safe_int(n: i64) -> Result<i64, Mcj1Error> {
@@ -283,14 +287,7 @@ fn write_canonical_string(s: &str, out: &mut String) {
 /// Returns [`Mcj1Error`] on syntax errors, duplicate keys, non-integer numbers, out-of-range
 /// integers, invalid escapes, or excessive nesting depth.
 pub fn parse(input: &str) -> Result<JsonValue, Mcj1Error> {
-    let mut parser = Parser::new(input);
-    parser.skip_ws();
-    let val = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(Mcj1Error::TrailingData);
-    }
-    Ok(val)
+    Parser::new(input).parse_root()
 }
 
 /// Parse and immediately re-serialize `input` into canonical MCJ-1 JSON text.
@@ -306,17 +303,33 @@ struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    max_depth: usize,
     budget: Budget,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
+        Self::with_max_depth(src, MCJ1_MAX_DEPTH)
+    }
+
+    fn with_max_depth(src: &'a str, max_depth: usize) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            max_depth,
             budget: Budget::default(),
         }
+    }
+
+    fn parse_root(&mut self) -> Result<JsonValue, Mcj1Error> {
+        self.skip_ws();
+        let val = self.parse_value(0)?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(Mcj1Error::TrailingData);
+        }
+        Ok(val)
     }
 
     fn peek(&self) -> Option<u8> {
@@ -333,7 +346,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, Mcj1Error> {
-        validate_depth(depth)?;
+        validate_depth_against(depth, self.max_depth)?;
         self.budget.account_node()?;
         let b = self.peek().ok_or(Mcj1Error::UnexpectedEof)?;
         match b {
@@ -342,11 +355,11 @@ impl<'a> Parser<'a> {
             b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
             b'"' => self.parse_string().map(JsonValue::String),
             b'[' => {
-                validate_depth(depth + 1)?;
+                validate_depth_against(depth + 1, self.max_depth)?;
                 self.parse_array(depth + 1)
             }
             b'{' => {
-                validate_depth(depth + 1)?;
+                validate_depth_against(depth + 1, self.max_depth)?;
                 self.parse_object(depth + 1)
             }
             b'-' | b'0'..=b'9' => self.parse_int(),
@@ -394,9 +407,7 @@ impl<'a> Parser<'a> {
         let n = raw
             .parse::<i64>()
             .map_err(|_| Mcj1Error::IntegerOutOfRange)?;
-        if !(MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(&n) {
-            return Err(Mcj1Error::IntegerOutOfRange);
-        }
+        let n = validate_safe_int(n)?;
         Ok(JsonValue::Int(n))
     }
 
@@ -569,6 +580,50 @@ mod kani_proofs {
             assert_eq!(res, Err(Mcj1Error::MaxDepthExceeded));
         } else {
             assert_eq!(res, Ok(()));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    fn mcj1_parse_short_ascii_never_panics_and_roundtrips() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        kani::assume(raw[0] < 0x80 && raw[1] < 0x80 && raw[2] < 0x80);
+        if let Ok(s) = core::str::from_utf8(&raw[..len]) {
+            if let Ok(val) = parse(s) {
+                if let JsonValue::Int(n) = val {
+                    assert!((MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(&n));
+                }
+                let canon = val.to_canonical_string();
+                assert!(canon.is_ok());
+                if let Ok(canon_str) = canon {
+                    assert_eq!(canonicalize(&canon_str), Ok(canon_str));
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    fn mcj1_parse_enforces_depth_limit() {
+        let max_depth: usize = kani::any();
+        kani::assume(max_depth >= 1 && max_depth <= 2);
+        let depth_choice: u8 = kani::any();
+        kani::assume(depth_choice <= 3);
+        let input = match depth_choice {
+            0 => "0",
+            1 => "[0]",
+            2 => "[[0]]",
+            _ => "[[[0]]]",
+        };
+        let res = Parser::with_max_depth(input, max_depth).parse_root();
+        if usize::from(depth_choice) > max_depth {
+            assert_eq!(res, Err(Mcj1Error::MaxDepthExceeded));
+        } else {
+            assert!(res.is_ok());
         }
     }
 }
