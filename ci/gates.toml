@@ -41,6 +41,29 @@ positive_expected_exit = 0
 negative_expected_reason = "unicode-license-admission-removed"
 missing_input_result = "blocked"
 
+[coverage.core_decisions]
+owner = "lead"
+decision = "ADR-0006"
+paths = [
+    "crates/munio-contracts/src/ids.rs",
+    "crates/munio-contracts/src/mcj1.rs",
+    "crates/munio-contracts/src/plan.rs",
+    "crates/munio-contracts/src/digest.rs",
+    "crates/munio-kernel/src/planner.rs",
+    "crates/munio-kernel/src/quorum.rs",
+    "crates/munio-kernel/src/trust.rs",
+]
+minimum_line_percent_per_file = 95
+maximum_surviving_viable_non_equivalent_mutants_per_file = 0
+
+[gates.kani_proofs]
+command = ["cargo", "kani", "--workspace"]
+network = "none"
+precondition = "kani-verifier-provisioned"
+required_at = ["every-change", "release"]
+expected_exit = 0
+missing_input_result = "blocked"
+
 [dependency_updates]
 schedule = "weekly"
 minimum_publish_age_days = 7

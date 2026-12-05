@@ -1,6 +1,6 @@
 [package]
 name = "munio"
-description = "Unified endpoint, server, patching, policy, and security platform CLI"
+description = "Munio command-line interface binary"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

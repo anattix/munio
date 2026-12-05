@@ -1,6 +1,6 @@
 [package]
 name = "munio-kernel"
-description = "Pure IO-free and hash-free planning, merge, trust-floor, and quorum kernel for Munio"
+description = "Pure IO-free and hash-free planning, trust-floor, and quorum kernel for Munio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

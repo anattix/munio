@@ -5,8 +5,14 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::ids::TenantId;
+use crate::ids::{TenantId, is_canonical_identifier};
 use crate::mcj1::{JsonValue, Mcj1Error};
+
+/// Reserved top-level keys on a canonical [`PlanSnapshot`].
+const RESERVED_PLAN_KEYS: [&str; 4] = ["schema_version", "tenant_id", "plan_id", "actions"];
+
+/// Reserved keys on a canonical [`PlanAction`].
+const RESERVED_ACTION_KEYS: [&str; 4] = ["action_id", "target", "kind", "priority"];
 
 /// Supported canonical plan schema version.
 pub const PLAN_SCHEMA_VERSION: i64 = 1;
@@ -95,6 +101,8 @@ pub enum PlanCodecError {
     InvalidField(&'static str),
     /// Tenant identifier did not match canonical UUID format.
     InvalidTenantId,
+    /// Reserved canonical field name appeared inside `extra_fields`.
+    ReservedExtraField(&'static str),
 }
 
 impl fmt::Display for PlanCodecError {
@@ -106,14 +114,29 @@ impl fmt::Display for PlanCodecError {
             Self::InvalidTenantId => {
                 f.write_str("plan `tenant_id` must be a canonical lowercase UUID")
             }
+            Self::ReservedExtraField(name) => {
+                write!(
+                    f,
+                    "plan `extra_fields` must not contain reserved key `{name}`"
+                )
+            }
         }
     }
 }
 
 impl PlanAction {
     /// Convert this action into an MCJ-1 [`JsonValue`] preserving all unknown fields.
-    #[must_use]
-    pub fn to_json_value(&self) -> JsonValue {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanCodecError::ReservedExtraField`] if `extra_fields` contains any reserved
+    /// action key (`action_id`, `target`, `kind`, `priority`).
+    pub fn to_json_value(&self) -> Result<JsonValue, PlanCodecError> {
+        for reserved in RESERVED_ACTION_KEYS {
+            if self.extra_fields.contains_key(reserved) {
+                return Err(PlanCodecError::ReservedExtraField(reserved));
+            }
+        }
         let mut map = self.extra_fields.clone();
         map.insert(
             "action_id".to_string(),
@@ -125,7 +148,7 @@ impl PlanAction {
             JsonValue::String(self.kind.as_str().to_string()),
         );
         map.insert("priority".to_string(), JsonValue::Int(self.priority));
-        JsonValue::Object(map)
+        Ok(JsonValue::Object(map))
     }
 
     /// Decode an action from an MCJ-1 [`JsonValue`], retaining unknown fields.
@@ -138,11 +161,11 @@ impl PlanAction {
             return Err(PlanCodecError::InvalidField("actions[]"));
         };
         let action_id = match map.get("action_id") {
-            Some(JsonValue::String(s)) if !s.trim().is_empty() => s.clone(),
+            Some(JsonValue::String(s)) if is_canonical_identifier(s) => s.clone(),
             _ => return Err(PlanCodecError::InvalidField("action_id")),
         };
         let target = match map.get("target") {
-            Some(JsonValue::String(s)) if !s.trim().is_empty() => s.clone(),
+            Some(JsonValue::String(s)) if is_canonical_identifier(s) => s.clone(),
             _ => return Err(PlanCodecError::InvalidField("target")),
         };
         let kind = match map.get("kind") {
@@ -157,7 +180,7 @@ impl PlanAction {
         };
         let mut extra_fields = BTreeMap::new();
         for (k, v) in map {
-            if !matches!(k.as_str(), "action_id" | "target" | "kind" | "priority") {
+            if !RESERVED_ACTION_KEYS.contains(&k.as_str()) {
                 extra_fields.insert(k.clone(), v.clone());
             }
         }
@@ -173,8 +196,21 @@ impl PlanAction {
 
 impl PlanSnapshot {
     /// Convert this plan snapshot into an MCJ-1 [`JsonValue`] preserving all unknown fields.
-    #[must_use]
-    pub fn to_json_value(&self) -> JsonValue {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanCodecError::ReservedExtraField`] if top-level or action `extra_fields`
+    /// contains any reserved schema key.
+    pub fn to_json_value(&self) -> Result<JsonValue, PlanCodecError> {
+        for reserved in RESERVED_PLAN_KEYS {
+            if self.extra_fields.contains_key(reserved) {
+                return Err(PlanCodecError::ReservedExtraField(reserved));
+            }
+        }
+        let mut encoded_actions = Vec::with_capacity(self.actions.len());
+        for action in &self.actions {
+            encoded_actions.push(action.to_json_value()?);
+        }
         let mut map = self.extra_fields.clone();
         map.insert(
             "schema_version".to_string(),
@@ -188,11 +224,8 @@ impl PlanSnapshot {
             "plan_id".to_string(),
             JsonValue::String(self.plan_id.clone()),
         );
-        map.insert(
-            "actions".to_string(),
-            JsonValue::Array(self.actions.iter().map(PlanAction::to_json_value).collect()),
-        );
-        JsonValue::Object(map)
+        map.insert("actions".to_string(), JsonValue::Array(encoded_actions));
+        Ok(JsonValue::Object(map))
     }
 
     /// Decode a [`PlanSnapshot`] from MCJ-1 JSON text, preserving unknown fields losslessly.
@@ -216,7 +249,7 @@ impl PlanSnapshot {
             _ => return Err(PlanCodecError::InvalidField("tenant_id")),
         };
         let plan_id = match map.get("plan_id") {
-            Some(JsonValue::String(s)) if !s.trim().is_empty() => s.clone(),
+            Some(JsonValue::String(s)) if is_canonical_identifier(s) => s.clone(),
             _ => return Err(PlanCodecError::InvalidField("plan_id")),
         };
         let actions = match map.get("actions") {
@@ -231,10 +264,7 @@ impl PlanSnapshot {
         };
         let mut extra_fields = BTreeMap::new();
         for (k, v) in map {
-            if !matches!(
-                k.as_str(),
-                "schema_version" | "tenant_id" | "plan_id" | "actions"
-            ) {
+            if !RESERVED_PLAN_KEYS.contains(&k.as_str()) {
                 extra_fields.insert(k, v);
             }
         }
@@ -250,10 +280,12 @@ impl PlanSnapshot {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     #[test]
-    fn plan_snapshot_preserves_unknown_fields_losslessly() {
+    fn plan_snapshot_preserves_unknown_fields_losslessly() -> Result<(), PlanCodecError> {
         let raw = r#"{
             "schema_version": 1,
             "tenant_id": "0193a8b2-7c4d-7e01-8a9b-0123456789ab",
@@ -269,17 +301,125 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed = PlanSnapshot::from_json_str(raw);
-        assert!(parsed.is_ok());
-        if let Ok(snap) = parsed {
-            assert!(snap.extra_fields.contains_key("future_extension"));
-            assert!(snap.actions[0].extra_fields.contains_key("x_custom"));
-            let recanon = snap.to_json_value().to_canonical_string();
-            assert!(recanon.is_ok());
-            if let Ok(s) = recanon {
-                assert!(s.contains(r#""future_extension":{"enabled":true,"rank":42}"#));
-                assert!(s.contains(r#""x_custom":"keep-me""#));
-            }
+        let snap = PlanSnapshot::from_json_str(raw)?;
+        assert!(snap.extra_fields.contains_key("future_extension"));
+        assert!(snap.actions[0].extra_fields.contains_key("x_custom"));
+        let canonical = snap
+            .to_json_value()?
+            .to_canonical_string()
+            .map_err(PlanCodecError::Mcj1)?;
+        assert!(canonical.contains(r#""future_extension":{"enabled":true,"rank":42}"#));
+        assert!(canonical.contains(r#""x_custom":"keep-me""#));
+        assert_eq!(PlanSnapshot::from_json_str(&canonical), Ok(snap));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_reserved_keys_in_plan_and_action_extra_fields() -> Result<(), PlanCodecError> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| PlanCodecError::InvalidTenantId)?;
+        let base_action = PlanAction {
+            action_id: "act-1".to_string(),
+            target: "pkg:curl".to_string(),
+            kind: ActionKind::Observe,
+            priority: 1,
+            extra_fields: BTreeMap::new(),
+        };
+
+        for reserved in RESERVED_PLAN_KEYS {
+            let mut extra = BTreeMap::new();
+            extra.insert(reserved.to_string(), JsonValue::Bool(true));
+            let snap = PlanSnapshot {
+                schema_version: PLAN_SCHEMA_VERSION,
+                tenant_id: tenant.clone(),
+                plan_id: "plan-1".to_string(),
+                actions: alloc::vec![base_action.clone()],
+                extra_fields: extra,
+            };
+            let err = snap.to_json_value();
+            assert_eq!(err, Err(PlanCodecError::ReservedExtraField(reserved)));
+            assert!(format!("{}", PlanCodecError::ReservedExtraField(reserved)).contains(reserved));
         }
+
+        for reserved in RESERVED_ACTION_KEYS {
+            let mut extra = BTreeMap::new();
+            extra.insert(reserved.to_string(), JsonValue::Int(99));
+            let mut action = base_action.clone();
+            action.extra_fields = extra;
+            let snap = PlanSnapshot {
+                schema_version: PLAN_SCHEMA_VERSION,
+                tenant_id: tenant.clone(),
+                plan_id: "plan-1".to_string(),
+                actions: alloc::vec![action],
+                extra_fields: BTreeMap::new(),
+            };
+            assert_eq!(
+                snap.to_json_value(),
+                Err(PlanCodecError::ReservedExtraField(reserved))
+            );
+        }
+
+        // Cover error Display and malformed plan/action decoding paths.
+        assert_eq!(
+            PlanSnapshot::from_json_str("[]"),
+            Err(PlanCodecError::ExpectedObject)
+        );
+        assert_eq!(
+            PlanSnapshot::from_json_str(r#"{"schema_version":1,"tenant_id":"bad"}"#),
+            Err(PlanCodecError::InvalidTenantId)
+        );
+        assert_eq!(
+            PlanSnapshot::from_json_str(
+                r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","plan_id":"BAD","actions":[]}"#
+            ),
+            Err(PlanCodecError::InvalidField("plan_id"))
+        );
+        assert_eq!(
+            PlanSnapshot::from_json_str(
+                r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","plan_id":"p","actions":"nope"}"#
+            ),
+            Err(PlanCodecError::InvalidField("actions"))
+        );
+        assert_eq!(
+            PlanAction::from_json_value(&JsonValue::Null),
+            Err(PlanCodecError::InvalidField("actions[]"))
+        );
+        assert_eq!(ActionKind::parse("observe"), Some(ActionKind::Observe));
+        assert_eq!(ActionKind::parse("converge"), Some(ActionKind::Converge));
+        assert_eq!(ActionKind::parse("verify"), Some(ActionKind::Verify));
+        assert_eq!(ActionKind::parse("unknown"), None);
+        assert_eq!(
+            PlanSnapshot::from_json_str(
+                r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","plan_id":"p","actions":[{"action_id":"BAD","target":"t","kind":"observe","priority":1}]}"#
+            ),
+            Err(PlanCodecError::InvalidField("action_id"))
+        );
+        assert_eq!(
+            PlanSnapshot::from_json_str(
+                r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","plan_id":"p","actions":[{"action_id":"a","target":"BAD","kind":"observe","priority":1}]}"#
+            ),
+            Err(PlanCodecError::InvalidField("target"))
+        );
+        assert_eq!(
+            PlanSnapshot::from_json_str(
+                r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","plan_id":"p","actions":[{"action_id":"a","target":"t","kind":"bogus","priority":1}]}"#
+            ),
+            Err(PlanCodecError::InvalidField("kind"))
+        );
+        assert_eq!(
+            PlanSnapshot::from_json_str(
+                r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","plan_id":"p","actions":[{"action_id":"a","target":"t","kind":"observe","priority":"x"}]}"#
+            ),
+            Err(PlanCodecError::InvalidField("priority"))
+        );
+        for err in [
+            PlanCodecError::Mcj1(Mcj1Error::UnexpectedEof),
+            PlanCodecError::ExpectedObject,
+            PlanCodecError::InvalidField("plan_id"),
+            PlanCodecError::InvalidTenantId,
+        ] {
+            assert!(!format!("{err}").is_empty());
+        }
+        Ok(())
     }
 }

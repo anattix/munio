@@ -194,18 +194,44 @@ impl fmt::Display for Sha3_512Digest {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn digest_byte_hex_roundtrip() {
+        let b: u8 = kani::any();
+        let bytes = [b];
+        let hex = encode_lower_hex(&bytes);
+        let decoded = decode_lower_hex::<1>(&hex);
+        assert_eq!(decoded, Ok([b]));
+    }
+
+    #[kani::proof]
+    fn digest_nibble_rejects_uppercase_and_non_hex() {
+        let b: u8 = kani::any();
+        let res = decode_nibble(b, 0);
+        if b.is_ascii_digit() || (b'a'..=b'f').contains(&b) {
+            assert!(res.is_ok());
+        } else {
+            assert_eq!(res, Err(DigestParseError::InvalidHexByte { index: 0 }));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     #[test]
-    fn sha256_sha512_and_sha3_512_round_trip_hex() {
+    fn sha256_sha512_and_sha3_512_round_trip_hex() -> Result<(), DigestParseError> {
         let h256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let d256 = Sha256Digest::from_hex(h256);
-        assert!(d256.is_ok());
-        if let Ok(d) = d256 {
-            assert_eq!(d.to_hex(), h256);
-        }
+        let d256 = Sha256Digest::from_hex(h256)?;
+        assert_eq!(d256.to_hex(), h256);
+        assert_eq!(format!("{d256}"), h256);
+        assert_eq!(Sha256Digest::from_bytes(*d256.as_bytes()), d256);
         assert_eq!(
             Sha256Digest::from_hex("abcd"),
             Err(DigestParseError::InvalidLength {
@@ -214,20 +240,42 @@ mod tests {
             })
         );
         assert_eq!(
+            format!(
+                "{}",
+                DigestParseError::InvalidLength {
+                    expected: 64,
+                    actual: 4,
+                }
+            ),
+            "digest length mismatch: expected 64 hex chars, got 4"
+        );
+        assert_eq!(
             Sha256Digest::from_hex(
                 "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
             ),
             Err(DigestParseError::InvalidHexByte { index: 10 })
         );
+        assert_eq!(
+            Sha256Digest::from_hex(
+                "0123456789aBCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            Err(DigestParseError::InvalidHexByte { index: 11 })
+        );
+        assert_eq!(
+            format!("{}", DigestParseError::InvalidHexByte { index: 10 }),
+            "invalid lowercase hex byte at index 10"
+        );
 
-        let h512 = alloc::format!("{h256}{h256}");
-        assert_eq!(
-            Sha512Digest::from_hex(&h512).map(|d| d.to_hex()),
-            Ok(h512.clone())
-        );
-        assert_eq!(
-            Sha3_512Digest::from_hex(&h512).map(|d| d.to_hex()),
-            Ok(h512)
-        );
+        let h512 = format!("{h256}{h256}");
+        let d512 = Sha512Digest::from_hex(&h512)?;
+        assert_eq!(d512.to_hex(), h512);
+        assert_eq!(format!("{d512}"), h512);
+        assert_eq!(Sha512Digest::from_bytes(*d512.as_bytes()), d512);
+
+        let d3 = Sha3_512Digest::from_hex(&h512)?;
+        assert_eq!(d3.to_hex(), h512);
+        assert_eq!(format!("{d3}"), h512);
+        assert_eq!(Sha3_512Digest::from_bytes(*d3.as_bytes()), d3);
+        Ok(())
     }
 }

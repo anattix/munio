@@ -7,10 +7,15 @@
 //! # Example
 //!
 //! ```
+//! use munio_contracts::ids::PrincipalId;
 //! use munio_kernel::quorum::{QuorumDecision, evaluate_quorum};
 //!
-//! let decision = evaluate_quorum(2, &["alice", "bob", "alice"]);
-//! assert_eq!(decision, Ok(QuorumDecision::Met { distinct_approvers: 2 }));
+//! let alice = PrincipalId::parse("alice").ok();
+//! let bob = PrincipalId::parse("bob").ok();
+//! if let (Some(a1), Some(b), Some(a2)) = (alice.clone(), bob, alice) {
+//!     let decision = evaluate_quorum(2, &[a1, b, a2]);
+//!     assert_eq!(decision, Ok(QuorumDecision::Met { distinct_approvers: 2 }));
+//! }
 //! ```
 
 #![no_std]
@@ -25,6 +30,7 @@ pub mod trust;
 use alloc::string::String;
 use core::fmt;
 
+use munio_contracts::ids::format_escaped_bounded;
 use munio_contracts::mcj1::Mcj1Error;
 use munio_contracts::plan::PlanCodecError;
 
@@ -62,6 +68,8 @@ pub enum KernelError {
         /// Rejected candidate epoch.
         candidate: u64,
     },
+    /// Trust-floor epoch reached the reserved `u64::MAX` sentinel and cannot be admitted.
+    EpochExhausted,
     /// Quorum threshold must be at least 1.
     InvalidQuorumThreshold,
     /// Distinct human approvals did not satisfy the required threshold.
@@ -83,9 +91,13 @@ impl fmt::Display for KernelError {
                 write!(f, "kernel: unsupported plan schema_version {found}")
             }
             Self::EmptyActionList => f.write_str("kernel: plan must contain at least one action"),
-            Self::DuplicateActionId(id) => write!(f, "kernel: duplicate action_id `{id}`"),
+            Self::DuplicateActionId(id) => {
+                let safe = format_escaped_bounded(id, 64);
+                write!(f, "kernel: duplicate action_id `{safe}`")
+            }
             Self::ConflictingConvergeTarget(t) => {
-                write!(f, "kernel: conflicting converge actions on target `{t}`")
+                let safe = format_escaped_bounded(t, 64);
+                write!(f, "kernel: conflicting converge actions on target `{safe}`")
             }
             Self::TrustFloorDowngrade { current, candidate } => write!(
                 f,
@@ -95,6 +107,9 @@ impl fmt::Display for KernelError {
                 f,
                 "kernel: candidate epoch {candidate} lags behind freshness anchor {anchor}"
             ),
+            Self::EpochExhausted => {
+                f.write_str("kernel: trust-floor epoch u64::MAX sentinel is reserved and refused")
+            }
             Self::InvalidQuorumThreshold => {
                 f.write_str("kernel: quorum threshold must be at least 1")
             }
@@ -104,6 +119,46 @@ impl fmt::Display for KernelError {
                     "kernel: quorum not met ({distinct}/{required} distinct approvers)"
                 )
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use super::*;
+
+    #[test]
+    fn kernel_error_display_covers_all_variants_and_escapes_untrusted_text() {
+        let variants = [
+            KernelError::InvalidUtf8,
+            KernelError::PlanCodec(PlanCodecError::ExpectedObject),
+            KernelError::Mcj1(Mcj1Error::TrailingData),
+            KernelError::UnsupportedSchemaVersion { found: 9 },
+            KernelError::EmptyActionList,
+            KernelError::DuplicateActionId(String::from("a\x1b[31m")),
+            KernelError::ConflictingConvergeTarget(String::from("pkg:x\r\n")),
+            KernelError::TrustFloorDowngrade {
+                current: 5,
+                candidate: 4,
+            },
+            KernelError::AnchorEpochAhead {
+                anchor: 7,
+                candidate: 6,
+            },
+            KernelError::EpochExhausted,
+            KernelError::InvalidQuorumThreshold,
+            KernelError::QuorumNotMet {
+                required: 2,
+                distinct: 1,
+            },
+        ];
+        for err in variants {
+            let rendered = format!("{err}");
+            assert!(rendered.starts_with("kernel:"));
+            assert!(!rendered.contains('\x1b'));
+            assert!(!rendered.contains('\r'));
         }
     }
 }

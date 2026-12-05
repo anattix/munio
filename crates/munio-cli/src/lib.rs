@@ -7,15 +7,18 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 
 use munio_contracts::digest::Sha512Digest;
-use munio_contracts::ids::ExitCode;
-use munio_contracts::mcj1::JsonValue;
+use munio_contracts::ids::{MunioExitCode, format_escaped_bounded};
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
-use munio_crypto::digest::{digest_plan_canonical, sha256};
+use munio_crypto::digest::{digest_cas_object, digest_plan_canonical};
 use munio_kernel::planner::validate_plan_bytes;
+
+/// Maximum plan input size accepted from a file or stdin (16 MiB).
+pub const MAX_PLAN_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Borrowed IO streams passed into CLI command handlers for deterministic testing.
 pub struct CliIo<'a> {
@@ -36,12 +39,12 @@ pub trait GatedCommandModule {
     fn summary(&self) -> &'static str;
 
     /// Execute the module with remaining command arguments.
-    fn execute(&self, args: &[String], io: &mut CliIo<'_>) -> ExitCode;
+    fn execute(&self, args: &[String], io: &mut CliIo<'_>) -> MunioExitCode;
 }
 
 /// Execute the CLI against process arguments and standard OS streams.
 #[must_use]
-pub fn run(modules: &[&dyn GatedCommandModule]) -> ExitCode {
+pub fn run(modules: &[&dyn GatedCommandModule]) -> MunioExitCode {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -57,7 +60,7 @@ pub fn run(modules: &[&dyn GatedCommandModule]) -> ExitCode {
                 streams.stderr,
                 "error: command-line argument is not valid UTF-8"
             );
-            return ExitCode::UsageError;
+            return MunioExitCode::UsageError;
         };
         args.push(arg);
     }
@@ -70,18 +73,19 @@ pub fn run_with_args(
     args: &[String],
     modules: &[&dyn GatedCommandModule],
     io: &mut CliIo<'_>,
-) -> ExitCode {
+) -> MunioExitCode {
     let Some((first, rest)) = args.split_first() else {
         let _ = write_usage(io.stderr, modules);
-        return ExitCode::UsageError;
+        return MunioExitCode::UsageError;
     };
 
     match first.as_str() {
         "-h" | "--help" | "help" => {
-            if write_usage(io.stdout, modules).is_err() {
-                return ExitCode::GeneralError;
+            if let Err(err) = write_usage(io.stdout, modules) {
+                let _ = writeln!(io.stderr, "error: failed to write usage output: {err}");
+                return MunioExitCode::GeneralError;
             }
-            ExitCode::Ok
+            MunioExitCode::Ok
         }
         "version" => handle_version(rest, io),
         "self" => handle_self(rest, io),
@@ -91,9 +95,10 @@ pub fn run_with_args(
                     return module.execute(rest, io);
                 }
             }
-            let _ = writeln!(io.stderr, "error: unknown command `{other}`");
+            let safe = format_escaped_bounded(other, 128);
+            let _ = writeln!(io.stderr, "error: unknown command `{safe}`");
             let _ = write_usage(io.stderr, modules);
-            ExitCode::UsageError
+            MunioExitCode::UsageError
         }
     }
 }
@@ -126,7 +131,7 @@ enum OutputFormat {
     Json,
 }
 
-fn handle_version(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
+fn handle_version(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let mut format = OutputFormat::Text;
     let mut idx = 0usize;
     while idx < args.len() {
@@ -134,16 +139,17 @@ fn handle_version(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
             "--output" | "-o" => {
                 let Some(val) = args.get(idx + 1) else {
                     let _ = writeln!(io.stderr, "error: missing value for --output");
-                    return ExitCode::UsageError;
+                    return MunioExitCode::UsageError;
                 };
                 match parse_output_format(val) {
                     Some(parsed) => format = parsed,
                     None => {
+                        let safe = format_escaped_bounded(val, 64);
                         let _ = writeln!(
                             io.stderr,
-                            "error: unsupported output format `{val}` (expected `text` or `json`)"
+                            "error: unsupported output format `{safe}` (expected `text` or `json`)"
                         );
-                        return ExitCode::UsageError;
+                        return MunioExitCode::UsageError;
                     }
                 }
                 idx += 2;
@@ -153,18 +159,20 @@ fn handle_version(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
                 match parse_output_format(val) {
                     Some(parsed) => format = parsed,
                     None => {
+                        let safe = format_escaped_bounded(val, 64);
                         let _ = writeln!(
                             io.stderr,
-                            "error: unsupported output format `{val}` (expected `text` or `json`)"
+                            "error: unsupported output format `{safe}` (expected `text` or `json`)"
                         );
-                        return ExitCode::UsageError;
+                        return MunioExitCode::UsageError;
                     }
                 }
                 idx += 1;
             }
             unknown => {
-                let _ = writeln!(io.stderr, "error: unexpected argument `{unknown}`");
-                return ExitCode::UsageError;
+                let safe = format_escaped_bounded(unknown, 128);
+                let _ = writeln!(io.stderr, "error: unexpected argument `{safe}`");
+                return MunioExitCode::UsageError;
             }
         }
     }
@@ -172,10 +180,11 @@ fn handle_version(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
     let version = env!("CARGO_PKG_VERSION");
     match format {
         OutputFormat::Text => {
-            if writeln!(io.stdout, "munio {version}").is_err() {
-                return ExitCode::GeneralError;
+            if let Err(err) = writeln!(io.stdout, "munio {version}") {
+                let _ = writeln!(io.stderr, "error: failed to write version output: {err}");
+                return MunioExitCode::GeneralError;
             }
-            ExitCode::Ok
+            MunioExitCode::Ok
         }
         OutputFormat::Json => {
             let mut obj = BTreeMap::new();
@@ -185,7 +194,7 @@ fn handle_version(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
                 "plan_schema_version".to_owned(),
                 JsonValue::Int(PLAN_SCHEMA_VERSION),
             );
-            write_json_line(io.stdout, &JsonValue::Object(obj))
+            write_json_line(io, &JsonValue::Object(obj))
         }
     }
 }
@@ -198,17 +207,18 @@ fn parse_output_format(raw: &str) -> Option<OutputFormat> {
     }
 }
 
-fn handle_self(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
+fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let Some((sub, rest)) = args.split_first() else {
         let _ = writeln!(
             io.stderr,
             "error: expected subcommand after `self` (e.g. `plan`)"
         );
-        return ExitCode::UsageError;
+        return MunioExitCode::UsageError;
     };
     if sub != "plan" {
-        let _ = writeln!(io.stderr, "error: unknown `self` subcommand `{sub}`");
-        return ExitCode::UsageError;
+        let safe = format_escaped_bounded(sub, 128);
+        let _ = writeln!(io.stderr, "error: unknown `self` subcommand `{safe}`");
+        return MunioExitCode::UsageError;
     }
 
     let Some((action, action_args)) = rest.split_first() else {
@@ -216,45 +226,96 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
             io.stderr,
             "error: expected `inspect` or `validate` after `self plan`"
         );
-        return ExitCode::UsageError;
+        return MunioExitCode::UsageError;
     };
 
     match action.as_str() {
         "inspect" => handle_plan_inspect(action_args, io),
         "validate" => handle_plan_validate(action_args, io),
         other => {
-            let _ = writeln!(io.stderr, "error: unknown `self plan` action `{other}`");
-            ExitCode::UsageError
+            let safe = format_escaped_bounded(other, 128);
+            let _ = writeln!(io.stderr, "error: unknown `self plan` action `{safe}`");
+            MunioExitCode::UsageError
         }
     }
 }
 
-fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, ExitCode> {
+fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, MunioExitCode> {
     if path_arg == "-" {
         let mut buf = Vec::new();
-        if let Err(err) = io.stdin.read_to_end(&mut buf) {
+        let mut limited = (&mut io.stdin).take(MAX_PLAN_INPUT_BYTES + 1);
+        if let Err(err) = limited.read_to_end(&mut buf) {
             let _ = writeln!(io.stderr, "error: failed to read stdin: {err}");
-            return Err(ExitCode::GeneralError);
+            return Err(MunioExitCode::GeneralError);
+        }
+        if (buf.len() as u64) > MAX_PLAN_INPUT_BYTES {
+            let _ = writeln!(
+                io.stderr,
+                "error: plan input from stdin exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+            );
+            return Err(MunioExitCode::ValidationError);
         }
         return Ok(buf);
     }
-    match fs::read(path_arg) {
-        Ok(bytes) => Ok(bytes),
+
+    let safe_path = format_escaped_bounded(path_arg, 128);
+    let file = match File::open(path_arg) {
+        Ok(f) => f,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            let _ = writeln!(io.stderr, "error: plan file not found: `{path_arg}`");
-            Err(ExitCode::NotFound)
+            let _ = writeln!(io.stderr, "error: plan file not found: `{safe_path}`");
+            return Err(MunioExitCode::NotFound);
         }
         Err(err) => {
-            let _ = writeln!(io.stderr, "error: failed to read `{path_arg}`: {err}");
-            Err(ExitCode::GeneralError)
+            let _ = writeln!(io.stderr, "error: failed to open `{safe_path}`: {err}");
+            return Err(MunioExitCode::GeneralError);
         }
+    };
+
+    let metadata = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: failed to inspect `{safe_path}` metadata: {err}"
+            );
+            return Err(MunioExitCode::GeneralError);
+        }
+    };
+    if !metadata.is_file() {
+        let _ = writeln!(
+            io.stderr,
+            "error: plan input `{safe_path}` must be a regular file"
+        );
+        return Err(MunioExitCode::ValidationError);
     }
+    if metadata.len() > MAX_PLAN_INPUT_BYTES {
+        let _ = writeln!(
+            io.stderr,
+            "error: plan file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+        );
+        return Err(MunioExitCode::ValidationError);
+    }
+
+    let mut buf = Vec::new();
+    let mut limited = file.take(MAX_PLAN_INPUT_BYTES + 1);
+    if let Err(err) = limited.read_to_end(&mut buf) {
+        let _ = writeln!(io.stderr, "error: failed to read `{safe_path}`: {err}");
+        return Err(MunioExitCode::GeneralError);
+    }
+    if (buf.len() as u64) > MAX_PLAN_INPUT_BYTES {
+        let _ = writeln!(
+            io.stderr,
+            "error: plan file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+        );
+        return Err(MunioExitCode::ValidationError);
+    }
+    Ok(buf)
 }
 
-fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
+fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     if args.len() != 1 {
         let _ = writeln!(io.stderr, "error: usage: munio self plan inspect <path|->");
-        return ExitCode::UsageError;
+        return MunioExitCode::UsageError;
     }
     let raw = match read_input_bytes(&args[0], io) {
         Ok(bytes) => bytes,
@@ -265,17 +326,29 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
         Ok(plan) => plan,
         Err(err) => {
             let _ = writeln!(io.stderr, "error: {err}");
-            return ExitCode::ValidationError;
+            return MunioExitCode::ValidationError;
         }
     };
 
-    let canonical_sha512 = digest_plan_canonical(&compiled.canonical_bytes);
-    let canonical_sha256 = sha256(&compiled.canonical_bytes);
+    let Ok(action_count) = i64::try_from(compiled.snapshot.actions.len()) else {
+        let _ = writeln!(io.stderr, "error: action count exceeds safe integer range");
+        return MunioExitCode::ValidationError;
+    };
+    if action_count > MCJ1_MAX_SAFE_INT {
+        let _ = writeln!(
+            io.stderr,
+            "error: action count exceeds MCJ-1 safe integer range"
+        );
+        return MunioExitCode::ValidationError;
+    }
+
+    let plan_canonical_sha512 = digest_plan_canonical(&compiled.canonical_bytes);
+    let cas_object_sha256 = digest_cas_object(&compiled.canonical_bytes);
     let canonical_str = match String::from_utf8(compiled.canonical_bytes) {
         Ok(s) => s,
         Err(_) => {
             let _ = writeln!(io.stderr, "error: canonical bytes were not valid UTF-8");
-            return ExitCode::GeneralError;
+            return MunioExitCode::GeneralError;
         }
     };
 
@@ -292,57 +365,82 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
         "plan_id".to_owned(),
         JsonValue::String(compiled.snapshot.plan_id),
     );
-    let action_count = i64::try_from(compiled.snapshot.actions.len()).unwrap_or(i64::MAX);
     obj.insert("action_count".to_owned(), JsonValue::Int(action_count));
     obj.insert(
-        "canonical_sha512".to_owned(),
-        JsonValue::String(canonical_sha512.to_hex()),
+        "plan_canonical_sha512".to_owned(),
+        JsonValue::String(plan_canonical_sha512.to_hex()),
     );
     obj.insert(
-        "canonical_sha256".to_owned(),
-        JsonValue::String(canonical_sha256.to_hex()),
+        "cas_object_sha256".to_owned(),
+        JsonValue::String(cas_object_sha256.to_hex()),
     );
     obj.insert(
         "canonical_json".to_owned(),
         JsonValue::String(canonical_str),
     );
 
-    write_json_line(io.stdout, &JsonValue::Object(obj))
+    write_json_line(io, &JsonValue::Object(obj))
 }
 
-fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
-    let Some((path_arg, rest)) = args.split_first() else {
+fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    let mut path_arg: Option<&str> = None;
+    let mut expected_sha512: Option<Sha512Digest> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--expected-sha512" {
+            if expected_sha512.is_some() {
+                let _ = writeln!(io.stderr, "error: duplicate --expected-sha512 flag");
+                return MunioExitCode::UsageError;
+            }
+            let Some(hex) = args.get(idx + 1) else {
+                let _ = writeln!(io.stderr, "error: missing value for --expected-sha512");
+                return MunioExitCode::UsageError;
+            };
+            match Sha512Digest::from_hex(hex) {
+                Ok(digest) => expected_sha512 = Some(digest),
+                Err(err) => {
+                    let _ = writeln!(io.stderr, "error: invalid --expected-sha512: {err}");
+                    return MunioExitCode::UsageError;
+                }
+            }
+            idx += 2;
+        } else if let Some(hex) = arg.strip_prefix("--expected-sha512=") {
+            if expected_sha512.is_some() {
+                let _ = writeln!(io.stderr, "error: duplicate --expected-sha512 flag");
+                return MunioExitCode::UsageError;
+            }
+            match Sha512Digest::from_hex(hex) {
+                Ok(digest) => expected_sha512 = Some(digest),
+                Err(err) => {
+                    let _ = writeln!(io.stderr, "error: invalid --expected-sha512: {err}");
+                    return MunioExitCode::UsageError;
+                }
+            }
+            idx += 1;
+        } else if arg != "-" && arg.starts_with('-') {
+            let safe = format_escaped_bounded(arg, 128);
+            let _ = writeln!(io.stderr, "error: unexpected argument `{safe}`");
+            return MunioExitCode::UsageError;
+        } else {
+            if path_arg.is_some() {
+                let safe = format_escaped_bounded(arg, 128);
+                let _ = writeln!(io.stderr, "error: unexpected positional argument `{safe}`");
+                return MunioExitCode::UsageError;
+            }
+            path_arg = Some(arg);
+            idx += 1;
+        }
+    }
+
+    let Some(path_arg) = path_arg else {
         let _ = writeln!(
             io.stderr,
             "error: usage: munio self plan validate <path|-> [--expected-sha512 <hex>]"
         );
-        return ExitCode::UsageError;
+        return MunioExitCode::UsageError;
     };
-
-    let mut expected_sha512: Option<Sha512Digest> = None;
-    let mut idx = 0usize;
-    while idx < rest.len() {
-        match rest[idx].as_str() {
-            "--expected-sha512" => {
-                let Some(hex) = rest.get(idx + 1) else {
-                    let _ = writeln!(io.stderr, "error: missing value for --expected-sha512");
-                    return ExitCode::UsageError;
-                };
-                match Sha512Digest::from_hex(hex) {
-                    Ok(digest) => expected_sha512 = Some(digest),
-                    Err(err) => {
-                        let _ = writeln!(io.stderr, "error: invalid --expected-sha512: {err}");
-                        return ExitCode::ValidationError;
-                    }
-                }
-                idx += 2;
-            }
-            unknown => {
-                let _ = writeln!(io.stderr, "error: unexpected argument `{unknown}`");
-                return ExitCode::UsageError;
-            }
-        }
-    }
 
     let raw = match read_input_bytes(path_arg, io) {
         Ok(bytes) => bytes,
@@ -353,7 +451,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
         Ok(plan) => plan,
         Err(err) => {
             let _ = writeln!(io.stderr, "error: {err}");
-            return ExitCode::ValidationError;
+            return MunioExitCode::ValidationError;
         }
     };
 
@@ -367,7 +465,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
             expected.to_hex(),
             computed.to_hex()
         );
-        return ExitCode::ValidationError;
+        return MunioExitCode::ValidationError;
     }
 
     let mut obj = BTreeMap::new();
@@ -377,20 +475,24 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> ExitCode {
         JsonValue::String(compiled.snapshot.plan_id),
     );
     obj.insert(
-        "canonical_sha512".to_owned(),
+        "plan_canonical_sha512".to_owned(),
         JsonValue::String(computed.to_hex()),
     );
-    write_json_line(io.stdout, &JsonValue::Object(obj))
+    write_json_line(io, &JsonValue::Object(obj))
 }
 
-fn write_json_line(out: &mut dyn Write, value: &JsonValue) -> ExitCode {
+fn write_json_line(io: &mut CliIo<'_>, value: &JsonValue) -> MunioExitCode {
     match value.to_canonical_string() {
         Ok(rendered) => {
-            if writeln!(out, "{rendered}").is_err() {
-                return ExitCode::GeneralError;
+            if let Err(err) = writeln!(io.stdout, "{rendered}") {
+                let _ = writeln!(io.stderr, "error: failed to write JSON output: {err}");
+                return MunioExitCode::GeneralError;
             }
-            ExitCode::Ok
+            MunioExitCode::Ok
         }
-        Err(_) => ExitCode::GeneralError,
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error: failed to encode canonical JSON: {err}");
+            MunioExitCode::GeneralError
+        }
     }
 }

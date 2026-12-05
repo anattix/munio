@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 
+use crate::ids::format_escaped_bounded;
+
 /// Minimum IEEE-754 exact integer admitted by MCJ-1 (`-(2^53 - 1)`).
 pub const MCJ1_MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
 
@@ -50,7 +52,10 @@ impl fmt::Display for Mcj1Error {
                 write!(f, "mcj1: unexpected byte at offset {offset}")
             }
             Self::TrailingData => f.write_str("mcj1: trailing data after root value"),
-            Self::DuplicateKey(k) => write!(f, "mcj1: duplicate object key `{k}`"),
+            Self::DuplicateKey(k) => {
+                let safe = format_escaped_bounded(k, 64);
+                write!(f, "mcj1: duplicate object key `{safe}`")
+            }
             Self::IntegerOutOfRange => f.write_str("mcj1: integer outside safe 53-bit range"),
             Self::NonIntegerNumber => f.write_str("mcj1: floating-point numbers are not allowed"),
             Self::InvalidEscape => f.write_str("mcj1: invalid string escape sequence"),
@@ -255,7 +260,6 @@ impl<'a> Parser<'a> {
                 }
             }
             Some(b'1'..=b'9') => {
-                self.pos += 1;
                 while matches!(self.peek(), Some(b'0'..=b'9')) {
                     self.pos += 1;
                 }
@@ -419,16 +423,45 @@ impl<'a> Parser<'a> {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn mcj1_safe_integer_bounds_and_roundtrip() {
+        let n: i64 = kani::any();
+        let val = JsonValue::Int(n);
+        let serialized = val.to_canonical_string();
+        if (MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(&n) {
+            assert!(serialized.is_ok());
+        } else {
+            assert_eq!(serialized, Err(Mcj1Error::IntegerOutOfRange));
+        }
+    }
+
+    #[kani::proof]
+    fn mcj1_depth_bound_enforced() {
+        let depth: usize = kani::any();
+        kani::assume(depth <= MCJ1_MAX_DEPTH + 4);
+        let mut out = String::new();
+        let res = JsonValue::Null.write_canonical(&mut out, depth);
+        if depth > MCJ1_MAX_DEPTH {
+            assert_eq!(res, Err(Mcj1Error::MaxDepthExceeded));
+        } else {
+            assert_eq!(res, Ok(()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn canonicalizes_object_keys_in_utf16_code_unit_order() {
-        // RFC 8785 §3.2.3: U+E000 sorts BEFORE U+1F600 in UTF-16 (0xE000 > 0xD83D, wait: 0xD83D < 0xE000!)
-        // U+1F600 encodes as [0xD83D, 0xDE00]; U+E000 encodes as [0xE000].
+        // RFC 8785 §3.2.3: U+1F600 encodes as [0xD83D, 0xDE00] and U+E000 encodes as [0xE000].
         // In UTF-8, U+E000 (0xEE 0x80 0x80) < U+1F600 (0xF0 0x9F 0x98 0x80),
-        // whereas in UTF-16, U+1F600 (0xD83D) < U+E000 (0xE000)!
+        // whereas in UTF-16 code-unit order, U+1F600 (0xD83D) < U+E000 (0xE000).
         let input = "{\"\u{E000}\":1,\"\u{1F600}\":2,\"b\":3,\"a\":4}";
         let expected = "{\"a\":4,\"b\":3,\"\u{1F600}\":2,\"\u{E000}\":1}";
         assert_eq!(canonicalize(input).as_deref(), Ok(expected));
@@ -548,5 +581,89 @@ mod tests {
             obj_over_limit.to_canonical_string(),
             Err(Mcj1Error::MaxDepthExceeded)
         );
+    }
+
+    #[test]
+    fn parser_enforces_exact_depth_64_for_arrays_objects_mixed_and_100k_nesting() {
+        // Exact depth 64 objects accepted; 65 rejected.
+        let mut obj64 = String::from("null");
+        for _ in 0..MCJ1_MAX_DEPTH {
+            obj64 = format!("{{\"k\":{obj64}}}");
+        }
+        assert!(parse(&obj64).is_ok());
+        let obj65 = format!("{{\"k\":{obj64}}}");
+        assert_eq!(parse(&obj65), Err(Mcj1Error::MaxDepthExceeded));
+
+        // Exact depth 64 arrays accepted; 65 rejected.
+        let mut arr64 = String::from("0");
+        for _ in 0..MCJ1_MAX_DEPTH {
+            arr64 = format!("[{arr64}]");
+        }
+        assert!(parse(&arr64).is_ok());
+        let arr65 = format!("[{arr64}]");
+        assert_eq!(parse(&arr65), Err(Mcj1Error::MaxDepthExceeded));
+
+        // Exact depth 64 alternating array/object accepted; 65 rejected.
+        let mut mixed64 = String::from("true");
+        for idx in 0..MCJ1_MAX_DEPTH {
+            if idx % 2 == 0 {
+                mixed64 = format!("[{mixed64}]");
+            } else {
+                mixed64 = format!("{{\"m\":{mixed64}}}");
+            }
+        }
+        assert!(parse(&mixed64).is_ok());
+        let mixed65 = format!("{{\"m\":{mixed64}}}");
+        assert_eq!(parse(&mixed65), Err(Mcj1Error::MaxDepthExceeded));
+
+        // Extreme nesting (100,000) fails fast with MaxDepthExceeded without stack overflow.
+        let deep_arrays = "[".repeat(100_000);
+        assert_eq!(parse(&deep_arrays), Err(Mcj1Error::MaxDepthExceeded));
+        let deep_objects = "{\"a\":".repeat(100_000);
+        assert_eq!(parse(&deep_objects), Err(Mcj1Error::MaxDepthExceeded));
+
+        // DuplicateKey Display escapes control characters.
+        let err = Mcj1Error::DuplicateKey("k\x1b[31m\r\n".to_string());
+        let rendered = format!("{err}");
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\r'));
+
+        // Cover error Display formatting and remaining parser syntax errors.
+        for (input, expected) in [
+            ("", Mcj1Error::UnexpectedEof),
+            ("tru", Mcj1Error::UnexpectedByte { offset: 0 }),
+            ("01", Mcj1Error::UnexpectedByte { offset: 1 }),
+            ("-", Mcj1Error::UnexpectedByte { offset: 1 }),
+            ("[1 2]", Mcj1Error::UnexpectedByte { offset: 3 }),
+            ("[1", Mcj1Error::UnexpectedEof),
+            ("{1:2}", Mcj1Error::UnexpectedByte { offset: 1 }),
+            (r#"{"a" 1}"#, Mcj1Error::UnexpectedByte { offset: 5 }),
+            (r#"{"a":1 2}"#, Mcj1Error::UnexpectedByte { offset: 7 }),
+            (r#"{"a":1"#, Mcj1Error::UnexpectedEof),
+            (r#""unterminated"#, Mcj1Error::UnexpectedEof),
+            (r#""\"#, Mcj1Error::UnexpectedEof),
+            (r#""\x""#, Mcj1Error::InvalidEscape),
+            (r#""\uD83D\u0041""#, Mcj1Error::InvalidEscape),
+            ("?", Mcj1Error::UnexpectedByte { offset: 0 }),
+        ] {
+            assert_eq!(parse(input), Err(expected.clone()), "input: {input}");
+            assert!(!format!("{expected}").is_empty());
+        }
+        assert_eq!(parse("[]"), Ok(JsonValue::Array(Vec::new())));
+        assert_eq!(parse("{}"), Ok(JsonValue::Object(BTreeMap::new())));
+        assert_eq!(
+            JsonValue::Int(MCJ1_MAX_SAFE_INT + 1).to_canonical_string(),
+            Err(Mcj1Error::IntegerOutOfRange)
+        );
+        for err in [
+            Mcj1Error::TrailingData,
+            Mcj1Error::IntegerOutOfRange,
+            Mcj1Error::NonIntegerNumber,
+            Mcj1Error::InvalidEscape,
+            Mcj1Error::UnescapedControlChar,
+            Mcj1Error::MaxDepthExceeded,
+        ] {
+            assert!(format!("{err}").starts_with("mcj1:"));
+        }
     }
 }

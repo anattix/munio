@@ -33,7 +33,7 @@ fn binary_rejects_non_utf8_argument_without_panicking() {
         .output();
     assert!(out.is_ok());
     if let Ok(output) = out {
-        // ExitCode::UsageError is 2; must never panic with exit code 101.
+        // MunioExitCode::UsageError is 2; must never panic with exit code 101.
         assert_eq!(output.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("not valid UTF-8"));
