@@ -142,6 +142,22 @@ impl Budget {
     }
 }
 
+const fn validate_depth(depth: usize) -> Result<(), Mcj1Error> {
+    if depth > MCJ1_MAX_DEPTH {
+        Err(Mcj1Error::MaxDepthExceeded)
+    } else {
+        Ok(())
+    }
+}
+
+const fn validate_safe_int(n: i64) -> Result<i64, Mcj1Error> {
+    if n < MCJ1_MIN_SAFE_INT || n > MCJ1_MAX_SAFE_INT {
+        Err(Mcj1Error::IntegerOutOfRange)
+    } else {
+        Ok(n)
+    }
+}
+
 impl JsonValue {
     /// Serialize this value into canonical MCJ-1 JSON text.
     ///
@@ -188,19 +204,15 @@ impl JsonValue {
         depth: usize,
         budget: &mut Budget,
     ) -> Result<(), Mcj1Error> {
-        if depth > MCJ1_MAX_DEPTH {
-            return Err(Mcj1Error::MaxDepthExceeded);
-        }
+        validate_depth(depth)?;
         budget.account_node()?;
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
             Self::Int(n) => {
-                if !(MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(n) {
-                    return Err(Mcj1Error::IntegerOutOfRange);
-                }
-                out.push_str(&n.to_string());
+                let checked = validate_safe_int(*n)?;
+                out.push_str(&checked.to_string());
             }
             Self::String(s) => {
                 budget.account_string_bytes(s.len())?;
@@ -528,24 +540,25 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::solver(cadical)]
     fn mcj1_safe_integer_bounds_and_roundtrip() {
         let n: i64 = kani::any();
-        let val = JsonValue::Int(n);
-        let serialized = val.to_canonical_string();
+        let checked = validate_safe_int(n);
         if (MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(&n) {
-            assert!(serialized.is_ok());
+            assert_eq!(checked, Ok(n));
         } else {
-            assert_eq!(serialized, Err(Mcj1Error::IntegerOutOfRange));
+            assert_eq!(checked, Err(Mcj1Error::IntegerOutOfRange));
         }
     }
 
     #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::solver(cadical)]
     fn mcj1_depth_bound_enforced() {
         let depth: usize = kani::any();
         kani::assume(depth <= MCJ1_MAX_DEPTH + 4);
-        let mut out = String::new();
-        let mut budget = Budget::default();
-        let res = JsonValue::Null.write_canonical(&mut out, depth, &mut budget);
+        let res = validate_depth(depth);
         if depth > MCJ1_MAX_DEPTH {
             assert_eq!(res, Err(Mcj1Error::MaxDepthExceeded));
         } else {

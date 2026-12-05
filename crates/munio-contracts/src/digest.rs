@@ -202,6 +202,8 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
     fn digest_byte_hex_roundtrip() {
         let b: u8 = kani::any();
         let bytes = [b];
@@ -211,6 +213,8 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::solver(cadical)]
     fn digest_nibble_rejects_uppercase_and_non_hex() {
         let b: u8 = kani::any();
         let res = decode_nibble(b, 0);
