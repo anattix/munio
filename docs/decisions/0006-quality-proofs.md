@@ -8,15 +8,24 @@
 
 Quality assurance is enforced through executable Rust gates in `xtask` and `ci/gates.toml`:
 
-- **Bootstrap Decision Scope (`coverage.xtask_decisions`):** `xtask/src/policy.rs`,
+- **Task Decision Scope (`coverage.xtask_decisions`):** `xtask/src/policy.rs`,
   `xtask/src/hygiene.rs`, and `xtask/src/evidence.rs` each require `>= 95%` line coverage
   (`cargo-llvm-cov`) and `0` surviving viable non-equivalent mutants (`cargo-mutants`).
-- **Bootstrap Glue Scope (`coverage.xtask_glue`):** `xtask/src/quality.rs`, `xtask/src/main.rs`,
+- **Core Decision Scope (`coverage.core_decisions`):** All core domain, cryptographic primitive,
+  canonicalization, planner, quorum, and trust-floor decision files (`munio-contracts`,
+  `munio-crypto` including `sha256.rs`/`sha512.rs`/`sha3.rs`, and `munio-kernel`) require
+  `>= 95%` line coverage and `0` surviving viable non-equivalent mutants.
+- **CLI Surface Scope (`coverage.cli_surface`):** `crates/munio-cli/src/lib.rs` requires `>= 90%`
+  line coverage; process/stdio glue relies on integration tests rather than mutation testing.
+- **Task Glue Scope (`coverage.xtask_glue`):** `xtask/src/quality.rs`, `xtask/src/main.rs`,
   and `xtask/src/lib.rs` remain in all-files coverage reports and contain no decision logic
   (`hygiene-glue-ownership`).
-- **Formal Verification:** 39 bounded `Kani` harnesses land alongside their owning functions in
-  `munio-contracts` and `munio-kernel` (starting Wave 0), plus 1 unbounded `Verus` refinement
-  obligation (`V-1`) in a separate workspace (`proofs/munio-verus-trust-floor`) at Wave 5.
+- **Formal Verification (`gates.kani_proofs`):** Bounded `Kani` harnesses land alongside their
+  owning functions in `munio-contracts` and `munio-kernel` and are enumerated explicitly in
+  `ci/gates.toml`. `xtask` executes each harness individually with the declared solver (`cadical`)
+  under an enforced per-harness wall-clock timeout, failing closed as `blocked` on timeout or
+  resource exhaustion. Unbounded `Verus` refinement obligations live in a dedicated proof workspace
+  (`proofs/munio-verus-trust-floor`).
 
 ## Alternatives Considered
 

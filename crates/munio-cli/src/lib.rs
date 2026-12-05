@@ -142,11 +142,11 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self plan inspect <path|->                   Canonicalize and inspect a plan"
+        "  self plan inspect [--] <path|->              Canonicalize and inspect a plan"
     )?;
     writeln!(
         out,
-        "  self plan validate <path|-> [--expected-sha512 <hex>]  Validate a plan and optional digest"
+        "  self plan validate [--expected-sha512 <hex>] [--] <path|->  Validate a plan (domain-separated munio.plan.canonical.v1 SHA-512)"
     )?;
     for module in modules {
         writeln!(out, "  {:<44} {}", module.name(), module.summary())?;
@@ -273,7 +273,18 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
 fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "powerpc64"
+        )
+    ))]
     const O_NONBLOCK: i32 = 0o4000;
     #[cfg(any(
         target_os = "macos",
@@ -284,6 +295,27 @@ fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
         target_os = "dragonfly"
     ))]
     const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "powerpc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    compile_error!("O_NONBLOCK constant is not verified for this Unix target");
 
     OpenOptions::new()
         .read(true)
@@ -383,11 +415,18 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
 }
 
 fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
-    if args.len() != 1 {
-        let _ = writeln!(io.stderr, "error: usage: munio self plan inspect <path|->");
-        return MunioExitCode::UsageError;
-    }
-    let raw = match read_input_bytes(&args[0], io) {
+    let path_arg = match args {
+        [single] if single == "-" || !single.starts_with('-') => single.as_str(),
+        [sep, path] if sep == "--" => path.as_str(),
+        _ => {
+            let _ = writeln!(
+                io.stderr,
+                "error: usage: munio self plan inspect [--] <path|->"
+            );
+            return MunioExitCode::UsageError;
+        }
+    };
+    let raw = match read_input_bytes(path_arg, io) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -441,8 +480,16 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     );
     obj.insert("action_count".to_owned(), JsonValue::Int(action_count));
     obj.insert(
+        "digest_profile".to_owned(),
+        JsonValue::String("munio.plan.canonical.v1".to_owned()),
+    );
+    obj.insert(
         "plan_canonical_sha512".to_owned(),
         JsonValue::String(plan_canonical_sha512.to_hex()),
+    );
+    obj.insert(
+        "cas_digest_profile".to_owned(),
+        JsonValue::String("munio.cas.blob.v1".to_owned()),
     );
     obj.insert(
         "cas_object_sha256".to_owned(),
@@ -459,11 +506,15 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
 fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let mut path_arg: Option<&str> = None;
     let mut expected_sha512: Option<Sha512Digest> = None;
+    let mut end_of_options = false;
     let mut idx = 0usize;
 
     while idx < args.len() {
         let arg = args[idx].as_str();
-        if arg == "--expected-sha512" {
+        if !end_of_options && arg == "--" {
+            end_of_options = true;
+            idx += 1;
+        } else if !end_of_options && arg == "--expected-sha512" {
             if expected_sha512.is_some() {
                 let _ = writeln!(io.stderr, "error: duplicate --expected-sha512 flag");
                 return MunioExitCode::UsageError;
@@ -480,7 +531,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
                 }
             }
             idx += 2;
-        } else if let Some(hex) = arg.strip_prefix("--expected-sha512=") {
+        } else if !end_of_options && let Some(hex) = arg.strip_prefix("--expected-sha512=") {
             if expected_sha512.is_some() {
                 let _ = writeln!(io.stderr, "error: duplicate --expected-sha512 flag");
                 return MunioExitCode::UsageError;
@@ -493,7 +544,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
                 }
             }
             idx += 1;
-        } else if arg != "-" && arg.starts_with('-') {
+        } else if !end_of_options && arg != "-" && arg.starts_with('-') {
             let safe = format_escaped_bounded(arg, 128);
             let _ = writeln!(io.stderr, "error: unexpected argument `{safe}`");
             return MunioExitCode::UsageError;
@@ -511,7 +562,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let Some(path_arg) = path_arg else {
         let _ = writeln!(
             io.stderr,
-            "error: usage: munio self plan validate <path|-> [--expected-sha512 <hex>]"
+            "error: usage: munio self plan validate [--expected-sha512 <hex>] [--] <path|->"
         );
         return MunioExitCode::UsageError;
     };
@@ -547,6 +598,10 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     obj.insert(
         "plan_id".to_owned(),
         JsonValue::String(compiled.snapshot.plan_id),
+    );
+    obj.insert(
+        "digest_profile".to_owned(),
+        JsonValue::String("munio.plan.canonical.v1".to_owned()),
     );
     obj.insert(
         "plan_canonical_sha512".to_owned(),

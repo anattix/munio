@@ -219,6 +219,7 @@ impl JsonValue {
                 write_canonical_string(s, out);
             }
             Self::Array(items) => {
+                validate_depth(depth + 1)?;
                 out.push('[');
                 for (idx, item) in items.iter().enumerate() {
                     if idx > 0 {
@@ -229,6 +230,7 @@ impl JsonValue {
                 out.push(']');
             }
             Self::Object(map) => {
+                validate_depth(depth + 1)?;
                 let mut entries: Vec<(&String, &JsonValue)> = map.iter().collect();
                 entries.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
                 out.push('{');
@@ -322,19 +324,16 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
+        let count = self.bytes.get(self.pos..).map_or(0, |rest| {
+            rest.iter()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                .count()
+        });
+        self.pos = self.pos.saturating_add(count);
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, Mcj1Error> {
-        if depth > MCJ1_MAX_DEPTH {
-            return Err(Mcj1Error::MaxDepthExceeded);
-        }
+        validate_depth(depth)?;
         self.budget.account_node()?;
         let b = self.peek().ok_or(Mcj1Error::UnexpectedEof)?;
         match b {
@@ -342,8 +341,14 @@ impl<'a> Parser<'a> {
             b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
             b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
             b'"' => self.parse_string().map(JsonValue::String),
-            b'[' => self.parse_array(depth + 1),
-            b'{' => self.parse_object(depth + 1),
+            b'[' => {
+                validate_depth(depth + 1)?;
+                self.parse_array(depth + 1)
+            }
+            b'{' => {
+                validate_depth(depth + 1)?;
+                self.parse_object(depth + 1)
+            }
             b'-' | b'0'..=b'9' => self.parse_int(),
             _ => Err(Mcj1Error::UnexpectedByte { offset: self.pos }),
         }
@@ -372,9 +377,10 @@ impl<'a> Parser<'a> {
                 }
             }
             Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
+                let count = self.bytes.get(self.pos..).map_or(0, |rest| {
+                    rest.iter().take_while(|b| b.is_ascii_digit()).count()
+                });
+                self.pos = self.pos.saturating_add(count);
             }
             _ => return Err(Mcj1Error::UnexpectedByte { offset: self.pos }),
         }
@@ -729,6 +735,48 @@ mod tests {
         assert!(parse(&mixed64).is_ok());
         let mixed65 = format!("{{\"m\":{mixed64}}}");
         assert_eq!(parse(&mixed65), Err(Mcj1Error::MaxDepthExceeded));
+
+        // Exact depth 64 empty arrays accepted; 65 empty arrays rejected (parser & serializer).
+        let empty_arr64_str = format!(
+            "{}{}",
+            "[".repeat(MCJ1_MAX_DEPTH),
+            "]".repeat(MCJ1_MAX_DEPTH)
+        );
+        let empty_arr64 = parse(&empty_arr64_str);
+        assert!(empty_arr64.is_ok());
+        if let Ok(val) = empty_arr64 {
+            assert_eq!(val.to_canonical_string(), Ok(empty_arr64_str.clone()));
+            let over_val = JsonValue::Array(alloc::vec![val]);
+            assert_eq!(
+                over_val.to_canonical_string(),
+                Err(Mcj1Error::MaxDepthExceeded)
+            );
+        }
+        let empty_arr65_str = format!(
+            "{}{}",
+            "[".repeat(MCJ1_MAX_DEPTH + 1),
+            "]".repeat(MCJ1_MAX_DEPTH + 1)
+        );
+        assert_eq!(parse(&empty_arr65_str), Err(Mcj1Error::MaxDepthExceeded));
+
+        // Exact depth 64 empty objects accepted; 65 empty objects rejected (parser & serializer).
+        let mut empty_obj64_str = String::from("{}");
+        for _ in 1..MCJ1_MAX_DEPTH {
+            empty_obj64_str = format!("{{\"k\":{empty_obj64_str}}}");
+        }
+        let empty_obj64 = parse(&empty_obj64_str);
+        assert!(empty_obj64.is_ok());
+        if let Ok(val) = empty_obj64 {
+            assert_eq!(val.to_canonical_string(), Ok(empty_obj64_str.clone()));
+            let mut over_map = BTreeMap::new();
+            over_map.insert("k".to_string(), val);
+            assert_eq!(
+                JsonValue::Object(over_map).to_canonical_string(),
+                Err(Mcj1Error::MaxDepthExceeded)
+            );
+        }
+        let empty_obj65_str = format!("{{\"k\":{empty_obj64_str}}}");
+        assert_eq!(parse(&empty_obj65_str), Err(Mcj1Error::MaxDepthExceeded));
 
         // Extreme nesting (100,000) fails fast with MaxDepthExceeded without stack overflow.
         let deep_arrays = "[".repeat(100_000);

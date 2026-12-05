@@ -145,6 +145,111 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
     Ok(rules)
 }
 
+/// Parsed `[gates.kani_proofs]` configuration from `ci/gates.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KaniGateConfig {
+    pub(crate) solver: String,
+    pub(crate) harness_timeout_seconds: u64,
+    pub(crate) harnesses: Vec<KaniHarnessTarget>,
+}
+
+/// A single bounded Kani proof target mapped to its Cargo package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KaniHarnessTarget {
+    pub(crate) package: String,
+    pub(crate) harness: String,
+}
+
+/// Parse `[gates.kani_proofs]` from `ci/gates.toml`, failing closed on missing or invalid fields.
+pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig, String> {
+    let mut in_section = false;
+    let mut in_harnesses = false;
+    let mut solver: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut raw_harnesses: Vec<String> = Vec::new();
+
+    for raw_line in gates_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_harnesses = false;
+            in_section = header.trim() == "gates.kani_proofs";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if in_harnesses {
+            raw_harnesses.extend(parse_quoted_strings(line));
+            if line.contains(']') {
+                in_harnesses = false;
+            }
+            continue;
+        }
+        if let Some(rhs) = line.strip_prefix("harnesses")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let val = val.trim();
+            raw_harnesses.extend(parse_quoted_strings(val));
+            if !val.contains(']') {
+                in_harnesses = true;
+            }
+        } else if let Some(rhs) = line.strip_prefix("solver")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let parsed = parse_quoted_strings(val.trim()).into_iter().next();
+            solver = parsed.filter(|s| !s.is_empty());
+        } else if let Some(rhs) = line.strip_prefix("harness_timeout_seconds")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let parsed = val
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("invalid harness_timeout_seconds `{val}`: {e}"))?;
+            timeout_secs = Some(parsed);
+        }
+    }
+
+    let solver =
+        solver.ok_or_else(|| "[gates.kani_proofs] missing non-empty `solver`".to_owned())?;
+    let harness_timeout_seconds = timeout_secs.filter(|&v| v > 0).ok_or_else(|| {
+        "[gates.kani_proofs] missing positive `harness_timeout_seconds`".to_owned()
+    })?;
+    if raw_harnesses.is_empty() {
+        return Err("[gates.kani_proofs] declared zero harnesses".to_owned());
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut harnesses = Vec::with_capacity(raw_harnesses.len());
+    for harness in raw_harnesses {
+        let Some((crate_ident, rest)) = harness.split_once("::") else {
+            return Err(format!(
+                "[gates.kani_proofs] invalid harness path `{harness}` (expected `<crate>::<path>`)"
+            ));
+        };
+        if crate_ident.is_empty() || rest.is_empty() {
+            return Err(format!(
+                "[gates.kani_proofs] invalid harness path `{harness}` (empty crate or symbol)"
+            ));
+        }
+        if !seen.insert(harness.clone()) {
+            return Err(format!("[gates.kani_proofs] duplicate harness `{harness}`"));
+        }
+        harnesses.push(KaniHarnessTarget {
+            package: crate_ident.replace('_', "-"),
+            harness,
+        });
+    }
+
+    Ok(KaniGateConfig {
+        solver,
+        harness_timeout_seconds,
+        harnesses,
+    })
+}
+
 /// Derive the deduplicated ordered list of source files that require zero surviving viable
 /// non-equivalent mutants across every `[coverage.*]` section in `ci/gates.toml`.
 pub(crate) fn mutation_target_paths(gates_toml: &str) -> Result<Vec<String>, String> {
@@ -1000,6 +1105,66 @@ mutation_requirement = "none"
             "00",
         ] {
             assert!(parse_json_strict(bad).is_err(), "expected error for: {bad}");
+        }
+    }
+
+    #[test]
+    fn parse_kani_gate_config_enforces_solver_timeout_and_unique_harnesses() {
+        let valid = r#"
+[gates.kani_proofs]
+solver = "cadical"
+harness_timeout_seconds = 120
+harnesses = [
+    "munio_contracts::digest::kani_proofs::a",
+    "munio_kernel::quorum::kani_proofs::b",
+]
+"#;
+        let parsed = parse_kani_gate_config(valid);
+        assert_eq!(
+            parsed,
+            Ok(KaniGateConfig {
+                solver: "cadical".to_owned(),
+                harness_timeout_seconds: 120,
+                harnesses: vec![
+                    KaniHarnessTarget {
+                        package: "munio-contracts".to_owned(),
+                        harness: "munio_contracts::digest::kani_proofs::a".to_owned(),
+                    },
+                    KaniHarnessTarget {
+                        package: "munio-kernel".to_owned(),
+                        harness: "munio_kernel::quorum::kani_proofs::b".to_owned(),
+                    },
+                ],
+            })
+        );
+
+        let inline = r#"
+[gates.kani_proofs]
+solver = "cadical"
+harness_timeout_seconds = 30
+harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
+[other]
+ignored = true
+"#;
+        assert!(parse_kani_gate_config(inline).is_ok());
+
+        for bad in [
+            "",
+            "[gates.kani_proofs]\nharness_timeout_seconds = 10\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"\"\nharness_timeout_seconds = 10\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 0\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = nope\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = []\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"no_separator\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"::empty_crate\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"a::\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"a::b\", \"a::b\"]\n",
+        ] {
+            assert!(
+                parse_kani_gate_config(bad).is_err(),
+                "expected error for:\n{bad}"
+            );
         }
     }
 }

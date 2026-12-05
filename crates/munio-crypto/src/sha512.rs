@@ -116,7 +116,7 @@ impl Sha512Hasher {
     pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
 
-        if self.buffer_len > 0 {
+        if self.buffer_len != 0 {
             let take = (128 - self.buffer_len).min(data.len());
             self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
             self.buffer_len += take;
@@ -197,14 +197,14 @@ fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for i in 0..80 {
         let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-        let ch = (e & f) ^ ((!e) & g);
+        let ch = g ^ (e & (f ^ g));
         let temp1 = h
             .wrapping_add(s1)
             .wrapping_add(ch)
             .wrapping_add(ROUND_CONSTANTS[i])
             .wrapping_add(w[i]);
         let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let maj = a ^ ((a ^ b) & (a ^ c));
         let temp2 = s0.wrapping_add(maj);
 
         h = g;

@@ -337,7 +337,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     let log_path = dir.join("cargo-invocations.log");
     let fake_cargo = dir.join("fake-cargo.sh");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  exec sleep 10\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nexit 0\n",
         log_path.display()
     );
     // Create directly with mode 0o755 via open(O_CREAT) so no post-hoc chmod(2) syscall is used.
@@ -361,6 +361,9 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-contracts/src/plan.rs",
         "crates/munio-contracts/src/digest.rs",
         "crates/munio-crypto/src/digest.rs",
+        "crates/munio-crypto/src/sha256.rs",
+        "crates/munio-crypto/src/sha512.rs",
+        "crates/munio-crypto/src/sha3.rs",
         "crates/munio-kernel/src/planner.rs",
         "crates/munio-kernel/src/quorum.rs",
         "crates/munio-kernel/src/trust.rs",
@@ -422,8 +425,14 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "deny --all-features check",
         "vet --locked",
         "llvm-cov --workspace --locked --json --summary-only",
-        "mutants --no-times --timeout 60",
-        "kani --workspace",
+        "mutants --no-times --timeout 60 -o ",
+        "kani -p munio-contracts --harness munio_contracts::digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
+        "kani -p munio-contracts --harness munio_contracts::digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
+        "kani -p munio-contracts --harness munio_contracts::ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
+        "kani -p munio-contracts --harness munio_contracts::mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
+        "kani -p munio-contracts --harness munio_contracts::mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip --solver cadical",
+        "kani -p munio-kernel --harness munio_kernel::quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
+        "kani -p munio-kernel --harness munio_kernel::trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
     ] {
         if !logged.contains(expected) {
             return Err(format!(
@@ -484,6 +493,130 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         }
     }
 
+    // Stalled Kani child must be killed promptly and reported as blocked.
+    let started = std::time::Instant::now();
+    let timeout_out = Command::new(xtask_bin)
+        .args(["ci", "--tier", "full", "--root", root_str])
+        .env("CARGO", &fake_cargo)
+        .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
+        .env("SLEEP_ON_SUBCOMMAND", "kani")
+        .env("MUNIO_XTASK_KANI_TIMEOUT_SECS", "1")
+        .output()
+        .map_err(|e| format!("spawn xtask ci full (kani-timeout): {e}"))?;
+    let elapsed = started.elapsed();
+    if timeout_out.status.success() {
+        return Err("xtask ci full unexpectedly passed when kani timed out".to_owned());
+    }
+    let timeout_stderr = String::from_utf8_lossy(&timeout_out.stderr);
+    if !timeout_stderr.contains("blocked:") || !timeout_stderr.contains("exceeded timeout") {
+        return Err(format!(
+            "kani timeout stderr did not report blocked timeout: {timeout_stderr}"
+        ));
+    }
+    if elapsed >= std::time::Duration::from_secs(6) {
+        return Err(format!(
+            "kani timeout did not terminate stalled child promptly: {elapsed:?}"
+        ));
+    }
+
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    let root = repo_root()?;
+    let gates_toml = fs::read_to_string(root.join("ci/gates.toml"))
+        .map_err(|e| format!("read ci/gates.toml: {e}"))?;
+
+    // Extract declared harnesses from [gates.kani_proofs].
+    let mut declared = BTreeSet::new();
+    let mut in_kani = false;
+    let mut in_harnesses = false;
+    for raw_line in gates_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_kani = header.trim() == "gates.kani_proofs";
+            in_harnesses = false;
+            continue;
+        }
+        if !in_kani {
+            continue;
+        }
+        if line.starts_with("harnesses") && line.contains('=') {
+            in_harnesses = true;
+        }
+        if in_harnesses {
+            let mut rest = line;
+            while let Some(s) = rest.find('"') {
+                let after = &rest[s + 1..];
+                let Some(e) = after.find('"') else {
+                    break;
+                };
+                declared.insert(after[..e].to_owned());
+                rest = &after[e + 1..];
+            }
+            if line.contains(']') {
+                in_harnesses = false;
+            }
+        }
+    }
+
+    // Discover every #[kani::proof] function under crates/*/src/*.rs.
+    let mut discovered = BTreeSet::new();
+    let crates_dir = root.join("crates");
+    for entry in fs::read_dir(&crates_dir).map_err(|e| format!("read crates/: {e}"))? {
+        let crate_dir = entry.map_err(|e| format!("crates entry: {e}"))?.path();
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let Some(crate_dir_name) = crate_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let crate_ident = crate_dir_name.replace('-', "_");
+        let src_dir = crate_dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        for src_entry in fs::read_dir(&src_dir).map_err(|e| format!("read src/: {e}"))? {
+            let file_path = src_entry.map_err(|e| format!("src entry: {e}"))?.path();
+            if file_path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let Some(mod_name) = file_path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let content =
+                fs::read_to_string(&file_path).map_err(|e| format!("read {file_path:?}: {e}"))?;
+            let lines: Vec<&str> = content.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if line.trim() == "#[kani::proof]" {
+                    // Find the next `fn <name>(` line (skipping additional #[kani::...] attributes).
+                    let fn_name = lines[idx + 1..]
+                        .iter()
+                        .map(|l| l.trim())
+                        .find(|l| l.starts_with("fn "))
+                        .and_then(|l| l.strip_prefix("fn "))
+                        .and_then(|l| l.split('(').next())
+                        .map(str::trim)
+                        .ok_or_else(|| {
+                            format!(
+                                "could not locate fn after #[kani::proof] in {}",
+                                file_path.display()
+                            )
+                        })?;
+                    discovered.insert(format!("{crate_ident}::{mod_name}::kani_proofs::{fn_name}"));
+                }
+            }
+        }
+    }
+
+    if declared != discovered {
+        return Err(format!(
+            "ci/gates.toml [gates.kani_proofs].harnesses mismatch:\n  declared:   {declared:?}\n  discovered: {discovered:?}"
+        ));
+    }
     Ok(())
 }

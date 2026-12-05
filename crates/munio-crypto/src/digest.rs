@@ -237,8 +237,120 @@ mod tests {
     }
 
     #[test]
-    fn nist_cavp_monte_carlo_1000_round_chained_vectors() {
-        // SHA-256 1000-round CAVP Monte Carlo chain.
+    fn boundary_length_byte_vectors_match_reference_digests() {
+        // Cross-check SHA-256 (64-byte block, 55/56 padding split),
+        // SHA-512 (128-byte block, 111/112 padding split), and
+        // SHA3-512 (72-byte Keccak rate) across every block/rate boundary.
+        let cases: &[(usize, &str, &str, &str)] = &[
+            (
+                55,
+                "bf914f015cb740a4f6e96e8fa7f74f2176690cbd8a680c31edaabe960010aac2",
+                "eaf2985b1b655227ae381b5b98c0930f05fd867bdf3b961b62dd2652ead9dcb3a811b579595212bc375c61e52b473f5a4022e3a62a670b105750472d5d4b01ac",
+                "5c875c29ee6521d4780ef6f3c8749cd08608ed3b5382f6b2fe41a8cd8aa7603f621f42974c640761c4ecb36624e801ae27da06895f0ea7ab2d8f5363f12149a6",
+            ),
+            (
+                56,
+                "00d0a20468c67ad008bc2eedefc80807244fe8ac10cd8b80daf4a4131507c7b9",
+                "05aa0eb32a14358b57683cd4f1960109d99c6ee413337181e79f3a3da7bd5123020c1662eaf733db817a7beef3a64d0322bc2a3ee9b9dfb36fc9dac410ed127c",
+                "93ecc8805ee9c008182934aeb18010a73e6112e0ca82ffe1972773086d447d409bd96608e5fa0d7f5a381fb0ff214d4ffa82d92bde69d1a281912d383293d876",
+            ),
+            (
+                63,
+                "3c1b4a8e85b28e59cebfd68ebd452e369762511123db8b33ca25c2b48c87e4e7",
+                "bcafb584320bf979339888613a7c7879176e0c77f48cc97e3d2817a164992e53cd9cdbf1a4a36cb637949797bb9278ce5bf3679c1554ba45d3acbf807d704bc8",
+                "3cbac76f6ce6ffa3c71fc0a7cacbed20c7ee9f3706c2dcd98406ec648839a73593b67f270683118c41f4ad665b9c0411f765d6087563900c1c4b750acc798a5c",
+            ),
+            (
+                64,
+                "b3789bd66f7c59090ef934647fa6fd1b0c559d4b883df09800c88e543cc538c0",
+                "1470a5ccb4a4b9c650ae8b3ec4cfa37e367014b2a4dc0ff674eb9367b73458da85411eef90c30856c03d6a277d24ab3b78c3670f04ed9aa3835d0747c400c46f",
+                "a8d35888b8080f4a54e9a3f6807f8110ce1aa72c92d52b1e467283ced031633dab902f9624b3f74f875119e43dfbf7e9528166e25c4814b585d8101f8c5b950d",
+            ),
+            (
+                65,
+                "a003c517e5f4e35f2ab551b38a0e68389f8bb3073c8abe920d4d7e9d4a7324e2",
+                "fa97f72b65f0195b50d5a6f31dc572861aee91cc96154a6622140b89e35b37cf7df22e7abf27fe9a28c4a480d2b42caf8b61bf018bdf94bd772d9f7335398a22",
+                "04322a49a8bce6a5d5bc98f9b7039e4de477be9251380e3119ad0c44969d6a712b557a5936e43f729be731c4767a9950f23b3a586a64612ff1c34d63aa28eed8",
+            ),
+            (
+                71,
+                "ab922da907960cd4e4e61927a23b2579f4173dc4f6892e0bee2d344700f0cc46",
+                "e8c9f4c24c8e104f4f229d07e44bc02f39e10b0797ed9954e7746a9e66afaa3b4e6e0fefae934ea01f30893bcffcd10b7f98733edaf93c5c1f703479e0adbf81",
+                "cee5e3ec5306fe9eebf716ae8e10bd5b91f1116822f0a87813af422af64c64f4ae492cfdd77ba7e208422391c76147e01356a8b7204fbbb84cab1b2de9aacbf4",
+            ),
+            (
+                72,
+                "a5bdc1c733f46f93fa7b9cf424a6c423b6c9d6a5ea9290297ec3e70eabb160e0",
+                "2ffb0cfce06fe89abdb0108c4fbf98e50e8fbc740b8443c04b9b930d7720cdfcdf47828ab5a3026c3de7d7e9abdc6473e5ec178c4cee7bc177994d1099cbc569",
+                "6c5a18a2fb7a69098818b4a3db68098ac28191af44c4bf8f38501e8ad249613edef4b5bd3f2b4ac1fbceff32f98f33418c7c86820fc70d6f898f46e1fda9078a",
+            ),
+            (
+                73,
+                "f14b6b85061cff95fb351835655db4747d86ac4073e1d7357ae9b4f0ffb27e41",
+                "5bb45954d1c0af5bc44241a75877c9db0a68ee596fbe2ecb5af9cd3bdfe7e715a4833c6f0beadf6d9cfa7a621373e9e8cad3310aac7bc85531a39a23a6dc1de9",
+                "ac0c6c9f1d71d71040db68279f4143bb7e98039249d842e84771978338da7bc5834e41f2f03944399961108f0da82ee3fe5f782b60f1525235962c9e1a338c4e",
+            ),
+            (
+                111,
+                "3c4c57337292b844062ab0c2dab52807ec8d4bd57376a6dad7e8586a4da946d6",
+                "ba6a4a162e1af6202dbec059473edc7abe16c7503c43b88fbdd5c441d9eac0376aede3db9c423fff276073c08bb20b106fe17e147911f1565d2ea135a41c5f07",
+                "f4fa7a77b61de65df8fc8ee9a6e50725b1405ac4390737636d4c759445150ee2feac08821a7835d7e41754a02644a497cf220b1277694d17da7b3d5b2722b74b",
+            ),
+            (
+                112,
+                "ddc95cd64d6a370d82339ee7d18cbcca28a19c594d47aa53a6d0c307a3af6e6c",
+                "ec57c7981e53d79c7c37ed042af6cc3bbef5479def17d34049243312e0dfad04469ce856da3f03794272f9b9dcf8925aafa65b2c179875aa5b0649be5678e26e",
+                "93447229bc0813a1671689e868f7f07307d1d783835c33cb54cb09f6798eee5c271f615b765b4be4300dfb9166e5e63cd20d92f04c12d8b4514e0ae3ef3a1176",
+            ),
+            (
+                127,
+                "99cbfc255a5517b9c493a8a2b214b7f27bbf67d26b9df946ef19cf31a1490988",
+                "a957264dccd762c660c1b14c587ef3adf7813ea20a15ecc87b4b6355400d3be507a254eaa7d5847620fc76ba1444a7a0de9fccd2c77f85e4362d3f8b34263fd4",
+                "b687eeede932ef3d953eaf8d6c767ca1667401cd49512fa7162bdfc63069c3432fc62c4821ac1ad2ef7674ca51c23d3e8262b5fa7cb7655720f5648f9f075778",
+            ),
+            (
+                128,
+                "88d13d4dadf6d93ee67daf4dba4a7dd9c99ffde5629cc0b986a48dbfb641f536",
+                "a7356640cbe6b8d32a24effb945b4ba9fbebd053af0ac77dbcf00811c181cbe751b408469a40baadd3be78bd4a24f54b8ab3e5a6c13cc22b92b99b554ccab462",
+                "17ee11ac85681b0e9d2271a4af6149c6d51d4b91f03a242f93072a94f1c80c02042d7086b8b3772b8cb63a3d1a429cdfc27dd10cb1e7a244de431fbd5e9f9035",
+            ),
+            (
+                129,
+                "6650615569f0ad8efb248abe2d04e951e947a07404be85d464ec947899e01ebd",
+                "0f592932b7dfb69d7d06692fea79c2713dc5cc610768c27fc0ef48487f24648f99ed54cbf50e42fcdf5fb304dfef9b925dbaf284984b0c6bcb3062017067ddf3",
+                "2e0b5ff3c723767d59cafcdfbbf6fbdf9972a6b6813208021c08f812747f3857a67ad05dd3882ef9cdebd01863991de0dc472162b4bbf556e2d55b662c6d224c",
+            ),
+            (
+                144,
+                "a3be26f3927af8e116b45621f9fa3b65b0d6b4d4538306df501aab722c1776f7",
+                "ca3cd7b119267f7fb11de2ab2d08bf8b832d3ee2473de86405b911949b051c4260d6678bc759c7d068b4783c9a8d36162ed66f55aa63f7bef3e787fb5efd9723",
+                "8838da0f4b46915df58168754c31c6053880f5c1065b7ac9a2d15378cb8ef4a49b251995299d4ed940e07e135c5a7ac72d25193b081da120716a3e132da510f0",
+            ),
+            (
+                145,
+                "3a8d4d48191a5a8e5817109514853e5a977b3058b3136012f5525affc83608f1",
+                "14056afe13d3f564ace92325026e706f11ba1133f9a39b1fd46a214534bc41ad7f79c24c251dfe6d2e5b0f79817e958507bf561f8805053ffecbe0ac1bc0c0b0",
+                "2a592cc841b7f542f5c2cd5a2ee1e4616e160acb166ade0bb18deaccc9cd63292e7d963af52da5da4c082bf7d2b0ddd7957fb3a9c940eadc88f94dee505e3195",
+            ),
+        ];
+
+        for &(len, expected_256, expected_512, expected_3_512) in cases {
+            let msg: alloc::vec::Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i * 37 + 13) & 0xff).unwrap_or(0))
+                .collect();
+            assert_eq!(sha256(&msg).to_hex(), expected_256, "sha256 len={len}");
+            assert_eq!(sha512(&msg).to_hex(), expected_512, "sha512 len={len}");
+            assert_eq!(
+                sha3_512(&msg).to_hex(),
+                expected_3_512,
+                "sha3_512 len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn chained_1000_round_regression_vectors() {
+        // SHA-256 1000-round chained regression vector.
         let seed256 = *sha256(b"munio-cavp-monte-carlo-seed").as_bytes();
         let mut md256 = [seed256, seed256, seed256];
         for _ in 0..1000 {
@@ -254,7 +366,7 @@ mod tests {
             "7e3a35b26bf22804f748f9a2854ce8bccb41adf1364b0a9ce5d570047705666d"
         );
 
-        // SHA-512 1000-round CAVP Monte Carlo chain.
+        // SHA-512 1000-round chained regression vector.
         let seed512 = *sha512(b"munio-cavp-monte-carlo-seed").as_bytes();
         let mut md512 = [seed512, seed512, seed512];
         for _ in 0..1000 {
@@ -270,7 +382,7 @@ mod tests {
             "c5e316bdda3f57e9a99a145d2102e648b9241b67504788b67af86264123930dd2f08538fc0967584ac4117714c874904efcb3582afb35d3e9f90ec9c63ebc45f"
         );
 
-        // SHA3-512 1000-round CAVP Monte Carlo chain.
+        // SHA3-512 1000-round chained regression vector.
         let mut md3 = *sha3_512(b"munio-cavp-monte-carlo-seed").as_bytes();
         for _ in 0..1000 {
             md3 = *sha3_512(&md3).as_bytes();

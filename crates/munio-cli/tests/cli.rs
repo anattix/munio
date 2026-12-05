@@ -98,8 +98,16 @@ fn plan_inspect_and_validate_round_trip_with_domain_separated_digests() -> Resul
     let expected_sha512 = digest_plan_canonical(canonical_json.as_bytes()).to_hex();
     let expected_cas_sha256 = digest_cas_object(canonical_json.as_bytes()).to_hex();
     assert_eq!(
+        map.get("digest_profile"),
+        Some(&JsonValue::String("munio.plan.canonical.v1".to_owned()))
+    );
+    assert_eq!(
         map.get("plan_canonical_sha512"),
         Some(&JsonValue::String(expected_sha512.clone()))
+    );
+    assert_eq!(
+        map.get("cas_digest_profile"),
+        Some(&JsonValue::String("munio.cas.blob.v1".to_owned()))
     );
     assert_eq!(
         map.get("cas_object_sha256"),
@@ -138,6 +146,53 @@ fn plan_inspect_and_validate_round_trip_with_domain_separated_digests() -> Resul
     );
     assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
     assert!(out.contains(r#""status":"valid""#));
+
+    // End-of-options (`--`) marker allows dash-prefixed paths for both inspect and validate.
+    let (code, out, err) = invoke(&["self", "plan", "inspect", "--", "-"], plan, &[]);
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains(&expected_sha512));
+
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--expected-sha512",
+            &expected_sha512,
+            "--",
+            "-",
+        ],
+        plan,
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains(r#""digest_profile":"munio.plan.canonical.v1""#));
+
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--",
+            "-nonexistent-dash-plan.json",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound, "stderr: {err}");
+
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "inspect",
+            "--",
+            "-nonexistent-dash-plan.json",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound, "stderr: {err}");
 
     // Wrong digest returns ValidationError
     let wrong = "0".repeat(128);

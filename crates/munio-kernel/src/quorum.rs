@@ -1,12 +1,10 @@
-//! Distinct-human quorum counting for high-impact authorization decisions.
-
-use alloc::collections::BTreeSet;
+//! Distinct-principal quorum counting for high-impact authorization decisions.
 
 use munio_contracts::ids::PrincipalId;
 
 use crate::KernelError;
 
-/// Outcome of a distinct-human quorum evaluation.
+/// Outcome of a distinct-principal quorum evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QuorumDecision {
@@ -17,32 +15,37 @@ pub enum QuorumDecision {
     },
 }
 
-/// Evaluate whether `approver_ids` contains at least `required` distinct ordered keys.
+/// Count distinct elements in `items` without heap allocation.
+fn count_distinct<K: Eq>(items: &[K]) -> usize {
+    let mut distinct: usize = 0;
+    for (idx, candidate) in items.iter().enumerate() {
+        if !items[..idx].iter().any(|prev| prev == candidate) {
+            distinct = distinct.saturating_add(1);
+        }
+    }
+    distinct
+}
+
+/// Evaluate whether `approver_ids` contains at least `required` distinct keys.
 ///
 /// # Errors
 ///
 /// Returns [`KernelError::InvalidQuorumThreshold`] if `required == 0`, or
 /// [`KernelError::QuorumNotMet`] if fewer than `required` distinct keys approved.
-pub fn evaluate_quorum_keys<K: Ord>(
+pub fn evaluate_quorum_keys<K: Eq>(
     required: usize,
     approver_ids: &[K],
 ) -> Result<QuorumDecision, KernelError> {
     if required == 0 {
         return Err(KernelError::InvalidQuorumThreshold);
     }
-    let mut distinct: BTreeSet<&K> = BTreeSet::new();
-    for principal in approver_ids {
-        distinct.insert(principal);
-    }
-    if distinct.len() >= required {
+    let distinct = count_distinct(approver_ids);
+    if distinct >= required {
         Ok(QuorumDecision::Met {
-            distinct_approvers: distinct.len(),
+            distinct_approvers: distinct,
         })
     } else {
-        Err(KernelError::QuorumNotMet {
-            required,
-            distinct: distinct.len(),
-        })
+        Err(KernelError::QuorumNotMet { required, distinct })
     }
 }
 
@@ -50,8 +53,10 @@ pub fn evaluate_quorum_keys<K: Ord>(
 ///
 /// Callers must parse each approver into a canonical [`PrincipalId`] before calling this function
 /// so case variants, whitespace, control characters, and zero-width code points cannot inflate
-/// the distinct approver count. Duplicate entries for the same principal are collapsed so a single
-/// human cannot satisfy a multi-person quorum.
+/// the distinct approver count. Duplicate entries for the same canonical principal are collapsed.
+/// Binding each [`PrincipalId`] to an authenticated distinct human subject (and preventing alias
+/// or service-identity substitution) is enforced by the upstream authentication and authorization
+/// layer before invoking this pure decision function.
 ///
 /// # Errors
 ///
@@ -69,31 +74,28 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(5)]
     #[kani::solver(cadical)]
     fn quorum_rejects_zero_threshold_and_bounds_distinct_count() {
         let required: usize = kani::any();
         kani::assume(required <= 4);
-        let a: u8 = kani::any();
-        let b: u8 = kani::any();
-        let approvers = [a, b];
+        let approvers: [u8; 3] = kani::any();
+        let [a, b, c] = approvers;
+        let expected_distinct = 1 + usize::from(b != a) + usize::from(c != a && c != b);
         let res = evaluate_quorum_keys(required, &approvers);
         if required == 0 {
             assert_eq!(res, Err(KernelError::InvalidQuorumThreshold));
         } else if let Ok(QuorumDecision::Met { distinct_approvers }) = res {
+            assert_eq!(distinct_approvers, expected_distinct);
             assert!(distinct_approvers >= required);
             assert!(distinct_approvers <= approvers.len());
-            if a == b {
-                assert_eq!(distinct_approvers, 1);
-            } else {
-                assert_eq!(distinct_approvers, 2);
-            }
         } else if let Err(KernelError::QuorumNotMet {
             required: r,
             distinct,
         }) = res
         {
             assert_eq!(r, required);
+            assert_eq!(distinct, expected_distinct);
             assert!(distinct < required);
         }
     }

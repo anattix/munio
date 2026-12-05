@@ -55,7 +55,7 @@ impl Sha3_512Hasher {
     }
 
     pub(crate) fn update(&mut self, mut data: &[u8]) {
-        if self.buffer_len > 0 {
+        if self.buffer_len != 0 {
             let take = (RATE_BYTES - self.buffer_len).min(data.len());
             self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
             self.buffer_len += take;
@@ -85,8 +85,12 @@ impl Sha3_512Hasher {
     pub(crate) fn finalize(mut self) -> [u8; 64] {
         // FIPS 202 domain suffix 0x06 + pad10*1 final bit 0x80.
         self.buffer[self.buffer_len..RATE_BYTES].fill(0);
-        self.buffer[self.buffer_len] ^= 0x06;
-        self.buffer[RATE_BYTES - 1] ^= 0x80;
+        if self.buffer_len == RATE_BYTES - 1 {
+            self.buffer[self.buffer_len] = 0x86;
+        } else {
+            self.buffer[self.buffer_len] = 0x06;
+            self.buffer[RATE_BYTES - 1] = 0x80;
+        }
         let block = self.buffer;
         absorb_block(&mut self.state, &block);
 

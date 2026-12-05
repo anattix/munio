@@ -224,17 +224,22 @@ pub enum PayloadClass {
     EvidenceWithPii,
 }
 
-/// Best-effort safe zeroization contract for cleartext buffers held inside [`Clear`].
+/// Best-effort safe-Rust hygiene contract for cleartext buffers held inside [`Clear`].
+///
+/// Note: In `#![forbid(unsafe_code)]` Rust without volatile writes or OS memory locking,
+/// overwriting a buffer is best-effort hygiene only — it cannot guarantee erasure of prior heap
+/// reallocations, stack copies, or compiler register spills. Cryptographic secret authentication
+/// and hard-erasure custody belong to dedicated primitives in `munio-crypto`.
 pub trait ClearZeroize {
-    /// Overwrite sensitive bytes in place before deallocation.
+    /// Overwrite sensitive bytes in place (including spare capacity where applicable) before drop.
     fn zeroize_clear(&mut self);
 }
 
 impl ClearZeroize for Vec<u8> {
     fn zeroize_clear(&mut self) {
-        for byte in self.iter_mut() {
-            *byte = 0;
-        }
+        let cap = self.capacity();
+        self.clear();
+        self.resize(cap, 0);
         black_box(self.as_mut_slice());
         compiler_fence(Ordering::SeqCst);
         self.clear();
@@ -259,10 +264,11 @@ impl<const N: usize> ClearZeroize for [u8; N] {
 }
 
 /// Explicit cleartext value carrier whose [`fmt::Debug`] output is always redacted and whose
-/// underlying storage is zeroized on drop.
+/// underlying storage invokes best-effort [`ClearZeroize`] on drop.
 ///
-/// Intentionally does not implement `Clone`, `PartialEq`, or `Eq` to prevent accidental secret
-/// duplication or variable-time comparisons; use [`Clear::ct_eq`] for byte-bearing values.
+/// Intentionally does not implement `Clone`, `PartialEq`, or `Eq` to discourage accidental secret
+/// duplication or ad-hoc equality checks. Do not use `Clear` for constant-time secret
+/// authentication; use dedicated cryptographic comparison primitives in `munio-crypto`.
 pub struct Clear<T: ClearZeroize>(T);
 
 impl<T: ClearZeroize> Drop for Clear<T> {
@@ -284,27 +290,12 @@ impl<T: ClearZeroize> Clear<T> {
         Self(value)
     }
 
-    /// Borrow the inner cleartext value.
-    #[must_use]
-    pub const fn as_inner(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T: ClearZeroize + AsRef<[u8]>> Clear<T> {
-    /// Compare two cleartext byte buffers in constant time over equal-length inputs.
-    #[must_use]
-    pub fn ct_eq(&self, other: &Self) -> bool {
-        let a = self.0.as_ref();
-        let b = other.0.as_ref();
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        black_box(diff) == 0
+    /// Access the inner cleartext value within a scoped closure.
+    ///
+    /// Scoped borrowing reduces accidental reference escape, though callers must still avoid
+    /// copying sensitive bytes out into unredacted storage.
+    pub fn with_inner<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        f(&self.0)
     }
 }
 
@@ -543,16 +534,11 @@ mod tests {
         assert_eq!(MunioExitCode::CryptoProfileUnavailable.code(), 8);
 
         let secret = Clear::new(String::from("super-secret-token"));
-        let same = Clear::new(String::from("super-secret-token"));
-        let diff = Clear::new(String::from("super-secret-tokem"));
-        let short = Clear::new(String::from("short"));
         assert_eq!(format!("{secret:?}"), "Clear(<redacted>)");
-        assert_eq!(secret.as_inner(), "super-secret-token");
-        assert!(secret.ct_eq(&same));
-        assert!(!secret.ct_eq(&diff));
-        assert!(!secret.ct_eq(&short));
+        assert_eq!(secret.with_inner(String::len), 18);
 
-        let mut vec_buf = alloc::vec![0xAAu8, 0xBBu8, 0xCCu8];
+        let mut vec_buf = Vec::with_capacity(16);
+        vec_buf.extend_from_slice(&[0xAAu8, 0xBBu8, 0xCCu8]);
         vec_buf.zeroize_clear();
         assert!(vec_buf.is_empty());
 
@@ -573,12 +559,12 @@ mod tests {
         let zeroized = core::cell::Cell::new(false);
         {
             let tracked = Clear::new(TrackZeroize(&zeroized));
-            assert!(!tracked.as_inner().0.get());
+            assert!(!tracked.with_inner(|inner| inner.0.get()));
         }
         assert!(zeroized.get());
 
         let clear_arr = Clear::new([1u8, 2, 3]);
-        assert_eq!(clear_arr.as_inner(), &[1, 2, 3]);
+        assert_eq!(clear_arr.with_inner(|inner| *inner), [1, 2, 3]);
         drop(clear_arr);
 
         let sealed = Sealed::<SecretMaterialMarker>::from_verified_test_bytes(alloc::vec![1, 2, 3]);
