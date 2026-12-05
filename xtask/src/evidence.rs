@@ -11,18 +11,36 @@ pub(crate) struct CoverageRule {
     pub(crate) requires_zero_mutants: bool,
 }
 
-fn parse_quoted_strings(raw: &str) -> Vec<String> {
+fn parse_quoted_strings(raw: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
-    let mut rest = raw;
-    while let Some(start) = rest.find('"') {
-        let after_start = &rest[start + 1..];
-        let Some(end) = after_start.find('"') else {
-            break;
-        };
-        out.push(after_start[..end].to_owned());
-        rest = &after_start[end + 1..];
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | ',' | '[' | ']' => {}
+            '"' => {
+                let mut item = String::new();
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == '\\' {
+                        return Err(format!("unsupported escape in TOML string: `{raw}`"));
+                    }
+                    if inner == '"' {
+                        closed = true;
+                        break;
+                    }
+                    item.push(inner);
+                }
+                if !closed {
+                    return Err(format!("unterminated TOML string: `{raw}`"));
+                }
+                out.push(item);
+            }
+            _ => {
+                return Err(format!("unsupported TOML string syntax: `{raw}`"));
+            }
+        }
     }
-    out
+    Ok(out)
 }
 
 /// Parse all `[coverage.*]` sections from `ci/gates.toml`, skipping sections that explicitly
@@ -95,7 +113,7 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
             continue;
         }
         if in_paths_array {
-            current_paths.extend(parse_quoted_strings(line));
+            current_paths.extend(parse_quoted_strings(line)?);
             if line.contains(']') {
                 in_paths_array = false;
             }
@@ -105,7 +123,7 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
             && let Some(val) = rhs.trim_start().strip_prefix('=')
         {
             let val = val.trim();
-            current_paths.extend(parse_quoted_strings(val));
+            current_paths.extend(parse_quoted_strings(val)?);
             if !val.contains(']') {
                 in_paths_array = true;
             }
@@ -184,7 +202,7 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
             continue;
         }
         if in_harnesses {
-            raw_harnesses.extend(parse_quoted_strings(line));
+            raw_harnesses.extend(parse_quoted_strings(line)?);
             if line.contains(']') {
                 in_harnesses = false;
             }
@@ -194,14 +212,14 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
             && let Some(val) = rhs.trim_start().strip_prefix('=')
         {
             let val = val.trim();
-            raw_harnesses.extend(parse_quoted_strings(val));
+            raw_harnesses.extend(parse_quoted_strings(val)?);
             if !val.contains(']') {
                 in_harnesses = true;
             }
         } else if let Some(rhs) = line.strip_prefix("solver")
             && let Some(val) = rhs.trim_start().strip_prefix('=')
         {
-            let parsed = parse_quoted_strings(val.trim()).into_iter().next();
+            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
             solver = parsed.filter(|s| !s.is_empty());
         } else if let Some(rhs) = line.strip_prefix("harness_timeout_seconds")
             && let Some(val) = rhs.trim_start().strip_prefix('=')
@@ -700,15 +718,58 @@ fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-/// Validate a dual-lane maintainer evidence payload against ADR-0002 invariants.
-pub(crate) fn validate_evidence_payload(json: &str) -> Result<(), String> {
+/// Parse `required_provider_lanes` from `governance/gatekeeper.toml`, failing closed when
+/// missing, malformed, or empty.
+pub(crate) fn parse_required_provider_lanes(gatekeeper_toml: &str) -> Result<Vec<String>, String> {
+    let mut in_array = false;
+    let mut lanes = Vec::new();
+    let mut found = false;
+
+    for raw_line in gatekeeper_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_array {
+            lanes.extend(parse_quoted_strings(line)?);
+            if line.contains(']') {
+                in_array = false;
+            }
+            continue;
+        }
+        if let Some(rhs) = line.strip_prefix("required_provider_lanes")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            found = true;
+            let val = val.trim();
+            lanes.extend(parse_quoted_strings(val)?);
+            if !val.contains(']') {
+                in_array = true;
+            }
+        }
+    }
+
+    if !found || lanes.is_empty() || lanes.iter().any(String::is_empty) {
+        return Err("missing-or-empty-required-provider-lanes".to_owned());
+    }
+    Ok(lanes)
+}
+
+/// Validate a maintainer evidence payload against the configured allowed identifiers and ADR-0002 invariants.
+pub(crate) fn validate_evidence_payload_for_lanes(
+    json: &str,
+    allowed_lanes: &[String],
+) -> Result<(), String> {
+    if allowed_lanes.is_empty() {
+        return Err("missing-or-empty-required-provider-lanes".to_owned());
+    }
     let root = parse_json_strict(json).map_err(|_| "invalid-evidence-json".to_owned())?;
     let JsonValue::Object(map) = root else {
         return Err("invalid-evidence-json".to_owned());
     };
 
     match map.get("lane") {
-        Some(JsonValue::String(lane)) if lane == "claudecode" || lane == "codex" => {}
+        Some(JsonValue::String(lane)) if allowed_lanes.iter().any(|allowed| allowed == lane) => {}
         _ => return Err("untrusted-provider-lane".to_owned()),
     }
 
@@ -742,6 +803,11 @@ pub(crate) fn validate_evidence_payload(json: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn validate_evidence_payload(json: &str) -> Result<(), String> {
+        let lanes = vec!["claudecode".to_owned(), "codex".to_owned()];
+        validate_evidence_payload_for_lanes(json, &lanes)
+    }
 
     #[test]
     fn bootstrap_tree_digest_requires_64_lowercase_hex_chars() {
@@ -1184,10 +1250,58 @@ ignored = true
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"::empty_crate\"]\n",
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\"]\n",
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", \"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", 'c::d']\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\\b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"unterminated]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [bareword]\n",
         ] {
             assert!(
                 parse_kani_gate_config(bad).is_err(),
                 "expected error for:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_required_provider_lanes_and_dynamic_validation_work() {
+        let cfg = "required_provider_lanes = [\"alpha\", \"beta\"]\n";
+        let lanes_res = parse_required_provider_lanes(cfg);
+        assert_eq!(lanes_res, Ok(vec!["alpha".to_owned(), "beta".to_owned()]));
+        let Ok(lanes) = lanes_res else {
+            return;
+        };
+        assert_eq!(lanes, vec!["alpha".to_owned(), "beta".to_owned()]);
+
+        let multiline = "required_provider_lanes = [\n  \"alpha\",\n  \"gamma\",\n]\n";
+        assert_eq!(
+            parse_required_provider_lanes(multiline),
+            Ok(vec!["alpha".to_owned(), "gamma".to_owned()])
+        );
+
+        let payload_alpha = r#"{"lane":"alpha","verdict":"PASS","score":96,"commit_sha":"0123456789abcdef0123456789abcdef01234567","expired":false}"#;
+        let payload_removed = r#"{"lane":"removed","verdict":"PASS","score":96,"commit_sha":"0123456789abcdef0123456789abcdef01234567","expired":false}"#;
+        assert_eq!(
+            validate_evidence_payload_for_lanes(payload_alpha, &lanes),
+            Ok(())
+        );
+        assert_eq!(
+            validate_evidence_payload_for_lanes(payload_removed, &lanes),
+            Err("untrusted-provider-lane".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_payload_for_lanes(payload_alpha, &[]),
+            Err("missing-or-empty-required-provider-lanes".to_owned())
+        );
+
+        for bad_cfg in [
+            "",
+            "required_provider_lanes = []\n",
+            "required_provider_lanes = [\"\"]\n",
+            "required_provider_lanes = ['alpha']\n",
+        ] {
+            assert!(
+                parse_required_provider_lanes(bad_cfg).is_err(),
+                "expected error for:\n{bad_cfg}"
             );
         }
     }

@@ -321,6 +321,7 @@ fn intentionally_invalid_rust_fixtures_are_rejected_by_lints() -> Result<(), Str
 }
 
 #[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn is_process_alive(pid: &str) -> Result<bool, String> {
     #[cfg(target_os = "linux")]
     {
@@ -435,174 +436,200 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         .to_str()
         .ok_or_else(|| "non-utf8-repo-root".to_owned())?;
 
-    // Full tier succeeds when every required tool and per-file coverage floor succeeds.
+    // Full tier succeeds on Linux when every required tool and per-file coverage floor succeeds,
+    // and fails closed on non-Linux hosts where the configured Kani memory ceiling cannot be enforced.
     let ok_out = Command::new(xtask_bin)
         .args(["ci", "--tier", "full", "--root", root_str])
         .env("CARGO", &fake_cargo)
         .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
         .output()
         .map_err(|e| format!("spawn xtask ci full: {e}"))?;
-    if !ok_out.status.success() {
-        return Err(format!(
-            "xtask ci full unexpectedly failed: {}",
-            String::from_utf8_lossy(&ok_out.stderr)
-        ));
-    }
-    let logged = fs::read_to_string(&log_path).map_err(|e| format!("read log: {e}"))?;
-    for expected in [
-        "fmt --all -- --check",
-        "clippy --workspace --all-targets --locked -- -D warnings",
-        "nextest run --workspace --locked --profile ci",
-        "test --workspace --doc --locked",
-        "deny --all-features check",
-        "vet --locked",
-        "llvm-cov --workspace --locked --json --summary-only",
-        "mutants --no-times --timeout 60 -o ",
-        "kani -p munio-contracts --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
-        "kani -p munio-contracts --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
-        "kani -p munio-contracts --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
-        "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
-        "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit --solver cadical",
-        "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_short_ascii_never_panics_and_roundtrips --solver cadical",
-        "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip --solver cadical",
-        "kani -p munio-kernel --harness quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
-        "kani -p munio-kernel --harness trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
-    ] {
-        if !logged.contains(expected) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        if ok_out.status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(
+                "xtask ci full unexpectedly succeeded on non-Linux with Kani memory limit set"
+                    .to_owned(),
+            );
+        }
+        let stderr = String::from_utf8_lossy(&ok_out.stderr);
+        if !stderr.contains("blocked:") || !stderr.contains("requires Linux") {
+            let _ = fs::remove_dir_all(&dir);
             return Err(format!(
-                "missing expected gate `{expected}` in log:\n{logged}"
+                "non-Linux xtask ci full did not fail closed with blocked memory-limit error: {stderr}"
             ));
         }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
-    let mutants_line = logged
-        .lines()
-        .find(|line| line.starts_with("mutants --no-times --timeout 60"))
-        .ok_or_else(|| format!("missing mutants invocation in log:\n{logged}"))?;
-    for required_target in all_core {
-        let selector = format!("-f {required_target}");
-        if !mutants_line.contains(&selector) {
+    #[cfg(target_os = "linux")]
+    {
+        if !ok_out.status.success() {
             return Err(format!(
-                "mutants invocation missing required selector `{selector}`:\n{mutants_line}"
+                "xtask ci full unexpectedly failed: {}",
+                String::from_utf8_lossy(&ok_out.stderr)
             ));
         }
-    }
+        let logged = fs::read_to_string(&log_path).map_err(|e| format!("read log: {e}"))?;
+        for expected in [
+            "fmt --all -- --check",
+            "clippy --workspace --all-targets --locked -- -D warnings",
+            "nextest run --workspace --locked --profile ci",
+            "test --workspace --doc --locked",
+            "deny --all-features check",
+            "vet --locked",
+            "llvm-cov --workspace --locked --json --summary-only",
+            "mutants --no-times --timeout 60 -o ",
+            "kani -p munio-contracts --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
+            "kani -p munio-contracts --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
+            "kani -p munio-contracts --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
+            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
+            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_one --solver cadical",
+            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_two --solver cadical",
+            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_hex4_accepts_only_valid_hex --solver cadical",
+            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_int_short_ascii_never_panics_and_roundtrips --solver cadical",
+            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_string_short_ascii_never_panics --solver cadical",
+            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip --solver cadical",
+            "kani -p munio-kernel --harness quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
+            "kani -p munio-kernel --harness trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
+        ] {
+            if !logged.contains(expected) {
+                return Err(format!(
+                    "missing expected gate `{expected}` in log:\n{logged}"
+                ));
+            }
+        }
+        let mutants_line = logged
+            .lines()
+            .find(|line| line.starts_with("mutants --no-times --timeout 60"))
+            .ok_or_else(|| format!("missing mutants invocation in log:\n{logged}"))?;
+        for required_target in all_core {
+            let selector = format!("-f {required_target}");
+            if !mutants_line.contains(&selector) {
+                return Err(format!(
+                    "mutants invocation missing required selector `{selector}`:\n{mutants_line}"
+                ));
+            }
+        }
 
-    // Negative coverage fixtures: aggregate > 95% with one core file at 94%, and CLI at 89%.
-    for (label, cov_path, expected_file) in [
-        ("core-below-95", &bad_core_cov_path, "trust.rs"),
-        ("cli-below-90", &bad_cli_cov_path, "munio-cli/src/lib.rs"),
-    ] {
-        let out = Command::new(xtask_bin)
-            .args(["ci", "--tier", "full", "--root", root_str])
-            .env("CARGO", &fake_cargo)
-            .env("FAKE_LLVM_COV_JSON", cov_path)
-            .output()
-            .map_err(|e| format!("spawn xtask ci full ({label}): {e}"))?;
-        if out.status.success() {
-            return Err(format!(
-                "xtask ci full unexpectedly passed negative coverage fixture `{label}`"
-            ));
+        // Negative coverage fixtures: aggregate > 95% with one core file at 94%, and CLI at 89%.
+        for (label, cov_path, expected_file) in [
+            ("core-below-95", &bad_core_cov_path, "trust.rs"),
+            ("cli-below-90", &bad_cli_cov_path, "munio-cli/src/lib.rs"),
+        ] {
+            let out = Command::new(xtask_bin)
+                .args(["ci", "--tier", "full", "--root", root_str])
+                .env("CARGO", &fake_cargo)
+                .env("FAKE_LLVM_COV_JSON", cov_path)
+                .output()
+                .map_err(|e| format!("spawn xtask ci full ({label}): {e}"))?;
+            if out.status.success() {
+                return Err(format!(
+                    "xtask ci full unexpectedly passed negative coverage fixture `{label}`"
+                ));
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.contains(expected_file) {
+                return Err(format!(
+                    "negative coverage fixture `{label}` stderr did not name `{expected_file}`: {stderr}"
+                ));
+            }
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !stderr.contains(expected_file) {
-            return Err(format!(
-                "negative coverage fixture `{label}` stderr did not name `{expected_file}`: {stderr}"
-            ));
-        }
-    }
 
-    // Fail-closed propagation: failure in deny, vet, llvm-cov, mutants, or kani must fail xtask.
-    for failing_subcmd in ["deny", "vet", "llvm-cov", "mutants", "kani"] {
-        let fail_out = Command::new(xtask_bin)
+        // Fail-closed propagation: failure in deny, vet, llvm-cov, mutants, or kani must fail xtask.
+        for failing_subcmd in ["deny", "vet", "llvm-cov", "mutants", "kani"] {
+            let fail_out = Command::new(xtask_bin)
+                .args(["ci", "--tier", "full", "--root", root_str])
+                .env("CARGO", &fake_cargo)
+                .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
+                .env("FAIL_ON_SUBCOMMAND", failing_subcmd)
+                .output()
+                .map_err(|e| format!("spawn xtask ci full ({failing_subcmd}): {e}"))?;
+            if fail_out.status.success() {
+                return Err(format!(
+                    "xtask ci full did not fail closed when `{failing_subcmd}` returned non-zero"
+                ));
+            }
+        }
+
+        // Stalled Kani child must be killed promptly and reported as blocked.
+        let started = std::time::Instant::now();
+        let timeout_out = Command::new(xtask_bin)
             .args(["ci", "--tier", "full", "--root", root_str])
             .env("CARGO", &fake_cargo)
             .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
-            .env("FAIL_ON_SUBCOMMAND", failing_subcmd)
+            .env("SLEEP_ON_SUBCOMMAND", "kani")
+            .env("MUNIO_XTASK_KANI_TIMEOUT_SECS", "1")
             .output()
-            .map_err(|e| format!("spawn xtask ci full ({failing_subcmd}): {e}"))?;
-        if fail_out.status.success() {
+            .map_err(|e| format!("spawn xtask ci full (kani-timeout): {e}"))?;
+        let elapsed = started.elapsed();
+        if timeout_out.status.success() {
+            return Err("xtask ci full unexpectedly passed when kani timed out".to_owned());
+        }
+        let timeout_stderr = String::from_utf8_lossy(&timeout_out.stderr);
+        if !timeout_stderr.contains("blocked:") || !timeout_stderr.contains("exceeded timeout") {
             return Err(format!(
-                "xtask ci full did not fail closed when `{failing_subcmd}` returned non-zero"
+                "kani timeout stderr did not report blocked timeout: {timeout_stderr}"
             ));
         }
-    }
+        if elapsed >= std::time::Duration::from_secs(6) {
+            return Err(format!(
+                "kani timeout did not terminate stalled child promptly: {elapsed:?}"
+            ));
+        }
+        let descendant_pid = fs::read_to_string(&descendant_pid_path)
+            .map_err(|e| format!("read descendant pid: {e}"))?;
+        let descendant_pid = descendant_pid.trim();
+        if descendant_pid.is_empty() {
+            return Err("timeout fixture did not record a descendant pid".to_owned());
+        }
+        // Sanity check: the current test process must be detected as alive.
+        if !is_process_alive(&std::process::id().to_string())? {
+            return Err("is_process_alive failed to detect current live process".to_owned());
+        }
+        // Give the kernel a brief moment to terminate the process-group descendant, then verify dead.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if is_process_alive(descendant_pid)? {
+            let _ = Command::new("/bin/kill")
+                .args(["-9", descendant_pid])
+                .status();
+            return Err(format!(
+                "kani timeout left descendant process {descendant_pid} alive"
+            ));
+        }
 
-    // Stalled Kani child must be killed promptly and reported as blocked.
-    let started = std::time::Instant::now();
-    let timeout_out = Command::new(xtask_bin)
-        .args(["ci", "--tier", "full", "--root", root_str])
-        .env("CARGO", &fake_cargo)
-        .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
-        .env("SLEEP_ON_SUBCOMMAND", "kani")
-        .env("MUNIO_XTASK_KANI_TIMEOUT_SECS", "1")
-        .output()
-        .map_err(|e| format!("spawn xtask ci full (kani-timeout): {e}"))?;
-    let elapsed = started.elapsed();
-    if timeout_out.status.success() {
-        return Err("xtask ci full unexpectedly passed when kani timed out".to_owned());
-    }
-    let timeout_stderr = String::from_utf8_lossy(&timeout_out.stderr);
-    if !timeout_stderr.contains("blocked:") || !timeout_stderr.contains("exceeded timeout") {
-        return Err(format!(
-            "kani timeout stderr did not report blocked timeout: {timeout_stderr}"
-        ));
-    }
-    if elapsed >= std::time::Duration::from_secs(6) {
-        return Err(format!(
-            "kani timeout did not terminate stalled child promptly: {elapsed:?}"
-        ));
-    }
-    let descendant_pid = fs::read_to_string(&descendant_pid_path)
-        .map_err(|e| format!("read descendant pid: {e}"))?;
-    let descendant_pid = descendant_pid.trim();
-    if descendant_pid.is_empty() {
-        return Err("timeout fixture did not record a descendant pid".to_owned());
-    }
-    // Sanity check: the current test process must be detected as alive.
-    if !is_process_alive(&std::process::id().to_string())? {
-        return Err("is_process_alive failed to detect current live process".to_owned());
-    }
-    // Give the kernel a brief moment to terminate the process-group descendant, then verify dead.
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    if is_process_alive(descendant_pid)? {
-        let _ = Command::new("/bin/kill")
-            .args(["-9", descendant_pid])
-            .status();
-        return Err(format!(
-            "kani timeout left descendant process {descendant_pid} alive"
-        ));
-    }
+        // Non-zero leader exit must also terminate any background descendant in the process group.
+        let _ = fs::remove_file(&descendant_pid_path);
+        let nonzero_out = Command::new(xtask_bin)
+            .args(["ci", "--tier", "full", "--root", root_str])
+            .env("CARGO", &fake_cargo)
+            .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
+            .env("FAIL_WITH_DESCENDANT_ON_SUBCOMMAND", "kani")
+            .output()
+            .map_err(|e| format!("spawn xtask ci full (kani-nonzero-descendant): {e}"))?;
+        if nonzero_out.status.success() {
+            return Err("xtask ci full unexpectedly passed when kani exited 42".to_owned());
+        }
+        let nonzero_descendant = fs::read_to_string(&descendant_pid_path)
+            .map_err(|e| format!("read nonzero descendant pid: {e}"))?;
+        let nonzero_descendant = nonzero_descendant.trim();
+        if nonzero_descendant.is_empty() {
+            return Err("nonzero-exit fixture did not record a descendant pid".to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if is_process_alive(nonzero_descendant)? {
+            let _ = Command::new("/bin/kill")
+                .args(["-9", nonzero_descendant])
+                .status();
+            return Err(format!(
+                "kani non-zero exit left descendant process {nonzero_descendant} alive"
+            ));
+        }
 
-    // Non-zero leader exit must also terminate any background descendant in the process group.
-    let _ = fs::remove_file(&descendant_pid_path);
-    let nonzero_out = Command::new(xtask_bin)
-        .args(["ci", "--tier", "full", "--root", root_str])
-        .env("CARGO", &fake_cargo)
-        .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
-        .env("FAIL_WITH_DESCENDANT_ON_SUBCOMMAND", "kani")
-        .output()
-        .map_err(|e| format!("spawn xtask ci full (kani-nonzero-descendant): {e}"))?;
-    if nonzero_out.status.success() {
-        return Err("xtask ci full unexpectedly passed when kani exited 42".to_owned());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
-    let nonzero_descendant = fs::read_to_string(&descendant_pid_path)
-        .map_err(|e| format!("read nonzero descendant pid: {e}"))?;
-    let nonzero_descendant = nonzero_descendant.trim();
-    if nonzero_descendant.is_empty() {
-        return Err("nonzero-exit fixture did not record a descendant pid".to_owned());
-    }
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    if is_process_alive(nonzero_descendant)? {
-        let _ = Command::new("/bin/kill")
-            .args(["-9", nonzero_descendant])
-            .status();
-        return Err(format!(
-            "kani non-zero exit left descendant process {nonzero_descendant} alive"
-        ));
-    }
-
-    let _ = fs::remove_dir_all(&dir);
-    Ok(())
 }
 
 #[test]

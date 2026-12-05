@@ -140,7 +140,7 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     writeln!(out, "Commands:")?;
     writeln!(
         out,
-        "  version [--output text|json]                 Print Munio version metadata"
+        "  version [-o|--output text|json]              Print Munio version metadata"
     )?;
     writeln!(
         out,
@@ -163,17 +163,21 @@ enum OutputFormat {
 }
 
 fn handle_version(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
-    let mut format = OutputFormat::Text;
+    let mut format: Option<OutputFormat> = None;
     let mut idx = 0usize;
     while idx < args.len() {
         match args[idx].as_str() {
             "--output" | "-o" => {
+                if format.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --output option");
+                    return MunioExitCode::UsageError;
+                }
                 let Some(val) = args.get(idx + 1) else {
                     let _ = writeln!(io.stderr, "error: missing value for --output");
                     return MunioExitCode::UsageError;
                 };
                 match parse_output_format(val) {
-                    Some(parsed) => format = parsed,
+                    Some(parsed) => format = Some(parsed),
                     None => {
                         let safe = format_escaped_bounded(val, 64);
                         let _ = writeln!(
@@ -186,9 +190,13 @@ fn handle_version(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
                 idx += 2;
             }
             arg if arg.starts_with("--output=") => {
+                if format.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --output option");
+                    return MunioExitCode::UsageError;
+                }
                 let val = &arg["--output=".len()..];
                 match parse_output_format(val) {
-                    Some(parsed) => format = parsed,
+                    Some(parsed) => format = Some(parsed),
                     None => {
                         let safe = format_escaped_bounded(val, 64);
                         let _ = writeln!(
@@ -208,6 +216,7 @@ fn handle_version(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         }
     }
 
+    let format = format.unwrap_or(OutputFormat::Text);
     let version = env!("CARGO_PKG_VERSION");
     match format {
         OutputFormat::Text => {

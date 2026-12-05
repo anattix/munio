@@ -94,7 +94,7 @@ fn terminate_process_group(pgid: u32) -> Result<(), String> {
 
 #[cfg(not(unix))]
 fn terminate_process_group(_pgid: u32) -> Result<(), String> {
-    Ok(())
+    Err("process-group teardown is unsupported on non-Unix hosts".to_owned())
 }
 
 fn build_bounded_command(
@@ -102,41 +102,56 @@ fn build_bounded_command(
     program: &str,
     args: &[&str],
     memory_limit_bytes: Option<u64>,
-) -> Command {
-    #[cfg(target_os = "linux")]
-    let mut cmd = if let Some(limit_bytes) = memory_limit_bytes.filter(|&v| v > 0) {
-        let limit_kib = limit_bytes.div_ceil(1024).to_string();
-        let mut sh = Command::new("/bin/sh");
-        sh.args([
-            "-c",
-            r#"ulimit -v "$1" && shift && exec "$@""#,
-            "_",
-            &limit_kib,
-            program,
-        ]);
-        sh.args(args);
-        sh
-    } else {
-        let mut direct = Command::new(program);
-        direct.args(args);
-        direct
-    };
+) -> Result<Command, String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (repo_root, program, args, memory_limit_bytes);
+        return Err(
+            "blocked: process-group timeout enforcement is unsupported on non-Unix hosts"
+                .to_owned(),
+        );
+    }
 
-    #[cfg(not(target_os = "linux"))]
-    let mut cmd = {
-        let _ = memory_limit_bytes;
-        let mut direct = Command::new(program);
-        direct.args(args);
-        direct
-    };
-
-    cmd.current_dir(repo_root);
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        #[cfg(target_os = "linux")]
+        let mut cmd = if let Some(limit_bytes) = memory_limit_bytes.filter(|&v| v > 0) {
+            let limit_kib = limit_bytes.div_ceil(1024).to_string();
+            let mut sh = Command::new("/bin/sh");
+            sh.args([
+                "-c",
+                r#"ulimit -v "$1" && shift && exec "$@""#,
+                "_",
+                &limit_kib,
+                program,
+            ]);
+            sh.args(args);
+            sh
+        } else {
+            let mut direct = Command::new(program);
+            direct.args(args);
+            direct
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = {
+            if memory_limit_bytes.is_some_and(|v| v > 0) {
+                return Err(
+                    "blocked: memory ceiling enforcement requires Linux (ulimit -v)".to_owned(),
+                );
+            }
+            let mut direct = Command::new(program);
+            direct.args(args);
+            direct
+        };
+
+        cmd.current_dir(repo_root);
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        Ok(cmd)
     }
-    cmd
 }
 
 fn run_step_with_timeout(
@@ -146,7 +161,7 @@ fn run_step_with_timeout(
     timeout_secs: u64,
     memory_limit_bytes: Option<u64>,
 ) -> Result<(), String> {
-    let mut child = build_bounded_command(repo_root, program, args, memory_limit_bytes)
+    let mut child = build_bounded_command(repo_root, program, args, memory_limit_bytes)?
         .spawn()
         .map_err(|e| format!("blocked: failed to spawn `{program}`: {e}"))?;
     let pgid = child.id();
@@ -211,12 +226,15 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
 
     for attempt in 0u32..64 {
         let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         match builder.create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
@@ -238,6 +256,14 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
 pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
+    for rule in crate::evidence::parse_coverage_rules(&gates_toml)? {
+        if !repo_root.join(&rule.path).is_file() {
+            return Err(format!(
+                "blocked: coverage target `{}` declared in ci/gates.toml does not exist",
+                rule.path
+            ));
+        }
+    }
     let cargo = cargo_bin();
     let cov_json = run_step_capture_stdout(
         repo_root,
@@ -258,6 +284,13 @@ pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
     let mutation_paths = mutation_target_paths(&gates_toml)?;
+    for path in &mutation_paths {
+        if !repo_root.join(path).is_file() {
+            return Err(format!(
+                "blocked: mutation target `{path}` declared in ci/gates.toml does not exist"
+            ));
+        }
+    }
     let cargo = cargo_bin();
 
     let mutants_out = create_exclusive_temp_dir("munio-xtask-mutants")?;
@@ -405,5 +438,30 @@ pub(crate) fn run_ci(
             Ok(())
         }
         other => Err(format!("unknown-ci-tier: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_bounded_command_enforces_platform_memory_control() {
+        let root = Path::new(".");
+        let res = build_bounded_command(root, "true", &[], Some(1024 * 1024));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(res.is_ok(), "Linux must wrap memory limit via ulimit -v");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(
+                res.is_err(),
+                "non-Linux must fail closed when memory limit is requested"
+            );
+            if let Err(err) = res {
+                assert!(err.starts_with("blocked:"), "unexpected error: {err}");
+            }
+        }
     }
 }

@@ -398,9 +398,10 @@ fn regular_file_oversize_file_and_equals_flag_forms_behave_deterministically()
 
     // Oversize regular file (> 16 MiB) rejected before reading into memory.
     let big_path = dir.join("oversize.json");
-    let big_file = std::fs::File::create(&big_path)?;
-    big_file.set_len(MAX_PLAN_INPUT_BYTES + 1)?;
-    drop(big_file);
+    {
+        let big_file = std::fs::File::create(&big_path)?;
+        big_file.set_len(MAX_PLAN_INPUT_BYTES + 1)?;
+    }
     let big_str = big_path.to_string_lossy().into_owned();
     let (code, _out, err) = invoke(&["self", "plan", "validate", &big_str], b"", &[]);
     assert_eq!(code, MunioExitCode::ValidationError);
@@ -418,6 +419,24 @@ fn version_and_self_plan_usage_errors_are_covered() {
 
     let (code, out, err) = invoke(&["version", "--output=json"], b"", &[]);
     assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"version\""));
+
+    // Duplicate --output / -o / --output= rejected with UsageError.
+    for dup_args in [
+        &["version", "--output", "text", "--output", "json"][..],
+        &["version", "-o", "text", "-o", "json"][..],
+        &["version", "--output=text", "--output=json"][..],
+        &["version", "-o", "text", "--output=json"][..],
+        &["version", "--output=text", "-o", "json"][..],
+    ] {
+        let (code, _out, err) = invoke(dup_args, b"", &[]);
+        assert_eq!(
+            code,
+            MunioExitCode::UsageError,
+            "expected UsageError for {dup_args:?}, stderr: {err}"
+        );
+        assert!(err.contains("duplicate"), "stderr: {err}");
+    }
     assert!(out.contains(r#""name":"munio""#));
 
     for bad_args in [

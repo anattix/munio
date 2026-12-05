@@ -31,7 +31,7 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
 ## Amendments
 
 - **2026-12-05:** Preserved the full-platform 39-harness formal verification target across all
-  planned security-critical subsystems; the initial core crates ship the first 7 bounded `Kani`
+  planned security-critical subsystems; the initial core crates ship the bounded `Kani`
   harnesses enumerated in `ci/gates.toml`, with remaining harnesses landing alongside each
   subsequent vertical slice. Added mandatory per-harness process-group isolation and Linux
   address-space memory ceiling enforcement in `xtask` so solver descendants cannot outlive timeout

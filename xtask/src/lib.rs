@@ -90,13 +90,20 @@ fn find_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 fn run_evidence_check(args: &[String]) -> Result<(), XtaskError> {
+    let root = parse_optional_root(args)?;
+    let gatekeeper_toml = fs::read_to_string(root.join("governance/gatekeeper.toml"))
+        .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
+    let allowed_lanes =
+        evidence::parse_required_provider_lanes(&gatekeeper_toml).map_err(XtaskError::new)?;
     if let Some(payload) = find_flag_value(args, "--payload") {
-        return evidence::validate_evidence_payload(payload).map_err(XtaskError::new);
+        return evidence::validate_evidence_payload_for_lanes(payload, &allowed_lanes)
+            .map_err(XtaskError::new);
     }
     if let Some(path) = find_flag_value(args, "--file") {
         let content = fs::read_to_string(Path::new(path))
             .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
-        return evidence::validate_evidence_payload(&content).map_err(XtaskError::new);
+        return evidence::validate_evidence_payload_for_lanes(&content, &allowed_lanes)
+            .map_err(XtaskError::new);
     }
     Err(XtaskError::new("missing-evidence-input"))
 }
