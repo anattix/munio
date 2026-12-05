@@ -17,6 +17,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) mod evidence;
 pub(crate) mod hygiene;
@@ -93,29 +94,48 @@ fn run_evidence_check(args: &[String]) -> Result<(), XtaskError> {
     let root = parse_optional_root(args)?;
     let expected_commit = find_flag_value(args, "--expected-commit")
         .ok_or_else(|| XtaskError::new("missing-expected-commit"))?;
+    let as_of_unix = match find_flag_value(args, "--as-of-unix") {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| XtaskError::new("invalid-as-of-unix"))?,
+        None => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| XtaskError::new("system-clock-before-unix-epoch"))?
+            .as_secs(),
+    };
+    let schema_only = args.iter().any(|a| a == "--schema-only");
     let gatekeeper_toml = fs::read_to_string(root.join("governance/gatekeeper.toml"))
         .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
     let allowed_lanes =
         evidence::parse_required_provider_lanes(&gatekeeper_toml).map_err(XtaskError::new)?;
-    if let Some(payload) = find_flag_value(args, "--payload") {
-        return evidence::validate_evidence_payload_for_lanes(
+    let payload_owned: String;
+    let payload: &str = if let Some(inline) = find_flag_value(args, "--payload") {
+        inline
+    } else if let Some(path) = find_flag_value(args, "--file") {
+        payload_owned = fs::read_to_string(Path::new(path))
+            .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
+        &payload_owned
+    } else {
+        return Err(XtaskError::new("missing-evidence-input"));
+    };
+
+    if schema_only {
+        evidence::validate_evidence_schema_for_lanes(
             payload,
             &allowed_lanes,
             expected_commit,
+            as_of_unix,
         )
-        .map_err(XtaskError::new);
-    }
-    if let Some(path) = find_flag_value(args, "--file") {
-        let content = fs::read_to_string(Path::new(path))
-            .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
-        return evidence::validate_evidence_payload_for_lanes(
-            &content,
+        .map_err(XtaskError::new)
+    } else {
+        evidence::verify_authenticated_evidence(
+            payload,
             &allowed_lanes,
             expected_commit,
+            as_of_unix,
         )
-        .map_err(XtaskError::new);
+        .map_err(XtaskError::new)
     }
-    Err(XtaskError::new("missing-evidence-input"))
 }
 
 fn run_ruleset_drift(args: &[String]) -> Result<(), XtaskError> {

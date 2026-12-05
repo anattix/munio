@@ -244,33 +244,73 @@ fn evidence_check_and_ruleset_drift_cli_paths_work() -> Result<(), String> {
     let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
     let sig = "sig:v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let payload = format!(
-        r#"{{"lane":"codex","verdict":"PASS","score":97,"commit_sha":"{sha}","expired":false,"signature":"{sig}"}}"#
+        r#"{{"lane":"codex","verdict":"PASS","score":97,"commit_sha":"{sha}","issued_at_unix":1700000000,"expires_at_unix":1700001000,"signature":"{sig}"}}"#
     );
-    xtask::run([
+
+    // Default evidence-check fails closed until RFC-0002 provisions cryptographic signature verification.
+    let unauthenticated = xtask::run([
         "evidence-check",
         "--expected-commit",
         sha,
+        "--as-of-unix",
+        "1700000500",
+        "--payload",
+        &payload,
+    ]);
+    assert!(unauthenticated.is_err());
+    if let Err(err) = unauthenticated {
+        assert_eq!(
+            err.reason(),
+            "blocked: cryptographic-signature-verifier-unprovisioned"
+        );
+    }
+
+    // Explicit --schema-only mode validates schema, temporal window, commit binding, and signature syntax.
+    xtask::run([
+        "evidence-check",
+        "--schema-only",
+        "--expected-commit",
+        sha,
+        "--as-of-unix",
+        "1700000500",
         "--payload",
         &payload,
     ])
     .map_err(|e| e.to_string())?;
 
-    // Missing --expected-commit or mismatched commit_sha must fail closed.
-    let missing_commit = xtask::run(["evidence-check", "--payload", &payload]);
+    // Missing --expected-commit, mismatched commit_sha, or expired timestamp must fail closed.
+    let missing_commit = xtask::run(["evidence-check", "--schema-only", "--payload", &payload]);
     assert!(missing_commit.is_err());
     if let Err(err) = missing_commit {
         assert_eq!(err.reason(), "missing-expected-commit");
     }
     let mismatched_commit = xtask::run([
         "evidence-check",
+        "--schema-only",
         "--expected-commit",
         other_sha,
+        "--as-of-unix",
+        "1700000500",
         "--payload",
         &payload,
     ]);
     assert!(mismatched_commit.is_err());
     if let Err(err) = mismatched_commit {
         assert_eq!(err.reason(), "commit-sha-mismatch");
+    }
+    let expired = xtask::run([
+        "evidence-check",
+        "--schema-only",
+        "--expected-commit",
+        sha,
+        "--as-of-unix",
+        "1700001000",
+        "--payload",
+        &payload,
+    ]);
+    assert!(expired.is_err());
+    if let Err(err) = expired {
+        assert_eq!(err.reason(), "evidence-expired");
     }
 
     let root = repo_root()?;
@@ -504,22 +544,22 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             "clippy --workspace --all-targets --locked -- -D warnings",
             "nextest run --workspace --locked --profile ci",
             "test --workspace --doc --locked",
-            "deny --all-features check",
+            "deny --locked --offline --all-features check",
             "vet --locked",
             "llvm-cov --workspace --locked --json --summary-only",
             "mutants --no-times --timeout 60 -o ",
-            "kani -p munio-contracts --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
-            "kani -p munio-contracts --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
-            "kani -p munio-contracts --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
-            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
-            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_one --solver cadical",
-            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_two --solver cadical",
-            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_hex4_accepts_only_valid_hex --solver cadical",
-            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_int_short_ascii_never_panics_and_roundtrips --solver cadical",
-            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_parse_string_short_ascii_never_panics --solver cadical",
-            "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip --solver cadical",
-            "kani -p munio-kernel --harness quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
-            "kani -p munio-kernel --harness trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
+            "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
+            "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
+            "kani -p munio-contracts --exact --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
+            "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
+            "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_one --solver cadical",
+            "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_two --solver cadical",
+            "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_parse_hex4_accepts_only_valid_hex --solver cadical",
+            "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_parse_int_short_ascii_never_panics_and_roundtrips --solver cadical",
+            "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_parse_string_short_ascii_never_panics --solver cadical",
+            "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip --solver cadical",
+            "kani -p munio-kernel --exact --harness quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
+            "kani -p munio-kernel --exact --harness trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
         ] {
             if !logged.contains(expected) {
                 return Err(format!(
@@ -753,6 +793,37 @@ fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
         return Err(format!(
             "ci/gates.toml [gates.kani_proofs].harnesses mismatch:\n  declared:   {declared:?}\n  discovered: {discovered:?}"
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn verify_kani_rejects_env_overrides_widening_policy_ceilings() -> Result<(), String> {
+    let root = repo_root()?;
+    let root_str = root.to_str().ok_or_else(|| "non-utf8-root".to_owned())?;
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+
+    for (var, val) in [
+        ("MUNIO_XTASK_KANI_TIMEOUT_SECS", "99999"),
+        ("MUNIO_XTASK_KANI_MEMORY_LIMIT_BYTES", "99999999999999"),
+        ("MUNIO_XTASK_KANI_TIMEOUT_SECS", "0"),
+    ] {
+        let out = Command::new(xtask_bin)
+            .args(["verify-kani", "--root", root_str])
+            .env(var, val)
+            .output()
+            .map_err(|e| format!("spawn xtask verify-kani ({var}={val}): {e}"))?;
+        if out.status.success() {
+            return Err(format!(
+                "verify-kani unexpectedly accepted widening/invalid override {var}={val}"
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains("blocked:") {
+            return Err(format!(
+                "verify-kani did not report blocked error for {var}={val}: {stderr}"
+            ));
+        }
     }
     Ok(())
 }

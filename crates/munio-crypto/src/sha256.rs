@@ -78,12 +78,21 @@ const ROUND_CONSTANTS: [u32; 64] = [
     0xc671_78f2,
 ];
 
+/// Compute the next cumulative byte count and FIPS 180-4 64-bit bit length, returning `None`
+/// if either addition or conversion to bits would overflow `u64` (`>= 2^61` bytes).
+pub(crate) fn checked_sha256_length(total_bytes: u64, added_bytes: u64) -> Option<(u64, u64)> {
+    let next_bytes = total_bytes.checked_add(added_bytes)?;
+    let total_bits = next_bytes.checked_mul(8)?;
+    Some((next_bytes, total_bits))
+}
+
 /// Streaming FIPS 180-4 SHA-256 hasher.
 pub(crate) struct Sha256Hasher {
     state: [u32; 8],
     buffer: [u8; 64],
     buffer_len: usize,
     total_bytes: u64,
+    overflowed: bool,
 }
 
 impl Sha256Hasher {
@@ -94,11 +103,21 @@ impl Sha256Hasher {
             buffer: [0u8; 64],
             buffer_len: 0,
             total_bytes: 0,
+            overflowed: false,
         }
     }
 
     pub(crate) fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.overflowed {
+            return;
+        }
+        match checked_sha256_length(self.total_bytes, data.len() as u64) {
+            Some((next_bytes, _)) => self.total_bytes = next_bytes,
+            None => {
+                self.overflowed = true;
+                return;
+            }
+        }
 
         if self.buffer_len != 0 {
             let take = (64 - self.buffer_len).min(data.len());
@@ -126,9 +145,13 @@ impl Sha256Hasher {
         }
     }
 
-    #[must_use]
-    pub(crate) fn finalize(mut self) -> [u8; 32] {
-        let total_bits = self.total_bytes.wrapping_mul(8);
+    pub(crate) fn try_finalize(mut self) -> Result<[u8; 32], ()> {
+        if self.overflowed {
+            return Err(());
+        }
+        let Some((_, total_bits)) = checked_sha256_length(self.total_bytes, 0) else {
+            return Err(());
+        };
         self.buffer[self.buffer_len] = 0x80;
         self.buffer_len += 1;
 
@@ -150,7 +173,12 @@ impl Sha256Hasher {
         for (idx, word) in self.state.iter().enumerate() {
             out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
-        out
+        Ok(out)
+    }
+
+    #[must_use]
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        self.try_finalize().unwrap_or([0u8; 32])
     }
 }
 
@@ -200,4 +228,39 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_sha256_length_enforces_fips_180_4_bit_length_ceiling() {
+        let max_bytes = u64::MAX / 8;
+        assert_eq!(checked_sha256_length(0, 0), Some((0, 0)));
+        assert_eq!(checked_sha256_length(3, 5), Some((8, 64)));
+        assert_eq!(
+            checked_sha256_length(max_bytes, 0),
+            Some((max_bytes, max_bytes * 8))
+        );
+        assert_eq!(checked_sha256_length(max_bytes, 1), None);
+        assert_eq!(checked_sha256_length(u64::MAX, 1), None);
+
+        let mut hasher = Sha256Hasher::new();
+        hasher.total_bytes = max_bytes;
+        hasher.update(b"a");
+        assert!(hasher.overflowed);
+        // Subsequent updates after overflow stay latched and do not mutate state.
+        hasher.update(b"b");
+        assert_eq!(hasher.total_bytes, max_bytes);
+        assert_eq!(hasher.try_finalize(), Err(()));
+
+        let mut latched = Sha256Hasher::new();
+        latched.overflowed = true;
+        assert_eq!(latched.finalize(), [0u8; 32]);
+
+        let mut bit_overflow = Sha256Hasher::new();
+        bit_overflow.total_bytes = max_bytes + 1;
+        assert_eq!(bit_overflow.try_finalize(), Err(()));
+    }
 }

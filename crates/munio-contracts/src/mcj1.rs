@@ -37,7 +37,7 @@ pub enum Mcj1Error {
     },
     /// Trailing non-whitespace bytes remained after the root JSON value.
     TrailingData,
-    /// Duplicate key detected in a JSON object.
+    /// Duplicate key detected in a JSON object (stored as a bounded, escaped representation).
     DuplicateKey(String),
     /// Integer falls outside `[MCJ1_MIN_SAFE_INT, MCJ1_MAX_SAFE_INT]`.
     IntegerOutOfRange,
@@ -357,7 +357,7 @@ impl ParseSink for AstSink {
         value: Self::Value,
     ) -> Result<(), Mcj1Error> {
         if object.contains_key(&key) {
-            return Err(Mcj1Error::DuplicateKey(key));
+            return Err(Mcj1Error::DuplicateKey(format_escaped_bounded(&key, 64)));
         }
         object.insert(key, value);
         Ok(())
@@ -1293,5 +1293,18 @@ mod tests {
                 limit: "max_string_bytes"
             })
         );
+
+        // Duplicate key error stores a bounded, escaped key so Display, Debug, and Clone are O(1).
+        let huge_key = "k".repeat(500_000);
+        let huge_dup = format!("{{\"{huge_key}\":1,\"{huge_key}\":2}}");
+        let dup_err = parse(&huge_dup);
+        assert!(dup_err.is_err());
+        if let Err(err) = dup_err {
+            let dbg = format!("{err:?}");
+            let disp = format!("{err}");
+            assert!(dbg.len() < 256, "Debug output unbounded: {}", dbg.len());
+            assert!(disp.len() < 256, "Display output unbounded: {}", disp.len());
+            assert_eq!(err.clone(), err);
+        }
     }
 }

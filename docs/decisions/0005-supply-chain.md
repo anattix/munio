@@ -25,10 +25,12 @@ All Munio crates are licensed `Apache-2.0`. Supply-chain admission enforces:
    ratification. These primitives are explicitly documented as non-CMVP-validated, are verified
    against NIST FIPS 180-4/202 short, long (1,000,000 `'a'`), block/rate-boundary, streaming,
    and SHAVS/SHA3VS-procedure iterated-hash regression vectors (self-seeded, cross-verified
-   against FIPS 180-4 / FIPS 202 reference implementations), and carry a zero-surviving-mutant gate
+   against FIPS 180-4 / FIPS 202 reference implementations), plus a randomized differential
+   corpus cross-checked against OpenSSL (`hashlib`), and carry a zero-surviving-mutant gate
    in `ci/gates.toml`. Any future migration to an externally audited provider crate (such as
    RustCrypto `sha2`/`sha3`) or hardware-backed FIPS module is governed by `RFC-0002` and
-   `cargo-vet`.
+   `cargo-vet`, with a mandatory independent cryptographic review or `RFC-0002` backend
+   replacement review date of **2027-06-01**.
 
 ## Alternatives Considered
 

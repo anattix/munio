@@ -463,4 +463,206 @@ mod tests {
             assert_eq!(Sha3_512Digest::from_bytes(seed3).to_hex(), expected);
         }
     }
+
+    #[test]
+    fn independent_hashlib_differential_corpus_and_streaming_boundaries() {
+        fn xorshift64star_bytes(len: usize) -> alloc::vec::Vec<u8> {
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut out = alloc::vec::Vec::with_capacity(len);
+            for _ in 0..len {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                let byte =
+                    u8::try_from(state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56).unwrap_or(0);
+                out.push(byte);
+            }
+            out
+        }
+
+        // Precomputed against an independent OpenSSL / Python hashlib implementation.
+        let corpus: &[(usize, &str, &str, &str)] = &[
+            (
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+                "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
+            ),
+            (
+                1,
+                "9d1e0e2d9459d06523ad13e28a4093c2316baafe7aec5b25f30eba2e113599c4",
+                "9f7102ccf37b042af0a2f9d84ff258807b205c5c0d99da7ccd44ce0e7ee4d27465c19f66198a2afef699e0db38b5dfca0437df66e7f9140612296930a4881b2c",
+                "e3c07e0dcd7b408668e011ad21385f8b74b384162f409cea0639b7672e30acf6d0b98141e35ee6316c3dce1014cea2acad2844e047a0a95e581a1d13c5329da8",
+            ),
+            (
+                2,
+                "b2e389f259b2094efe9ff16044c9e8a2b9f6159b13efad78dbee7fe90523d429",
+                "37f8acd56b6529e6426783a0d0f34e521d637b451ec955b4bb908d55d326dc9da6cb6df6e4b6814e1185b4e47dd739c4aac0b831a7ed42e80c45c16465e87a6c",
+                "e911ed3addb64e6d19d65fe32366ca14224a1372cdc542f02ef3df0a2a090ad23804ee3c5a6c8b96b19fee707866305038f033f2858c005cd20d4961d91e398c",
+            ),
+            (
+                7,
+                "fe500bd0c8c73cf0c5a28cb48312fb4937a7b6ca862f9f42b9fde1f8fd0a58c3",
+                "4272500877c94e7a1817d1682137ef7145ca88c3680de9c2e82b11e51977ca9f83d14382749b7c559b586cde23609b23930b1269560b93633ccb768b0a2de41a",
+                "b9f65fccc9b50d53f0621318054269d169140a6d2b0f3e4b999f8db1955b24e8f06611b0afbaf7208e6898e274e898cc435b943da8557759e4e5a4c6033e9a4d",
+            ),
+            (
+                15,
+                "a135fb6cff411ce7686661e59f4724af91b7ae644aee65d04320a2a5b04acbb6",
+                "6b414e2824ab38e0dbbc111254a5df62f08002c908f6a4c6e0c54bd99ba03d6d35bde638b12df130de32ee7a74d20e61d653cdb492a7215a44e9e2182d861c9e",
+                "7dc843cca83c7f223671699241d167b106187908b48ed69436db16b0fc3cd68872de7ddae4385e8c57fbf72bbd3e3ff75187ae70651bf88a1e81a5cc5bcc99bf",
+            ),
+            (
+                31,
+                "2cd076b75dc2a82643fea5d92bc75d801b3ed70c89d72c8426ff761772890768",
+                "92e96f86743b03d7469300d229022ff91aec59575c64fd5639a21be0b37c19db91dd0ad179fcb6e58ba6a1899e86195ff7ff4214f5d1833605765a8ba2ed5b0c",
+                "6cfa4d1e9471be5e6cc0425cc02a4b9f9eb05cdf29952dfb87c5875b6c2a7446ac0efb0718f4a0203a17fc67dcbfca9e3be7f168025407ba66ae404b4489af24",
+            ),
+            (
+                55,
+                "ef78f9727a25b6323f4ddfc1697fd8141720daf4fb25e704d8180719027cfbbe",
+                "5db1ca5efe09fa854751368411974b6143b5e9c3232f790d54945d794b7543caa5700d7b5d0dc06a3f6acf934c1f1876c158cb9102e763ac87959b6011bc9f1c",
+                "9ffced81933609a343481e3880e74bbdeaccf9d0cddbe06853d717e84d1214d373eb3e26b0701dc461a6277ba611cc81a2079abe4c15a463c6371bc86794ca2b",
+            ),
+            (
+                56,
+                "b5d0510be758a696c7531d5a68389070640a8621e53e7204729ca46799a0470e",
+                "d32250212e362d616ba097fa4562f48da6651893a142f51a7aec7c321c46fe779c406d261e347fbdc9cb5a9858fa46bb52a62d4bac3fd935270d9eb4070b9a01",
+                "22ab8b1f591c5a40ae22fc7c6d7bae027528e97a0b5a91f5f320aba1311c4228eb435ce9b2e7ad95fb45a317952f15a27dbe463e123bbf11a4e76ab1661af824",
+            ),
+            (
+                63,
+                "ea941ded3e82cd2699de4837e2ff06d074e5c6bdf543d04cf268ff5510a5de41",
+                "ec9fcb87e97e9317bde417a9bcbbdaebcb8d9278eca2220bf80999883a192dcb3f60cff1e8a5d6d2da7e30cb7540a08ce8b2cf1a9fecd16c3463731a024a820c",
+                "89fdd73940a513a148abff0d1d1e4b5f1e1a715a3947d82ed94ef3a3a518f7090472f28a1b8dfa3613744120ef42ca29b88d207eb847b0776e465ef007c7a3dc",
+            ),
+            (
+                64,
+                "2e1d064ac109719f56ec15dd4a737863f644c3f5ba3c00b183648126f26cc03c",
+                "11cc5b21a3ee070b9cd91a3051a985decb9a41a17cca22ccee6f400d89062d17fdb8780d94c3d0b1949d5fddef27c4753df999eb93135b46823cf5a46f976ef6",
+                "cc07c7b4f82602b2c1ea2c09bd0f9f387750c54b8180ba356034c579949a3637be52788f612c600b5dbb076a1888bc65bd4c06b53c5311e90987149f76336b5a",
+            ),
+            (
+                65,
+                "4a697c1d58bb542d29d8b463aca87e57c6325bcf83095b7c2bc0557560bb2e1f",
+                "06b613c9e3afc4ebf240513a7efc9580203b62c75fac798088db66c4483fcf519d3e8ed0ad8d21e0f917523eccaffc9bdb31896ae9fcb1b68c3a829ad57ec6a8",
+                "795bb47e0157f3dcec61d4784be10eedc12b54dad18148673c1186710509c07ac3434529b8ad3f9a3cc6d2e90e5f0b2426f387752003b58486dcf66926f60431",
+            ),
+            (
+                71,
+                "8f3e9a9daaeb2479ecd5a80bed5f31d3061ceb0c0c47237d9309722895aebc4b",
+                "7774c46a33940ab3594ce612aab994b2a99be685ffe8ba0e8c7cc877e3429069f644e9f7c74dd21ff58d30ad0f62abe0d88e2bbbeec831238590f91c0a9c5302",
+                "9f94e3751aad729c00ef0c14c4b07ec761089fb79f1d4d11dfc30ed42574bdd4b8f3aa1597945b98e33ac28d895ff9d2ce818427c83e8cd2541528e99ead00a5",
+            ),
+            (
+                72,
+                "dd1bb338b03a9ed6db038262d1b0fc4c711126b800567dab09ecb143f976a6d2",
+                "3282e5a7efb886cb94d336937594971aa135b72b16b4be02dc677e579c5d2a06b8d2341dc1482cf9c067bcee776b02cee981bec0ae75c7e6706cf2f16bebf338",
+                "9765c2cb003c9a2a0999cb78a5c21ae52768b9a6d767ffb186781336573f29fbfb293bc97e269e1deb4006713d5443c66f391c5f68e02fafd52870bfc4a2f1f1",
+            ),
+            (
+                73,
+                "0310b9c8ea695aef11952885f9cc02ec21c241f8907245e15c97d0d01a80f887",
+                "58fc86481c45c2b6408d5fc290fb7c4fc37c01eb8fe96ef384d864d14e8a694ff31057dc0c087db3c2465049ea744ca0b246a1f910aff5fc767b83232c465967",
+                "b0322ed49b67c8995685cfd3b20d99630f675a244da1eebee3f60f36d67a04c17a2b1b3e4dd8ad5cee36e60b55a60408e0e96c1275ce41e0609382e31aab5a83",
+            ),
+            (
+                111,
+                "7bc804b15b15566056ac594bc17ae333841a98138c1e2be853c28b971f27cd6f",
+                "62da92151182fa3b6fd9b3b24f0eca569807ca8fa09771bf6c61c937bc583047175403c76aa35be5a489327062e41bd1badd819e11b9ca48f1d183d0a80a5d78",
+                "dedca15e99b154303c9fcc1e4071b3254e54215b716b018c830cdf3edaf998deb3eb7fd3e4fca690d9f71722ef6551c050355ded41aace357bbec9eff79ffb40",
+            ),
+            (
+                112,
+                "88c9e8e97cf45959092295b83546e513d627af4112f7d5415bcda054443f79f4",
+                "bf7ecb116e29c7b459a379090a0494936483b00422d8374300c6c0d46d47220f0763783ada531570e5ee5a9bcd3b1d5858aabcdca53a7da6714bee9cf922274a",
+                "448fba18f3976f3cb5f41e017647e8db3d2dc4c9127f5e32e173179b5cc9ad184cfdffca73de47c3f521d4e36ce1d9d0ec2845087b6be47cd17d91ecd28c4dc6",
+            ),
+            (
+                127,
+                "09a3ad9bda13d190a22e881fda56a55b212429c6b6a5f691dd9837a7d767b9be",
+                "1b68b263e5752cf5c3e5ef267ea8d8e0c195b49c906e194b46f4f98048fdc181e2dd08c552b5d4ce6780792e693942b754a742677fff1ff5cf855a99d9ad29c0",
+                "ba1101181889f5cf67f8abe15d53e2f3a75510e63e20c5d8418a1a7a13e3bb94b8da76cedfc0a0ce3b4e8a20b5b297150b373fb46a44f055ac101a3d1b5fe647",
+            ),
+            (
+                128,
+                "fa0e31e9e01ecc6c9475d0bb08e99e5776cfed0beaa5e824ef16188a9c56cf54",
+                "9317764228210562b2b0abd0e97bedd1a842dfeb13dcf62e26aca799095f68b7ae824814f8b4b5bab0c8724b407182618d09ac53ab82b9c992a8068bb1450ec3",
+                "7ace9184ec43bf627abcd2c32706276ad648459a86cdbd627dc1bfb515bddcde1c744262d9b4152a35e526d280e98da5d5bc6dc68ef76927e60ae1385dec53e4",
+            ),
+            (
+                129,
+                "16f8b77850eb5bd27efe2a0b83268bd40ea4c20199ebe1acfada23a23e93b6ea",
+                "47f41bb9b1f361c10261d4404a9edc0cc361ebbef9c201c948bb4dc1e8baae9c03ab4f8a807aa30e4091a5a68aa637a3057c71dfb160ee165624a3b7f2d35b0e",
+                "2743e546df3eca5453a9090084a617f59ebac9d061fc837930e3cadffd5d43bf4761dd0a217c5f6b7a85a2c99630be4c0e5c311373dc44e80d53d005fae17ecc",
+            ),
+            (
+                135,
+                "4126a1b775c7b67b53092195d11a4b901f03432319878c16a85893015b7db710",
+                "6a1e2c92800a35edfc6ce85a43b6c1d37fa417f141c297bd9f813772cf055ec392ce797c496a60788f39b23f6766f4ee042110bb579a671a82dacf9b767c5699",
+                "1804d298eefd46bb62bc9a65e7dcdb29cc20ebc85f5b012bfda0d21c168a61ea94d66cb90655b3e1df17881248d7fab04668337a9ed90c5e455171d375d3254f",
+            ),
+            (
+                136,
+                "83b5da2b64c3e57c8394d2baeb57f8758c8e2c6dbee3eed5b0c583b47885a25c",
+                "0434e16380cc2a672d4b0a3c913e2f6b5f5d6e642ca1e6957bc6a7f202df07458bf36aba485bad8deaba140e286fd1d0ae48aa0bd04639743837182b0d84ad73",
+                "5badb5cdac4bc4be75fd7aa3e69d9ea1d5d390aa8dbf3999804d282466d3c6c48565a6b79bb056fdee4fde50e4cc8929cc74e32525940eb2bbe657d60be7fa19",
+            ),
+            (
+                137,
+                "b4d35a6ed8542030f916756f21bf2108fcb98ae0aa181109416cedd724b6a6eb",
+                "857fd7de398449298ed0e77588208ef5375696aa6591f96c5f13322f91720513d46a0f4fd857b68d3e90135cf78ffc3f7ae2d9d18434753db06b1737a804c622",
+                "edcd6ef5f0e0ee4741e028b29070caa209350d359d98190425fead7d02e447b5ccc1e17e491e531bd2ad9c536dbf32bc95f4e7585df9205e259d3424510d8ec1",
+            ),
+            (
+                255,
+                "ed862d9377c454d98de8739cdae4d993c367060ce2a6daef47656a7b6489ec22",
+                "6bacdbd764176fb65f0299c41e04215f596933e272609f9e9db3065993909e478a1d49e7071dbb13f532950e3e79feae608b1acae20b347a5d0bd19840ced3e3",
+                "52c167c9f74872c9a64ba0d9c75e2e212b35225925c28bd98ab753493dd56235ce1fa4f1c560a4fcf1cc9c104af88ba7270cd2ccd9de2bf2a7b7f0570572c38d",
+            ),
+            (
+                513,
+                "4132347cf09abd5bbf3c903f2b5c54b27b8aedaa3fe7b1ef1488d642d3b26ce4",
+                "515754a267895c2443a39a89495d654936d43bafd61fb447f2ba68f759fbf55a937ed1b2fd201e32a2d65cacea702f025e37ab5bb886ee0bcfa66ead6f25b846",
+                "31ffd30c0c58624e55518454ebb4eb486c94c2e00214c16d4098639fc2610f7dee0cad6d1b3a6d3ae9cfac9eaf0e755e095458f90aa59153d4bc5f963be91aac",
+            ),
+        ];
+
+        for &(len, expected_256, expected_512, expected_3_512) in corpus {
+            let msg = xorshift64star_bytes(len);
+            assert_eq!(sha256(&msg).to_hex(), expected_256, "sha256 len={len}");
+            assert_eq!(sha512(&msg).to_hex(), expected_512, "sha512 len={len}");
+            assert_eq!(
+                sha3_512(&msg).to_hex(),
+                expected_3_512,
+                "sha3_512 len={len}"
+            );
+
+            for chunk_size in [1usize, 3, 7, 13, 31, 64, 72, 128, 136] {
+                let mut h256 = Sha256Hasher::new();
+                let mut h512 = Sha512Hasher::new();
+                let mut h3 = Sha3_512Hasher::new();
+                for chunk in msg.chunks(chunk_size) {
+                    h256.update(chunk);
+                    h512.update(chunk);
+                    h3.update(chunk);
+                }
+                assert_eq!(
+                    Sha256Digest::from_bytes(h256.finalize()).to_hex(),
+                    expected_256,
+                    "streaming sha256 len={len} chunk={chunk_size}"
+                );
+                assert_eq!(
+                    Sha512Digest::from_bytes(h512.finalize()).to_hex(),
+                    expected_512,
+                    "streaming sha512 len={len} chunk={chunk_size}"
+                );
+                assert_eq!(
+                    Sha3_512Digest::from_bytes(h3.finalize()).to_hex(),
+                    expected_3_512,
+                    "streaming sha3_512 len={len} chunk={chunk_size}"
+                );
+            }
+        }
+    }
 }

@@ -101,61 +101,60 @@ fn terminate_process_group(_pgid: u32) -> Result<(), String> {
     Err("process-group teardown is unsupported on non-Unix hosts".to_owned())
 }
 
+#[cfg(unix)]
 fn build_bounded_command(
     repo_root: &Path,
     program: &str,
     args: &[&str],
     memory_limit_bytes: Option<u64>,
 ) -> Result<Command, String> {
-    #[cfg(not(unix))]
-    {
-        let _ = (repo_root, program, args, memory_limit_bytes);
-        return Err(
-            "blocked: process-group timeout enforcement is unsupported on non-Unix hosts"
-                .to_owned(),
-        );
-    }
+    #[cfg(target_os = "linux")]
+    let mut cmd = if let Some(limit_bytes) = memory_limit_bytes.filter(|&v| v > 0) {
+        let limit_kib = limit_bytes.div_ceil(1024).to_string();
+        let mut sh = Command::new("/bin/sh");
+        sh.args([
+            "-c",
+            r#"ulimit -v "$1" && shift && exec "$@""#,
+            "_",
+            &limit_kib,
+            program,
+        ]);
+        sh.args(args);
+        sh
+    } else {
+        let mut direct = Command::new(program);
+        direct.args(args);
+        direct
+    };
 
-    #[cfg(unix)]
-    {
-        #[cfg(target_os = "linux")]
-        let mut cmd = if let Some(limit_bytes) = memory_limit_bytes.filter(|&v| v > 0) {
-            let limit_kib = limit_bytes.div_ceil(1024).to_string();
-            let mut sh = Command::new("/bin/sh");
-            sh.args([
-                "-c",
-                r#"ulimit -v "$1" && shift && exec "$@""#,
-                "_",
-                &limit_kib,
-                program,
-            ]);
-            sh.args(args);
-            sh
-        } else {
-            let mut direct = Command::new(program);
-            direct.args(args);
-            direct
-        };
-
-        #[cfg(not(target_os = "linux"))]
-        let mut cmd = {
-            if memory_limit_bytes.is_some_and(|v| v > 0) {
-                return Err(
-                    "blocked: memory ceiling enforcement requires Linux (ulimit -v)".to_owned(),
-                );
-            }
-            let mut direct = Command::new(program);
-            direct.args(args);
-            direct
-        };
-
-        cmd.current_dir(repo_root);
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        if memory_limit_bytes.is_some_and(|v| v > 0) {
+            return Err(
+                "blocked: memory ceiling enforcement requires Linux (ulimit -v)".to_owned(),
+            );
         }
-        Ok(cmd)
+        let mut direct = Command::new(program);
+        direct.args(args);
+        direct
+    };
+
+    cmd.current_dir(repo_root);
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
+    Ok(cmd)
+}
+
+#[cfg(not(unix))]
+fn build_bounded_command(
+    _repo_root: &Path,
+    _program: &str,
+    _args: &[&str],
+    _memory_limit_bytes: Option<u64>,
+) -> Result<Command, String> {
+    Err("blocked: process-group timeout enforcement is unsupported on non-Unix hosts".to_owned())
 }
 
 fn run_step_with_timeout(
@@ -318,6 +317,27 @@ pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
     mutants_res
 }
 
+fn parse_tightening_override(var: &str, ceiling: u64) -> Result<u64, String> {
+    match std::env::var(var) {
+        Ok(raw) => {
+            let parsed =
+                raw.parse::<u64>().ok().filter(|&v| v > 0).ok_or_else(|| {
+                    format!("blocked: invalid positive integer for {var}: `{raw}`")
+                })?;
+            if parsed > ceiling {
+                return Err(format!(
+                    "blocked: {var} ({parsed}) exceeds ci/gates.toml policy ceiling ({ceiling})"
+                ));
+            }
+            Ok(parsed)
+        }
+        Err(std::env::VarError::NotPresent) => Ok(ceiling),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("blocked: non-UTF-8 value for {var}"))
+        }
+    }
+}
+
 /// Execute every bounded Kani harness declared in `ci/gates.toml` under timeout and memory bounds.
 pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
@@ -325,16 +345,14 @@ pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
     let kani_cfg = parse_kani_gate_config(&gates_toml)?;
     let cargo = cargo_bin();
 
-    let kani_timeout_secs = std::env::var("MUNIO_XTASK_KANI_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(kani_cfg.harness_timeout_seconds);
-    let kani_memory_limit_bytes = std::env::var("MUNIO_XTASK_KANI_MEMORY_LIMIT_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(kani_cfg.harness_memory_limit_bytes);
+    let kani_timeout_secs = parse_tightening_override(
+        "MUNIO_XTASK_KANI_TIMEOUT_SECS",
+        kani_cfg.harness_timeout_seconds,
+    )?;
+    let kani_memory_limit_bytes = parse_tightening_override(
+        "MUNIO_XTASK_KANI_MEMORY_LIMIT_BYTES",
+        kani_cfg.harness_memory_limit_bytes,
+    )?;
 
     for target in &kani_cfg.harnesses {
         run_step_with_timeout(
@@ -344,6 +362,7 @@ pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
                 "kani",
                 "-p",
                 &target.package,
+                "--exact",
                 "--harness",
                 &target.harness,
                 "--solver",
@@ -433,7 +452,11 @@ pub(crate) fn run_ci(
                 &cargo,
                 &["test", "--workspace", "--doc", "--locked"],
             )?;
-            run_step(repo_root, &cargo, &["deny", "--all-features", "check"])?;
+            run_step(
+                repo_root,
+                &cargo,
+                &["deny", "--locked", "--offline", "--all-features", "check"],
+            )?;
             run_step(repo_root, &cargo, &["vet", "--locked"])?;
 
             run_verify_coverage(repo_root)?;

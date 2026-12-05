@@ -69,11 +69,11 @@ mutation_requirement = "none"
 
 [gates.supply_chain]
 commands = [
-    ["cargo", "deny", "--all-features", "check"],
+    ["cargo", "deny", "--locked", "--offline", "--all-features", "check"],
     ["cargo", "vet", "--locked"],
 ]
 network = "none"
-precondition = "advisory-db-and-supply-chain-audits-provisioned"
+precondition = "advisory-db-fetched-and-supply-chain-audits-provisioned"
 required_at = ["every-change", "release"]
 expected_exit = 0
 missing_input_result = "blocked"

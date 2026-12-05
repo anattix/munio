@@ -287,7 +287,9 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
 /// - Linux: `x86_64`, `x86`, `aarch64`, `arm`, `riscv64`, `s390x`, `powerpc64` (`0o4000`)
 /// - Apple / BSD: `macos`, `ios`, `freebsd`, `openbsd`, `netbsd`, `dragonfly` (`0x0004`)
 ///
-/// Unverified Unix targets fail closed at compile time (`compile_error!`).
+/// Unverified Unix targets fail closed at compile time (`compile_error!`). Listed non-host
+/// targets require executing the timeout-bounded FIFO integration test before target activation
+/// (per `ci/matrix.toml`).
 #[cfg(unix)]
 fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
