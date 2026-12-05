@@ -54,7 +54,8 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir-failed: {e}"))?;
         }
-        fs::copy(&src, &dst).map_err(|e| format!("copy-failed for {rel}: {e}"))?;
+        let bytes = fs::read(&src).map_err(|e| format!("read-failed for {rel}: {e}"))?;
+        fs::write(&dst, bytes).map_err(|e| format!("write-failed for {rel}: {e}"))?;
     }
     Ok(())
 }

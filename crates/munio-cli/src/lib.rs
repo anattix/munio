@@ -42,7 +42,6 @@ pub trait GatedCommandModule {
 /// Execute the CLI against process arguments and standard OS streams.
 #[must_use]
 pub fn run(modules: &[&dyn GatedCommandModule]) -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -51,6 +50,17 @@ pub fn run(modules: &[&dyn GatedCommandModule]) -> ExitCode {
         stdout: &mut stdout,
         stderr: &mut stderr,
     };
+    let mut args = Vec::new();
+    for raw_arg in std::env::args_os().skip(1) {
+        let Ok(arg) = raw_arg.into_string() else {
+            let _ = writeln!(
+                streams.stderr,
+                "error: command-line argument is not valid UTF-8"
+            );
+            return ExitCode::UsageError;
+        };
+        args.push(arg);
+    }
     run_with_args(&args, modules, &mut streams)
 }
 
