@@ -73,8 +73,16 @@ pub enum KernelError {
     AnchorDigestMismatch,
     /// Checkpoint tenant identifier does not match the local floor or freshness anchor tenant.
     TenantMismatch,
-    /// Trust-floor epoch reached the reserved `u64::MAX` sentinel and cannot be admitted.
+    /// Trust-floor epoch reached the reserved `u64::MAX` sentinel or has no admissible successor;
+    /// further progression requires an authenticated epoch-migration protocol.
     EpochExhausted,
+    /// Candidate trust-floor epoch skipped past the single permitted checked successor epoch.
+    EpochJumpNotPermitted {
+        /// The exact next admissible epoch (`max_trusted + 1`, or `1` for an uninitialized tenant).
+        expected: u64,
+        /// Rejected candidate epoch.
+        candidate: u64,
+    },
     /// Quorum threshold must be at least 1.
     InvalidQuorumThreshold,
     /// Distinct human approvals did not satisfy the required threshold.
@@ -118,9 +126,16 @@ impl fmt::Display for KernelError {
             Self::TenantMismatch => {
                 f.write_str("kernel: checkpoint tenant_id does not match current floor or anchor")
             }
-            Self::EpochExhausted => {
-                f.write_str("kernel: trust-floor epoch u64::MAX sentinel is reserved and refused")
-            }
+            Self::EpochExhausted => f.write_str(
+                "kernel: trust-floor epoch space exhausted (authenticated migration required)",
+            ),
+            Self::EpochJumpNotPermitted {
+                expected,
+                candidate,
+            } => write!(
+                f,
+                "kernel: trust-floor epoch jump {candidate} not permitted (expected {expected})"
+            ),
             Self::InvalidQuorumThreshold => {
                 f.write_str("kernel: quorum threshold must be at least 1")
             }
@@ -149,6 +164,7 @@ impl core::error::Error for KernelError {
             | Self::AnchorDigestMismatch
             | Self::TenantMismatch
             | Self::EpochExhausted
+            | Self::EpochJumpNotPermitted { .. }
             | Self::InvalidQuorumThreshold
             | Self::QuorumNotMet { .. } => None,
         }
@@ -182,6 +198,10 @@ mod tests {
             KernelError::AnchorDigestMismatch,
             KernelError::TenantMismatch,
             KernelError::EpochExhausted,
+            KernelError::EpochJumpNotPermitted {
+                expected: 2,
+                candidate: 99,
+            },
             KernelError::InvalidQuorumThreshold,
             KernelError::QuorumNotMet {
                 required: 2,

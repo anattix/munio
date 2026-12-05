@@ -266,9 +266,9 @@ mod tests {
 
         let valid_snapshot = PlanSnapshot {
             schema_version: PLAN_SCHEMA_VERSION,
-            tenant_id: tenant,
+            tenant_id: tenant.clone(),
             plan_id: String::from("plan-valid"),
-            actions: alloc::vec![valid_action],
+            actions: alloc::vec![valid_action.clone()],
             extra_fields: BTreeMap::new(),
         };
         let compiled = compile_plan(valid_snapshot);
@@ -276,6 +276,102 @@ mod tests {
         if let Ok(plan) = compiled {
             assert_eq!(validate_plan_bytes(&plan.canonical_bytes), Ok(plan));
         }
+
+        // Typed-plan budget parity: compile_plan and validate_plan_bytes must agree on exact
+        // MCJ1_MAX_NODES and MCJ1_MAX_STRING_BYTES limits and reject over-budget snapshots.
+        let base_snapshot = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("plan-budget"),
+            actions: alloc::vec![valid_action.clone()],
+            extra_fields: BTreeMap::new(),
+        };
+        let base_compiled = compile_plan(base_snapshot.clone());
+        assert!(base_compiled.is_ok());
+        // Count baseline nodes (root object + 4 fields + actions[0] object + 4 action fields = 10)
+        // plus 1 extra array value => fill up to exact MCJ1_MAX_NODES.
+        let baseline_nodes = 10usize;
+        let max_items = munio_contracts::mcj1::MCJ1_MAX_NODES - baseline_nodes - 1;
+        let mut exact_nodes_extra = BTreeMap::new();
+        exact_nodes_extra.insert(
+            String::from("x_nodes"),
+            JsonValue::Array(alloc::vec![JsonValue::Int(0); max_items]),
+        );
+        let exact_nodes_plan = PlanSnapshot {
+            extra_fields: exact_nodes_extra,
+            ..base_snapshot.clone()
+        };
+        let exact_nodes_compiled = compile_plan(exact_nodes_plan);
+        assert!(exact_nodes_compiled.is_ok());
+        if let Ok(plan) = exact_nodes_compiled {
+            assert_eq!(validate_plan_bytes(&plan.canonical_bytes), Ok(plan));
+        }
+
+        let mut over_nodes_extra = BTreeMap::new();
+        over_nodes_extra.insert(
+            String::from("x_nodes"),
+            JsonValue::Array(alloc::vec![JsonValue::Int(0); max_items + 1]),
+        );
+        let over_nodes_plan = PlanSnapshot {
+            extra_fields: over_nodes_extra,
+            ..base_snapshot.clone()
+        };
+        assert_eq!(
+            compile_plan(over_nodes_plan),
+            Err(KernelError::Mcj1(
+                munio_contracts::mcj1::Mcj1Error::LimitExceeded { limit: "max_nodes" }
+            ))
+        );
+
+        // Compute exact baseline string bytes across all keys and values of base_snapshot + key "x_pad".
+        let baseline_str_bytes: usize = "schema_version".len()
+            + "tenant_id".len()
+            + tenant.as_str().len()
+            + "plan_id".len()
+            + "plan-budget".len()
+            + "actions".len()
+            + "action_id".len()
+            + valid_action.action_id.len()
+            + "target".len()
+            + valid_action.target.len()
+            + "kind".len()
+            + valid_action.kind.as_str().len()
+            + "priority".len()
+            + "x_pad".len();
+        let exact_pad_len = munio_contracts::mcj1::MCJ1_MAX_STRING_BYTES - baseline_str_bytes;
+
+        let mut exact_str_extra = BTreeMap::new();
+        exact_str_extra.insert(
+            String::from("x_pad"),
+            JsonValue::String("p".repeat(exact_pad_len)),
+        );
+        let exact_str_plan = PlanSnapshot {
+            extra_fields: exact_str_extra,
+            ..base_snapshot.clone()
+        };
+        let exact_str_compiled = compile_plan(exact_str_plan);
+        assert!(exact_str_compiled.is_ok());
+        if let Ok(plan) = exact_str_compiled {
+            assert_eq!(validate_plan_bytes(&plan.canonical_bytes), Ok(plan));
+        }
+
+        let mut over_str_extra = BTreeMap::new();
+        over_str_extra.insert(
+            String::from("x_pad"),
+            JsonValue::String("p".repeat(exact_pad_len + 1)),
+        );
+        let over_str_plan = PlanSnapshot {
+            extra_fields: over_str_extra,
+            ..base_snapshot
+        };
+        assert_eq!(
+            compile_plan(over_str_plan),
+            Err(KernelError::Mcj1(
+                munio_contracts::mcj1::Mcj1Error::LimitExceeded {
+                    limit: "max_string_bytes"
+                }
+            ))
+        );
         Ok(())
     }
 }

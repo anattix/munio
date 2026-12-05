@@ -99,23 +99,64 @@ pub enum JsonValue {
     Object(BTreeMap<String, JsonValue>),
 }
 
+/// Shared node-count and cumulative decoded string-byte budget enforced identically by both
+/// MCJ-1 parsing and MCJ-1 canonical serialization.
+#[derive(Default)]
+struct Budget {
+    node_count: usize,
+    string_bytes: usize,
+}
+
+impl Budget {
+    fn account_node(&mut self) -> Result<(), Mcj1Error> {
+        self.node_count = self.node_count.saturating_add(1);
+        if self.node_count > MCJ1_MAX_NODES {
+            return Err(Mcj1Error::LimitExceeded { limit: "max_nodes" });
+        }
+        Ok(())
+    }
+
+    fn account_string_bytes(&mut self, added: usize) -> Result<(), Mcj1Error> {
+        let next = self.string_bytes.saturating_add(added);
+        if next > MCJ1_MAX_STRING_BYTES {
+            return Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes",
+            });
+        }
+        self.string_bytes = next;
+        Ok(())
+    }
+}
+
 impl JsonValue {
     /// Serialize this value into canonical MCJ-1 JSON text.
+    ///
+    /// Enforces the exact same depth ([`MCJ1_MAX_DEPTH`]), node-count ([`MCJ1_MAX_NODES`]),
+    /// cumulative decoded string-byte ([`MCJ1_MAX_STRING_BYTES`], including object keys), and
+    /// safe 53-bit integer bounds as [`parse`].
     ///
     /// # Errors
     ///
     /// Returns [`Mcj1Error::IntegerOutOfRange`] if any integer node is outside the safe 53-bit range,
-    /// or [`Mcj1Error::MaxDepthExceeded`] if nesting exceeds [`MCJ1_MAX_DEPTH`].
+    /// [`Mcj1Error::MaxDepthExceeded`] if nesting exceeds [`MCJ1_MAX_DEPTH`], or
+    /// [`Mcj1Error::LimitExceeded`] if node count or cumulative string bytes exceed MCJ-1 budgets.
     pub fn to_canonical_string(&self) -> Result<String, Mcj1Error> {
         let mut out = String::new();
-        self.write_canonical(&mut out, 0)?;
+        let mut budget = Budget::default();
+        self.write_canonical(&mut out, 0, &mut budget)?;
         Ok(out)
     }
 
-    fn write_canonical(&self, out: &mut String, depth: usize) -> Result<(), Mcj1Error> {
+    fn write_canonical(
+        &self,
+        out: &mut String,
+        depth: usize,
+        budget: &mut Budget,
+    ) -> Result<(), Mcj1Error> {
         if depth > MCJ1_MAX_DEPTH {
             return Err(Mcj1Error::MaxDepthExceeded);
         }
+        budget.account_node()?;
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
@@ -126,14 +167,17 @@ impl JsonValue {
                 }
                 out.push_str(&n.to_string());
             }
-            Self::String(s) => write_canonical_string(s, out),
+            Self::String(s) => {
+                budget.account_string_bytes(s.len())?;
+                write_canonical_string(s, out);
+            }
             Self::Array(items) => {
                 out.push('[');
                 for (idx, item) in items.iter().enumerate() {
                     if idx > 0 {
                         out.push(',');
                     }
-                    item.write_canonical(out, depth + 1)?;
+                    item.write_canonical(out, depth + 1, budget)?;
                 }
                 out.push(']');
             }
@@ -145,9 +189,10 @@ impl JsonValue {
                     if idx > 0 {
                         out.push(',');
                     }
+                    budget.account_string_bytes(k.len())?;
                     write_canonical_string(k, out);
                     out.push(':');
-                    v.write_canonical(out, depth + 1)?;
+                    v.write_canonical(out, depth + 1, budget)?;
                 }
                 out.push('}');
             }
@@ -212,8 +257,7 @@ struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    node_count: usize,
-    string_bytes: usize,
+    budget: Budget,
 }
 
 impl<'a> Parser<'a> {
@@ -222,8 +266,7 @@ impl<'a> Parser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
-            node_count: 0,
-            string_bytes: 0,
+            budget: Budget::default(),
         }
     }
 
@@ -245,10 +288,7 @@ impl<'a> Parser<'a> {
         if depth > MCJ1_MAX_DEPTH {
             return Err(Mcj1Error::MaxDepthExceeded);
         }
-        self.node_count += 1;
-        if self.node_count > MCJ1_MAX_NODES {
-            return Err(Mcj1Error::LimitExceeded { limit: "max_nodes" });
-        }
+        self.budget.account_node()?;
         let b = self.peek().ok_or(Mcj1Error::UnexpectedEof)?;
         match b {
             b'n' => self.parse_literal(b"null", JsonValue::Null),
@@ -352,7 +392,7 @@ impl<'a> Parser<'a> {
                         }
                         _ => return Err(Mcj1Error::InvalidEscape),
                     };
-                    self.account_string_bytes(ch.len_utf8())?;
+                    self.budget.account_string_bytes(ch.len_utf8())?;
                     out.push(ch);
                 }
                 c if c < 0x20 => return Err(Mcj1Error::UnescapedControlChar),
@@ -362,24 +402,13 @@ impl<'a> Parser<'a> {
                         .next()
                         .ok_or(Mcj1Error::UnexpectedEof)?;
                     let len = ch.len_utf8();
-                    self.account_string_bytes(len)?;
+                    self.budget.account_string_bytes(len)?;
                     out.push(ch);
                     self.pos += len;
                 }
             }
         }
         Err(Mcj1Error::UnexpectedEof)
-    }
-
-    fn account_string_bytes(&mut self, added: usize) -> Result<(), Mcj1Error> {
-        let next = self.string_bytes.saturating_add(added);
-        if next > MCJ1_MAX_STRING_BYTES {
-            return Err(Mcj1Error::LimitExceeded {
-                limit: "max_string_bytes",
-            });
-        }
-        self.string_bytes = next;
-        Ok(())
     }
 
     fn parse_hex4(&mut self) -> Result<u16, Mcj1Error> {
@@ -785,6 +814,44 @@ mod tests {
         over_escaped.push_str("\\n\"");
         assert_eq!(
             parse(&over_escaped),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes"
+            })
+        );
+
+        // Serializer enforces identical node and string-byte budgets (including object keys).
+        let at_node_limit = JsonValue::Array(alloc::vec![JsonValue::Int(0); MCJ1_MAX_NODES - 1]);
+        let serialized_at_nodes = at_node_limit.to_canonical_string();
+        assert!(serialized_at_nodes.is_ok());
+        if let Ok(s) = serialized_at_nodes {
+            assert_eq!(parse(&s), Ok(at_node_limit));
+        }
+
+        let over_node_limit = JsonValue::Array(alloc::vec![JsonValue::Int(0); MCJ1_MAX_NODES]);
+        assert_eq!(
+            over_node_limit.to_canonical_string(),
+            Err(Mcj1Error::LimitExceeded { limit: "max_nodes" })
+        );
+
+        let mut obj_at_str = BTreeMap::new();
+        obj_at_str.insert(
+            "k".repeat(16),
+            JsonValue::String("v".repeat(MCJ1_MAX_STRING_BYTES - 16)),
+        );
+        let at_str_val = JsonValue::Object(obj_at_str);
+        let serialized_at_str = at_str_val.to_canonical_string();
+        assert!(serialized_at_str.is_ok());
+        if let Ok(s) = serialized_at_str {
+            assert_eq!(parse(&s), Ok(at_str_val));
+        }
+
+        let mut obj_over_str_key = BTreeMap::new();
+        obj_over_str_key.insert(
+            "k".repeat(17),
+            JsonValue::String("v".repeat(MCJ1_MAX_STRING_BYTES - 16)),
+        );
+        assert_eq!(
+            JsonValue::Object(obj_over_str_key).to_canonical_string(),
             Err(Mcj1Error::LimitExceeded {
                 limit: "max_string_bytes"
             })

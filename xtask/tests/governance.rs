@@ -323,7 +323,8 @@ fn intentionally_invalid_rust_fixtures_are_rejected_by_lints() -> Result<(), Str
 #[cfg(unix)]
 #[test]
 fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let root = repo_root()?;
     let uniq = std::time::SystemTime::now()
@@ -336,22 +337,74 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     let log_path = dir.join("cargo-invocations.log");
     let fake_cargo = dir.join("fake-cargo.sh");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nexit 0\n",
         log_path.display()
     );
-    fs::write(&fake_cargo, script).map_err(|e| format!("write fake-cargo: {e}"))?;
-    fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("chmod fake-cargo: {e}"))?;
+    // Create directly with mode 0o755 via open(O_CREAT) so no post-hoc chmod(2) syscall is used.
+    let mut script_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o755)
+        .open(&fake_cargo)
+        .map_err(|e| format!("create fake-cargo: {e}"))?;
+    script_file
+        .write_all(script.as_bytes())
+        .map_err(|e| format!("write fake-cargo: {e}"))?;
+    drop(script_file);
+
+    let all_core = [
+        "xtask/src/policy.rs",
+        "xtask/src/hygiene.rs",
+        "xtask/src/evidence.rs",
+        "crates/munio-contracts/src/ids.rs",
+        "crates/munio-contracts/src/mcj1.rs",
+        "crates/munio-contracts/src/plan.rs",
+        "crates/munio-contracts/src/digest.rs",
+        "crates/munio-crypto/src/digest.rs",
+        "crates/munio-kernel/src/planner.rs",
+        "crates/munio-kernel/src/quorum.rs",
+        "crates/munio-kernel/src/trust.rs",
+    ];
+    let make_cov_json = |trust_covered: u64, cli_covered: u64| -> String {
+        let mut items = Vec::new();
+        for path in all_core {
+            let (count, covered) = if path.ends_with("trust.rs") {
+                (100u64, trust_covered)
+            } else {
+                (200u64, 200u64)
+            };
+            items.push(format!(
+                r#"{{"filename":"{}/{path}","summary":{{"lines":{{"count":{count},"covered":{covered},"percent":0.0}}}}}}"#,
+                root.display()
+            ));
+        }
+        items.push(format!(
+            r#"{{"filename":"{}/crates/munio-cli/src/lib.rs","summary":{{"lines":{{"count":100,"covered":{cli_covered},"percent":0.0}}}}}}"#,
+            root.display()
+        ));
+        format!(r#"{{"data":[{{"files":[{}]}}]}}"#, items.join(","))
+    };
+
+    let passing_cov_path = dir.join("cov-pass.json");
+    fs::write(&passing_cov_path, make_cov_json(96, 91))
+        .map_err(|e| format!("write cov-pass: {e}"))?;
+    let bad_core_cov_path = dir.join("cov-bad-core.json");
+    fs::write(&bad_core_cov_path, make_cov_json(94, 100))
+        .map_err(|e| format!("write cov-bad-core: {e}"))?;
+    let bad_cli_cov_path = dir.join("cov-bad-cli.json");
+    fs::write(&bad_cli_cov_path, make_cov_json(100, 89))
+        .map_err(|e| format!("write cov-bad-cli: {e}"))?;
 
     let xtask_bin = env!("CARGO_BIN_EXE_xtask");
     let root_str = root
         .to_str()
         .ok_or_else(|| "non-utf8-repo-root".to_owned())?;
 
-    // Full tier succeeds when every required tool succeeds and logs every declared gate.
+    // Full tier succeeds when every required tool and per-file coverage floor succeeds.
     let ok_out = Command::new(xtask_bin)
         .args(["ci", "--tier", "full", "--root", root_str])
         .env("CARGO", &fake_cargo)
+        .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
         .output()
         .map_err(|e| format!("spawn xtask ci full: {e}"))?;
     if !ok_out.status.success() {
@@ -368,7 +421,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "test --workspace --doc --locked",
         "deny --all-features check",
         "vet --locked",
-        "llvm-cov --package munio-contracts --package munio-kernel --package munio-crypto --locked --fail-under-lines 95",
+        "llvm-cov --workspace --locked --json --summary-only",
         "mutants --no-times --timeout 60",
         "kani --workspace",
     ] {
@@ -379,11 +432,36 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         }
     }
 
+    // Negative coverage fixtures: aggregate > 95% with one core file at 94%, and CLI at 89%.
+    for (label, cov_path, expected_file) in [
+        ("core-below-95", &bad_core_cov_path, "trust.rs"),
+        ("cli-below-90", &bad_cli_cov_path, "munio-cli/src/lib.rs"),
+    ] {
+        let out = Command::new(xtask_bin)
+            .args(["ci", "--tier", "full", "--root", root_str])
+            .env("CARGO", &fake_cargo)
+            .env("FAKE_LLVM_COV_JSON", cov_path)
+            .output()
+            .map_err(|e| format!("spawn xtask ci full ({label}): {e}"))?;
+        if out.status.success() {
+            return Err(format!(
+                "xtask ci full unexpectedly passed negative coverage fixture `{label}`"
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains(expected_file) {
+            return Err(format!(
+                "negative coverage fixture `{label}` stderr did not name `{expected_file}`: {stderr}"
+            ));
+        }
+    }
+
     // Fail-closed propagation: failure in deny, vet, llvm-cov, mutants, or kani must fail xtask.
     for failing_subcmd in ["deny", "vet", "llvm-cov", "mutants", "kani"] {
         let fail_out = Command::new(xtask_bin)
             .args(["ci", "--tier", "full", "--root", root_str])
             .env("CARGO", &fake_cargo)
+            .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
             .env("FAIL_ON_SUBCOMMAND", failing_subcmd)
             .output()
             .map_err(|e| format!("spawn xtask ci full ({failing_subcmd}): {e}"))?;
