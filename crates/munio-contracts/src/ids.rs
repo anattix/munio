@@ -224,14 +224,15 @@ pub enum PayloadClass {
     EvidenceWithPii,
 }
 
-/// Best-effort safe-Rust hygiene contract for cleartext buffers held inside [`Clear`].
+/// Best-effort safe-Rust hygiene contract for non-secret cleartext buffers held inside [`Clear`].
 ///
 /// Note: In `#![forbid(unsafe_code)]` Rust without volatile writes or OS memory locking,
 /// overwriting a buffer is best-effort hygiene only — it cannot guarantee erasure of prior heap
-/// reallocations, stack copies, or compiler register spills. This type does not provide
-/// constant-time comparison or hard-erasure custody.
+/// reallocations, stack copies, or compiler register spills. Do not use `ClearZeroize` or
+/// [`Clear`] for cryptographic keys or `SecretMaterial` custody; volatile secret zeroization
+/// and constant-time comparison require a vetted provider introduced under `RFC-0002`.
 pub trait ClearZeroize {
-    /// Overwrite sensitive bytes in place (including spare capacity where applicable) before drop.
+    /// Overwrite cleartext bytes in place (including spare capacity where applicable) before drop.
     fn zeroize_clear(&mut self);
 }
 
@@ -253,22 +254,12 @@ impl ClearZeroize for String {
     }
 }
 
-impl<const N: usize> ClearZeroize for [u8; N] {
-    fn zeroize_clear(&mut self) {
-        for byte in self.iter_mut() {
-            *byte = 0;
-        }
-        black_box(self.as_mut_slice());
-        compiler_fence(Ordering::SeqCst);
-    }
-}
-
 /// Explicit cleartext value carrier whose [`fmt::Debug`] output is always redacted and whose
-/// underlying storage invokes best-effort [`ClearZeroize`] on drop.
+/// heap-backed storage invokes best-effort [`ClearZeroize`] on drop.
 ///
-/// Intentionally does not implement `Clone`, `PartialEq`, or `Eq` to discourage accidental secret
-/// duplication or ad-hoc equality checks. Do not use `Clear` for constant-time secret
-/// authentication and do not implement ad-hoc `==` comparisons over its inner bytes.
+/// Scoped strictly to non-secret redacted cleartext carriers (such as PII or diagnostic strings).
+/// Fixed-size `[u8; N]` arrays are intentionally excluded so callers cannot move stack buffers by
+/// value into `Clear::new`. Intentionally does not implement `Clone`, `PartialEq`, or `Eq`.
 pub struct Clear<T: ClearZeroize>(T);
 
 impl<T: ClearZeroize> Drop for Clear<T> {
@@ -546,11 +537,7 @@ mod tests {
         vec_buf.zeroize_clear();
         assert!(vec_buf.is_empty());
 
-        let mut arr_buf = [0x11u8, 0x22u8, 0x33u8];
-        arr_buf.zeroize_clear();
-        assert_eq!(arr_buf, [0, 0, 0]);
-
-        let mut str_buf = String::from("secret");
+        let mut str_buf = String::from("cleartext-pii");
         str_buf.zeroize_clear();
         assert!(str_buf.is_empty());
 
@@ -566,10 +553,6 @@ mod tests {
             assert!(!tracked.with_inner(|inner| inner.0.get()));
         }
         assert!(zeroized.get());
-
-        let clear_arr = Clear::new([1u8, 2, 3]);
-        assert_eq!(clear_arr.with_inner(|inner| *inner), [1, 2, 3]);
-        drop(clear_arr);
 
         let sealed = Sealed::<SecretMaterialMarker>::from_verified_test_bytes(alloc::vec![1, 2, 3]);
         assert_eq!(sealed.class(), PayloadClass::SecretMaterial);

@@ -187,9 +187,31 @@ impl core::error::Error for KernelError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::collections::BTreeSet;
     use alloc::format;
 
     use super::*;
+
+    fn variant_tag(err: &KernelError) -> &'static str {
+        match err {
+            KernelError::InvalidUtf8 => "InvalidUtf8",
+            KernelError::PlanCodec(_) => "PlanCodec",
+            KernelError::Mcj1(_) => "Mcj1",
+            KernelError::UnsupportedSchemaVersion { .. } => "UnsupportedSchemaVersion",
+            KernelError::EmptyActionList => "EmptyActionList",
+            KernelError::DuplicateActionId(_) => "DuplicateActionId",
+            KernelError::ConflictingConvergeTarget(_) => "ConflictingConvergeTarget",
+            KernelError::TrustFloorDowngrade { .. } => "TrustFloorDowngrade",
+            KernelError::AnchorEpochAhead { .. } => "AnchorEpochAhead",
+            KernelError::AnchorDigestMismatch => "AnchorDigestMismatch",
+            KernelError::TenantMismatch => "TenantMismatch",
+            KernelError::EpochExhausted => "EpochExhausted",
+            KernelError::EpochJumpNotPermitted { .. } => "EpochJumpNotPermitted",
+            KernelError::InvalidQuorumThreshold => "InvalidQuorumThreshold",
+            KernelError::TooManyQuorumApprovers { .. } => "TooManyQuorumApprovers",
+            KernelError::QuorumNotMet { .. } => "QuorumNotMet",
+        }
+    }
 
     #[test]
     fn kernel_error_display_covers_all_variants_and_escapes_untrusted_text() {
@@ -217,18 +239,25 @@ mod tests {
                 candidate: 99,
             },
             KernelError::InvalidQuorumThreshold,
+            KernelError::TooManyQuorumApprovers {
+                max: 1024,
+                found: 1025,
+            },
             KernelError::QuorumNotMet {
                 required: 2,
                 distinct: 1,
             },
         ];
-        for err in variants {
+        let mut seen = BTreeSet::new();
+        for err in &variants {
+            assert!(seen.insert(variant_tag(err)));
             let rendered = format!("{err}");
             assert!(rendered.starts_with("kernel:"));
             assert!(!rendered.contains('\x1b'));
             assert!(!rendered.contains('\r'));
             let has_source = matches!(err, KernelError::PlanCodec(_) | KernelError::Mcj1(_));
-            assert_eq!(core::error::Error::source(&err).is_some(), has_source);
+            assert_eq!(core::error::Error::source(err).is_some(), has_source);
         }
+        assert_eq!(seen.len(), 16);
     }
 }

@@ -241,10 +241,37 @@ fn real_seed_passes_policy_check_and_hygiene() -> Result<(), String> {
 #[test]
 fn evidence_check_and_ruleset_drift_cli_paths_work() -> Result<(), String> {
     let sha = "0123456789abcdef0123456789abcdef01234567";
+    let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
+    let sig = "sig:v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let payload = format!(
-        r#"{{"lane":"codex","verdict":"PASS","score":97,"commit_sha":"{sha}","expired":false}}"#
+        r#"{{"lane":"codex","verdict":"PASS","score":97,"commit_sha":"{sha}","expired":false,"signature":"{sig}"}}"#
     );
-    xtask::run(["evidence-check", "--payload", &payload]).map_err(|e| e.to_string())?;
+    xtask::run([
+        "evidence-check",
+        "--expected-commit",
+        sha,
+        "--payload",
+        &payload,
+    ])
+    .map_err(|e| e.to_string())?;
+
+    // Missing --expected-commit or mismatched commit_sha must fail closed.
+    let missing_commit = xtask::run(["evidence-check", "--payload", &payload]);
+    assert!(missing_commit.is_err());
+    if let Err(err) = missing_commit {
+        assert_eq!(err.reason(), "missing-expected-commit");
+    }
+    let mismatched_commit = xtask::run([
+        "evidence-check",
+        "--expected-commit",
+        other_sha,
+        "--payload",
+        &payload,
+    ]);
+    assert!(mismatched_commit.is_err());
+    if let Err(err) = mismatched_commit {
+        assert_eq!(err.reason(), "commit-sha-mismatch");
+    }
 
     let root = repo_root()?;
     let branches = root.join(".github/rulesets/branches.json");

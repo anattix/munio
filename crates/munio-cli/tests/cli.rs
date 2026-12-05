@@ -659,3 +659,35 @@ fn inspect_and_validate_both_succeed_at_mcj1_string_escape_and_node_limits() {
     );
     assert!(i_out.contains("\"action_count\":2000"));
 }
+
+#[cfg(unix)]
+#[test]
+fn fifo_input_is_rejected_without_blocking() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("munio-cli-fifo-{}-{uniq}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let fifo_path = dir.join("plan.fifo");
+
+    let status = Command::new("mkfifo").arg(&fifo_path).status()?;
+    assert!(status.success(), "mkfifo failed with {status}");
+
+    let fifo_str = fifo_path.to_string_lossy().into_owned();
+    let started = Instant::now();
+    let (code, _out, err) = invoke(&["self", "plan", "inspect", &fifo_str], b"", &[]);
+    let elapsed = started.elapsed();
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(code, MunioExitCode::ValidationError, "stderr: {err}");
+    assert!(err.contains("regular file"), "stderr: {err}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "FIFO open blocked for {elapsed:?}"
+    );
+    Ok(())
+}

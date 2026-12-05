@@ -755,13 +755,18 @@ pub(crate) fn parse_required_provider_lanes(gatekeeper_toml: &str) -> Result<Vec
     Ok(lanes)
 }
 
-/// Validate a maintainer evidence payload against the configured allowed identifiers and ADR-0002 invariants.
+/// Validate a maintainer evidence payload against the configured allowed identifiers,
+/// expected commit SHA, detached signature envelope, and ADR-0002 invariants.
 pub(crate) fn validate_evidence_payload_for_lanes(
     json: &str,
     allowed_lanes: &[String],
+    expected_commit: &str,
 ) -> Result<(), String> {
     if allowed_lanes.is_empty() {
         return Err("missing-or-empty-required-provider-lanes".to_owned());
+    }
+    if expected_commit.len() != 40 || !expected_commit.bytes().all(is_lower_hex) {
+        return Err("invalid-expected-commit-sha".to_owned());
     }
     let root = parse_json_strict(json).map_err(|_| "invalid-evidence-json".to_owned())?;
     let JsonValue::Object(map) = root else {
@@ -784,7 +789,11 @@ pub(crate) fn validate_evidence_payload_for_lanes(
     }
 
     match map.get("commit_sha") {
-        Some(JsonValue::String(sha)) if sha.len() == 40 && sha.bytes().all(is_lower_hex) => {}
+        Some(JsonValue::String(sha)) if sha.len() == 40 && sha.bytes().all(is_lower_hex) => {
+            if sha != expected_commit {
+                return Err("commit-sha-mismatch".to_owned());
+            }
+        }
         _ => return Err("invalid-evidence-commit-sha".to_owned()),
     }
 
@@ -793,7 +802,15 @@ pub(crate) fn validate_evidence_payload_for_lanes(
         _ => return Err("evidence-expired".to_owned()),
     }
 
-    if map.len() != 5 {
+    match map.get("signature") {
+        Some(JsonValue::String(sig))
+            if sig
+                .strip_prefix("sig:v1:")
+                .is_some_and(|hex| hex.len() >= 64 && hex.bytes().all(is_lower_hex)) => {}
+        _ => return Err("unsigned-evidence-payload".to_owned()),
+    }
+
+    if map.len() != 6 {
         return Err("unexpected-evidence-fields".to_owned());
     }
 
@@ -804,9 +821,13 @@ pub(crate) fn validate_evidence_payload_for_lanes(
 mod tests {
     use super::*;
 
+    const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SAMPLE_SIG: &str =
+        "sig:v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     fn validate_evidence_payload(json: &str) -> Result<(), String> {
-        let lanes = vec!["claudecode".to_owned(), "codex".to_owned()];
-        validate_evidence_payload_for_lanes(json, &lanes)
+        let lanes = vec!["lane-a".to_owned(), "lane-b".to_owned()];
+        validate_evidence_payload_for_lanes(json, &lanes, SAMPLE_SHA)
     }
 
     #[test]
@@ -830,19 +851,21 @@ mod tests {
     }
 
     #[test]
-    fn evidence_payload_enforces_lane_verdict_score_sha_and_expiry() {
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        let claude_ok = format!(
-            r#"{{"lane":"claudecode","verdict":"PASS","score":95,"commit_sha":"{sha}","expired":false}}"#
+    fn evidence_payload_enforces_lane_verdict_score_sha_signature_and_expiry() {
+        let sha = SAMPLE_SHA;
+        let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
+        let sig = SAMPLE_SIG;
+        let lane_a_ok = format!(
+            r#"{{"lane":"lane-a","verdict":"PASS","score":95,"commit_sha":"{sha}","expired":false,"signature":"{sig}"}}"#
         );
-        let codex_ok = format!(
-            r#"{{"lane":"codex","verdict":"PASS","score":100,"commit_sha":"{sha}","expired":false}}"#
+        let lane_b_ok = format!(
+            r#"{{"lane":"lane-b","verdict":"PASS","score":100,"commit_sha":"{sha}","expired":false,"signature":"{sig}"}}"#
         );
-        assert_eq!(validate_evidence_payload(&claude_ok), Ok(()));
-        assert_eq!(validate_evidence_payload(&codex_ok), Ok(()));
+        assert_eq!(validate_evidence_payload(&lane_a_ok), Ok(()));
+        assert_eq!(validate_evidence_payload(&lane_b_ok), Ok(()));
 
         let bad_lane = format!(
-            r#"{{"lane":"unknown","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":false}}"#
+            r#"{{"lane":"unknown","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":false,"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_payload(&bad_lane),
@@ -850,7 +873,7 @@ mod tests {
         );
 
         let bad_verdict = format!(
-            r#"{{"lane":"claudecode","verdict":"FAIL","score":96,"commit_sha":"{sha}","expired":false}}"#
+            r#"{{"lane":"lane-a","verdict":"FAIL","score":96,"commit_sha":"{sha}","expired":false,"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_payload(&bad_verdict),
@@ -858,7 +881,7 @@ mod tests {
         );
 
         let low_score = format!(
-            r#"{{"lane":"claudecode","verdict":"PASS","score":94,"commit_sha":"{sha}","expired":false}}"#
+            r#"{{"lane":"lane-a","verdict":"PASS","score":94,"commit_sha":"{sha}","expired":false,"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_payload(&low_score),
@@ -866,31 +889,78 @@ mod tests {
         );
 
         let high_score = format!(
-            r#"{{"lane":"claudecode","verdict":"PASS","score":101,"commit_sha":"{sha}","expired":false}}"#
+            r#"{{"lane":"lane-a","verdict":"PASS","score":101,"commit_sha":"{sha}","expired":false,"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_payload(&high_score),
             Err("evidence-score-below-threshold".to_owned())
         );
 
-        let bad_sha = r#"{"lane":"claudecode","verdict":"PASS","score":96,"commit_sha":"short","expired":false}"#;
+        let bad_sha = format!(
+            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"short","expired":false,"signature":"{sig}"}}"#
+        );
         assert_eq!(
-            validate_evidence_payload(bad_sha),
+            validate_evidence_payload(&bad_sha),
             Err("invalid-evidence-commit-sha".to_owned())
         );
 
-        let bad_sha_chars = r#"{"lane":"claudecode","verdict":"PASS","score":96,"commit_sha":"g123456789abcdef0123456789abcdef01234567","expired":false}"#;
+        let bad_sha_chars = format!(
+            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"g123456789abcdef0123456789abcdef01234567","expired":false,"signature":"{sig}"}}"#
+        );
         assert_eq!(
-            validate_evidence_payload(bad_sha_chars),
+            validate_evidence_payload(&bad_sha_chars),
             Err("invalid-evidence-commit-sha".to_owned())
+        );
+
+        let replayed_sha = format!(
+            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{other_sha}","expired":false,"signature":"{sig}"}}"#
+        );
+        assert_eq!(
+            validate_evidence_payload(&replayed_sha),
+            Err("commit-sha-mismatch".to_owned())
         );
 
         let expired = format!(
-            r#"{{"lane":"claudecode","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":true}}"#
+            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":true,"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_payload(&expired),
             Err("evidence-expired".to_owned())
+        );
+
+        let missing_sig = format!(
+            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":false}}"#
+        );
+        assert_eq!(
+            validate_evidence_payload(&missing_sig),
+            Err("unsigned-evidence-payload".to_owned())
+        );
+
+        let short_sig = format!(
+            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":false,"signature":"sig:v1:{}"}}"#,
+            "a".repeat(63)
+        );
+        assert_eq!(
+            validate_evidence_payload(&short_sig),
+            Err("unsigned-evidence-payload".to_owned())
+        );
+
+        let non_hex_sig = format!(
+            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":false,"signature":"sig:v1:g{}"}}"#,
+            "a".repeat(63)
+        );
+        assert_eq!(
+            validate_evidence_payload(&non_hex_sig),
+            Err("unsigned-evidence-payload".to_owned())
+        );
+
+        let bad_prefix_sig = format!(
+            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":false,"signature":"raw:{}"}}"#,
+            "a".repeat(64)
+        );
+        assert_eq!(
+            validate_evidence_payload(&bad_prefix_sig),
+            Err("unsigned-evidence-payload".to_owned())
         );
 
         assert_eq!(
@@ -898,11 +968,11 @@ mod tests {
             Err("untrusted-provider-lane".to_owned())
         );
         assert_eq!(
-            validate_evidence_payload(r#"{"lane":"claudecode"}"#),
+            validate_evidence_payload(r#"{"lane":"lane-a"}"#),
             Err("evidence-verdict-not-pass".to_owned())
         );
         assert_eq!(
-            validate_evidence_payload(r#"{"lane":"claudecode","verdict":"PASS","score":}"#),
+            validate_evidence_payload(r#"{"lane":"lane-a","verdict":"PASS","score":}"#),
             Err("invalid-evidence-json".to_owned())
         );
         assert_eq!(
@@ -910,37 +980,37 @@ mod tests {
             Err("invalid-evidence-json".to_owned())
         );
         assert_eq!(
-            validate_evidence_payload(r#"{"lane":"claudecode","verdict":"PASS","score":"nan"}"#),
+            validate_evidence_payload(r#"{"lane":"lane-a","verdict":"PASS","score":"nan"}"#),
             Err("evidence-score-below-threshold".to_owned())
         );
         assert_eq!(
-            validate_evidence_payload(r#"{"lane":"claudecode","verdict":"PASS","score":96}"#),
+            validate_evidence_payload(r#"{"lane":"lane-a","verdict":"PASS","score":96}"#),
             Err("invalid-evidence-commit-sha".to_owned())
         );
         assert_eq!(
             validate_evidence_payload(&format!(
-                r#"{{"lane":"claudecode","verdict":"PASS","score":96,"commit_sha":"{sha}"}}"#
+                r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}"}}"#
             )),
             Err("evidence-expired".to_owned())
         );
 
         // Reject nested spoofed keys, duplicate keys, and unexpected extra fields.
         let nested_spoof = format!(
-            r#"{{"meta":{{"verdict":"PASS","score":99,"expired":false}},"lane":"claudecode","verdict":"FAIL","score":40,"commit_sha":"{sha}","expired":true}}"#
+            r#"{{"meta":{{"verdict":"PASS","score":99,"expired":false}},"lane":"lane-a","verdict":"FAIL","score":40,"commit_sha":"{sha}","expired":true,"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_payload(&nested_spoof),
             Err("evidence-verdict-not-pass".to_owned())
         );
         let duplicate_key = format!(
-            r#"{{"lane":"claudecode","verdict":"PASS","verdict":"FAIL","score":96,"commit_sha":"{sha}","expired":false}}"#
+            r#"{{"lane":"lane-a","verdict":"PASS","verdict":"FAIL","score":96,"commit_sha":"{sha}","expired":false,"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_payload(&duplicate_key),
             Err("invalid-evidence-json".to_owned())
         );
         let extra_field = format!(
-            r#"{{"lane":"claudecode","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":false,"extra":1}}"#
+            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","expired":false,"signature":"{sig}","extra":1}}"#
         );
         assert_eq!(
             validate_evidence_payload(&extra_field),
@@ -1278,19 +1348,35 @@ ignored = true
             Ok(vec!["alpha".to_owned(), "gamma".to_owned()])
         );
 
-        let payload_alpha = r#"{"lane":"alpha","verdict":"PASS","score":96,"commit_sha":"0123456789abcdef0123456789abcdef01234567","expired":false}"#;
-        let payload_removed = r#"{"lane":"removed","verdict":"PASS","score":96,"commit_sha":"0123456789abcdef0123456789abcdef01234567","expired":false}"#;
+        let payload_alpha = format!(
+            r#"{{"lane":"alpha","verdict":"PASS","score":96,"commit_sha":"{SAMPLE_SHA}","expired":false,"signature":"{SAMPLE_SIG}"}}"#
+        );
+        let payload_removed = format!(
+            r#"{{"lane":"removed","verdict":"PASS","score":96,"commit_sha":"{SAMPLE_SHA}","expired":false,"signature":"{SAMPLE_SIG}"}}"#
+        );
         assert_eq!(
-            validate_evidence_payload_for_lanes(payload_alpha, &lanes),
+            validate_evidence_payload_for_lanes(&payload_alpha, &lanes, SAMPLE_SHA),
             Ok(())
         );
         assert_eq!(
-            validate_evidence_payload_for_lanes(payload_removed, &lanes),
+            validate_evidence_payload_for_lanes(&payload_removed, &lanes, SAMPLE_SHA),
             Err("untrusted-provider-lane".to_owned())
         );
         assert_eq!(
-            validate_evidence_payload_for_lanes(payload_alpha, &[]),
+            validate_evidence_payload_for_lanes(&payload_alpha, &[], SAMPLE_SHA),
             Err("missing-or-empty-required-provider-lanes".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_payload_for_lanes(&payload_alpha, &lanes, "short"),
+            Err("invalid-expected-commit-sha".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_payload_for_lanes(
+                &payload_alpha,
+                &lanes,
+                "g123456789abcdef0123456789abcdef01234567"
+            ),
+            Err("invalid-expected-commit-sha".to_owned())
         );
 
         for bad_cfg in [

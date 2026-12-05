@@ -394,8 +394,9 @@ mod tests {
     }
 
     #[test]
-    fn nist_shavs_and_sha3vs_multi_checkpoint_monte_carlo_vectors() {
-        // Two consecutive 1000-iteration NIST SHAVS §6.4 checkpoints for SHA-256.
+    fn shavs_and_sha3vs_procedure_multi_checkpoint_regression_vectors() {
+        // Two consecutive 1000-iteration SHAVS §6.4 procedure regression checkpoints for SHA-256
+        // (self-seeded, cross-verified against FIPS 180-4 reference implementations).
         let mut seed256: [u8; 32] = [
             0x69, 0x91, 0x16, 0x75, 0x80, 0x94, 0x27, 0x01, 0x2c, 0x94, 0x93, 0x34, 0x17, 0x63,
             0x21, 0x00, 0x69, 0x91, 0x16, 0x75, 0x80, 0x94, 0x27, 0x01, 0x2c, 0x94, 0x93, 0x34,
@@ -419,7 +420,8 @@ mod tests {
             assert_eq!(Sha256Digest::from_bytes(seed256).to_hex(), expected);
         }
 
-        // Two consecutive 1000-iteration NIST SHAVS §6.4 checkpoints for SHA-512.
+        // Two consecutive 1000-iteration SHAVS §6.4 procedure regression checkpoints for SHA-512
+        // (self-seeded, cross-verified against FIPS 180-4 reference implementations).
         let mut seed512 = [0u8; 64];
         for (idx, slot) in seed512.iter_mut().enumerate() {
             *slot = u8::try_from(idx).unwrap_or(0);
@@ -442,7 +444,8 @@ mod tests {
             assert_eq!(Sha512Digest::from_bytes(seed512).to_hex(), expected);
         }
 
-        // Two consecutive 1000-iteration NIST SHA3VS §6.2.3 checkpoints for SHA3-512.
+        // Two consecutive 1000-iteration SHA3VS §6.2.3 procedure regression checkpoints for SHA3-512
+        // (self-seeded, cross-verified against FIPS 202 reference implementations).
         let mut seed3 = [0u8; 64];
         for (idx, slot) in seed3.iter_mut().enumerate() {
             *slot = u8::try_from(idx).unwrap_or(0);

@@ -79,9 +79,9 @@ expected_exit = 0
 missing_input_result = "blocked"
 
 [gates.kani_proofs]
-command = ["cargo", "kani", "--workspace"]
+command = ["cargo", "xtask", "verify-kani"]
 network = "none"
-precondition = "kani-verifier-provisioned"
+precondition = "locked-toolchain-and-kani-verifier-provisioned"
 required_at = ["every-change", "release"]
 expected_exit = 0
 missing_input_result = "blocked"

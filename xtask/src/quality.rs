@@ -60,6 +60,8 @@ fn run_step_capture_stdout(
 fn terminate_process_group(pgid: u32) -> Result<(), String> {
     let target = format!("-{pgid}");
     let term_out = Command::new("/bin/kill")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .args(["-s", "TERM", "--", &target])
         .output()
         .map_err(|e| format!("failed to spawn `/bin/kill -s TERM -- {target}`: {e}"))?;
@@ -76,6 +78,8 @@ fn terminate_process_group(pgid: u32) -> Result<(), String> {
     }
     std::thread::sleep(Duration::from_millis(50));
     let kill_out = Command::new("/bin/kill")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .args(["-s", "KILL", "--", &target])
         .output()
         .map_err(|e| format!("failed to spawn `/bin/kill -s KILL -- {target}`: {e}"))?;
