@@ -150,6 +150,7 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
 pub(crate) struct KaniGateConfig {
     pub(crate) solver: String,
     pub(crate) harness_timeout_seconds: u64,
+    pub(crate) harness_memory_limit_bytes: u64,
     pub(crate) harnesses: Vec<KaniHarnessTarget>,
 }
 
@@ -166,6 +167,7 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
     let mut in_harnesses = false;
     let mut solver: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
+    let mut memory_limit_bytes: Option<u64> = None;
     let mut raw_harnesses: Vec<String> = Vec::new();
 
     for raw_line in gates_toml.lines() {
@@ -209,6 +211,14 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
                 .parse::<u64>()
                 .map_err(|e| format!("invalid harness_timeout_seconds `{val}`: {e}"))?;
             timeout_secs = Some(parsed);
+        } else if let Some(rhs) = line.strip_prefix("harness_memory_limit_bytes")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let parsed = val
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("invalid harness_memory_limit_bytes `{val}`: {e}"))?;
+            memory_limit_bytes = Some(parsed);
         }
     }
 
@@ -216,6 +226,9 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         solver.ok_or_else(|| "[gates.kani_proofs] missing non-empty `solver`".to_owned())?;
     let harness_timeout_seconds = timeout_secs.filter(|&v| v > 0).ok_or_else(|| {
         "[gates.kani_proofs] missing positive `harness_timeout_seconds`".to_owned()
+    })?;
+    let harness_memory_limit_bytes = memory_limit_bytes.filter(|&v| v > 0).ok_or_else(|| {
+        "[gates.kani_proofs] missing positive `harness_memory_limit_bytes`".to_owned()
     })?;
     if raw_harnesses.is_empty() {
         return Err("[gates.kani_proofs] declared zero harnesses".to_owned());
@@ -239,13 +252,14 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         }
         harnesses.push(KaniHarnessTarget {
             package: crate_ident.replace('_', "-"),
-            harness,
+            harness: rest.to_owned(),
         });
     }
 
     Ok(KaniGateConfig {
         solver,
         harness_timeout_seconds,
+        harness_memory_limit_bytes,
         harnesses,
     })
 }
@@ -1114,6 +1128,7 @@ mutation_requirement = "none"
 [gates.kani_proofs]
 solver = "cadical"
 harness_timeout_seconds = 120
+harness_memory_limit_bytes = 12884901888
 harnesses = [
     "munio_contracts::digest::kani_proofs::a",
     "munio_kernel::quorum::kani_proofs::b",
@@ -1125,14 +1140,15 @@ harnesses = [
             Ok(KaniGateConfig {
                 solver: "cadical".to_owned(),
                 harness_timeout_seconds: 120,
+                harness_memory_limit_bytes: 12_884_901_888,
                 harnesses: vec![
                     KaniHarnessTarget {
                         package: "munio-contracts".to_owned(),
-                        harness: "munio_contracts::digest::kani_proofs::a".to_owned(),
+                        harness: "digest::kani_proofs::a".to_owned(),
                     },
                     KaniHarnessTarget {
                         package: "munio-kernel".to_owned(),
-                        harness: "munio_kernel::quorum::kani_proofs::b".to_owned(),
+                        harness: "quorum::kani_proofs::b".to_owned(),
                     },
                 ],
             })
@@ -1142,6 +1158,7 @@ harnesses = [
 [gates.kani_proofs]
 solver = "cadical"
 harness_timeout_seconds = 30
+harness_memory_limit_bytes = 1048576
 harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
 [other]
 ignored = true
@@ -1150,16 +1167,19 @@ ignored = true
 
         for bad in [
             "",
-            "[gates.kani_proofs]\nharness_timeout_seconds = 10\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"\"\nharness_timeout_seconds = 10\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 0\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = nope\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = []\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"no_separator\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"::empty_crate\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"a::\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"a::b\", \"a::b\"]\n",
+            "[gates.kani_proofs]\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 0\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = nope\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 0\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = nope\nharnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = []\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"no_separator\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"::empty_crate\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", \"a::b\"]\n",
         ] {
             assert!(
                 parse_kani_gate_config(bad).is_err(),

@@ -11,7 +11,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
-use munio_contracts::digest::Sha512Digest;
+use munio_contracts::digest::{
+    CAS_OBJECT_DIGEST_PROFILE, PLAN_CANONICAL_DIGEST_PROFILE, Sha512Digest,
+};
 use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
@@ -146,7 +148,7 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self plan validate [--expected-sha512 <hex>] [--] <path|->  Validate a plan (domain-separated munio.plan.canonical.v1 SHA-512)"
+        "  self plan validate [--expected-sha512 <hex>] [--] <path|->  Validate a plan (domain-separated {PLAN_CANONICAL_DIGEST_PROFILE} SHA-512)"
     )?;
     for module in modules {
         writeln!(out, "  {:<44} {}", module.name(), module.summary())?;
@@ -269,6 +271,14 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     }
 }
 
+/// Open `path` read-only with `O_NONBLOCK` so FIFOs/named pipes cannot stall the CLI before
+/// metadata inspection.
+///
+/// Supported Unix targets (explicitly verified ABI values):
+/// - Linux: `x86_64`, `x86`, `aarch64`, `arm`, `riscv64`, `s390x`, `powerpc64` (`0o4000`)
+/// - Apple / BSD: `macos`, `ios`, `freebsd`, `openbsd`, `netbsd`, `dragonfly` (`0x0004`)
+///
+/// Unverified Unix targets fail closed at compile time (`compile_error!`).
 #[cfg(unix)]
 fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -481,7 +491,7 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     obj.insert("action_count".to_owned(), JsonValue::Int(action_count));
     obj.insert(
         "digest_profile".to_owned(),
-        JsonValue::String("munio.plan.canonical.v1".to_owned()),
+        JsonValue::String(PLAN_CANONICAL_DIGEST_PROFILE.to_owned()),
     );
     obj.insert(
         "plan_canonical_sha512".to_owned(),
@@ -489,7 +499,7 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     );
     obj.insert(
         "cas_digest_profile".to_owned(),
-        JsonValue::String("munio.cas.blob.v1".to_owned()),
+        JsonValue::String(CAS_OBJECT_DIGEST_PROFILE.to_owned()),
     );
     obj.insert(
         "cas_object_sha256".to_owned(),
@@ -601,7 +611,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     );
     obj.insert(
         "digest_profile".to_owned(),
-        JsonValue::String("munio.plan.canonical.v1".to_owned()),
+        JsonValue::String(PLAN_CANONICAL_DIGEST_PROFILE.to_owned()),
     );
     obj.insert(
         "plan_canonical_sha512".to_owned(),

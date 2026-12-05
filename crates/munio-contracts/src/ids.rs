@@ -228,8 +228,8 @@ pub enum PayloadClass {
 ///
 /// Note: In `#![forbid(unsafe_code)]` Rust without volatile writes or OS memory locking,
 /// overwriting a buffer is best-effort hygiene only — it cannot guarantee erasure of prior heap
-/// reallocations, stack copies, or compiler register spills. Cryptographic secret authentication
-/// and hard-erasure custody belong to dedicated primitives in `munio-crypto`.
+/// reallocations, stack copies, or compiler register spills. This type does not provide
+/// constant-time comparison or hard-erasure custody.
 pub trait ClearZeroize {
     /// Overwrite sensitive bytes in place (including spare capacity where applicable) before drop.
     fn zeroize_clear(&mut self);
@@ -268,7 +268,7 @@ impl<const N: usize> ClearZeroize for [u8; N] {
 ///
 /// Intentionally does not implement `Clone`, `PartialEq`, or `Eq` to discourage accidental secret
 /// duplication or ad-hoc equality checks. Do not use `Clear` for constant-time secret
-/// authentication; use dedicated cryptographic comparison primitives in `munio-crypto`.
+/// authentication and do not implement ad-hoc `==` comparisons over its inner bytes.
 pub struct Clear<T: ClearZeroize>(T);
 
 impl<T: ClearZeroize> Drop for Clear<T> {

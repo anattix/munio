@@ -86,6 +86,7 @@ required_at = ["every-change", "release"]
 expected_exit = 0
 missing_input_result = "blocked"
 harness_timeout_seconds = 120
+harness_memory_limit_bytes = 12884901888
 solver = "cadical"
 harnesses = [
     "munio_contracts::digest::kani_proofs::digest_byte_hex_roundtrip",

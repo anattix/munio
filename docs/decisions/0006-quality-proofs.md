@@ -23,9 +23,19 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
 - **Formal Verification (`gates.kani_proofs`):** Bounded `Kani` harnesses land alongside their
   owning functions in `munio-contracts` and `munio-kernel` and are enumerated explicitly in
   `ci/gates.toml`. `xtask` executes each harness individually with the declared solver (`cadical`)
-  under an enforced per-harness wall-clock timeout, failing closed as `blocked` on timeout or
-  resource exhaustion. Unbounded `Verus` refinement obligations live in a dedicated proof workspace
-  (`proofs/munio-verus-trust-floor`).
+  under an enforced per-harness wall-clock timeout, process-group teardown, and Linux address-space
+  memory ceiling (`harness_memory_limit_bytes`), failing closed as `blocked` on timeout or
+  resource exhaustion. Unbounded `Verus` refinement obligations will live in a dedicated proof
+  workspace (`proofs/munio-verus-trust-floor`) when unbounded refinement proofs are introduced.
+
+## Amendments
+
+- **2026-12-05:** Preserved the full-platform 39-harness formal verification target across all
+  planned security-critical subsystems; the initial core crates ship the first 7 bounded `Kani`
+  harnesses enumerated in `ci/gates.toml`, with remaining harnesses landing alongside each
+  subsequent vertical slice. Added mandatory per-harness process-group isolation and Linux
+  address-space memory ceiling enforcement in `xtask` so solver descendants cannot outlive timeout
+  or exhaust runner memory.
 
 ## Alternatives Considered
 

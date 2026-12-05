@@ -3,8 +3,15 @@
 use alloc::string::String;
 use core::fmt;
 
+/// Canonical profile identifier for MCJ-1 plan SHA-512 digests (domain tag without trailing NUL).
+pub const PLAN_CANONICAL_DIGEST_PROFILE: &str = "munio:plan:mcj1:sha512:v1";
+
 /// Domain-separation prefix for canonical MCJ-1 plan SHA-512 digests.
 pub const DOMAIN_PLAN_CANONICAL_SHA512: &[u8] = b"munio:plan:mcj1:sha512:v1\0";
+
+/// Canonical profile identifier for content-addressed storage SHA-256 object digests
+/// (domain tag without trailing NUL).
+pub const CAS_OBJECT_DIGEST_PROFILE: &str = "munio:cas:object:sha256:v1";
 
 /// Domain-separation prefix for content-addressed storage SHA-256 object digests.
 pub const DOMAIN_CAS_OBJECT_SHA256: &[u8] = b"munio:cas:object:sha256:v1\0";
@@ -284,5 +291,17 @@ mod tests {
         assert_eq!(format!("{d3}"), h512);
         assert_eq!(Sha3_512Digest::from_bytes(*d3.as_bytes()), d3);
         Ok(())
+    }
+
+    #[test]
+    fn domain_separation_prefixes_match_profile_labels() {
+        assert_eq!(
+            DOMAIN_PLAN_CANONICAL_SHA512,
+            format!("{PLAN_CANONICAL_DIGEST_PROFILE}\0").as_bytes()
+        );
+        assert_eq!(
+            DOMAIN_CAS_OBJECT_SHA256,
+            format!("{CAS_OBJECT_DIGEST_PROFILE}\0").as_bytes()
+        );
     }
 }

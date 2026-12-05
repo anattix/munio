@@ -1,9 +1,10 @@
 //! Thin process-spawning quality gate runner (`ADR-0006`: glue only, no decision logic).
 
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::evidence::{
     mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
@@ -11,6 +12,10 @@ use crate::evidence::{
 };
 use crate::hygiene::run_hygiene;
 use crate::policy::run_policy_check;
+
+fn cargo_bin() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
+}
 
 fn run_step(repo_root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
     let status = Command::new(program)
@@ -51,17 +56,70 @@ fn run_step_capture_stdout(
         .map_err(|e| format!("non-utf8 stdout from `{program} {}`: {e}", args.join(" ")))
 }
 
+#[cfg(unix)]
+fn terminate_process_group(pgid: u32) {
+    let target = format!("-{pgid}");
+    let _ = Command::new("kill").args(["-s", "TERM", &target]).status();
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = Command::new("kill").args(["-s", "KILL", &target]).status();
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(_pgid: u32) {}
+
+fn build_bounded_command(
+    repo_root: &Path,
+    program: &str,
+    args: &[&str],
+    memory_limit_bytes: Option<u64>,
+) -> Command {
+    #[cfg(target_os = "linux")]
+    let mut cmd = if let Some(limit_bytes) = memory_limit_bytes.filter(|&v| v > 0) {
+        let limit_kib = limit_bytes.div_ceil(1024).to_string();
+        let mut sh = Command::new("/bin/sh");
+        sh.args([
+            "-c",
+            r#"ulimit -v "$1" && shift && exec "$@""#,
+            "_",
+            &limit_kib,
+            program,
+        ]);
+        sh.args(args);
+        sh
+    } else {
+        let mut direct = Command::new(program);
+        direct.args(args);
+        direct
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        let _ = memory_limit_bytes;
+        let mut direct = Command::new(program);
+        direct.args(args);
+        direct
+    };
+
+    cmd.current_dir(repo_root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
 fn run_step_with_timeout(
     repo_root: &Path,
     program: &str,
     args: &[&str],
     timeout_secs: u64,
+    memory_limit_bytes: Option<u64>,
 ) -> Result<(), String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(repo_root)
+    let mut child = build_bounded_command(repo_root, program, args, memory_limit_bytes)
         .spawn()
         .map_err(|e| format!("blocked: failed to spawn `{program}`: {e}"))?;
+    let pgid = child.id();
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
@@ -77,6 +135,7 @@ fn run_step_with_timeout(
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    terminate_process_group(pgid);
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
@@ -87,6 +146,7 @@ fn run_step_with_timeout(
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
+                terminate_process_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
@@ -96,6 +156,123 @@ fn run_step_with_timeout(
             }
         }
     }
+}
+
+fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir();
+
+    for attempt in 0u32..64 {
+        let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create exclusive temp dir `{}`: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp dir under `{}` for prefix `{prefix}`",
+        base.display()
+    ))
+}
+
+/// Run `cargo llvm-cov` and verify per-file coverage floors declared in `ci/gates.toml`.
+pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
+    let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
+        .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
+    let cargo = cargo_bin();
+    let cov_json = run_step_capture_stdout(
+        repo_root,
+        &cargo,
+        &[
+            "llvm-cov",
+            "--workspace",
+            "--locked",
+            "--json",
+            "--summary-only",
+        ],
+    )?;
+    verify_llvm_cov_json(&gates_toml, &cov_json)
+}
+
+/// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`.
+pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
+    let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
+        .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
+    let mutation_paths = mutation_target_paths(&gates_toml)?;
+    let cargo = cargo_bin();
+
+    let mutants_out = create_exclusive_temp_dir("munio-xtask-mutants")?;
+    let mutants_out_str = mutants_out
+        .to_str()
+        .ok_or_else(|| "non-utf8 mutants output directory".to_owned())?;
+    let mut mutants_args: Vec<&str> = vec![
+        "mutants",
+        "--no-times",
+        "--timeout",
+        "60",
+        "-o",
+        mutants_out_str,
+    ];
+    for path in &mutation_paths {
+        mutants_args.push("-f");
+        mutants_args.push(path.as_str());
+    }
+    let mutants_res = run_step(repo_root, &cargo, &mutants_args);
+    let _ = fs::remove_dir_all(&mutants_out);
+    mutants_res
+}
+
+/// Execute every bounded Kani harness declared in `ci/gates.toml` under timeout and memory bounds.
+pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
+    let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
+        .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
+    let kani_cfg = parse_kani_gate_config(&gates_toml)?;
+    let cargo = cargo_bin();
+
+    let kani_timeout_secs = std::env::var("MUNIO_XTASK_KANI_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(kani_cfg.harness_timeout_seconds);
+    let kani_memory_limit_bytes = std::env::var("MUNIO_XTASK_KANI_MEMORY_LIMIT_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(kani_cfg.harness_memory_limit_bytes);
+
+    for target in &kani_cfg.harnesses {
+        run_step_with_timeout(
+            repo_root,
+            &cargo,
+            &[
+                "kani",
+                "-p",
+                &target.package,
+                "--harness",
+                &target.harness,
+                "--solver",
+                &kani_cfg.solver,
+            ],
+            kani_timeout_secs,
+            Some(kani_memory_limit_bytes),
+        )?;
+    }
+    Ok(())
 }
 
 /// Execute the requested CI tier (`fast`, `full`, or `release`) against `repo_root`.
@@ -111,7 +288,7 @@ pub(crate) fn run_ci(
     run_policy_check(repo_root)?;
     run_hygiene(repo_root)?;
 
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let cargo = cargo_bin();
 
     match tier {
         "fast" => {
@@ -144,11 +321,6 @@ pub(crate) fn run_ci(
             Ok(())
         }
         "full" | "release" => {
-            let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
-                .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
-            let mutation_paths = mutation_target_paths(&gates_toml)?;
-            let kani_cfg = parse_kani_gate_config(&gates_toml)?;
-
             run_step(repo_root, &cargo, &["fmt", "--all", "--", "--check"])?;
             run_step(
                 repo_root,
@@ -183,61 +355,9 @@ pub(crate) fn run_ci(
             run_step(repo_root, &cargo, &["deny", "--all-features", "check"])?;
             run_step(repo_root, &cargo, &["vet", "--locked"])?;
 
-            let cov_json = run_step_capture_stdout(
-                repo_root,
-                &cargo,
-                &[
-                    "llvm-cov",
-                    "--workspace",
-                    "--locked",
-                    "--json",
-                    "--summary-only",
-                ],
-            )?;
-            verify_llvm_cov_json(&gates_toml, &cov_json)?;
-
-            let mutants_out =
-                std::env::temp_dir().join(format!("munio-xtask-mutants-{}", std::process::id()));
-            let mutants_out_str = mutants_out
-                .to_str()
-                .ok_or_else(|| "non-utf8 mutants output directory".to_owned())?;
-            let mut mutants_args: Vec<&str> = vec![
-                "mutants",
-                "--no-times",
-                "--timeout",
-                "60",
-                "-o",
-                mutants_out_str,
-            ];
-            for path in &mutation_paths {
-                mutants_args.push("-f");
-                mutants_args.push(path.as_str());
-            }
-            let mutants_res = run_step(repo_root, &cargo, &mutants_args);
-            let _ = fs::remove_dir_all(&mutants_out);
-            mutants_res?;
-
-            let kani_timeout_secs = std::env::var("MUNIO_XTASK_KANI_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(kani_cfg.harness_timeout_seconds);
-            for target in &kani_cfg.harnesses {
-                run_step_with_timeout(
-                    repo_root,
-                    &cargo,
-                    &[
-                        "kani",
-                        "-p",
-                        &target.package,
-                        "--harness",
-                        &target.harness,
-                        "--solver",
-                        &kani_cfg.solver,
-                    ],
-                    kani_timeout_secs,
-                )?;
-            }
+            run_verify_coverage(repo_root)?;
+            run_verify_mutants(repo_root)?;
+            run_verify_kani(repo_root)?;
             Ok(())
         }
         other => Err(format!("unknown-ci-tier: {other}")),

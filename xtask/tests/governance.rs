@@ -335,10 +335,12 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
 
     let log_path = dir.join("cargo-invocations.log");
+    let descendant_pid_path = dir.join("descendant.pid");
     let fake_cargo = dir.join("fake-cargo.sh");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  exec sleep 10\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nexit 0\n",
-        log_path.display()
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nexit 0\n",
+        log_path.display(),
+        descendant_pid_path.display()
     );
     // Create directly with mode 0o755 via open(O_CREAT) so no post-hoc chmod(2) syscall is used.
     let mut script_file = fs::OpenOptions::new()
@@ -426,13 +428,13 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "vet --locked",
         "llvm-cov --workspace --locked --json --summary-only",
         "mutants --no-times --timeout 60 -o ",
-        "kani -p munio-contracts --harness munio_contracts::digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
-        "kani -p munio-contracts --harness munio_contracts::digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
-        "kani -p munio-contracts --harness munio_contracts::ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
-        "kani -p munio-contracts --harness munio_contracts::mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
-        "kani -p munio-contracts --harness munio_contracts::mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip --solver cadical",
-        "kani -p munio-kernel --harness munio_kernel::quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
-        "kani -p munio-kernel --harness munio_kernel::trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
+        "kani -p munio-contracts --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
+        "kani -p munio-contracts --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
+        "kani -p munio-contracts --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
+        "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
+        "kani -p munio-contracts --harness mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip --solver cadical",
+        "kani -p munio-kernel --harness quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
+        "kani -p munio-kernel --harness trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
     ] {
         if !logged.contains(expected) {
             return Err(format!(
@@ -516,6 +518,25 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     if elapsed >= std::time::Duration::from_secs(6) {
         return Err(format!(
             "kani timeout did not terminate stalled child promptly: {elapsed:?}"
+        ));
+    }
+    let descendant_pid = fs::read_to_string(&descendant_pid_path)
+        .map_err(|e| format!("read descendant pid: {e}"))?;
+    let descendant_pid = descendant_pid.trim();
+    if descendant_pid.is_empty() {
+        return Err("timeout fixture did not record a descendant pid".to_owned());
+    }
+    // Give the kernel a brief moment to reap the killed process-group descendant, then verify dead.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let still_alive = Command::new("kill")
+        .args(["-0", descendant_pid])
+        .status()
+        .map_err(|e| format!("check descendant liveness: {e}"))?
+        .success();
+    if still_alive {
+        let _ = Command::new("kill").args(["-9", descendant_pid]).status();
+        return Err(format!(
+            "kani timeout left descendant process {descendant_pid} alive"
         ));
     }
 

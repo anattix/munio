@@ -3,9 +3,13 @@
 use std::io::Cursor;
 
 use munio_cli::{CliIo, GatedCommandModule, MAX_PLAN_INPUT_BYTES, run_with_args};
+use munio_contracts::digest::{
+    CAS_OBJECT_DIGEST_PROFILE, DOMAIN_CAS_OBJECT_SHA256, DOMAIN_PLAN_CANONICAL_SHA512,
+    PLAN_CANONICAL_DIGEST_PROFILE,
+};
 use munio_contracts::ids::MunioExitCode;
 use munio_contracts::mcj1::{JsonValue, Mcj1Error, parse};
-use munio_crypto::digest::{digest_cas_object, digest_plan_canonical};
+use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, sha256, sha512};
 
 struct DummyModule;
 
@@ -99,7 +103,7 @@ fn plan_inspect_and_validate_round_trip_with_domain_separated_digests() -> Resul
     let expected_cas_sha256 = digest_cas_object(canonical_json.as_bytes()).to_hex();
     assert_eq!(
         map.get("digest_profile"),
-        Some(&JsonValue::String("munio.plan.canonical.v1".to_owned()))
+        Some(&JsonValue::String(PLAN_CANONICAL_DIGEST_PROFILE.to_owned()))
     );
     assert_eq!(
         map.get("plan_canonical_sha512"),
@@ -107,12 +111,27 @@ fn plan_inspect_and_validate_round_trip_with_domain_separated_digests() -> Resul
     );
     assert_eq!(
         map.get("cas_digest_profile"),
-        Some(&JsonValue::String("munio.cas.blob.v1".to_owned()))
+        Some(&JsonValue::String(CAS_OBJECT_DIGEST_PROFILE.to_owned()))
     );
     assert_eq!(
         map.get("cas_object_sha256"),
-        Some(&JsonValue::String(expected_cas_sha256))
+        Some(&JsonValue::String(expected_cas_sha256.clone()))
     );
+
+    // Independent verifier reconstructing domain-separated inputs directly from emitted profile labels.
+    let mut plan_preimage = Vec::new();
+    plan_preimage.extend_from_slice(PLAN_CANONICAL_DIGEST_PROFILE.as_bytes());
+    plan_preimage.push(0);
+    assert_eq!(plan_preimage.as_slice(), DOMAIN_PLAN_CANONICAL_SHA512);
+    plan_preimage.extend_from_slice(canonical_json.as_bytes());
+    assert_eq!(sha512(&plan_preimage).to_hex(), expected_sha512);
+
+    let mut cas_preimage = Vec::new();
+    cas_preimage.extend_from_slice(CAS_OBJECT_DIGEST_PROFILE.as_bytes());
+    cas_preimage.push(0);
+    assert_eq!(cas_preimage.as_slice(), DOMAIN_CAS_OBJECT_SHA256);
+    cas_preimage.extend_from_slice(canonical_json.as_bytes());
+    assert_eq!(sha256(&cas_preimage).to_hex(), expected_cas_sha256);
 
     // Flag after path
     let (code, out, err) = invoke(
@@ -166,7 +185,9 @@ fn plan_inspect_and_validate_round_trip_with_domain_separated_digests() -> Resul
         &[],
     );
     assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
-    assert!(out.contains(r#""digest_profile":"munio.plan.canonical.v1""#));
+    assert!(out.contains(&format!(
+        r#""digest_profile":"{PLAN_CANONICAL_DIGEST_PROFILE}""#
+    )));
 
     let (code, _out, err) = invoke(
         &[

@@ -85,6 +85,13 @@ pub enum KernelError {
     },
     /// Quorum threshold must be at least 1.
     InvalidQuorumThreshold,
+    /// Approver list exceeded the maximum bounded length.
+    TooManyQuorumApprovers {
+        /// Maximum permitted approver entries.
+        max: usize,
+        /// Observed approver slice length.
+        found: usize,
+    },
     /// Distinct human approvals did not satisfy the required threshold.
     QuorumNotMet {
         /// Required distinct approvers.
@@ -139,6 +146,12 @@ impl fmt::Display for KernelError {
             Self::InvalidQuorumThreshold => {
                 f.write_str("kernel: quorum threshold must be at least 1")
             }
+            Self::TooManyQuorumApprovers { max, found } => {
+                write!(
+                    f,
+                    "kernel: approver list length {found} exceeds maximum bound {max}"
+                )
+            }
             Self::QuorumNotMet { required, distinct } => {
                 write!(
                     f,
@@ -166,6 +179,7 @@ impl core::error::Error for KernelError {
             | Self::EpochExhausted
             | Self::EpochJumpNotPermitted { .. }
             | Self::InvalidQuorumThreshold
+            | Self::TooManyQuorumApprovers { .. }
             | Self::QuorumNotMet { .. } => None,
         }
     }

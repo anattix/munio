@@ -163,6 +163,18 @@ where
             let digest = find_flag_value(rest, "--bootstrap-tree-digest");
             quality::run_ci(&root, tier, digest).map_err(XtaskError::new)
         }
+        "verify-coverage" => {
+            let root = parse_optional_root(rest)?;
+            quality::run_verify_coverage(&root).map_err(XtaskError::new)
+        }
+        "verify-mutants" => {
+            let root = parse_optional_root(rest)?;
+            quality::run_verify_mutants(&root).map_err(XtaskError::new)
+        }
+        "verify-kani" => {
+            let root = parse_optional_root(rest)?;
+            quality::run_verify_kani(&root).map_err(XtaskError::new)
+        }
         other => Err(XtaskError::new(format!("unknown-subcommand: {other}"))),
     }
 }

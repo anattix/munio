@@ -4,6 +4,12 @@ use munio_contracts::ids::PrincipalId;
 
 use crate::KernelError;
 
+/// Maximum number of approver entries accepted in a single quorum evaluation.
+///
+/// Bounding the input slice guarantees deterministic sub-millisecond evaluation without heap
+/// allocation and prevents quadratic CPU exhaustion from untrusted approver lists.
+pub const MAX_QUORUM_APPROVERS: usize = 1024;
+
 /// Outcome of a distinct-principal quorum evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -30,7 +36,8 @@ fn count_distinct<K: Eq>(items: &[K]) -> usize {
 ///
 /// # Errors
 ///
-/// Returns [`KernelError::InvalidQuorumThreshold`] if `required == 0`, or
+/// Returns [`KernelError::InvalidQuorumThreshold`] if `required == 0`,
+/// [`KernelError::TooManyQuorumApprovers`] if `approver_ids.len() > MAX_QUORUM_APPROVERS`, or
 /// [`KernelError::QuorumNotMet`] if fewer than `required` distinct keys approved.
 pub fn evaluate_quorum_keys<K: Eq>(
     required: usize,
@@ -38,6 +45,12 @@ pub fn evaluate_quorum_keys<K: Eq>(
 ) -> Result<QuorumDecision, KernelError> {
     if required == 0 {
         return Err(KernelError::InvalidQuorumThreshold);
+    }
+    if approver_ids.len() > MAX_QUORUM_APPROVERS {
+        return Err(KernelError::TooManyQuorumApprovers {
+            max: MAX_QUORUM_APPROVERS,
+            found: approver_ids.len(),
+        });
     }
     let distinct = count_distinct(approver_ids);
     if distinct >= required {
@@ -141,5 +154,25 @@ mod tests {
                 Err(PrincipalIdError::InvalidFormat)
             );
         }
+    }
+
+    #[test]
+    fn enforces_maximum_approver_slice_bound() {
+        let exact = [7u8; MAX_QUORUM_APPROVERS];
+        assert_eq!(
+            evaluate_quorum_keys(1, &exact),
+            Ok(QuorumDecision::Met {
+                distinct_approvers: 1,
+            })
+        );
+
+        let too_many = [7u8; MAX_QUORUM_APPROVERS + 1];
+        assert_eq!(
+            evaluate_quorum_keys(1, &too_many),
+            Err(KernelError::TooManyQuorumApprovers {
+                max: MAX_QUORUM_APPROVERS,
+                found: MAX_QUORUM_APPROVERS + 1,
+            })
+        );
     }
 }
