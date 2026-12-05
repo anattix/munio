@@ -54,7 +54,7 @@ jobs:
           cargo install --locked cargo-deny@0.22.2
           cargo install --locked cargo-vet@0.10.3
       - name: Provision advisory database
-        run: cargo deny --locked --all-features fetch advisories
+        run: cargo deny --locked --all-features fetch db
       - name: Cargo deny check (offline)
         run: cargo deny --locked --offline --all-features check
       - name: Cargo vet check
