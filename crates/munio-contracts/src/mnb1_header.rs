@@ -1,0 +1,499 @@
+//! Bounded 512-byte POSIX ustar (`MNB-1`) bundle archive header parser.
+//!
+//! Enforces ustar magic/version, unsigned header checksum, overflow-checked octal parsing,
+//! entry size and count limits, and strict relative-path confinement (no `..`, no NUL,
+//! no absolute or Windows drive prefix, bounded to the 100 + 155 byte ustar path fields).
+
+use alloc::string::String;
+use core::fmt;
+
+/// Fixed byte length of a POSIX ustar archive header block.
+pub const USTAR_HEADER_LEN: usize = 512;
+
+/// Maximum combined path length in bytes (`prefix <= 155`, `'/'`, `name <= 100`, total `<= 255`).
+pub const MAX_USTAR_PATH_LEN: usize = 255;
+
+/// Caller-declared archive bounds enforced during header parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mnb1Limits {
+    /// Maximum permitted payload size in bytes for a single archive entry.
+    pub max_entry_bytes: u64,
+    /// Maximum permitted number of entries in the archive.
+    pub max_entries: usize,
+}
+
+/// Validated metadata extracted from a 512-byte ustar header block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mnb1EntryHeader {
+    /// Confined relative entry path (`/`-separated, `<= 255` bytes).
+    pub path: String,
+    /// Unix file mode bits parsed from the octal mode field.
+    pub mode: u32,
+    /// Entry payload size in bytes parsed from the octal size field.
+    pub size: u64,
+    /// Entry modification time (Unix epoch seconds) parsed from the octal mtime field.
+    pub mtime: u64,
+    /// POSIX ustar typeflag byte (only regular file `b'0'` / `b'\0'` or directory `b'5'`).
+    pub typeflag: u8,
+}
+
+/// Typed rejection reasons for `MNB-1` archive headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mnb1HeaderError {
+    /// Entry index meets or exceeds `limits.max_entries`.
+    EntryCountExceeded,
+    /// Missing or invalid `"ustar\0"` magic or `"00"` version field.
+    InvalidMagic,
+    /// Unsigned ustar header checksum does not match the recorded checksum field.
+    InvalidChecksum,
+    /// An octal numeric field is empty, contains non-octal bytes, or overflows.
+    InvalidOctalField,
+    /// Declared entry size exceeds `limits.max_entry_bytes`.
+    EntrySizeExceeded,
+    /// Entry typeflag is not an admitted regular file (`'0'`/`'\0'`) or directory (`'5'`).
+    UnsupportedTypeflag,
+    /// Entry path violates relative confinement, character, or length rules.
+    InvalidPath,
+}
+
+impl fmt::Display for Mnb1HeaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EntryCountExceeded => f.write_str("MNB-1 archive entry count exceeds limit"),
+            Self::InvalidMagic => f.write_str("MNB-1 header does not have valid ustar magic"),
+            Self::InvalidChecksum => f.write_str("MNB-1 header checksum mismatch"),
+            Self::InvalidOctalField => f.write_str("MNB-1 header contains invalid octal field"),
+            Self::EntrySizeExceeded => f.write_str("MNB-1 entry size exceeds limit"),
+            Self::UnsupportedTypeflag => f.write_str("MNB-1 entry typeflag is not supported"),
+            Self::InvalidPath => f.write_str("MNB-1 entry path violates confinement rules"),
+        }
+    }
+}
+
+/// Compute the unsigned ustar header checksum (treating bytes `148..156` as ASCII spaces).
+#[must_use]
+pub fn compute_checksum(header: &[u8; USTAR_HEADER_LEN]) -> u32 {
+    let mut sum: u32 = 0;
+    for (i, &b) in header.iter().enumerate() {
+        let byte = if (148..156).contains(&i) { b' ' } else { b };
+        sum += u32::from(byte);
+    }
+    sum
+}
+
+/// Parse a NUL/space-padded ASCII octal field into `u64` with checked arithmetic.
+fn parse_octal_u64(field: &[u8]) -> Result<u64, Mnb1HeaderError> {
+    let start = field.iter().position(|&b| b != b' ').unwrap_or(field.len());
+    let rel_end = field[start..]
+        .iter()
+        .position(|&b| b == 0 || b == b' ')
+        .unwrap_or(field.len() - start);
+    let end = start + rel_end;
+    // Every remaining byte after the first NUL or trailing space must be NUL or space.
+    for &b in &field[end..] {
+        if b != 0 && b != b' ' {
+            return Err(Mnb1HeaderError::InvalidOctalField);
+        }
+    }
+    if start == end {
+        return Err(Mnb1HeaderError::InvalidOctalField);
+    }
+    let mut value: u64 = 0;
+    for &b in &field[start..end] {
+        if !(b'0'..=b'7').contains(&b) {
+            return Err(Mnb1HeaderError::InvalidOctalField);
+        }
+        value = value
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(u64::from(b - b'0')))
+            .ok_or(Mnb1HeaderError::InvalidOctalField)?;
+    }
+    Ok(value)
+}
+
+/// Extract a NUL-terminated ASCII slice from a fixed ustar field, rejecting embedded NULs
+/// followed by non-NUL bytes or non-ASCII/control bytes.
+fn extract_ustar_str(field: &[u8]) -> Result<&str, Mnb1HeaderError> {
+    let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    if field[len..].iter().any(|&b| b != 0) {
+        return Err(Mnb1HeaderError::InvalidPath);
+    }
+    core::str::from_utf8(&field[..len]).map_err(|_| Mnb1HeaderError::InvalidPath)
+}
+
+/// Validate a confined relative archive path in raw bytes.
+///
+/// Rejects empty paths, paths exceeding [`MAX_USTAR_PATH_LEN`] bytes, non-printable ASCII,
+/// NUL/control bytes, backslashes, leading/trailing `/`, empty segments (`//`), `.` or `..`
+/// components, and Windows drive prefixes (`X:` in the first segment).
+fn validate_confined_path_bytes(bytes: &[u8]) -> Result<(), Mnb1HeaderError> {
+    if bytes.is_empty() || bytes.len() > MAX_USTAR_PATH_LEN {
+        return Err(Mnb1HeaderError::InvalidPath);
+    }
+    for &b in bytes {
+        if !(0x20..=0x7E).contains(&b) || b == b'\\' {
+            return Err(Mnb1HeaderError::InvalidPath);
+        }
+    }
+    for (idx, seg) in bytes.split(|&b| b == b'/').enumerate() {
+        if seg.is_empty() || seg == b"." || seg == b".." {
+            return Err(Mnb1HeaderError::InvalidPath);
+        }
+        if idx == 0 && seg.len() >= 2 && seg[1] == b':' {
+            return Err(Mnb1HeaderError::InvalidPath);
+        }
+    }
+    Ok(())
+}
+
+/// Validate entry count, size, and typeflag bounds for an `MNB-1` archive entry.
+fn validate_entry_bounds(
+    size: u64,
+    typeflag: u8,
+    limits: Mnb1Limits,
+    entry_index: usize,
+) -> Result<(), Mnb1HeaderError> {
+    if entry_index >= limits.max_entries {
+        return Err(Mnb1HeaderError::EntryCountExceeded);
+    }
+    if size > limits.max_entry_bytes {
+        return Err(Mnb1HeaderError::EntrySizeExceeded);
+    }
+    if typeflag != b'0' && typeflag != 0 && typeflag != b'5' {
+        return Err(Mnb1HeaderError::UnsupportedTypeflag);
+    }
+    if typeflag == b'5' && size != 0 {
+        return Err(Mnb1HeaderError::EntrySizeExceeded);
+    }
+    Ok(())
+}
+
+/// Parse and validate a 512-byte POSIX ustar `MNB-1` archive header block.
+///
+/// # Errors
+///
+/// Returns a typed [`Mnb1HeaderError`] if entry limits, ustar magic, checksum, octal fields,
+/// entry size, typeflag, or path confinement fail validation.
+pub fn parse(
+    header: &[u8; USTAR_HEADER_LEN],
+    limits: Mnb1Limits,
+    entry_index: usize,
+) -> Result<Mnb1EntryHeader, Mnb1HeaderError> {
+    if entry_index >= limits.max_entries {
+        return Err(Mnb1HeaderError::EntryCountExceeded);
+    }
+    if &header[257..263] != b"ustar\0" || &header[263..265] != b"00" {
+        return Err(Mnb1HeaderError::InvalidMagic);
+    }
+    let recorded_checksum = parse_octal_u64(&header[148..156])?;
+    let expected_checksum = u64::from(compute_checksum(header));
+    if recorded_checksum != expected_checksum {
+        return Err(Mnb1HeaderError::InvalidChecksum);
+    }
+
+    let mode_u64 = parse_octal_u64(&header[100..108])?;
+    let mode = u32::try_from(mode_u64).map_err(|_| Mnb1HeaderError::InvalidOctalField)?;
+    let size = parse_octal_u64(&header[124..136])?;
+    let mtime = parse_octal_u64(&header[136..148])?;
+    let typeflag = header[156];
+    validate_entry_bounds(size, typeflag, limits, entry_index)?;
+
+    let name = extract_ustar_str(&header[0..100])?;
+    let prefix = extract_ustar_str(&header[345..500])?;
+    let path = if prefix.is_empty() {
+        String::from(name)
+    } else if name.is_empty() {
+        return Err(Mnb1HeaderError::InvalidPath);
+    } else {
+        let mut combined = String::with_capacity(prefix.len() + 1 + name.len());
+        combined.push_str(prefix);
+        combined.push('/');
+        combined.push_str(name);
+        combined
+    };
+    validate_confined_path_bytes(path.as_bytes())?;
+
+    Ok(Mnb1EntryHeader {
+        path,
+        mode,
+        size,
+        mtime,
+        typeflag,
+    })
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    #[kani::solver(cadical)]
+    fn kani_mnb1_header_bounds() {
+        let mut octal = [0u8; 12];
+        let mut i = 0;
+        while i < 12 {
+            octal[i] = kani::any();
+            i += 1;
+        }
+        let max_entry_bytes: u64 = kani::any();
+        let entry_index: usize = kani::any();
+        let max_entries: usize = kani::any();
+        let typeflag: u8 = kani::any();
+        let limits = Mnb1Limits {
+            max_entry_bytes,
+            max_entries,
+        };
+        if let Ok(size) = parse_octal_u64(&octal) {
+            let res = validate_entry_bounds(size, typeflag, limits, entry_index);
+            if entry_index >= max_entries {
+                assert_eq!(res, Err(Mnb1HeaderError::EntryCountExceeded));
+            } else if size > max_entry_bytes {
+                assert_eq!(res, Err(Mnb1HeaderError::EntrySizeExceeded));
+            } else if typeflag != b'0' && typeflag != 0 && typeflag != b'5' {
+                assert_eq!(res, Err(Mnb1HeaderError::UnsupportedTypeflag));
+            } else if typeflag == b'5' && size != 0 {
+                assert_eq!(res, Err(Mnb1HeaderError::EntrySizeExceeded));
+            } else {
+                assert_eq!(res, Ok(()));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::solver(cadical)]
+    fn kani_mnb1_path_confined() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let mut buf = [0u8; 8];
+        let mut i = 0;
+        while i < len {
+            buf[i] = kani::any();
+            i += 1;
+        }
+        let slice = &buf[..len];
+        if validate_confined_path_bytes(slice).is_ok() {
+            assert!(!slice.is_empty());
+            assert!(slice.len() <= MAX_USTAR_PATH_LEN);
+            assert_ne!(slice[0], b'/');
+            assert_ne!(slice[slice.len() - 1], b'/');
+            let mut j = 0;
+            while j < slice.len() {
+                assert!(slice[j] >= 0x20 && slice[j] <= 0x7E);
+                assert_ne!(slice[j], b'\\');
+                j += 1;
+            }
+            if slice.len() >= 2 && slice[0] != b'/' && slice[1] != b'/' {
+                assert_ne!(slice[1], b':');
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use super::*;
+
+    fn make_valid_header(name: &str, prefix: &str, size: u64, typeflag: u8) -> [u8; 512] {
+        let mut hdr = [0u8; 512];
+        hdr[0..name.len()].copy_from_slice(name.as_bytes());
+        hdr[100..107].copy_from_slice(b"0000644");
+        let size_oct = format!("{size:011o}");
+        hdr[124..135].copy_from_slice(size_oct.as_bytes());
+        hdr[136..147].copy_from_slice(b"14700000000");
+        hdr[156] = typeflag;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        hdr[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+        let cksum = compute_checksum(&hdr);
+        let cksum_oct = format!("{cksum:06o}");
+        hdr[148..154].copy_from_slice(cksum_oct.as_bytes());
+        hdr[154] = 0;
+        hdr[155] = b' ';
+        hdr
+    }
+
+    #[test]
+    fn parses_valid_file_directory_and_prefixed_ustar_headers() -> Result<(), Mnb1HeaderError> {
+        let limits = Mnb1Limits {
+            max_entry_bytes: 1024,
+            max_entries: 16,
+        };
+        let hdr = make_valid_header("manifest.json", "bundle/meta", 512, b'0');
+        let entry = parse(&hdr, limits, 0)?;
+        assert_eq!(entry.path, "bundle/meta/manifest.json");
+        assert_eq!(entry.mode, 0o644);
+        assert_eq!(entry.size, 512);
+        assert_eq!(entry.mtime, 0o14700000000);
+        assert_eq!(entry.typeflag, b'0');
+
+        let dir_hdr = make_valid_header("bundle", "", 0, b'5');
+        let dir = parse(&dir_hdr, limits, 1)?;
+        assert_eq!(dir.path, "bundle");
+        assert_eq!(dir.typeflag, b'5');
+
+        let nul_type = make_valid_header("a.bin", "", 0, 0);
+        assert_eq!(parse(&nul_type, limits, 0)?.typeflag, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_magic_checksum_octal_limits_typeflag_and_paths() {
+        let limits = Mnb1Limits {
+            max_entry_bytes: 100,
+            max_entries: 2,
+        };
+        let valid = make_valid_header("ok.txt", "", 10, b'0');
+        assert_eq!(
+            parse(&valid, limits, 2),
+            Err(Mnb1HeaderError::EntryCountExceeded)
+        );
+
+        let mut bad_magic = valid;
+        bad_magic[257] = b'x';
+        assert_eq!(
+            parse(&bad_magic, limits, 0),
+            Err(Mnb1HeaderError::InvalidMagic)
+        );
+
+        let mut bad_ver = valid;
+        bad_ver[263] = b'1';
+        assert_eq!(
+            parse(&bad_ver, limits, 0),
+            Err(Mnb1HeaderError::InvalidMagic)
+        );
+
+        let mut bad_cksum = valid;
+        bad_cksum[0] = b'z';
+        assert_eq!(
+            parse(&bad_cksum, limits, 0),
+            Err(Mnb1HeaderError::InvalidChecksum)
+        );
+
+        let big = make_valid_header("ok.txt", "", 101, b'0');
+        assert_eq!(
+            parse(&big, limits, 0),
+            Err(Mnb1HeaderError::EntrySizeExceeded)
+        );
+        let exact_max_size = make_valid_header("ok.txt", "", 100, b'0');
+        assert_eq!(parse(&exact_max_size, limits, 1).map(|e| e.size), Ok(100));
+        // Direct boundary checks on `validate_entry_bounds`.
+        assert_eq!(
+            validate_entry_bounds(100, b'0', limits, 2),
+            Err(Mnb1HeaderError::EntryCountExceeded)
+        );
+        assert_eq!(validate_entry_bounds(100, b'0', limits, 1), Ok(()));
+        assert_eq!(
+            validate_entry_bounds(101, b'0', limits, 1),
+            Err(Mnb1HeaderError::EntrySizeExceeded)
+        );
+
+        let dir_with_size = make_valid_header("dir", "", 1, b'5');
+        assert_eq!(
+            parse(&dir_with_size, limits, 0),
+            Err(Mnb1HeaderError::EntrySizeExceeded)
+        );
+
+        let symlink = make_valid_header("link", "", 0, b'2');
+        assert_eq!(
+            parse(&symlink, limits, 0),
+            Err(Mnb1HeaderError::UnsupportedTypeflag)
+        );
+
+        // Octal edge cases: leading/trailing spaces, non-octal digit, trailing garbage, empty, overflow.
+        assert_eq!(parse_octal_u64(b"   007  "), Ok(7));
+        assert_eq!(parse_octal_u64(b"   007"), Ok(7));
+        assert_eq!(
+            parse_octal_u64(b"008"),
+            Err(Mnb1HeaderError::InvalidOctalField)
+        );
+        assert_eq!(
+            parse_octal_u64(b"007 1"),
+            Err(Mnb1HeaderError::InvalidOctalField)
+        );
+        assert_eq!(
+            parse_octal_u64(b"   \0"),
+            Err(Mnb1HeaderError::InvalidOctalField)
+        );
+        assert_eq!(
+            parse_octal_u64(b"77777777777777777777777"),
+            Err(Mnb1HeaderError::InvalidOctalField)
+        );
+
+        // Mode > u32::MAX (11 octal digits of '7' = 2^33 - 1) is rejected.
+        let mut bad_mode = make_valid_header("a.txt", "", 0, b'0');
+        bad_mode[100..108].copy_from_slice(b"77777777");
+        // 8 octal digits is 2^24 - 1 (fits u32); test non-octal in mode instead.
+        bad_mode[100..108].copy_from_slice(b"0000999\0");
+        let cksum = compute_checksum(&bad_mode);
+        let cksum_oct = format!("{cksum:06o}");
+        bad_mode[148..154].copy_from_slice(cksum_oct.as_bytes());
+        assert_eq!(
+            parse(&bad_mode, limits, 0),
+            Err(Mnb1HeaderError::InvalidOctalField)
+        );
+
+        // Path confinement checks.
+        for bad_name in [
+            "",
+            "/etc/passwd",
+            "a/b/",
+            "a/../b",
+            "./a",
+            "a//b",
+            "a\\b",
+            "C:foo",
+            "a\x01b",
+        ] {
+            let hdr = make_valid_header(bad_name, "", 0, b'0');
+            assert_eq!(parse(&hdr, limits, 0), Err(Mnb1HeaderError::InvalidPath));
+        }
+
+        // Prefix present with empty name is rejected.
+        let empty_name_with_prefix = make_valid_header("", "dir", 0, b'0');
+        assert_eq!(
+            parse(&empty_name_with_prefix, limits, 0),
+            Err(Mnb1HeaderError::InvalidPath)
+        );
+
+        // Embedded NUL followed by non-NUL in name is rejected.
+        let mut embedded_nul = make_valid_header("a.txt", "", 0, b'0');
+        embedded_nul[5] = 0;
+        embedded_nul[6] = b'x';
+        let cksum = compute_checksum(&embedded_nul);
+        let cksum_oct = format!("{cksum:06o}");
+        embedded_nul[148..154].copy_from_slice(cksum_oct.as_bytes());
+        assert_eq!(
+            parse(&embedded_nul, limits, 0),
+            Err(Mnb1HeaderError::InvalidPath)
+        );
+
+        // 255-byte combined path succeeds; 256-byte combined path is rejected.
+        let p155 = "p".repeat(155);
+        let n99 = "n".repeat(99);
+        let max_ok = make_valid_header(&n99, &p155, 0, b'0');
+        assert_eq!(parse(&max_ok, limits, 0).map(|e| e.path.len()), Ok(255));
+        let n100 = "n".repeat(100);
+        let over_255 = make_valid_header(&n100, &p155, 0, b'0');
+        assert_eq!(
+            parse(&over_255, limits, 0),
+            Err(Mnb1HeaderError::InvalidPath)
+        );
+
+        // Display coverage for all error variants.
+        for err in [
+            Mnb1HeaderError::EntryCountExceeded,
+            Mnb1HeaderError::InvalidMagic,
+            Mnb1HeaderError::InvalidChecksum,
+            Mnb1HeaderError::InvalidOctalField,
+            Mnb1HeaderError::EntrySizeExceeded,
+            Mnb1HeaderError::UnsupportedTypeflag,
+            Mnb1HeaderError::InvalidPath,
+        ] {
+            assert!(!format!("{err}").is_empty());
+        }
+    }
+}

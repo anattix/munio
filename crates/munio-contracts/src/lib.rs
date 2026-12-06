@@ -18,7 +18,10 @@
 extern crate alloc;
 
 pub mod digest;
+pub mod envelope_frame;
 pub mod ids;
 pub mod mcj1;
+pub mod mnb1_header;
 pub mod plan;
 pub mod ports;
+pub mod protection;

@@ -1,5 +1,7 @@
 //! Monotonic trust-floor admission and independent freshness-anchor reconciliation.
 
+use munio_contracts::digest::Sha512Digest;
+use munio_contracts::ids::TenantId;
 use munio_contracts::ports::FloorCheckpoint;
 
 use crate::KernelError;
@@ -144,6 +146,284 @@ pub fn evaluate_trust_floor(
     evaluate_trust_floor_core(current_view, anchor_view, candidate.epoch)
 }
 
+/// Pure core check for profile-selection reference admission.
+///
+/// A `None` envelope reference is admitted only at genesis (`trusted_profile_epoch == 0`)
+/// when no current trusted selection exists. At any epoch `> 0`, both references must be
+/// present and equal.
+#[must_use]
+const fn selection_ref_admissible_core(
+    trusted_profile_epoch: u64,
+    has_current: bool,
+    has_envelope: bool,
+    digests_equal: bool,
+) -> bool {
+    if trusted_profile_epoch == 0 {
+        if has_current {
+            has_envelope && digests_equal
+        } else {
+            !has_envelope
+        }
+    } else {
+        has_current && has_envelope && digests_equal
+    }
+}
+
+/// Evaluate whether `envelope_selection_ref` is admissible at `trusted_profile_epoch`
+/// against `current_selection_ref`.
+///
+/// Enforces genesis-only null admission and exact digest binding at all non-zero epochs.
+#[must_use]
+pub fn selection_ref_admissible(
+    trusted_profile_epoch: u64,
+    current_selection_ref: Option<&Sha512Digest>,
+    envelope_selection_ref: Option<&Sha512Digest>,
+) -> bool {
+    let digests_equal = match (current_selection_ref, envelope_selection_ref) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    selection_ref_admissible_core(
+        trusted_profile_epoch,
+        current_selection_ref.is_some(),
+        envelope_selection_ref.is_some(),
+        digests_equal,
+    )
+}
+
+/// Pending anchor-first floor advance awaiting independent anchor acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAdvance {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Stable trust-root identifier index.
+    pub trust_root_id: u64,
+    /// Stable role identifier index.
+    pub role_id: u64,
+    /// Strictly increasing checkpoint sequence number.
+    pub sequence: u64,
+    /// Canonical SHA-512 digest of the checkpoint payload.
+    pub checkpoint_digest: Sha512Digest,
+}
+
+/// Verified acknowledgement record returned by the independent freshness anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorAckRecord {
+    /// Tenant identifier acknowledged by the anchor.
+    pub tenant_id: TenantId,
+    /// Trust-root identifier acknowledged by the anchor.
+    pub trust_root_id: u64,
+    /// Role identifier acknowledged by the anchor.
+    pub role_id: u64,
+    /// Checkpoint sequence number acknowledged by the anchor.
+    pub sequence: u64,
+    /// Checkpoint digest acknowledged by the anchor.
+    pub checkpoint_digest: Sha512Digest,
+}
+
+/// State of the anchor acknowledgement for a pending floor advance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorAckState {
+    /// Independent anchor returned a cryptographically verified acknowledgement record.
+    Verified(AnchorAckRecord),
+    /// Anchor RPC outcome is uncertain (timeout or transport break after send).
+    Uncertain,
+    /// No anchor acknowledgement has been received yet.
+    Absent,
+}
+
+/// Two-phase commit outcome for an anchor-first floor advance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceOutcome {
+    /// Anchor acknowledgement matched every pending field; local compare-and-advance may commit.
+    Committed,
+    /// Advance is not yet acknowledged by a matching anchor record; must not report success.
+    Pending,
+    /// Anchor acknowledgement state is uncertain; caller must retry idempotently.
+    Unknown,
+}
+
+impl AdvanceOutcome {
+    /// Returns `true` if and only if the advance is [`AdvanceOutcome::Committed`].
+    #[must_use]
+    pub const fn is_success_response(self) -> bool {
+        matches!(self, Self::Committed)
+    }
+}
+
+/// Pure core two-phase anchor-first commit transition.
+#[must_use]
+const fn commit_advance_core(ack_kind: u8, all_fields_match: bool) -> AdvanceOutcome {
+    match ack_kind {
+        1 if all_fields_match => AdvanceOutcome::Committed,
+        2 => AdvanceOutcome::Unknown,
+        _ => AdvanceOutcome::Pending,
+    }
+}
+
+/// Decide whether a pending floor advance may commit locally given `ack`.
+///
+/// Yields [`AdvanceOutcome::Committed`] if and only if `ack` is [`AnchorAckState::Verified`]
+/// and matches `pending` on `tenant_id`, `trust_root_id`, `role_id`, `sequence`, and
+/// `checkpoint_digest`.
+#[must_use]
+pub fn commit_advance(pending: &PendingAdvance, ack: &AnchorAckState) -> AdvanceOutcome {
+    match ack {
+        AnchorAckState::Verified(record) => {
+            let matches = record.tenant_id == pending.tenant_id
+                && record.trust_root_id == pending.trust_root_id
+                && record.role_id == pending.role_id
+                && record.sequence == pending.sequence
+                && record.checkpoint_digest == pending.checkpoint_digest;
+            commit_advance_core(1, matches)
+        }
+        AnchorAckState::Uncertain => commit_advance_core(2, false),
+        AnchorAckState::Absent => commit_advance_core(0, false),
+    }
+}
+
+/// Four-component monotonic floor vector reconciled across restored state, anchor, and receipts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloorVector {
+    /// Trust-root floor version.
+    pub trust_floor: u64,
+    /// Revocation epoch floor.
+    pub revocation_epoch: u64,
+    /// Cryptographic profile selection epoch floor.
+    pub profile_epoch: u64,
+    /// Monotonic recovery generation counter.
+    pub recovery_generation: u64,
+}
+
+/// Freshness-anchor observation used during floor reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorRead {
+    /// Anchor returned a verified checkpoint; `nonce_matches` proves freshness.
+    FreshVerified {
+        /// Whether the challenge nonce matches the current reconciliation request.
+        nonce_matches: bool,
+        /// Anchored monotonic floor vector.
+        floors: FloorVector,
+    },
+    /// Independent anchor is unreachable or absent.
+    Missing,
+    /// Independent anchor response failed cryptographic verification.
+    Unverifiable,
+}
+
+/// Outcome of reconciling restored floors against the freshness anchor and endpoint receipts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    /// Reconciled monotonic floor vector with a strictly higher recovery generation.
+    Reconciled(FloorVector),
+    /// Anchor was missing, stale, unverifiable, or recovery generation is exhausted.
+    RecoveryRequired,
+}
+
+/// Reconcile `restored` floors with `anchor` and endpoint `receipts`.
+///
+/// Returns [`ReconcileOutcome::RecoveryRequired`] whenever `anchor` is missing, stale
+/// (`nonce_matches == false`), or unverifiable, or when the maximum observed
+/// `recovery_generation` cannot be incremented strictly below `u64::MAX`.
+#[must_use]
+pub fn reconcile(
+    restored: &FloorVector,
+    anchor: &AnchorRead,
+    receipts: &[FloorVector],
+) -> ReconcileOutcome {
+    let AnchorRead::FreshVerified {
+        nonce_matches: true,
+        floors: anchor_floors,
+    } = *anchor
+    else {
+        return ReconcileOutcome::RecoveryRequired;
+    };
+
+    let mut trust_floor = restored.trust_floor.max(anchor_floors.trust_floor);
+    let mut revocation_epoch = restored
+        .revocation_epoch
+        .max(anchor_floors.revocation_epoch);
+    let mut profile_epoch = restored.profile_epoch.max(anchor_floors.profile_epoch);
+    let mut max_gen = restored
+        .recovery_generation
+        .max(anchor_floors.recovery_generation);
+
+    for receipt in receipts {
+        trust_floor = trust_floor.max(receipt.trust_floor);
+        revocation_epoch = revocation_epoch.max(receipt.revocation_epoch);
+        profile_epoch = profile_epoch.max(receipt.profile_epoch);
+        max_gen = max_gen.max(receipt.recovery_generation);
+    }
+
+    if max_gen >= u64::MAX - 1 {
+        return ReconcileOutcome::RecoveryRequired;
+    }
+
+    ReconcileOutcome::Reconciled(FloorVector {
+        trust_floor,
+        revocation_epoch,
+        profile_epoch,
+        recovery_generation: max_gen + 1,
+    })
+}
+
+/// Freshness-anchor observation used during restore admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreAnchorRead {
+    /// Freshly verified anchor epoch and anchored replay-chain completeness flag.
+    FreshVerified {
+        /// Latest epoch acknowledged by the independent anchor.
+        anchor_epoch: u64,
+        /// Whether the anchored checkpoint chain from `backup_epoch` to `anchor_epoch` is complete.
+        chain_complete: bool,
+    },
+    /// Anchor response was stale (nonce mismatch).
+    Stale,
+    /// Anchor is missing or unreachable.
+    Missing,
+    /// Anchor signature or integrity check failed.
+    Unverifiable,
+}
+
+/// Epoch-fenced restore admission decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreDecision {
+    /// Backup epoch is at or ahead of both local and fresh anchor epochs; safe to admit.
+    Admit,
+    /// Backup trails local or anchor epoch, but the anchored chain is complete for replay.
+    ReplayRequired,
+    /// Anchor is missing/stale/unverifiable or the replay chain is incomplete; stay fenced.
+    Refused,
+}
+
+/// Decide whether a backup at `backup_epoch` may be admitted as authoritative given
+/// `local_epoch` and `anchor_read`.
+///
+/// Never activates raw restored floors when either `local_epoch` or `anchor_epoch` exceeds
+/// `backup_epoch`, or when the freshness anchor is missing, stale, or unverifiable.
+#[must_use]
+pub const fn restore_admission(
+    backup_epoch: u64,
+    local_epoch: u64,
+    anchor_read: &RestoreAnchorRead,
+) -> RestoreDecision {
+    let RestoreAnchorRead::FreshVerified {
+        anchor_epoch,
+        chain_complete,
+    } = *anchor_read
+    else {
+        return RestoreDecision::Refused;
+    };
+
+    if anchor_epoch <= backup_epoch && local_epoch <= backup_epoch {
+        RestoreDecision::Admit
+    } else if chain_complete {
+        RestoreDecision::ReplayRequired
+    } else {
+        RestoreDecision::Refused
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -180,6 +460,135 @@ mod kani_proofs {
                 assert!(max_trusted < u64::MAX - 1);
                 assert_eq!(new_epoch, max_trusted + 1);
             }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    #[kani::solver(cadical)]
+    fn kani_profile_selection_genesis_only_null() {
+        let epoch: u64 = kani::any();
+        let has_current: bool = kani::any();
+        let has_envelope: bool = kani::any();
+        let digests_equal: bool = kani::any();
+
+        let ok = selection_ref_admissible_core(epoch, has_current, has_envelope, digests_equal);
+        if !has_envelope {
+            assert_eq!(ok, epoch == 0 && !has_current);
+        }
+        if epoch > 0 {
+            assert_eq!(ok, has_current && has_envelope && digests_equal);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::solver(cadical)]
+    fn kani_floor_commit_requires_anchor_ack() {
+        let ack_kind: u8 = kani::any();
+        let tenant_match: bool = kani::any();
+        let root_match: bool = kani::any();
+        let role_match: bool = kani::any();
+        let seq_match: bool = kani::any();
+        let digest_match: bool = kani::any();
+        let all_match = tenant_match && root_match && role_match && seq_match && digest_match;
+
+        let outcome = commit_advance_core(ack_kind, all_match);
+        if outcome.is_success_response() {
+            assert_eq!(outcome, AdvanceOutcome::Committed);
+            assert_eq!(ack_kind, 1);
+            assert!(all_match);
+        }
+        if ack_kind == 2 {
+            assert_eq!(outcome, AdvanceOutcome::Unknown);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::solver(cadical)]
+    fn kani_floor_anchor_reconcile() {
+        let restored = FloorVector {
+            trust_floor: kani::any(),
+            revocation_epoch: kani::any(),
+            profile_epoch: kani::any(),
+            recovery_generation: kani::any(),
+        };
+        let anchor_floors = FloorVector {
+            trust_floor: kani::any(),
+            revocation_epoch: kani::any(),
+            profile_epoch: kani::any(),
+            recovery_generation: kani::any(),
+        };
+        let anchor_kind: u8 = kani::any();
+        let nonce_matches: bool = kani::any();
+        let anchor = match anchor_kind {
+            0 => AnchorRead::FreshVerified {
+                nonce_matches,
+                floors: anchor_floors,
+            },
+            1 => AnchorRead::Missing,
+            _ => AnchorRead::Unverifiable,
+        };
+        let r0 = FloorVector {
+            trust_floor: kani::any(),
+            revocation_epoch: kani::any(),
+            profile_epoch: kani::any(),
+            recovery_generation: kani::any(),
+        };
+        let receipts = [r0];
+        let count: usize = kani::any();
+        kani::assume(count <= 1);
+        let res = reconcile(&restored, &anchor, &receipts[..count]);
+
+        if anchor_kind != 0 || !nonce_matches {
+            assert_eq!(res, ReconcileOutcome::RecoveryRequired);
+        } else if let ReconcileOutcome::Reconciled(out) = res {
+            assert!(out.trust_floor >= restored.trust_floor);
+            assert!(out.trust_floor >= anchor_floors.trust_floor);
+            assert!(out.revocation_epoch >= restored.revocation_epoch);
+            assert!(out.revocation_epoch >= anchor_floors.revocation_epoch);
+            assert!(out.profile_epoch >= restored.profile_epoch);
+            assert!(out.profile_epoch >= anchor_floors.profile_epoch);
+            assert!(out.recovery_generation > restored.recovery_generation);
+            assert!(out.recovery_generation > anchor_floors.recovery_generation);
+            if count == 1 {
+                assert!(out.trust_floor >= r0.trust_floor);
+                assert!(out.revocation_epoch >= r0.revocation_epoch);
+                assert!(out.profile_epoch >= r0.profile_epoch);
+                assert!(out.recovery_generation > r0.recovery_generation);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    #[kani::solver(cadical)]
+    fn kani_restore_epoch_fence() {
+        let backup_epoch: u64 = kani::any();
+        let local_epoch: u64 = kani::any();
+        let anchor_epoch: u64 = kani::any();
+        let chain_complete: bool = kani::any();
+        let kind: u8 = kani::any();
+        let anchor = match kind {
+            0 => RestoreAnchorRead::FreshVerified {
+                anchor_epoch,
+                chain_complete,
+            },
+            1 => RestoreAnchorRead::Stale,
+            2 => RestoreAnchorRead::Missing,
+            _ => RestoreAnchorRead::Unverifiable,
+        };
+
+        let decision = restore_admission(backup_epoch, local_epoch, &anchor);
+        if decision == RestoreDecision::Admit {
+            assert_eq!(kind, 0);
+            assert!(anchor_epoch <= backup_epoch);
+            assert!(local_epoch <= backup_epoch);
+        } else if decision == RestoreDecision::ReplayRequired {
+            assert_eq!(kind, 0);
+            assert!(anchor_epoch > backup_epoch || local_epoch > backup_epoch);
+            assert!(chain_complete);
         }
     }
 }
@@ -341,5 +750,241 @@ mod tests {
             Err(KernelError::EpochExhausted)
         );
         Ok(())
+    }
+
+    #[test]
+    fn selection_ref_admissible_enforces_genesis_only_null_and_digest_match() {
+        let d1 = Sha512Digest::from_bytes([0x11; 64]);
+        let d2 = Sha512Digest::from_bytes([0x22; 64]);
+
+        // Genesis (epoch 0): None/None allowed; Some/Some matching allowed; mismatches rejected.
+        assert!(selection_ref_admissible(0, None, None));
+        assert!(!selection_ref_admissible(0, None, Some(&d1)));
+        assert!(!selection_ref_admissible(0, Some(&d1), None));
+        assert!(selection_ref_admissible(0, Some(&d1), Some(&d1)));
+        assert!(!selection_ref_admissible(0, Some(&d1), Some(&d2)));
+
+        // Non-zero epoch: null is never admissible; both must exist and match.
+        assert!(!selection_ref_admissible(1, None, None));
+        assert!(!selection_ref_admissible(1, Some(&d1), None));
+        assert!(!selection_ref_admissible(1, None, Some(&d1)));
+        assert!(!selection_ref_admissible(1, Some(&d1), Some(&d2)));
+        assert!(selection_ref_admissible(1, Some(&d1), Some(&d1)));
+    }
+
+    #[test]
+    fn commit_advance_requires_exact_matching_verified_anchor_ack() -> Result<(), TenantIdError> {
+        let t1 = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let t2 = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac")?;
+        let d1 = Sha512Digest::from_bytes([0x33; 64]);
+        let d2 = Sha512Digest::from_bytes([0x44; 64]);
+
+        let pending = PendingAdvance {
+            tenant_id: t1.clone(),
+            trust_root_id: 1,
+            role_id: 2,
+            sequence: 10,
+            checkpoint_digest: d1,
+        };
+        let matching = AnchorAckRecord {
+            tenant_id: t1.clone(),
+            trust_root_id: 1,
+            role_id: 2,
+            sequence: 10,
+            checkpoint_digest: d1,
+        };
+
+        let committed = commit_advance(&pending, &AnchorAckState::Verified(matching.clone()));
+        assert_eq!(committed, AdvanceOutcome::Committed);
+        assert!(committed.is_success_response());
+
+        assert_eq!(
+            commit_advance(&pending, &AnchorAckState::Uncertain),
+            AdvanceOutcome::Unknown
+        );
+        assert!(!AdvanceOutcome::Unknown.is_success_response());
+        assert_eq!(
+            commit_advance(&pending, &AnchorAckState::Absent),
+            AdvanceOutcome::Pending
+        );
+        assert!(!AdvanceOutcome::Pending.is_success_response());
+
+        // Each single-field mismatch stays Pending.
+        let mismatches = [
+            AnchorAckRecord {
+                tenant_id: t2,
+                ..matching.clone()
+            },
+            AnchorAckRecord {
+                trust_root_id: 99,
+                ..matching.clone()
+            },
+            AnchorAckRecord {
+                role_id: 99,
+                ..matching.clone()
+            },
+            AnchorAckRecord {
+                sequence: 11,
+                ..matching.clone()
+            },
+            AnchorAckRecord {
+                checkpoint_digest: d2,
+                ..matching
+            },
+        ];
+        for bad in mismatches {
+            assert_eq!(
+                commit_advance(&pending, &AnchorAckState::Verified(bad)),
+                AdvanceOutcome::Pending
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_and_restore_admission_enforce_anchor_freshness_and_epoch_fence() {
+        let restored = FloorVector {
+            trust_floor: 5,
+            revocation_epoch: 10,
+            profile_epoch: 2,
+            recovery_generation: 3,
+        };
+        let anchor_floors = FloorVector {
+            trust_floor: 7,
+            revocation_epoch: 8,
+            profile_epoch: 4,
+            recovery_generation: 6,
+        };
+        let receipt = FloorVector {
+            trust_floor: 6,
+            revocation_epoch: 12,
+            profile_epoch: 3,
+            recovery_generation: 9,
+        };
+
+        assert_eq!(
+            reconcile(
+                &restored,
+                &AnchorRead::FreshVerified {
+                    nonce_matches: true,
+                    floors: anchor_floors,
+                },
+                &[receipt],
+            ),
+            ReconcileOutcome::Reconciled(FloorVector {
+                trust_floor: 7,
+                revocation_epoch: 12,
+                profile_epoch: 4,
+                recovery_generation: 10,
+            })
+        );
+        // Stale, missing, unverifiable, or near-max generation all yield RecoveryRequired.
+        assert_eq!(
+            reconcile(
+                &restored,
+                &AnchorRead::FreshVerified {
+                    nonce_matches: false,
+                    floors: anchor_floors,
+                },
+                &[],
+            ),
+            ReconcileOutcome::RecoveryRequired
+        );
+        assert_eq!(
+            reconcile(&restored, &AnchorRead::Missing, &[]),
+            ReconcileOutcome::RecoveryRequired
+        );
+        assert_eq!(
+            reconcile(&restored, &AnchorRead::Unverifiable, &[]),
+            ReconcileOutcome::RecoveryRequired
+        );
+        let near_max = FloorVector {
+            recovery_generation: u64::MAX - 1,
+            ..restored
+        };
+        assert_eq!(
+            reconcile(
+                &near_max,
+                &AnchorRead::FreshVerified {
+                    nonce_matches: true,
+                    floors: anchor_floors,
+                },
+                &[],
+            ),
+            ReconcileOutcome::RecoveryRequired
+        );
+        let ok_below_max = FloorVector {
+            recovery_generation: u64::MAX - 2,
+            ..restored
+        };
+        assert_eq!(
+            reconcile(
+                &ok_below_max,
+                &AnchorRead::FreshVerified {
+                    nonce_matches: true,
+                    floors: anchor_floors,
+                },
+                &[],
+            ),
+            ReconcileOutcome::Reconciled(FloorVector {
+                trust_floor: 7,
+                revocation_epoch: 10,
+                profile_epoch: 4,
+                recovery_generation: u64::MAX - 1,
+            })
+        );
+
+        // Restore admission fence.
+        assert_eq!(
+            restore_admission(
+                10,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 10,
+                    chain_complete: false,
+                }
+            ),
+            RestoreDecision::Admit
+        );
+        assert_eq!(
+            restore_admission(
+                10,
+                11,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 10,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::ReplayRequired
+        );
+        assert_eq!(
+            restore_admission(
+                10,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 11,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::ReplayRequired
+        );
+        assert_eq!(
+            restore_admission(
+                10,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 11,
+                    chain_complete: false,
+                }
+            ),
+            RestoreDecision::Refused
+        );
+        for bad in [
+            RestoreAnchorRead::Stale,
+            RestoreAnchorRead::Missing,
+            RestoreAnchorRead::Unverifiable,
+        ] {
+            assert_eq!(restore_admission(100, 0, &bad), RestoreDecision::Refused);
+        }
     }
 }
