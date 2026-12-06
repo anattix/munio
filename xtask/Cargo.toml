@@ -8,5 +8,8 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+munio-crypto = { version = "0.1.0", path = "../crates/munio-crypto" }
+
 [lints]
 workspace = true

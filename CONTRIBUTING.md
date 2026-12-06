@@ -4,9 +4,14 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
 
 ## Requirements
 
-1. **Developer Certificate of Origin (DCO) & Signed Commits:** Every commit must carry a
-   `Signed-off-by:` trailer attesting contributor rights and be cryptographically signed.
-2. **AI Disclosure:** Disclose any AI-assisted authoring or review in the pull request template.
+1. **Developer Certificate of Origin (DCO) & Signed Commits:** Every commit in a pull request
+   range (including merge commits, if any; linear rebase onto `main` is preferred) must carry a
+   `Signed-off-by:` trailer matching the author or committer email attesting contributor rights
+   and be cryptographically signed. Dedicated contributor automation may sign commits under a
+   separate contributor signing identity distinct from the human `lead` principal and the
+   `munio/gatekeeper` publisher, subject to the same DCO, signature, and review gates.
+2. **Automated Tooling & Provenance:** Disclose any automated authoring assistance in the pull
+   request template and verify every change against the full local test and hygiene suite.
 3. **Rust `1.100.1` (`edition = "2024"`) Guardrails:**
    - Workspace default is `unsafe_code = "forbid"` (ADR-0004-A1).
    - No `.unwrap()`, `.expect()`, `panic!`, `todo!`, `unimplemented!`, or `dbg!` in handwritten
@@ -23,9 +28,28 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
    - `cargo vet`
 5. **External Imports & Compliance Content:** Never copy third-party benchmark prose or
    non-Apache code without a recorded entry in `governance/legal-register.toml` (`LEGAL-PACK-001`).
+6. **UTF-8 Text-Only Repository Policy:** The repository hygiene scanner (`cargo xtask hygiene`)
+   fails closed on all binary files, non-UTF-8 files, and control characters (other than TAB, LF,
+   and CR) so every tracked file remains directly auditable.
+7. **Fast-Feedback Public Baseline vs. Authoritative Out-of-Band Enforcement:**
+   - The compiled-in digest (`PINNED_HYGIENE_RULES_SHA256`) is a local self-consistency drift
+     check only.
+   - GitHub Actions `Pull Request Neutrality` and `Pull Request Metadata Neutrality` execute
+     fast-feedback public-baseline checks (`cargo xtask hygiene --rules-file ci/hygiene-rules.toml`)
+     with zero repository secrets so contributors get immediate local-equivalent feedback.
+   - Authoritative tamper-resistant enforcement (evaluating candidate PRs strictly as untrusted
+     data against immutable `main` policy, applying any out-of-band extra vocabulary via
+     `--extra-rules-file`, verifying DCO and cryptographic signatures, and enforcing independent
+     maintainer approval) is assigned exclusively to the out-of-band `munio/gatekeeper`
+     controller (`integration_id: 5978459`, `ADR-0002`).
+   - In the current repository configuration (`governance/gatekeeper.toml`), `activation_enabled`
+     remains `false` and authenticated evidence verification fails closed (`xtask evidence-check`)
+     until cryptographic signature verification is provisioned and gatekeeper activation criteria
+     (signed attestation verification, live ruleset drift check, and external controller deployment)
+     are satisfied.
 
 ## Review & Publication Flow
 
-Pull requests are reviewed independently by credential-free Maintainer lanes (`maintainer-review`)
-and authorized by the single human principal (`lead`) before signed publication by the Gatekeeper
-service (`ADR-0002`).
+Pull requests undergo independent, automated, credential-free maintainer verification
+(`maintainer-review`) and separate authorization by the single human principal (`lead`) before
+signed publication by the Gatekeeper service (`ADR-0002`).

@@ -282,8 +282,39 @@ pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
     verify_llvm_cov_json(&gates_toml, &cov_json)
 }
 
-/// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`.
-pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
+/// Validate a `cargo mutants --shard <K/N>` specification (`0 <= K < N`, `N > 0`).
+pub(crate) fn validate_mutant_shard(raw: &str) -> Result<(), String> {
+    let Some((k_str, n_str)) = raw.split_once('/') else {
+        return Err("invalid-mutant-shard".to_owned());
+    };
+    if k_str.is_empty()
+        || n_str.is_empty()
+        || !k_str.bytes().all(|b| b.is_ascii_digit())
+        || !n_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid-mutant-shard".to_owned());
+    }
+    let k = k_str
+        .parse::<u32>()
+        .map_err(|_| "invalid-mutant-shard".to_owned())?;
+    let n = n_str
+        .parse::<u32>()
+        .map_err(|_| "invalid-mutant-shard".to_owned())?;
+    if n == 0 || k >= n {
+        return Err("invalid-mutant-shard".to_owned());
+    }
+    Ok(())
+}
+
+/// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`,
+/// optionally scoped to one deterministic round-robin shard (`K/N`).
+pub(crate) fn run_verify_mutants_sharded(
+    repo_root: &Path,
+    shard: Option<&str>,
+) -> Result<(), String> {
+    if let Some(s) = shard {
+        validate_mutant_shard(s)?;
+    }
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
     let mutation_paths = mutation_target_paths(&gates_toml)?;
@@ -308,6 +339,12 @@ pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
         "-o",
         mutants_out_str,
     ];
+    if let Some(s) = shard {
+        mutants_args.push("--shard");
+        mutants_args.push(s);
+        mutants_args.push("--sharding");
+        mutants_args.push("round-robin");
+    }
     for path in &mutation_paths {
         mutants_args.push("-f");
         mutants_args.push(path.as_str());
@@ -315,6 +352,11 @@ pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
     let mutants_res = run_step(repo_root, &cargo, &mutants_args);
     let _ = fs::remove_dir_all(&mutants_out);
     mutants_res
+}
+
+/// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`.
+pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
+    run_verify_mutants_sharded(repo_root, None)
 }
 
 fn parse_tightening_override(var: &str, ceiling: u64) -> Result<u64, String> {
@@ -471,6 +513,33 @@ pub(crate) fn run_ci(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_mutant_shard_accepts_valid_and_rejects_malformed() {
+        assert_eq!(validate_mutant_shard("0/1"), Ok(()));
+        assert_eq!(validate_mutant_shard("0/8"), Ok(()));
+        assert_eq!(validate_mutant_shard("7/8"), Ok(()));
+        for bad in [
+            "",
+            "0",
+            "0/",
+            "/8",
+            "0/0",
+            "8/8",
+            "9/8",
+            "-1/8",
+            "0/8/1",
+            "a/8",
+            "0/b",
+            "99999999999999/999999999999999",
+        ] {
+            assert_eq!(
+                validate_mutant_shard(bad),
+                Err("invalid-mutant-shard".to_owned()),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
 
     #[test]
     fn build_bounded_command_enforces_platform_memory_control() {

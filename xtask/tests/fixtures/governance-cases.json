@@ -6,13 +6,13 @@
       "expected_exit": 0
     },
     {
-      "id": "B3-F01-name-keyed-ban",
+      "id": "ban-name-keyed-selector",
       "deny_toml": "[bans]\ndeny = [{ name = \"openssl-sys\", reason = \"legacy selector\" }]\n",
       "expected_exit": 1,
       "expected_reason": "deprecated-ban-package-spec"
     },
     {
-      "id": "B3-F01-mixed-name-and-crate",
+      "id": "ban-mixed-name-and-crate-selector",
       "deny_toml": "[bans]\ndeny = [{ name = \"openssl-sys\", crate = \"openssl-sys\", reason = \"mixed selector\" }]\n",
       "expected_exit": 1,
       "expected_reason": "deprecated-ban-package-spec"
@@ -24,14 +24,14 @@
       "expected_exit": 0
     },
     {
-      "id": "B3-F08-cargo-older-than-planner",
+      "id": "cooldown-cargo-older-than-planner",
       "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"14 days\"\n",
       "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 7\n",
       "expected_exit": 1,
       "expected_reason": "dependency-cooldown-projection-mismatch"
     },
     {
-      "id": "B3-F08-cargo-younger-than-planner",
+      "id": "cooldown-cargo-younger-than-planner",
       "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"7 days\"\n",
       "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 14\n",
       "expected_exit": 1,
@@ -126,6 +126,98 @@
       "context": "complete-valid-seed-with-one-role-field-mutated",
       "expected_exit": 1,
       "expected_reason": "unmapped-governance-role"
+    }
+  ],
+  "ruleset_invariant_cases": [
+    {
+      "id": "ruleset-duplicate-status-checks-rule",
+      "mutation": "duplicate_status_checks_rule",
+      "expected_exit": 1,
+      "expected_reason": "duplicate-required-status-checks-rule"
+    },
+    {
+      "id": "ruleset-duplicate-status-check-context",
+      "mutation": "duplicate_status_check_context",
+      "expected_exit": 1,
+      "expected_reason": "duplicate-required-status-check-context"
+    },
+    {
+      "id": "ruleset-zero-integration-id",
+      "mutation": "zero_integration_id",
+      "expected_exit": 1,
+      "expected_reason": "ruleset-integration-id-mismatch"
+    },
+    {
+      "id": "ruleset-missing-integration-id",
+      "mutation": "missing_integration_id",
+      "expected_exit": 1,
+      "expected_reason": "ruleset-integration-id-mismatch"
+    }
+  ],
+  "hygiene_regression_cases": [
+    {
+      "id": "html-entity-decimal-forbidden-term",
+      "text": "Generated with &#99;&#111;&#98;&#97;&#108;&#116; tooling",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "html-entity-hex-forbidden-term",
+      "text": "Generated with &#x63;&#x6f;&#x62;&#x61;&#x6c;&#x74; tooling",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "percent-encoded-forbidden-term",
+      "text": "Review notes %63%6f%62%61%6c%74",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "unicode-escape-forbidden-term",
+      "text": "Review notes \\u{63}\\u006fbalt",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "spaced-numbered-prefix",
+      "text": "Deliverable for e p o c h 0",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "spaced-roman-prefix",
+      "text": "Deliverable for e p o c h II",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "spaced-lettered-prefix",
+      "text": "Checked by c h a n n e l a",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "synthetic-extra-forbidden-domain",
+      "text": "https://artifact.corp.example.invalid/pkg",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-internal-endpoint"
+    },
+    {
+      "id": "synthetic-extra-forbidden-domain-encoded",
+      "text": "https://artifact.%63%6f%72%70.example.invalid/pkg",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-internal-endpoint"
+    },
+    {
+      "id": "benign-percent-and-entity-control",
+      "text": "Release is 100% complete and verified (&#x2605;) on self.internal.",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-prose-control",
+      "text": "Epoch timestamps and channel buffers are validated independently.",
+      "expected_exit": 0
     }
   ]
 }

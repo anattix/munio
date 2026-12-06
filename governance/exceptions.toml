@@ -1,2 +1,15 @@
 schema_version = 1
-exceptions = []
+
+[[exceptions]]
+id = "pre-activation-candidate-ci-neutrality-feedback"
+status = "accepted"
+owner = "lead"
+scope = [".github/workflows/ci.yml", ".github/workflows/pr-metadata.yml"]
+risk = "GitHub Actions neutrality workflows execute xtask hygiene from the pull request head revision as fast-feedback public-baseline checks only; candidate-revision CI cannot independently authorize changes to its own scanner, rules, or compiled digest. Meanwhile governance/gatekeeper.toml has activation_enabled = false and authenticated evidence verification unconditionally fails closed until RFC-0002 provisions cryptographic signature verification."
+compensating_controls = [
+  "governance/gatekeeper.toml keeps activation_enabled = false and verify_authenticated_evidence fails closed on every invocation until cryptographic verification is provisioned.",
+  ".github/rulesets/branches.json declares munio/gatekeeper as a required status check; where those branch rules are enforced on the remote host, an unposted required check blocks merging rather than granting active content verification.",
+  "xtask policy-check binds ci/gates.toml declarations to .github/workflows/ci.yml and .github/workflows/pr-metadata.yml job names, commands, inputs, and events.",
+  "All commits require cryptographic signatures and DCO sign-off."
+]
+review_by = "2026-12-20"

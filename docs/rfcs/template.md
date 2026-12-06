@@ -6,7 +6,7 @@
 
 ## Motivation
 
-Why this change is needed and which Stage 1–3 capability or invariant it serves.
+Why this change is needed and which capability, contract, or invariant it serves.
 
 ## Design
 

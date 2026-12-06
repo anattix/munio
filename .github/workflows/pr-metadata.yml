@@ -1,0 +1,33 @@
+name: PR Metadata Hygiene
+
+on:
+  pull_request:
+    branches: ["main"]
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-metadata-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-metadata-neutrality:
+    name: Pull Request Metadata Neutrality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check pull request title and description neutrality
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" \
+            | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin

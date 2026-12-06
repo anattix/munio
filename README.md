@@ -6,14 +6,13 @@ under the `Apache-2.0` license.
 
 ## Current Repository Status
 
-This repository is at **Commit 1 (Executable Governance Seed)**.
+This repository is on the continuous `0.1.x` compatibility train (`ADR-0003`):
 
-- **Active Rust workspace member:** `xtask` only (`policy-check`, `hygiene`, `evidence-check`,
-  `ci`, `ruleset-drift`, `deps-update`).
-- **Product binaries and libraries:** none are shipped in this bootstrap commit. Product crates
-  (`munio-contracts`, `munio-kernel`, `munio-crypto`, `munio-cli`, `munio`, and subsequent
-  waves) land incrementally along the `0.1.x` compatibility train with full vertical slices,
-  tests, and supply-chain audits.
+- **Governance & Verification (`xtask`):** `policy-check`, `hygiene`, `evidence-check`,
+  `ci`, `ruleset-drift`, `deps-update`, `verify-coverage`, `verify-mutants`, `verify-kani`.
+- **Core Foundation Crates:** `munio-contracts`, `munio-crypto`, `munio-kernel`, `munio-cli`,
+  and the `munio` binary facade. Additional bounded-context crates land incrementally along
+  the `0.1.x` compatibility train with full vertical slices, tests, and supply-chain audits.
 
 ## Quick Verification
 
@@ -30,7 +29,7 @@ cargo vet
 
 ## Documentation
 
-- [Stage 0 Governance Charter](docs/stage0-charter.md)
+- [Governance Charter](docs/governance-charter.md)
 - [Architecture Decision Records](docs/decisions/0001-topology.md)
 - [Governance Model](GOVERNANCE.md)
 - [Contributing Guide](CONTRIBUTING.md)

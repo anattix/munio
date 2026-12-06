@@ -452,8 +452,8 @@ mod tests {
     #[test]
     fn principal_id_enforces_strict_canonical_lowercase_ascii() {
         assert_eq!(
-            PrincipalId::parse("alice@anattix.example").map(|p| format!("{p}")),
-            Ok(String::from("alice@anattix.example"))
+            PrincipalId::parse("alice@example.org").map(|p| format!("{p}")),
+            Ok(String::from("alice@example.org"))
         );
         assert_eq!(
             PrincipalId::parse("spiffe:ops/lead_1-a").map(|p| p.as_str().to_owned()),

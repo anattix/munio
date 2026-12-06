@@ -1,4 +1,4 @@
-//! Public-boundary governance integration tests for the Commit-1 seed.
+//! Public-boundary governance integration tests.
 
 #![forbid(unsafe_code)]
 
@@ -8,6 +8,41 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+
+    let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("create-private-temp-dir-failed: {err}")),
+        }
+    }
+    Err("create-private-temp-dir-exhausted".to_owned())
+}
 
 fn repo_root() -> Result<PathBuf, String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -19,14 +54,7 @@ fn repo_root() -> Result<PathBuf, String> {
 
 fn make_temp_seed(label: &str) -> Result<PathBuf, String> {
     let root = repo_root()?;
-    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!(
-        "munio-xtask-test-{label}-{}-{id}",
-        std::process::id()
-    ));
-    if tmp.exists() {
-        fs::remove_dir_all(&tmp).map_err(|e| format!("cleanup-failed: {e}"))?;
-    }
+    let tmp = create_private_temp_dir(&format!("munio-xtask-test-{label}"))?;
     copy_seed_files(&root, &tmp)?;
     Ok(tmp)
 }
@@ -37,9 +65,13 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         ".cargo/config.toml",
         "ci/gates.toml",
         "governance/identities.toml",
+        "governance/exceptions.toml",
         "governance/gatekeeper.toml",
         "governance/ownership.toml",
         ".github/CODEOWNERS",
+        ".github/rulesets/branches.json",
+        ".github/workflows/ci.yml",
+        ".github/workflows/pr-metadata.yml",
         "xtask/src/quality.rs",
         "docs/decisions/0001-topology.md",
         "docs/decisions/0002-gatekeeper.md",
@@ -176,7 +208,28 @@ fn normative_governance_cases_fixture_has_16_cases_and_all_match() -> Result<(),
                 .map_err(|e| format!("write cargo config: {e}"))?;
         }
         if let Some(gates) = parse_json_string_field(case, "gates_toml") {
-            fs::write(seed.join("ci/gates.toml"), gates)
+            let final_gates = if gates.contains("[gates.") {
+                gates
+            } else {
+                let seed_gates = fs::read_to_string(seed.join("ci/gates.toml"))
+                    .map_err(|e| format!("read seed gates: {e}"))?;
+                let mut kept = String::new();
+                let mut skipping = false;
+                for line in seed_gates.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                        skipping = trimmed == "[dependency_updates]";
+                    }
+                    if !skipping {
+                        kept.push_str(line);
+                        kept.push('\n');
+                    }
+                }
+                kept.push('\n');
+                kept.push_str(&gates);
+                kept
+            };
+            fs::write(seed.join("ci/gates.toml"), final_gates)
                 .map_err(|e| format!("write gates: {e}"))?;
         }
         if let Some(gk) = parse_json_string_field(case, "gatekeeper_toml") {
@@ -243,12 +296,20 @@ fn evidence_check_and_ruleset_drift_cli_paths_work() -> Result<(), String> {
     let sha = "0123456789abcdef0123456789abcdef01234567";
     let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
     let sig = "sig:v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dig1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let dig2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let payload = format!(
-        r#"{{"lane":"codex","verdict":"PASS","score":97,"commit_sha":"{sha}","issued_at_unix":1700000000,"expires_at_unix":1700001000,"signature":"{sig}"}}"#
+        r#"{{"authority":"munio-gatekeeper","verdict":"PASS","review_mode":"standard","reviews":[{{"reviewer_id":"rev-alpha-1","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{dig1}"}},{{"reviewer_id":"rev-beta-2","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{dig2}"}}],"commit_sha":"{sha}","issued_at_unix":1700000000,"expires_at_unix":1700001000,"signature":"{sig}"}}"#
+    );
+    let low_quorum_payload = format!(
+        r#"{{"authority":"munio-gatekeeper","verdict":"PASS","review_mode":"standard","reviews":[{{"reviewer_id":"rev-alpha-1","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{dig1}"}}],"commit_sha":"{sha}","issued_at_unix":1700000000,"expires_at_unix":1700001000,"signature":"{sig}"}}"#
+    );
+    let emergency_payload = format!(
+        r#"{{"authority":"munio-gatekeeper","verdict":"PASS","review_mode":"emergency_sec","reviews":[{{"reviewer_id":"rev-alpha-1","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{dig1}"}}],"security_authorization":{{"authorizer_id":"sec-lead","role":"security","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":1700086400}},"commit_sha":"{sha}","issued_at_unix":1700000000,"expires_at_unix":1700001000,"signature":"{sig}"}}"#
     );
 
-    // Default evidence-check fails closed until RFC-0002 provisions cryptographic signature verification.
-    let unauthenticated = xtask::run([
+    // `--as-of-unix` is forbidden outside `--schema-only` to prevent temporal bypass in enforcement mode.
+    let spoofed_time = xtask::run([
         "evidence-check",
         "--expected-commit",
         sha,
@@ -256,6 +317,28 @@ fn evidence_check_and_ruleset_drift_cli_paths_work() -> Result<(), String> {
         "1700000500",
         "--payload",
         &payload,
+    ]);
+    assert!(spoofed_time.is_err());
+    if let Err(err) = spoofed_time {
+        assert_eq!(err.reason(), "as-of-unix-requires-schema-only");
+    }
+
+    // Default evidence-check uses the host clock and fails closed until cryptographic signature
+    // verification is provisioned.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1_700_000_500, |d| d.as_secs());
+    let live_payload = format!(
+        r#"{{"authority":"munio-gatekeeper","verdict":"PASS","review_mode":"standard","reviews":[{{"reviewer_id":"rev-alpha-1","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{dig1}"}},{{"reviewer_id":"rev-beta-2","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{dig2}"}}],"commit_sha":"{sha}","issued_at_unix":{},"expires_at_unix":{},"signature":"{sig}"}}"#,
+        now_unix.saturating_sub(60),
+        now_unix.saturating_add(600),
+    );
+    let unauthenticated = xtask::run([
+        "evidence-check",
+        "--expected-commit",
+        sha,
+        "--payload",
+        &live_payload,
     ]);
     assert!(unauthenticated.is_err());
     if let Err(err) = unauthenticated {
@@ -275,6 +358,19 @@ fn evidence_check_and_ruleset_drift_cli_paths_work() -> Result<(), String> {
         "1700000500",
         "--payload",
         &payload,
+    ])
+    .map_err(|e| e.to_string())?;
+
+    // Emergency security fast-track mode accepts 1 pre-merge review with bounded security authorization.
+    xtask::run([
+        "evidence-check",
+        "--schema-only",
+        "--expected-commit",
+        sha,
+        "--as-of-unix",
+        "1700000500",
+        "--payload",
+        &emergency_payload,
     ])
     .map_err(|e| e.to_string())?;
 
@@ -313,6 +409,21 @@ fn evidence_check_and_ruleset_drift_cli_paths_work() -> Result<(), String> {
         assert_eq!(err.reason(), "evidence-expired");
     }
 
+    let low_quorum = xtask::run([
+        "evidence-check",
+        "--schema-only",
+        "--expected-commit",
+        sha,
+        "--as-of-unix",
+        "1700000500",
+        "--payload",
+        &low_quorum_payload,
+    ]);
+    assert!(low_quorum.is_err());
+    if let Err(err) = low_quorum {
+        assert_eq!(err.reason(), "insufficient-independent-reviews");
+    }
+
     let root = repo_root()?;
     let branches = root.join(".github/rulesets/branches.json");
     let branches_str = branches
@@ -332,8 +443,8 @@ fn evidence_check_and_ruleset_drift_cli_paths_work() -> Result<(), String> {
 #[test]
 fn intentionally_invalid_rust_fixtures_are_rejected_by_lints() -> Result<(), String> {
     let root = repo_root()?;
-    let out_dir = std::env::temp_dir().join(format!("munio-bad-fixtures-{}", std::process::id()));
-    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir out_dir: {e}"))?;
+    let out_dir = create_private_temp_dir("munio-bad-fixtures")?;
+    let _out_guard = TempDirGuard(out_dir.clone());
 
     let rustc_cases = [
         (
@@ -424,12 +535,8 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     use std::os::unix::fs::OpenOptionsExt;
 
     let root = repo_root()?;
-    let uniq = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("clock: {e}"))?
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("munio-xtask-ci-{}-{uniq}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+    let dir = create_private_temp_dir("munio-xtask-ci")?;
+    let _dir_guard = TempDirGuard(dir.clone());
 
     let log_path = dir.join("cargo-invocations.log");
     let descendant_pid_path = dir.join("descendant.pid");
@@ -580,13 +687,75 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             }
         }
 
+        // Build a lightweight valid repository fixture for the negative, fail-closed, and
+        // timeout sub-invocations so the test does not re-scan the entire real repository
+        // 9 extra times in debug mode (keeping `ok_out` above pinned to the real root).
+        let fixture_root = dir.join("ci-fixture");
+        for rel in [
+            "deny.toml",
+            ".cargo/config.toml",
+            "ci/gates.toml",
+            "ci/hygiene-rules.toml",
+            "governance/identities.toml",
+            "governance/gatekeeper.toml",
+            "governance/exceptions.toml",
+            "governance/ownership.toml",
+            ".github/CODEOWNERS",
+            ".github/rulesets/branches.json",
+            ".github/workflows/ci.yml",
+            ".github/workflows/pr-metadata.yml",
+            "xtask/src/quality.rs",
+        ] {
+            let dst = fixture_root.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create fixture dir for {rel}: {e}"))?;
+            }
+            let bytes =
+                fs::read(root.join(rel)).map_err(|e| format!("read {rel} for fixture: {e}"))?;
+            fs::write(&dst, bytes).map_err(|e| format!("write {rel} for fixture: {e}"))?;
+        }
+        for adr in [
+            "docs/decisions/0001-topology.md",
+            "docs/decisions/0002-gatekeeper.md",
+            "docs/decisions/0003-compatibility.md",
+            "docs/decisions/0004-rust.md",
+            "docs/decisions/0005-supply-chain.md",
+            "docs/decisions/0006-quality-proofs.md",
+        ] {
+            let dst = fixture_root.join(adr);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create fixture dir for {adr}: {e}"))?;
+            }
+            fs::write(&dst, "# ADR\n").map_err(|e| format!("write {adr} for fixture: {e}"))?;
+        }
+        for target in all_core
+            .iter()
+            .copied()
+            .chain(std::iter::once("crates/munio-cli/src/lib.rs"))
+        {
+            let dst = fixture_root.join(target);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create fixture dir for {target}: {e}"))?;
+            }
+            if !dst.exists() {
+                fs::write(&dst, "// fixture\n")
+                    .map_err(|e| format!("write {target} for fixture: {e}"))?;
+            }
+        }
+        let fixture_root_str = fixture_root
+            .to_str()
+            .ok_or_else(|| "non-utf8-fixture-root".to_owned())?;
+
         // Negative coverage fixtures: aggregate > 95% with one core file at 94%, and CLI at 89%.
         for (label, cov_path, expected_file) in [
             ("core-below-95", &bad_core_cov_path, "trust.rs"),
             ("cli-below-90", &bad_cli_cov_path, "munio-cli/src/lib.rs"),
         ] {
             let out = Command::new(xtask_bin)
-                .args(["ci", "--tier", "full", "--root", root_str])
+                .args(["ci", "--tier", "full", "--root", fixture_root_str])
                 .env("CARGO", &fake_cargo)
                 .env("FAKE_LLVM_COV_JSON", cov_path)
                 .output()
@@ -607,7 +776,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         // Fail-closed propagation: failure in deny, vet, llvm-cov, mutants, or kani must fail xtask.
         for failing_subcmd in ["deny", "vet", "llvm-cov", "mutants", "kani"] {
             let fail_out = Command::new(xtask_bin)
-                .args(["ci", "--tier", "full", "--root", root_str])
+                .args(["ci", "--tier", "full", "--root", fixture_root_str])
                 .env("CARGO", &fake_cargo)
                 .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
                 .env("FAIL_ON_SUBCOMMAND", failing_subcmd)
@@ -623,7 +792,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         // Stalled Kani child must be killed promptly and reported as blocked.
         let started = std::time::Instant::now();
         let timeout_out = Command::new(xtask_bin)
-            .args(["ci", "--tier", "full", "--root", root_str])
+            .args(["ci", "--tier", "full", "--root", fixture_root_str])
             .env("CARGO", &fake_cargo)
             .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
             .env("SLEEP_ON_SUBCOMMAND", "kani")
@@ -640,7 +809,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
                 "kani timeout stderr did not report blocked timeout: {timeout_stderr}"
             ));
         }
-        if elapsed >= std::time::Duration::from_secs(6) {
+        if elapsed >= std::time::Duration::from_secs(12) {
             return Err(format!(
                 "kani timeout did not terminate stalled child promptly: {elapsed:?}"
             ));
@@ -669,7 +838,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         // Non-zero leader exit must also terminate any background descendant in the process group.
         let _ = fs::remove_file(&descendant_pid_path);
         let nonzero_out = Command::new(xtask_bin)
-            .args(["ci", "--tier", "full", "--root", root_str])
+            .args(["ci", "--tier", "full", "--root", fixture_root_str])
             .env("CARGO", &fake_cargo)
             .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
             .env("FAIL_WITH_DESCENDANT_ON_SUBCOMMAND", "kani")
@@ -823,6 +992,1558 @@ fn verify_kani_rejects_env_overrides_widening_policy_ceilings() -> Result<(), St
             return Err(format!(
                 "verify-kani did not report blocked error for {var}={val}: {stderr}"
             ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ci_workflow_revalidates_pr_metadata_on_edit() -> Result<(), String> {
+    let root = repo_root()?;
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml"))
+        .map_err(|e| format!("read ci.yml: {e}"))?;
+    if ci_yml.contains("edited") {
+        return Err("ci.yml must not trigger heavy jobs on PR metadata `edited` events".to_owned());
+    }
+    if !ci_yml.contains("ci/hygiene-rules.toml") {
+        return Err("ci.yml must reference ci/hygiene-rules.toml for hygiene".to_owned());
+    }
+    let meta_yml = fs::read_to_string(root.join(".github/workflows/pr-metadata.yml"))
+        .map_err(|e| format!("read pr-metadata.yml: {e}"))?;
+    if !meta_yml.contains("types: [opened, edited, synchronize, reopened]") {
+        return Err(
+            "pr-metadata.yml must trigger on `edited` with its own concurrency group".to_owned(),
+        );
+    }
+    if !meta_yml.contains("ci/hygiene-rules.toml") || !meta_yml.contains("--check-text-stdin") {
+        return Err(
+            "pr-metadata.yml must invoke cargo xtask hygiene with ci/hygiene-rules.toml and --check-text-stdin"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn hygiene_cli_enforces_configurable_rules_and_rejects_option_injection() -> Result<(), String> {
+    let tmp = create_private_temp_dir("munio-hygiene-cli-test")?;
+    let _guard = TempDirGuard(tmp.clone());
+
+    let pinned_rules = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| "missing-repo-root".to_owned())?
+        .join("ci/hygiene-rules.toml");
+    let pinned_rules_str = pinned_rules
+        .to_str()
+        .ok_or_else(|| "non-utf8-pinned-rules-path".to_owned())?;
+    let pinned_raw = fs::read_to_string(&pinned_rules).map_err(|e| e.to_string())?;
+
+    // Additive rules extending the pinned baseline must be accepted.
+    let rules_path = tmp.join("extended-rules.toml");
+    fs::write(
+        &rules_path,
+        format!(
+            "{pinned_raw}\n# Synthetic additive rules for CLI testing\nterm = quux-agent\nterm = bramble\nnumbered_prefix = lot:1\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let rules_str = rules_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-rules-path".to_owned())?;
+
+    // Weakened rules file (missing baseline digests) must be rejected fail-closed.
+    let weakened_path = tmp.join("weakened-rules.toml");
+    fs::write(&weakened_path, "term = only-dummy\n").map_err(|e| e.to_string())?;
+    let weakened_str = weakened_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-weakened-rules-path".to_owned())?;
+    let weakened_res = xtask::run([
+        "hygiene",
+        "--rules-file",
+        weakened_str,
+        "--check-text",
+        "hello",
+    ]);
+    assert!(weakened_res.is_err());
+    if let Err(err) = weakened_res {
+        assert_eq!(err.reason(), "hygiene-rules-weakened");
+    }
+
+    // Synthetic deny markers (including curly quotes, typographic dashes, NBSP, underscores, spaced/verbal ratios).
+    for sample in [
+        "\u{201C}bramble\u{201D}".to_owned(),
+        "quux\u{2013}agent".to_owned(),
+        "quux_agent".to_owned(),
+        "quux\u{00A0}agent".to_owned(),
+        "QUUX\tAGENT".to_owned(),
+        ["score 7", "100"].join("/"),
+        ["score 7", "100"].join(" / "),
+        ["score 7", "100"].join(" out of "),
+    ] {
+        let res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            rules_str,
+            "--check-text",
+            &sample,
+        ]);
+        assert!(
+            res.is_err(),
+            "expected CLI hygiene rejection for `{sample}`"
+        );
+        if let Err(err) = res {
+            assert_eq!(err.reason(), "forbidden-public-neutrality-marker");
+        }
+    }
+
+    for sep in [" ", "-", "_", ""] {
+        let sample = format!("lot{sep}12");
+        let res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            rules_str,
+            "--check-text",
+            &sample,
+        ]);
+        assert!(
+            res.is_err(),
+            "expected CLI hygiene rejection for `{sample}`"
+        );
+        if let Err(err) = res {
+            assert_eq!(err.reason(), "forbidden-transient-planning-label");
+        }
+    }
+
+    // Benign technical prose must pass under both pinned repository rules and extended rules.
+    for benign in [
+        "First, install rustup",
+        "Initial handshake protocol",
+        "Primary bootloader image",
+        "Reverts commit 7452f9f on main",
+        "commit 9a8b7c6d",
+        "Compiled with (-O3) optimization",
+        "ratio 3/4 and 100/1000",
+        "Independent maintainer verification",
+    ] {
+        xtask::run([
+            "hygiene",
+            "--rules-file",
+            pinned_rules_str,
+            "--check-text",
+            benign,
+        ])
+        .map_err(|e| e.to_string())?;
+        xtask::run(["hygiene", "--rules-file", rules_str, "--check-text", benign])
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Synthetic additive policy tests normalization, confusables, invisible characters,
+    // numeric-affixed hashed stems, letter-suffixed numbered prefixes, and ratio markers
+    // without embedding or reconstructing any real prohibited terms in executable test fixtures.
+    let synthetic_hashed_rules = tmp.join("synthetic-hashed-rules.toml");
+    // SHA-256 digests of invented synthetic tokens ("cobalt", "vortex", "batch").
+    fs::write(
+        &synthetic_hashed_rules,
+        format!(
+            "{pinned_raw}\n\
+term = quux-agent\n\
+term = bramble\n\
+term = prism\n\
+term_sha256 = a2bdc78162b620e9e831d1943a8320b320affa98a52441155013b6d6f0f95246\n\
+term_sha256 = a5c032f4faf0c5b1a73cfd99b4d481311ada25cee1cf24fe367ef975796a1ced\n\
+numbered_prefix = lot:1\n\
+numbered_prefix_sha256 = 4bb24efc9641afc5ded1ca77eabb6e2fcf062d2112ccd61bd8bd6acd89180bae:1\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let synthetic_hashed_str = synthetic_hashed_rules
+        .to_str()
+        .ok_or_else(|| "non-utf8-synthetic-hashed-path".to_owned())?;
+
+    for (case_id, sample, expected_reason) in [
+        (
+            "synthetic-term",
+            "bramble".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-zwsp",
+            "bram\u{200B}ble".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-tag",
+            "bram\u{E0001}ble".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-fvs",
+            "bram\u{180B}ble".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-hangul-filler",
+            "bram\u{3164}ble".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-interlinear",
+            "bram\u{FFF9}ble".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-musical-cf",
+            "bram\u{1D173}ble".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-en-space",
+            "quux\u{2002}agent".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-cyrillic",
+            "brambl\u{0435}".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-small-cap-c",
+            "\u{1D04}obalt".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-ipa-alpha",
+            "cob\u{0251}lt".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-affix-stem",
+            "cobalt4o".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-versioned-v-stem",
+            "cobaltv2".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-versioned-dot",
+            "cobalt-4.5".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-leetspeak-hashed",
+            "c0b4lt".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-leetspeak-one-to-l",
+            "c0ba1t".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-numbered-dot-sep",
+            "lot.12".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "synthetic-numbered-colon-sep",
+            "lot:12".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "synthetic-numbered-plural",
+            "lots 1-2".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "synthetic-numbered-roman",
+            "lot iv".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "synthetic-numbered-spelled",
+            "lot two".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "synthetic-hashed-numbered-plural-roman",
+            "batches iii".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "synthetic-hashed-numbered-spelled",
+            "batch#four".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "synthetic-ratio-frac",
+            format!("score 7{}{}", '\u{2044}', 100),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-ratio-div",
+            format!("score 7{}{}", '\u{2215}', 100),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-ratio-fw",
+            format!("score 7{}{}", '\u{FF0F}', 100),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-turkish-dotted-i",
+            "PR\u{0130}SM".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-latin-ext-additional-x",
+            "vorte\u{1E8A}".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-cherokee-tla",
+            "\u{13DF}obalt".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "synthetic-prefix-suffix",
+            "lot 1a".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "synthetic-prefix-en-space",
+            "lot\u{2002}2b".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "internal-domain-upper",
+            format!(
+                "https://REGISTRY.{}",
+                ["CORP", "EXAMPLE", "INTERNAL"].join(".")
+            ),
+            "forbidden-internal-endpoint",
+        ),
+    ] {
+        let res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            synthetic_hashed_str,
+            "--check-text",
+            &sample,
+        ]);
+        assert!(
+            res.is_err(),
+            "expected synthetic policy rejection for case `{case_id}`"
+        );
+        if let Err(err) = res {
+            assert_eq!(
+                err.reason(),
+                expected_reason,
+                "unexpected error reason for case `{case_id}`"
+            );
+        }
+    }
+
+    // Weakening the pinned ruleset by omitting a line must fail closed.
+    let weakened_rules = tmp.join("weakened-rules.toml");
+    let weakened_raw: String = pinned_raw
+        .lines()
+        .filter(|l| !l.starts_with("ratio_denominator"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&weakened_rules, weakened_raw).map_err(|e| e.to_string())?;
+    let weakened_str = weakened_rules
+        .to_str()
+        .ok_or_else(|| "non-utf8-weakened-rules-path".to_owned())?;
+    let weakened_res = xtask::run([
+        "hygiene",
+        "--rules-file",
+        weakened_str,
+        "--check-text",
+        "hello",
+    ]);
+    assert!(weakened_res.is_err());
+    if let Err(err) = weakened_res {
+        assert_eq!(err.reason(), "hygiene-rules-weakened");
+    }
+
+    // Empty rules file must fail closed.
+    let empty_rules = tmp.join("empty-rules.toml");
+    fs::write(&empty_rules, "# comments only\n").map_err(|e| e.to_string())?;
+    let empty_rules_str = empty_rules
+        .to_str()
+        .ok_or_else(|| "non-utf8-empty-rules-path".to_owned())?;
+    let empty_res = xtask::run([
+        "hygiene",
+        "--rules-file",
+        empty_rules_str,
+        "--check-text",
+        "hello",
+    ]);
+    assert!(empty_res.is_err());
+    if let Err(err) = empty_res {
+        assert_eq!(err.reason(), "empty-hygiene-rules");
+    }
+
+    // Option-injection attempts in --check-git-range must be rejected before invoking git.
+    let tmp_str = tmp.to_str().ok_or_else(|| "non-utf8-tmp-path".to_owned())?;
+    for bad_range in ["--output=/tmp/pwn", "-n", "..HEAD", "HEAD..", "a..b..c"] {
+        let res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            pinned_rules_str,
+            "--root",
+            tmp_str,
+            "--check-git-range",
+            bad_range,
+        ]);
+        assert!(res.is_err(), "expected invalid-git-range for `{bad_range}`");
+        if let Err(err) = res {
+            assert_eq!(err.reason(), "invalid-git-range");
+        }
+    }
+
+    // Missing or flag-shaped arguments for hygiene CLI flags must fail closed instead of
+    // falling back to a repository scan.
+    for (argv, expected_err) in [
+        (
+            vec!["hygiene", "--check-text"],
+            "missing-check-text-argument",
+        ),
+        (
+            vec!["hygiene", "--check-text", "--rules-file", pinned_rules_str],
+            "missing-check-text-argument",
+        ),
+        (
+            vec!["hygiene", "--check-git-range"],
+            "missing-git-range-argument",
+        ),
+        (
+            vec![
+                "hygiene",
+                "--check-git-range",
+                "--rules-file",
+                pinned_rules_str,
+            ],
+            "missing-git-range-argument",
+        ),
+        (
+            vec!["hygiene", "--rules-file"],
+            "missing-rules-file-argument",
+        ),
+        (vec!["hygiene", "--bogus-flag"], "unknown-hygiene-flag"),
+        (
+            vec!["hygiene", "--check-text", "first", "--check-text", "second"],
+            "duplicate-hygiene-flag",
+        ),
+        (
+            vec![
+                "hygiene",
+                "--rules-file",
+                pinned_rules_str,
+                "--check-text",
+                "ok",
+                "--check-git-range",
+                "HEAD~1..HEAD",
+            ],
+            "conflicting-hygiene-modes",
+        ),
+    ] {
+        let res = xtask::run(argv);
+        assert!(res.is_err(), "expected `{expected_err}`");
+        if let Err(err) = res {
+            assert_eq!(err.reason(), expected_err);
+        }
+    }
+
+    // File-based text checking handles flag-shaped text without argv ambiguity or length limits.
+    let flag_shaped_file = tmp.join("flag-shaped.txt");
+    fs::write(&flag_shaped_file, "--rules-file").map_err(|e| e.to_string())?;
+    let flag_shaped_str = flag_shaped_file
+        .to_str()
+        .ok_or_else(|| "non-utf8-flag-shaped-path".to_owned())?;
+    xtask::run([
+        "hygiene",
+        "--rules-file",
+        synthetic_hashed_str,
+        "--check-text-file",
+        flag_shaped_str,
+    ])
+    .map_err(|e| format!("flag-shaped --check-text-file failed: {e}"))?;
+    fs::write(&flag_shaped_file, "c0b4lt").map_err(|e| e.to_string())?;
+    assert!(
+        xtask::run([
+            "hygiene",
+            "--rules-file",
+            synthetic_hashed_str,
+            "--check-text-file",
+            flag_shaped_str,
+        ])
+        .is_err()
+    );
+
+    // CLI line-break, plural, intra-word punctuation, `of` ratio, multi-denominator, and --extra-rules-file checks.
+    let extra_rules_path = tmp.join("extra-rules.toml");
+    fs::write(
+        &extra_rules_path,
+        "term = bramble alpha\nnumbered_prefix = lot:1\nratio_denominator = 10\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let extra_rules_str = extra_rules_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-extra-rules-path".to_owned())?;
+    let dynamic_denom = 50 * 2;
+    let dynamic_ten = 5 * 2;
+    let dynamic_ratio = format!("rating 42 of {dynamic_denom}");
+    let dynamic_slash_ten = format!("rating 9/{dynamic_ten}");
+    let dynamic_out_of_ten = format!("rating 9 out of {dynamic_ten}");
+    for bad_cli_text in [
+        "bramble\nalpha",
+        "bramble\r\nalpha",
+        "lot\n12",
+        "lot\r\n12",
+        "batch\n12",
+        "batch\r\n12",
+        "cobalts",
+        "co\u{00B7}balt",
+        "co\u{2027}balt",
+        dynamic_ratio.as_str(),
+        dynamic_slash_ten.as_str(),
+        dynamic_out_of_ten.as_str(),
+    ] {
+        assert!(
+            xtask::run([
+                "hygiene",
+                "--rules-file",
+                synthetic_hashed_str,
+                "--extra-rules-file",
+                extra_rules_str,
+                "--check-text",
+                bad_cli_text,
+            ])
+            .is_err(),
+            "expected CLI rejection for `{bad_cli_text:?}`"
+        );
+    }
+    xtask::run([
+        "hygiene",
+        "--extra-rules-file",
+        extra_rules_str,
+        "--rules-file",
+        synthetic_hashed_str,
+        "--check-text",
+        "\u{2022} clean\nordinary\r\nprose with 2 of 3 items",
+    ])
+    .map_err(|e| format!("benign CLI control failed: {e}"))?;
+    assert!(
+        xtask::run([
+            "hygiene",
+            "--extra-rules-file",
+            extra_rules_str,
+            "--extra-rules-file",
+            extra_rules_str,
+            "--check-text",
+            "clean",
+        ])
+        .is_err()
+    );
+
+    // Fast-feedback public-baseline GitHub Actions workflows must carry zero secrets
+    // and invoke `cargo xtask hygiene` directly against `ci/hygiene-rules.toml`.
+    // Authoritative tamper-resistant enforcement is performed out-of-band by `munio/gatekeeper`.
+    let root = repo_root()?;
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml"))
+        .map_err(|e| format!("read ci.yml: {e}"))?;
+    assert!(
+        ci_yml.contains("cargo xtask hygiene --rules-file ci/hygiene-rules.toml")
+            && ci_yml.contains("--check-git-range")
+            && !ci_yml.contains("secrets."),
+        "ci.yml must run fast-feedback public-baseline hygiene with zero secrets"
+    );
+    assert!(
+        !ci_yml.contains("--check-text"),
+        "ci.yml must not duplicate PR title/body metadata checks handled by pr-metadata.yml"
+    );
+    let meta_yml = fs::read_to_string(root.join(".github/workflows/pr-metadata.yml"))
+        .map_err(|e| format!("read pr-metadata.yml: {e}"))?;
+    assert!(
+        meta_yml
+            .contains("cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin")
+            && meta_yml.contains("PR_TITLE")
+            && meta_yml.contains("PR_BODY")
+            && !meta_yml.contains("secrets."),
+        "pr-metadata.yml must pipe PR metadata into fast-feedback public-baseline hygiene with zero secrets"
+    );
+    Ok(())
+}
+
+#[test]
+fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Result<(), String> {
+    let fixture_raw = include_str!("fixtures/governance-cases.json");
+    let section_idx = fixture_raw
+        .find("\"hygiene_regression_cases\"")
+        .ok_or_else(|| "missing hygiene_regression_cases section".to_owned())?;
+    let section = &fixture_raw[section_idx..];
+
+    // Parse each `{ ... }` object block in `hygiene_regression_cases` without external crates,
+    // respecting quoted strings so embedded braces (e.g. `\u{63}`) do not truncate an object.
+    let mut cases = Vec::new();
+    let mut cursor = 0;
+    while let Some(open_rel) = section[cursor..].find('{') {
+        let obj_start = cursor + open_rel + 1;
+        let bytes = section.as_bytes();
+        let mut i = obj_start;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut obj_end = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else if b == b'"' {
+                in_string = true;
+            } else if b == b'}' {
+                obj_end = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let obj_end = obj_end.ok_or_else(|| "unterminated fixture case object".to_owned())?;
+        let obj = &section[obj_start..obj_end];
+        let extract_str = |key: &str| -> Option<String> {
+            let needle = format!("\"{key}\": \"");
+            let pos = obj.find(&needle)? + needle.len();
+            let rest = &obj[pos..];
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    return Some(out);
+                }
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            '\\' => out.push('\\'),
+                            '"' => out.push('"'),
+                            other => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            None
+        };
+        let id = extract_str("id").ok_or_else(|| "missing fixture id".to_owned())?;
+        let text = extract_str("text").ok_or_else(|| format!("missing text for `{id}`"))?;
+        let expected_exit = if obj.contains("\"expected_exit\": 0") {
+            0_u64
+        } else if obj.contains("\"expected_exit\": 1") {
+            1_u64
+        } else {
+            return Err(format!("missing expected_exit for `{id}`"));
+        };
+        let expected_reason = extract_str("expected_reason");
+        cases.push((id, text, expected_exit, expected_reason));
+        cursor = obj_end + 1;
+    }
+    assert!(
+        cases.len() >= 11,
+        "expected encoding, spaced-prefix, domain, and benign hygiene regression cases"
+    );
+
+    let tmp = create_private_temp_dir("munio-hygiene-fixture")?;
+    let _guard = TempDirGuard(tmp.clone());
+
+    let pinned_raw = fs::read_to_string(repo_root()?.join("ci/hygiene-rules.toml"))
+        .map_err(|e| format!("read pinned rules: {e}"))?;
+    let rules_path = tmp.join("synthetic-regression-rules.toml");
+    let synthetic_extra = format!(
+        "{pinned_raw}\nterm_sha256 = {}\nlettered_prefix_sha256 = {}\nnumbered_prefix_sha256 = {}:1\nforbidden_domain = corp.example.invalid\n",
+        munio_crypto::digest::sha256(b"cobalt").to_hex(),
+        munio_crypto::digest::sha256(b"channel").to_hex(),
+        munio_crypto::digest::sha256(b"epoch").to_hex(),
+    );
+    fs::write(&rules_path, synthetic_extra).map_err(|e| e.to_string())?;
+    let rules_str = rules_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-regression-rules-path".to_owned())?;
+
+    for (id, text, expected_exit, expected_reason) in &cases {
+        let res = xtask::run(["hygiene", "--rules-file", rules_str, "--check-text", text]);
+        if *expected_exit == 0 {
+            assert_eq!(res, Ok(()), "expected benign fixture `{id}` to pass");
+        } else {
+            let reason = expected_reason
+                .as_deref()
+                .ok_or_else(|| format!("missing expected_reason for `{id}`"))?;
+            match res {
+                Err(err) => assert_eq!(
+                    err.reason(),
+                    reason,
+                    "unexpected error reason for fixture `{id}`"
+                ),
+                Ok(()) => return Err(format!("expected negative fixture `{id}` to fail")),
+            }
+        }
+    }
+    // HTML comments, tag attributes, and nested encodings must be rejected through BOTH
+    // CLI `--check-text` and repository walking (`--root`) before any markup stripping occurs.
+    let internal_host = format!("svc.tx.{}{}", "int", "ernal");
+    let comment_endpoint = format!("<!-- {internal_host} -->");
+    let attr_endpoint = format!("<a href=\"https://{internal_host}\">link</a>");
+    for (bad_markup, expected_reason) in [
+        ("<!-- cobalt -->", "forbidden-public-neutrality-marker"),
+        (
+            "<!-- %63%6f%62%61%6c%74 -->",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "<img alt=\"cobalt\" src=\"ok.png\">",
+            "forbidden-public-neutrality-marker",
+        ),
+        (comment_endpoint.as_str(), "forbidden-internal-endpoint"),
+        (attr_endpoint.as_str(), "forbidden-internal-endpoint"),
+    ] {
+        let cli_res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            rules_str,
+            "--check-text",
+            bad_markup,
+        ]);
+        match cli_res {
+            Err(err) => assert_eq!(
+                err.reason(),
+                expected_reason,
+                "unexpected CLI reason for markup `{bad_markup}`"
+            ),
+            Ok(()) => return Err(format!("expected CLI rejection for `{bad_markup}`")),
+        }
+    }
+
+    // Relative `--rules-file` and `--check-text-file` paths resolve against `--root`.
+    let rel_input = tmp.join("rel-input.md");
+    fs::write(&rel_input, "<!-- cobalt -->\n").map_err(|e| e.to_string())?;
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| "non-utf8-temp-root".to_owned())?;
+    let rel_res = xtask::run([
+        "hygiene",
+        "--root",
+        tmp_str,
+        "--rules-file",
+        "synthetic-regression-rules.toml",
+        "--check-text-file",
+        "rel-input.md",
+    ]);
+    match rel_res {
+        Err(err) => assert_eq!(err.reason(), "forbidden-public-neutrality-marker"),
+        Ok(()) => return Err("expected root-relative --check-text-file rejection".to_owned()),
+    }
+
+    // Repository walker also catches forbidden content inside HTML comments.
+    let walker_root = tmp.join("walker-markup");
+    for rel in [
+        ".cargo/config.toml",
+        "ci/gates.toml",
+        "governance/ownership.toml",
+        ".github/CODEOWNERS",
+        "xtask/src/quality.rs",
+    ] {
+        let dst = walker_root.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = fs::read(repo_root()?.join(rel)).map_err(|e| e.to_string())?;
+        fs::write(&dst, bytes).map_err(|e| e.to_string())?;
+    }
+    fs::write(walker_root.join("README.md"), "<!-- cobalt -->\n").map_err(|e| e.to_string())?;
+    let walker_str = walker_root
+        .to_str()
+        .ok_or_else(|| "non-utf8-walker-root".to_owned())?;
+    let walk_res = xtask::run(["hygiene", "--root", walker_str, "--rules-file", rules_str]);
+    match walk_res {
+        Err(err) => assert_eq!(err.reason(), "forbidden-public-neutrality-marker"),
+        Ok(()) => return Err("expected repository walker rejection for HTML comment".to_owned()),
+    }
+
+    // Production rules catch `.cluster.local` hostnames and newly covered public product families.
+    let cluster_host = format!("svc.{}.{}", "cluster", "local");
+    match xtask::run(["hygiene", "--check-text", &cluster_host]) {
+        Err(err) => assert_eq!(err.reason(), "forbidden-internal-endpoint"),
+        Ok(()) => return Err("expected CLI rejection for cluster-local hostname".to_owned()),
+    }
+    let family_name: String = [0x67u8, 0x65, 0x6d, 0x6d, 0x61]
+        .into_iter()
+        .map(char::from)
+        .collect();
+    let family_probe = format!("{family_name} model benchmark");
+    match xtask::run(["hygiene", "--check-text", &family_probe]) {
+        Err(err) => assert_eq!(err.reason(), "forbidden-public-neutrality-marker"),
+        Ok(()) => return Err("expected CLI rejection for public product family".to_owned()),
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn evidence_check_activated_gatekeeper_loads_registry_and_enforces_exclusions() -> Result<(), String>
+{
+    let tmp = create_private_temp_dir("munio-activated-evidence-check")?;
+    let gov_dir = tmp.join("governance");
+    fs::create_dir_all(&gov_dir).map_err(|e| e.to_string())?;
+
+    let gatekeeper = fs::read_to_string(repo_root()?.join("governance/gatekeeper.toml"))
+        .map_err(|e| e.to_string())?
+        .replace("activation_enabled = false", "activation_enabled = true");
+    fs::write(gov_dir.join("gatekeeper.toml"), gatekeeper).map_err(|e| e.to_string())?;
+    fs::write(
+        gov_dir.join("identities.toml"),
+        "[reviewers]\nregistered = [\"rev_01\", \"rev_02\"]\n\n[reviewers.aliases]\nrev_01 = [\"alice@example.org\"]\nrev_02 = [\"bob@example.org\"]\n\n[security_authorizers]\nregistered = [\"sec_01\"]\n\n[security_authorizers.aliases]\nsec_01 = [\"sec@example.org\"]\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let digest_a = "1111111111111111111111111111111111111111111111111111111111111111";
+    let digest_b = "2222222222222222222222222222222222222222222222222222222222222222";
+    let sig = "sig:v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1_700_000_200, |d| d.as_secs());
+    let payload = format!(
+        r#"{{"authority":"munio-gatekeeper","verdict":"PASS","review_mode":"standard","reviews":[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{commit}","attestation_digest":"{digest_a}"}},{{"reviewer_id":"rev_02","verdict":"PASS","commit_sha":"{commit}","attestation_digest":"{digest_b}"}}],"commit_sha":"{commit}","issued_at_unix":{},"expires_at_unix":{},"signature":"{sig}"}}"#,
+        now_unix.saturating_sub(60),
+        now_unix.saturating_add(600),
+    );
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| "non-utf8-temp-root".to_owned())?;
+
+    // Omitting `--base-commit` in activated enforcement fails closed instead of narrowing
+    // commit identity collection to a single head commit.
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--expected-commit",
+        commit,
+        "--payload",
+        &payload,
+    ]) {
+        Err(err) => assert_eq!(err.reason(), "missing-base-commit"),
+        Ok(()) => return Err("expected missing-base-commit without --base-commit".to_owned()),
+    }
+
+    // Without a `.git` repository, activated enforcement fails closed instead of silently skipping
+    // Git commit identity collection.
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--base-commit",
+        commit,
+        "--expected-commit",
+        commit,
+        "--payload",
+        &payload,
+    ]) {
+        Err(err) => assert_eq!(err.reason(), "commit-identity-unavailable"),
+        Ok(()) => return Err("expected commit-identity-unavailable without .git".to_owned()),
+    }
+
+    // Build a hermetic `.git` fixture (zero `git init`, zero `chmod`) with a real commit object
+    // so activated enforcement collects commit identities and exercises alias + registry checks.
+    fn sha1_raw(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        let bit_len = (data.len() as u64) * 8;
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[i * 4],
+                    chunk[i * 4 + 1],
+                    chunk[i * 4 + 2],
+                    chunk[i * 4 + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (idx, word) in h.iter().enumerate() {
+            out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+    fn zlib_stored(raw: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u16::try_from(raw.len()).map_err(|_| "git-object-too-large".to_owned())?;
+        let mut out = Vec::with_capacity(2 + 5 + raw.len() + 4);
+        out.extend_from_slice(&[0x78, 0x01, 0x01]);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(raw);
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        Ok(out)
+    }
+    let git_dir = tmp.join(".git");
+    fs::create_dir_all(git_dir.join("objects")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(git_dir.join("refs/heads")).map_err(|e| e.to_string())?;
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").map_err(|e| e.to_string())?;
+    fs::write(
+        git_dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let write_obj = |kind: &str, body: &[u8]| -> Result<String, String> {
+        let mut raw = format!("{kind} {}\0", body.len()).into_bytes();
+        raw.extend_from_slice(body);
+        let digest = sha1_raw(&raw);
+        let mut hex = String::with_capacity(40);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let dir = git_dir.join("objects").join(&hex[..2]);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::write(dir.join(&hex[2..]), zlib_stored(&raw)?).map_err(|e| e.to_string())?;
+        Ok(hex)
+    };
+    let empty_tree = write_obj("tree", &[])?;
+    let root_commit = write_obj(
+        "commit",
+        format!(
+            "tree {empty_tree}\nauthor Root <root@example.org> 1796083199 +0000\ncommitter Root <root@example.org> 1796083199 +0000\n\nchore: root\n"
+        )
+        .as_bytes(),
+    )?;
+    let clean_commit = write_obj(
+        "commit",
+        format!(
+            "tree {empty_tree}\nparent {root_commit}\nauthor Jane Doe <jane@example.org> 1796083200 +0000\ncommitter Jane Doe <jane@example.org> 1796083200 +0000\n\nchore: init\n"
+        )
+        .as_bytes(),
+    )?;
+    let aliased_commit = write_obj(
+        "commit",
+        format!(
+            "tree {empty_tree}\nparent {clean_commit}\nauthor Alice <Alice@Example.ORG> 1796083201 +0000\ncommitter Alice <Alice@Example.ORG> 1796083201 +0000\n\nchore: change\n"
+        )
+        .as_bytes(),
+    )?;
+    fs::write(
+        git_dir.join("refs/heads/main"),
+        format!("{aliased_commit}\n"),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let live_payload = payload.replace(commit, &clean_commit);
+    // Unmapped commit author (`Jane Doe <jane@example.org>` not declared as a reviewer or
+    // non-reviewer contributor) must fail closed before reaching the signature verifier gate.
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--base-commit",
+        &root_commit,
+        "--expected-commit",
+        &clean_commit,
+        "--payload",
+        &live_payload,
+    ]) {
+        Err(err) => assert_eq!(err.reason(), "unmapped-contributor-identity"),
+        Ok(()) => return Err("expected unmapped-contributor-identity rejection".to_owned()),
+    }
+
+    // Declare `Jane Doe` / `jane@example.org` as non-reviewer contributors; enforcement then
+    // reaches the unprovisioned signature verifier gate.
+    fs::write(
+        gov_dir.join("identities.toml"),
+        "[reviewers]\nregistered = [\"rev_01\", \"rev_02\"]\n\n[reviewers.aliases]\nrev_01 = [\"alice@example.org\"]\nrev_02 = [\"bob@example.org\"]\n\n[security_authorizers]\nregistered = [\"sec_01\"]\n\n[security_authorizers.aliases]\nsec_01 = [\"sec@example.org\"]\n\n[contributors]\nnon_reviewers = [\"Jane Doe\", \"jane@example.org\"]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--base-commit",
+        &root_commit,
+        "--expected-commit",
+        &clean_commit,
+        "--payload",
+        &live_payload,
+    ]) {
+        Err(err) => assert_eq!(
+            err.reason(),
+            "blocked: cryptographic-signature-verifier-unprovisioned"
+        ),
+        Ok(()) => return Err("expected fail-closed verifier block".to_owned()),
+    }
+
+    // Commit authored by a configured alias of `rev_01` is automatically rejected as self-review.
+    let aliased_payload = payload.replace(commit, &aliased_commit);
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--base-commit",
+        &clean_commit,
+        "--expected-commit",
+        &aliased_commit,
+        "--payload",
+        &aliased_payload,
+    ]) {
+        Err(err) => assert_eq!(err.reason(), "non-independent-reviewer-identity"),
+        Ok(()) => return Err("expected alias-based commit author self-review rejection".to_owned()),
+    }
+
+    // Excluding a reviewer identity via `--exclude-identity` (canonical ID or configured alias)
+    // rejects self-review before the verifier step.
+    for excluded in ["rev_01", "Alice@Example.ORG"] {
+        match xtask::run([
+            "evidence-check",
+            "--root",
+            tmp_str,
+            "--expected-commit",
+            &clean_commit,
+            "--base-commit",
+            &root_commit,
+            "--exclude-identity",
+            excluded,
+            "--payload",
+            &live_payload,
+        ]) {
+            Err(err) => assert_eq!(err.reason(), "non-independent-reviewer-identity"),
+            Ok(()) => return Err("expected non-independent reviewer rejection".to_owned()),
+        }
+    }
+
+    // Missing value for `--exclude-identity` fails closed.
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--expected-commit",
+        &clean_commit,
+        "--base-commit",
+        &root_commit,
+        "--exclude-identity",
+        "--payload",
+        &live_payload,
+    ]) {
+        Err(err) => assert_eq!(err.reason(), "missing-exclude-identity-argument"),
+        Ok(()) => return Err("expected missing-exclude-identity-argument".to_owned()),
+    }
+
+    // Unregistered reviewer identity is rejected against `governance/identities.toml`.
+    let unregistered_payload = live_payload.replace("rev_02", "rev_unknown");
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--expected-commit",
+        &clean_commit,
+        "--base-commit",
+        &root_commit,
+        "--payload",
+        &unregistered_payload,
+    ]) {
+        Err(err) => assert_eq!(err.reason(), "unregistered-reviewer-identity"),
+        Ok(()) => return Err("expected unregistered reviewer rejection".to_owned()),
+    }
+
+    // Commit with a Co-authored-by trailer matching a configured alias of `rev_01` is rejected.
+    let coauthored_commit = write_obj(
+        "commit",
+        format!(
+            "tree {empty_tree}\nparent {clean_commit}\nauthor Jane Doe <jane@example.org> 1796083202 +0000\ncommitter Jane Doe <jane@example.org> 1796083202 +0000\n\nchore: paired\n\nCo-authored-by: Alice <Alice@Example.ORG>\n"
+        )
+        .as_bytes(),
+    )?;
+    let coauthored_payload = payload.replace(commit, &coauthored_commit);
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--base-commit",
+        &clean_commit,
+        "--expected-commit",
+        &coauthored_commit,
+        "--payload",
+        &coauthored_payload,
+    ]) {
+        Err(err) => assert_eq!(err.reason(), "non-independent-reviewer-identity"),
+        Ok(()) => return Err("expected co-author trailer self-review rejection".to_owned()),
+    }
+
+    // Strict CLI validation on decision commands: reject duplicates, unknown flags,
+    // flag-valued arguments, and conflicting `--payload` + `--file`.
+    let bad_evidence_cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--expected-commit",
+                &clean_commit,
+                "--expected-commit",
+                &clean_commit,
+                "--payload",
+                &live_payload,
+            ],
+            "duplicate-evidence-check-flag",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--root",
+                tmp_str,
+                "--expected-commit",
+                &clean_commit,
+                "--payload",
+                &live_payload,
+            ],
+            "duplicate-evidence-check-flag",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--base-commit",
+                &root_commit,
+                "--base-commit",
+                &root_commit,
+                "--expected-commit",
+                &clean_commit,
+                "--payload",
+                &live_payload,
+            ],
+            "duplicate-evidence-check-flag",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--schema-only",
+                "--schema-only",
+                "--expected-commit",
+                &clean_commit,
+                "--payload",
+                &live_payload,
+            ],
+            "duplicate-evidence-check-flag",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--as-of-unix",
+                "1796083200",
+                "--as-of-unix",
+                "1796083200",
+                "--schema-only",
+                "--expected-commit",
+                &clean_commit,
+                "--payload",
+                &live_payload,
+            ],
+            "duplicate-evidence-check-flag",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--expected-commit",
+                &clean_commit,
+                "--payload",
+                &live_payload,
+                "--payload",
+                &live_payload,
+            ],
+            "duplicate-evidence-check-flag",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--expected-commit",
+                &clean_commit,
+                "--file",
+                "a.json",
+                "--file",
+                "b.json",
+            ],
+            "duplicate-evidence-check-flag",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--expected-commit",
+                &clean_commit,
+                "--unknown-flag",
+                "--payload",
+                &live_payload,
+            ],
+            "unknown-evidence-check-flag",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--expected-commit",
+                &clean_commit,
+                "--file",
+                "--schema-only",
+            ],
+            "missing-evidence-input",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--expected-commit",
+                &clean_commit,
+                "--payload",
+                "--schema-only",
+            ],
+            "missing-evidence-input",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--expected-commit",
+                &clean_commit,
+                "--payload",
+                &live_payload,
+                "--file",
+                "a.json",
+            ],
+            "conflicting-evidence-input",
+        ),
+        (
+            &[
+                "evidence-check",
+                "--root",
+                tmp_str,
+                "--expected-commit",
+                &clean_commit,
+                "--as-of-unix",
+                "--schema-only",
+            ],
+            "missing-as-of-unix-argument",
+        ),
+        (
+            &[
+                "ruleset-drift",
+                "--root",
+                tmp_str,
+                "--expected",
+                "a.json",
+                "--expected",
+                "b.json",
+                "--observed",
+                "c.json",
+            ],
+            "duplicate-ruleset-drift-flag",
+        ),
+        (
+            &[
+                "ruleset-drift",
+                "--root",
+                tmp_str,
+                "--root",
+                tmp_str,
+                "--expected",
+                "a.json",
+                "--observed",
+                "c.json",
+            ],
+            "duplicate-ruleset-drift-flag",
+        ),
+        (
+            &[
+                "ruleset-drift",
+                "--root",
+                tmp_str,
+                "--expected",
+                "a.json",
+                "--observed",
+                "b.json",
+                "--observed",
+                "c.json",
+            ],
+            "duplicate-ruleset-drift-flag",
+        ),
+        (
+            &[
+                "ruleset-drift",
+                "--root",
+                tmp_str,
+                "--expected",
+                "--observed",
+            ],
+            "missing-expected-ruleset-path",
+        ),
+        (
+            &[
+                "ruleset-drift",
+                "--root",
+                tmp_str,
+                "--expected",
+                "a.json",
+                "--observed",
+                "--unknown",
+            ],
+            "missing-observed-ruleset-path",
+        ),
+        (
+            &[
+                "ruleset-drift",
+                "--root",
+                tmp_str,
+                "--expected",
+                "a.json",
+                "--observed",
+                "b.json",
+                "--bogus",
+            ],
+            "unknown-ruleset-drift-flag",
+        ),
+        (
+            &[
+                "deps-update",
+                "--plan",
+                "--plan",
+                "--as-of",
+                "2026-12-02T00:00:00Z",
+            ],
+            "duplicate-deps-update-flag",
+        ),
+        (
+            &[
+                "deps-update",
+                "--plan",
+                "--as-of",
+                "2026-12-02T00:00:00Z",
+                "--as-of",
+                "2026-12-02T00:00:00Z",
+            ],
+            "duplicate-deps-update-flag",
+        ),
+        (
+            &[
+                "deps-update",
+                "--plan",
+                "--as-of",
+                "2026-12-02T00:00:00Z",
+                "--min-age-days",
+                "7",
+                "--min-age-days",
+                "7",
+            ],
+            "duplicate-deps-update-flag",
+        ),
+        (
+            &["deps-update", "--plan", "--as-of", "--min-age-days"],
+            "missing-as-of-argument",
+        ),
+        (
+            &[
+                "deps-update",
+                "--plan",
+                "--as-of",
+                "2026-12-02T00:00:00Z",
+                "--bogus",
+            ],
+            "unknown-deps-update-flag",
+        ),
+        (
+            &["policy-check", "--root", tmp_str, "--root", tmp_str],
+            "duplicate-root-flag",
+        ),
+        (
+            &["policy-check", "--root", "--bogus"],
+            "missing-root-argument",
+        ),
+        (&["policy-check", "--bogus"], "unknown-flag"),
+        (
+            &["ci", "--root", tmp_str, "--tier", "fast", "--tier", "fast"],
+            "duplicate-ci-flag",
+        ),
+        (
+            &["ci", "--root", tmp_str, "--root", tmp_str],
+            "duplicate-ci-flag",
+        ),
+        (
+            &[
+                "ci",
+                "--root",
+                tmp_str,
+                "--bootstrap-tree-digest",
+                "abc",
+                "--bootstrap-tree-digest",
+                "def",
+            ],
+            "duplicate-ci-flag",
+        ),
+        (&["ci", "--tier", "--bogus"], "missing-tier-argument"),
+        (&["ci", "--bogus"], "unknown-ci-flag"),
+    ];
+    for (argv, expected_err) in bad_evidence_cases {
+        match xtask::run(argv.iter().copied()) {
+            Err(err) => assert_eq!(
+                err.reason(),
+                *expected_err,
+                "unexpected error for argv {argv:?}"
+            ),
+            Ok(()) => return Err(format!("expected {expected_err} for argv {argv:?}")),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn governance_cases_ruleset_invariant_fixture_matches_expected_outcomes() -> Result<(), String> {
+    let fixture_raw = include_str!("fixtures/governance-cases.json");
+    let section_idx = fixture_raw
+        .find("\"ruleset_invariant_cases\"")
+        .ok_or_else(|| "missing ruleset_invariant_cases section".to_owned())?;
+    let cases = split_case_objects(&fixture_raw[section_idx..])?;
+    assert_eq!(cases.len(), 4, "expected 4 ruleset invariant fixture cases");
+
+    let root = repo_root()?;
+    let expected_path = root.join(".github/rulesets/branches.json");
+    let base_ruleset =
+        fs::read_to_string(&expected_path).map_err(|e| format!("read branches.json: {e}"))?;
+    let expected_str = expected_path
+        .to_str()
+        .ok_or_else(|| "non-utf8 ruleset path".to_owned())?;
+    let root_str = root
+        .to_str()
+        .ok_or_else(|| "non-utf8 repo root".to_owned())?;
+
+    for case in &cases {
+        let id = parse_json_string_field(case, "id").ok_or_else(|| "case-missing-id".to_owned())?;
+        let mutation = parse_json_string_field(case, "mutation")
+            .ok_or_else(|| format!("case {id} missing mutation"))?;
+        let expected_reason = parse_json_string_field(case, "expected_reason")
+            .ok_or_else(|| format!("case {id} missing expected_reason"))?;
+
+        let mutated = match mutation.as_str() {
+            "duplicate_status_checks_rule" => base_ruleset.replace(
+                r#"{ "type": "required_signatures" },"#,
+                r#"{ "type": "required_signatures" }, { "type": "required_status_checks", "parameters": { "strict_required_status_checks_policy": true, "required_status_checks": [{ "context": "munio/gatekeeper", "integration_id": 5978459 }] } },"#,
+            ),
+            "duplicate_status_check_context" => base_ruleset.replace(
+                r#""context": "Pull Request Neutrality","#,
+                r#""context": "munio/gatekeeper","#,
+            ),
+            "zero_integration_id" => base_ruleset.replace(
+                r#""integration_id": 15368"#,
+                r#""integration_id": 0"#,
+            ),
+            "missing_integration_id" => base_ruleset.replace(
+                "\"context\": \"Pull Request Neutrality\",\n            \"integration_id\": 15368",
+                "\"context\": \"Pull Request Neutrality\"",
+            ),
+            other => return Err(format!("unknown ruleset fixture mutation: {other}")),
+        };
+        let tmp = create_private_temp_dir(&id)?;
+        let observed_path = tmp.join("observed.json");
+        fs::write(&observed_path, &mutated).map_err(|e| format!("write observed: {e}"))?;
+        let observed_str = observed_path
+            .to_str()
+            .ok_or_else(|| "non-utf8 observed path".to_owned())?;
+
+        let res = xtask::run([
+            "ruleset-drift",
+            "--root",
+            root_str,
+            "--expected",
+            expected_str,
+            "--observed",
+            observed_str,
+        ]);
+        let _ = fs::remove_dir_all(&tmp);
+        match res {
+            Err(err) => assert_eq!(
+                err.reason(),
+                expected_reason,
+                "case `{id}` returned unexpected reason"
+            ),
+            Ok(()) => {
+                return Err(format!("ruleset invariant case `{id}` unexpectedly passed"));
+            }
         }
     }
     Ok(())

@@ -3,6 +3,7 @@ name: CI
 on:
   pull_request:
     branches: ["main"]
+    types: [opened, synchronize, reopened]
   push:
     branches: ["main"]
 
@@ -23,6 +24,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Verify pinned toolchain
         run: rustc --version && cargo --version
       - name: Install pinned cargo-nextest
@@ -38,7 +40,27 @@ jobs:
       - name: Policy and hygiene gates
         run: |
           cargo xtask policy-check
-          cargo xtask hygiene
+          cargo xtask hygiene --rules-file ci/hygiene-rules.toml
+
+  pr-neutrality:
+    name: Pull Request Neutrality
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check pull request tree and commit neutrality
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          cargo xtask hygiene --rules-file ci/hygiene-rules.toml
+          cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range "${PR_BASE_SHA}..${PR_HEAD_SHA}"
 
   supply-chain:
     name: Supply-Chain Gates
@@ -49,6 +71,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install pinned cargo-deny and cargo-vet
         run: |
           cargo install --locked cargo-deny@0.22.2
@@ -60,24 +83,56 @@ jobs:
       - name: Cargo vet check
         run: cargo vet --locked
 
-  coverage-and-mutants:
-    name: Coverage & Mutation Gates
+  # Internal fan-out jobs aggregated by the required `Coverage & Mutation Gates` check below.
+  coverage-check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Install LLVM tools and pinned coverage/mutation runners
+          fetch-depth: 0
+      - name: Install LLVM tools and pinned coverage runner
         run: |
           rustup component add llvm-tools-preview
           cargo install --locked cargo-llvm-cov@0.9.2
-          cargo install --locked cargo-mutants@27.1.0
       - name: Enforce per-file coverage floors
         run: cargo xtask verify-coverage
-      - name: Enforce zero surviving mutants
-        run: cargo xtask verify-mutants
+
+  mutation-shards:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0/8", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8"]
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install pinned mutation runner
+        run: cargo install --locked cargo-mutants@27.1.0
+      - name: Enforce zero surviving mutants (shard ${{ matrix.shard }})
+        env:
+          CARGO_MUTANTS_JOBS: "4"
+        run: cargo xtask verify-mutants --shard "${{ matrix.shard }}"
+
+  coverage-and-mutants:
+    name: Coverage & Mutation Gates
+    if: always()
+    needs: [coverage-check, mutation-shards]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify coverage and all mutation shards succeeded
+        run: |
+          if [ "${{ needs.coverage-check.result }}" != "success" ] || [ "${{ needs.mutation-shards.result }}" != "success" ]; then
+            echo "Coverage (${{ needs.coverage-check.result }}) or mutation shards (${{ needs.mutation-shards.result }}) failed"
+            exit 1
+          fi
 
   kani-proofs:
     name: Bounded Kani Formal Verification
@@ -88,6 +143,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install and initialize pinned kani-verifier
         run: |
           cargo install --locked kani-verifier@0.68.0

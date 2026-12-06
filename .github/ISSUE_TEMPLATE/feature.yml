@@ -5,8 +5,8 @@ body:
   - type: input
     id: reference
     attributes:
-      label: Architecture / ADR / Wave Reference
-      description: Stage 1 capability ID, Stage 2 contract, Stage 3 wave, or RFC ID.
+      label: Architecture / ADR / RFC Reference
+      description: Capability ID, contract specification, ADR, or RFC ID.
     validations:
       required: true
   - type: textarea

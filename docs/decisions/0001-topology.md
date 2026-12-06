@@ -12,8 +12,8 @@ in strict downward hexagonal layers (`L0` contracts, `L1` pure kernel/evidence/s
 edges, `L4` bundle/application, `L5` adapters, `L6` thin composition roots).
 
 No empty placeholder directories or stub crates are committed ahead of their first executable
-vertical slice. Commit 1 contains only `xtask` as a workspace member; product crates enter
-incrementally across Waves 0 through 5.
+vertical slice. The initial bootstrap contained only `xtask` as a workspace member; product crates
+enter incrementally along the `0.1.x` compatibility train.
 
 ## Alternatives Considered
 
@@ -24,6 +24,6 @@ incrementally across Waves 0 through 5.
 
 ## Migration & Rollback
 
-Adding new bounded-context crates (`munio-inventory`, `munio-execution` in Wave 3) requires an
+Adding new bounded-context crates (such as `munio-inventory` or `munio-execution`) requires an
 explicit ADR-0001 amendment. Every crate addition updates `governance/ownership.toml` and
 passes `cargo xtask hygiene`.
