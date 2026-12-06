@@ -1,0 +1,16 @@
+[package]
+name = "munio-store-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Local filesystem repository, monotonic trust-floor store, and durable receipt journal for Munio"
+
+[dependencies]
+munio-contracts = { path = "../munio-contracts", version = "=0.1.0" }
+munio-kernel = { path = "../munio-kernel", version = "=0.1.0" }
+
+[lints]
+workspace = true
