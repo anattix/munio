@@ -1,5 +1,12 @@
 [workspace]
-members = ["xtask"]
+members = [
+    "crates/munio",
+    "crates/munio-cli",
+    "crates/munio-contracts",
+    "crates/munio-crypto",
+    "crates/munio-kernel",
+    "xtask",
+]
 resolver = "3"
 
 [workspace.package]
@@ -22,7 +29,7 @@ unsafe_op_in_unsafe_fn = "deny"
 unknown_lints = "deny"
 renamed_and_removed_lints = "deny"
 unfulfilled_lint_expectations = "deny"
-unexpected_cfgs = { level = "deny", check-cfg = [] }
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(kani)'] }
 unused_must_use = "deny"
 unused_imports = "deny"
 unused_variables = "deny"

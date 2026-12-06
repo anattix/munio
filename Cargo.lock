@@ -3,5 +3,39 @@
 version = 4
 
 [[package]]
+name = "munio"
+version = "0.1.0"
+dependencies = [
+ "munio-cli",
+]
+
+[[package]]
+name = "munio-cli"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+ "munio-kernel",
+]
+
+[[package]]
+name = "munio-contracts"
+version = "0.1.0"
+
+[[package]]
+name = "munio-crypto"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+]
+
+[[package]]
+name = "munio-kernel"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"

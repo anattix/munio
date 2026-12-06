@@ -1,4 +1,4 @@
-name: Advisory CI
+name: CI
 
 on:
   pull_request:
@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   rust-governance:
-    name: Governance & Rust Checks (Advisory)
+    name: Governance & Rust Checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -25,15 +25,72 @@ jobs:
           persist-credentials: false
       - name: Verify pinned toolchain
         run: rustc --version && cargo --version
+      - name: Install pinned cargo-nextest
+        run: cargo install --locked cargo-nextest@0.9.152
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Build and unit tests
-        run: cargo test --workspace --locked
+      - name: Nextest suite (CI profile)
+        run: cargo nextest run --workspace --locked --profile ci
       - name: Doc tests
         run: cargo test --workspace --doc --locked
       - name: Policy and hygiene gates
         run: |
           cargo xtask policy-check
           cargo xtask hygiene
+
+  supply-chain:
+    name: Supply-Chain Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned cargo-deny and cargo-vet
+        run: |
+          cargo install --locked cargo-deny@0.22.2
+          cargo install --locked cargo-vet@0.10.3
+      - name: Provision advisory database
+        run: cargo deny --locked --all-features fetch db
+      - name: Cargo deny check (offline)
+        run: cargo deny --locked --offline --all-features check
+      - name: Cargo vet check
+        run: cargo vet --locked
+
+  coverage-and-mutants:
+    name: Coverage & Mutation Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install LLVM tools and pinned coverage/mutation runners
+        run: |
+          rustup component add llvm-tools-preview
+          cargo install --locked cargo-llvm-cov@0.9.2
+          cargo install --locked cargo-mutants@27.1.0
+      - name: Enforce per-file coverage floors
+        run: cargo xtask verify-coverage
+      - name: Enforce zero surviving mutants
+        run: cargo xtask verify-mutants
+
+  kani-proofs:
+    name: Bounded Kani Formal Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install and initialize pinned kani-verifier
+        run: |
+          cargo install --locked kani-verifier@0.68.0
+          cargo kani setup
+      - name: Execute bounded Kani proof harnesses
+        run: cargo xtask verify-kani

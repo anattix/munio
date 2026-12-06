@@ -29,6 +29,10 @@ active = true
 version = "27.1.0"
 active = true
 
+[tools.kani-verifier]
+version = "0.68.0"
+active = true
+
 [wasm_test]
 active = false
 allowed_selections = ["cargo-target-runner", "wasm-pack"]

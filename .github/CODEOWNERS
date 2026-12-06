@@ -2,6 +2,7 @@
 * @romainwager
 /.github/ @romainwager
 /ci/ @romainwager
+/crates/ @romainwager
 /docs/ @romainwager
 /governance/ @romainwager
 /supply-chain/ @romainwager

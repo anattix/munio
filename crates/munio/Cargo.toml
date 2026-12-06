@@ -1,0 +1,19 @@
+[package]
+name = "munio"
+description = "Munio command-line interface binary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "munio"
+path = "src/main.rs"
+
+[dependencies]
+munio-cli = { version = "0.1.0", path = "../munio-cli" }
+
+[lints]
+workspace = true
