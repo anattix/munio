@@ -17,8 +17,16 @@ use munio_contracts::digest::{
 use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
-use munio_crypto::digest::{digest_cas_object, digest_plan_canonical};
+use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, sha256};
+use munio_evidence::ocsf::project_to_ocsf;
+use munio_evidence::verifier::verify_evidence_bytes;
 use munio_kernel::planner::validate_plan_bytes;
+use munio_support_profiles::register::{
+    IntegrationContext, MdmPrerequisiteState, OperatingMode, TargetDescriptor, TargetError,
+};
+use munio_support_profiles::resolver::{
+    ResolutionOutcome, resolve_capability, resolve_capability_for_target,
+};
 
 /// Maximum plan input size accepted from a file or stdin (16 MiB).
 pub const MAX_PLAN_INPUT_BYTES: u64 = 16 * 1024 * 1024;
@@ -150,6 +158,14 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
         out,
         "  self plan validate [--expected-sha512 <hex>] [--] <path|->  Validate a plan (domain-separated {PLAN_CANONICAL_DIGEST_PROFILE} SHA-512)"
     )?;
+    writeln!(
+        out,
+        "  self evidence verify [--ocsf] [--] <path|->  Verify an evidence 0.2 or legacy 0.1 record"
+    )?;
+    writeln!(
+        out,
+        "  self capability resolve --capability <id> --mode <m> (--profile <p> | --os-family <f> --release <r> --edition <e> --arch <a>)  Resolve a capability"
+    )?;
     for module in modules {
         writeln!(out, "  {:<44} {}", module.name(), module.summary())?;
     }
@@ -251,30 +267,66 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let Some((sub, rest)) = args.split_first() else {
         let _ = writeln!(
             io.stderr,
-            "error: expected subcommand after `self` (e.g. `plan`)"
+            "error: expected subcommand after `self` (`plan`, `evidence`, or `capability`)"
         );
         return MunioExitCode::UsageError;
     };
-    if sub != "plan" {
-        let safe = format_escaped_bounded(sub, 128);
-        let _ = writeln!(io.stderr, "error: unknown `self` subcommand `{safe}`");
-        return MunioExitCode::UsageError;
-    }
-
-    let Some((action, action_args)) = rest.split_first() else {
-        let _ = writeln!(
-            io.stderr,
-            "error: expected `inspect` or `validate` after `self plan`"
-        );
-        return MunioExitCode::UsageError;
-    };
-
-    match action.as_str() {
-        "inspect" => handle_plan_inspect(action_args, io),
-        "validate" => handle_plan_validate(action_args, io),
+    match sub.as_str() {
+        "plan" => {
+            let Some((action, action_args)) = rest.split_first() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: expected `inspect` or `validate` after `self plan`"
+                );
+                return MunioExitCode::UsageError;
+            };
+            match action.as_str() {
+                "inspect" => handle_plan_inspect(action_args, io),
+                "validate" => handle_plan_validate(action_args, io),
+                other => {
+                    let safe = format_escaped_bounded(other, 128);
+                    let _ = writeln!(io.stderr, "error: unknown `self plan` action `{safe}`");
+                    MunioExitCode::UsageError
+                }
+            }
+        }
+        "evidence" => {
+            let Some((action, action_args)) = rest.split_first() else {
+                let _ = writeln!(io.stderr, "error: expected `verify` after `self evidence`");
+                return MunioExitCode::UsageError;
+            };
+            match action.as_str() {
+                "verify" => handle_evidence_verify(action_args, io),
+                other => {
+                    let safe = format_escaped_bounded(other, 128);
+                    let _ = writeln!(io.stderr, "error: unknown `self evidence` action `{safe}`");
+                    MunioExitCode::UsageError
+                }
+            }
+        }
+        "capability" => {
+            let Some((action, action_args)) = rest.split_first() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: expected `resolve` after `self capability`"
+                );
+                return MunioExitCode::UsageError;
+            };
+            match action.as_str() {
+                "resolve" => handle_capability_resolve(action_args, io),
+                other => {
+                    let safe = format_escaped_bounded(other, 128);
+                    let _ = writeln!(
+                        io.stderr,
+                        "error: unknown `self capability` action `{safe}`"
+                    );
+                    MunioExitCode::UsageError
+                }
+            }
+        }
         other => {
             let safe = format_escaped_bounded(other, 128);
-            let _ = writeln!(io.stderr, "error: unknown `self plan` action `{safe}`");
+            let _ = writeln!(io.stderr, "error: unknown `self` subcommand `{safe}`");
             MunioExitCode::UsageError
         }
     }
@@ -629,6 +681,264 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         JsonValue::String(computed.to_hex()),
     );
     write_json_line(io, &JsonValue::Object(obj))
+}
+
+fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    let mut include_ocsf = false;
+    let mut path_arg: Option<&str> = None;
+    let mut end_of_options = false;
+    for arg in args {
+        if !end_of_options && arg == "--" {
+            end_of_options = true;
+            continue;
+        }
+        if !end_of_options && arg == "--ocsf" {
+            include_ocsf = true;
+            continue;
+        }
+        if !end_of_options && arg.starts_with('-') && arg != "-" {
+            let safe = format_escaped_bounded(arg, 128);
+            let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
+            return MunioExitCode::UsageError;
+        }
+        if path_arg.is_some() {
+            let _ = writeln!(
+                io.stderr,
+                "error: usage: munio self evidence verify [--ocsf] [--] <path|->"
+            );
+            return MunioExitCode::UsageError;
+        }
+        path_arg = Some(arg.as_str());
+    }
+
+    let Some(path_arg) = path_arg else {
+        let _ = writeln!(
+            io.stderr,
+            "error: usage: munio self evidence verify [--ocsf] [--] <path|->"
+        );
+        return MunioExitCode::UsageError;
+    };
+
+    let raw = match read_input_bytes(path_arg, io) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+
+    let verified = match verify_evidence_bytes(&raw, sha256) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
+            return MunioExitCode::ValidationError;
+        }
+    };
+
+    let mut obj = BTreeMap::new();
+    obj.insert("status".to_owned(), JsonValue::String("valid".to_owned()));
+    obj.insert(
+        "branch".to_owned(),
+        JsonValue::String(verified.branch.as_str().to_owned()),
+    );
+    obj.insert(
+        "schema_version".to_owned(),
+        JsonValue::String(verified.schema_version.to_owned()),
+    );
+    obj.insert(
+        "profile".to_owned(),
+        JsonValue::String(verified.profile.as_str().to_owned()),
+    );
+    obj.insert(
+        "record_id".to_owned(),
+        JsonValue::String(verified.record_id.clone()),
+    );
+    obj.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(verified.tenant_id.clone()),
+    );
+    obj.insert(
+        "origin".to_owned(),
+        JsonValue::String(verified.origin.as_str().to_owned()),
+    );
+    obj.insert(
+        "ocsf_class_uid".to_owned(),
+        match verified.ocsf_class_uid {
+            Some(uid) => JsonValue::Int(i64::from(uid)),
+            None => JsonValue::Null,
+        },
+    );
+    obj.insert(
+        "unmapped_legacy_fields".to_owned(),
+        JsonValue::Array(
+            verified
+                .unmapped_legacy_fields
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    if include_ocsf {
+        let proj = project_to_ocsf(&verified);
+        let mut ocsf_obj = BTreeMap::new();
+        ocsf_obj.insert(
+            "ocsf_version".to_owned(),
+            JsonValue::String(proj.ocsf_version.to_owned()),
+        );
+        ocsf_obj.insert(
+            "class_uid".to_owned(),
+            match proj.manifest.class_uid {
+                Some(uid) => JsonValue::Int(i64::from(uid)),
+                None => JsonValue::Null,
+            },
+        );
+        ocsf_obj.insert("event".to_owned(), proj.event.unwrap_or(JsonValue::Null));
+        ocsf_obj.insert(
+            "projected_fields".to_owned(),
+            JsonValue::Array(
+                proj.manifest
+                    .projected_fields
+                    .into_iter()
+                    .map(|s| JsonValue::String(s.to_owned()))
+                    .collect(),
+            ),
+        );
+        ocsf_obj.insert(
+            "unprojected_native_fields".to_owned(),
+            JsonValue::Array(
+                proj.manifest
+                    .unprojected_native_fields
+                    .into_iter()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        if let Some(reason) = proj.manifest.native_only_reason {
+            ocsf_obj.insert(
+                "native_only_reason".to_owned(),
+                JsonValue::String(reason.to_owned()),
+            );
+        }
+        obj.insert("ocsf_projection".to_owned(), JsonValue::Object(ocsf_obj));
+    }
+    write_json_line(io, &JsonValue::Object(obj))
+}
+
+fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    let mut capability: Option<&str> = None;
+    let mut mode: Option<OperatingMode> = None;
+    let mut profile: Option<&str> = None;
+    let mut os_family: Option<&str> = None;
+    let mut release: Option<&str> = None;
+    let mut edition: Option<&str> = None;
+    let mut arch: Option<&str> = None;
+    let mut mdm_state = MdmPrerequisiteState::Available;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        let Some(val) = args.get(idx + 1).map(String::as_str) else {
+            let safe = format_escaped_bounded(flag, 64);
+            let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
+            return MunioExitCode::UsageError;
+        };
+        match flag {
+            "--capability" => capability = Some(val),
+            "--mode" => match OperatingMode::parse(val) {
+                Some(parsed) => mode = Some(parsed),
+                None => {
+                    let safe = format_escaped_bounded(val, 64);
+                    let _ = writeln!(
+                        io.stderr,
+                        "error: unsupported mode `{safe}` (expected `server`, `remote`, or `self`)"
+                    );
+                    return MunioExitCode::UsageError;
+                }
+            },
+            "--profile" => profile = Some(val),
+            "--os-family" => os_family = Some(val),
+            "--release" => release = Some(val),
+            "--edition" => edition = Some(val),
+            "--arch" => arch = Some(val),
+            "--mdm-state" => match MdmPrerequisiteState::parse(val) {
+                Some(parsed) => mdm_state = parsed,
+                None => {
+                    let safe = format_escaped_bounded(val, 64);
+                    let _ = writeln!(io.stderr, "error: unsupported --mdm-state `{safe}`");
+                    return MunioExitCode::UsageError;
+                }
+            },
+            other => {
+                let safe = format_escaped_bounded(other, 64);
+                let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
+                return MunioExitCode::UsageError;
+            }
+        }
+        idx += 2;
+    }
+
+    let (Some(cap_id), Some(op_mode)) = (capability, mode) else {
+        let _ = writeln!(
+            io.stderr,
+            "error: --capability and --mode are required for `self capability resolve`"
+        );
+        return MunioExitCode::UsageError;
+    };
+
+    let ctx = IntegrationContext { mdm: mdm_state };
+    let res = if let Some(prof_id) = profile {
+        resolve_capability(cap_id, op_mode, prof_id, ctx)
+    } else if let (Some(f), Some(r), Some(e), Some(a)) = (os_family, release, edition, arch) {
+        let target = TargetDescriptor {
+            os_family: f.to_owned(),
+            release: r.to_owned(),
+            edition: e.to_owned(),
+            arch: a.to_owned(),
+        };
+        resolve_capability_for_target(cap_id, op_mode, &target, ctx)
+    } else {
+        let _ = writeln!(
+            io.stderr,
+            "error: supply either --profile <id> or all of --os-family, --release, --edition, and --arch"
+        );
+        return MunioExitCode::UsageError;
+    };
+
+    match res {
+        Ok(outcome) => {
+            let mut obj = match outcome.to_json() {
+                JsonValue::Object(map) => map,
+                _ => BTreeMap::new(),
+            };
+            obj.insert(
+                "capability".to_owned(),
+                JsonValue::String(cap_id.to_owned()),
+            );
+            obj.insert(
+                "mode".to_owned(),
+                JsonValue::String(op_mode.as_str().to_owned()),
+            );
+            if let Some(prof_id) = profile {
+                obj.insert("profile".to_owned(), JsonValue::String(prof_id.to_owned()));
+            }
+            let write_code = write_json_line(io, &JsonValue::Object(obj));
+            if write_code != MunioExitCode::Ok {
+                return write_code;
+            }
+            match outcome {
+                ResolutionOutcome::Supported | ResolutionOutcome::Partial { .. } => {
+                    MunioExitCode::Ok
+                }
+                ResolutionOutcome::NotSupported { .. }
+                | ResolutionOutcome::UnknownTarget { .. } => MunioExitCode::PolicyRefused,
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
+            match err {
+                TargetError::UnknownCapability { .. } => MunioExitCode::NotFound,
+                _ => MunioExitCode::PolicyRefused,
+            }
+        }
+    }
 }
 
 fn write_json_line(io: &mut CliIo<'_>, value: &JsonValue) -> MunioExitCode {

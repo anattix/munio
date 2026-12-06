@@ -89,11 +89,16 @@ paths = [
     "crates/munio-crypto/src/sha256.rs",
     "crates/munio-crypto/src/sha512.rs",
     "crates/munio-crypto/src/sha3.rs",
+    "crates/munio-evidence/src/base64.rs",
+    "crates/munio-evidence/src/ocsf.rs",
+    "crates/munio-evidence/src/verifier.rs",
     "crates/munio-kernel/src/authz_gate.rs",
     "crates/munio-kernel/src/planner.rs",
     "crates/munio-kernel/src/protection.rs",
     "crates/munio-kernel/src/quorum.rs",
     "crates/munio-kernel/src/trust.rs",
+    "crates/munio-support-profiles/src/register.rs",
+    "crates/munio-support-profiles/src/resolver.rs",
 ]
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0

@@ -613,11 +613,16 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-crypto/src/sha256.rs",
         "crates/munio-crypto/src/sha512.rs",
         "crates/munio-crypto/src/sha3.rs",
+        "crates/munio-evidence/src/base64.rs",
+        "crates/munio-evidence/src/ocsf.rs",
+        "crates/munio-evidence/src/verifier.rs",
         "crates/munio-kernel/src/authz_gate.rs",
         "crates/munio-kernel/src/planner.rs",
         "crates/munio-kernel/src/protection.rs",
         "crates/munio-kernel/src/quorum.rs",
         "crates/munio-kernel/src/trust.rs",
+        "crates/munio-support-profiles/src/register.rs",
+        "crates/munio-support-profiles/src/resolver.rs",
     ];
     let make_cov_json = |trust_covered: u64, cli_covered: u64| -> String {
         let mut items = Vec::new();

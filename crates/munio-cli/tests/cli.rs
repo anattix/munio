@@ -691,3 +691,201 @@ fn fifo_input_is_rejected_without_blocking() -> Result<(), Box<dyn std::error::E
     );
     Ok(())
 }
+
+#[test]
+fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
+    let v02_compliance = r#"{"schema_version":"0.2","record_id":"rec-cli-1","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"d"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"pol-1","check":{"check_id":"c1","pack_id":"p1","pack_version":"1.0"},"mappings":[],"result":{"status":"pass","status_id":1}}"#;
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "-"],
+        v02_compliance.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"branch\":\"0.2\""));
+    assert!(out.contains("\"profile\":\"compliance-assessment\""));
+    assert!(out.contains("\"ocsf_version\":\"1.10.0\""));
+    assert!(out.contains("\"class_uid\":2003"));
+
+    let v02_exec = r#"{"schema_version":"0.2","record_id":"rec-cli-2","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"d"},"subject":{"kind":"asset","id":"asset-1"},"profile":"execution-receipt","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"plan_digest":"plan-1","step_id":"s-1","recovery_class":"tested_reversal","outcome":"succeeded","result":{"status":"succeeded"}}"#;
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "--", "-"],
+        v02_exec.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"ocsf_class_uid\":null"));
+    assert!(out.contains("\"native_only_reason\""));
+
+    let legacy_01 = r#"{"tenant_id":"t1","asset":{"asset_id":"a1","aliases":[]},"policy_revision_digest":"p1","check":{"check_id":"c1","pack_id":"pk","pack_version":"0.1"},"mappings":[],"observation":{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"},"result":{"ocsf_class_uid":2003,"status_id":1},"signature":{"signer":"s","algorithm":"a","digest":"d"}}"#;
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "-"],
+        legacy_01.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"branch\":\"0.1\""));
+
+    let unsupported = r#"{"schema_version":"0.3","record_id":"r"}"#;
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "-"],
+        unsupported.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::ValidationError);
+    assert!(err.contains("unsupported_version"), "stderr: {err}");
+
+    let (code, _out, _err) = invoke(&["self", "evidence"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    let (code, _out, _err) = invoke(&["self", "evidence", "bogus"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    let (code, _out, _err) = invoke(&["self", "evidence", "verify"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    let (code, _out, _err) = invoke(&["self", "evidence", "verify", "--bogus", "-"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    let (code, _out, _err) = invoke(&["self", "evidence", "verify", "-", "extra"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+}
+
+#[test]
+fn self_capability_resolve_handles_profiles_targets_and_errors() {
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"outcome\":\"supported\""));
+
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "TEN-001",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "pkg",
+            "--arch",
+            "x86_64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"outcome\":\"partial\""));
+    assert!(out.contains("\"limit_id\":\"LIM-L-P-TENANT\""));
+
+    let (code, out, _err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-IOS-ARM64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused);
+    assert!(out.contains("\"outcome\":\"unknown-target\""));
+
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state",
+            "push-certificate-expired",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused);
+    assert!(
+        err.contains("mdm-push-certificate-expired"),
+        "stderr: {err}"
+    );
+
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "NOPE-999",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound);
+    assert!(err.contains("unknown-capability"), "stderr: {err}");
+
+    for bad_args in [
+        &["self", "capability"][..],
+        &["self", "capability", "bogus"][..],
+        &["self", "capability", "resolve", "--capability"][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "bad",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--mdm-state",
+            "bad",
+        ][..],
+        &["self", "capability", "resolve", "--unknown", "x"][..],
+    ] {
+        let (c, _, _) = invoke(bad_args, b"", &[]);
+        assert_eq!(c, MunioExitCode::UsageError, "args: {bad_args:?}");
+    }
+}
