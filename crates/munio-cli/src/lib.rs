@@ -408,7 +408,11 @@ fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).open(path)
 }
 
-fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, MunioExitCode> {
+fn read_input_bytes(
+    path_arg: &str,
+    input_kind: &str,
+    io: &mut CliIo<'_>,
+) -> Result<Vec<u8>, MunioExitCode> {
     if path_arg == "-" {
         let mut buf = Vec::new();
         let mut limited = (&mut io.stdin).take(MAX_PLAN_INPUT_BYTES + 1);
@@ -419,7 +423,7 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
         if (buf.len() as u64) > MAX_PLAN_INPUT_BYTES {
             let _ = writeln!(
                 io.stderr,
-                "error: plan input from stdin exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+                "error: {input_kind} input from stdin exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
             );
             return Err(MunioExitCode::ValidationError);
         }
@@ -430,13 +434,16 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
     let file = match open_nonblocking_readonly(Path::new(path_arg)) {
         Ok(f) => f,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            let _ = writeln!(io.stderr, "error: plan file not found: `{safe_path}`");
+            let _ = writeln!(
+                io.stderr,
+                "error: {input_kind} file not found: `{safe_path}`"
+            );
             return Err(MunioExitCode::NotFound);
         }
         Err(err) if err.kind() == ErrorKind::InvalidInput => {
             let _ = writeln!(
                 io.stderr,
-                "error: plan input `{safe_path}` must be a regular file"
+                "error: {input_kind} input `{safe_path}` must be a regular file"
             );
             return Err(MunioExitCode::ValidationError);
         }
@@ -459,14 +466,14 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
     if !metadata.is_file() {
         let _ = writeln!(
             io.stderr,
-            "error: plan input `{safe_path}` must be a regular file"
+            "error: {input_kind} input `{safe_path}` must be a regular file"
         );
         return Err(MunioExitCode::ValidationError);
     }
     if metadata.len() > MAX_PLAN_INPUT_BYTES {
         let _ = writeln!(
             io.stderr,
-            "error: plan file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+            "error: {input_kind} file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
         );
         return Err(MunioExitCode::ValidationError);
     }
@@ -480,7 +487,7 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
     if (buf.len() as u64) > MAX_PLAN_INPUT_BYTES {
         let _ = writeln!(
             io.stderr,
-            "error: plan file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+            "error: {input_kind} file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
         );
         return Err(MunioExitCode::ValidationError);
     }
@@ -499,7 +506,7 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
             return MunioExitCode::UsageError;
         }
     };
-    let raw = match read_input_bytes(path_arg, io) {
+    let raw = match read_input_bytes(path_arg, "plan", io) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -640,7 +647,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         return MunioExitCode::UsageError;
     };
 
-    let raw = match read_input_bytes(path_arg, io) {
+    let raw = match read_input_bytes(path_arg, "plan", io) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -719,7 +726,7 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         return MunioExitCode::UsageError;
     };
 
-    let raw = match read_input_bytes(path_arg, io) {
+    let raw = match read_input_bytes(path_arg, "evidence", io) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -740,41 +747,41 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
     obj.insert("authenticated".to_owned(), JsonValue::Bool(false));
     obj.insert(
         "signature_verification".to_owned(),
-        JsonValue::String(verified.signature_verification.as_str().to_owned()),
+        JsonValue::String(verified.signature_verification().as_str().to_owned()),
     );
     obj.insert(
         "branch".to_owned(),
-        JsonValue::String(verified.branch.as_str().to_owned()),
+        JsonValue::String(verified.branch().as_str().to_owned()),
     );
     obj.insert(
         "schema_version".to_owned(),
-        JsonValue::String(verified.schema_version.to_owned()),
+        JsonValue::String(verified.schema_version().to_owned()),
     );
     obj.insert(
         "profile".to_owned(),
-        JsonValue::String(verified.profile.as_str().to_owned()),
+        JsonValue::String(verified.profile().as_str().to_owned()),
     );
     obj.insert(
         "record_id".to_owned(),
-        JsonValue::String(verified.record_id.clone()),
+        JsonValue::String(verified.record_id().to_owned()),
     );
-    if let Some(raw_sha256) = &verified.raw_sha256 {
+    if let Some(raw_sha256) = verified.raw_sha256() {
         obj.insert(
             "raw_sha256".to_owned(),
-            JsonValue::String(raw_sha256.clone()),
+            JsonValue::String(raw_sha256.to_owned()),
         );
     }
     obj.insert(
         "tenant_id".to_owned(),
-        JsonValue::String(verified.tenant_id.clone()),
+        JsonValue::String(verified.tenant_id().to_owned()),
     );
     obj.insert(
         "origin".to_owned(),
-        JsonValue::String(verified.origin.as_str().to_owned()),
+        JsonValue::String(verified.origin().as_str().to_owned()),
     );
     obj.insert(
         "ocsf_class_uid".to_owned(),
-        match verified.ocsf_class_uid {
+        match verified.ocsf_class_uid() {
             Some(uid) => JsonValue::Int(i64::from(uid)),
             None => JsonValue::Null,
         },
@@ -783,7 +790,7 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         "unmapped_legacy_fields".to_owned(),
         JsonValue::Array(
             verified
-                .unmapped_legacy_fields
+                .unmapped_legacy_fields()
                 .iter()
                 .cloned()
                 .map(JsonValue::String)
@@ -810,6 +817,16 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
             JsonValue::Array(
                 proj.manifest
                     .projected_fields
+                    .into_iter()
+                    .map(|s| JsonValue::String(s.to_owned()))
+                    .collect(),
+            ),
+        );
+        ocsf_obj.insert(
+            "unmapped_preserved_fields".to_owned(),
+            JsonValue::Array(
+                proj.manifest
+                    .unmapped_preserved_fields
                     .into_iter()
                     .map(|s| JsonValue::String(s.to_owned()))
                     .collect(),

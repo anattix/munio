@@ -22,6 +22,12 @@ pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio.evidence.legacy01.record_id.v
 /// Maximum byte length for bounded identifier, provenance, version, and digest tokens.
 const MAX_TOKEN_BYTES: usize = 256;
 
+/// Maximum byte length for an inline standard Base64 signature value (`signature.value`).
+///
+/// Sized to accommodate FIPS 204 ML-DSA-65 (3309 bytes = 4412 Base64 characters) and
+/// ML-DSA-87 (4627 bytes = 6172 Base64 characters) with headroom while staying strictly bounded.
+pub const MAX_SIGNATURE_VALUE_BYTES: usize = 8192;
+
 /// Maximum byte length for bounded free-text observation values.
 const MAX_TEXT_BYTES: usize = 4096;
 
@@ -229,14 +235,23 @@ impl SignatureContext {
 }
 
 /// Signature envelope extracted from an evidence record for cryptographic verification.
+///
+/// Callers may carry the full signature inline via standard Base64 in [`Self::value`]
+/// (bounded to [`MAX_SIGNATURE_VALUE_BYTES`], accommodating ML-DSA-65 and ML-DSA-87 per
+/// FIPS 204 Table 2), or omit [`Self::value`] and resolve a detached signature artifact
+/// indexed by the prefixed cryptographic [`Self::digest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignatureEnvelope {
     /// Signer identifier.
     pub signer: String,
     /// Signature algorithm identifier.
     pub algorithm: String,
-    /// Signature digest or encoded signature value.
+    /// Prefixed cryptographic digest (`sha256:`, `sha512:`, or `sha3-512:`) of the signature
+    /// bytes or detached signature artifact.
     pub digest: String,
+    /// Optional inline standard Base64-encoded signature bytes (bounded to
+    /// [`MAX_SIGNATURE_VALUE_BYTES`]). `None` indicates detached lookup by [`Self::digest`].
+    pub value: Option<String>,
 }
 
 /// Cryptographic signature verification seam injected by callers that hold trust roots.
@@ -264,7 +279,7 @@ pub struct LegacyImportContext {
     pub executed_via: String,
     /// Non-empty identifier of the authenticated import receipt.
     pub import_ref: String,
-    /// Timestamp when the import occurred (RFC 3339).
+    /// Timestamp when the import occurred (strict canonical RFC 3339: uppercase `T`/`Z`, no leap second `60`).
     pub imported_at: String,
     /// Identifier of the importing component.
     pub importer: String,
@@ -274,47 +289,229 @@ pub struct LegacyImportContext {
     pub import_signer: String,
     /// Signature algorithm for the importing authority's 0.2 signature.
     pub import_algorithm: String,
-    /// Signature digest for the importing authority's 0.2 signature.
+    /// Prefixed cryptographic digest (`sha256:`, `sha512:`, or `sha3-512:`) for the importing authority's 0.2 signature.
     pub import_digest: String,
+    /// Optional inline standard Base64 signature bytes for the importing authority's 0.2 signature.
+    pub import_signature_value: Option<String>,
 }
 
 /// Schema-validated evidence record returned by [`validate_evidence_schema_bytes`].
 ///
-/// Always carries [`SignatureVerificationState::UnverifiedSchemaOnly`] unless authenticated
-/// through [`verify_evidence_authenticated`].
+/// All fields are private so external code cannot forge validation metadata or mutate a
+/// validated record in place. Always carries [`SignatureVerificationState::UnverifiedSchemaOnly`]
+/// unless authenticated through [`verify_evidence_authenticated`].
+///
+/// External construction is rejected at compile time:
+///
+/// ```compile_fail
+/// use munio_contracts::mcj1::JsonValue;
+/// use munio_evidence::verifier::{
+///     AuthorityOrigin, DispatchBranch, EvidenceProfile, SchemaValidatedEvidence,
+///     SignatureVerificationState,
+/// };
+///
+/// let _forged = SchemaValidatedEvidence {
+///     branch: DispatchBranch::Current02,
+///     schema_version: "0.2",
+///     profile: EvidenceProfile::ComplianceAssessment,
+///     record_id: String::from("forged"),
+///     raw_sha256: None,
+///     tenant_id: String::from("tenant"),
+///     origin: AuthorityOrigin::Native,
+///     signature_verification: SignatureVerificationState::Authenticated,
+///     record: JsonValue::Null,
+///     unmapped_legacy_fields: Vec::new(),
+///     ocsf_class_uid: None,
+/// };
+/// ```
+///
+/// External in-place mutation of validated metadata or record fields is rejected at compile time:
+///
+/// ```compile_fail
+/// use munio_evidence::verifier::{SchemaValidatedEvidence, SignatureVerificationState};
+///
+/// fn mutate(ev: &mut SchemaValidatedEvidence) {
+///     ev.signature_verification = SignatureVerificationState::Authenticated;
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaValidatedEvidence {
     /// Selected dispatch branch (`0.2` or read-only `0.1`).
-    pub branch: DispatchBranch,
+    branch: DispatchBranch,
     /// Contract schema version (`"0.2"` or `"0.1"`).
-    pub schema_version: &'static str,
+    schema_version: &'static str,
     /// Validated evidence profile.
-    pub profile: EvidenceProfile,
+    profile: EvidenceProfile,
     /// Logical record identifier (canonical domain-separated `legacy-sha256:<hex>` for 0.1 records).
-    pub record_id: String,
+    record_id: String,
     /// Raw input SHA-256 hex digest preserved separately for lossless legacy provenance.
-    pub raw_sha256: Option<String>,
+    raw_sha256: Option<String>,
     /// Tenant scope identifier.
-    pub tenant_id: String,
+    tenant_id: String,
     /// Authority origin (`Native` or `Imported`).
-    pub origin: AuthorityOrigin,
+    origin: AuthorityOrigin,
     /// Explicit cryptographic signature verification state.
-    pub signature_verification: SignatureVerificationState,
+    signature_verification: SignatureVerificationState,
     /// Parsed JSON record preserving all unknown optional fields at every depth.
-    pub record: JsonValue,
+    record: JsonValue,
     /// Top-level field names outside the 0.1 contract (populated for 0.1 records).
-    pub unmapped_legacy_fields: Vec<String>,
+    unmapped_legacy_fields: Vec<String>,
     /// Record-level OCSF 1.10.0 class UID when eligible for projection.
-    pub ocsf_class_uid: Option<u16>,
+    ocsf_class_uid: Option<u16>,
 }
 
-/// Cryptographically authenticated evidence record returned by [`verify_evidence_authenticated`].
+impl SchemaValidatedEvidence {
+    /// Selected dispatch branch (`0.2` or read-only `0.1`).
+    #[must_use]
+    pub const fn branch(&self) -> DispatchBranch {
+        self.branch
+    }
+
+    /// Contract schema version (`"0.2"` or `"0.1"`).
+    #[must_use]
+    pub const fn schema_version(&self) -> &'static str {
+        self.schema_version
+    }
+
+    /// Validated evidence profile.
+    #[must_use]
+    pub const fn profile(&self) -> EvidenceProfile {
+        self.profile
+    }
+
+    /// Logical record identifier (canonical domain-separated `legacy-sha256:<hex>` for 0.1 records).
+    #[must_use]
+    pub fn record_id(&self) -> &str {
+        &self.record_id
+    }
+
+    /// Raw input SHA-256 hex digest preserved separately for lossless legacy provenance.
+    #[must_use]
+    pub fn raw_sha256(&self) -> Option<&str> {
+        self.raw_sha256.as_deref()
+    }
+
+    /// Tenant scope identifier.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    /// Authority origin (`Native` or `Imported`).
+    #[must_use]
+    pub const fn origin(&self) -> AuthorityOrigin {
+        self.origin
+    }
+
+    /// Explicit cryptographic signature verification state.
+    #[must_use]
+    pub const fn signature_verification(&self) -> SignatureVerificationState {
+        self.signature_verification
+    }
+
+    /// Immutable reference to the parsed JSON record preserving unknown optional fields.
+    #[must_use]
+    pub const fn record(&self) -> &JsonValue {
+        &self.record
+    }
+
+    /// Top-level field names outside the 0.1 contract (populated for 0.1 records).
+    #[must_use]
+    pub fn unmapped_legacy_fields(&self) -> &[String] {
+        &self.unmapped_legacy_fields
+    }
+
+    /// Record-level OCSF 1.10.0 class UID when eligible for projection.
+    #[must_use]
+    pub const fn ocsf_class_uid(&self) -> Option<u16> {
+        self.ocsf_class_uid
+    }
+
+    /// Consume this validated evidence wrapper and return an editable, unauthenticated JSON record.
+    ///
+    /// Mutations to the returned [`JsonValue`] are detached from validation state and must be
+    /// re-validated (and re-authenticated) before being treated as trusted evidence.
+    #[must_use]
+    pub fn into_unauthenticated_record(self) -> JsonValue {
+        self.record
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(profile: EvidenceProfile, record: JsonValue) -> Self {
+        let ocsf_class_uid = eligible_ocsf_class_uid(profile, &record);
+        Self {
+            branch: DispatchBranch::Current02,
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            profile,
+            record_id: "rec-1".to_string(),
+            raw_sha256: None,
+            tenant_id: "tenant-1".to_string(),
+            origin: AuthorityOrigin::Native,
+            signature_verification: SignatureVerificationState::UnverifiedSchemaOnly,
+            record,
+            unmapped_legacy_fields: Vec::new(),
+            ocsf_class_uid,
+        }
+    }
+}
+
+/// Cryptographically authenticated evidence record returned exclusively by
+/// [`verify_evidence_authenticated`].
+///
+/// All fields are private so safe downstream code cannot forge an authenticated wrapper or
+/// mutate the authenticated payload in place.
+///
+/// External construction is rejected at compile time:
+///
+/// ```compile_fail
+/// use munio_evidence::verifier::{AuthenticatedEvidence, SchemaValidatedEvidence};
+///
+/// fn forge(ev: SchemaValidatedEvidence) -> AuthenticatedEvidence {
+///     AuthenticatedEvidence {
+///         evidence: ev,
+///         original_signature_status: None,
+///     }
+/// }
+/// ```
+///
+/// External in-place mutation of authenticated state is rejected at compile time:
+///
+/// ```compile_fail
+/// use munio_evidence::verifier::{AuthenticatedEvidence, OriginalSignatureCheck};
+///
+/// fn mutate(auth: &mut AuthenticatedEvidence) {
+///     auth.original_signature_status = Some(OriginalSignatureCheck::Verified);
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedEvidence {
     /// Underlying schema-validated evidence with `signature_verification == Authenticated`.
-    pub evidence: SchemaValidatedEvidence,
+    evidence: SchemaValidatedEvidence,
     /// Verified status of an embedded legacy original signature when `legacy_source` is present.
-    pub original_signature_status: Option<OriginalSignatureCheck>,
+    original_signature_status: Option<OriginalSignatureCheck>,
+}
+
+impl AuthenticatedEvidence {
+    /// Immutable view of the authenticated [`SchemaValidatedEvidence`] record.
+    #[must_use]
+    pub const fn evidence(&self) -> &SchemaValidatedEvidence {
+        &self.evidence
+    }
+
+    /// Verified status of an embedded legacy original signature when `legacy_source` is present.
+    #[must_use]
+    pub const fn original_signature_status(&self) -> Option<OriginalSignatureCheck> {
+        self.original_signature_status
+    }
+
+    /// Consume this authenticated evidence wrapper and return an editable, unauthenticated JSON record.
+    ///
+    /// Dropping [`AuthenticatedEvidence`] intentionally discards authenticated proof status so
+    /// subsequent edits cannot masquerade as verified evidence.
+    #[must_use]
+    pub fn into_unauthenticated_record(self) -> JsonValue {
+        self.evidence.into_unauthenticated_record()
+    }
 }
 
 /// Typed error returned by evidence dispatch, schema validation, signature authentication, and adaptation.
@@ -350,6 +547,11 @@ pub enum EvidenceError {
     ImportProvenanceRequired,
     /// Record carrying `legacy_source` must declare `authority.origin = "imported"` (EC-03).
     LegacySourceRequiresImportedOrigin,
+    /// Record carrying `legacy_source` must use the `compliance-assessment` profile.
+    LegacySourceProfileMismatch {
+        /// Observed non-compliance profile discriminator.
+        profile: &'static str,
+    },
     /// `legacy_source.original_sha256` does not match SHA-256 of decoded `original_bytes_b64` (EC-04).
     LegacyDigestMismatch {
         /// Declared digest in `legacy_source.original_sha256`.
@@ -415,6 +617,7 @@ impl EvidenceError {
             Self::ImportRefRequired => "import_ref_required",
             Self::ImportProvenanceRequired => "import_provenance_required",
             Self::LegacySourceRequiresImportedOrigin => "legacy_source_requires_imported_origin",
+            Self::LegacySourceProfileMismatch { .. } => "legacy_source_profile_mismatch",
             Self::LegacyDigestMismatch { .. } => "legacy_digest_mismatch",
             Self::LegacyOriginalInvalid { .. } => "legacy_original_invalid",
             Self::LegacyFieldMismatch { .. } => "legacy_field_mismatch",
@@ -458,6 +661,12 @@ impl fmt::Display for EvidenceError {
             }
             Self::LegacySourceRequiresImportedOrigin => {
                 f.write_str("legacy_source requires authority.origin = \"imported\"")
+            }
+            Self::LegacySourceProfileMismatch { profile } => {
+                write!(
+                    f,
+                    "legacy_source is only permitted on compliance-assessment records, got `{profile}`"
+                )
             }
             Self::LegacyDigestMismatch { expected, actual } => {
                 let safe_exp = format_escaped_bounded(expected, MAX_DIAG_CHARS);
@@ -537,8 +746,12 @@ pub const fn status_from_status_id(status_id: i64) -> Option<&'static str> {
 ///
 /// This function performs structural, semantic, and legacy provenance validation ONLY; it does NOT
 /// cryptographically verify signatures. Returned records always have
-/// `signature_verification == SignatureVerificationState::UnverifiedSchemaOnly`. Use
+/// `signature_verification() == SignatureVerificationState::UnverifiedSchemaOnly`. Use
 /// [`verify_evidence_authenticated`] to authenticate signatures with a trusted verifier.
+///
+/// Timestamps (`observation.collected_at`, `import_provenance.imported_at`, `appraised_at`) must
+/// follow the strict canonical RFC 3339 subset: uppercase `T` and `Z` separators, Unix epoch or
+/// later (`>= 1970-01-01T00:00:00Z`), up to 9 fractional digits, and leap-second `60` excluded.
 ///
 /// # Errors
 ///
@@ -599,7 +812,14 @@ pub fn verify_evidence_authenticated(
         return Err(EvidenceError::NotAnObject);
     };
 
-    let outer_sig = extract_signature_envelope(obj, "signature")?;
+    let outer_sig = extract_signature_envelope(
+        obj,
+        "signature",
+        "signature.signer",
+        "signature.algorithm",
+        "signature.digest",
+        "signature.value",
+    )?;
     let outer_payload = canonical_signing_payload(obj)?;
     verifier
         .verify_signature(
@@ -644,7 +864,14 @@ pub fn verify_evidence_authenticated(
                         detail: "decoded original bytes root must be a JSON object",
                     });
                 };
-                let orig_sig = extract_signature_envelope(legacy, "original_signature")?;
+                let orig_sig = extract_signature_envelope(
+                    legacy,
+                    "original_signature",
+                    "legacy_source.original_signature.signer",
+                    "legacy_source.original_signature.algorithm",
+                    "legacy_source.original_signature.digest",
+                    "legacy_source.original_signature.value",
+                )?;
                 let orig_payload = canonical_signing_payload(orig_obj)?;
                 verifier
                     .verify_signature(
@@ -720,6 +947,9 @@ pub fn adapt_legacy_01_to_02(
     validate_token_value(&ctx.import_algorithm, "signature.algorithm")?;
     validate_token_value(&ctx.import_digest, "signature.digest")?;
     validate_prefixed_digest(&ctx.import_digest, "signature.digest")?;
+    if let Some(ref sig_val) = ctx.import_signature_value {
+        validate_signature_value(sig_val, "signature.value")?;
+    }
 
     let text = core::str::from_utf8(raw).map_err(|_| EvidenceError::InvalidUtf8)?;
     let value = mcj1::parse(text).map_err(EvidenceError::InvalidJson)?;
@@ -781,6 +1011,9 @@ pub fn adapt_legacy_01_to_02(
         "digest".to_string(),
         JsonValue::String(ctx.import_digest.clone()),
     );
+    if let Some(ref sig_val) = ctx.import_signature_value {
+        signature.insert("value".to_string(), JsonValue::String(sig_val.clone()));
+    }
 
     let mut result = BTreeMap::new();
     result.insert("status".to_string(), JsonValue::String(status.to_string()));
@@ -910,15 +1143,33 @@ fn canonical_signing_payload(obj: &BTreeMap<String, JsonValue>) -> Result<String
 fn extract_signature_envelope(
     parent: &BTreeMap<String, JsonValue>,
     key: &'static str,
+    signer_path: &'static str,
+    alg_path: &'static str,
+    digest_path: &'static str,
+    value_path: &'static str,
 ) -> Result<SignatureEnvelope, EvidenceError> {
     let sig = require_obj(parent, key)?;
-    let signer = require_token(sig, "signature.signer", "signer")?.to_string();
-    let algorithm = require_token(sig, "signature.algorithm", "algorithm")?.to_string();
-    let digest = require_token(sig, "signature.digest", "digest")?.to_string();
+    let signer = require_token(sig, signer_path, "signer")?.to_string();
+    let algorithm = require_token(sig, alg_path, "algorithm")?.to_string();
+    let digest = require_digest_token(sig, digest_path, "digest")?.to_string();
+    let value = match sig.get("value") {
+        None => None,
+        Some(JsonValue::String(raw)) => {
+            validate_signature_value(raw, value_path)?;
+            Some(raw.clone())
+        }
+        Some(_) => {
+            return Err(EvidenceError::SchemaViolation {
+                field: value_path,
+                detail: "expected standard Base64 JSON string",
+            });
+        }
+    };
     Ok(SignatureEnvelope {
         signer,
         algorithm,
         digest,
+        value,
     })
 }
 
@@ -988,6 +1239,22 @@ fn require_nonempty_text<'a>(
     Ok(s)
 }
 
+fn validate_signature_value(raw: &str, path: &'static str) -> Result<(), EvidenceError> {
+    if raw.is_empty() || raw.len() > MAX_SIGNATURE_VALUE_BYTES {
+        return Err(EvidenceError::SchemaViolation {
+            field: path,
+            detail: "signature value must be non-empty and at most 8192 Base64 bytes",
+        });
+    }
+    if decode_standard(raw).is_err() {
+        return Err(EvidenceError::SchemaViolation {
+            field: path,
+            detail: "signature value must be valid standard Base64",
+        });
+    }
+    Ok(())
+}
+
 fn validate_prefixed_digest(raw: &str, path: &'static str) -> Result<(), EvidenceError> {
     if let Some(hex) = raw.strip_prefix("sha256:") {
         if Sha256Digest::from_hex(hex).is_err() {
@@ -996,17 +1263,24 @@ fn validate_prefixed_digest(raw: &str, path: &'static str) -> Result<(), Evidenc
                 detail: "sha256: digest must carry 64 lowercase hex characters",
             });
         }
-    } else if let Some(hex) = raw
+        return Ok(());
+    }
+    if let Some(hex) = raw
         .strip_prefix("sha512:")
         .or_else(|| raw.strip_prefix("sha3-512:"))
-        && Sha512Digest::from_hex(hex).is_err()
     {
-        return Err(EvidenceError::SchemaViolation {
-            field: path,
-            detail: "512-bit digest must carry 128 lowercase hex characters",
-        });
+        if Sha512Digest::from_hex(hex).is_err() {
+            return Err(EvidenceError::SchemaViolation {
+                field: path,
+                detail: "512-bit digest must carry 128 lowercase hex characters",
+            });
+        }
+        return Ok(());
     }
-    Ok(())
+    Err(EvidenceError::SchemaViolation {
+        field: path,
+        detail: "digest must use supported prefix sha256:, sha512:, or sha3-512:",
+    })
 }
 
 fn require_digest_token<'a>(
@@ -1023,7 +1297,7 @@ fn validate_rfc3339_value(raw: &str, path: &'static str) -> Result<(), EvidenceE
     if parse_rfc3339_epoch_millis(raw).is_none() {
         return Err(EvidenceError::SchemaViolation {
             field: path,
-            detail: "must be a valid RFC 3339 timestamp",
+            detail: "must be a strict canonical RFC 3339 timestamp (uppercase T/Z, no leap second 60)",
         });
     }
     Ok(())
@@ -1080,7 +1354,14 @@ const fn days_from_unix_epoch(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into Unix epoch milliseconds.
+/// Parse a strict canonical RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into
+/// Unix epoch milliseconds.
+///
+/// This intentionally enforces the strict canonical subset of RFC 3339 §5.6:
+/// - uppercase `T` date-time separator and uppercase `Z` UTC indicator only;
+/// - calendar years `1970..=9999` resolving to non-negative Unix epoch seconds;
+/// - up to 9 fractional second digits (truncated to millisecond precision);
+/// - seconds strictly `00..=59` (leap second `60` excluded).
 #[must_use]
 pub(crate) fn parse_rfc3339_epoch_millis(raw: &str) -> Option<i64> {
     let b = raw.as_bytes();
@@ -1181,10 +1462,20 @@ fn validate_signature_obj(
     signer_path: &'static str,
     alg_path: &'static str,
     digest_path: &'static str,
+    value_path: &'static str,
 ) -> Result<(), EvidenceError> {
     let _ = require_token(sig, signer_path, "signer")?;
     let _ = require_token(sig, alg_path, "algorithm")?;
     let _ = require_digest_token(sig, digest_path, "digest")?;
+    if let Some(val) = sig.get("value") {
+        let JsonValue::String(s) = val else {
+            return Err(EvidenceError::SchemaViolation {
+                field: value_path,
+                detail: "expected standard Base64 JSON string",
+            });
+        };
+        validate_signature_value(s, value_path)?;
+    }
     Ok(())
 }
 
@@ -1278,6 +1569,7 @@ fn verify_legacy_01(
         "signature.signer",
         "signature.algorithm",
         "signature.digest",
+        "signature.value",
     )?;
 
     let unmapped_legacy_fields: Vec<String> = obj
@@ -1370,6 +1662,7 @@ fn verify_v02(
         "signature.signer",
         "signature.algorithm",
         "signature.digest",
+        "signature.value",
     )?;
     let subject = require_obj(obj, "subject")?;
     let _ = require_token(subject, "subject.kind", "kind")?;
@@ -1424,17 +1717,29 @@ fn verify_v02(
         };
         let _ = require_rfc3339(prov, "import_provenance.imported_at", "imported_at")?;
         let _ = require_token(prov, "import_provenance.importer", "importer")?;
-        let _ = require_token(
+        let source_contract_ver = require_token(
             prov,
             "import_provenance.source_contract_version",
             "source_contract_version",
         )?;
+        let has_legacy_source = obj.contains_key("legacy_source");
+        if has_legacy_source && source_contract_ver != LEGACY_SCHEMA_VERSION {
+            return Err(EvidenceError::SchemaViolation {
+                field: "import_provenance.source_contract_version",
+                detail: "must be \"0.1\" when legacy_source is present",
+            });
+        }
         match require_str(
             prov,
             "import_provenance.original_signature_check",
             "original_signature_check",
         )? {
-            "verified" | "unverifiable" => {}
+            "verified" => {
+                if !has_legacy_source {
+                    return Err(EvidenceError::OriginalSignatureFailed);
+                }
+            }
+            "unverifiable" => {}
             "failed" => return Err(EvidenceError::OriginalSignatureFailed),
             _ => {
                 return Err(EvidenceError::SchemaViolation {
@@ -1505,6 +1810,11 @@ fn verify_v02(
     if let Some(legacy_val) = obj.get("legacy_source") {
         if origin != AuthorityOrigin::Imported {
             return Err(EvidenceError::LegacySourceRequiresImportedOrigin);
+        }
+        if profile != EvidenceProfile::ComplianceAssessment {
+            return Err(EvidenceError::LegacySourceProfileMismatch {
+                profile: profile.as_str(),
+            });
         }
         let JsonValue::Object(legacy) = legacy_val else {
             return Err(EvidenceError::SchemaViolation {
@@ -1597,6 +1907,7 @@ fn verify_legacy_source(
         "legacy_source.original_signature.signer",
         "legacy_source.original_signature.algorithm",
         "legacy_source.original_signature.digest",
+        "legacy_source.original_signature.value",
     )?;
 
     // EC-04: decode base64, verify SHA-256, and re-validate original bytes under exact 0.1 admission.
@@ -1771,6 +2082,7 @@ mod tests {
             "2026-01-01T00:00:00*00:00",
             "2026-01-01T00:00:00+00-00",
             "2026-01-01T00:00:00+00:0",
+            "2026-01-01t00:00:00Z",
             "2026-01-01T00:00:00z",
             "202a-01-01T00:00:00Z",
         ] {
@@ -1812,5 +2124,49 @@ mod tests {
         assert!(require_nonempty_text(&make_map(" padded"), "obs.v", "v").is_err());
         assert!(require_nonempty_text(&make_map("padded "), "obs.v", "v").is_err());
         assert!(require_nonempty_text(&make_map("bad\nchar"), "obs.v", "v").is_err());
+
+        // Strict prefixed digest allow-list.
+        let sha256_ok = format!("sha256:{}", "a".repeat(64));
+        let sha512_ok = format!("sha512:{}", "b".repeat(128));
+        let sha3_512_ok = format!("sha3-512:{}", "c".repeat(128));
+        assert!(validate_prefixed_digest(&sha256_ok, "d").is_ok());
+        assert!(validate_prefixed_digest(&sha512_ok, "d").is_ok());
+        assert!(validate_prefixed_digest(&sha3_512_ok, "d").is_ok());
+        for bad_digest in [
+            "fixture",
+            "deadbeef",
+            "md5:d41d8cd98f00b204e9800998ecf8427e",
+            "sha1:da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            "blake2b:0000000000000000000000000000000000000000000000000000000000000000",
+            "sha256:abcd",
+            "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "sha512:bbbb",
+            "sha3-512:cccc",
+        ] {
+            assert!(
+                validate_prefixed_digest(bad_digest, "d").is_err(),
+                "must reject digest `{bad_digest}`"
+            );
+        }
+
+        // Inline signature value bounds (ML-DSA-65 4412 chars, ML-DSA-87 6172 chars, exact 8192).
+        let ml_dsa_65_b64 = encode_standard(&vec![0x65u8; 3309]);
+        assert_eq!(ml_dsa_65_b64.len(), 4412);
+        assert!(validate_signature_value(&ml_dsa_65_b64, "signature.value").is_ok());
+
+        let ml_dsa_87_b64 = encode_standard(&vec![0x87u8; 4627]);
+        assert_eq!(ml_dsa_87_b64.len(), 6172);
+        assert!(validate_signature_value(&ml_dsa_87_b64, "signature.value").is_ok());
+
+        let exact_max_b64 = encode_standard(&vec![0xABu8; 6144]);
+        assert_eq!(exact_max_b64.len(), MAX_SIGNATURE_VALUE_BYTES);
+        assert!(validate_signature_value(&exact_max_b64, "signature.value").is_ok());
+
+        let over_max_b64 = encode_standard(&vec![0xABu8; 6145]);
+        assert!(over_max_b64.len() > MAX_SIGNATURE_VALUE_BYTES);
+        assert!(validate_signature_value(&over_max_b64, "signature.value").is_err());
+        assert!(validate_signature_value("", "signature.value").is_err());
+        assert!(validate_signature_value("not!valid@base64", "signature.value").is_err());
     }
 }

@@ -1,4 +1,652 @@
 {
+  "dictionary": {
+    "activity_id": {
+      "type": "integer_t"
+    },
+    "activity_name": {
+      "type": "string_t"
+    },
+    "actor": {
+      "type": "actor"
+    },
+    "advisory": {
+      "type": "advisory"
+    },
+    "affected_code": {
+      "is_array": true,
+      "type": "affected_code"
+    },
+    "affected_packages": {
+      "is_array": true,
+      "type": "affected_package"
+    },
+    "agent_list": {
+      "is_array": true,
+      "type": "agent"
+    },
+    "analytic": {
+      "type": "analytic"
+    },
+    "assessments": {
+      "is_array": true,
+      "type": "assessment"
+    },
+    "attack_graph": {
+      "type": "graph"
+    },
+    "attacks": {
+      "is_array": true,
+      "type": "attack"
+    },
+    "autoscale_uid": {
+      "type": "string_t"
+    },
+    "avg_timespan": {
+      "type": "timespan"
+    },
+    "boot_time": {
+      "type": "timestamp_t"
+    },
+    "boot_uid": {
+      "type": "string_t"
+    },
+    "bulletin": {
+      "type": "string_t"
+    },
+    "caption": {
+      "type": "string_t"
+    },
+    "category": {
+      "type": "string_t"
+    },
+    "category_name": {
+      "type": "string_t"
+    },
+    "category_uid": {
+      "type": "integer_t"
+    },
+    "checks": {
+      "is_array": true,
+      "type": "check"
+    },
+    "class_name": {
+      "type": "string_t"
+    },
+    "class_uid": {
+      "type": "integer_t"
+    },
+    "classification": {
+      "type": "string_t"
+    },
+    "comment": {
+      "type": "string_t"
+    },
+    "compliance": {
+      "type": "compliance"
+    },
+    "compliance_references": {
+      "is_array": true,
+      "type": "kb_article"
+    },
+    "compliance_standards": {
+      "is_array": true,
+      "type": "kb_article"
+    },
+    "confidence": {
+      "type": "string_t"
+    },
+    "confidence_id": {
+      "type": "integer_t"
+    },
+    "confidence_score": {
+      "type": "integer_t"
+    },
+    "control": {
+      "type": "string_t"
+    },
+    "control_parameters": {
+      "is_array": true,
+      "type": "key_value_object"
+    },
+    "correlation_uid": {
+      "type": "string_t"
+    },
+    "count": {
+      "type": "integer_t"
+    },
+    "cpe_name": {
+      "type": "string_t"
+    },
+    "created_time": {
+      "type": "timestamp_t"
+    },
+    "cve": {
+      "type": "cve"
+    },
+    "cvss": {
+      "is_array": true,
+      "type": "cvss"
+    },
+    "cwe": {
+      "type": "cwe"
+    },
+    "cwe_uid": {
+      "type": "string_t"
+    },
+    "cwe_url": {
+      "type": "url_t"
+    },
+    "data_sources": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "debug": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "dependency_chain": {
+      "type": "string_t"
+    },
+    "desc": {
+      "type": "string_t"
+    },
+    "device": {
+      "type": "device"
+    },
+    "domain": {
+      "type": "string_t"
+    },
+    "duration": {
+      "type": "long_t"
+    },
+    "eid": {
+      "type": "string_t"
+    },
+    "end_time": {
+      "type": "timestamp_t"
+    },
+    "enrichments": {
+      "is_array": true,
+      "type": "enrichment"
+    },
+    "epss": {
+      "type": "epss"
+    },
+    "event_code": {
+      "type": "string_t"
+    },
+    "evidences": {
+      "is_array": true,
+      "type": "evidences"
+    },
+    "exploit_last_seen_time": {
+      "type": "timestamp_t"
+    },
+    "exploit_ref_url": {
+      "type": "url_t"
+    },
+    "exploit_requirement": {
+      "type": "string_t"
+    },
+    "exploit_type": {
+      "type": "string_t"
+    },
+    "extension": {
+      "type": "extension"
+    },
+    "extensions": {
+      "is_array": true,
+      "type": "extension"
+    },
+    "feature": {
+      "type": "feature"
+    },
+    "finding_info": {
+      "type": "finding_info"
+    },
+    "first_seen_time": {
+      "type": "timestamp_t"
+    },
+    "fix_available": {
+      "type": "boolean_t"
+    },
+    "fix_coverage": {
+      "type": "string_t"
+    },
+    "fix_coverage_id": {
+      "type": "integer_t"
+    },
+    "groups": {
+      "is_array": true,
+      "type": "group"
+    },
+    "hostname": {
+      "type": "hostname_t"
+    },
+    "hw_info": {
+      "type": "device_hw_info"
+    },
+    "hypervisor": {
+      "type": "string_t"
+    },
+    "iccid": {
+      "type": "string_t"
+    },
+    "image": {
+      "type": "image"
+    },
+    "imei": {
+      "type": "string_t"
+    },
+    "imei_list": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "install_state": {
+      "type": "string_t"
+    },
+    "install_state_id": {
+      "type": "integer_t"
+    },
+    "instance_uid": {
+      "type": "string_t"
+    },
+    "interface_name": {
+      "type": "string_t"
+    },
+    "interface_uid": {
+      "type": "string_t"
+    },
+    "ip": {
+      "type": "ip_t"
+    },
+    "is_backed_up": {
+      "type": "boolean_t"
+    },
+    "is_compliant": {
+      "type": "boolean_t"
+    },
+    "is_exploit_available": {
+      "type": "boolean_t"
+    },
+    "is_fix_available": {
+      "type": "boolean_t"
+    },
+    "is_managed": {
+      "type": "boolean_t"
+    },
+    "is_mobile_account_active": {
+      "type": "boolean_t"
+    },
+    "is_personal": {
+      "type": "boolean_t"
+    },
+    "is_shared": {
+      "type": "boolean_t"
+    },
+    "is_superseded": {
+      "type": "boolean_t"
+    },
+    "is_supervised": {
+      "type": "boolean_t"
+    },
+    "is_truncated": {
+      "type": "boolean_t"
+    },
+    "is_trusted": {
+      "type": "boolean_t"
+    },
+    "kb_article_list": {
+      "is_array": true,
+      "type": "kb_article"
+    },
+    "kb_articles": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "kill_chain": {
+      "is_array": true,
+      "type": "kill_chain_phase"
+    },
+    "labels": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "lang": {
+      "type": "string_t"
+    },
+    "last_seen_time": {
+      "type": "timestamp_t"
+    },
+    "location": {
+      "type": "location"
+    },
+    "log_facility": {
+      "type": "string_t"
+    },
+    "log_facility_id": {
+      "type": "integer_t"
+    },
+    "log_format": {
+      "type": "string_t"
+    },
+    "log_level": {
+      "type": "string_t"
+    },
+    "log_name": {
+      "type": "string_t"
+    },
+    "log_provider": {
+      "type": "string_t"
+    },
+    "log_source": {
+      "type": "string_t"
+    },
+    "log_version": {
+      "type": "string_t"
+    },
+    "logged_time": {
+      "type": "timestamp_t"
+    },
+    "loggers": {
+      "is_array": true,
+      "type": "logger"
+    },
+    "mac": {
+      "type": "mac_t"
+    },
+    "mac_vendor": {
+      "type": "string_t"
+    },
+    "meid": {
+      "type": "string_t"
+    },
+    "message": {
+      "type": "string_t"
+    },
+    "metadata": {
+      "type": "metadata"
+    },
+    "model": {
+      "type": "string_t"
+    },
+    "modified_time": {
+      "type": "timestamp_t"
+    },
+    "name": {
+      "type": "string_t"
+    },
+    "network_interfaces": {
+      "is_array": true,
+      "type": "network_interface"
+    },
+    "notes": {
+      "is_array": true,
+      "type": "note"
+    },
+    "observables": {
+      "is_array": true,
+      "type": "observable"
+    },
+    "org": {
+      "type": "organization"
+    },
+    "original_event_uid": {
+      "type": "string_t"
+    },
+    "original_time": {
+      "type": "string_t"
+    },
+    "os": {
+      "type": "os"
+    },
+    "os_machine_uuid": {
+      "type": "uuid_t"
+    },
+    "owner": {
+      "type": "user"
+    },
+    "packages": {
+      "is_array": true,
+      "type": "package"
+    },
+    "path": {
+      "type": "string_t"
+    },
+    "peripheral_devices": {
+      "is_array": true,
+      "type": "peripheral_device"
+    },
+    "pool": {
+      "type": "group"
+    },
+    "processed_time": {
+      "type": "timestamp_t"
+    },
+    "product": {
+      "type": "product"
+    },
+    "product_uid": {
+      "type": "string_t"
+    },
+    "profiles": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "query_info": {
+      "type": "query_info"
+    },
+    "raw_data": {
+      "type": "string_t"
+    },
+    "raw_data_hash": {
+      "type": "fingerprint"
+    },
+    "raw_data_size": {
+      "type": "long_t"
+    },
+    "received_time": {
+      "type": "timestamp_t"
+    },
+    "references": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "region": {
+      "type": "string_t"
+    },
+    "related_analytics": {
+      "is_array": true,
+      "type": "analytic"
+    },
+    "related_cves": {
+      "is_array": true,
+      "type": "cve"
+    },
+    "related_cwes": {
+      "is_array": true,
+      "type": "cwe"
+    },
+    "related_events": {
+      "is_array": true,
+      "type": "related_event"
+    },
+    "related_events_count": {
+      "type": "integer_t"
+    },
+    "related_vulnerabilities": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "remediation": {
+      "type": "remediation"
+    },
+    "reporter": {
+      "type": "reporter"
+    },
+    "requirements": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "resolved_time": {
+      "type": "timestamp_t"
+    },
+    "resource": {
+      "type": "resource_details"
+    },
+    "resources": {
+      "is_array": true,
+      "type": "resource_details"
+    },
+    "risk_details": {
+      "type": "string_t"
+    },
+    "risk_level": {
+      "type": "string_t"
+    },
+    "risk_level_id": {
+      "type": "integer_t"
+    },
+    "risk_score": {
+      "type": "integer_t"
+    },
+    "sequence": {
+      "type": "integer_t"
+    },
+    "severity": {
+      "type": "string_t"
+    },
+    "severity_id": {
+      "type": "integer_t"
+    },
+    "size": {
+      "type": "long_t"
+    },
+    "source": {
+      "type": "string_t"
+    },
+    "src_url": {
+      "type": "url_t"
+    },
+    "standards": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "start_time": {
+      "type": "timestamp_t"
+    },
+    "status": {
+      "type": "string_t"
+    },
+    "status_code": {
+      "type": "string_t"
+    },
+    "status_detail": {
+      "type": "string_t"
+    },
+    "status_details": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "status_id": {
+      "type": "integer_t"
+    },
+    "subnet": {
+      "type": "subnet_t"
+    },
+    "subnet_uid": {
+      "type": "string_t"
+    },
+    "tags": {
+      "is_array": true,
+      "type": "key_value_object"
+    },
+    "tenant_uid": {
+      "type": "string_t"
+    },
+    "time": {
+      "type": "timestamp_t"
+    },
+    "timezone_offset": {
+      "type": "integer_t"
+    },
+    "title": {
+      "type": "string_t"
+    },
+    "total_queued_duration": {
+      "type": "timespan"
+    },
+    "traits": {
+      "is_array": true,
+      "type": "trait"
+    },
+    "transformation_info_list": {
+      "is_array": true,
+      "type": "transformation_info"
+    },
+    "transmit_time": {
+      "type": "timestamp_t"
+    },
+    "type": {
+      "type": "string_t"
+    },
+    "type_id": {
+      "type": "integer_t"
+    },
+    "type_name": {
+      "type": "string_t"
+    },
+    "type_uid": {
+      "type": "long_t"
+    },
+    "types": {
+      "is_array": true,
+      "type": "string_t"
+    },
+    "udid": {
+      "type": "string_t"
+    },
+    "uid": {
+      "type": "string_t"
+    },
+    "uid_alt": {
+      "type": "string_t"
+    },
+    "uid_numeric": {
+      "type": "long_t"
+    },
+    "unmapped": {
+      "type": "object"
+    },
+    "untruncated_size": {
+      "type": "integer_t"
+    },
+    "url_string": {
+      "type": "url_t"
+    },
+    "vendor_attributes": {
+      "type": "vendor_attributes"
+    },
+    "vendor_name": {
+      "type": "string_t"
+    },
+    "version": {
+      "type": "string_t"
+    },
+    "vlan_uid": {
+      "type": "string_t"
+    },
+    "vpc_uid": {
+      "type": "string_t"
+    },
+    "vulnerabilities": {
+      "is_array": true,
+      "type": "vulnerability"
+    },
+    "zone": {
+      "type": "string_t"
+    }
+  },
   "events": {
     "base_event": {
       "attributes": {
@@ -326,6 +974,59 @@
       },
       "extends": "object",
       "name": "advisory"
+    },
+    "check": {
+      "attributes": {
+        "desc": {
+          "requirement": "optional"
+        },
+        "name": {
+          "requirement": "recommended"
+        },
+        "resource": {
+          "requirement": "optional"
+        },
+        "severity": {
+          "requirement": "optional"
+        },
+        "severity_id": {
+          "enum": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            99
+          ],
+          "requirement": "optional"
+        },
+        "standards": {
+          "requirement": "recommended"
+        },
+        "status": {
+          "requirement": "recommended"
+        },
+        "status_id": {
+          "enum": [
+            0,
+            1,
+            2,
+            3,
+            99
+          ],
+          "requirement": "recommended"
+        },
+        "uid": {
+          "requirement": "recommended"
+        },
+        "version": {
+          "requirement": "optional"
+        }
+      },
+      "extends": "object",
+      "name": "check"
     },
     "compliance": {
       "attributes": {
@@ -1013,5 +1714,19 @@
     }
   },
   "ocsf_version": "1.10.0",
+  "types": {
+    "boolean_t": "boolean",
+    "hostname_t": "string",
+    "integer_t": "integer",
+    "ip_t": "string",
+    "long_t": "integer",
+    "mac_t": "string",
+    "object": "object",
+    "string_t": "string",
+    "subnet_t": "string",
+    "timestamp_t": "integer",
+    "url_t": "string",
+    "uuid_t": "string"
+  },
   "upstream_source": "https://github.com/ocsf/ocsf-schema/tree/v1.10.0"
 }

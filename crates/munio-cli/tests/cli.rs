@@ -694,7 +694,12 @@ fn fifo_input_is_rejected_without_blocking() -> Result<(), Box<dyn std::error::E
 
 #[test]
 fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
-    let v02_compliance = r#"{"schema_version":"0.2","record_id":"rec-cli-1","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"d"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"pol-1","check":{"check_id":"c1","pack_id":"p1","pack_version":"1.0"},"mappings":[],"result":{"status":"pass","status_id":1}}"#;
+    let dig1 = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dig2 = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    let v02_compliance = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-cli-1","tenant_id":"tenant-1","authority":{{"source":"self","executed_via":"self-local","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}},"subject":{{"kind":"asset","id":"asset-1"}},"profile":"compliance-assessment","observation":{{"method":"local","collected_at":"2026-12-01T00:00:00Z"}},"policy_revision_digest":"{dig2}","check":{{"check_id":"c1","pack_id":"p1","pack_version":"1.0"}},"mappings":[],"result":{{"status":"pass","status_id":1}}}}"#
+    );
     let (code, out, err) = invoke(
         &["self", "evidence", "verify", "--ocsf", "-"],
         v02_compliance.as_bytes(),
@@ -708,9 +713,13 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     assert!(out.contains("\"profile\":\"compliance-assessment\""));
     assert!(out.contains("\"ocsf_version\":\"1.10.0\""));
     assert!(out.contains("\"class_uid\":2003"));
+    assert!(out.contains("\"unmapped_preserved_fields\":["));
+    assert!(out.contains("\"munio_verification_state\":\"unverified_schema_only\""));
 
     // Non-device inventory emits consistent null ocsf_class_uid both top-level and under --ocsf.
-    let v02_inv_service = r#"{"schema_version":"0.2","record_id":"rec-cli-svc","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"d"},"subject":{"kind":"service","id":"svc-1"},"profile":"inventory-observation","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"inventory_schema_version":"0.2","snapshot_digest":"snap-1","result":{"status":"collected"}}"#;
+    let v02_inv_service = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-cli-svc","tenant_id":"tenant-1","authority":{{"source":"self","executed_via":"self-local","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}},"subject":{{"kind":"service","id":"svc-1"}},"profile":"inventory-observation","observation":{{"method":"local","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{dig2}","result":{{"status":"collected"}}}}"#
+    );
     let (code, out, err) = invoke(
         &["self", "evidence", "verify", "--ocsf", "-"],
         v02_inv_service.as_bytes(),
@@ -721,7 +730,9 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     assert!(out.contains("\"class_uid\":null"));
     assert!(out.contains("\"native_only_reason\""));
 
-    let v02_exec = r#"{"schema_version":"0.2","record_id":"rec-cli-2","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"d"},"subject":{"kind":"asset","id":"asset-1"},"profile":"execution-receipt","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"plan_digest":"plan-1","step_id":"s-1","recovery_class":"tested_reversal","outcome":"succeeded","result":{"status":"succeeded"}}"#;
+    let v02_exec = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-cli-2","tenant_id":"tenant-1","authority":{{"source":"self","executed_via":"self-local","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}},"subject":{{"kind":"asset","id":"asset-1"}},"profile":"execution-receipt","observation":{{"method":"local","collected_at":"2026-12-01T00:00:00Z"}},"plan_digest":"{dig2}","step_id":"s-1","recovery_class":"tested_reversal","outcome":"succeeded","result":{{"status":"succeeded"}}}}"#
+    );
     let (code, out, err) = invoke(
         &["self", "evidence", "verify", "--ocsf", "--", "-"],
         v02_exec.as_bytes(),
@@ -731,7 +742,9 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     assert!(out.contains("\"ocsf_class_uid\":null"));
     assert!(out.contains("\"native_only_reason\""));
 
-    let legacy_01 = r#"{"tenant_id":"t1","asset":{"asset_id":"a1","aliases":[]},"policy_revision_digest":"p1","check":{"check_id":"c1","pack_id":"pk","pack_version":"0.1"},"mappings":[],"observation":{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"},"result":{"ocsf_class_uid":2003,"status_id":1},"signature":{"signer":"s","algorithm":"a","digest":"d"}}"#;
+    let legacy_01 = format!(
+        r#"{{"tenant_id":"t1","asset":{{"asset_id":"a1","aliases":[]}},"policy_revision_digest":"{dig2}","check":{{"check_id":"c1","pack_id":"pk","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}}}}"#
+    );
     let (code, out, err) = invoke(
         &["self", "evidence", "verify", "-"],
         legacy_01.as_bytes(),
@@ -749,6 +762,36 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     );
     assert_eq!(code, MunioExitCode::ValidationError);
     assert!(err.contains("unsupported_version"), "stderr: {err}");
+
+    // Evidence input diagnostics accurately label evidence files/stdin (never "plan").
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "/nonexistent/munio-ev.json"],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound);
+    assert!(err.contains("evidence file not found"), "stderr: {err}");
+    assert!(!err.contains("plan file"), "stderr: {err}");
+
+    let tmp_dir = std::env::var_os("MUNIO_TEST_TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir_arg = tmp_dir.to_string_lossy().into_owned();
+    let (code, _out, err) = invoke(&["self", "evidence", "verify", &dir_arg], b"", &[]);
+    assert_eq!(code, MunioExitCode::ValidationError);
+    assert!(err.contains("evidence input"), "stderr: {err}");
+    assert!(err.contains("regular file"), "stderr: {err}");
+    assert!(!err.contains("plan input"), "stderr: {err}");
+
+    let oversize_len = usize::try_from(MAX_PLAN_INPUT_BYTES + 1).unwrap_or(16 * 1024 * 1024 + 1);
+    let oversize = vec![b' '; oversize_len];
+    let (code, _out, err) = invoke(&["self", "evidence", "verify", "-"], &oversize, &[]);
+    assert_eq!(code, MunioExitCode::ValidationError);
+    assert!(
+        err.contains("evidence input from stdin exceeds maximum size"),
+        "stderr: {err}"
+    );
+    assert!(!err.contains("plan input"), "stderr: {err}");
 
     let (code, _out, _err) = invoke(&["self", "evidence"], b"", &[]);
     assert_eq!(code, MunioExitCode::UsageError);
