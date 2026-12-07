@@ -2928,21 +2928,21 @@ fn run_git_command_bounded_with_timeout(
 
     let shared_child = Mutex::new(child);
     let child_ref = &shared_child;
-    let done = (Mutex::new(false), Condvar::new());
-    let done_ref = &done;
+    let running = (Mutex::new(true), Condvar::new());
+    let running_ref = &running;
     let timed_out = AtomicBool::new(false);
     let timed_out_ref = &timed_out;
 
     let (stdout_res, stderr_res) = std::thread::scope(|scope| {
         let watchdog = scope.spawn(move || {
-            let (lock, cvar) = done_ref;
+            let (lock, cvar) = running_ref;
             let guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (guard, _) = cvar
-                .wait_timeout_while(guard, timeout, |finished| !*finished)
+                .wait_timeout_while(guard, timeout, |still_running| *still_running)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !*guard {
+            if *guard {
                 timed_out_ref.store(true, Ordering::SeqCst);
                 kill_child_shared(child_ref);
             }
@@ -2966,11 +2966,11 @@ fn run_git_command_bounded_with_timeout(
             }
         };
         {
-            let (lock, cvar) = done_ref;
+            let (lock, cvar) = running_ref;
             let mut guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = true;
+            *guard = false;
             cvar.notify_all();
         }
         let _ = watchdog.join();
@@ -7515,6 +7515,10 @@ diff --git a/README.md b/README.md
             strip_markdown_formatting("xx[abcdef](u)b"),
             ("xxabcdefb".to_owned(), true)
         );
+        assert!(contains_domain_suffix(
+            "xexample.org and sub.example.org",
+            "example.org"
+        ));
         assert_eq!(
             strip_markdown_formatting("a`b*c~d"),
             ("abcd".to_owned(), true)
