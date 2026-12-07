@@ -1811,82 +1811,6 @@ fn evidence_check_activated_gatekeeper_loads_registry_and_enforces_exclusions() 
 
     // Build a hermetic `.git` fixture (zero `git init`, zero `chmod`) with a real commit object
     // so activated enforcement collects commit identities and exercises alias + registry checks.
-    fn sha1_raw(data: &[u8]) -> [u8; 20] {
-        let mut h: [u32; 5] = [
-            0x6745_2301,
-            0xEFCD_AB89,
-            0x98BA_DCFE,
-            0x1032_5476,
-            0xC3D2_E1F0,
-        ];
-        let bit_len = (data.len() as u64) * 8;
-        let mut msg = data.to_vec();
-        msg.push(0x80);
-        while (msg.len() % 64) != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.as_chunks::<64>().0 {
-            let mut w = [0u32; 80];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([
-                    chunk[i * 4],
-                    chunk[i * 4 + 1],
-                    chunk[i * 4 + 2],
-                    chunk[i * 4 + 3],
-                ]);
-            }
-            for i in 16..80 {
-                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e] = h;
-            for (i, &wi) in w.iter().enumerate() {
-                let (f, k) = match i {
-                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                    _ => (b ^ c ^ d, 0xCA62_C1D6),
-                };
-                let temp = a
-                    .rotate_left(5)
-                    .wrapping_add(f)
-                    .wrapping_add(e)
-                    .wrapping_add(k)
-                    .wrapping_add(wi);
-                e = d;
-                d = c;
-                c = b.rotate_left(30);
-                b = a;
-                a = temp;
-            }
-            h[0] = h[0].wrapping_add(a);
-            h[1] = h[1].wrapping_add(b);
-            h[2] = h[2].wrapping_add(c);
-            h[3] = h[3].wrapping_add(d);
-            h[4] = h[4].wrapping_add(e);
-        }
-        let mut out = [0u8; 20];
-        for (idx, word) in h.iter().enumerate() {
-            out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-    fn zlib_stored(raw: &[u8]) -> Result<Vec<u8>, String> {
-        let len = u16::try_from(raw.len()).map_err(|_| "git-object-too-large".to_owned())?;
-        let mut out = Vec::with_capacity(2 + 5 + raw.len() + 4);
-        out.extend_from_slice(&[0x78, 0x01, 0x01]);
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(raw);
-        let mut s1: u32 = 1;
-        let mut s2: u32 = 0;
-        for &b in raw {
-            s1 = (s1 + u32::from(b)) % 65_521;
-            s2 = (s2 + s1) % 65_521;
-        }
-        out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
-        Ok(out)
-    }
     let git_dir = tmp.join(".git");
     fs::create_dir_all(git_dir.join("objects")).map_err(|e| e.to_string())?;
     fs::create_dir_all(git_dir.join("refs/heads")).map_err(|e| e.to_string())?;
@@ -2425,7 +2349,7 @@ fn governance_cases_ruleset_invariant_fixture_matches_expected_outcomes() -> Res
         .find("\"ruleset_invariant_cases\"")
         .ok_or_else(|| "missing ruleset_invariant_cases section".to_owned())?;
     let cases = split_case_objects(&fixture_raw[section_idx..])?;
-    assert_eq!(cases.len(), 4, "expected 4 ruleset invariant fixture cases");
+    assert_eq!(cases.len(), 8, "expected 8 ruleset invariant fixture cases");
 
     let root = repo_root()?;
     let expected_path = root.join(".github/rulesets/branches.json");
@@ -2461,6 +2385,22 @@ fn governance_cases_ruleset_invariant_fixture_matches_expected_outcomes() -> Res
             "missing_integration_id" => base_ruleset.replace(
                 "\"context\": \"Pull Request Neutrality\",\n            \"integration_id\": 15368",
                 "\"context\": \"Pull Request Neutrality\"",
+            ),
+            "missing_deletion_rule" => base_ruleset.replace(
+                "    { \"type\": \"deletion\" },\n",
+                "",
+            ),
+            "missing_non_fast_forward_rule" => base_ruleset.replace(
+                "    { \"type\": \"non_fast_forward\" },\n",
+                "",
+            ),
+            "duplicate_deletion_rule" => base_ruleset.replace(
+                r#"{ "type": "deletion" },"#,
+                r#"{ "type": "deletion" }, { "type": "deletion" },"#,
+            ),
+            "unsupported_rule_type" => base_ruleset.replace(
+                r#"{ "type": "deletion" },"#,
+                r#"{ "type": "deletion" }, { "type": "creation" },"#,
             ),
             other => return Err(format!("unknown ruleset fixture mutation: {other}")),
         };
@@ -2712,5 +2652,259 @@ fn policy_check_rejects_missing_ci_admission_check_in_ruleset() -> Result<(), St
         }
     }
     let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn policy_check_rejects_missing_deletion_and_non_fast_forward_rules() -> Result<(), String> {
+    for (label, needle, expected_reason) in [
+        (
+            "missing-deletion",
+            "    { \"type\": \"deletion\" },\n",
+            "ruleset-missing-deletion-protection",
+        ),
+        (
+            "missing-nff",
+            "    { \"type\": \"non_fast_forward\" },\n",
+            "ruleset-missing-non-fast-forward-protection",
+        ),
+    ] {
+        let tmp = make_temp_seed(label)?;
+        let ruleset_path = tmp.join(".github/rulesets/branches.json");
+        let orig = fs::read_to_string(&ruleset_path).map_err(|e| e.to_string())?;
+        let mutated = orig.replace(needle, "");
+        assert_ne!(orig, mutated, "ruleset must contain {label} target line");
+        fs::write(&ruleset_path, mutated).map_err(|e| e.to_string())?;
+
+        let tmp_str = tmp
+            .to_str()
+            .ok_or_else(|| "non-utf8 temp repo path".to_owned())?;
+        match xtask::run(["policy-check", "--root", tmp_str]) {
+            Err(err) => assert_eq!(err.reason(), expected_reason),
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(format!("expected policy-check rejection for {label}"));
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    Ok(())
+}
+
+fn sha1_raw(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (idx, word) in h.iter().enumerate() {
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn zlib_stored(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let len = u16::try_from(raw.len()).map_err(|_| "git-object-too-large".to_owned())?;
+    let mut out = Vec::with_capacity(2 + 5 + raw.len() + 4);
+    out.extend_from_slice(&[0x78, 0x01, 0x01]);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(raw);
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in raw {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    Ok(out)
+}
+
+#[test]
+fn evidence_check_accepts_registered_contributor_and_rejects_unregistered_automation_contributor()
+-> Result<(), String> {
+    let tmp = make_temp_seed("contributor-registration")?;
+    let _guard = TempDirGuard(tmp.clone());
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| "non-utf8 temp repo path".to_owned())?;
+
+    // Minimal pure-filesystem git object store (horizon-guard safe, zero `git init`).
+    let git_dir = tmp.join(".git");
+    let objects_dir = git_dir.join("objects");
+    fs::create_dir_all(&objects_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(git_dir.join("refs/heads")).map_err(|e| e.to_string())?;
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").map_err(|e| e.to_string())?;
+    fs::write(
+        git_dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let write_obj = |kind: &str, body: &[u8]| -> Result<String, String> {
+        let mut raw = format!("{kind} {}\0", body.len()).into_bytes();
+        raw.extend_from_slice(body);
+        let digest = sha1_raw(&raw);
+        let mut oid = String::with_capacity(40);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut oid, "{b:02x}");
+        }
+        let dir = objects_dir.join(&oid[..2]);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::write(dir.join(&oid[2..]), zlib_stored(&raw)?).map_err(|e| e.to_string())?;
+        Ok(oid)
+    };
+
+    let empty_tree = write_obj("tree", b"")?;
+    let root_commit = write_obj(
+        "commit",
+        format!(
+            "tree {empty_tree}\nauthor Munio Contributor <munio-contributor@anattix.com> 1796083200 +0000\ncommitter Munio Contributor <munio-contributor@anattix.com> 1796083200 +0000\n\nchore: init\n"
+        )
+        .as_bytes(),
+    )?;
+    let registered_commit = write_obj(
+        "commit",
+        format!(
+            "tree {empty_tree}\nparent {root_commit}\nauthor Munio Contributor <munio-contributor@anattix.com> 1796083201 +0000\ncommitter Munio Contributor <munio-contributor@anattix.com> 1796083201 +0000\n\nchore: registered contributor\n\nSigned-off-by: Munio Contributor <munio-contributor@anattix.com>\n"
+        )
+        .as_bytes(),
+    )?;
+    let unregistered_commit = write_obj(
+        "commit",
+        format!(
+            "tree {empty_tree}\nparent {root_commit}\nauthor Rogue Bot <rogue-bot@example.invalid> 1796083202 +0000\ncommitter Rogue Bot <rogue-bot@example.invalid> 1796083202 +0000\n\nchore: unregistered bot\n\nSigned-off-by: Rogue Bot <rogue-bot@example.invalid>\n"
+        )
+        .as_bytes(),
+    )?;
+    fs::write(
+        git_dir.join("refs/heads/main"),
+        format!("{registered_commit}\n"),
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Enable gatekeeper activation in the temp seed and add registered reviewers while preserving
+    // the real `[contributors].non_reviewers` from `governance/identities.toml`.
+    let gk_path = tmp.join("governance/gatekeeper.toml");
+    let orig_gk = fs::read_to_string(&gk_path).map_err(|e| e.to_string())?;
+    let active_gk = orig_gk.replace("activation_enabled = false", "activation_enabled = true");
+    fs::write(&gk_path, active_gk).map_err(|e| e.to_string())?;
+
+    let id_path = tmp.join("governance/identities.toml");
+    let orig_id = fs::read_to_string(&id_path).map_err(|e| e.to_string())?;
+    let with_reviewers = orig_id
+        .replace(
+            "[reviewers]\nregistered = []\n\n[reviewers.aliases]",
+            "[reviewers]\nregistered = [\"rev_01\", \"rev_02\"]\n\n[reviewers.aliases]\nrev_01 = [\"alice@example.org\"]\nrev_02 = [\"bob@example.org\"]",
+        )
+        .replace(
+            "[security_authorizers]\nregistered = []\n\n[security_authorizers.aliases]",
+            "[security_authorizers]\nregistered = [\"sec_01\"]\n\n[security_authorizers.aliases]\nsec_01 = [\"sec@example.org\"]",
+        );
+    fs::write(&id_path, with_reviewers).map_err(|e| e.to_string())?;
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1_700_000_500, |d| d.as_secs());
+    let issued_at = now_unix.saturating_sub(60);
+    let expires_at = now_unix.saturating_add(600);
+    let sig = "sig:v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dig1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let dig2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let make_payload = |sha: &str| {
+        format!(
+            r#"{{"authority":"munio-gatekeeper","verdict":"PASS","review_mode":"standard","reviews":[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{dig1}"}},{{"reviewer_id":"rev_02","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{dig2}"}}],"commit_sha":"{sha}","issued_at_unix":{issued_at},"expires_at_unix":{expires_at},"signature":"{sig}"}}"#
+        )
+    };
+
+    // Registered automation contributor (`Munio Contributor <munio-contributor@anattix.com>`) passes
+    // identity validation and reaches the unprovisioned signature verifier gate.
+    let reg_payload = make_payload(&registered_commit);
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--base-commit",
+        &root_commit,
+        "--expected-commit",
+        &registered_commit,
+        "--payload",
+        &reg_payload,
+    ]) {
+        Err(err) => assert_eq!(
+            err.reason(),
+            "blocked: cryptographic-signature-verifier-unprovisioned"
+        ),
+        Ok(()) => return Err("expected fail-closed verifier block".to_owned()),
+    }
+
+    // Unregistered automation contributor fails closed with `unmapped-contributor-identity`.
+    let unreg_payload = make_payload(&unregistered_commit);
+    match xtask::run([
+        "evidence-check",
+        "--root",
+        tmp_str,
+        "--base-commit",
+        &root_commit,
+        "--expected-commit",
+        &unregistered_commit,
+        "--payload",
+        &unreg_payload,
+    ]) {
+        Err(err) => assert_eq!(err.reason(), "unmapped-contributor-identity"),
+        Ok(()) => {
+            return Err("expected unmapped-contributor-identity for unregistered bot".to_owned());
+        }
+    }
     Ok(())
 }

@@ -59,4 +59,4 @@ registered = []
 [security_authorizers.aliases]
 
 [contributors]
-non_reviewers = []
+non_reviewers = ["Munio Contributor", "munio-contributor@anattix.com"]

@@ -152,6 +152,30 @@
       "mutation": "missing_integration_id",
       "expected_exit": 1,
       "expected_reason": "ruleset-integration-id-mismatch"
+    },
+    {
+      "id": "ruleset-missing-deletion-protection",
+      "mutation": "missing_deletion_rule",
+      "expected_exit": 1,
+      "expected_reason": "ruleset-missing-deletion-protection"
+    },
+    {
+      "id": "ruleset-missing-non-fast-forward-protection",
+      "mutation": "missing_non_fast_forward_rule",
+      "expected_exit": 1,
+      "expected_reason": "ruleset-missing-non-fast-forward-protection"
+    },
+    {
+      "id": "ruleset-duplicate-deletion-rule",
+      "mutation": "duplicate_deletion_rule",
+      "expected_exit": 1,
+      "expected_reason": "duplicate-ruleset-rule-type"
+    },
+    {
+      "id": "ruleset-unsupported-rule-type",
+      "mutation": "unsupported_rule_type",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-ruleset-rule-type"
     }
   ],
   "hygiene_regression_cases": [

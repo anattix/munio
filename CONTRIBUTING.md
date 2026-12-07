@@ -50,6 +50,16 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
      until cryptographic signature verification is provisioned and gatekeeper activation criteria
      (signed attestation verification, live ruleset drift check, and external controller deployment)
      are satisfied.
+8. **Governance Exception Expiry & Renewal:**
+   - Every accepted risk exception in `governance/exceptions.toml` must declare an explicit
+     `review_by` UTC date (`YYYY-MM-DD`), registered owner role, affected scope paths, risk
+     statement, and non-empty compensating controls.
+   - `cargo xtask policy-check` intentionally fails closed on both pull request and `main` push
+     CI runs once any non-closed exception passes its `review_by` date so accepted risks cannot
+     silently become indefinite.
+   - Before `review_by`, the `lead` principal must either resolve the underlying risk and update
+     the exception to `status = "closed"`, or open a dedicated risk-review pull request renewing
+     `review_by` (for example, on a quarterly 90-day cadence) with updated compensating controls.
 
 ## Review & Publication Flow
 

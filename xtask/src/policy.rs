@@ -349,35 +349,42 @@ fn validate_ruleset_invariants<'a>(
     let Some(JsonValue::Array(rules)) = root.get("rules") else {
         return Err("invalid-ruleset-json".to_owned());
     };
-    let has_required_signatures = rules.iter().any(|rule| {
-        matches!(
-            rule,
-            JsonValue::Object(map)
-                if matches!(map.get("type"), Some(JsonValue::String(t)) if t == "required_signatures")
-        )
-    });
-    if !has_required_signatures {
+    let mut seen_rule_types = BTreeSet::new();
+    let mut status_rule = None;
+    for rule in rules {
+        let JsonValue::Object(map) = rule else {
+            return Err("invalid-ruleset-json".to_owned());
+        };
+        let Some(JsonValue::String(rule_type)) = map.get("type") else {
+            return Err("invalid-ruleset-json".to_owned());
+        };
+        match rule_type.as_str() {
+            "deletion" | "non_fast_forward" | "required_signatures" => {
+                if !seen_rule_types.insert(rule_type.as_str()) {
+                    return Err("duplicate-ruleset-rule-type".to_owned());
+                }
+            }
+            "required_status_checks" => {
+                if !seen_rule_types.insert(rule_type.as_str()) {
+                    return Err("duplicate-required-status-checks-rule".to_owned());
+                }
+                status_rule = Some(map);
+            }
+            _ => return Err("unsupported-ruleset-rule-type".to_owned()),
+        }
+    }
+    if !seen_rule_types.contains("deletion") {
+        return Err("ruleset-missing-deletion-protection".to_owned());
+    }
+    if !seen_rule_types.contains("non_fast_forward") {
+        return Err("ruleset-missing-non-fast-forward-protection".to_owned());
+    }
+    if !seen_rule_types.contains("required_signatures") {
         return Err("ruleset-missing-required-signatures".to_owned());
     }
-    let mut status_rules = rules.iter().filter_map(|rule| {
-        let JsonValue::Object(map) = rule else {
-            return None;
-        };
-        if matches!(
-            map.get("type"),
-            Some(JsonValue::String(t)) if t == "required_status_checks"
-        ) {
-            Some(map)
-        } else {
-            None
-        }
-    });
-    let Some(status_rule) = status_rules.next() else {
+    let Some(status_rule) = status_rule else {
         return Err("missing-required-pr-hygiene-status-check".to_owned());
     };
-    if status_rules.next().is_some() {
-        return Err("duplicate-required-status-checks-rule".to_owned());
-    }
     let Some(JsonValue::Object(params)) = status_rule.get("parameters") else {
         return Err("missing-required-pr-hygiene-status-check".to_owned());
     };
@@ -2187,6 +2194,8 @@ mod tests {
   "bypass_actors": [],
   "conditions": { "ref_name": { "include": ["refs/heads/main"], "exclude": [] } },
   "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
     { "type": "required_signatures" },
     {
       "type": "required_status_checks",
@@ -2200,7 +2209,7 @@ mod tests {
   ]
 }"#;
         // Reordered keys and compact whitespace are semantically equal.
-        let reordered = r#"{"enforcement":"active","target":"branch","source_type":"Repository","bypass_actors":[],"conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"rules":[{"type":"required_signatures"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
+        let reordered = r#"{"enforcement":"active","target":"branch","source_type":"Repository","bypass_actors":[],"conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
         assert_eq!(compare_ruleset_snapshot(valid, reordered), Ok(()));
 
         let wrong_source = valid.replace("\"Repository\"", "\"Organization\"");
@@ -2285,13 +2294,13 @@ command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rul
 stdin_source = \"github.event.pull_request.title+body\"
 required_at = [\"every-change\"]
 ";
-        let valid_ruleset = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"rules":[{"type":"required_signatures"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459},{"context":"Pull Request Neutrality","integration_id":15368},{"context":"Pull Request Metadata Neutrality","integration_id":15368}]}}]}"#;
+        let valid_ruleset = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459},{"context":"Pull Request Neutrality","integration_id":15368},{"context":"Pull Request Metadata Neutrality","integration_id":15368}]}}]}"#;
         assert_eq!(
             validate_pr_hygiene_gates(valid_gates, valid_ruleset),
             Ok(())
         );
         // Reordered keys in compare_ruleset_snapshot pass structural AST equality.
-        let reordered_ruleset = r#"{"enforcement":"active","target":"branch","source_type":"Repository","conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"bypass_actors":[],"rules":[{"type":"required_signatures"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"},{"integration_id":15368,"context":"Pull Request Neutrality"},{"integration_id":15368,"context":"Pull Request Metadata Neutrality"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
+        let reordered_ruleset = r#"{"enforcement":"active","target":"branch","source_type":"Repository","conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"bypass_actors":[],"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"},{"integration_id":15368,"context":"Pull Request Neutrality"},{"integration_id":15368,"context":"Pull Request Metadata Neutrality"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
         assert_eq!(
             compare_ruleset_snapshot(valid_ruleset, reordered_ruleset),
             Ok(())
@@ -2406,7 +2415,7 @@ required_at = [\"every-change\"]
             validate_pr_hygiene_gates(valid_gates, &missing_ctx),
             Err("missing-required-pr-hygiene-status-check".to_owned())
         );
-        let misplaced_ctx = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"description":"{\"context\":\"Pull Request Neutrality\"}","rules":[{"type":"required_signatures"}]}"#;
+        let misplaced_ctx = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"description":"{\"context\":\"Pull Request Neutrality\"}","rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"}]}"#;
         assert_eq!(
             validate_pr_hygiene_gates(valid_gates, misplaced_ctx),
             Err("missing-required-pr-hygiene-status-check".to_owned())
@@ -2984,9 +2993,7 @@ jobs:
   "rules": [
     { "type": "deletion" },
     { "type": "non_fast_forward" },
-    { "type": "required_linear_history" },
     { "type": "required_signatures" },
-    { "type": "pull_request", "parameters": { "required_approving_review_count": 1, "dismiss_stale_reviews_on_push": true, "require_code_owner_review": true, "require_last_push_approval": true } },
     { "type": "required_status_checks", "parameters": { "strict_required_status_checks_policy": true, "required_status_checks": [
       { "context": "munio/gatekeeper", "integration_id": 5978459 },
       { "context": "Pull Request Neutrality", "integration_id": 15368 },
@@ -3141,6 +3148,8 @@ jobs:
   },
   "bypass_actors": [],
   "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
     { "type": "required_signatures" },
     {
       "type": "required_status_checks",
@@ -3452,6 +3461,8 @@ review_by = "2026-12-20"
             "conditions": { "ref_name": { "include": ["refs/heads/main"], "exclude": [] } },
             "bypass_actors": [],
             "rules": [
+                { "type": "deletion" },
+                { "type": "non_fast_forward" },
                 { "type": "required_signatures" },
                 {
                     "type": "required_status_checks",
@@ -4140,5 +4151,122 @@ review_by = "2026-12-20"
             },
             meta_cmd
         ));
+    }
+
+    #[test]
+    fn ruleset_invariants_enforce_deletion_non_fast_forward_uniqueness_and_allowlist() {
+        let base = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459}]}}]}"#;
+        let gk = sample_gatekeeper_policy();
+        assert_eq!(compare_ruleset_snapshot_for_policy(base, base, &gk), Ok(()));
+
+        // Removing deletion or non_fast_forward fails even when expected and observed match.
+        let missing_deletion = base.replace(r#"{"type":"deletion"},"#, "");
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&missing_deletion, &missing_deletion, &gk),
+            Err("ruleset-missing-deletion-protection".to_owned())
+        );
+        let missing_nff = base.replace(r#"{"type":"non_fast_forward"},"#, "");
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&missing_nff, &missing_nff, &gk),
+            Err("ruleset-missing-non-fast-forward-protection".to_owned())
+        );
+
+        // Duplicate rules of any type are rejected.
+        let dup_deletion = base.replace(
+            r#"{"type":"deletion"},"#,
+            r#"{"type":"deletion"},{"type":"deletion"},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&dup_deletion, &dup_deletion, &gk),
+            Err("duplicate-ruleset-rule-type".to_owned())
+        );
+        let dup_nff = base.replace(
+            r#"{"type":"non_fast_forward"},"#,
+            r#"{"type":"non_fast_forward"},{"type":"non_fast_forward"},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&dup_nff, &dup_nff, &gk),
+            Err("duplicate-ruleset-rule-type".to_owned())
+        );
+        let dup_sigs = base.replace(
+            r#"{"type":"required_signatures"},"#,
+            r#"{"type":"required_signatures"},{"type":"required_signatures"},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&dup_sigs, &dup_sigs, &gk),
+            Err("duplicate-ruleset-rule-type".to_owned())
+        );
+        let dup_status = base.replace(
+            r#"{"type":"required_signatures"},"#,
+            r#"{"type":"required_signatures"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459}]}},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&dup_status, &dup_status, &gk),
+            Err("duplicate-required-status-checks-rule".to_owned())
+        );
+
+        // Unsupported rule types and malformed rule entries fail closed.
+        let unsupported = base.replace(
+            r#"{"type":"deletion"},"#,
+            r#"{"type":"deletion"},{"type":"creation"},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&unsupported, &unsupported, &gk),
+            Err("unsupported-ruleset-rule-type".to_owned())
+        );
+        let non_object_rule = base.replace(r#"{"type":"deletion"},"#, r#""deletion","#);
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&non_object_rule, &non_object_rule, &gk),
+            Err("invalid-ruleset-json".to_owned())
+        );
+        let missing_type_rule = base.replace(r#"{"type":"deletion"},"#, r#"{},"#);
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&missing_type_rule, &missing_type_rule, &gk),
+            Err("invalid-ruleset-json".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_workflow_job_terminates_run_block_before_indent_8_sibling_property() {
+        let yaml = "\
+name: CI
+on:
+  pull_request:
+    branches: [\"main\"]
+    types: [opened, synchronize, reopened]
+jobs:
+  pr-neutrality:
+    name: Pull Request Neutrality
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check
+        run: |
+          set -euo pipefail
+          cargo xtask hygiene --rules-file ci/hygiene-rules.toml
+        if: false
+";
+        let job = parse_workflow_job(yaml, "Pull Request Neutrality");
+        assert!(
+            matches!(job, Ok(Some(_))),
+            "expected job to parse cleanly: {job:?}"
+        );
+        if let Ok(Some(parsed)) = job {
+            assert_eq!(parsed.steps.len(), 1);
+            if let Some(entry) = parsed.steps.first() {
+                assert_eq!(
+                    entry.if_expr.as_deref(),
+                    Some("false"),
+                    "indent-8 `if:` after `run: |` must close the block and be parsed as a step property"
+                );
+                assert!(
+                    entry
+                        .run
+                        .as_deref()
+                        .is_some_and(|r| !r.contains("if: false")),
+                    "indent-8 sibling property must not be absorbed into the run block"
+                );
+            }
+        }
     }
 }

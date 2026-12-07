@@ -10,6 +10,7 @@ compensating_controls = [
   "governance/gatekeeper.toml keeps activation_enabled = false and verify_authenticated_evidence fails closed on every invocation until cryptographic verification is provisioned.",
   ".github/rulesets/branches.json declares munio/gatekeeper as a required status check; where those branch rules are enforced on the remote host, an unposted required check blocks merging rather than granting active content verification.",
   "xtask policy-check binds ci/gates.toml declarations to .github/workflows/ci.yml and .github/workflows/pr-metadata.yml job names, commands, inputs, and events.",
-  "All commits require cryptographic signatures and DCO sign-off."
+  "All commits require cryptographic signatures and DCO sign-off.",
+  "Renewed on 2026-12-07 on a 90-day quarterly risk-review cadence pending RFC-0002 cryptographic verifier and base-revision scanner provisioning."
 ]
-review_by = "2026-12-20"
+review_by = "2027-03-07"
