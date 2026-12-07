@@ -52,6 +52,9 @@ pub struct EnvelopeNoncePrefix([u8; 4]);
 
 impl EnvelopeNoncePrefix {
     /// Construct a nonce prefix from the 4-byte KDF output of a per-envelope key schedule.
+    ///
+    /// This constructor is a caller assertion and does not execute a KDF itself; the caller is
+    /// responsible for deriving unique per-envelope bytes from the hybrid KEM transcript schedule.
     #[must_use]
     pub const fn from_derived_key_schedule(bytes: [u8; 4]) -> Self {
         Self(bytes)

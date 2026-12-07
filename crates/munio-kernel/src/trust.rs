@@ -206,7 +206,11 @@ pub struct PendingAdvance {
     pub checkpoint_digest: Sha512Digest,
 }
 
-/// Verified acknowledgement record returned by the independent freshness anchor.
+/// Acknowledgement record asserted to have been returned by the independent freshness anchor.
+///
+/// `munio-kernel` is pure and cryptography-free: this record is a caller/adapter assertion
+/// constructed only after an upstream cryptographic verification boundary has validated the
+/// anchor's signature, freshness binding, and canonical payload framing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnchorAckRecord {
     /// Tenant identifier acknowledged by the anchor.
@@ -224,7 +228,8 @@ pub struct AnchorAckRecord {
 /// State of the anchor acknowledgement for a pending floor advance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnchorAckState {
-    /// Independent anchor returned a cryptographically verified acknowledgement record.
+    /// Caller/adapter assertion that the independent anchor returned a cryptographically
+    /// verified acknowledgement record.
     Verified(AnchorAckRecord),
     /// Anchor RPC outcome is uncertain (timeout or transport break after send).
     Uncertain,
@@ -237,8 +242,14 @@ pub enum AnchorAckState {
 pub enum AdvanceOutcome {
     /// Anchor acknowledgement matched every pending field; local compare-and-advance may commit.
     Committed,
-    /// Advance is not yet acknowledged by a matching anchor record; must not report success.
+    /// No anchor acknowledgement has been received yet; must not report success.
     Pending,
+    /// Verified anchor acknowledgement matched `(tenant_id, trust_root_id, role_id, sequence)`
+    /// with a conflicting `checkpoint_digest`; must not report success or retry blindly.
+    Conflict,
+    /// Verified anchor acknowledgement did not match `(tenant_id, trust_root_id, role_id, sequence)`;
+    /// must not report success.
+    Mismatch,
     /// Anchor acknowledgement state is uncertain; caller must retry idempotently.
     Unknown,
 }
@@ -255,26 +266,37 @@ impl AdvanceOutcome {
 ///
 /// Yields [`AdvanceOutcome::Committed`] if and only if `ack` is [`AnchorAckState::Verified`]
 /// and matches `pending` on `tenant_id`, `trust_root_id`, `role_id`, `sequence`, and
-/// `checkpoint_digest`.
+/// `checkpoint_digest`. A verified acknowledgement for the same coordinate with a different
+/// `checkpoint_digest` returns [`AdvanceOutcome::Conflict`]; a verified acknowledgement for a
+/// different `(tenant_id, trust_root_id, role_id, sequence)` coordinate returns
+/// [`AdvanceOutcome::Mismatch`].
 #[must_use]
 pub fn commit_advance(pending: &PendingAdvance, ack: &AnchorAckState) -> AdvanceOutcome {
     match ack {
         AnchorAckState::Verified(record) => {
-            let matches = record.tenant_id == pending.tenant_id
+            let same_coord = record.tenant_id == pending.tenant_id
                 && record.trust_root_id == pending.trust_root_id
                 && record.role_id == pending.role_id
-                && record.sequence == pending.sequence
-                && record.checkpoint_digest == pending.checkpoint_digest;
-            if matches {
+                && record.sequence == pending.sequence;
+            if !same_coord {
+                AdvanceOutcome::Mismatch
+            } else if record.checkpoint_digest == pending.checkpoint_digest {
                 AdvanceOutcome::Committed
             } else {
-                AdvanceOutcome::Pending
+                AdvanceOutcome::Conflict
             }
         }
         AnchorAckState::Uncertain => AdvanceOutcome::Unknown,
         AnchorAckState::Absent => AdvanceOutcome::Pending,
     }
 }
+
+/// Maximum admissible reconciled value for any floor vector component (`u64::MAX - 2`).
+///
+/// Leaving strictly positive headroom below `u64::MAX - 1` and the reserved `u64::MAX` sentinel
+/// guarantees that ordinary checked-successor advances (`max_trusted + 1 < u64::MAX`) remain
+/// possible after reconciliation without prematurely exhausting the epoch space.
+pub const MAX_RECONCILABLE_FLOOR: u64 = u64::MAX - 2;
 
 /// Four-component monotonic floor vector reconciled across restored state, anchor, and receipts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,11 +311,43 @@ pub struct FloorVector {
     pub recovery_generation: u64,
 }
 
+/// Tenant-bound restored floor vector asserted to have passed upstream verification.
+///
+/// `munio-kernel` does not execute cryptography itself: callers must set `verified` to `true`
+/// only after an upstream cryptographic verification boundary has validated the restored state's
+/// authenticity and tenant binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRestoredFloors {
+    /// Tenant identifier bound to the restored floor snapshot.
+    pub tenant_id: TenantId,
+    /// Caller/adapter assertion that the restored snapshot passed cryptographic verification.
+    pub verified: bool,
+    /// Restored monotonic floor vector.
+    pub floors: FloorVector,
+}
+
+/// Tenant-bound endpoint receipt asserted to have passed upstream cryptographic verification.
+///
+/// Callers must set `verified` to `true` only after verifying the endpoint receipt signature,
+/// tenant binding, and trust chain at the upstream verification boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedFloorReceipt {
+    /// Tenant identifier bound to the endpoint receipt.
+    pub tenant_id: TenantId,
+    /// Caller/adapter assertion that the endpoint receipt passed cryptographic verification.
+    pub verified: bool,
+    /// Monotonic floor vector observed in the receipt.
+    pub floors: FloorVector,
+}
+
 /// Freshness-anchor observation used during floor reconciliation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnchorRead {
-    /// Anchor returned a verified checkpoint; `nonce_matches` proves freshness.
+    /// Caller/adapter assertion that the anchor returned a cryptographically verified checkpoint;
+    /// `nonce_matches` asserts challenge-nonce freshness and `tenant_id` binds the tenant scope.
     FreshVerified {
+        /// Tenant identifier bound to the anchored checkpoint.
+        tenant_id: TenantId,
         /// Whether the challenge nonce matches the current reconciliation request.
         nonce_matches: bool,
         /// Anchored monotonic floor vector.
@@ -310,46 +364,82 @@ pub enum AnchorRead {
 pub enum ReconcileOutcome {
     /// Reconciled monotonic floor vector with a strictly higher recovery generation.
     Reconciled(FloorVector),
-    /// Anchor was missing, stale, unverifiable, or recovery generation is exhausted.
+    /// Anchor or input verification failed, tenant mismatch occurred, an input exceeded the
+    /// allowed advance relative to the fresh anchor, or a floor component lacks headroom below
+    /// [`MAX_RECONCILABLE_FLOOR`].
     RecoveryRequired,
 }
 
-/// Reconcile `restored` floors with `anchor` and endpoint `receipts`.
-///
-/// Returns [`ReconcileOutcome::RecoveryRequired`] whenever `anchor` is missing, stale
-/// (`nonce_matches == false`), or unverifiable, or when the maximum observed
-/// `recovery_generation` cannot be incremented strictly below `u64::MAX`.
-#[must_use]
-pub fn reconcile(
-    restored: &FloorVector,
-    anchor: &AnchorRead,
-    receipts: &[FloorVector],
-) -> ReconcileOutcome {
-    let AnchorRead::FreshVerified {
-        nonce_matches: true,
-        floors: anchor_floors,
-    } = *anchor
-    else {
+const fn vector_within_anchor_bound(
+    candidate: &FloorVector,
+    anchor: &FloorVector,
+    max_advance: u64,
+) -> bool {
+    candidate.trust_floor <= anchor.trust_floor.saturating_add(max_advance)
+        && candidate.revocation_epoch <= anchor.revocation_epoch.saturating_add(max_advance)
+        && candidate.profile_epoch <= anchor.profile_epoch.saturating_add(max_advance)
+        && candidate.recovery_generation <= anchor.recovery_generation.saturating_add(max_advance)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CheckedFloorInput {
+    same_tenant: bool,
+    verified: bool,
+    floors: FloorVector,
+}
+
+fn reconcile_iter<I>(
+    restored: CheckedFloorInput,
+    anchor: Option<(bool, bool, FloorVector)>,
+    receipts: I,
+    max_receipt_advance: u64,
+) -> ReconcileOutcome
+where
+    I: IntoIterator<Item = CheckedFloorInput>,
+{
+    let Some((true, true, anchor_floors)) = anchor else {
         return ReconcileOutcome::RecoveryRequired;
     };
 
-    let mut trust_floor = restored.trust_floor.max(anchor_floors.trust_floor);
+    if !restored.verified
+        || !restored.same_tenant
+        || !vector_within_anchor_bound(&restored.floors, &anchor_floors, max_receipt_advance)
+    {
+        return ReconcileOutcome::RecoveryRequired;
+    }
+
+    let mut trust_floor = restored.floors.trust_floor.max(anchor_floors.trust_floor);
     let mut revocation_epoch = restored
+        .floors
         .revocation_epoch
         .max(anchor_floors.revocation_epoch);
-    let mut profile_epoch = restored.profile_epoch.max(anchor_floors.profile_epoch);
+    let mut profile_epoch = restored
+        .floors
+        .profile_epoch
+        .max(anchor_floors.profile_epoch);
     let mut max_gen = restored
+        .floors
         .recovery_generation
         .max(anchor_floors.recovery_generation);
 
     for receipt in receipts {
-        trust_floor = trust_floor.max(receipt.trust_floor);
-        revocation_epoch = revocation_epoch.max(receipt.revocation_epoch);
-        profile_epoch = profile_epoch.max(receipt.profile_epoch);
-        max_gen = max_gen.max(receipt.recovery_generation);
+        if !receipt.verified
+            || !receipt.same_tenant
+            || !vector_within_anchor_bound(&receipt.floors, &anchor_floors, max_receipt_advance)
+        {
+            return ReconcileOutcome::RecoveryRequired;
+        }
+        trust_floor = trust_floor.max(receipt.floors.trust_floor);
+        revocation_epoch = revocation_epoch.max(receipt.floors.revocation_epoch);
+        profile_epoch = profile_epoch.max(receipt.floors.profile_epoch);
+        max_gen = max_gen.max(receipt.floors.recovery_generation);
     }
 
-    if max_gen >= u64::MAX - 1 {
+    if trust_floor > MAX_RECONCILABLE_FLOOR
+        || revocation_epoch > MAX_RECONCILABLE_FLOOR
+        || profile_epoch > MAX_RECONCILABLE_FLOOR
+        || max_gen >= MAX_RECONCILABLE_FLOOR
+    {
         return ReconcileOutcome::RecoveryRequired;
     }
 
@@ -361,13 +451,62 @@ pub fn reconcile(
     })
 }
 
+/// Reconcile tenant-bound, verified `restored` floors with `anchor` and endpoint `receipts`.
+///
+/// Returns [`ReconcileOutcome::RecoveryRequired`] whenever:
+/// - `anchor` is missing, stale (`nonce_matches == false`), unverifiable, or bound to a different
+///   tenant than `expected_tenant`;
+/// - `restored` or any entry in `receipts` has `verified == false` or a `tenant_id` different from
+///   `expected_tenant`;
+/// - any component of `restored.floors` or any receipt exceeds the corresponding component of the
+///   fresh anchor by more than `max_receipt_advance` (preventing an unbounded receipt or stale
+///   snapshot from jumping floors near `u64::MAX`);
+/// - any reconciled floor component exceeds [`MAX_RECONCILABLE_FLOOR`] (`u64::MAX - 2`), or the
+///   maximum observed `recovery_generation` cannot be incremented strictly to a value
+///   `<= MAX_RECONCILABLE_FLOOR`.
+#[must_use]
+pub fn reconcile(
+    expected_tenant: &TenantId,
+    restored: &VerifiedRestoredFloors,
+    anchor: &AnchorRead,
+    receipts: &[VerifiedFloorReceipt],
+    max_receipt_advance: u64,
+) -> ReconcileOutcome {
+    let anchor_view = match anchor {
+        AnchorRead::FreshVerified {
+            tenant_id,
+            nonce_matches,
+            floors,
+        } => Some((tenant_id == expected_tenant, *nonce_matches, *floors)),
+        AnchorRead::Missing | AnchorRead::Unverifiable => None,
+    };
+
+    reconcile_iter(
+        CheckedFloorInput {
+            same_tenant: restored.tenant_id == *expected_tenant,
+            verified: restored.verified,
+            floors: restored.floors,
+        },
+        anchor_view,
+        receipts.iter().map(|r| CheckedFloorInput {
+            same_tenant: r.tenant_id == *expected_tenant,
+            verified: r.verified,
+            floors: r.floors,
+        }),
+        max_receipt_advance,
+    )
+}
+
 /// Freshness-anchor observation used during restore admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreAnchorRead {
-    /// Freshly verified anchor epoch and anchored replay-chain completeness flag.
+    /// Caller/adapter assertion that the anchor returned a cryptographically verified fresh epoch,
+    /// anchored checkpoint digest, and anchored replay-chain completeness status.
     FreshVerified {
         /// Latest epoch acknowledged by the independent anchor.
         anchor_epoch: u64,
+        /// Canonical SHA-512 checkpoint digest committed by the anchor at `anchor_epoch`.
+        anchor_digest: Sha512Digest,
         /// Whether the anchored checkpoint chain from `backup_epoch` to `anchor_epoch` is complete.
         chain_complete: bool,
     },
@@ -379,11 +518,15 @@ pub enum RestoreAnchorRead {
     Unverifiable,
 }
 
-/// Epoch-fenced restore admission decision.
+/// Epoch-fenced, digest-bound restore admission decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreDecision {
-    /// Backup epoch equals the fresh anchor epoch and is at or ahead of local state; safe to admit.
+    /// Backup epoch equals the fresh anchor epoch, `local_epoch <= anchor_epoch`, and
+    /// `backup_digest` matches the anchored checkpoint digest; safe to admit.
     Admit,
+    /// Backup epoch equals the fresh anchor epoch and `local_epoch <= anchor_epoch`, but
+    /// `backup_digest` does not match the anchored checkpoint digest (same-epoch fork/equivocation).
+    DigestMismatch,
     /// Backup trails the fresh anchor epoch, local does not exceed the anchor, and the anchored
     /// replay chain is complete.
     ReplayRequired,
@@ -394,38 +537,46 @@ pub enum RestoreDecision {
     Refused,
 }
 
-/// Decide whether a backup at `backup_epoch` may be admitted as authoritative given
-/// `local_epoch` and `anchor_read`.
+/// Decide whether a backup at `(backup_epoch, backup_digest)` may be admitted as authoritative
+/// given `local_epoch` and `anchor_read`.
 ///
 /// Admission rules under a fresh verified anchor:
 /// - If `backup_epoch > anchor_epoch || local_epoch > anchor_epoch`, returns
-///   [`RestoreDecision::AheadOfAnchor`] unconditionally (even if `chain_complete == true`).
+///   [`RestoreDecision::AheadOfAnchor`] unconditionally (even if `chain_complete == true` or
+///   `backup_digest == anchor_digest`).
 /// - If `backup_epoch == anchor_epoch` (and hence `local_epoch <= anchor_epoch`), returns
-///   [`RestoreDecision::Admit`].
+///   [`RestoreDecision::Admit`] if and only if `backup_digest == anchor_digest`, otherwise
+///   [`RestoreDecision::DigestMismatch`].
 /// - If `backup_epoch < anchor_epoch` (and `local_epoch <= anchor_epoch`), returns
 ///   [`RestoreDecision::ReplayRequired`] when `chain_complete` is `true`, otherwise
 ///   [`RestoreDecision::Refused`].
 /// - If the freshness anchor is missing, stale, or unverifiable, returns
 ///   [`RestoreDecision::Refused`].
 #[must_use]
-pub const fn restore_admission(
+pub fn restore_admission(
     backup_epoch: u64,
+    backup_digest: &Sha512Digest,
     local_epoch: u64,
     anchor_read: &RestoreAnchorRead,
 ) -> RestoreDecision {
     let RestoreAnchorRead::FreshVerified {
         anchor_epoch,
+        anchor_digest,
         chain_complete,
-    } = *anchor_read
+    } = anchor_read
     else {
         return RestoreDecision::Refused;
     };
 
-    if backup_epoch > anchor_epoch || local_epoch > anchor_epoch {
+    if backup_epoch > *anchor_epoch || local_epoch > *anchor_epoch {
         RestoreDecision::AheadOfAnchor
-    } else if backup_epoch == anchor_epoch {
-        RestoreDecision::Admit
-    } else if chain_complete {
+    } else if backup_epoch == *anchor_epoch {
+        if backup_digest == anchor_digest {
+            RestoreDecision::Admit
+        } else {
+            RestoreDecision::DigestMismatch
+        }
+    } else if *chain_complete {
         RestoreDecision::ReplayRequired
     } else {
         RestoreDecision::Refused
@@ -526,16 +677,18 @@ mod kani_proofs {
         let outcome = commit_advance(&pending, &ack);
         match &ack {
             AnchorAckState::Verified(record) => {
-                let exact_match = record.tenant_id == pending.tenant_id
+                let same_coord = record.tenant_id == pending.tenant_id
                     && record.trust_root_id == pending.trust_root_id
                     && record.role_id == pending.role_id
-                    && record.sequence == pending.sequence
-                    && record.checkpoint_digest == pending.checkpoint_digest;
-                if exact_match {
+                    && record.sequence == pending.sequence;
+                if same_coord && record.checkpoint_digest == pending.checkpoint_digest {
                     assert_eq!(outcome, AdvanceOutcome::Committed);
                     assert!(outcome.is_success_response());
+                } else if same_coord {
+                    assert_eq!(outcome, AdvanceOutcome::Conflict);
+                    assert!(!outcome.is_success_response());
                 } else {
-                    assert_eq!(outcome, AdvanceOutcome::Pending);
+                    assert_eq!(outcome, AdvanceOutcome::Mismatch);
                     assert!(!outcome.is_success_response());
                 }
             }
@@ -548,77 +701,149 @@ mod kani_proofs {
                 assert!(!outcome.is_success_response());
             }
         }
+        // Independent post-condition: success response implies verified exact match.
+        if outcome.is_success_response() {
+            assert_eq!(outcome, AdvanceOutcome::Committed);
+            assert!(matches!(ack, AnchorAckState::Verified(_)));
+        }
     }
 
     #[kani::proof]
     #[kani::unwind(4)]
     #[kani::solver(cadical)]
     fn kani_floor_anchor_reconcile() {
-        let restored = FloorVector {
-            trust_floor: kani::any(),
-            revocation_epoch: kani::any(),
-            profile_epoch: kani::any(),
-            recovery_generation: kani::any(),
+        let restored = CheckedFloorInput {
+            same_tenant: kani::any(),
+            verified: kani::any(),
+            floors: FloorVector {
+                trust_floor: kani::any(),
+                revocation_epoch: kani::any(),
+                profile_epoch: kani::any(),
+                recovery_generation: kani::any(),
+            },
         };
+        let anchor_same_tenant: bool = kani::any();
+        let nonce_matches: bool = kani::any();
         let anchor_floors = FloorVector {
             trust_floor: kani::any(),
             revocation_epoch: kani::any(),
             profile_epoch: kani::any(),
             recovery_generation: kani::any(),
         };
-        let anchor_kind: u8 = kani::any();
-        let nonce_matches: bool = kani::any();
-        let anchor = match anchor_kind {
-            0 => AnchorRead::FreshVerified {
-                nonce_matches,
-                floors: anchor_floors,
+        let anchor_present: bool = kani::any();
+        let anchor = if anchor_present {
+            Some((anchor_same_tenant, nonce_matches, anchor_floors))
+        } else {
+            None
+        };
+        let r0 = CheckedFloorInput {
+            same_tenant: kani::any(),
+            verified: kani::any(),
+            floors: FloorVector {
+                trust_floor: kani::any(),
+                revocation_epoch: kani::any(),
+                profile_epoch: kani::any(),
+                recovery_generation: kani::any(),
             },
-            1 => AnchorRead::Missing,
-            _ => AnchorRead::Unverifiable,
         };
-        let r0 = FloorVector {
-            trust_floor: kani::any(),
-            revocation_epoch: kani::any(),
-            profile_epoch: kani::any(),
-            recovery_generation: kani::any(),
+        let r1 = CheckedFloorInput {
+            same_tenant: kani::any(),
+            verified: kani::any(),
+            floors: FloorVector {
+                trust_floor: kani::any(),
+                revocation_epoch: kani::any(),
+                profile_epoch: kani::any(),
+                recovery_generation: kani::any(),
+            },
         };
-        let receipts = [r0];
+        let receipts = [r0, r1];
         let count: usize = kani::any();
-        kani::assume(count <= 1);
-        let res = reconcile(&restored, &anchor, &receipts[..count]);
+        kani::assume(count <= 2);
+        let max_receipt_advance: u64 = kani::any();
+        let res = reconcile_iter(
+            restored,
+            anchor,
+            receipts[..count].iter().copied(),
+            max_receipt_advance,
+        );
 
-        if anchor_kind != 0 || !nonce_matches {
+        if !anchor_present
+            || !nonce_matches
+            || !anchor_same_tenant
+            || !restored.verified
+            || !restored.same_tenant
+        {
             assert_eq!(res, ReconcileOutcome::RecoveryRequired);
         } else if let ReconcileOutcome::Reconciled(out) = res {
-            assert!(out.trust_floor >= restored.trust_floor);
+            // Independent safety invariants on every reconciled output.
+            assert!(out.trust_floor <= MAX_RECONCILABLE_FLOOR);
+            assert!(out.revocation_epoch <= MAX_RECONCILABLE_FLOOR);
+            assert!(out.profile_epoch <= MAX_RECONCILABLE_FLOOR);
+            assert!(out.recovery_generation <= MAX_RECONCILABLE_FLOOR);
+            assert!(out.trust_floor >= restored.floors.trust_floor);
             assert!(out.trust_floor >= anchor_floors.trust_floor);
-            assert!(out.revocation_epoch >= restored.revocation_epoch);
+            assert!(out.revocation_epoch >= restored.floors.revocation_epoch);
             assert!(out.revocation_epoch >= anchor_floors.revocation_epoch);
-            assert!(out.profile_epoch >= restored.profile_epoch);
+            assert!(out.profile_epoch >= restored.floors.profile_epoch);
             assert!(out.profile_epoch >= anchor_floors.profile_epoch);
-            assert!(out.recovery_generation > restored.recovery_generation);
+            assert!(out.recovery_generation > restored.floors.recovery_generation);
             assert!(out.recovery_generation > anchor_floors.recovery_generation);
-            if count == 1 {
-                assert!(out.trust_floor >= r0.trust_floor);
-                assert!(out.revocation_epoch >= r0.revocation_epoch);
-                assert!(out.profile_epoch >= r0.profile_epoch);
-                assert!(out.recovery_generation > r0.recovery_generation);
+            assert!(
+                out.trust_floor
+                    <= anchor_floors
+                        .trust_floor
+                        .saturating_add(max_receipt_advance)
+            );
+            assert!(
+                out.revocation_epoch
+                    <= anchor_floors
+                        .revocation_epoch
+                        .saturating_add(max_receipt_advance)
+            );
+            assert!(
+                out.profile_epoch
+                    <= anchor_floors
+                        .profile_epoch
+                        .saturating_add(max_receipt_advance)
+            );
+            assert!(
+                out.recovery_generation - 1
+                    <= anchor_floors
+                        .recovery_generation
+                        .saturating_add(max_receipt_advance)
+            );
+            if count >= 1 {
+                assert!(r0.verified && r0.same_tenant);
+                assert!(out.trust_floor >= r0.floors.trust_floor);
+                assert!(out.revocation_epoch >= r0.floors.revocation_epoch);
+                assert!(out.profile_epoch >= r0.floors.profile_epoch);
+                assert!(out.recovery_generation > r0.floors.recovery_generation);
+            }
+            if count == 2 {
+                assert!(r1.verified && r1.same_tenant);
+                assert!(out.trust_floor >= r1.floors.trust_floor);
+                assert!(out.revocation_epoch >= r1.floors.revocation_epoch);
+                assert!(out.profile_epoch >= r1.floors.profile_epoch);
+                assert!(out.recovery_generation > r1.floors.recovery_generation);
             }
         }
     }
 
     #[kani::proof]
-    #[kani::unwind(2)]
+    #[kani::unwind(66)]
     #[kani::solver(cadical)]
     fn kani_restore_epoch_fence() {
         let backup_epoch: u64 = kani::any();
+        let backup_digest = Sha512Digest::from_bytes(kani::any());
         let local_epoch: u64 = kani::any();
         let anchor_epoch: u64 = kani::any();
+        let anchor_digest = Sha512Digest::from_bytes(kani::any());
         let chain_complete: bool = kani::any();
         let kind: u8 = kani::any();
         let anchor = match kind {
             0 => RestoreAnchorRead::FreshVerified {
                 anchor_epoch,
+                anchor_digest,
                 chain_complete,
             },
             1 => RestoreAnchorRead::Stale,
@@ -626,13 +851,28 @@ mod kani_proofs {
             _ => RestoreAnchorRead::Unverifiable,
         };
 
-        let decision = restore_admission(backup_epoch, local_epoch, &anchor);
+        let decision = restore_admission(backup_epoch, &backup_digest, local_epoch, &anchor);
+
+        // Independent content-binding and epoch-fencing safety invariants.
+        if decision == RestoreDecision::Admit {
+            assert_eq!(kind, 0);
+            assert_eq!(backup_epoch, anchor_epoch);
+            assert!(local_epoch <= anchor_epoch);
+            assert_eq!(backup_digest, anchor_digest);
+        }
+        if backup_digest != anchor_digest {
+            assert_ne!(decision, RestoreDecision::Admit);
+        }
         if kind != 0 {
             assert_eq!(decision, RestoreDecision::Refused);
         } else if backup_epoch > anchor_epoch || local_epoch > anchor_epoch {
             assert_eq!(decision, RestoreDecision::AheadOfAnchor);
         } else if backup_epoch == anchor_epoch {
-            assert_eq!(decision, RestoreDecision::Admit);
+            if backup_digest == anchor_digest {
+                assert_eq!(decision, RestoreDecision::Admit);
+            } else {
+                assert_eq!(decision, RestoreDecision::DigestMismatch);
+            }
         } else if chain_complete {
             assert_eq!(decision, RestoreDecision::ReplayRequired);
         } else {
@@ -857,8 +1097,8 @@ mod tests {
         );
         assert!(!AdvanceOutcome::Pending.is_success_response());
 
-        // Each single-field mismatch stays Pending.
-        let mismatches = [
+        // Each coordinate mismatch yields Mismatch (distinct from Absent -> Pending).
+        let coord_mismatches = [
             AnchorAckRecord {
                 tenant_id: t2,
                 ..matching.clone()
@@ -875,27 +1115,43 @@ mod tests {
                 sequence: 11,
                 ..matching.clone()
             },
-            AnchorAckRecord {
+        ];
+        for bad in coord_mismatches {
+            let outcome = commit_advance(&pending, &AnchorAckState::Verified(bad));
+            assert_eq!(outcome, AdvanceOutcome::Mismatch);
+            assert!(!outcome.is_success_response());
+        }
+        // Same coordinate with a differing checkpoint digest yields Conflict (equivocation).
+        let conflict = commit_advance(
+            &pending,
+            &AnchorAckState::Verified(AnchorAckRecord {
                 checkpoint_digest: d2,
                 ..matching
-            },
-        ];
-        for bad in mismatches {
-            assert_eq!(
-                commit_advance(&pending, &AnchorAckState::Verified(bad)),
-                AdvanceOutcome::Pending
-            );
-        }
+            }),
+        );
+        assert_eq!(conflict, AdvanceOutcome::Conflict);
+        assert!(!conflict.is_success_response());
         Ok(())
     }
 
     #[test]
-    fn reconcile_and_restore_admission_enforce_anchor_freshness_and_epoch_fence() {
-        let restored = FloorVector {
+    fn reconcile_and_restore_admission_enforce_anchor_freshness_and_epoch_fence()
+    -> Result<(), TenantIdError> {
+        let t1 = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let t2 = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac")?;
+        let d_match = Sha512Digest::from_bytes([0xAA; 64]);
+        let d_fork = Sha512Digest::from_bytes([0xBB; 64]);
+
+        let restored_vec = FloorVector {
             trust_floor: 5,
             revocation_epoch: 10,
             profile_epoch: 2,
             recovery_generation: 3,
+        };
+        let restored = VerifiedRestoredFloors {
+            tenant_id: t1.clone(),
+            verified: true,
+            floors: restored_vec,
         };
         let anchor_floors = FloorVector {
             trust_floor: 7,
@@ -903,22 +1159,24 @@ mod tests {
             profile_epoch: 4,
             recovery_generation: 6,
         };
-        let receipt = FloorVector {
-            trust_floor: 6,
-            revocation_epoch: 12,
-            profile_epoch: 3,
-            recovery_generation: 9,
+        let anchor = AnchorRead::FreshVerified {
+            tenant_id: t1.clone(),
+            nonce_matches: true,
+            floors: anchor_floors,
+        };
+        let receipt = VerifiedFloorReceipt {
+            tenant_id: t1.clone(),
+            verified: true,
+            floors: FloorVector {
+                trust_floor: 6,
+                revocation_epoch: 12,
+                profile_epoch: 3,
+                recovery_generation: 9,
+            },
         };
 
         assert_eq!(
-            reconcile(
-                &restored,
-                &AnchorRead::FreshVerified {
-                    nonce_matches: true,
-                    floors: anchor_floors,
-                },
-                &[receipt],
-            ),
+            reconcile(&t1, &restored, &anchor, core::slice::from_ref(&receipt), 4),
             ReconcileOutcome::Reconciled(FloorVector {
                 trust_floor: 7,
                 revocation_epoch: 12,
@@ -926,70 +1184,221 @@ mod tests {
                 recovery_generation: 10,
             })
         );
-        // Stale, missing, unverifiable, or near-max generation all yield RecoveryRequired.
+        // Exact boundary of max_receipt_advance (= 4 on revocation_epoch: 8 + 4 == 12) succeeds;
+        // max_receipt_advance = 3 rejects the receipt (12 > 8 + 3).
+        assert_eq!(
+            reconcile(&t1, &restored, &anchor, core::slice::from_ref(&receipt), 3),
+            ReconcileOutcome::RecoveryRequired
+        );
+        // Each individual component exceeding anchor + max_receipt_advance is rejected on restored
+        // and on receipts.
+        for over_vec in [
+            FloorVector {
+                trust_floor: anchor_floors.trust_floor + 5,
+                ..anchor_floors
+            },
+            FloorVector {
+                revocation_epoch: anchor_floors.revocation_epoch + 5,
+                ..anchor_floors
+            },
+            FloorVector {
+                profile_epoch: anchor_floors.profile_epoch + 5,
+                ..anchor_floors
+            },
+            FloorVector {
+                recovery_generation: anchor_floors.recovery_generation + 5,
+                ..anchor_floors
+            },
+        ] {
+            let over_restored = VerifiedRestoredFloors {
+                tenant_id: t1.clone(),
+                verified: true,
+                floors: over_vec,
+            };
+            assert_eq!(
+                reconcile(&t1, &over_restored, &anchor, &[], 4),
+                ReconcileOutcome::RecoveryRequired
+            );
+            let over_receipt = VerifiedFloorReceipt {
+                tenant_id: t1.clone(),
+                verified: true,
+                floors: over_vec,
+            };
+            assert_eq!(
+                reconcile(&t1, &restored, &anchor, &[over_receipt], 4),
+                ReconcileOutcome::RecoveryRequired
+            );
+        }
+        // Unverified or cross-tenant restored state, anchor, or receipts yield RecoveryRequired.
         assert_eq!(
             reconcile(
+                &t1,
+                &VerifiedRestoredFloors {
+                    verified: false,
+                    ..restored.clone()
+                },
+                &anchor,
+                &[],
+                100,
+            ),
+            ReconcileOutcome::RecoveryRequired
+        );
+        assert_eq!(
+            reconcile(
+                &t1,
+                &VerifiedRestoredFloors {
+                    tenant_id: t2.clone(),
+                    ..restored.clone()
+                },
+                &anchor,
+                &[],
+                100,
+            ),
+            ReconcileOutcome::RecoveryRequired
+        );
+        assert_eq!(
+            reconcile(
+                &t1,
                 &restored,
                 &AnchorRead::FreshVerified {
+                    tenant_id: t2.clone(),
+                    nonce_matches: true,
+                    floors: anchor_floors,
+                },
+                &[],
+                100,
+            ),
+            ReconcileOutcome::RecoveryRequired
+        );
+        assert_eq!(
+            reconcile(
+                &t1,
+                &restored,
+                &anchor,
+                &[VerifiedFloorReceipt {
+                    verified: false,
+                    ..receipt.clone()
+                }],
+                100,
+            ),
+            ReconcileOutcome::RecoveryRequired
+        );
+        assert_eq!(
+            reconcile(
+                &t1,
+                &restored,
+                &anchor,
+                &[VerifiedFloorReceipt {
+                    tenant_id: t2,
+                    ..receipt
+                }],
+                100,
+            ),
+            ReconcileOutcome::RecoveryRequired
+        );
+        // Stale, missing, or unverifiable anchor yields RecoveryRequired.
+        assert_eq!(
+            reconcile(
+                &t1,
+                &restored,
+                &AnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     nonce_matches: false,
                     floors: anchor_floors,
                 },
                 &[],
+                100,
             ),
             ReconcileOutcome::RecoveryRequired
         );
         assert_eq!(
-            reconcile(&restored, &AnchorRead::Missing, &[]),
+            reconcile(&t1, &restored, &AnchorRead::Missing, &[], 100),
             ReconcileOutcome::RecoveryRequired
         );
         assert_eq!(
-            reconcile(&restored, &AnchorRead::Unverifiable, &[]),
+            reconcile(&t1, &restored, &AnchorRead::Unverifiable, &[], 100),
             ReconcileOutcome::RecoveryRequired
         );
-        let near_max = FloorVector {
-            recovery_generation: u64::MAX - 1,
-            ..restored
+        // Ceiling checks: all components capped at MAX_RECONCILABLE_FLOOR (u64::MAX - 2),
+        // leaving successor headroom below u64::MAX - 1 / u64::MAX.
+        assert_eq!(MAX_RECONCILABLE_FLOOR, u64::MAX - 2);
+        let at_ceiling = FloorVector {
+            trust_floor: u64::MAX - 2,
+            revocation_epoch: u64::MAX - 2,
+            profile_epoch: u64::MAX - 2,
+            recovery_generation: u64::MAX - 3,
         };
         assert_eq!(
             reconcile(
-                &near_max,
+                &t1,
+                &VerifiedRestoredFloors {
+                    tenant_id: t1.clone(),
+                    verified: true,
+                    floors: at_ceiling,
+                },
                 &AnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     nonce_matches: true,
-                    floors: anchor_floors,
+                    floors: at_ceiling,
                 },
                 &[],
-            ),
-            ReconcileOutcome::RecoveryRequired
-        );
-        let ok_below_max = FloorVector {
-            recovery_generation: u64::MAX - 2,
-            ..restored
-        };
-        assert_eq!(
-            reconcile(
-                &ok_below_max,
-                &AnchorRead::FreshVerified {
-                    nonce_matches: true,
-                    floors: anchor_floors,
-                },
-                &[],
+                0,
             ),
             ReconcileOutcome::Reconciled(FloorVector {
-                trust_floor: 7,
-                revocation_epoch: 10,
-                profile_epoch: 4,
-                recovery_generation: u64::MAX - 1,
+                trust_floor: MAX_RECONCILABLE_FLOOR,
+                revocation_epoch: MAX_RECONCILABLE_FLOOR,
+                profile_epoch: MAX_RECONCILABLE_FLOOR,
+                recovery_generation: MAX_RECONCILABLE_FLOOR,
             })
         );
+        for exhausted in [
+            FloorVector {
+                trust_floor: MAX_RECONCILABLE_FLOOR + 1,
+                ..at_ceiling
+            },
+            FloorVector {
+                revocation_epoch: MAX_RECONCILABLE_FLOOR + 1,
+                ..at_ceiling
+            },
+            FloorVector {
+                profile_epoch: MAX_RECONCILABLE_FLOOR + 1,
+                ..at_ceiling
+            },
+            FloorVector {
+                recovery_generation: MAX_RECONCILABLE_FLOOR,
+                ..at_ceiling
+            },
+        ] {
+            assert_eq!(
+                reconcile(
+                    &t1,
+                    &VerifiedRestoredFloors {
+                        tenant_id: t1.clone(),
+                        verified: true,
+                        floors: exhausted,
+                    },
+                    &AnchorRead::FreshVerified {
+                        tenant_id: t1.clone(),
+                        nonce_matches: true,
+                        floors: exhausted,
+                    },
+                    &[],
+                    0,
+                ),
+                ReconcileOutcome::RecoveryRequired
+            );
+        }
 
-        // Restore admission fence.
-        // Backup equals fresh anchor and local <= anchor -> Admit.
+        // Restore admission fence with anchor checkpoint digest binding.
+        // Backup equals fresh anchor, local <= anchor, and digest matches -> Admit.
         assert_eq!(
             restore_admission(
                 10,
+                &d_match,
                 10,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 10,
+                    anchor_digest: d_match,
                     chain_complete: false,
                 }
             ),
@@ -998,21 +1407,52 @@ mod tests {
         assert_eq!(
             restore_admission(
                 10,
+                &d_match,
                 8,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 10,
+                    anchor_digest: d_match,
                     chain_complete: false,
                 }
             ),
             RestoreDecision::Admit
+        );
+        // Same-epoch fork (backup_epoch == anchor_epoch, differing digest) -> DigestMismatch.
+        assert_eq!(
+            restore_admission(
+                10,
+                &d_fork,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 10,
+                    anchor_digest: d_match,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::DigestMismatch
+        );
+        assert_eq!(
+            restore_admission(
+                10,
+                &d_fork,
+                8,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 10,
+                    anchor_digest: d_match,
+                    chain_complete: false,
+                }
+            ),
+            RestoreDecision::DigestMismatch
         );
         // Backup ahead of anchor (forged or unanchored epoch) -> AheadOfAnchor even without replay.
         assert_eq!(
             restore_admission(
                 1000,
+                &d_match,
                 5,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 5,
+                    anchor_digest: d_match,
                     chain_complete: false,
                 }
             ),
@@ -1021,21 +1461,25 @@ mod tests {
         assert_eq!(
             restore_admission(
                 11,
+                &d_match,
                 10,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 10,
+                    anchor_digest: d_match,
                     chain_complete: true,
                 }
             ),
             RestoreDecision::AheadOfAnchor
         );
-        // Local ahead of anchor -> AheadOfAnchor unconditionally (even if chain_complete == true).
+        // Local ahead of anchor -> AheadOfAnchor unconditionally (even if digest matches).
         assert_eq!(
             restore_admission(
                 10,
+                &d_match,
                 11,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 10,
+                    anchor_digest: d_match,
                     chain_complete: true,
                 }
             ),
@@ -1045,9 +1489,11 @@ mod tests {
         assert_eq!(
             restore_admission(
                 10,
+                &d_fork,
                 10,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 11,
+                    anchor_digest: d_match,
                     chain_complete: true,
                 }
             ),
@@ -1056,9 +1502,11 @@ mod tests {
         assert_eq!(
             restore_admission(
                 8,
+                &d_fork,
                 9,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 11,
+                    anchor_digest: d_match,
                     chain_complete: true,
                 }
             ),
@@ -1067,9 +1515,11 @@ mod tests {
         assert_eq!(
             restore_admission(
                 10,
+                &d_fork,
                 10,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 11,
+                    anchor_digest: d_match,
                     chain_complete: false,
                 }
             ),
@@ -1080,7 +1530,11 @@ mod tests {
             RestoreAnchorRead::Missing,
             RestoreAnchorRead::Unverifiable,
         ] {
-            assert_eq!(restore_admission(100, 0, &bad), RestoreDecision::Refused);
+            assert_eq!(
+                restore_admission(100, &d_match, 0, &bad),
+                RestoreDecision::Refused
+            );
         }
+        Ok(())
     }
 }

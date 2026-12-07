@@ -81,14 +81,23 @@ mod kani_proofs {
             matching_forbids,
         };
         let decision = decide(&input);
-        let expected_allow = principal_tenant == resource_tenant
-            && !has_diagnostics
-            && matching_permits >= 1
-            && matching_forbids == 0;
-        if expected_allow {
-            assert_eq!(decision, AuthzDecision::Allow);
-        } else {
+        // Independent security invariants:
+        // 1. Allow strictly requires same tenant, zero diagnostics, >= 1 permit, zero forbids.
+        if decision == AuthzDecision::Allow {
+            assert_eq!(principal_tenant, resource_tenant);
+            assert!(!has_diagnostics);
+            assert!(matching_permits >= 1);
+            assert_eq!(matching_forbids, 0);
+        }
+        // 2. Any single deny condition independently forces Deny.
+        if principal_tenant != resource_tenant
+            || has_diagnostics
+            || matching_permits == 0
+            || matching_forbids > 0
+        {
             assert_eq!(decision, AuthzDecision::Deny);
+        } else {
+            assert_eq!(decision, AuthzDecision::Allow);
         }
     }
 

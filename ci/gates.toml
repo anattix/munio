@@ -146,6 +146,7 @@ harnesses = [
     "munio_contracts::mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip",
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_header_bounds",
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_confined",
+    "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_full_length_bounds",
     "munio_kernel::authz_gate::kani_proofs::kani_authz_cross_tenant_deny",
     "munio_kernel::authz_gate::kani_proofs::kani_authz_truth_table",
     "munio_kernel::protection::kani_proofs::kani_protected_class_requires_sealed",

@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
-# Capability gate enabling `CustodySealCapability::for_custody_gate`, reserved for custody crates.
+# Opt-in API-surface feature gate exposing `CustodySealCapability::CUSTODY_GATE` for caller-asserted sealing.
 custody-seal-gate = []
 
 [lints]

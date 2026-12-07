@@ -348,28 +348,42 @@ impl Unprotected for u64 {}
 impl sealed::UnprotectedSealed for bool {}
 impl Unprotected for bool {}
 
-/// Capability token restricting [`Sealed::seal_with_capability`] to explicit custody sealing gates.
+/// Opt-in API-surface caller-assertion token passed to [`Sealed::seal_with_capability`].
 ///
-/// Under default features, downstream crates cannot construct `CustodySealCapability`:
+/// # Boundary Semantics
+///
+/// Enabling the Cargo feature `custody-seal-gate` exposes [`CustodySealCapability::CUSTODY_GATE`]
+/// publicly across the unified Cargo feature graph. Because Cargo unifies crate features across a
+/// workspace build, this token is a build-time API-surface caller assertion rather than a Rust
+/// crate-identity authorization barrier; cryptographic sealing authority and dependency-boundary
+/// enforcement belong to the custody boundary and workspace policy checks.
+///
+/// Direct struct literal construction is always prevented by the private field:
 ///
 /// ```compile_fail
 /// use munio_contracts::protection::CustodySealCapability;
 ///
 /// let _cap = CustodySealCapability { _private: () };
 /// ```
-///
-/// ```compile_fail
-/// use munio_contracts::protection::CustodySealCapability;
-///
-/// let _cap = CustodySealCapability::CUSTODY_GATE;
-/// ```
+#[cfg_attr(
+    not(feature = "custody-seal-gate"),
+    doc = "Under default features (`custody-seal-gate` disabled), `CUSTODY_GATE` is absent:\n\n```compile_fail\nuse munio_contracts::protection::CustodySealCapability;\n\nlet _cap = CustodySealCapability::CUSTODY_GATE;\n```"
+)]
+#[cfg_attr(
+    feature = "custody-seal-gate",
+    doc = "When `custody-seal-gate` is enabled, callers that assert a validated custody envelope can construct [`Sealed`] explicitly:\n\n```rust\n# fn main() -> Result<(), Box<dyn std::error::Error>> {\nuse munio_contracts::digest::Sha512Digest;\nuse munio_contracts::ids::TenantId;\nuse munio_contracts::protection::{\n    CustodySealCapability, EncryptedEnvelopeRef, EscrowSecret, MNE3_SUITE_ID, PayloadClass, Sealed,\n};\n\nlet tenant = TenantId::parse(\"0193a8b2-7c4d-7e01-8a9b-0123456789ab\")?;\nlet env = EncryptedEnvelopeRef::new(\n    MNE3_SUITE_ID,\n    PayloadClass::EscrowSecret,\n    tenant,\n    String::from(\"ks-custody\"),\n    Sha512Digest::from_bytes([0xAB; 64]),\n)?;\nlet sealed = Sealed::<EscrowSecret>::seal_with_capability(\n    env,\n    &CustodySealCapability::CUSTODY_GATE,\n)?;\nassert_eq!(sealed.class(), PayloadClass::EscrowSecret);\n# Ok(())\n# }\n```"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustodySealCapability {
     _private: (),
 }
 
 impl CustodySealCapability {
-    /// Sealing capability available only to custody crates that explicitly enable `custody-seal-gate`.
+    /// Opt-in caller-assertion token exposed when the `custody-seal-gate` Cargo feature is enabled.
+    ///
+    /// Callers using this constant assert that `envelope` was produced by an authorized custody
+    /// sealing path; Cargo feature unification makes this constant visible to all dependents of
+    /// the unified feature graph.
     #[cfg(feature = "custody-seal-gate")]
     pub const CUSTODY_GATE: Self = Self { _private: () };
 

@@ -165,36 +165,55 @@ fn is_windows_reserved_device_stem(stem: &[u8]) -> bool {
     }
 }
 
-/// Validate a confined relative archive path in raw bytes.
+fn validate_segment(seg: &[u8], stem_len: usize) -> Result<(), Mnb1HeaderError> {
+    // Rejects empty segments (`//`), `.`, `..`, and any segment ending in `.` or space.
+    if seg.is_empty() || seg.ends_with(b".") || seg.ends_with(b" ") {
+        return Err(Mnb1HeaderError::InvalidPath);
+    }
+    if is_windows_reserved_device_stem(&seg[..stem_len]) {
+        return Err(Mnb1HeaderError::InvalidPath);
+    }
+    Ok(())
+}
+
+/// Validate a confined relative archive path in raw bytes in a single linear pass.
 ///
 /// Rejects empty paths, paths exceeding [`MAX_USTAR_PATH_LEN`] bytes, non-printable ASCII,
 /// NUL/control bytes, backslashes, colons (drive prefixes and NTFS alternate data streams),
-/// Windows-forbidden characters (`<`, `>`, `"`, `|`, `?`, `*`), leading/trailing `/`,
-/// empty segments (`//`), `.` or `..` components, segments ending in `.` or space, and
-/// Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`,
-/// bare or with extensions, case-insensitive).
+/// `$` (conservatively excluding Windows console/special device names such as `CONIN$`,
+/// `CONOUT$`, `CLOCK$`, and their extension forms), Windows-forbidden characters
+/// (`<`, `>`, `"`, `|`, `?`, `*`), leading/trailing `/`, empty segments (`//`), `.` or `..`
+/// components, segments ending in `.` or space, and Windows reserved device names
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`, bare or with extensions,
+/// case-insensitive).
 fn validate_confined_path_bytes(bytes: &[u8]) -> Result<(), Mnb1HeaderError> {
     if bytes.is_empty() || bytes.len() > MAX_USTAR_PATH_LEN {
         return Err(Mnb1HeaderError::InvalidPath);
     }
-    for &b in bytes {
+    let mut seg_start: usize = 0;
+    let mut stem_end: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
         if !(0x20..=0x7E).contains(&b)
-            || matches!(b, b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*')
+            || matches!(
+                b,
+                b'\\' | b':' | b'$' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'
+            )
         {
             return Err(Mnb1HeaderError::InvalidPath);
         }
-    }
-    for seg in bytes.split(|&b| b == b'/') {
-        // Rejects empty segments (`//`), `.`, `..`, and any segment ending in `.` or space.
-        if seg.is_empty() || seg.ends_with(b".") || seg.ends_with(b" ") {
-            return Err(Mnb1HeaderError::InvalidPath);
+        if b == b'/' {
+            let seg = &bytes[seg_start..idx];
+            let stem_len = stem_end.map_or(seg.len(), |dot| dot - seg_start);
+            validate_segment(seg, stem_len)?;
+            seg_start = idx + 1;
+            stem_end = None;
+        } else if b == b'.' && stem_end.is_none() {
+            stem_end = Some(idx);
         }
-        let stem_end = seg.iter().position(|&b| b == b'.').unwrap_or(seg.len());
-        if is_windows_reserved_device_stem(&seg[..stem_end]) {
-            return Err(Mnb1HeaderError::InvalidPath);
-        }
     }
-    Ok(())
+    let seg = &bytes[seg_start..];
+    let stem_len = stem_end.map_or(seg.len(), |dot| dot - seg_start);
+    validate_segment(seg, stem_len)
 }
 
 /// Validate entry count, mode, typeflag, and size bounds for an `MNB-1` archive entry.
@@ -310,6 +329,23 @@ mod kani_proofs {
         };
         if let Ok(size) = parse_octal_u64(&octal) {
             let res = validate_entry_bounds(mode, size, typeflag, limits, entry_index);
+            // Independent post-condition invariants on every admitted entry.
+            if res.is_ok() {
+                assert!(entry_index < max_entries);
+                assert!(mode <= 0o777);
+                assert!(size <= max_entry_bytes);
+                assert!(typeflag == b'0' || typeflag == 0 || typeflag == b'5');
+                if typeflag == b'5' {
+                    assert_eq!(size, 0);
+                }
+            }
+            // Independent rejection guarantees (no bypass of any bound).
+            if entry_index >= max_entries || mode > 0o777 || size > max_entry_bytes {
+                assert!(res.is_err());
+            }
+            if typeflag == b'5' && size > 0 {
+                assert!(res.is_err());
+            }
             if entry_index >= max_entries {
                 assert_eq!(res, Err(Mnb1HeaderError::EntryCountExceeded));
             } else if mode & !0o777 != 0 {
@@ -327,12 +363,12 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(12)]
     #[kani::solver(cadical)]
     fn kani_mnb1_path_confined() {
         let len: usize = kani::any();
-        kani::assume(len <= 6);
-        let mut buf = [0u8; 6];
+        kani::assume(len <= 10);
+        let mut buf = [0u8; 10];
         let mut i = 0;
         while i < len {
             buf[i] = kani::any();
@@ -350,7 +386,7 @@ mod kani_proofs {
             assert!((0x20..=0x7E).contains(&b));
             assert!(!matches!(
                 b,
-                b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'
+                b'\\' | b':' | b'$' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'
             ));
 
             // Universally quantify over every `/`-delimited segment `slice[seg_start..seg_end]`.
@@ -398,6 +434,30 @@ mod kani_proofs {
                 );
             }
         }
+    }
+
+    /// Independent length-fence proof spanning empty (`0`) and over-length
+    /// (`MAX_USTAR_PATH_LEN < len <= 512`) paths.
+    ///
+    /// Proves that `validate_confined_path_bytes` rejects every empty or over-length slice
+    /// immediately before scanning any payload bytes (bounded by `unwind(2)`), complementing
+    /// `kani_mnb1_path_confined` (exhaustive 10-byte syntactic confinement) and the 255/256-byte
+    /// ustar prefix+name unit boundary tests.
+    #[kani::proof]
+    #[kani::unwind(2)]
+    #[kani::solver(cadical)]
+    fn kani_mnb1_path_full_length_bounds() {
+        let mut buf = [b'a'; 512];
+        buf[0] = kani::any();
+        buf[MAX_USTAR_PATH_LEN - 1] = kani::any();
+        buf[MAX_USTAR_PATH_LEN] = kani::any();
+        buf[511] = kani::any();
+        let bad_len: usize = kani::any();
+        kani::assume(bad_len == 0 || (bad_len > MAX_USTAR_PATH_LEN && bad_len <= buf.len()));
+        assert_eq!(
+            validate_confined_path_bytes(&buf[..bad_len]),
+            Err(Mnb1HeaderError::InvalidPath)
+        );
     }
 }
 
@@ -468,12 +528,14 @@ mod tests {
         // Non-reserved similar names and dot-prefixed files are admitted.
         for ok_name in [
             ".gitignore",
+            ".hidden",
             "CONSOLE",
             "COM0",
             "COM10",
             "LPT0",
             "NULL",
             "a.b",
+            "a/b.c.d",
         ] {
             let ok_hdr = make_valid_header(ok_name, "", 0, b'0');
             assert_eq!(parse(&ok_hdr, limits, 0)?.path, ok_name);
@@ -621,6 +683,7 @@ mod tests {
             "a/sp ",
             "CON",
             "con.txt",
+            "a/con.txt/b",
             "PRN",
             "prn.log",
             "AUX",
@@ -629,8 +692,18 @@ mod tests {
             "nul.bin",
             "COM1",
             "com9.txt",
+            "a/COM1.tar.gz",
+            "CON.a.b",
             "LPT1",
             "lpt9.dat",
+            "CONIN$",
+            "conin$",
+            "CONOUT$",
+            "conout$",
+            "CLOCK$",
+            "a/CONIN$.txt",
+            "dir/conout$.log",
+            "a$b",
         ] {
             let hdr = make_valid_header(bad_name, "", 0, b'0');
             assert_eq!(
