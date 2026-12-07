@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::cli::validate_mutant_shard;
 use crate::evidence::{
     mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
     verify_llvm_cov_json,
@@ -282,30 +283,6 @@ pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
     verify_llvm_cov_json(&gates_toml, &cov_json)
 }
 
-/// Validate a `cargo mutants --shard <K/N>` specification (`0 <= K < N`, `N > 0`).
-pub(crate) fn validate_mutant_shard(raw: &str) -> Result<(), String> {
-    let Some((k_str, n_str)) = raw.split_once('/') else {
-        return Err("invalid-mutant-shard".to_owned());
-    };
-    if k_str.is_empty()
-        || n_str.is_empty()
-        || !k_str.bytes().all(|b| b.is_ascii_digit())
-        || !n_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err("invalid-mutant-shard".to_owned());
-    }
-    let k = k_str
-        .parse::<u32>()
-        .map_err(|_| "invalid-mutant-shard".to_owned())?;
-    let n = n_str
-        .parse::<u32>()
-        .map_err(|_| "invalid-mutant-shard".to_owned())?;
-    if n == 0 || k >= n {
-        return Err("invalid-mutant-shard".to_owned());
-    }
-    Ok(())
-}
-
 /// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`,
 /// optionally scoped to one deterministic round-robin shard (`K/N`).
 pub(crate) fn run_verify_mutants_sharded(
@@ -359,21 +336,12 @@ pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
     run_verify_mutants_sharded(repo_root, None)
 }
 
-fn parse_tightening_override(var: &str, ceiling: u64) -> Result<u64, String> {
+fn read_tightening_override(var: &str, ceiling: u64) -> Result<u64, String> {
     match std::env::var(var) {
-        Ok(raw) => {
-            let parsed =
-                raw.parse::<u64>().ok().filter(|&v| v > 0).ok_or_else(|| {
-                    format!("blocked: invalid positive integer for {var}: `{raw}`")
-                })?;
-            if parsed > ceiling {
-                return Err(format!(
-                    "blocked: {var} ({parsed}) exceeds ci/gates.toml policy ceiling ({ceiling})"
-                ));
-            }
-            Ok(parsed)
+        Ok(raw) => crate::cli::validate_tightening_override(var, Some(&raw), ceiling),
+        Err(std::env::VarError::NotPresent) => {
+            crate::cli::validate_tightening_override(var, None, ceiling)
         }
-        Err(std::env::VarError::NotPresent) => Ok(ceiling),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(format!("blocked: non-UTF-8 value for {var}"))
         }
@@ -387,11 +355,11 @@ pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
     let kani_cfg = parse_kani_gate_config(&gates_toml)?;
     let cargo = cargo_bin();
 
-    let kani_timeout_secs = parse_tightening_override(
+    let kani_timeout_secs = read_tightening_override(
         "MUNIO_XTASK_KANI_TIMEOUT_SECS",
         kani_cfg.harness_timeout_seconds,
     )?;
-    let kani_memory_limit_bytes = parse_tightening_override(
+    let kani_memory_limit_bytes = read_tightening_override(
         "MUNIO_XTASK_KANI_MEMORY_LIMIT_BYTES",
         kani_cfg.harness_memory_limit_bytes,
     )?;
@@ -513,33 +481,6 @@ pub(crate) fn run_ci(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn validate_mutant_shard_accepts_valid_and_rejects_malformed() {
-        assert_eq!(validate_mutant_shard("0/1"), Ok(()));
-        assert_eq!(validate_mutant_shard("0/8"), Ok(()));
-        assert_eq!(validate_mutant_shard("7/8"), Ok(()));
-        for bad in [
-            "",
-            "0",
-            "0/",
-            "/8",
-            "0/0",
-            "8/8",
-            "9/8",
-            "-1/8",
-            "0/8/1",
-            "a/8",
-            "0/b",
-            "99999999999999/999999999999999",
-        ] {
-            assert_eq!(
-                validate_mutant_shard(bad),
-                Err("invalid-mutant-shard".to_owned()),
-                "expected `{bad}` to be rejected"
-            );
-        }
-    }
 
     #[test]
     fn build_bounded_command_enforces_platform_memory_control() {

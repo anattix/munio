@@ -73,6 +73,8 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         ".github/workflows/ci.yml",
         ".github/workflows/pr-metadata.yml",
         "xtask/src/quality.rs",
+        "xtask/src/main.rs",
+        "xtask/src/lib.rs",
         "docs/decisions/0001-topology.md",
         "docs/decisions/0002-gatekeeper.md",
         "docs/decisions/0003-compatibility.md",
@@ -560,6 +562,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     drop(script_file);
 
     let all_core = [
+        "xtask/src/cli.rs",
         "xtask/src/policy.rs",
         "xtask/src/hygiene.rs",
         "xtask/src/evidence.rs",
@@ -705,6 +708,8 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             ".github/workflows/ci.yml",
             ".github/workflows/pr-metadata.yml",
             "xtask/src/quality.rs",
+            "xtask/src/main.rs",
+            "xtask/src/lib.rs",
         ] {
             let dst = fixture_root.join(rel);
             if let Some(parent) = dst.parent() {
@@ -1699,6 +1704,8 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         "governance/ownership.toml",
         ".github/CODEOWNERS",
         "xtask/src/quality.rs",
+        "xtask/src/main.rs",
+        "xtask/src/lib.rs",
     ] {
         let dst = walker_root.join(rel);
         if let Some(parent) = dst.parent() {
@@ -2626,5 +2633,84 @@ fn governance_cases_workflow_binding_fixture_matches_expected_outcomes() -> Resu
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn hygiene_enforces_glue_ownership_across_all_declared_glue_files() -> Result<(), String> {
+    let tmp = make_temp_seed("glue-ownership-all")?;
+    let rules_src =
+        fs::read(repo_root()?.join("ci/hygiene-rules.toml")).map_err(|e| e.to_string())?;
+    fs::write(tmp.join("ci/hygiene-rules.toml"), rules_src).map_err(|e| e.to_string())?;
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| "non-utf8 temp repo path".to_owned())?;
+
+    // Baseline passes across quality.rs, main.rs, and lib.rs.
+    xtask::run(["hygiene", "--root", tmp_str]).map_err(|e| e.to_string())?;
+
+    // Adding a parser decision function to lib.rs must fail closed.
+    let orig_lib = fs::read_to_string(tmp.join("xtask/src/lib.rs")).map_err(|e| e.to_string())?;
+    fs::write(
+        tmp.join("xtask/src/lib.rs"),
+        format!("{orig_lib}\nfn parse_rogue_flag() {{}}\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    match xtask::run(["hygiene", "--root", tmp_str]) {
+        Err(err) => assert_eq!(err.reason(), "hygiene-glue-ownership-violation"),
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err("expected hygiene rejection when decision logic enters lib.rs".to_owned());
+        }
+    }
+    fs::write(tmp.join("xtask/src/lib.rs"), &orig_lib).map_err(|e| e.to_string())?;
+
+    // Removing [coverage.xtask_glue] paths must fail closed.
+    let orig_gates = fs::read_to_string(tmp.join("ci/gates.toml")).map_err(|e| e.to_string())?;
+    let empty_glue = orig_gates.replacen(
+        "paths = [\"xtask/src/quality.rs\", \"xtask/src/main.rs\", \"xtask/src/lib.rs\"]",
+        "paths = []",
+        1,
+    );
+    fs::write(tmp.join("ci/gates.toml"), empty_glue).map_err(|e| e.to_string())?;
+    match xtask::run(["hygiene", "--root", tmp_str]) {
+        Err(err) => assert_eq!(err.reason(), "missing-xtask-glue-paths"),
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err("expected hygiene rejection when xtask_glue paths are empty".to_owned());
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn policy_check_rejects_missing_ci_admission_check_in_ruleset() -> Result<(), String> {
+    let tmp = make_temp_seed("ci-admission-ruleset")?;
+    let ruleset_path = tmp.join(".github/rulesets/branches.json");
+    let orig = fs::read_to_string(&ruleset_path).map_err(|e| e.to_string())?;
+    let mutated = orig.replace(
+        "          {\n            \"context\": \"Supply-Chain Gates\",\n            \"integration_id\": 15368\n          },\n",
+        "",
+    );
+    assert_ne!(
+        orig, mutated,
+        "ruleset replacement must mutate Supply-Chain Gates"
+    );
+    fs::write(&ruleset_path, mutated).map_err(|e| e.to_string())?;
+
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| "non-utf8 temp repo path".to_owned())?;
+    match xtask::run(["policy-check", "--root", tmp_str]) {
+        Err(err) => assert_eq!(err.reason(), "missing-required-ci-admission-status-check"),
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(
+                "expected policy-check rejection for missing CI admission ruleset check".to_owned(),
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }

@@ -1088,19 +1088,26 @@ fn is_valid_bare_toml_key(key: &str) -> bool {
 /// Strip a `#` comment outside double-quoted TOML strings.
 pub(crate) fn strip_toml_comment(raw_line: &str) -> &str {
     let bytes = raw_line.as_bytes();
-    let mut in_quotes = false;
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escaped = false;
     for (idx, &b) in bytes.iter().enumerate() {
-        if in_quotes {
+        if in_double {
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
                 escaped = true;
             } else if b == b'"' {
-                in_quotes = false;
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
             }
         } else if b == b'"' {
-            in_quotes = true;
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
         } else if b == b'#' {
             return &raw_line[..idx];
         }

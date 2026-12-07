@@ -1758,8 +1758,8 @@ fn contains_bounded_term(norm: &str, term: &str) -> bool {
                 break;
             }
             cursor += sep_len;
-            if let Some(after) = norm[cursor..].strip_prefix(seg) {
-                cursor = norm.len() - after.len();
+            if norm[cursor..].starts_with(seg) {
+                cursor += seg.len();
             } else {
                 matched = false;
                 break;
@@ -3763,16 +3763,33 @@ fn validate_git_historical_blobs_with_budget(
     Ok(())
 }
 
-/// Enforce ADR-0006 glue ownership: `quality.rs` must not own policy decision reason codes.
-pub(crate) fn validate_glue_ownership(quality_rs: &str) -> Result<(), String> {
-    const FORBIDDEN_DECISION_TOKENS: [&str; 4] = [
+/// Enforce ADR-0006 glue ownership: declared `[coverage.xtask_glue]` files must not own
+/// policy or CLI parsing/validation decisions.
+pub(crate) fn validate_glue_ownership(glue_src: &str) -> Result<(), String> {
+    const FORBIDDEN_DECISION_TOKENS: [&str; 11] = [
         "deprecated-ban-package-spec",
         "dependency-cooldown-projection-mismatch",
         "mutually-exclusive-signer-flags",
         "unmapped-governance-role",
+        "invalid-mutant-shard",
+        "conflicting-hygiene-modes",
+        "as-of-unix-requires-schema-only",
+        "invalid-as-of-unix",
+        "missing-expected-commit",
+        "conflicting-evidence-input",
+        "deps-update-requires-plan-flag",
     ];
     for token in FORBIDDEN_DECISION_TOKENS {
-        if quality_rs.contains(token) {
+        if glue_src.contains(token) {
+            return Err("hygiene-glue-ownership-violation".to_owned());
+        }
+    }
+    for raw_line in glue_src.lines() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.contains("fn parse_") || trimmed.contains("fn validate_") {
             return Err("hygiene-glue-ownership-violation".to_owned());
         }
     }
@@ -4074,11 +4091,19 @@ pub(crate) fn run_hygiene_with_policy(
     let gates_toml = read_text(repo_root, "ci/gates.toml")?;
     let ownership_toml = read_text(repo_root, "governance/ownership.toml")?;
     let codeowners = read_text(repo_root, ".github/CODEOWNERS")?;
-    let quality_rs = read_text(repo_root, "xtask/src/quality.rs")?;
 
     validate_cooldown_projection(&cargo_config, &gates_toml)?;
     validate_codeowners_drift(&ownership_toml, &codeowners)?;
-    validate_glue_ownership(&quality_rs)?;
+    let glue_array = crate::policy::extract_toml_array(&gates_toml, "coverage.xtask_glue", "paths")
+        .ok_or_else(|| "missing-xtask-glue-paths".to_owned())?;
+    let glue_paths = crate::policy::parse_string_list(&glue_array);
+    if glue_paths.is_empty() {
+        return Err("missing-xtask-glue-paths".to_owned());
+    }
+    for rel_path in &glue_paths {
+        let glue_src = read_text(repo_root, rel_path)?;
+        validate_glue_ownership(&glue_src)?;
+    }
     scan_tree_for_internal_endpoints(repo_root, policy)?;
     Ok(())
 }
@@ -7917,6 +7942,51 @@ diff --git a/README.md b/README.md
                 validate_public_neutrality_with_policy(rejected, &policy),
                 Err("forbidden-public-neutrality-marker".to_owned()),
                 "expected ratio rating form to be rejected: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn contains_bounded_term_enforces_right_boundary_on_multi_segment_terms() {
+        assert!(contains_bounded_term("alpha beta", "alpha beta"));
+        assert!(contains_bounded_term("xx alpha-beta yy", "alpha beta"));
+        assert!(!contains_bounded_term("alpha betax", "alpha beta"));
+        assert!(!contains_bounded_term("xx alpha-betax yy", "alpha beta"));
+        assert!(contains_bounded_term(
+            "xx alpha_beta_gamma yy",
+            "alpha beta gamma"
+        ));
+        assert!(!contains_bounded_term(
+            "xx alpha_beta_gammax yy",
+            "alpha beta gamma"
+        ));
+        assert!(!contains_bounded_term(
+            "xx alpha_betax_gamma yy",
+            "alpha beta gamma"
+        ));
+    }
+
+    #[test]
+    fn glue_ownership_rejects_decision_tokens_and_parser_or_validator_definitions() {
+        assert_eq!(
+            validate_glue_ownership("// delegates to fn parse_cli and fn validate_x\nfn main() {}"),
+            Ok(())
+        );
+        for forbidden in [
+            "let _ = \"invalid-mutant-shard\";",
+            "let _ = \"conflicting-hygiene-modes\";",
+            "let _ = \"as-of-unix-requires-schema-only\";",
+            "let _ = \"invalid-as-of-unix\";",
+            "let _ = \"missing-expected-commit\";",
+            "let _ = \"conflicting-evidence-input\";",
+            "let _ = \"deps-update-requires-plan-flag\";",
+            "fn parse_extra_flags(args: &[String]) {}",
+            "pub(crate) fn validate_extra_rule(x: &str) -> bool { !x.is_empty() }",
+        ] {
+            assert_eq!(
+                validate_glue_ownership(forbidden),
+                Err("hygiene-glue-ownership-violation".to_owned()),
+                "expected glue ownership violation for: {forbidden}"
             );
         }
     }

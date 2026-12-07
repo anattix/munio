@@ -9,7 +9,10 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
    `Signed-off-by:` trailer matching the author or committer email attesting contributor rights
    and be cryptographically signed. Dedicated contributor automation may sign commits under a
    separate contributor signing identity distinct from the human `lead` principal and the
-   `munio/gatekeeper` publisher, subject to the same DCO, signature, and review gates.
+   `munio/gatekeeper` publisher, carrying that contributor signing identity's `Signed-off-by:`
+   trailer and cryptographic signature; the human `lead` principal remains accountable for
+   configuring, authorizing, and reviewing automation-authored contributions, and merging still
+   requires independent review and explicit human `lead` authorization.
 2. **Automated Tooling & Provenance:** Disclose any automated authoring assistance in the pull
    request template and verify every change against the full local test and hygiene suite.
 3. **Rust `1.100.1` (`edition = "2024"`) Guardrails:**

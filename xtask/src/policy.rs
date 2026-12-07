@@ -16,14 +16,46 @@ const REQUIRED_ADRS: [&str; 6] = [
     "docs/decisions/0006-quality-proofs.md",
 ];
 
-/// Extract the raw `[ ... ]` array body assigned to `key` inside `[section]`.
-fn extract_toml_array(toml_text: &str, section: &str, key: &str) -> Option<String> {
+/// Locate the first `]` outside TOML double-quoted (`"..."` with escapes) and
+/// single-quoted (`'...'`) strings.
+fn find_unquoted_close_bracket(text: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => return Some(idx),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Extract the raw `[ ... ]` array body assigned to `key` inside `[section]` using
+/// quote-aware `#` comment stripping and quote-aware closing-bracket matching.
+pub(crate) fn extract_toml_array(toml_text: &str, section: &str, key: &str) -> Option<String> {
     let mut current_section = "";
     let mut collecting = false;
     let mut buffer = String::new();
 
     for raw_line in toml_text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = crate::evidence::strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
@@ -36,16 +68,16 @@ fn extract_toml_array(toml_text: &str, section: &str, key: &str) -> Option<Strin
                 && lhs.trim() == key
                 && let Some(after_open) = rhs.trim().strip_prefix('[')
             {
-                if let Some((before_close, _)) = after_open.split_once(']') {
-                    return Some(before_close.to_owned());
+                if let Some(close_idx) = find_unquoted_close_bracket(after_open) {
+                    return Some(after_open[..close_idx].to_owned());
                 }
                 collecting = true;
                 buffer.push_str(after_open);
                 buffer.push('\n');
             }
         } else if collecting {
-            if let Some((before_close, _)) = line.split_once(']') {
-                buffer.push_str(before_close);
+            if let Some(close_idx) = find_unquoted_close_bracket(line) {
+                buffer.push_str(&line[..close_idx]);
                 return Some(buffer);
             }
             buffer.push_str(line);
@@ -88,7 +120,7 @@ fn extract_toml_string(
 }
 
 /// Parse double-quoted string items from a flat TOML string array body.
-fn parse_string_list(array_body: &str) -> Vec<String> {
+pub(crate) fn parse_string_list(array_body: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
@@ -460,6 +492,41 @@ fn read_text(root: &Path, rel: &str) -> Result<String, String> {
     fs::read_to_string(root.join(rel)).map_err(|e| format!("io-error: {e}"))
 }
 
+fn require_ruleset_status_check(
+    required_checks: &[crate::evidence::JsonValue],
+    context: &str,
+    expected_integration_id: u64,
+    missing_err: &str,
+    bad_id_err: &str,
+) -> Result<(), String> {
+    let Some(entry) = required_checks.iter().find(|item| {
+        matches!(
+            item,
+            crate::evidence::JsonValue::Object(map)
+                if matches!(
+                    map.get("context"),
+                    Some(crate::evidence::JsonValue::String(ctx)) if ctx == context
+                )
+        )
+    }) else {
+        return Err(missing_err.to_owned());
+    };
+    let has_expected_id = matches!(
+        entry,
+        crate::evidence::JsonValue::Object(map)
+            if matches!(
+                map.get("integration_id"),
+                Some(crate::evidence::JsonValue::Number(
+                    crate::evidence::JsonNumber::Uint(id)
+                )) if *id == expected_integration_id
+            )
+    );
+    if !has_expected_id {
+        return Err(bad_id_err.to_owned());
+    }
+    Ok(())
+}
+
 /// Validate that both pull-request neutrality gates are registered in `ci/gates.toml`
 /// with `required_at` including `"every-change"` and required as status checks inside
 /// `.github/rulesets/branches.json` under `rules[type=required_status_checks]` alongside
@@ -537,31 +604,13 @@ pub(crate) fn validate_pr_hygiene_gates_for_policy(
         if !req.iter().any(|s| s == "every-change") {
             return Err("pr-hygiene-gate-not-required".to_owned());
         }
-        let Some(entry) = required_checks.iter().find(|item| {
-            matches!(
-                item,
-                crate::evidence::JsonValue::Object(map)
-                    if matches!(
-                        map.get("context"),
-                        Some(crate::evidence::JsonValue::String(ctx)) if ctx == context
-                    )
-            )
-        }) else {
-            return Err("missing-required-pr-hygiene-status-check".to_owned());
-        };
-        let has_actions_id = matches!(
-            entry,
-            crate::evidence::JsonValue::Object(map)
-                if matches!(
-                    map.get("integration_id"),
-                    Some(crate::evidence::JsonValue::Number(
-                        crate::evidence::JsonNumber::Uint(id)
-                    )) if *id == GITHUB_ACTIONS_INTEGRATION_ID
-                )
-        );
-        if !has_actions_id {
-            return Err("invalid-pr-hygiene-status-check-integration-id".to_owned());
-        }
+        require_ruleset_status_check(
+            required_checks,
+            context,
+            GITHUB_ACTIONS_INTEGRATION_ID,
+            "missing-required-pr-hygiene-status-check",
+            "invalid-pr-hygiene-status-check-integration-id",
+        )?;
     }
     Ok(())
 }
@@ -1267,6 +1316,9 @@ fn parse_shell_statements(script: &str) -> Result<Vec<String>, ()> {
                 buf.push(ch);
             }
         }
+        if in_single || in_double {
+            return Err(());
+        }
         let stmt = buf.trim().to_owned();
         if !stmt.is_empty() {
             statements.push(stmt);
@@ -1294,8 +1346,32 @@ fn find_env_var_for_expr<'a>(env: &'a BTreeMap<String, String>, expr: &str) -> O
         .map(|(k, _)| k.as_str())
 }
 
-fn references_shell_var(text: &str, var: &str) -> bool {
-    text.contains(&format!("${var}")) || text.contains(&format!("${{{var}}}"))
+fn is_valid_shell_ident(ident: &str) -> bool {
+    let mut bytes = ident.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_shell_var_expr(expr: &str, var: &str) -> bool {
+    expr.strip_prefix('$').is_some_and(|rest| {
+        rest == var || rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) == Some(var)
+    })
+}
+
+fn is_double_quoted_shell_var(token: &str, var: &str) -> bool {
+    token
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|inner| is_shell_var_expr(inner, var))
+}
+
+fn is_canonical_git_range_arg(arg: &str, base_var: &str, head_var: &str) -> bool {
+    arg.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .and_then(|inner| inner.split_once(".."))
+        .is_some_and(|(lhs, rhs)| {
+            is_shell_var_expr(lhs, base_var) && is_shell_var_expr(rhs, head_var)
+        })
 }
 
 fn step_enforces_tree_and_range_gate(step: &WorkflowStep, range_cmd_prefix: &str) -> bool {
@@ -1314,6 +1390,9 @@ fn step_enforces_tree_and_range_gate(step: &WorkflowStep, range_cmd_prefix: &str
     else {
         return false;
     };
+    if !is_valid_shell_ident(base_var) || !is_valid_shell_ident(head_var) {
+        return false;
+    }
     let Some(script) = step.run.as_deref() else {
         return false;
     };
@@ -1323,15 +1402,25 @@ fn step_enforces_tree_and_range_gate(step: &WorkflowStep, range_cmd_prefix: &str
     let Some(tree_cmd) = range_cmd_prefix.strip_suffix(" --check-git-range") else {
         return false;
     };
-    let has_tree_scan = statements.iter().any(|s| s == tree_cmd);
     let range_prefix = format!("{range_cmd_prefix} ");
-    let has_range_scan = statements.iter().any(|s| {
-        s.strip_prefix(&range_prefix).is_some_and(|arg| {
-            arg.split_once("..").is_some_and(|(lhs, rhs)| {
-                references_shell_var(lhs, base_var) && references_shell_var(rhs, head_var)
-            })
-        })
-    });
+    let mut has_tree_scan = false;
+    let mut has_range_scan = false;
+    for stmt in &statements {
+        if stmt == "set -euo pipefail" || stmt == "set -o pipefail" {
+            continue;
+        }
+        if stmt == tree_cmd {
+            has_tree_scan = true;
+            continue;
+        }
+        if let Some(arg) = stmt.strip_prefix(&range_prefix)
+            && is_canonical_git_range_arg(arg, base_var, head_var)
+        {
+            has_range_scan = true;
+            continue;
+        }
+        return false;
+    }
     has_tree_scan && has_range_scan
 }
 
@@ -1350,6 +1439,9 @@ fn step_enforces_metadata_gate(step: &WorkflowStep, meta_cmd: &str) -> bool {
     let Some(body_var) = find_env_var_for_expr(&step.env, "github.event.pull_request.body") else {
         return false;
     };
+    if !is_valid_shell_ident(title_var) || !is_valid_shell_ident(body_var) {
+        return false;
+    }
     let Some(script) = step.run.as_deref() else {
         return false;
     };
@@ -1357,21 +1449,41 @@ fn step_enforces_metadata_gate(step: &WorkflowStep, meta_cmd: &str) -> bool {
         return false;
     };
     let mut pipefail_active = false;
+    let mut has_meta_pipe = false;
     for stmt in &statements {
         if stmt == "set -euo pipefail" || stmt == "set -o pipefail" {
             pipefail_active = true;
             continue;
         }
-        if pipefail_active
-            && let Some((lhs, rhs)) = stmt.rsplit_once('|')
-            && rhs.trim() == meta_cmd
-            && references_shell_var(lhs, title_var)
-            && references_shell_var(lhs, body_var)
-        {
-            return true;
+        if !pipefail_active {
+            return false;
         }
+        let mut parts = stmt.split('|');
+        let (Some(producer), Some(consumer), None) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if consumer.trim() != meta_cmd {
+            return false;
+        }
+        let tokens: Vec<&str> = producer
+            .split([' ', '\t'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.len() != 4
+            || tokens[0] != "printf"
+            || !matches!(
+                tokens[1],
+                "'%s\\n%s\\n'" | "'%s\\n\\n%s\\n'" | "\"%s\\n%s\\n\"" | "\"%s\\n\\n%s\\n\""
+            )
+            || !is_double_quoted_shell_var(tokens[2], title_var)
+            || !is_double_quoted_shell_var(tokens[3], body_var)
+        {
+            return false;
+        }
+        has_meta_pipe = true;
     }
-    false
+    has_meta_pipe
 }
 
 /// Bind declared PR hygiene gates in `ci/gates.toml` to executable GitHub Actions
@@ -1505,12 +1617,17 @@ fn extract_workflow_job_names(yaml: &str) -> BTreeSet<String> {
 }
 
 /// Validate that `governance/gatekeeper.toml`'s `[ci_admission].required_contexts` matches the
-/// exact set of GitHub Actions job contexts declared across `ci.yml` and `pr-metadata.yml`.
+/// exact set of GitHub Actions job contexts declared across `ci.yml` and `pr-metadata.yml`
+/// and that every context is enforced in `.github/rulesets/branches.json` with integration ID
+/// `15368` (GitHub Actions).
 pub(crate) fn validate_gatekeeper_ci_admission(
     gatekeeper_toml: &str,
     ci_yml: &str,
     pr_metadata_yml: &str,
+    ruleset_json: &str,
+    gatekeeper_policy: &crate::evidence::GatekeeperPolicy,
 ) -> Result<(), String> {
+    const GITHUB_ACTIONS_INTEGRATION_ID: u64 = 15_368;
     let Some(array_body) = extract_toml_array(gatekeeper_toml, "ci_admission", "required_contexts")
     else {
         return Err("missing-gatekeeper-ci-admission-contexts".to_owned());
@@ -1530,6 +1647,23 @@ pub(crate) fn validate_gatekeeper_ci_admission(
     expected_set.extend(extract_workflow_job_names(pr_metadata_yml));
     if configured_set != expected_set {
         return Err("gatekeeper-ci-admission-drift".to_owned());
+    }
+    let parsed = crate::evidence::parse_json_strict(ruleset_json)
+        .map_err(|_| "invalid-ruleset-json".to_owned())?;
+    let required_checks = validate_ruleset_invariants(
+        &parsed,
+        &gatekeeper_policy.allowed_ruleset_source_type,
+        &gatekeeper_policy.required_check_context,
+        gatekeeper_policy.expected_app_id,
+    )?;
+    for context in &configured_set {
+        require_ruleset_status_check(
+            required_checks,
+            context,
+            GITHUB_ACTIONS_INTEGRATION_ID,
+            "missing-required-ci-admission-status-check",
+            "invalid-ci-admission-status-check-integration-id",
+        )?;
     }
     Ok(())
 }
@@ -1885,7 +2019,13 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &identity_registry,
     )?;
     validate_ci_workflow_bindings(&gates_toml, &ci_yml, &pr_metadata_yml)?;
-    validate_gatekeeper_ci_admission(&gatekeeper_toml, &ci_yml, &pr_metadata_yml)?;
+    validate_gatekeeper_ci_admission(
+        &gatekeeper_toml,
+        &ci_yml,
+        &pr_metadata_yml,
+        &ruleset_json,
+        &gatekeeper_policy,
+    )?;
     validate_gate_network_declarations(&gates_toml)?;
     validate_governance_exceptions(
         repo_root,
@@ -2833,20 +2973,50 @@ jobs:
             ),
             BTreeSet::from(["Real Job".to_owned()])
         );
+        let gk_policy = sample_gatekeeper_policy();
+        let valid_ruleset = r#"{
+  "name": "main-protection",
+  "target": "branch",
+  "source_type": "Repository",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["refs/heads/main"], "exclude": [] } },
+  "bypass_actors": [],
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    { "type": "required_linear_history" },
+    { "type": "required_signatures" },
+    { "type": "pull_request", "parameters": { "required_approving_review_count": 1, "dismiss_stale_reviews_on_push": true, "require_code_owner_review": true, "require_last_push_approval": true } },
+    { "type": "required_status_checks", "parameters": { "strict_required_status_checks_policy": true, "required_status_checks": [
+      { "context": "munio/gatekeeper", "integration_id": 5978459 },
+      { "context": "Pull Request Neutrality", "integration_id": 15368 },
+      { "context": "Other Job", "integration_id": 15368 },
+      { "context": "Pull Request Metadata Neutrality", "integration_id": 15368 }
+    ] } }
+  ]
+}"#;
         let valid_gk = "[ci_admission]\nrequired_contexts = [\n  \"Pull Request Neutrality\",\n  \"Other Job\",\n  \"Pull Request Metadata Neutrality\",\n]\n";
         assert_eq!(
-            validate_gatekeeper_ci_admission(valid_gk, valid_ci, valid_meta),
+            validate_gatekeeper_ci_admission(
+                valid_gk,
+                valid_ci,
+                valid_meta,
+                valid_ruleset,
+                &gk_policy
+            ),
             Ok(())
         );
         assert_eq!(
-            validate_gatekeeper_ci_admission("", valid_ci, valid_meta),
+            validate_gatekeeper_ci_admission("", valid_ci, valid_meta, valid_ruleset, &gk_policy),
             Err("missing-gatekeeper-ci-admission-contexts".to_owned())
         );
         assert_eq!(
             validate_gatekeeper_ci_admission(
                 "[ci_admission]\nrequired_contexts = []\n",
                 valid_ci,
-                valid_meta
+                valid_meta,
+                valid_ruleset,
+                &gk_policy
             ),
             Err("missing-gatekeeper-ci-admission-contexts".to_owned())
         );
@@ -2854,7 +3024,9 @@ jobs:
             validate_gatekeeper_ci_admission(
                 "[ci_admission]\nrequired_contexts = [\"Pull Request Neutrality\", \"Pull Request Neutrality\"]\n",
                 valid_ci,
-                valid_meta
+                valid_meta,
+                valid_ruleset,
+                &gk_policy
             ),
             Err("invalid-gatekeeper-ci-admission-context".to_owned())
         );
@@ -2862,7 +3034,9 @@ jobs:
             validate_gatekeeper_ci_admission(
                 "[ci_admission]\nrequired_contexts = [\"   \"]\n",
                 valid_ci,
-                valid_meta
+                valid_meta,
+                valid_ruleset,
+                &gk_policy
             ),
             Err("invalid-gatekeeper-ci-admission-context".to_owned())
         );
@@ -2870,9 +3044,49 @@ jobs:
             validate_gatekeeper_ci_admission(
                 "[ci_admission]\nrequired_contexts = [\"Pull Request Neutrality\"]\n",
                 valid_ci,
-                valid_meta
+                valid_meta,
+                valid_ruleset,
+                &gk_policy
             ),
             Err("gatekeeper-ci-admission-drift".to_owned())
+        );
+        assert_eq!(
+            validate_gatekeeper_ci_admission(
+                valid_gk,
+                valid_ci,
+                valid_meta,
+                "{bad json",
+                &gk_policy
+            ),
+            Err("invalid-ruleset-json".to_owned())
+        );
+        let ruleset_missing_other = valid_ruleset.replace(
+            "{ \"context\": \"Other Job\", \"integration_id\": 15368 },\n",
+            "",
+        );
+        assert_eq!(
+            validate_gatekeeper_ci_admission(
+                valid_gk,
+                valid_ci,
+                valid_meta,
+                &ruleset_missing_other,
+                &gk_policy
+            ),
+            Err("missing-required-ci-admission-status-check".to_owned())
+        );
+        let ruleset_wrong_id = valid_ruleset.replace(
+            "{ \"context\": \"Other Job\", \"integration_id\": 15368 }",
+            "{ \"context\": \"Other Job\", \"integration_id\": 99999 }",
+        );
+        assert_eq!(
+            validate_gatekeeper_ci_admission(
+                valid_gk,
+                valid_ci,
+                valid_meta,
+                &ruleset_wrong_id,
+                &gk_policy
+            ),
+            Err("invalid-ci-admission-status-check-integration-id".to_owned())
         );
 
         assert_eq!(
@@ -3737,5 +3951,194 @@ review_by = "2026-12-20"
             validate_ci_workflow_bindings(&gates, &ci, &meta_step_coe),
             Err("pr-metadata-hygiene-job-drift".to_owned())
         );
+    }
+
+    #[test]
+    fn extract_toml_array_is_quote_aware_for_hashes_and_closing_brackets() {
+        let single_line =
+            "[sec]\nitems = [\"a#1\", \"b\\\" ] c\", \"d\\\\\", 'e]f#2'] # trailing ] comment\n";
+        assert_eq!(
+            extract_toml_array(single_line, "sec", "items").as_deref(),
+            Some("\"a#1\", \"b\\\" ] c\", \"d\\\\\", 'e]f#2'")
+        );
+        let multi_line = concat!(
+            "[sec]\n",
+            "items = [\n",
+            "  \"first#hash\",\n",
+            "  \"with ] bracket\",\n",
+            "  \"escaped \\\"] inside\",\n",
+            "  \"escaped slash \\\\\",\n",
+            "  'single ] # quote',\n",
+            "] # trailing comment\n",
+        );
+        let extracted = extract_toml_array(multi_line, "sec", "items");
+        assert!(extracted.is_some());
+        let parsed = parse_string_list(&extracted.unwrap_or_default());
+        assert_eq!(
+            parsed,
+            vec![
+                "first#hash".to_owned(),
+                "with ] bracket".to_owned(),
+                "escaped \"] inside".to_owned(),
+                "escaped slash \\".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_forwarding_validators_enforce_strict_allowlist_and_reject_bypasses() {
+        let tree_prefix =
+            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range";
+        let meta_cmd = "cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin";
+
+        // Unclosed quotes fail closed in parse_shell_statements.
+        assert_eq!(parse_shell_statements("printf '%s"), Err(()));
+        assert_eq!(parse_shell_statements("printf \"%s"), Err(()));
+
+        // Shell identifier validation covers valid and invalid forms.
+        assert!(is_valid_shell_ident("PR_BASE_SHA"));
+        assert!(is_valid_shell_ident("_var_2"));
+        assert!(!is_valid_shell_ident(""));
+        assert!(!is_valid_shell_ident("1BAD"));
+        assert!(!is_valid_shell_ident("BAD-VAR"));
+
+        let mut tree_env = BTreeMap::new();
+        tree_env.insert(
+            "PR_BASE_SHA".to_owned(),
+            "${{ github.event.pull_request.base.sha }}".to_owned(),
+        );
+        tree_env.insert(
+            "PR_HEAD_SHA".to_owned(),
+            "${{ github.event.pull_request.head.sha }}".to_owned(),
+        );
+
+        // Positive forms: plain $VAR and ${VAR}, with set -euo pipefail or set -o pipefail.
+        for valid_script in [
+            "set -euo pipefail\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"$PR_BASE_SHA..$PR_HEAD_SHA\"",
+            "set -o pipefail\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
+        ] {
+            let step = WorkflowStep {
+                env: tree_env.clone(),
+                run: Some(valid_script.to_owned()),
+                ..WorkflowStep::default()
+            };
+            assert!(
+                step_enforces_tree_and_range_gate(&step, tree_prefix),
+                "expected valid tree/range script: {valid_script}"
+            );
+        }
+
+        // Negative tree/range bypasses: reassignment, unset, single quotes, extra args, redirections.
+        for bad_script in [
+            "PR_BASE_SHA=HEAD\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
+            "unset PR_HEAD_SHA\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
+            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range '${PR_BASE_SHA}..${PR_HEAD_SHA}'",
+            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\" --extra",
+            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\" >/dev/null",
+            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_BASE_SHA}\"",
+        ] {
+            let step = WorkflowStep {
+                env: tree_env.clone(),
+                run: Some(bad_script.to_owned()),
+                ..WorkflowStep::default()
+            };
+            assert!(
+                !step_enforces_tree_and_range_gate(&step, tree_prefix),
+                "expected tree/range bypass rejection: {bad_script}"
+            );
+        }
+
+        // Invalid shell identifier in env key must fail closed.
+        let mut bad_ident_tree_env = BTreeMap::new();
+        bad_ident_tree_env.insert(
+            "BAD-BASE".to_owned(),
+            "${{ github.event.pull_request.base.sha }}".to_owned(),
+        );
+        bad_ident_tree_env.insert(
+            "PR_HEAD_SHA".to_owned(),
+            "${{ github.event.pull_request.head.sha }}".to_owned(),
+        );
+        assert!(!step_enforces_tree_and_range_gate(
+            &WorkflowStep {
+                env: bad_ident_tree_env,
+                run: Some("cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${BAD-BASE}..${PR_HEAD_SHA}\"".to_owned()),
+                ..WorkflowStep::default()
+            },
+            tree_prefix
+        ));
+
+        let mut meta_env = BTreeMap::new();
+        meta_env.insert(
+            "PR_TITLE".to_owned(),
+            "${{ github.event.pull_request.title }}".to_owned(),
+        );
+        meta_env.insert(
+            "PR_BODY".to_owned(),
+            "${{ github.event.pull_request.body }}".to_owned(),
+        );
+
+        // Positive metadata forms: single/double quoted formats and $VAR/${VAR}.
+        for valid_script in [
+            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -o pipefail\nprintf '%s\\n\\n%s\\n' \"${PR_TITLE}\" \"${PR_BODY}\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail\nprintf \"%s\\n%s\\n\" \"$PR_TITLE\" \"${PR_BODY}\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail\nprintf \"%s\\n\\n%s\\n\" \"${PR_TITLE}\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+        ] {
+            let step = WorkflowStep {
+                env: meta_env.clone(),
+                run: Some(valid_script.to_owned()),
+                ..WorkflowStep::default()
+            };
+            assert!(
+                step_enforces_metadata_gate(&step, meta_cmd),
+                "expected valid metadata script: {valid_script}"
+            );
+        }
+
+        // Negative metadata bypasses: wrong producer, truncating format, single quotes,
+        // redirections, extra pipes, variable clobbering, missing pipefail, trailing command.
+        for bad_script in [
+            "set -euo pipefail\ntrue \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail\nprintf '%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail\nprintf '%s\\n%s\\n' '$PR_TITLE' \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" '$PR_BODY' | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" </dev/null | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cat | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin >/dev/null",
+            "PR_TITLE=clean\nset -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail\nunset PR_BODY\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "printf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            "set -euo pipefail",
+            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin\necho done",
+            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_TITLE\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+        ] {
+            let step = WorkflowStep {
+                env: meta_env.clone(),
+                run: Some(bad_script.to_owned()),
+                ..WorkflowStep::default()
+            };
+            assert!(
+                !step_enforces_metadata_gate(&step, meta_cmd),
+                "expected metadata bypass rejection: {bad_script}"
+            );
+        }
+
+        let mut bad_ident_meta_env = BTreeMap::new();
+        bad_ident_meta_env.insert(
+            "BAD-TITLE".to_owned(),
+            "${{ github.event.pull_request.title }}".to_owned(),
+        );
+        bad_ident_meta_env.insert(
+            "PR_BODY".to_owned(),
+            "${{ github.event.pull_request.body }}".to_owned(),
+        );
+        assert!(!step_enforces_metadata_gate(
+            &WorkflowStep {
+                env: bad_ident_meta_env,
+                run: Some("set -euo pipefail\nprintf '%s\\n%s\\n' \"$BAD-TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin".to_owned()),
+                ..WorkflowStep::default()
+            },
+            meta_cmd
+        ));
     }
 }
