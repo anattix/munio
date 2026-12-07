@@ -577,7 +577,10 @@ fn contains_domain_suffix(norm: &str, domain: &str) -> bool {
         return false;
     }
     let mut search_from = 0;
-    while let Some(rel) = norm[search_from..].find(domain) {
+    for _ in 0..norm.len() {
+        let Some(rel) = norm[search_from..].find(domain) else {
+            break;
+        };
         let start = search_from + rel;
         let end = start + domain.len();
         let before_ok = norm[..start]
@@ -596,9 +599,7 @@ fn contains_domain_suffix(norm: &str, domain: &str) -> bool {
 fn contains_reserved_internal_hostname(norm: &str) -> bool {
     const RESERVED_SUFFIXES: [(&str, usize); 2] = [(".internal", 2), (".cluster.local", 1)];
     for (suffix, min_labels) in RESERVED_SUFFIXES {
-        let mut search_from = 0;
-        while let Some(rel) = norm[search_from..].find(suffix) {
-            let dot_pos = search_from + rel;
+        for (dot_pos, _) in norm.match_indices(suffix) {
             let end = dot_pos + suffix.len();
             let after = &norm[end..];
             if is_hostname_right_boundary(after) {
@@ -637,7 +638,6 @@ fn contains_reserved_internal_hostname(norm: &str) -> bool {
                     }
                 }
             }
-            search_from = dot_pos + 1;
         }
     }
     false
@@ -1147,7 +1147,10 @@ fn strip_html_markup_counted(input: &str) -> Result<(String, bool, usize), Strin
     let mut comment_terminator_exhausted = false;
     let mut comment_scans = 0usize;
 
-    while i < bytes.len() {
+    for _ in 0..bytes.len() {
+        if i == bytes.len() {
+            break;
+        }
         if bytes[i] == b'<' {
             if !comment_terminator_exhausted && input[i..].starts_with("<!--") {
                 comment_scans += 1;
@@ -1165,12 +1168,12 @@ fn strip_html_markup_counted(input: &str) -> Result<(String, bool, usize), Strin
             };
             if let Some(mut pos) = name_start {
                 let scan_end = (i + MAX_HTML_TAG_BYTES).min(bytes.len());
-                while pos < scan_end
-                    && (bytes[pos].is_ascii_alphanumeric()
-                        || bytes[pos] == b'-'
-                        || bytes[pos] == b':')
-                {
-                    pos += 1;
+                for &b in &bytes[pos..scan_end] {
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b':' {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
                 }
                 let boundary_ok = pos < scan_end
                     && matches!(bytes[pos], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n');
@@ -1259,7 +1262,10 @@ fn strip_markdown_formatting(input: &str) -> (String, bool) {
     let mut i = 0;
     let mut changed = false;
 
-    while i < bytes.len() {
+    for _ in 0..bytes.len() {
+        if i == bytes.len() {
+            break;
+        }
         let b = bytes[i];
         // Backslash-escaped ASCII punctuation (`\*`, `\_`, `\[`, `\.`, etc.)
         if b == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
@@ -1321,7 +1327,10 @@ fn decode_obfuscated_encodings_once_counted(input: &str) -> (String, bool, usize
     let mut changed = false;
     let mut visits = 0usize;
 
-    while i < bytes.len() {
+    for _ in 0..bytes.len() {
+        if i == bytes.len() {
+            break;
+        }
         visits += 1;
         // 1. HTML entities: numeric (`&#123;`, `&#x7B;`, including zero-padded forms) and named entities
         if bytes[i] == b'&' {
@@ -1332,16 +1341,16 @@ fn decode_obfuscated_encodings_once_counted(input: &str) -> (String, bool, usize
                 };
                 let mut num_start = raw_num_start;
                 let max_leading_zeros = 64usize;
-                while num_start < bytes.len()
-                    && num_start - raw_num_start < max_leading_zeros
-                    && bytes[num_start] == b'0'
-                {
-                    num_start += 1;
+                for &b in bytes[raw_num_start..].iter().take(max_leading_zeros) {
+                    if b == b'0' {
+                        num_start += 1;
+                    } else {
+                        break;
+                    }
                 }
                 let max_len = if is_hex { 6 } else { 7 };
                 let mut j = num_start;
-                while j < bytes.len() && j - num_start < max_len {
-                    let b = bytes[j];
+                for &b in bytes[num_start..].iter().take(max_len) {
                     let ok = if is_hex {
                         b.is_ascii_hexdigit()
                     } else {
@@ -1394,8 +1403,10 @@ fn decode_obfuscated_encodings_once_counted(input: &str) -> (String, bool, usize
         {
             let mut decoded_bytes = Vec::new();
             let mut j = i;
-            while j + 2 < bytes.len() && bytes[j] == b'%' {
-                if let Some(byte) = parse_hex_byte(&bytes[j + 1..j + 3]) {
+            for chunk in bytes[i..].as_chunks::<3>().0 {
+                if chunk[0] == b'%'
+                    && let Some(byte) = parse_hex_byte(&chunk[1..3])
+                {
                     decoded_bytes.push(byte);
                     j += 3;
                     visits += 3;
@@ -1416,8 +1427,12 @@ fn decode_obfuscated_encodings_once_counted(input: &str) -> (String, bool, usize
                 b'u' if bytes.get(i + 2) == Some(&b'{') => {
                     let num_start = i + 3;
                     let mut j = num_start;
-                    while j < bytes.len() && j - num_start < 6 && bytes[j].is_ascii_hexdigit() {
-                        j += 1;
+                    for &b in bytes[num_start..].iter().take(6) {
+                        if b.is_ascii_hexdigit() {
+                            j += 1;
+                        } else {
+                            break;
+                        }
                     }
                     if bytes.get(j) == Some(&b'}')
                         && let Ok(val) = u32::from_str_radix(&input[num_start..j], 16)
@@ -1921,7 +1936,7 @@ fn is_spelled_score_numerator(lhs: &str) -> Option<usize> {
     let mut end = lhs.len();
     let mut matched = 0usize;
     let mut cursor = lhs;
-    while matched < 3 {
+    for _ in 0..3 {
         let trimmed = cursor.trim_end_matches([' ', '-']);
         let word_len: usize = trimmed
             .chars()
@@ -7499,6 +7514,10 @@ diff --git a/README.md b/README.md
         assert_eq!(
             strip_markdown_formatting("xx[abcdef](u)b"),
             ("xxabcdefb".to_owned(), true)
+        );
+        assert_eq!(
+            strip_markdown_formatting("a`b*c~d"),
+            ("abcd".to_owned(), true)
         );
         assert_eq!(strip_markdown_formatting("a\\"), ("a\\".to_owned(), false));
         assert_eq!(strip_markdown_formatting("a!"), ("a!".to_owned(), false));
