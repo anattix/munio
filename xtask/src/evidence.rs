@@ -1882,6 +1882,7 @@ pub(crate) fn verify_authenticated_evidence(
 }
 
 /// Observed lifecycle state of a monitored Unix process.
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessState {
     /// Process is still executing (not a zombie or dead task).
@@ -1890,6 +1891,7 @@ pub(crate) enum ProcessState {
     Terminated,
 }
 
+#[cfg(any(unix, test))]
 fn classify_unix_state_char(state_char: char) -> ProcessState {
     if matches!(state_char, 'Z' | 'X' | 'x') {
         ProcessState::Terminated
@@ -1936,6 +1938,45 @@ pub(crate) fn parse_unix_ps_state(
         return Err(format!("malformed ps state `{trimmed}`"));
     }
     Ok(classify_unix_state_char(state_char))
+}
+
+/// Inspect `/bin/ps -ax -o pgid=,state=` output on non-Linux Unix hosts to determine whether
+/// any non-zombie member remains in process group `pgid`.
+///
+/// Darwin's `kill(-pgid, sig)` reports `EPERM` ("Operation not permitted") when the only
+/// remaining member of a process group is an unreaped zombie; verifying that zero live members
+/// remain distinguishes that benign zombie-only teardown from a genuine permission failure.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+pub(crate) fn parse_unix_ps_pgid_has_live_members(
+    pgid: u32,
+    succeeded: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<bool, String> {
+    if !succeeded {
+        return Err(format!("ps failed: {}", stderr.trim()));
+    }
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pgid_str) = parts.next() else {
+            continue;
+        };
+        let Some(state_str) = parts.next() else {
+            continue;
+        };
+        if pgid_str.parse::<u32>().ok() != Some(pgid) {
+            continue;
+        }
+        let state_char = state_str
+            .chars()
+            .next()
+            .filter(char::is_ascii_alphabetic)
+            .ok_or_else(|| format!("malformed ps state `{state_str}`"))?;
+        if classify_unix_state_char(state_char) == ProcessState::Alive {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -3791,5 +3832,25 @@ name = \"third\"
         );
         assert!(parse_unix_ps_state(false, "", "ps: illegal option").is_err());
         assert!(parse_unix_ps_state(false, "S", "").is_err());
+
+        assert_eq!(
+            parse_unix_ps_pgid_has_live_members(4242, true, "", ""),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_unix_ps_pgid_has_live_members(
+                4242,
+                true,
+                "  100 S\n  4242 Z\n  4242 X+\n\n4242\n",
+                ""
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_unix_ps_pgid_has_live_members(4242, true, "  4242 Z\n  4242 S+\n", ""),
+            Ok(true)
+        );
+        assert!(parse_unix_ps_pgid_has_live_members(4242, true, "  4242 9+\n", "").is_err());
+        assert!(parse_unix_ps_pgid_has_live_members(4242, false, "", "ps: denied").is_err());
     }
 }

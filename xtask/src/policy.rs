@@ -4273,4 +4273,23 @@ jobs:
             }
         }
     }
+
+    #[test]
+    fn parse_shell_statements_rejects_every_exit_masking_or_errexit_bypass_form() {
+        assert!(parse_shell_statements("set -euo pipefail\ncargo xtask policy-check").is_ok());
+        for bypass in [
+            "! cargo xtask policy-check",
+            "true",
+            ":",
+            "exit 0",
+            "set +e\ncargo xtask policy-check",
+            "set +o pipefail\ncargo xtask policy-check",
+        ] {
+            assert_eq!(
+                parse_shell_statements(bypass),
+                Err(()),
+                "expected shell statement bypass to be rejected: {bypass:?}"
+            );
+        }
+    }
 }

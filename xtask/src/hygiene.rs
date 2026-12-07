@@ -746,78 +746,93 @@ fn fold_confusable_latin(ch: char) -> char {
 
 /// Fold Mathematical Alphanumeric Symbols (`U+1D400..=U+1D6A3`, `U+1D7CE..=U+1D7FF`),
 /// Enclosed Alphanumerics (`U+249C..=U+24E9`, `U+1F130..=U+1F189`), Regional Indicators
-/// (`U+1F1E6..=U+1F1FF`), and BMP Letterlike Symbols (`U+2100..=U+214F`) to lowercase ASCII.
-fn fold_math_alphanumeric(ch: char) -> Option<char> {
+/// (`U+1F1E6..=U+1F1FF`), and BMP Letterlike Symbols (`U+2100..=U+214F`) to lowercase ASCII,
+/// along with whether the source symbol represents an uppercase letter.
+fn fold_math_alphanumeric_with_case(ch: char) -> Option<(char, bool)> {
     let code = u32::from(ch);
     if (0x1D400..=0x1D6A3).contains(&code) {
-        // 0x1D400 is an exact multiple of 26 (4608 * 26).
+        // 0x1D400 is an even multiple of 26 (4608 * 26); alternating 26-char blocks are
+        // uppercase (even block index) then lowercase (odd block index).
         let offset = (code % 26) as u8;
-        return Some(char::from(b'a' + offset));
+        let is_upper = (code / 26).is_multiple_of(2);
+        return Some((char::from(b'a' + offset), is_upper));
     }
     if (0x1D7CE..=0x1D7FF).contains(&code) {
         let offset = ((code - 0x1D7CE) % 10) as u8;
-        return Some(char::from(b'0' + offset));
+        return Some((char::from(b'0' + offset), false));
     }
     if (0x249C..=0x24B5).contains(&code) {
-        return Some(char::from(b'a' + (code - 0x249C) as u8));
+        return Some((char::from(b'a' + (code - 0x249C) as u8), false));
     }
     if (0x24B6..=0x24CF).contains(&code) {
-        return Some(char::from(b'a' + (code - 0x24B6) as u8));
+        return Some((char::from(b'a' + (code - 0x24B6) as u8), true));
     }
     if (0x24D0..=0x24E9).contains(&code) {
-        return Some(char::from(b'a' + (code - 0x24D0) as u8));
+        return Some((char::from(b'a' + (code - 0x24D0) as u8), false));
     }
     if (0x1F130..=0x1F149).contains(&code) {
-        return Some(char::from(b'a' + (code - 0x1F130) as u8));
+        return Some((char::from(b'a' + (code - 0x1F130) as u8), true));
     }
     if (0x1F150..=0x1F169).contains(&code) {
-        return Some(char::from(b'a' + (code - 0x1F150) as u8));
+        return Some((char::from(b'a' + (code - 0x1F150) as u8), true));
     }
     if (0x1F170..=0x1F189).contains(&code) {
-        return Some(char::from(b'a' + (code - 0x1F170) as u8));
+        return Some((char::from(b'a' + (code - 0x1F170) as u8), true));
     }
     if (0x1F1E6..=0x1F1FF).contains(&code) {
-        return Some(char::from(b'a' + (code - 0x1F1E6) as u8));
+        return Some((char::from(b'a' + (code - 0x1F1E6) as u8), true));
     }
-    match ch {
-        '\u{212C}' => Some('b'),
-        '\u{2102}' | '\u{212D}' => Some('c'),
-        '\u{2145}' | '\u{2146}' => Some('d'),
-        '\u{212E}' | '\u{212F}' | '\u{2130}' | '\u{2147}' => Some('e'),
-        '\u{2131}' => Some('f'),
-        '\u{210A}' => Some('g'),
-        '\u{210B}' | '\u{210C}' | '\u{210D}' | '\u{210E}' => Some('h'),
-        '\u{2110}' | '\u{2111}' | '\u{2139}' | '\u{2148}' => Some('i'),
-        '\u{2149}' => Some('j'),
-        '\u{2112}' | '\u{2113}' => Some('l'),
-        '\u{2133}' => Some('m'),
-        '\u{2115}' => Some('n'),
-        '\u{2134}' => Some('o'),
-        '\u{2119}' => Some('p'),
-        '\u{211A}' => Some('q'),
-        '\u{211B}' | '\u{211C}' | '\u{211D}' => Some('r'),
-        '\u{2124}' | '\u{2128}' => Some('z'),
-        _ => None,
-    }
+    let folded = match ch {
+        '\u{212C}' => 'b',
+        '\u{2102}' | '\u{212D}' => 'c',
+        '\u{2145}' | '\u{2146}' => 'd',
+        '\u{212E}' | '\u{212F}' | '\u{2130}' | '\u{2147}' => 'e',
+        '\u{2131}' => 'f',
+        '\u{210A}' => 'g',
+        '\u{210B}' | '\u{210C}' | '\u{210D}' | '\u{210E}' => 'h',
+        '\u{2110}' | '\u{2111}' | '\u{2139}' | '\u{2148}' => 'i',
+        '\u{2149}' => 'j',
+        '\u{2112}' | '\u{2113}' => 'l',
+        '\u{2133}' => 'm',
+        '\u{2115}' => 'n',
+        '\u{2134}' => 'o',
+        '\u{2119}' => 'p',
+        '\u{211A}' => 'q',
+        '\u{211B}' | '\u{211C}' | '\u{211D}' => 'r',
+        '\u{2124}' | '\u{2128}' => 'z',
+        _ => return None,
+    };
+    Some((folded, ch.is_uppercase()))
+}
+
+#[cfg(test)]
+fn fold_math_alphanumeric(ch: char) -> Option<char> {
+    fold_math_alphanumeric_with_case(ch).map(|(folded, _)| folded)
 }
 
 /// Expand Unicode Roman numerals (`U+2160..=U+217F`) into their lowercase ASCII letter shapes
-/// so both letter-obfuscated words (e.g., `c`, `d`, `l`, `m`, `i`, `v`, `x`) and numbered
-/// planning labels (e.g., `ii`, `iv`) normalize consistently.
-const fn expand_roman_numeral(ch: char) -> Option<&'static str> {
+/// along with whether the source numeral is in the uppercase Roman range (`U+2160..=U+216F`).
+const fn expand_roman_numeral_with_case(ch: char) -> Option<(&'static str, bool)> {
     const TABLE: [&str; 16] = [
         "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "l", "c", "d",
         "m",
     ];
     let code = ch as u32;
-    let idx = if code >= 0x2160 && code <= 0x216F {
-        (code - 0x2160) as usize
+    if code >= 0x2160 && code <= 0x216F {
+        Some((TABLE[(code - 0x2160) as usize], true))
     } else if code >= 0x2170 && code <= 0x217F {
-        (code - 0x2170) as usize
+        Some((TABLE[(code - 0x2170) as usize], false))
     } else {
-        return None;
-    };
-    Some(TABLE[idx])
+        None
+    }
+}
+
+#[cfg(test)]
+const fn expand_roman_numeral(ch: char) -> Option<&'static str> {
+    match expand_roman_numeral_with_case(ch) {
+        Some((roman, _)) => Some(roman),
+        None => None,
+    }
 }
 
 /// Fold precomposed Latin-1, Latin Extended-A, and Latin Extended Additional (`U+1E00..=U+1EFF`)
@@ -1538,13 +1553,24 @@ fn decode_obfuscated_encodings(input: &str) -> String {
     decode_obfuscated_encodings_checked(input).unwrap_or_else(|_| input.to_owned())
 }
 
+/// Normalized hygiene text paired with per-byte source-casing metadata (`byte_was_upper[i]` is
+/// `true` iff the source character that emitted byte `i` of `text` was uppercase).
+struct NormalizedHygieneText {
+    text: String,
+    byte_was_upper: Vec<bool>,
+}
+
 /// Normalize encoded forms (HTML numeric entities, `%XX` percent-encoding, `\u`/`\x` escapes),
 /// typographic punctuation, Unicode whitespace, combining marks, zero-width/format obfuscation
 /// characters, fullwidth ASCII, Mathematical Alphanumeric Symbols, Latin diacritics, confusable
 /// skeletons, and Unicode case, failing closed if nested encodings exceed [`MAX_DECODE_PASSES`].
-fn normalize_for_hygiene_checked(input: &str) -> Result<String, String> {
+fn normalize_for_hygiene_with_case_checked(input: &str) -> Result<NormalizedHygieneText, String> {
     let decoded = decode_obfuscated_encodings_checked(input)?;
-    Ok(normalize_decoded_for_hygiene(&decoded))
+    Ok(normalize_decoded_for_hygiene_with_case(&decoded))
+}
+
+fn normalize_for_hygiene_checked(input: &str) -> Result<String, String> {
+    Ok(normalize_for_hygiene_with_case_checked(input)?.text)
 }
 
 fn normalize_for_hygiene(input: &str) -> String {
@@ -1569,8 +1595,16 @@ fn fold_unicode_digit(ch: char) -> Option<char> {
     }
 }
 
-fn normalize_decoded_for_hygiene(decoded: &str) -> String {
+fn push_normalized_char(out: &mut String, byte_was_upper: &mut Vec<bool>, ch: char, upper: bool) {
+    out.push(ch);
+    for _ in 0..ch.len_utf8() {
+        byte_was_upper.push(upper);
+    }
+}
+
+fn normalize_decoded_for_hygiene_with_case(decoded: &str) -> NormalizedHygieneText {
     let mut out = String::with_capacity(decoded.len());
+    let mut byte_was_upper = Vec::with_capacity(decoded.len());
     for ch in decoded.chars() {
         if is_ignorable_obfuscation_char(ch)
             || matches!(ch, '\u{00B7}' | '\u{2027}' | '\u{30FB}' | '\u{2022}')
@@ -1578,38 +1612,61 @@ fn normalize_decoded_for_hygiene(decoded: &str) -> String {
             continue;
         }
         if ch.is_whitespace() {
-            out.push(' ');
+            push_normalized_char(&mut out, &mut byte_was_upper, ' ', false);
             continue;
         }
         match ch {
-            '\u{2018}' | '\u{2019}' => out.push('\''),
-            '\u{201C}' | '\u{201D}' => out.push('"'),
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => out.push('-'),
-            '\u{2044}' | '\u{2215}' => out.push('/'),
+            '\u{2018}' | '\u{2019}' => {
+                push_normalized_char(&mut out, &mut byte_was_upper, '\'', false);
+            }
+            '\u{201C}' | '\u{201D}' => {
+                push_normalized_char(&mut out, &mut byte_was_upper, '"', false);
+            }
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => {
+                push_normalized_char(&mut out, &mut byte_was_upper, '-', false);
+            }
+            '\u{2044}' | '\u{2215}' => {
+                push_normalized_char(&mut out, &mut byte_was_upper, '/', false);
+            }
             '\u{FF01}'..='\u{FF5E}' => {
                 if let Some(ascii) = char::from_u32(u32::from(ch) - 0xFEE0) {
-                    out.push(ascii.to_ascii_lowercase());
+                    push_normalized_char(
+                        &mut out,
+                        &mut byte_was_upper,
+                        ascii.to_ascii_lowercase(),
+                        ascii.is_ascii_uppercase(),
+                    );
                 }
             }
             other => {
-                if let Some(roman) = expand_roman_numeral(other) {
+                if let Some((roman, is_upper)) = expand_roman_numeral_with_case(other) {
                     out.push_str(roman);
+                    byte_was_upper.resize(out.len(), is_upper);
                 } else if let Some(digit) = fold_unicode_digit(other) {
-                    out.push(digit);
-                } else if let Some(folded) = fold_math_alphanumeric(other) {
-                    out.push(folded);
+                    push_normalized_char(&mut out, &mut byte_was_upper, digit, false);
+                } else if let Some((folded, is_upper)) = fold_math_alphanumeric_with_case(other) {
+                    push_normalized_char(&mut out, &mut byte_was_upper, folded, is_upper);
                 } else {
+                    let is_upper = other.is_uppercase();
                     for lower in other.to_lowercase() {
                         if is_ignorable_obfuscation_char(lower) {
                             continue;
                         }
-                        out.push(fold_confusable_latin(fold_latin_diacritic(lower)));
+                        let folded = fold_confusable_latin(fold_latin_diacritic(lower));
+                        push_normalized_char(&mut out, &mut byte_was_upper, folded, is_upper);
                     }
                 }
             }
         }
     }
-    out
+    NormalizedHygieneText {
+        text: out,
+        byte_was_upper,
+    }
+}
+
+fn normalize_decoded_for_hygiene(decoded: &str) -> String {
+    normalize_decoded_for_hygiene_with_case(decoded).text
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -2556,6 +2613,8 @@ fn lookup_hashed_prefix_or_plural(
 
 fn matches_concatenated_lettered_prefix(
     tok: &str,
+    last_was_upper: bool,
+    stem_all_upper: bool,
     prefixes: &HashSet<[u8; 32]>,
     memo: &mut HashMemo,
 ) -> bool {
@@ -2570,11 +2629,16 @@ fn matches_concatenated_lettered_prefix(
     if stem.is_empty() {
         return false;
     }
-    if matches!(last, 'd' | 'r' | 's' | 'y') {
-        // Preserve ordinary inflected forms (`<prefix>d`, `<prefix>r`, `<prefix>s`, `<prefix>y`);
-        // still catch plural-stem glued labels ending in those letters (`<prefix>s<l>` /
-        // `<prefix>es<l>`), routing through the shared direct-lookup helper so authorship-suffix
-        // folding stays consistent with `lookup_hashed_term_or_plural`.
+    let exempt_ordinary_inflection = (!last_was_upper && matches!(last, 'd' | 'r' | 's' | 'y'))
+        || (last_was_upper && stem_all_upper && last == 's');
+    if exempt_ordinary_inflection {
+        // Preserve ordinary lowercase inflected forms (`<prefix>d`, `<prefix>r`, `<prefix>s`,
+        // `<prefix>y`) and all-caps bare plurals (`<PREFIX>S`, e.g. `CHANNELS`, `LANES`); reject
+        // mixed-case uppercase single-letter suffixes (`<prefix>D`/`R`/`S`/`Y`) and non-plural
+        // all-caps suffixes (`<PREFIX>D`/`R`/`Y`), and still catch plural-stem glued labels ending
+        // in those letters (`<prefix>s<l>` / `<prefix>es<l>`), routing through the shared
+        // direct-lookup helper so authorship-suffix folding stays consistent with
+        // `lookup_hashed_term_or_plural`.
         return ["es", "s"].into_iter().any(|suffix| {
             stem.strip_suffix(suffix).is_some_and(|singular| {
                 !singular.is_empty() && lookup_hashed_term_direct(singular, prefixes, memo)
@@ -2587,18 +2651,28 @@ fn matches_concatenated_lettered_prefix(
 fn contains_hashed_lettered_prefix(
     tokens: &[(&str, usize, usize)],
     norm: &str,
+    byte_was_upper: &[bool],
     prefixes: &HashSet<[u8; 32]>,
     memo: &mut HashMemo,
 ) -> bool {
     if prefixes.is_empty() {
         return false;
     }
-    for (idx, &(tok, _, end)) in tokens.iter().enumerate() {
+    for (idx, &(tok, start, end)) in tokens.iter().enumerate() {
         if memo.budget_exceeded {
             return false;
         }
         // Case A: concatenated `<prefix><letter>` or `<prefix>(s|es)<letter>` within a single token.
-        if matches_concatenated_lettered_prefix(tok, prefixes, memo) {
+        let last_was_upper = end
+            .checked_sub(1)
+            .and_then(|pos| byte_was_upper.get(pos).copied())
+            .unwrap_or(false);
+        let stem_all_upper = end
+            .checked_sub(1)
+            .and_then(|stem_end| byte_was_upper.get(start..stem_end))
+            .is_some_and(|slice| slice.iter().all(|&upper| upper));
+        if matches_concatenated_lettered_prefix(tok, last_was_upper, stem_all_upper, prefixes, memo)
+        {
             return true;
         }
         // Case B: `<prefix>[s|es]?<sep>+<single ASCII lowercase letter>` across two adjacent tokens.
@@ -2814,10 +2888,12 @@ fn scan_single_char_runs(
 }
 
 fn validate_normalized_public_neutrality(
-    norm: &str,
+    normalized: &NormalizedHygieneText,
     policy: &TextHygienePolicy,
     memo: &mut HashMemo,
 ) -> Result<(), String> {
+    let norm = normalized.text.as_str();
+    let byte_was_upper = normalized.byte_was_upper.as_slice();
     for domain in &policy.forbidden_domains {
         if contains_domain_suffix(norm, domain) {
             return Err("forbidden-internal-endpoint".to_owned());
@@ -2865,7 +2941,13 @@ fn validate_normalized_public_neutrality(
             .collect();
         let tokens = extract_word_tokens(norm);
         if contains_hashed_term(&tokens, norm, &term_hashes, memo)
-            || contains_hashed_lettered_prefix(&tokens, norm, &lettered_hashes, memo)
+            || contains_hashed_lettered_prefix(
+                &tokens,
+                norm,
+                byte_was_upper,
+                &lettered_hashes,
+                memo,
+            )
         {
             return Err("forbidden-public-neutrality-marker".to_owned());
         }
@@ -2908,11 +2990,11 @@ pub(crate) fn validate_public_neutrality_with_policy(
         return Err("forbidden-bidi-control".to_owned());
     }
     let mut memo = HashMemo::new();
-    let norm = normalize_decoded_for_hygiene(&decoded);
+    let norm = normalize_decoded_for_hygiene_with_case(&decoded);
     validate_normalized_public_neutrality(&norm, policy, &mut memo)?;
     let (stripped, html_changed) = strip_html_markup(&decoded)?;
     let md_source = if html_changed {
-        let stripped_norm = normalize_for_hygiene_checked(&stripped)?;
+        let stripped_norm = normalize_for_hygiene_with_case_checked(&stripped)?;
         memo.hash_ops = 0;
         validate_normalized_public_neutrality(&stripped_norm, policy, &mut memo)?;
         stripped.as_str()
@@ -2921,7 +3003,7 @@ pub(crate) fn validate_public_neutrality_with_policy(
     };
     let (md_stripped, md_changed) = strip_markdown_formatting(md_source);
     if md_changed {
-        let md_norm = normalize_for_hygiene_checked(&md_stripped)?;
+        let md_norm = normalize_for_hygiene_with_case_checked(&md_stripped)?;
         memo.hash_ops = 0;
         validate_normalized_public_neutrality(&md_norm, policy, &mut memo)?;
     }
@@ -4286,12 +4368,15 @@ admitted_crates = []
         for _ in 0..16 {
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
             let candidate = root.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
-            }
+                let mut b = fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
             match builder.create(&candidate) {
                 Ok(()) => return Ok(TempDirGuard(candidate)),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -4737,12 +4822,15 @@ ratio_denominator = 50
             "munio-hygiene-git-range-{}-{nonce:x}-{seq}",
             std::process::id()
         ));
-        let mut dir_builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let dir_builder = {
             use std::os::unix::fs::DirBuilderExt;
-            dir_builder.mode(0o700);
-        }
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let dir_builder = fs::DirBuilder::new();
         dir_builder.create(&git_tmp).map_err(|e| {
             format!(
                 "atomic fixture dir create failed for {}: {e}",
@@ -6043,6 +6131,33 @@ ratio_denominator = 50
             "TrackA",
             "TRACKA",
             "tracka",
+            "trackD",
+            "TrackD",
+            "TRACKD",
+            "trackR",
+            "TrackR",
+            "TRACKR",
+            "trackS",
+            "TrackS",
+            "TRACKSS",
+            "trackY",
+            "TrackY",
+            "TRACKY",
+            "track\u{FF24}",
+            "track\u{FF32}",
+            "track\u{FF33}",
+            "track\u{FF39}",
+            "track\u{1D403}",
+            "track\u{24B9}",
+            "track\u{1F133}",
+            "track\u{1F153}",
+            "track\u{1F173}",
+            "track\u{1F1E9}",
+            "track\u{2145}",
+            "track\u{211B}",
+            "track\u{216E}",
+            "track<b>S</b>",
+            "track*D*",
             "tracksA",
             "tracksa",
             "tracksd",
@@ -6066,6 +6181,13 @@ ratio_denominator = 50
             "tracky",
             "Tracks",
             "TRACKS",
+            "TRACKs",
+            "track\u{FF44}",
+            "track\u{1D41D}",
+            "track\u{24D3}",
+            "track\u{249F}",
+            "track\u{2146}",
+            "track\u{217E}",
             "Multiple tracks remain open.",
             "tracked changes",
             "track1",
@@ -6077,8 +6199,9 @@ ratio_denominator = 50
             );
         }
         // Direct boundary checks for `matches_concatenated_lettered_prefix` (zero hash work on
-        // empty/single-char/non-lowercase/empty-singular inputs, benign `d`/`r`/`s`/`y`
-        // inflections, plural-stem glued labels, and shared authorship-suffix folding).
+        // empty/single-char/non-lowercase/empty-singular inputs, benign lowercase `d`/`r`/`s`/`y`
+        // inflections, all-caps bare plurals, uppercase suffix rejections, plural-stem glued
+        // labels, and shared authorship-suffix folding).
         let mut concat_prefixes = HashSet::new();
         if let Some(h) = hex_to_sha256_bytes(&sha256_hex(b"track")) {
             concat_prefixes.insert(h);
@@ -6091,6 +6214,8 @@ ratio_denominator = 50
             assert!(
                 !matches_concatenated_lettered_prefix(
                     no_hash_tok,
+                    false,
+                    false,
                     &concat_prefixes,
                     &mut empty_memo
                 ),
@@ -6111,6 +6236,8 @@ ratio_denominator = 50
             assert!(
                 !matches_concatenated_lettered_prefix(
                     empty_singular_tok,
+                    false,
+                    false,
                     &empty_digest_set,
                     &mut empty_memo
                 ),
@@ -6123,10 +6250,48 @@ ratio_denominator = 50
             assert!(
                 !matches_concatenated_lettered_prefix(
                     benign_inflection,
+                    false,
+                    false,
                     &concat_prefixes,
                     &mut empty_memo
                 ),
-                "expected benign inflection `{benign_inflection}` to pass"
+                "expected benign lowercase inflection `{benign_inflection}` to pass"
+            );
+        }
+        assert!(
+            !matches_concatenated_lettered_prefix(
+                "tracks",
+                true,
+                true,
+                &concat_prefixes,
+                &mut empty_memo
+            ),
+            "expected all-caps bare plural `TRACKS` to pass"
+        );
+        for all_caps_non_plural in ["trackd", "trackr", "tracky"] {
+            assert!(
+                matches_concatenated_lettered_prefix(
+                    all_caps_non_plural,
+                    true,
+                    true,
+                    &concat_prefixes,
+                    &mut empty_memo
+                ),
+                "expected all-caps non-plural `{all_caps_non_plural}` to be rejected"
+            );
+        }
+        for upper_suffix_match in [
+            "trackd", "trackr", "tracks", "tracky", "batchd", "batchr", "batchs", "batchy",
+        ] {
+            assert!(
+                matches_concatenated_lettered_prefix(
+                    upper_suffix_match,
+                    true,
+                    false,
+                    &concat_prefixes,
+                    &mut empty_memo
+                ),
+                "expected mixed-case uppercase glued lettered match for `{upper_suffix_match}`"
             );
         }
         for glued_match in [
@@ -6148,12 +6313,81 @@ ratio_denominator = 50
             assert!(
                 matches_concatenated_lettered_prefix(
                     glued_match,
+                    false,
+                    false,
                     &concat_prefixes,
                     &mut empty_memo
                 ),
                 "expected glued lettered match for `{glued_match}`"
             );
         }
+        // Verify source-casing metadata across ASCII, fullwidth, math, enclosed, letterlike, and
+        // Roman numeral normalization paths.
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{1D403}'),
+            Some(('d', true))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{1D41D}'),
+            Some(('d', false))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{1D7CE}'),
+            Some(('0', false))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{249F}'),
+            Some(('d', false))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{24B9}'),
+            Some(('d', true))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{24D3}'),
+            Some(('d', false))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{1F133}'),
+            Some(('d', true))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{1F153}'),
+            Some(('d', true))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{1F173}'),
+            Some(('d', true))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{1F1E9}'),
+            Some(('d', true))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{2145}'),
+            Some(('d', true))
+        );
+        assert_eq!(
+            fold_math_alphanumeric_with_case('\u{2146}'),
+            Some(('d', false))
+        );
+        assert_eq!(
+            expand_roman_numeral_with_case('\u{216E}'),
+            Some(("d", true))
+        );
+        assert_eq!(
+            expand_roman_numeral_with_case('\u{217E}'),
+            Some(("d", false))
+        );
+        let multi_byte_norm = normalize_decoded_for_hygiene_with_case(
+            "A\u{00DF}\u{FF24}\u{FF44}\u{2018}\u{201C}\u{2014}\u{2044}\u{2070}\n\u{00C9}",
+        );
+        assert_eq!(
+            multi_byte_norm.text.len(),
+            multi_byte_norm.byte_was_upper.len()
+        );
+        assert_eq!(multi_byte_norm.byte_was_upper.first().copied(), Some(true));
+        assert_eq!(multi_byte_norm.byte_was_upper.last().copied(), Some(true));
         for overlong_num in ["batch 12345", "batch 1234567", "lot 1234567"] {
             assert_eq!(
                 validate_text_neutrality_with_policy(overlong_num, &lb_policy),
@@ -8152,5 +8386,32 @@ diff --git a/README.md b/README.md
 
         let non_numeric_fips = [("fips", 0, 4), ("draft", 5, 10), (alg_tok.as_str(), 11, 15)];
         assert!(!is_standards_citation_context(&non_numeric_fips, 2));
+    }
+
+    #[test]
+    fn ratio_score_requires_bounded_numeric_numerator_in_both_length_and_digits() {
+        let label = ["sc", "ore"].concat();
+        let denom = 100u32;
+        let non_digit_short = format!("{label} foo/{denom}");
+        let mut ops = 0usize;
+        assert_eq!(
+            contains_ratio_score_checked(&non_digit_short, denom, &mut ops),
+            Ok(false),
+            "1..=4 non-digit numerator must not match as a numeric ratio"
+        );
+        let overlong_digits = format!("{label} 12345/{denom}");
+        ops = 0;
+        assert_eq!(
+            contains_ratio_score_checked(&overlong_digits, denom, &mut ops),
+            Ok(false),
+            "5-digit numerator must not match as a 1..=4 digit ratio"
+        );
+        let valid_ratio = format!("{label} 95/{denom}");
+        ops = 0;
+        assert_eq!(
+            contains_ratio_score_checked(&valid_ratio, denom, &mut ops),
+            Ok(true),
+            "1..=4 digit numerator with context must match"
+        );
     }
 }

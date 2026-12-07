@@ -246,6 +246,30 @@
       "expected_reason": "forbidden-public-neutrality-marker"
     },
     {
+      "id": "glued-lettered-prefix-uppercase-d",
+      "text": "Verified by channelD before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-uppercase-r",
+      "text": "Verified by ChannelR before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-uppercase-s",
+      "text": "Verified by channelS before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-uppercase-y",
+      "text": "Verified by ChannelY before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
       "id": "benign-bare-plural-control",
       "text": "Channels and channels remain buffered across CHANNELS.",
       "expected_exit": 0

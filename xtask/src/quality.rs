@@ -5,17 +5,21 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{resolve_input_path, validate_mutant_shard};
+#[cfg(unix)]
+use crate::evidence::ProcessState;
 #[cfg(target_os = "linux")]
 use crate::evidence::parse_linux_proc_stat_state;
-#[cfg(all(unix, not(target_os = "linux")))]
-use crate::evidence::parse_unix_ps_state;
 use crate::evidence::{
-    ProcessState, mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
+    mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
     verify_llvm_cov_json,
 };
+#[cfg(all(unix, not(target_os = "linux")))]
+use crate::evidence::{parse_unix_ps_pgid_has_live_members, parse_unix_ps_state};
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
     GitRunner, build_cargo_mutants_args, parse_and_verify_worker_plan, plan_mutations,
@@ -91,9 +95,32 @@ fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
         .map_err(|err| format!("`/bin/ps -o state= -p {pid}` {err}"))
 }
 
-#[cfg(not(unix))]
-fn probe_process_state(_pid: u32) -> Result<ProcessState, String> {
-    Err("process state inspection is unsupported on non-Unix hosts".to_owned())
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_group_has_live_members(pgid: u32) -> Result<bool, String> {
+    let output = Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["-ax", "-o", "pgid=,state="])
+        .output()
+        .map_err(|e| format!("failed to spawn `/bin/ps -ax -o pgid=,state=`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_unix_ps_pgid_has_live_members(pgid, output.status.success(), &stdout, &stderr)
+        .map_err(|err| format!("`/bin/ps -ax -o pgid=,state=` {err}"))
+}
+
+#[cfg(unix)]
+fn is_benign_pgid_kill_error(pgid: u32, stderr: &str) -> Result<bool, String> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("no such process") {
+        return Ok(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if lower.contains("operation not permitted") {
+        return Ok(!process_group_has_live_members(pgid)?);
+    }
+    let _ = pgid;
+    Ok(false)
 }
 
 #[cfg(unix)]
@@ -107,7 +134,7 @@ fn terminate_process_group(pgid: u32) -> Result<(), String> {
         .map_err(|e| format!("failed to spawn `/bin/kill -s TERM -- {target}`: {e}"))?;
     if !term_out.status.success() {
         let stderr = String::from_utf8_lossy(&term_out.stderr);
-        if stderr.to_ascii_lowercase().contains("no such process") {
+        if is_benign_pgid_kill_error(pgid, &stderr)? {
             return Ok(());
         }
         return Err(format!(
@@ -125,7 +152,7 @@ fn terminate_process_group(pgid: u32) -> Result<(), String> {
         .map_err(|e| format!("failed to spawn `/bin/kill -s KILL -- {target}`: {e}"))?;
     if !kill_out.status.success() {
         let stderr = String::from_utf8_lossy(&kill_out.stderr);
-        if !stderr.to_ascii_lowercase().contains("no such process") {
+        if !is_benign_pgid_kill_error(pgid, &stderr)? {
             return Err(format!(
                 "`/bin/kill -s KILL -- {target}` failed with {}: {}",
                 kill_out.status,
@@ -136,19 +163,17 @@ fn terminate_process_group(pgid: u32) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn terminate_process_group(_pgid: u32) -> Result<(), String> {
-    Err("process-group teardown is unsupported on non-Unix hosts".to_owned())
-}
-
+#[cfg(any(unix, test))]
 struct TempDirCleanup(PathBuf);
 
+#[cfg(any(unix, test))]
 impl Drop for TempDirCleanup {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(any(unix, test))]
 fn read_completed_exit_code(status_file: &Path) -> Result<Option<i32>, String> {
     let raw = match fs::read_to_string(status_file) {
         Ok(content) => content,
@@ -286,43 +311,116 @@ fn build_bounded_command(
     Ok(cmd)
 }
 
-#[cfg(not(unix))]
-fn build_bounded_command(
-    _repo_root: &Path,
-    _program: &str,
-    _args: &[&str],
-    _memory_limit_bytes: Option<u64>,
-    _status_file: &Path,
-) -> Result<Command, String> {
-    Err("blocked: process-group timeout enforcement is unsupported on non-Unix hosts".to_owned())
+#[cfg(any(unix, test))]
+fn evaluate_completed_step_outcome(
+    program: &str,
+    args: &[&str],
+    wait_res: Result<(Option<i32>, String), String>,
+    file_code: Result<Option<i32>, String>,
+    cleanup: Result<(), String>,
+) -> Result<(), String> {
+    let mut err_msg = match wait_res {
+        Err(wait_err) => Some(format!(
+            "blocked: failed waiting for supervisor of `{program} {}`: {wait_err}",
+            args.join(" ")
+        )),
+        Ok((None, status_desc)) => Some(format!(
+            "blocked: command `{program} {}` terminated without exit code ({status_desc})",
+            args.join(" ")
+        )),
+        Ok((Some(0), _)) => match file_code {
+            Ok(Some(0)) => None,
+            Ok(Some(recorded)) => Some(format!(
+                "blocked: command `{program} {}` status-file mismatch (os exit code 0, recorded exit code {recorded})",
+                args.join(" ")
+            )),
+            Ok(None) => Some(format!(
+                "blocked: command `{program} {}` missing recorded supervisor exit status",
+                args.join(" ")
+            )),
+            Err(file_err) => Some(format!("blocked: {file_err}")),
+        },
+        Ok((Some(code), _)) => Some(format!(
+            "blocked: command `{program} {}` failed with exit code {code}",
+            args.join(" ")
+        )),
+    };
+
+    if let Some(ref mut msg) = err_msg {
+        if let Err(cleanup_err) = cleanup {
+            msg.push_str(&format!(" (process-group cleanup error: {cleanup_err})"));
+        }
+        return Err(std::mem::take(msg));
+    }
+
+    cleanup.map_err(|e| format!("blocked: {e}"))
 }
 
+#[cfg(unix)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal supervisor completion helper receiving bounded deadline, status path, and child handles"
+)]
 fn finalize_completed_step(
     program: &str,
     args: &[&str],
     pgid: u32,
-    code: i32,
+    status_file: &Path,
+    deadline: Instant,
+    timeout_secs: u64,
     stdin_guard: Option<std::process::ChildStdin>,
     child: &mut std::process::Child,
 ) -> Result<(), String> {
-    let cleanup = terminate_process_group(pgid);
+    // Release the supervisor's stdin EOF guard first so a legitimately finished supervisor exits
+    // naturally with its authentic OS exit status (`exit "$rc"`). A workload that forged the
+    // writable status file prematurely has not finished yet, so the supervisor remains alive until
+    // the workload completes or the existing deadline expires.
     drop(stdin_guard);
-    let _ = child.kill();
-    let _ = child.wait();
-    if code == 0 {
-        cleanup.map_err(|e| format!("blocked: {e}"))?;
-        return Ok(());
+
+    loop {
+        match probe_process_state(pgid) {
+            Ok(ProcessState::Terminated) => break,
+            Err(probe_err) => {
+                return teardown_and_fail(
+                    pgid,
+                    None,
+                    child,
+                    format!(
+                        "blocked: failed inspecting supervisor for `{program} {}` during completion: {probe_err}",
+                        args.join(" ")
+                    ),
+                );
+            }
+            Ok(ProcessState::Alive) => {
+                if Instant::now() >= deadline {
+                    return teardown_and_fail(
+                        pgid,
+                        None,
+                        child,
+                        format!(
+                            "blocked: command `{program} {}` exceeded timeout of {timeout_secs}s",
+                            args.join(" ")
+                        ),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
     }
-    let mut msg = format!(
-        "blocked: command `{program} {}` failed with exit code {code}",
-        args.join(" ")
-    );
-    if let Err(cleanup_err) = cleanup {
-        msg.push_str(&format!(" (process-group cleanup error: {cleanup_err})"));
-    }
-    Err(msg)
+
+    // The supervisor is now an unreaped zombie: its authentic OS exit status is already locked in
+    // the kernel and its PID/PGID remains reserved until `child.wait()`, so process-group teardown
+    // cannot hit a recycled PGID and cannot alter the supervisor's exit status.
+    let cleanup = terminate_process_group(pgid);
+    let wait_res = child
+        .wait()
+        .map(|status| (status.code(), format!("{status}")))
+        .map_err(|err| err.to_string());
+    let file_code = read_completed_exit_code(status_file);
+    evaluate_completed_step_outcome(program, args, wait_res, file_code, cleanup)
 }
 
+#[cfg(unix)]
 fn teardown_and_fail(
     pgid: u32,
     stdin_guard: Option<std::process::ChildStdin>,
@@ -352,12 +450,13 @@ fn run_step_with_timeout(
         args,
         timeout_secs,
         memory_limit_bytes,
-        std::env::var_os("MUNIO_TEST_TMPDIR"),
+        None,
         None,
         None,
     )
 }
 
+#[cfg(unix)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper separating test-injected temp dir and stdio pipes from production defaults"
@@ -394,12 +493,21 @@ fn run_step_with_timeout_options(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
-        // Inspect completion before checking supervisor liveness so `child` remains unreaped
-        // (keeping `pgid` reserved by the OS) while `terminate_process_group(pgid)` tears down
-        // any surviving descendants in the group.
+        // Treat the supervisor status file strictly as a completion hint: once populated, release
+        // the stdin EOF guard, wait (bounded by `deadline`) for the supervisor to terminate
+        // unreaped, tear down surviving descendants, and verify the reaped OS exit status.
         match read_completed_exit_code(&status_file) {
-            Ok(Some(code)) => {
-                return finalize_completed_step(program, args, pgid, code, stdin_guard, &mut child);
+            Ok(Some(_hint)) => {
+                return finalize_completed_step(
+                    program,
+                    args,
+                    pgid,
+                    &status_file,
+                    deadline,
+                    timeout_secs,
+                    stdin_guard,
+                    &mut child,
+                );
             }
             Err(status_err) => {
                 return teardown_and_fail(
@@ -416,12 +524,14 @@ fn run_step_with_timeout_options(
         // still owns `pgid`, so `terminate_process_group(pgid)` cannot hit a recycled PGID.
         match probe_process_state(pgid) {
             Ok(ProcessState::Terminated) => match read_completed_exit_code(&status_file) {
-                Ok(Some(code)) => {
+                Ok(Some(_hint)) => {
                     return finalize_completed_step(
                         program,
                         args,
                         pgid,
-                        code,
+                        &status_file,
+                        deadline,
+                        timeout_secs,
                         stdin_guard,
                         &mut child,
                     );
@@ -480,10 +590,28 @@ fn run_step_with_timeout_options(
     }
 }
 
+#[cfg(not(unix))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper matching the Unix bounded-step runner signature"
+)]
+fn run_step_with_timeout_options(
+    _repo_root: &Path,
+    _program: &str,
+    _args: &[&str],
+    _timeout_secs: u64,
+    _memory_limit_bytes: Option<u64>,
+    _temp_base_override: Option<OsString>,
+    _stdout_cfg: Option<Stdio>,
+    _stderr_cfg: Option<Stdio>,
+) -> Result<(), String> {
+    Err("blocked: process-group timeout enforcement is unsupported on non-Unix hosts".to_owned())
+}
+
 /// Resolve the base directory used for bounded-step supervisor status directories.
 ///
-/// Honors an explicit `MUNIO_TEST_TMPDIR` override (when non-empty) or falls back to
-/// [`std::env::temp_dir`], and normalizes the result to an absolute path via
+/// Defaults in production to [`std::env::temp_dir`] (accepting an explicit test-only
+/// `override_dir` when non-empty) and normalizes the result to an absolute path via
 /// [`std::path::absolute`] so parent and child processes with distinct working directories
 /// always agree on the status-file location.
 fn resolve_temp_base_dir(override_dir: Option<OsString>) -> Result<PathBuf, String> {
@@ -538,7 +666,7 @@ fn create_exclusive_temp_dir_with_override(
 }
 
 fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
-    create_exclusive_temp_dir_with_override(prefix, std::env::var_os("MUNIO_TEST_TMPDIR"))
+    create_exclusive_temp_dir_with_override(prefix, None)
 }
 
 /// Run `cargo llvm-cov` and verify per-file coverage floors declared in `ci/gates.toml`.
@@ -831,6 +959,11 @@ pub(crate) fn run_ci(
 mod tests {
     use super::*;
 
+    fn test_temp_dir_override() -> Option<OsString> {
+        std::env::var_os("MUNIO_TEST_TMPDIR")
+    }
+
+    #[cfg(unix)]
     #[test]
     fn build_bounded_command_enforces_platform_memory_control() -> Result<(), String> {
         let root = Path::new(".");
@@ -841,7 +974,7 @@ mod tests {
             "relative status_file must fail closed, got {rel_err:?}"
         );
 
-        let status_file = resolve_temp_base_dir(None)?.join("exit-status");
+        let status_file = resolve_temp_base_dir(test_temp_dir_override())?.join("exit-status");
         let res = build_bounded_command(root, "true", &[], Some(1024 * 1024), &status_file);
         let zero_res = build_bounded_command(root, "true", &[], Some(0), &status_file);
         #[cfg(target_os = "linux")]
@@ -890,6 +1023,120 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn run_step_with_timeout_fails_closed_on_non_unix() {
+        let res = run_step_with_timeout(Path::new("."), "true", &[], 5, None);
+        assert!(
+            matches!(res, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("non-Unix")),
+            "expected fail-closed non-Unix error, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn evaluate_completed_step_outcome_requires_zero_os_exit_and_matching_status_file() {
+        assert_eq!(
+            evaluate_completed_step_outcome(
+                "cargo",
+                &["kani"],
+                Ok((Some(0), "exit status: 0".to_owned())),
+                Ok(Some(0)),
+                Ok(()),
+            ),
+            Ok(())
+        );
+
+        let mismatch = evaluate_completed_step_outcome(
+            "cargo",
+            &["kani"],
+            Ok((Some(0), "exit status: 0".to_owned())),
+            Ok(Some(1)),
+            Ok(()),
+        );
+        assert!(
+            matches!(mismatch, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("status-file mismatch")),
+            "expected mismatch failure, got {mismatch:?}"
+        );
+
+        let missing = evaluate_completed_step_outcome(
+            "cargo",
+            &["kani"],
+            Ok((Some(0), "exit status: 0".to_owned())),
+            Ok(None),
+            Ok(()),
+        );
+        assert!(
+            matches!(missing, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("missing recorded")),
+            "expected missing-file failure, got {missing:?}"
+        );
+
+        let file_err = evaluate_completed_step_outcome(
+            "cargo",
+            &["kani"],
+            Ok((Some(0), "exit status: 0".to_owned())),
+            Err("malformed supervisor exit status".to_owned()),
+            Ok(()),
+        );
+        assert!(
+            matches!(file_err, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("malformed")),
+            "expected malformed-file failure, got {file_err:?}"
+        );
+
+        let cleanup_err = evaluate_completed_step_outcome(
+            "cargo",
+            &["kani"],
+            Ok((Some(0), "exit status: 0".to_owned())),
+            Ok(Some(0)),
+            Err("kill failed".to_owned()),
+        );
+        assert!(
+            matches!(cleanup_err, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("kill failed")),
+            "expected cleanup failure, got {cleanup_err:?}"
+        );
+
+        let nonzero_os = evaluate_completed_step_outcome(
+            "cargo",
+            &["kani"],
+            Ok((Some(7), "exit status: 7".to_owned())),
+            Ok(Some(0)),
+            Ok(()),
+        );
+        assert!(
+            matches!(nonzero_os, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("exit code 7")),
+            "expected non-zero OS exit failure, got {nonzero_os:?}"
+        );
+
+        let signaled = evaluate_completed_step_outcome(
+            "cargo",
+            &["kani"],
+            Ok((None, "signal: 9".to_owned())),
+            Ok(Some(0)),
+            Err("cleanup err".to_owned()),
+        );
+        assert!(
+            matches!(
+                signaled,
+                Err(ref msg)
+                    if msg.starts_with("blocked:")
+                        && msg.contains("terminated without exit code")
+                        && msg.contains("cleanup err")
+            ),
+            "expected signal failure with cleanup context, got {signaled:?}"
+        );
+
+        let wait_err = evaluate_completed_step_outcome(
+            "cargo",
+            &["kani"],
+            Err("ECHILD".to_owned()),
+            Ok(Some(0)),
+            Ok(()),
+        );
+        assert!(
+            matches!(wait_err, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("ECHILD")),
+            "expected wait error failure, got {wait_err:?}"
+        );
+    }
+
     #[cfg(unix)]
     fn wait_for_process_terminated(pid: u32, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
@@ -903,6 +1150,37 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_process_identity(pid: u32) -> Option<String> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close_paren = stat.rfind(')')?;
+        let fields: Vec<&str> = stat[close_paren + 1..].split_whitespace().collect();
+        // After `)` (comm): index 0 is state, index 1 is ppid (field 4), index 19 is starttime (field 22).
+        let ppid = *fields.get(1)?;
+        let starttime = *fields.get(19)?;
+        Some(format!("{ppid}:{starttime}"))
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn probe_process_identity(pid: u32) -> Option<String> {
+        let pid_str = pid.to_string();
+        let output = Command::new("/bin/ps")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args(["-o", "ppid=,lstart=", "-p", &pid_str])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let identity = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if identity.is_empty() {
+            None
+        } else {
+            Some(identity)
         }
     }
 
@@ -948,14 +1226,29 @@ mod tests {
             .map_err(|e| format!("spawn zombie control: {e}"))?;
         let zombie_pid = zombie.id();
         let zombie_res = wait_for_process_terminated(zombie_pid, Duration::from_secs(2));
+        let pre_reap_identity = probe_process_identity(zombie_pid);
         let _ = zombie.wait();
         zombie_res?;
 
-        // Reaped / absent PID control.
-        assert_eq!(
-            probe_process_state(zombie_pid),
-            Ok(ProcessState::Terminated)
-        );
+        // Reaped / absent PID control: tolerate OS PID reassignment by comparing recorded
+        // process identity (`ppid` + start time) if the numeric PID became live again.
+        match probe_process_state(zombie_pid) {
+            Ok(ProcessState::Terminated) => {}
+            Ok(ProcessState::Alive) => {
+                let post_reap_identity = probe_process_identity(zombie_pid);
+                assert!(
+                    pre_reap_identity.is_some()
+                        && post_reap_identity.is_some()
+                        && post_reap_identity != pre_reap_identity,
+                    "reaped pid {zombie_pid} remained alive with unchanged identity {pre_reap_identity:?} / {post_reap_identity:?}"
+                );
+            }
+            Err(err) => {
+                return Err(format!(
+                    "post-reap probe failed for pid {zombie_pid}: {err}"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -971,7 +1264,10 @@ mod tests {
         assert!(resolved_custom.is_absolute());
         assert_eq!(resolved_custom, expected_custom);
 
-        let dir = create_exclusive_temp_dir("munio-xtask-status-test")?;
+        let dir = create_exclusive_temp_dir_with_override(
+            "munio-xtask-status-test",
+            test_temp_dir_override(),
+        )?;
         let _guard = TempDirCleanup(dir.clone());
         let missing = dir.join("missing");
         assert_eq!(read_completed_exit_code(&missing), Ok(None));
@@ -998,31 +1294,34 @@ mod tests {
         use std::sync::mpsc;
 
         let root = Path::new(".");
+        let run_test_step = |program: &str, args: &[&str], timeout_secs: u64| {
+            run_step_with_timeout_options(
+                root,
+                program,
+                args,
+                timeout_secs,
+                None,
+                test_temp_dir_override(),
+                None,
+                None,
+            )
+        };
 
-        assert_eq!(
-            run_step_with_timeout(root, "/bin/sh", &["-c", "exit 0"], 5, None),
-            Ok(())
-        );
+        assert_eq!(run_test_step("/bin/sh", &["-c", "exit 0"], 5), Ok(()));
 
         // Child-stdin EOF contract: bounded workloads always receive `/dev/null` on stdin.
         assert_eq!(
-            run_step_with_timeout(
-                root,
-                "/bin/sh",
-                &["-c", "data=$(cat); test -z \"$data\""],
-                5,
-                None
-            ),
+            run_test_step("/bin/sh", &["-c", "data=$(cat); test -z \"$data\""], 5,),
             Ok(())
         );
 
-        let failed = run_step_with_timeout(root, "/bin/sh", &["-c", "exit 7"], 5, None);
+        let failed = run_test_step("/bin/sh", &["-c", "exit 7"], 5);
         assert!(
             matches!(failed, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("exit code 7")),
             "expected exit-code-7 failure, got {failed:?}"
         );
 
-        let timed_out = run_step_with_timeout(root, "/bin/sh", &["-c", "sleep 30"], 1, None);
+        let timed_out = run_test_step("/bin/sh", &["-c", "sleep 30"], 1);
         assert!(
             matches!(timed_out, Err(ref msg) if msg.contains("exceeded timeout")),
             "expected timeout failure, got {timed_out:?}"
@@ -1030,7 +1329,10 @@ mod tests {
 
         // Relative temporary-directory override with distinct caller and repository working dirs
         // must still resolve to a single shared absolute status path.
-        let rel_scratch = create_exclusive_temp_dir("munio-xtask-reltmp")?;
+        let rel_scratch = create_exclusive_temp_dir_with_override(
+            "munio-xtask-reltmp",
+            test_temp_dir_override(),
+        )?;
         let _rel_scratch_guard = TempDirCleanup(rel_scratch.clone());
         let distinct_repo_dir = rel_scratch.join("distinct-repo-root");
         fs::create_dir(&distinct_repo_dir).map_err(|e| format!("mkdir distinct_repo_dir: {e}"))?;
@@ -1055,9 +1357,107 @@ mod tests {
             Ok(())
         );
 
+        // Premature completion metadata regressions: a workload writing `0\n` into the supervisor
+        // status file before finishing cannot make a failing, killed, or hanging workload pass.
+        let spoof_base = create_exclusive_temp_dir_with_override(
+            "munio-xtask-spoof-base",
+            test_temp_dir_override(),
+        )?;
+        let _spoof_base_guard = TempDirCleanup(spoof_base.clone());
+        let spoof_base_str = spoof_base
+            .to_str()
+            .ok_or_else(|| "non-utf8 spoof base path".to_owned())?;
+
+        // Case 1: workload forges `0\n`, pauses so the parent observes the hint while the
+        // workload is still running, then exits `7`.
+        let spoof_exit7_script = concat!(
+            "for d in \"$1\"/munio-xtask-pgroup-*; do ",
+            "if [ -d \"$d\" ]; then printf '0\\n' > \"$d/exit-status\"; fi; ",
+            "done; ",
+            "sleep 1; exit 7",
+        );
+        let spoof_exit7 = run_step_with_timeout_options(
+            root,
+            "/bin/sh",
+            &["-c", spoof_exit7_script, "_", spoof_base_str],
+            5,
+            None,
+            Some(spoof_base.as_os_str().to_os_string()),
+            None,
+            None,
+        );
+        assert!(
+            matches!(spoof_exit7, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("exit code 7")),
+            "forged zero status file must not mask non-zero exit code 7, got {spoof_exit7:?}"
+        );
+
+        // Case 2: workload forges `0\n` and kills its supervisor with SIGKILL.
+        let spoof_sigkill_script = concat!(
+            "for d in \"$1\"/munio-xtask-pgroup-*; do ",
+            "if [ -d \"$d\" ]; then printf '0\\n' > \"$d/exit-status\"; fi; ",
+            "done; ",
+            "kill -9 \"$PPID\"",
+        );
+        let spoof_sigkill = run_step_with_timeout_options(
+            root,
+            "/bin/sh",
+            &["-c", spoof_sigkill_script, "_", spoof_base_str],
+            5,
+            None,
+            Some(spoof_base.as_os_str().to_os_string()),
+            None,
+            None,
+        );
+        assert!(
+            matches!(spoof_sigkill, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("terminated without exit code")),
+            "forged zero status file must not mask signaled supervisor exit, got {spoof_sigkill:?}"
+        );
+
+        // Case 3: workload forges `0\n`, spawns a descendant, and hangs past the deadline.
+        let spoof_hang_pid_file = spoof_base.join("spoof-hang-descendant.pid");
+        let spoof_hang_pid_str = spoof_hang_pid_file
+            .to_str()
+            .ok_or_else(|| "non-utf8 spoof hang pid file".to_owned())?;
+        let spoof_hang_script = concat!(
+            "sleep 30 & printf '%s' \"$!\" > \"$2\"; ",
+            "for d in \"$1\"/munio-xtask-pgroup-*; do ",
+            "if [ -d \"$d\" ]; then printf '0\\n' > \"$d/exit-status\"; fi; ",
+            "done; ",
+            "sleep 30",
+        );
+        let spoof_hang = run_step_with_timeout_options(
+            root,
+            "/bin/sh",
+            &[
+                "-c",
+                spoof_hang_script,
+                "_",
+                spoof_base_str,
+                spoof_hang_pid_str,
+            ],
+            1,
+            None,
+            Some(spoof_base.as_os_str().to_os_string()),
+            None,
+            None,
+        );
+        assert!(
+            matches!(spoof_hang, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("exceeded timeout")),
+            "forged zero status file must not mask hanging workload timeout, got {spoof_hang:?}"
+        );
+        let spoof_hang_pid: u32 = fs::read_to_string(&spoof_hang_pid_file)
+            .map_err(|e| format!("read spoof hang descendant pid: {e}"))?
+            .trim()
+            .parse()
+            .map_err(|e| format!("parse spoof hang descendant pid: {e}"))?;
+        wait_for_process_terminated(spoof_hang_pid, Duration::from_secs(2))?;
+
         // Orphaned grandchild spawned by a succeeding command must be terminated while the
         // supervisor still owns the PGID.
-        let tmp = create_exclusive_temp_dir("munio-xtask-orphan-test")?;
+        let tmp = create_exclusive_temp_dir_with_override(
+            "munio-xtask-orphan-test",
+            test_temp_dir_override(),
+        )?;
         let _tmp_guard = TempDirCleanup(tmp.clone());
         let pid_file = tmp.join("grandchild.pid");
         let pid_file_str = pid_file
@@ -1065,13 +1465,7 @@ mod tests {
             .ok_or_else(|| "non-utf8 pid file path".to_owned())?;
         let orphan_script = "sleep 30 & printf '%s' \"$!\" > \"$1\"; exit 0";
         assert_eq!(
-            run_step_with_timeout(
-                root,
-                "/bin/sh",
-                &["-c", orphan_script, "_", pid_file_str],
-                5,
-                None
-            ),
+            run_test_step("/bin/sh", &["-c", orphan_script, "_", pid_file_str], 5),
             Ok(())
         );
         let grandchild_pid: u32 = fs::read_to_string(&pid_file)
@@ -1097,7 +1491,7 @@ mod tests {
             &["-c", prem_script, "_", prem_pid_file_str],
             5,
             None,
-            std::env::var_os("MUNIO_TEST_TMPDIR"),
+            test_temp_dir_override(),
             Some(Stdio::from(out_write)),
             None,
         );
