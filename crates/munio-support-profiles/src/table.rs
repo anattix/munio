@@ -4595,7 +4595,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
             CellState::NotApplicable,
             CellState::NotApplicable,
         ],
-        requires_mdm: false,
+        requires_mdm: true,
     },
     CapabilityEntry {
         id: "VUL-001",

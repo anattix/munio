@@ -124,12 +124,18 @@ pub fn resolve_triple(
     }
 
     // 4. AF-25 INT-007 MDM prerequisite check in `self` mode on `SP-MAC-ARM64`.
-    if (capability.requires_mdm || capability.id == "INT-007")
+    if capability.requires_mdm
         && mode == OperatingMode::SelfMode
         && profile == SupportProfileId::SpMacArm64
     {
         match ctx.mdm {
             MdmPrerequisiteState::Available => {}
+            MdmPrerequisiteState::Unknown => {
+                return Err(TargetError::MissingIntegrationPrerequisite {
+                    integration: "INT-007",
+                    code: "mdm-prerequisite-unknown",
+                });
+            }
             MdmPrerequisiteState::ConnectorUnreachableOrOffline => {
                 return Err(TargetError::MissingIntegrationPrerequisite {
                     integration: "INT-007",
@@ -254,7 +260,9 @@ mod tests {
         assert_eq!(OperatingMode::ALL.len(), 3);
         assert_eq!(SupportProfileId::ALL.len(), 13);
 
-        let ctx = IntegrationContext::default();
+        let ctx = IntegrationContext {
+            mdm: MdmPrerequisiteState::Available,
+        };
         let mut supported = 0usize;
         let mut partial = 0usize;
         let mut not_supported = 0usize;
@@ -289,8 +297,26 @@ mod tests {
     #[test]
     fn af25_int007_mdm_four_state_table_is_identical_for_discovery_and_dependents()
     -> Result<(), TargetError> {
+        let int007 = find_capability("INT-007");
+        assert!(int007.is_some_and(|c| c.requires_mdm));
+
         let caps = ["INT-007", "PAT-005", "POL-018"];
         for cap_id in caps {
+            // Default context is fail-closed (`MdmPrerequisiteState::Unknown`).
+            let unknown = resolve_capability(
+                cap_id,
+                OperatingMode::SelfMode,
+                "SP-MAC-ARM64",
+                IntegrationContext::default(),
+            );
+            assert_eq!(
+                unknown,
+                Err(TargetError::MissingIntegrationPrerequisite {
+                    integration: "INT-007",
+                    code: "mdm-prerequisite-unknown",
+                })
+            );
+
             let ok = resolve_capability(
                 cap_id,
                 OperatingMode::SelfMode,
@@ -390,7 +416,7 @@ mod tests {
                 &ios,
                 IntegrationContext::default()
             ),
-            Err(TargetError::UnknownOsRelease { .. })
+            Err(TargetError::UnknownOsFamily { .. })
         ));
 
         let arm_bare_metal = TargetDescriptor {

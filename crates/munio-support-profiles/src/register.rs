@@ -3,6 +3,11 @@
 use alloc::string::{String, ToString};
 use core::fmt;
 
+use munio_contracts::ids::format_escaped_bounded;
+
+/// Maximum displayed characters for untrusted dynamic strings in diagnostics.
+const MAX_DIAG_CHARS: usize = 64;
+
 /// Operating mode of a Munio command or capability query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OperatingMode {
@@ -360,9 +365,14 @@ impl SupportProfileId {
     }
 }
 
-/// Four-state INT-007 external MDM prerequisite table (AF-25).
+/// INT-007 external MDM prerequisite state table (AF-25).
+///
+/// Defaults to [`MdmPrerequisiteState::Unknown`] so callers cannot implicitly claim MDM
+/// availability without observing or supplying an explicit prerequisite state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MdmPrerequisiteState {
+    /// Prerequisite state has not been observed or supplied (fail-closed default).
+    Unknown,
     /// Connector reachable, target enrolled, push certificate valid.
     Available,
     /// Connector unreachable or host offline.
@@ -378,6 +388,7 @@ impl MdmPrerequisiteState {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
+            "unknown" => Some(Self::Unknown),
             "available" => Some(Self::Available),
             "connector-unreachable" => Some(Self::ConnectorUnreachableOrOffline),
             "target-unenrolled" => Some(Self::TargetUnenrolled),
@@ -397,7 +408,7 @@ pub struct IntegrationContext {
 impl Default for IntegrationContext {
     fn default() -> Self {
         Self {
-            mdm: MdmPrerequisiteState::Available,
+            mdm: MdmPrerequisiteState::Unknown,
         }
     }
 }
@@ -429,7 +440,12 @@ pub enum TargetError {
         /// Unrecognized profile ID.
         profile: String,
     },
-    /// Target OS family or release is outside the supported profiles.
+    /// Target OS family is outside the supported profiles.
+    UnknownOsFamily {
+        /// Observed OS family.
+        os_family: String,
+    },
+    /// Target OS release is outside the supported profiles for a recognized OS family.
     UnknownOsRelease {
         /// Observed OS family.
         os_family: String,
@@ -466,6 +482,7 @@ impl TargetError {
         match self {
             Self::UnknownCapability { .. } => "unknown-capability",
             Self::UnknownProfile { .. } => "unknown-profile",
+            Self::UnknownOsFamily { .. } => "unknown-os-family",
             Self::UnknownOsRelease { .. } => "unknown-os-release",
             Self::UnknownEdition { .. } => "unknown-edition",
             Self::UnknownArchitecture { .. } => "unknown-architecture",
@@ -478,19 +495,40 @@ impl fmt::Display for TargetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownCapability { capability } => {
-                write!(f, "unknown capability `{capability}`")
+                let safe = format_escaped_bounded(capability, MAX_DIAG_CHARS);
+                write!(f, "unknown capability `{safe}`")
             }
             Self::UnknownProfile { profile } => {
-                write!(f, "unknown support profile `{profile}`")
+                let safe = format_escaped_bounded(profile, MAX_DIAG_CHARS);
+                write!(f, "unknown support profile `{safe}`")
+            }
+            Self::UnknownOsFamily { os_family } => {
+                let safe = format_escaped_bounded(os_family, MAX_DIAG_CHARS);
+                write!(f, "unknown OS family `{safe}`")
             }
             Self::UnknownOsRelease { os_family, release } => {
-                write!(f, "unknown OS release `{release}` for family `{os_family}`")
+                let safe_release = format_escaped_bounded(release, MAX_DIAG_CHARS);
+                let safe_family = format_escaped_bounded(os_family, MAX_DIAG_CHARS);
+                write!(
+                    f,
+                    "unknown OS release `{safe_release}` for family `{safe_family}`"
+                )
             }
             Self::UnknownEdition { os_family, edition } => {
-                write!(f, "unknown edition `{edition}` for family `{os_family}`")
+                let safe_edition = format_escaped_bounded(edition, MAX_DIAG_CHARS);
+                let safe_family = format_escaped_bounded(os_family, MAX_DIAG_CHARS);
+                write!(
+                    f,
+                    "unknown edition `{safe_edition}` for family `{safe_family}`"
+                )
             }
             Self::UnknownArchitecture { os_family, arch } => {
-                write!(f, "unknown architecture `{arch}` for family `{os_family}`")
+                let safe_arch = format_escaped_bounded(arch, MAX_DIAG_CHARS);
+                let safe_family = format_escaped_bounded(os_family, MAX_DIAG_CHARS);
+                write!(
+                    f,
+                    "unknown architecture `{safe_arch}` for family `{safe_family}`"
+                )
             }
             Self::MissingIntegrationPrerequisite { integration, code } => {
                 write!(f, "missing prerequisite for {integration}: {code}")
@@ -505,7 +543,7 @@ impl core::error::Error for TargetError {}
 ///
 /// # Errors
 ///
-/// Returns a typed [`TargetError`] (`UnknownOsRelease`, `UnknownEdition`, or
+/// Returns a typed [`TargetError`] (`UnknownOsFamily`, `UnknownOsRelease`, `UnknownEdition`, or
 /// `UnknownArchitecture`) for any unrecognized or out-of-scope platform (including mobile OSes,
 /// BSD, Arm64 bare metal, or unprofiled Linux distributions such as SUSE).
 pub fn discover_profile(target: &TargetDescriptor) -> Result<SupportProfileId, TargetError> {
@@ -702,9 +740,8 @@ pub fn discover_profile(target: &TargetDescriptor) -> Result<SupportProfileId, T
                 })
             }
         }
-        _ => Err(TargetError::UnknownOsRelease {
+        _ => Err(TargetError::UnknownOsFamily {
             os_family: family.to_string(),
-            release: release.to_string(),
         }),
     }
 }
@@ -770,6 +807,7 @@ mod tests {
         assert_eq!(SupportProfileId::parse("SP-UNKNOWN"), None);
 
         let mdm_states = [
+            (MdmPrerequisiteState::Unknown, "unknown"),
             (MdmPrerequisiteState::Available, "available"),
             (
                 MdmPrerequisiteState::ConnectorUnreachableOrOffline,
@@ -785,6 +823,10 @@ mod tests {
             assert_eq!(MdmPrerequisiteState::parse(expected), Some(state));
         }
         assert_eq!(MdmPrerequisiteState::parse("other"), None);
+        assert_eq!(
+            IntegrationContext::default().mdm,
+            MdmPrerequisiteState::Unknown
+        );
     }
 
     #[test]
@@ -803,6 +845,13 @@ mod tests {
                 },
                 "unknown-profile",
                 "SP-X",
+            ),
+            (
+                TargetError::UnknownOsFamily {
+                    os_family: "freebsd".to_string(),
+                },
+                "unknown-os-family",
+                "freebsd",
             ),
             (
                 TargetError::UnknownOsRelease {
@@ -844,6 +893,37 @@ mod tests {
                 msg.contains(expected_substr),
                 "display `{msg}` missing `{expected_substr}`"
             );
+        }
+
+        // Control characters and oversized inputs are escaped and bounded in Display.
+        let hostile = format!("evil\x1b[31m\n{}", "a".repeat(200));
+        for err in [
+            TargetError::UnknownCapability {
+                capability: hostile.clone(),
+            },
+            TargetError::UnknownProfile {
+                profile: hostile.clone(),
+            },
+            TargetError::UnknownOsFamily {
+                os_family: hostile.clone(),
+            },
+            TargetError::UnknownOsRelease {
+                os_family: hostile.clone(),
+                release: hostile.clone(),
+            },
+            TargetError::UnknownEdition {
+                os_family: hostile.clone(),
+                edition: hostile.clone(),
+            },
+            TargetError::UnknownArchitecture {
+                os_family: hostile.clone(),
+                arch: hostile,
+            },
+        ] {
+            let rendered = format!("{err}");
+            assert!(!rendered.contains('\x1b'));
+            assert!(!rendered.contains('\n'));
+            assert!(rendered.contains("[truncated]"));
         }
     }
 
@@ -1031,7 +1111,7 @@ mod tests {
             ),
             (
                 td("freebsd", "freebsd-14", "base", "x86_64"),
-                "unknown-os-release",
+                "unknown-os-family",
             ),
         ];
         for (target, expected_code) in invalid {

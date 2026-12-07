@@ -1,4 +1,5 @@
-//! Evidence 0.2 five-profile verifier, exact `schema_version` dispatcher, and lossless legacy 0.1 adapter.
+//! Evidence 0.2 five-profile schema validator, authenticated signature verifier,
+//! exact `schema_version` dispatcher, and lossless legacy 0.1 adapter.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -7,11 +8,25 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{Sha256Digest, Sha512Digest};
+use munio_contracts::ids::format_escaped_bounded;
 use munio_contracts::mcj1::{self, JsonValue, Mcj1Error};
 
 use crate::base64::{decode_standard, encode_standard};
+use crate::ocsf::eligible_ocsf_class_uid;
 use crate::{EVIDENCE_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION};
+
+/// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
+pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio.evidence.legacy01.record_id.v1\0";
+
+/// Maximum byte length for bounded identifier, provenance, version, and digest tokens.
+const MAX_TOKEN_BYTES: usize = 256;
+
+/// Maximum byte length for bounded free-text observation values.
+const MAX_TEXT_BYTES: usize = 4096;
+
+/// Maximum displayed characters for untrusted dynamic strings in diagnostics.
+const MAX_DIAG_CHARS: usize = 64;
 
 /// Known legacy 0.1 top-level keys required to select the read-only legacy branch.
 const LEGACY_REQUIRED_KEYS: [&str; 8] = [
@@ -39,7 +54,7 @@ const RESERVED_LEGACY_SOURCE_MEMBERS: [&str; 5] = [
 pub enum EvidenceProfile {
     /// Compliance check assessment (`compliance-assessment`, OCSF 2003).
     ComplianceAssessment,
-    /// Asset/device inventory observation (`inventory-observation`, OCSF 5001).
+    /// Asset/device inventory observation (`inventory-observation`, OCSF 5001 for device/asset).
     InventoryObservation,
     /// Vulnerability finding (`vulnerability-finding`, OCSF 2002).
     VulnerabilityFinding,
@@ -75,7 +90,10 @@ impl EvidenceProfile {
         }
     }
 
-    /// Pinned OCSF 1.10.0 class UID, or `None` for native-only profiles.
+    /// Static OCSF 1.10.0 class UID associated with this profile family when eligible.
+    ///
+    /// Record-level eligibility (for example, `inventory-observation` device/asset subject kinds)
+    /// is evaluated by [`crate::ocsf::eligible_ocsf_class_uid`].
     #[must_use]
     pub const fn ocsf_class_uid(self) -> Option<u16> {
         match self {
@@ -170,6 +188,73 @@ impl OriginalSignatureCheck {
     }
 }
 
+/// Explicit state of cryptographic signature verification on a validated evidence record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignatureVerificationState {
+    /// Structural and semantic schema validation only; cryptographic signatures were NOT verified.
+    UnverifiedSchemaOnly,
+    /// Outer signature (and any claimed-verified embedded legacy signature) cryptographically verified.
+    Authenticated,
+}
+
+impl SignatureVerificationState {
+    /// Stable wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnverifiedSchemaOnly => "unverified_schema_only",
+            Self::Authenticated => "authenticated",
+        }
+    }
+}
+
+/// Context distinguishing which signature envelope is being authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignatureContext {
+    /// Outer record signature covering canonical MCJ-1 JSON excluding `"signature"`.
+    OuterRecord,
+    /// Embedded legacy 0.1 `original_signature` covering decoded original canonical JSON excluding `"signature"`.
+    EmbeddedLegacyOriginal,
+}
+
+impl SignatureContext {
+    /// Wire label for diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OuterRecord => "outer_record",
+            Self::EmbeddedLegacyOriginal => "embedded_legacy_original",
+        }
+    }
+}
+
+/// Signature envelope extracted from an evidence record for cryptographic verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureEnvelope {
+    /// Signer identifier.
+    pub signer: String,
+    /// Signature algorithm identifier.
+    pub algorithm: String,
+    /// Signature digest or encoded signature value.
+    pub digest: String,
+}
+
+/// Cryptographic signature verification seam injected by callers that hold trust roots.
+pub trait EvidenceSignatureVerifier {
+    /// Verify `signature` over the canonical `signing_payload` bytes in `context`.
+    ///
+    /// # Errors
+    ///
+    /// Implementations must return an error whenever the signature is missing, untrusted,
+    /// malformed, or does not authenticate `signing_payload`.
+    fn verify_signature(
+        &self,
+        context: SignatureContext,
+        signing_payload: &[u8],
+        signature: &SignatureEnvelope,
+    ) -> Result<(), EvidenceError>;
+}
+
 /// Metadata supplied by an importing authority when adapting a legacy 0.1 record to 0.2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyImportContext {
@@ -193,30 +278,46 @@ pub struct LegacyImportContext {
     pub import_digest: String,
 }
 
-/// Verified evidence record returned by [`verify_evidence_bytes`].
+/// Schema-validated evidence record returned by [`validate_evidence_schema_bytes`].
+///
+/// Always carries [`SignatureVerificationState::UnverifiedSchemaOnly`] unless authenticated
+/// through [`verify_evidence_authenticated`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedEvidence {
+pub struct SchemaValidatedEvidence {
     /// Selected dispatch branch (`0.2` or read-only `0.1`).
     pub branch: DispatchBranch,
     /// Contract schema version (`"0.2"` or `"0.1"`).
     pub schema_version: &'static str,
     /// Validated evidence profile.
     pub profile: EvidenceProfile,
-    /// Record identifier (`legacy-sha256:<hex>` for unadapted 0.1 records).
+    /// Logical record identifier (canonical domain-separated `legacy-sha256:<hex>` for 0.1 records).
     pub record_id: String,
+    /// Raw input SHA-256 hex digest preserved separately for lossless legacy provenance.
+    pub raw_sha256: Option<String>,
     /// Tenant scope identifier.
     pub tenant_id: String,
     /// Authority origin (`Native` or `Imported`).
     pub origin: AuthorityOrigin,
+    /// Explicit cryptographic signature verification state.
+    pub signature_verification: SignatureVerificationState,
     /// Parsed JSON record preserving all unknown optional fields at every depth.
     pub record: JsonValue,
     /// Top-level field names outside the 0.1 contract (populated for 0.1 records).
     pub unmapped_legacy_fields: Vec<String>,
-    /// Pinned OCSF 1.10.0 class UID when a ratified mapping exists.
+    /// Record-level OCSF 1.10.0 class UID when eligible for projection.
     pub ocsf_class_uid: Option<u16>,
 }
 
-/// Typed error returned by evidence dispatch, verification, and adaptation.
+/// Cryptographically authenticated evidence record returned by [`verify_evidence_authenticated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedEvidence {
+    /// Underlying schema-validated evidence with `signature_verification == Authenticated`.
+    pub evidence: SchemaValidatedEvidence,
+    /// Verified status of an embedded legacy original signature when `legacy_source` is present.
+    pub original_signature_status: Option<OriginalSignatureCheck>,
+}
+
+/// Typed error returned by evidence dispatch, schema validation, signature authentication, and adaptation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EvidenceError {
@@ -291,8 +392,13 @@ pub enum EvidenceError {
     },
     /// Imported evidence or `legacy_source` presented as execution authority (EC-07).
     ImportedExecutionAuthorityForbidden,
-    /// Imported record has `original_signature_check = "failed"` (EC-08).
+    /// Imported record has `original_signature_check = "failed"` or failed embedded verification (EC-08).
     OriginalSignatureFailed,
+    /// Cryptographic signature verification failed in the given context.
+    SignatureVerificationFailed {
+        /// Signature context that failed authentication.
+        context: SignatureContext,
+    },
 }
 
 impl EvidenceError {
@@ -319,6 +425,7 @@ impl EvidenceError {
             Self::ExecutionOutcomeMismatch { .. } => "execution_outcome_mismatch",
             Self::ImportedExecutionAuthorityForbidden => "imported_execution_authority_forbidden",
             Self::OriginalSignatureFailed => "original_signature_failed",
+            Self::SignatureVerificationFailed { .. } => "signature_verification_failed",
         }
     }
 }
@@ -330,7 +437,8 @@ impl fmt::Display for EvidenceError {
             Self::InvalidJson(err) => write!(f, "invalid evidence JSON: {err}"),
             Self::NotAnObject => f.write_str("evidence record root must be a JSON object"),
             Self::UnsupportedVersion { found: Some(v) } => {
-                write!(f, "unsupported_version: `{v}`")
+                let safe = format_escaped_bounded(v, MAX_DIAG_CHARS);
+                write!(f, "unsupported_version: `{safe}`")
             }
             Self::UnsupportedVersion { found: None } => {
                 f.write_str("unsupported_version: missing or non-string schema_version")
@@ -339,7 +447,8 @@ impl fmt::Display for EvidenceError {
                 write!(f, "schema violation at `{field}`: {detail}")
             }
             Self::UnknownCriticalExtension { extension } => {
-                write!(f, "unknown critical extension `{extension}`")
+                let safe = format_escaped_bounded(extension, MAX_DIAG_CHARS);
+                write!(f, "unknown critical extension `{safe}`")
             }
             Self::ImportRefRequired => {
                 f.write_str("imported evidence requires non-empty authority.import_ref")
@@ -350,10 +459,14 @@ impl fmt::Display for EvidenceError {
             Self::LegacySourceRequiresImportedOrigin => {
                 f.write_str("legacy_source requires authority.origin = \"imported\"")
             }
-            Self::LegacyDigestMismatch { expected, actual } => write!(
-                f,
-                "legacy_source.original_sha256 mismatch: expected {expected}, got {actual}"
-            ),
+            Self::LegacyDigestMismatch { expected, actual } => {
+                let safe_exp = format_escaped_bounded(expected, MAX_DIAG_CHARS);
+                let safe_act = format_escaped_bounded(actual, MAX_DIAG_CHARS);
+                write!(
+                    f,
+                    "legacy_source.original_sha256 mismatch: expected {safe_exp}, got {safe_act}"
+                )
+            }
             Self::LegacyOriginalInvalid { detail } => {
                 write!(f, "invalid legacy_source original bytes: {detail}")
             }
@@ -364,7 +477,8 @@ impl fmt::Display for EvidenceError {
                 )
             }
             Self::ReservedLegacySourceMember { member } => {
-                write!(f, "forbidden reserved legacy_source member `{member}`")
+                let safe = format_escaped_bounded(member, MAX_DIAG_CHARS);
+                write!(f, "forbidden reserved legacy_source member `{safe}`")
             }
             Self::LegacyAuthorityForbidden => {
                 f.write_str("legacy 0.1 record must not carry an authority field")
@@ -372,19 +486,33 @@ impl fmt::Display for EvidenceError {
             Self::LegacyAliasPromoted => {
                 f.write_str("legacy alias must not be promoted into subject.aliases")
             }
-            Self::StatusIdMismatch { status, status_id } => write!(
-                f,
-                "result.status `{status}` disagrees with result.status_id {status_id}"
-            ),
-            Self::ExecutionOutcomeMismatch { status, outcome } => write!(
-                f,
-                "execution receipt result.status `{status}` disagrees with outcome `{outcome}`"
-            ),
+            Self::StatusIdMismatch { status, status_id } => {
+                let safe = format_escaped_bounded(status, MAX_DIAG_CHARS);
+                write!(
+                    f,
+                    "result.status `{safe}` disagrees with result.status_id {status_id}"
+                )
+            }
+            Self::ExecutionOutcomeMismatch { status, outcome } => {
+                let safe_status = format_escaped_bounded(status, MAX_DIAG_CHARS);
+                let safe_outcome = format_escaped_bounded(outcome, MAX_DIAG_CHARS);
+                write!(
+                    f,
+                    "execution receipt result.status `{safe_status}` disagrees with outcome `{safe_outcome}`"
+                )
+            }
             Self::ImportedExecutionAuthorityForbidden => {
                 f.write_str("imported evidence or legacy_source cannot grant execution authority")
             }
             Self::OriginalSignatureFailed => {
                 f.write_str("imported record original signature verification failed")
+            }
+            Self::SignatureVerificationFailed { context } => {
+                write!(
+                    f,
+                    "evidence cryptographic signature verification failed ({})",
+                    context.as_str()
+                )
             }
         }
     }
@@ -405,16 +533,21 @@ pub const fn status_from_status_id(status_id: i64) -> Option<&'static str> {
     }
 }
 
-/// Dispatch and verify raw evidence JSON bytes under the exact `schema_version` contract.
+/// Dispatch and schema-validate raw evidence JSON bytes under the exact `schema_version` contract.
+///
+/// This function performs structural, semantic, and legacy provenance validation ONLY; it does NOT
+/// cryptographically verify signatures. Returned records always have
+/// `signature_verification == SignatureVerificationState::UnverifiedSchemaOnly`. Use
+/// [`verify_evidence_authenticated`] to authenticate signatures with a trusted verifier.
 ///
 /// # Errors
 ///
 /// Returns [`EvidenceError`] on invalid UTF-8/JSON, unsupported version, schema violation,
 /// unknown critical extension, or semantic rule failure (`EC-01`..`EC-08`).
-pub fn verify_evidence_bytes(
+pub fn validate_evidence_schema_bytes(
     raw: &[u8],
     sha256: impl Fn(&[u8]) -> Sha256Digest,
-) -> Result<VerifiedEvidence, EvidenceError> {
+) -> Result<SchemaValidatedEvidence, EvidenceError> {
     let text = core::str::from_utf8(raw).map_err(|_| EvidenceError::InvalidUtf8)?;
     let value = mcj1::parse(text).map_err(EvidenceError::InvalidJson)?;
     let JsonValue::Object(ref obj) = value else {
@@ -438,12 +571,104 @@ pub fn verify_evidence_bytes(
         }
     }
 
-    // Absent schema_version: select read-only 0.1 branch iff all 8 required 0.1 keys exist.
-    if LEGACY_REQUIRED_KEYS.iter().all(|k| obj.contains_key(*k)) {
-        return verify_legacy_01(raw, obj, &value, &sha256);
+    // Absent schema_version: admit read-only 0.1 branch through unified admission helper.
+    verify_legacy_01(raw, obj, &value, &sha256)
+}
+
+/// Schema-validate AND cryptographically authenticate raw evidence JSON bytes.
+///
+/// Verifies the outer signature over canonical MCJ-1 JSON (excluding `"signature"`). When an
+/// imported 0.2 record carries `legacy_source` and claims
+/// `import_provenance.original_signature_check == "verified"`, this function also decodes the
+/// embedded legacy 0.1 record and requires `verifier` to authenticate `original_signature` over
+/// the decoded original canonical payload (failing closed with
+/// [`EvidenceError::OriginalSignatureFailed`] if verification fails). An `"unverifiable"` claim is
+/// preserved explicitly and never promoted to verified.
+///
+/// # Errors
+///
+/// Returns [`EvidenceError`] on schema failure, signature verification failure, or failed embedded
+/// legacy original signature verification.
+pub fn verify_evidence_authenticated(
+    raw: &[u8],
+    sha256: impl Fn(&[u8]) -> Sha256Digest,
+    verifier: &dyn EvidenceSignatureVerifier,
+) -> Result<AuthenticatedEvidence, EvidenceError> {
+    let mut validated = validate_evidence_schema_bytes(raw, &sha256)?;
+    let JsonValue::Object(ref obj) = validated.record else {
+        return Err(EvidenceError::NotAnObject);
+    };
+
+    let outer_sig = extract_signature_envelope(obj, "signature")?;
+    let outer_payload = canonical_signing_payload(obj)?;
+    verifier
+        .verify_signature(
+            SignatureContext::OuterRecord,
+            outer_payload.as_bytes(),
+            &outer_sig,
+        )
+        .map_err(|_| EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        })?;
+
+    let mut original_signature_status = None;
+    if let Some(JsonValue::Object(legacy)) = obj.get("legacy_source") {
+        let prov = require_obj(obj, "import_provenance")?;
+        let check_str = require_str(
+            prov,
+            "import_provenance.original_signature_check",
+            "original_signature_check",
+        )?;
+        match check_str {
+            "verified" => {
+                let b64 = require_str(
+                    legacy,
+                    "legacy_source.original_bytes_b64",
+                    "original_bytes_b64",
+                )?;
+                let decoded_bytes =
+                    decode_standard(b64).map_err(|_| EvidenceError::LegacyOriginalInvalid {
+                        detail: "invalid base64 encoding",
+                    })?;
+                let orig_text = core::str::from_utf8(&decoded_bytes).map_err(|_| {
+                    EvidenceError::LegacyOriginalInvalid {
+                        detail: "decoded original bytes are not valid UTF-8",
+                    }
+                })?;
+                let orig_val =
+                    mcj1::parse(orig_text).map_err(|_| EvidenceError::LegacyOriginalInvalid {
+                        detail: "decoded original bytes are not valid JSON",
+                    })?;
+                let JsonValue::Object(ref orig_obj) = orig_val else {
+                    return Err(EvidenceError::LegacyOriginalInvalid {
+                        detail: "decoded original bytes root must be a JSON object",
+                    });
+                };
+                let orig_sig = extract_signature_envelope(legacy, "original_signature")?;
+                let orig_payload = canonical_signing_payload(orig_obj)?;
+                verifier
+                    .verify_signature(
+                        SignatureContext::EmbeddedLegacyOriginal,
+                        orig_payload.as_bytes(),
+                        &orig_sig,
+                    )
+                    .map_err(|_| EvidenceError::SignatureVerificationFailed {
+                        context: SignatureContext::EmbeddedLegacyOriginal,
+                    })?;
+                original_signature_status = Some(OriginalSignatureCheck::Verified);
+            }
+            "unverifiable" => {
+                original_signature_status = Some(OriginalSignatureCheck::Unverifiable);
+            }
+            _ => return Err(EvidenceError::OriginalSignatureFailed),
+        }
     }
 
-    Err(EvidenceError::UnsupportedVersion { found: None })
+    validated.signature_verification = SignatureVerificationState::Authenticated;
+    Ok(AuthenticatedEvidence {
+        evidence: validated,
+        original_signature_status,
+    })
 }
 
 /// Reject imported evidence or `legacy_source` payloads presented at an execution boundary (EC-07).
@@ -474,8 +699,8 @@ pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), Eviden
 ///
 /// # Errors
 ///
-/// Returns [`EvidenceError`] if `raw` is not a valid 0.1 record, `ctx.import_ref` is empty,
-/// or `ctx.original_signature_check` is [`OriginalSignatureCheck::Failed`].
+/// Returns [`EvidenceError`] if `raw` is not a valid 0.1 record, any `ctx` metadata field is
+/// empty/malformed, or `ctx.original_signature_check` is [`OriginalSignatureCheck::Failed`].
 pub fn adapt_legacy_01_to_02(
     raw: &[u8],
     ctx: &LegacyImportContext,
@@ -487,22 +712,27 @@ pub fn adapt_legacy_01_to_02(
     if ctx.original_signature_check == OriginalSignatureCheck::Failed {
         return Err(EvidenceError::OriginalSignatureFailed);
     }
+    validate_token_value(&ctx.import_ref, "authority.import_ref")?;
+    validate_token_value(&ctx.executed_via, "authority.executed_via")?;
+    validate_rfc3339_value(&ctx.imported_at, "import_provenance.imported_at")?;
+    validate_token_value(&ctx.importer, "import_provenance.importer")?;
+    validate_token_value(&ctx.import_signer, "signature.signer")?;
+    validate_token_value(&ctx.import_algorithm, "signature.algorithm")?;
+    validate_token_value(&ctx.import_digest, "signature.digest")?;
+    validate_prefixed_digest(&ctx.import_digest, "signature.digest")?;
 
     let text = core::str::from_utf8(raw).map_err(|_| EvidenceError::InvalidUtf8)?;
     let value = mcj1::parse(text).map_err(EvidenceError::InvalidJson)?;
     let JsonValue::Object(ref orig) = value else {
         return Err(EvidenceError::NotAnObject);
     };
-    if orig.contains_key("schema_version")
-        || !LEGACY_REQUIRED_KEYS.iter().all(|k| orig.contains_key(*k))
-    {
-        return Err(EvidenceError::UnsupportedVersion { found: None });
-    }
     let verified_01 = verify_legacy_01(raw, orig, &value, &sha256)?;
 
-    let digest_hex = sha256(raw).to_hex();
+    let raw_digest_hex = verified_01
+        .raw_sha256
+        .unwrap_or_else(|| sha256(raw).to_hex());
     let orig_asset = require_obj(orig, "asset")?;
-    let asset_id = require_str(orig_asset, "asset.asset_id", "asset_id")?;
+    let asset_id = require_token(orig_asset, "asset.asset_id", "asset_id")?;
     let orig_result = require_obj(orig, "result")?;
     let status_id = require_int(orig_result, "result.status_id", "status_id")?;
     let status = status_from_status_id(status_id).ok_or(EvidenceError::SchemaViolation {
@@ -583,7 +813,10 @@ pub fn adapt_legacy_01_to_02(
         "original_bytes_b64".to_string(),
         JsonValue::String(encode_standard(raw)),
     );
-    legacy_source.insert("original_sha256".to_string(), JsonValue::String(digest_hex));
+    legacy_source.insert(
+        "original_sha256".to_string(),
+        JsonValue::String(raw_digest_hex),
+    );
     legacy_source.insert(
         "original_signature".to_string(),
         orig.get("signature").cloned().unwrap_or(JsonValue::Null),
@@ -651,6 +884,44 @@ pub fn adapt_legacy_01_to_02(
     Ok(JsonValue::Object(out))
 }
 
+/// Unified exact admission helper for legacy 0.1 objects across all entry paths.
+fn admit_legacy_01_object(obj: &BTreeMap<String, JsonValue>) -> Result<(), EvidenceError> {
+    if let Some(ver_val) = obj.get("schema_version") {
+        let found = match ver_val {
+            JsonValue::String(s) => Some(s.clone()),
+            _ => None,
+        };
+        return Err(EvidenceError::UnsupportedVersion { found });
+    }
+    if !LEGACY_REQUIRED_KEYS.iter().all(|k| obj.contains_key(*k)) {
+        return Err(EvidenceError::UnsupportedVersion { found: None });
+    }
+    Ok(())
+}
+
+fn canonical_signing_payload(obj: &BTreeMap<String, JsonValue>) -> Result<String, EvidenceError> {
+    let mut unsigned = obj.clone();
+    unsigned.remove("signature");
+    JsonValue::Object(unsigned)
+        .to_canonical_string()
+        .map_err(EvidenceError::InvalidJson)
+}
+
+fn extract_signature_envelope(
+    parent: &BTreeMap<String, JsonValue>,
+    key: &'static str,
+) -> Result<SignatureEnvelope, EvidenceError> {
+    let sig = require_obj(parent, key)?;
+    let signer = require_token(sig, "signature.signer", "signer")?.to_string();
+    let algorithm = require_token(sig, "signature.algorithm", "algorithm")?.to_string();
+    let digest = require_token(sig, "signature.digest", "digest")?.to_string();
+    Ok(SignatureEnvelope {
+        signer,
+        algorithm,
+        digest,
+    })
+}
+
 fn require_obj<'a>(
     map: &'a BTreeMap<String, JsonValue>,
     field: &'static str,
@@ -676,6 +947,205 @@ fn require_str<'a>(
             detail: "expected JSON string",
         }),
     }
+}
+
+fn validate_token_value(raw: &str, path: &'static str) -> Result<(), EvidenceError> {
+    if raw.is_empty() || raw.len() > MAX_TOKEN_BYTES || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(EvidenceError::SchemaViolation {
+            field: path,
+            detail: "must be a non-empty bounded ASCII graphic token",
+        });
+    }
+    Ok(())
+}
+
+fn require_token<'a>(
+    map: &'a BTreeMap<String, JsonValue>,
+    path: &'static str,
+    key: &str,
+) -> Result<&'a str, EvidenceError> {
+    let s = require_str(map, path, key)?;
+    validate_token_value(s, path)?;
+    Ok(s)
+}
+
+fn require_nonempty_text<'a>(
+    map: &'a BTreeMap<String, JsonValue>,
+    path: &'static str,
+    key: &str,
+) -> Result<&'a str, EvidenceError> {
+    let s = require_str(map, path, key)?;
+    if s.is_empty()
+        || s.len() > MAX_TEXT_BYTES
+        || s.trim().len() != s.len()
+        || s.chars().any(char::is_control)
+    {
+        return Err(EvidenceError::SchemaViolation {
+            field: path,
+            detail: "must be non-empty trimmed text without control characters",
+        });
+    }
+    Ok(s)
+}
+
+fn validate_prefixed_digest(raw: &str, path: &'static str) -> Result<(), EvidenceError> {
+    if let Some(hex) = raw.strip_prefix("sha256:") {
+        if Sha256Digest::from_hex(hex).is_err() {
+            return Err(EvidenceError::SchemaViolation {
+                field: path,
+                detail: "sha256: digest must carry 64 lowercase hex characters",
+            });
+        }
+    } else if let Some(hex) = raw
+        .strip_prefix("sha512:")
+        .or_else(|| raw.strip_prefix("sha3-512:"))
+        && Sha512Digest::from_hex(hex).is_err()
+    {
+        return Err(EvidenceError::SchemaViolation {
+            field: path,
+            detail: "512-bit digest must carry 128 lowercase hex characters",
+        });
+    }
+    Ok(())
+}
+
+fn require_digest_token<'a>(
+    map: &'a BTreeMap<String, JsonValue>,
+    path: &'static str,
+    key: &str,
+) -> Result<&'a str, EvidenceError> {
+    let s = require_token(map, path, key)?;
+    validate_prefixed_digest(s, path)?;
+    Ok(s)
+}
+
+fn validate_rfc3339_value(raw: &str, path: &'static str) -> Result<(), EvidenceError> {
+    if parse_rfc3339_epoch_millis(raw).is_none() {
+        return Err(EvidenceError::SchemaViolation {
+            field: path,
+            detail: "must be a valid RFC 3339 timestamp",
+        });
+    }
+    Ok(())
+}
+
+fn require_rfc3339<'a>(
+    map: &'a BTreeMap<String, JsonValue>,
+    path: &'static str,
+    key: &str,
+) -> Result<&'a str, EvidenceError> {
+    let s = require_str(map, path, key)?;
+    validate_rfc3339_value(s, path)?;
+    Ok(s)
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    let mut acc = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    Some(acc)
+}
+
+const fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+const fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm returning days since 1970-01-01.
+const fn days_from_unix_epoch(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into Unix epoch milliseconds.
+#[must_use]
+pub(crate) fn parse_rfc3339_epoch_millis(raw: &str) -> Option<i64> {
+    let b = raw.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+
+    let year = parse_ascii_digits(&b[0..4])?;
+    let month = parse_ascii_digits(&b[5..7])?;
+    let day = parse_ascii_digits(&b[8..10])?;
+    let hour = parse_ascii_digits(&b[11..13])?;
+    let minute = parse_ascii_digits(&b[14..16])?;
+    let second = parse_ascii_digits(&b[17..19])?;
+
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+
+    let mut pos = 19usize;
+    let mut millis = 0i64;
+    if b[pos] == b'.' {
+        pos += 1;
+        let frac_bytes = &b[pos..];
+        let frac_len = frac_bytes.iter().take_while(|c| c.is_ascii_digit()).count();
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+        for (&digit, scale) in frac_bytes[..frac_len].iter().zip([100i64, 10, 1]) {
+            millis += i64::from(digit - b'0') * scale;
+        }
+        pos += frac_len;
+    }
+
+    let tail = &b[pos..];
+    let offset_secs: i64 = if tail == b"Z" {
+        0
+    } else if tail.len() == 6 && (tail[0] == b'+' || tail[0] == b'-') && tail[3] == b':' {
+        let off_h = parse_ascii_digits(&tail[1..3])?;
+        let off_m = parse_ascii_digits(&tail[4..6])?;
+        if off_h > 23 || off_m > 59 {
+            return None;
+        }
+        let abs = i64::from(off_h) * 3600 + i64::from(off_m) * 60;
+        if tail[0] == b'+' { abs } else { -abs }
+    } else {
+        return None;
+    };
+
+    let days = days_from_unix_epoch(i64::from(year), i64::from(month), i64::from(day));
+    let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+        - offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some(secs * 1000 + millis)
 }
 
 fn require_int(
@@ -712,16 +1182,16 @@ fn validate_signature_obj(
     alg_path: &'static str,
     digest_path: &'static str,
 ) -> Result<(), EvidenceError> {
-    let _ = require_str(sig, signer_path, "signer")?;
-    let _ = require_str(sig, alg_path, "algorithm")?;
-    let _ = require_str(sig, digest_path, "digest")?;
+    let _ = require_token(sig, signer_path, "signer")?;
+    let _ = require_token(sig, alg_path, "algorithm")?;
+    let _ = require_digest_token(sig, digest_path, "digest")?;
     Ok(())
 }
 
 fn validate_check_obj(check: &BTreeMap<String, JsonValue>) -> Result<(), EvidenceError> {
-    let _ = require_str(check, "check.check_id", "check_id")?;
-    let _ = require_str(check, "check.pack_id", "pack_id")?;
-    let _ = require_str(check, "check.pack_version", "pack_version")?;
+    let _ = require_token(check, "check.check_id", "check_id")?;
+    let _ = require_token(check, "check.pack_id", "pack_id")?;
+    let _ = require_token(check, "check.pack_version", "pack_version")?;
     Ok(())
 }
 
@@ -733,10 +1203,10 @@ fn validate_mappings_array(items: &[JsonValue]) -> Result<(), EvidenceError> {
                 detail: "each mapping entry must be a JSON object",
             });
         };
-        let _ = require_str(m, "mappings.framework", "framework")?;
-        let _ = require_str(m, "mappings.framework_version", "framework_version")?;
-        let _ = require_str(m, "mappings.control_id", "control_id")?;
-        let _ = require_str(m, "mappings.mapping_version", "mapping_version")?;
+        let _ = require_token(m, "mappings.framework", "framework")?;
+        let _ = require_token(m, "mappings.framework_version", "framework_version")?;
+        let _ = require_token(m, "mappings.control_id", "control_id")?;
+        let _ = require_token(m, "mappings.mapping_version", "mapping_version")?;
     }
     Ok(())
 }
@@ -746,14 +1216,16 @@ fn verify_legacy_01(
     obj: &BTreeMap<String, JsonValue>,
     full_value: &JsonValue,
     sha256: &impl Fn(&[u8]) -> Sha256Digest,
-) -> Result<VerifiedEvidence, EvidenceError> {
+) -> Result<SchemaValidatedEvidence, EvidenceError> {
+    admit_legacy_01_object(obj)?;
+
     if obj.contains_key("authority") {
         return Err(EvidenceError::LegacyAuthorityForbidden);
     }
 
-    let tenant_id = require_str(obj, "tenant_id", "tenant_id")?;
+    let tenant_id = require_token(obj, "tenant_id", "tenant_id")?;
     let asset = require_obj(obj, "asset")?;
-    let _ = require_str(asset, "asset.asset_id", "asset_id")?;
+    let _ = require_token(asset, "asset.asset_id", "asset_id")?;
     if let Some(aliases_val) = asset.get("aliases") {
         let JsonValue::Array(aliases) = aliases_val else {
             return Err(EvidenceError::SchemaViolation {
@@ -768,21 +1240,21 @@ fn verify_legacy_01(
                     detail: "each alias must be a JSON object",
                 });
             };
-            let _ = require_str(a, "asset.aliases.namespace", "namespace")?;
-            let _ = require_str(a, "asset.aliases.value", "value")?;
+            let _ = require_token(a, "asset.aliases.namespace", "namespace")?;
+            let _ = require_token(a, "asset.aliases.value", "value")?;
         }
     }
 
-    let _ = require_str(obj, "policy_revision_digest", "policy_revision_digest")?;
+    let _ = require_digest_token(obj, "policy_revision_digest", "policy_revision_digest")?;
     let check = require_obj(obj, "check")?;
     validate_check_obj(check)?;
     let mappings = require_array(obj, "mappings", "mappings")?;
     validate_mappings_array(mappings)?;
 
     let observation = require_obj(obj, "observation")?;
-    let _ = require_str(observation, "observation.value", "value")?;
-    let _ = require_str(observation, "observation.method", "method")?;
-    let _ = require_str(observation, "observation.collected_at", "collected_at")?;
+    let _ = require_nonempty_text(observation, "observation.value", "value")?;
+    let _ = require_token(observation, "observation.method", "method")?;
+    let _ = require_rfc3339(observation, "observation.collected_at", "collected_at")?;
 
     let result = require_obj(obj, "result")?;
     let ocsf_uid = require_int(result, "result.ocsf_class_uid", "ocsf_class_uid")?;
@@ -813,18 +1285,30 @@ fn verify_legacy_01(
         .filter(|k| !LEGACY_REQUIRED_KEYS.contains(&k.as_str()))
         .cloned()
         .collect();
-    let digest_hex = sha256(raw).to_hex();
 
-    Ok(VerifiedEvidence {
+    // Canonical domain-separated logical record_id (serialization-invariant), plus separate raw_sha256.
+    let canonical = full_value
+        .to_canonical_string()
+        .map_err(EvidenceError::InvalidJson)?;
+    let mut domain_input = Vec::with_capacity(LEGACY_RECORD_ID_DOMAIN.len() + canonical.len());
+    domain_input.extend_from_slice(LEGACY_RECORD_ID_DOMAIN);
+    domain_input.extend_from_slice(canonical.as_bytes());
+    let canonical_id_hex = sha256(&domain_input).to_hex();
+    let raw_digest_hex = sha256(raw).to_hex();
+    let ocsf_class_uid = eligible_ocsf_class_uid(EvidenceProfile::ComplianceAssessment, full_value);
+
+    Ok(SchemaValidatedEvidence {
         branch: DispatchBranch::Legacy01,
         schema_version: LEGACY_SCHEMA_VERSION,
         profile: EvidenceProfile::ComplianceAssessment,
-        record_id: format!("legacy-sha256:{digest_hex}"),
+        record_id: format!("legacy-sha256:{canonical_id_hex}"),
+        raw_sha256: Some(raw_digest_hex),
         tenant_id: tenant_id.to_string(),
         origin: AuthorityOrigin::Imported,
+        signature_verification: SignatureVerificationState::UnverifiedSchemaOnly,
         record: full_value.clone(),
         unmapped_legacy_fields,
-        ocsf_class_uid: Some(2003),
+        ocsf_class_uid,
     })
 }
 
@@ -832,9 +1316,17 @@ fn verify_v02(
     obj: &BTreeMap<String, JsonValue>,
     full_value: &JsonValue,
     sha256: &impl Fn(&[u8]) -> Sha256Digest,
-) -> Result<VerifiedEvidence, EvidenceError> {
-    let record_id = require_str(obj, "record_id", "record_id")?;
-    let tenant_id = require_str(obj, "tenant_id", "tenant_id")?;
+) -> Result<SchemaValidatedEvidence, EvidenceError> {
+    let record_id = require_token(obj, "record_id", "record_id")?;
+    if let Some(hex) = record_id.strip_prefix("legacy-sha256:")
+        && Sha256Digest::from_hex(hex).is_err()
+    {
+        return Err(EvidenceError::SchemaViolation {
+            field: "record_id",
+            detail: "legacy-sha256: record_id must carry 64 lowercase hex characters",
+        });
+    }
+    let tenant_id = require_token(obj, "tenant_id", "tenant_id")?;
 
     // Validate authority block
     let authority = require_obj(obj, "authority")?;
@@ -845,7 +1337,7 @@ fn verify_v02(
             detail: "must be \"server\" or \"self\"",
         });
     }
-    let _ = require_str(authority, "authority.executed_via", "executed_via")?;
+    let _ = require_token(authority, "authority.executed_via", "executed_via")?;
     let origin = match require_str(authority, "authority.origin", "origin")? {
         "native" => AuthorityOrigin::Native,
         "imported" => AuthorityOrigin::Imported,
@@ -880,8 +1372,8 @@ fn verify_v02(
         "signature.digest",
     )?;
     let subject = require_obj(obj, "subject")?;
-    let _ = require_str(subject, "subject.kind", "kind")?;
-    let _ = require_str(subject, "subject.id", "id")?;
+    let _ = require_token(subject, "subject.kind", "kind")?;
+    let _ = require_token(subject, "subject.id", "id")?;
 
     // Validate profile discriminator
     let profile_str = require_str(obj, "profile", "profile")?;
@@ -891,9 +1383,11 @@ fn verify_v02(
     })?;
 
     // Observation and result are required on every profile.
-    let _ = require_obj(obj, "observation")?;
+    let observation = require_obj(obj, "observation")?;
+    let _ = require_token(observation, "observation.method", "method")?;
+    let _ = require_rfc3339(observation, "observation.collected_at", "collected_at")?;
     let result = require_obj(obj, "result")?;
-    let status = require_str(result, "result.status", "status")?;
+    let status = require_token(result, "result.status", "status")?;
 
     // EC-06: when result.status_id is present, it must agree with result.status.
     if let Some(status_id_val) = result.get("status_id") {
@@ -919,16 +1413,18 @@ fn verify_v02(
     // EC-02 & EC-08: imported origin requires non-empty import_ref and valid import_provenance.
     if origin == AuthorityOrigin::Imported {
         match authority.get("import_ref") {
-            Some(JsonValue::String(s)) if !s.is_empty() => {}
+            Some(JsonValue::String(s)) if !s.is_empty() => {
+                validate_token_value(s, "authority.import_ref")?;
+            }
             _ => return Err(EvidenceError::ImportRefRequired),
         }
         let prov = match obj.get("import_provenance") {
             Some(JsonValue::Object(p)) => p,
             _ => return Err(EvidenceError::ImportProvenanceRequired),
         };
-        let _ = require_str(prov, "import_provenance.imported_at", "imported_at")?;
-        let _ = require_str(prov, "import_provenance.importer", "importer")?;
-        let _ = require_str(
+        let _ = require_rfc3339(prov, "import_provenance.imported_at", "imported_at")?;
+        let _ = require_token(prov, "import_provenance.importer", "importer")?;
+        let _ = require_token(
             prov,
             "import_provenance.source_contract_version",
             "source_contract_version",
@@ -952,7 +1448,7 @@ fn verify_v02(
     // Profile-specific required fields
     match profile {
         EvidenceProfile::ComplianceAssessment => {
-            let _ = require_str(obj, "policy_revision_digest", "policy_revision_digest")?;
+            let _ = require_digest_token(obj, "policy_revision_digest", "policy_revision_digest")?;
             let check = require_obj(obj, "check")?;
             validate_check_obj(check)?;
             let mappings = require_array(obj, "mappings", "mappings")?;
@@ -965,21 +1461,30 @@ fn verify_v02(
             }
         }
         EvidenceProfile::InventoryObservation => {
-            let _ = require_str(obj, "inventory_schema_version", "inventory_schema_version")?;
-            let _ = require_str(obj, "snapshot_digest", "snapshot_digest")?;
+            let _ = require_token(obj, "inventory_schema_version", "inventory_schema_version")?;
+            let _ = require_digest_token(obj, "snapshot_digest", "snapshot_digest")?;
         }
         EvidenceProfile::VulnerabilityFinding => {
-            let _ = require_array(obj, "vulnerability_aliases", "vulnerability_aliases")?;
+            let aliases = require_array(obj, "vulnerability_aliases", "vulnerability_aliases")?;
+            for item in aliases {
+                let JsonValue::String(alias) = item else {
+                    return Err(EvidenceError::SchemaViolation {
+                        field: "vulnerability_aliases",
+                        detail: "each vulnerability alias must be a string",
+                    });
+                };
+                validate_token_value(alias, "vulnerability_aliases")?;
+            }
             let advisory = require_obj(obj, "advisory_source")?;
-            let _ = require_str(advisory, "advisory_source.format", "format")?;
-            let _ = require_str(advisory, "advisory_source.document_id", "document_id")?;
-            let _ = require_str(advisory, "advisory_source.revision", "revision")?;
+            let _ = require_token(advisory, "advisory_source.format", "format")?;
+            let _ = require_token(advisory, "advisory_source.document_id", "document_id")?;
+            let _ = require_token(advisory, "advisory_source.revision", "revision")?;
         }
         EvidenceProfile::ExecutionReceipt => {
-            let _ = require_str(obj, "plan_digest", "plan_digest")?;
-            let _ = require_str(obj, "step_id", "step_id")?;
-            let _ = require_str(obj, "recovery_class", "recovery_class")?;
-            let outcome = require_str(obj, "outcome", "outcome")?;
+            let _ = require_digest_token(obj, "plan_digest", "plan_digest")?;
+            let _ = require_token(obj, "step_id", "step_id")?;
+            let _ = require_token(obj, "recovery_class", "recovery_class")?;
+            let outcome = require_token(obj, "outcome", "outcome")?;
             if status != outcome {
                 return Err(EvidenceError::ExecutionOutcomeMismatch {
                     status: status.to_string(),
@@ -988,14 +1493,15 @@ fn verify_v02(
             }
         }
         EvidenceProfile::AttestationAppraisal => {
-            let _ = require_str(obj, "evidence_format", "evidence_format")?;
-            let _ = require_str(obj, "verifier_policy", "verifier_policy")?;
-            let _ = require_str(obj, "appraised_at", "appraised_at")?;
+            let _ = require_token(obj, "evidence_format", "evidence_format")?;
+            let _ = require_token(obj, "verifier_policy", "verifier_policy")?;
+            let _ = require_rfc3339(obj, "appraised_at", "appraised_at")?;
         }
     }
 
     // EC-03, EC-04, EC-05: validate legacy_source if present.
     let mut unmapped_legacy_fields = Vec::new();
+    let mut raw_sha256 = None;
     if let Some(legacy_val) = obj.get("legacy_source") {
         if origin != AuthorityOrigin::Imported {
             return Err(EvidenceError::LegacySourceRequiresImportedOrigin);
@@ -1006,19 +1512,25 @@ fn verify_v02(
                 detail: "expected JSON object",
             });
         };
-        unmapped_legacy_fields = verify_legacy_source(obj, subject, result, legacy, sha256)?;
+        let (unmapped, orig_raw_sha) = verify_legacy_source(obj, subject, result, legacy, sha256)?;
+        unmapped_legacy_fields = unmapped;
+        raw_sha256 = Some(orig_raw_sha);
     }
 
-    Ok(VerifiedEvidence {
+    let ocsf_class_uid = eligible_ocsf_class_uid(profile, full_value);
+
+    Ok(SchemaValidatedEvidence {
         branch: DispatchBranch::Current02,
         schema_version: EVIDENCE_SCHEMA_VERSION,
         profile,
         record_id: record_id.to_string(),
+        raw_sha256,
         tenant_id: tenant_id.to_string(),
         origin,
+        signature_verification: SignatureVerificationState::UnverifiedSchemaOnly,
         record: full_value.clone(),
         unmapped_legacy_fields,
-        ocsf_class_uid: profile.ocsf_class_uid(),
+        ocsf_class_uid,
     })
 }
 
@@ -1028,7 +1540,7 @@ fn verify_legacy_source(
     outer_result: &BTreeMap<String, JsonValue>,
     legacy: &BTreeMap<String, JsonValue>,
     sha256: &impl Fn(&[u8]) -> Sha256Digest,
-) -> Result<Vec<String>, EvidenceError> {
+) -> Result<(Vec<String>, String), EvidenceError> {
     // EC-05: reject reserved members fabricating authority or observation.
     for reserved in RESERVED_LEGACY_SOURCE_MEMBERS {
         if legacy.contains_key(reserved) {
@@ -1073,6 +1585,12 @@ fn verify_legacy_source(
         "original_bytes_b64",
     )?;
     let declared_sha256 = require_str(legacy, "legacy_source.original_sha256", "original_sha256")?;
+    if Sha256Digest::from_hex(declared_sha256).is_err() {
+        return Err(EvidenceError::SchemaViolation {
+            field: "legacy_source.original_sha256",
+            detail: "must be 64 lowercase hex characters",
+        });
+    }
     let original_sig = require_obj(legacy, "original_signature")?;
     validate_signature_obj(
         original_sig,
@@ -1081,7 +1599,7 @@ fn verify_legacy_source(
         "legacy_source.original_signature.digest",
     )?;
 
-    // EC-04: decode base64, verify SHA-256, and re-validate original bytes under 0.1.
+    // EC-04: decode base64, verify SHA-256, and re-validate original bytes under exact 0.1 admission.
     let decoded_bytes = decode_standard(b64).map_err(|_| EvidenceError::LegacyOriginalInvalid {
         detail: "invalid base64 encoding",
     })?;
@@ -1112,7 +1630,7 @@ fn verify_legacy_source(
         return Err(EvidenceError::LegacyFieldMismatch { field: "tenant_id" });
     }
     let orig_asset = require_obj(orig_obj, "asset")?;
-    let orig_asset_id = require_str(orig_asset, "asset.asset_id", "asset_id")?;
+    let orig_asset_id = require_token(orig_asset, "asset.asset_id", "asset_id")?;
     if subject.get("kind") != Some(&JsonValue::String("asset".to_string()))
         || subject.get("id") != Some(&JsonValue::String(orig_asset_id.to_string()))
     {
@@ -1166,5 +1684,133 @@ fn verify_legacy_source(
         }
     }
 
-    Ok(orig_verified.unmapped_legacy_fields)
+    Ok((orig_verified.unmapped_legacy_fields, actual_sha256))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_parser_validates_calendar_leap_years_fractions_and_offsets() {
+        // Epoch zero and known dates (including Jan, Feb, Dec, non-zero seconds)
+        assert_eq!(parse_rfc3339_epoch_millis("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_epoch_millis("1970-01-01T00:00:05Z"),
+            Some(5_000)
+        );
+        assert_eq!(
+            parse_rfc3339_epoch_millis("1970-02-01T00:00:00Z"),
+            Some(31 * 86_400_000)
+        );
+        assert_eq!(
+            parse_rfc3339_epoch_millis("2026-12-01T00:00:00Z"),
+            Some(1_796_083_200_000)
+        );
+        // Fractional seconds (1, 2, 3, and >3 digits)
+        assert_eq!(
+            parse_rfc3339_epoch_millis("1970-01-01T00:00:00.5Z"),
+            Some(500)
+        );
+        assert_eq!(
+            parse_rfc3339_epoch_millis("1970-01-01T00:00:00.25Z"),
+            Some(250)
+        );
+        assert_eq!(
+            parse_rfc3339_epoch_millis("1970-01-01T00:00:00.123456789Z"),
+            Some(123)
+        );
+        // Timezone offsets (+ and -, including exact boundary 23:59)
+        assert_eq!(
+            parse_rfc3339_epoch_millis("1970-01-01T02:30:00+02:30"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_rfc3339_epoch_millis("1970-01-01T00:00:00-01:30"),
+            Some(5_400_000)
+        );
+        assert_eq!(
+            parse_rfc3339_epoch_millis("1970-01-01T23:59:00+23:59"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_rfc3339_epoch_millis("1970-01-01T00:00:00-23:59"),
+            Some((23 * 3600 + 59 * 60) * 1000)
+        );
+        // Leap year rules: 2000 (div by 400 -> leap), 2024 (div by 4 -> leap), 2100 (century -> non-leap), 2026 (non-leap)
+        assert!(parse_rfc3339_epoch_millis("2000-02-29T12:00:00Z").is_some());
+        assert!(parse_rfc3339_epoch_millis("2024-02-29T12:00:00Z").is_some());
+        assert_eq!(parse_rfc3339_epoch_millis("2100-02-29T12:00:00Z"), None);
+        assert_eq!(parse_rfc3339_epoch_millis("2026-02-29T12:00:00Z"), None);
+        // Month day limits (30 vs 31)
+        assert!(parse_rfc3339_epoch_millis("2026-04-30T23:59:59Z").is_some());
+        assert_eq!(parse_rfc3339_epoch_millis("2026-04-31T00:00:00Z"), None);
+        assert!(parse_rfc3339_epoch_millis("2026-01-31T00:00:00Z").is_some());
+        assert_eq!(parse_rfc3339_epoch_millis("2026-01-32T00:00:00Z"), None);
+        // Invalid shapes, bounds, pre-epoch (including pre-1970 date with negative offset yielding positive unix secs)
+        for bad in [
+            "short",
+            "2026/12-01T00:00:00Z",
+            "2026-12/01T00:00:00Z",
+            "2026-12-01 00:00:00Z",
+            "2026-12-01T00-00:00Z",
+            "2026-12-01T00:00-00Z",
+            "1969-12-31T23:59:59Z",
+            "1969-12-31T23:59:59-01:00",
+            "1970-01-01T00:00:00+01:00",
+            "2026-00-01T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:60Z",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.1234567890Z",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:00+00:60",
+            "2026-01-01T00:00:00*00:00",
+            "2026-01-01T00:00:00+00-00",
+            "2026-01-01T00:00:00+00:0",
+            "2026-01-01T00:00:00z",
+            "202a-01-01T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_epoch_millis(bad), None, "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn signature_context_and_text_token_bounds_are_enforced() {
+        assert_eq!(SignatureContext::OuterRecord.as_str(), "outer_record");
+        assert_eq!(
+            SignatureContext::EmbeddedLegacyOriginal.as_str(),
+            "embedded_legacy_original"
+        );
+        let outer_err = EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        };
+        assert!(format!("{outer_err}").contains("outer_record"));
+
+        // Exact token length boundary (256 accepted, 257 rejected).
+        let exact_token = "a".repeat(MAX_TOKEN_BYTES);
+        assert!(validate_token_value(&exact_token, "field").is_ok());
+        let over_token = "a".repeat(MAX_TOKEN_BYTES + 1);
+        assert!(validate_token_value(&over_token, "field").is_err());
+
+        // Non-empty text helper: exact length 4096 accepted; empty, 4097, 4098, untrimmed, control rejected.
+        let make_map = |val: &str| {
+            let mut m = BTreeMap::new();
+            m.insert("v".to_string(), JsonValue::String(val.to_string()));
+            m
+        };
+        let exact_text = "x".repeat(MAX_TEXT_BYTES);
+        assert!(require_nonempty_text(&make_map(&exact_text), "obs.v", "v").is_ok());
+        assert!(require_nonempty_text(&make_map(""), "obs.v", "v").is_err());
+        let over_one = "x".repeat(MAX_TEXT_BYTES + 1);
+        assert!(require_nonempty_text(&make_map(&over_one), "obs.v", "v").is_err());
+        let over_two = "x".repeat(MAX_TEXT_BYTES + 2);
+        assert!(require_nonempty_text(&make_map(&over_two), "obs.v", "v").is_err());
+        assert!(require_nonempty_text(&make_map(" padded"), "obs.v", "v").is_err());
+        assert!(require_nonempty_text(&make_map("padded "), "obs.v", "v").is_err());
+        assert!(require_nonempty_text(&make_map("bad\nchar"), "obs.v", "v").is_err());
+    }
 }

@@ -701,10 +701,25 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
         &[],
     );
     assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"status\":\"schema_valid_unauthenticated\""));
+    assert!(out.contains("\"authenticated\":false"));
+    assert!(out.contains("\"signature_verification\":\"unverified_schema_only\""));
     assert!(out.contains("\"branch\":\"0.2\""));
     assert!(out.contains("\"profile\":\"compliance-assessment\""));
     assert!(out.contains("\"ocsf_version\":\"1.10.0\""));
     assert!(out.contains("\"class_uid\":2003"));
+
+    // Non-device inventory emits consistent null ocsf_class_uid both top-level and under --ocsf.
+    let v02_inv_service = r#"{"schema_version":"0.2","record_id":"rec-cli-svc","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"d"},"subject":{"kind":"service","id":"svc-1"},"profile":"inventory-observation","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"inventory_schema_version":"0.2","snapshot_digest":"snap-1","result":{"status":"collected"}}"#;
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "-"],
+        v02_inv_service.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"ocsf_class_uid\":null"));
+    assert!(out.contains("\"class_uid\":null"));
+    assert!(out.contains("\"native_only_reason\""));
 
     let v02_exec = r#"{"schema_version":"0.2","record_id":"rec-cli-2","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"d"},"subject":{"kind":"asset","id":"asset-1"},"profile":"execution-receipt","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"plan_digest":"plan-1","step_id":"s-1","recovery_class":"tested_reversal","outcome":"succeeded","result":{"status":"succeeded"}}"#;
     let (code, out, err) = invoke(
@@ -724,6 +739,7 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     );
     assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
     assert!(out.contains("\"branch\":\"0.1\""));
+    assert!(out.contains("\"raw_sha256\":\""));
 
     let unsupported = r#"{"schema_version":"0.3","record_id":"r"}"#;
     let (code, _out, err) = invoke(
@@ -809,6 +825,46 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
     assert_eq!(code, MunioExitCode::PolicyRefused);
     assert!(out.contains("\"outcome\":\"unknown-target\""));
 
+    // Omitting --mdm-state for INT-007 in self mode on SP-MAC-ARM64 fails closed.
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused);
+    assert!(err.contains("mdm-prerequisite-unknown"), "stderr: {err}");
+
+    // Explicitly supplying --mdm-state available succeeds.
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state",
+            "available",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"outcome\":\"partial\""));
+
     let (code, _out, err) = invoke(
         &[
             "self",
@@ -831,6 +887,31 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
         err.contains("mdm-push-certificate-expired"),
         "stderr: {err}"
     );
+
+    // Unknown OS family emits unknown-os-family distinct from unknown-os-release.
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "freebsd",
+            "--release",
+            "freebsd-14",
+            "--edition",
+            "base",
+            "--arch",
+            "x86_64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused);
+    assert!(err.contains("unknown-os-family"), "stderr: {err}");
 
     let (code, _out, err) = invoke(
         &[
@@ -884,6 +965,178 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
             "bad",
         ][..],
         &["self", "capability", "resolve", "--unknown", "x"][..],
+        // Duplicate singleton flags rejected.
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--capability",
+            "TEN-001",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--mode",
+            "server",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+            "--profile",
+            "SP-MAC-ARM64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--os-family",
+            "macos",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "pkg",
+            "--arch",
+            "x86_64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+            "--release",
+            "debian-12",
+            "--edition",
+            "pkg",
+            "--arch",
+            "x86_64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "pkg",
+            "--edition",
+            "image",
+            "--arch",
+            "x86_64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "pkg",
+            "--arch",
+            "x86_64",
+            "--arch",
+            "aarch64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state",
+            "unknown",
+            "--mdm-state",
+            "available",
+        ][..],
+        // Mixing --profile with any target descriptor flag rejected.
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+            "--os-family",
+            "linux",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+            "--arch",
+            "x86_64",
+        ][..],
+        // Partial target descriptor flags rejected.
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+        ][..],
     ] {
         let (c, _, _) = invoke(bad_args, b"", &[]);
         assert_eq!(c, MunioExitCode::UsageError, "args: {bad_args:?}");

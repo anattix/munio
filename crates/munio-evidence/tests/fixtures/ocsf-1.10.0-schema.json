@@ -1,0 +1,1017 @@
+{
+  "events": {
+    "base_event": {
+      "attributes": {
+        "activity_id": {
+          "enum": [
+            0,
+            99
+          ],
+          "requirement": "required"
+        },
+        "activity_name": {
+          "requirement": "optional"
+        },
+        "category_name": {
+          "requirement": "optional"
+        },
+        "category_uid": {
+          "enum": [
+            0
+          ],
+          "requirement": "required"
+        },
+        "class_name": {
+          "requirement": "optional"
+        },
+        "class_uid": {
+          "enum": [
+            0
+          ],
+          "requirement": "required"
+        },
+        "count": {
+          "requirement": "optional"
+        },
+        "duration": {
+          "requirement": "optional"
+        },
+        "end_time": {
+          "requirement": "optional"
+        },
+        "enrichments": {
+          "requirement": "optional"
+        },
+        "message": {
+          "requirement": "recommended"
+        },
+        "metadata": {
+          "requirement": "required"
+        },
+        "observables": {
+          "requirement": "recommended"
+        },
+        "raw_data": {
+          "requirement": "optional"
+        },
+        "raw_data_hash": {
+          "requirement": "optional"
+        },
+        "raw_data_size": {
+          "requirement": "optional"
+        },
+        "severity": {
+          "requirement": "optional"
+        },
+        "severity_id": {
+          "requirement": "required"
+        },
+        "start_time": {
+          "requirement": "optional"
+        },
+        "status": {
+          "requirement": "recommended"
+        },
+        "status_code": {
+          "requirement": "recommended"
+        },
+        "status_detail": {
+          "requirement": "recommended"
+        },
+        "status_id": {
+          "enum": [
+            1,
+            2
+          ],
+          "requirement": "recommended"
+        },
+        "time": {
+          "requirement": "required"
+        },
+        "timezone_offset": {
+          "requirement": "recommended"
+        },
+        "type_name": {
+          "requirement": "optional"
+        },
+        "type_uid": {
+          "requirement": "required"
+        },
+        "unmapped": {
+          "requirement": "optional"
+        }
+      },
+      "category": "other",
+      "name": "base_event"
+    },
+    "compliance_finding": {
+      "attributes": {
+        "compliance": {
+          "requirement": "required"
+        },
+        "evidences": {
+          "requirement": "optional"
+        },
+        "remediation": {
+          "requirement": "recommended"
+        },
+        "resource": {
+          "requirement": "recommended"
+        },
+        "resources": {
+          "requirement": "recommended"
+        }
+      },
+      "extends": "finding",
+      "name": "compliance_finding",
+      "uid": 3
+    },
+    "discovery": {
+      "attributes": {
+        "activity_id": {
+          "enum": [
+            1,
+            2
+          ]
+        }
+      },
+      "category": "discovery",
+      "extends": "base_event",
+      "name": "discovery"
+    },
+    "finding": {
+      "attributes": {
+        "activity_id": {
+          "enum": [
+            1,
+            2,
+            3
+          ]
+        },
+        "activity_name": {},
+        "comment": {
+          "requirement": "optional"
+        },
+        "confidence": {
+          "requirement": "optional"
+        },
+        "confidence_id": {
+          "requirement": "recommended"
+        },
+        "confidence_score": {
+          "requirement": "optional"
+        },
+        "device": {
+          "requirement": "optional"
+        },
+        "end_time": {
+          "requirement": "optional"
+        },
+        "finding_info": {
+          "requirement": "required"
+        },
+        "notes": {
+          "requirement": "optional"
+        },
+        "resources": {
+          "requirement": "recommended"
+        },
+        "risk_details": {
+          "requirement": "optional"
+        },
+        "risk_level": {
+          "requirement": "optional"
+        },
+        "risk_level_id": {
+          "requirement": "optional"
+        },
+        "risk_score": {
+          "requirement": "optional"
+        },
+        "start_time": {
+          "requirement": "optional"
+        },
+        "status": {
+          "requirement": "optional"
+        },
+        "status_id": {
+          "enum": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "requirement": "recommended"
+        },
+        "time": {},
+        "vendor_attributes": {
+          "requirement": "optional"
+        }
+      },
+      "category": "findings",
+      "extends": "base_event",
+      "name": "finding"
+    },
+    "inventory_info": {
+      "attributes": {
+        "actor": {
+          "requirement": "optional"
+        },
+        "device": {
+          "requirement": "required"
+        }
+      },
+      "extends": "discovery",
+      "name": "inventory_info",
+      "uid": 1
+    },
+    "vulnerability_finding": {
+      "attributes": {
+        "resource": {
+          "requirement": "recommended"
+        },
+        "resources": {
+          "requirement": "recommended"
+        },
+        "vulnerabilities": {
+          "requirement": "required"
+        }
+      },
+      "extends": "finding",
+      "name": "vulnerability_finding",
+      "uid": 2
+    }
+  },
+  "license": "Apache-2.0",
+  "objects": {
+    "_entity": {
+      "attributes": {
+        "name": {
+          "requirement": "recommended"
+        },
+        "uid": {
+          "requirement": "recommended"
+        },
+        "uid_numeric": {
+          "requirement": "optional"
+        }
+      },
+      "constraints": {
+        "at_least_one": [
+          "name",
+          "uid"
+        ]
+      },
+      "extends": "object",
+      "name": "_entity"
+    },
+    "advisory": {
+      "attributes": {
+        "avg_timespan": {
+          "requirement": "optional"
+        },
+        "bulletin": {
+          "requirement": "optional"
+        },
+        "classification": {
+          "requirement": "optional"
+        },
+        "created_time": {
+          "requirement": "recommended"
+        },
+        "desc": {
+          "requirement": "optional"
+        },
+        "install_state": {
+          "requirement": "recommended"
+        },
+        "install_state_id": {
+          "requirement": "recommended"
+        },
+        "is_superseded": {
+          "requirement": "optional"
+        },
+        "modified_time": {
+          "requirement": "optional"
+        },
+        "os": {
+          "requirement": "recommended"
+        },
+        "product": {
+          "requirement": "optional"
+        },
+        "references": {
+          "requirement": "recommended"
+        },
+        "related_cves": {
+          "requirement": "optional"
+        },
+        "related_cwes": {
+          "requirement": "optional"
+        },
+        "size": {
+          "requirement": "optional"
+        },
+        "src_url": {
+          "requirement": "optional"
+        },
+        "title": {
+          "requirement": "recommended"
+        },
+        "uid": {
+          "requirement": "required"
+        }
+      },
+      "extends": "object",
+      "name": "advisory"
+    },
+    "compliance": {
+      "attributes": {
+        "assessments": {
+          "requirement": "optional"
+        },
+        "category": {
+          "requirement": "optional"
+        },
+        "checks": {
+          "requirement": "optional"
+        },
+        "compliance_references": {
+          "requirement": "optional"
+        },
+        "compliance_standards": {
+          "requirement": "optional"
+        },
+        "control": {
+          "requirement": "recommended"
+        },
+        "control_parameters": {
+          "requirement": "optional"
+        },
+        "desc": {
+          "requirement": "optional"
+        },
+        "requirements": {
+          "requirement": "optional"
+        },
+        "standards": {
+          "requirement": "recommended"
+        },
+        "status": {
+          "requirement": "recommended"
+        },
+        "status_code": {
+          "requirement": "optional"
+        },
+        "status_detail": {
+          "requirement": "optional"
+        },
+        "status_details": {
+          "requirement": "optional"
+        },
+        "status_id": {
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "requirement": "recommended"
+        }
+      },
+      "extends": "object",
+      "name": "compliance"
+    },
+    "cve": {
+      "attributes": {
+        "created_time": {
+          "requirement": "recommended"
+        },
+        "cvss": {
+          "requirement": "recommended"
+        },
+        "cwe": {
+          "requirement": "optional"
+        },
+        "cwe_uid": {
+          "requirement": "optional"
+        },
+        "cwe_url": {
+          "requirement": "optional"
+        },
+        "desc": {
+          "requirement": "optional"
+        },
+        "epss": {
+          "requirement": "optional"
+        },
+        "modified_time": {
+          "requirement": "optional"
+        },
+        "product": {
+          "requirement": "optional"
+        },
+        "references": {
+          "requirement": "recommended"
+        },
+        "related_cwes": {
+          "requirement": "optional"
+        },
+        "title": {
+          "requirement": "recommended"
+        },
+        "type": {
+          "requirement": "recommended"
+        },
+        "uid": {
+          "requirement": "required"
+        }
+      },
+      "extends": "object",
+      "name": "cve"
+    },
+    "cwe": {
+      "attributes": {
+        "caption": {
+          "requirement": "optional"
+        },
+        "src_url": {
+          "requirement": "optional"
+        },
+        "uid": {
+          "requirement": "required"
+        }
+      },
+      "extends": "object",
+      "name": "cwe"
+    },
+    "device": {
+      "attributes": {
+        "autoscale_uid": {
+          "requirement": "optional"
+        },
+        "boot_time": {
+          "requirement": "optional"
+        },
+        "boot_uid": {
+          "requirement": "optional"
+        },
+        "created_time": {
+          "requirement": "optional"
+        },
+        "desc": {
+          "requirement": "optional"
+        },
+        "domain": {
+          "requirement": "optional"
+        },
+        "eid": {
+          "requirement": "optional"
+        },
+        "first_seen_time": {
+          "requirement": "optional"
+        },
+        "groups": {
+          "requirement": "optional"
+        },
+        "hostname": {
+          "requirement": "recommended"
+        },
+        "hypervisor": {
+          "requirement": "optional"
+        },
+        "iccid": {
+          "requirement": "optional"
+        },
+        "image": {
+          "requirement": "optional"
+        },
+        "imei": {
+          "requirement": "optional"
+        },
+        "imei_list": {
+          "requirement": "optional"
+        },
+        "ip": {
+          "requirement": "recommended"
+        },
+        "is_backed_up": {
+          "requirement": "optional"
+        },
+        "is_compliant": {
+          "requirement": "optional"
+        },
+        "is_managed": {
+          "requirement": "optional"
+        },
+        "is_mobile_account_active": {
+          "requirement": "optional"
+        },
+        "is_personal": {
+          "requirement": "optional"
+        },
+        "is_shared": {
+          "requirement": "optional"
+        },
+        "is_supervised": {
+          "requirement": "optional"
+        },
+        "is_trusted": {
+          "requirement": "optional"
+        },
+        "last_seen_time": {
+          "requirement": "optional"
+        },
+        "location": {
+          "requirement": "optional"
+        },
+        "meid": {
+          "requirement": "optional"
+        },
+        "model": {
+          "requirement": "optional"
+        },
+        "modified_time": {
+          "requirement": "optional"
+        },
+        "name": {
+          "requirement": "recommended"
+        },
+        "network_interfaces": {
+          "requirement": "optional"
+        },
+        "org": {
+          "requirement": "optional"
+        },
+        "os_machine_uuid": {
+          "requirement": "optional"
+        },
+        "peripheral_devices": {
+          "requirement": "optional"
+        },
+        "region": {
+          "requirement": "recommended"
+        },
+        "risk_level": {
+          "requirement": "optional"
+        },
+        "risk_level_id": {
+          "requirement": "optional"
+        },
+        "risk_score": {
+          "requirement": "optional"
+        },
+        "subnet": {
+          "requirement": "optional"
+        },
+        "type": {
+          "requirement": "recommended"
+        },
+        "type_id": {
+          "requirement": "required"
+        },
+        "udid": {
+          "requirement": "optional"
+        },
+        "uid": {
+          "requirement": "recommended"
+        },
+        "uid_alt": {
+          "requirement": "optional"
+        },
+        "vendor_name": {
+          "requirement": "recommended"
+        }
+      },
+      "extends": "endpoint",
+      "name": "device"
+    },
+    "endpoint": {
+      "attributes": {
+        "agent_list": {
+          "requirement": "optional"
+        },
+        "domain": {
+          "requirement": "optional"
+        },
+        "hostname": {
+          "requirement": "recommended"
+        },
+        "hw_info": {
+          "requirement": "optional"
+        },
+        "instance_uid": {
+          "requirement": "recommended"
+        },
+        "interface_name": {
+          "requirement": "recommended"
+        },
+        "interface_uid": {
+          "requirement": "recommended"
+        },
+        "ip": {
+          "requirement": "recommended"
+        },
+        "location": {
+          "requirement": "optional"
+        },
+        "mac": {
+          "requirement": "recommended"
+        },
+        "mac_vendor": {
+          "requirement": "optional"
+        },
+        "name": {},
+        "os": {
+          "requirement": "optional"
+        },
+        "owner": {
+          "requirement": "recommended"
+        },
+        "pool": {
+          "requirement": "optional"
+        },
+        "subnet_uid": {
+          "requirement": "optional"
+        },
+        "type": {
+          "requirement": "optional"
+        },
+        "type_id": {
+          "enum": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "requirement": "recommended"
+        },
+        "uid": {},
+        "vlan_uid": {
+          "requirement": "optional"
+        },
+        "vpc_uid": {
+          "requirement": "optional"
+        },
+        "zone": {
+          "requirement": "optional"
+        }
+      },
+      "constraints": {
+        "at_least_one": [
+          "ip",
+          "mac",
+          "uid",
+          "name",
+          "hostname",
+          "instance_uid",
+          "interface_uid",
+          "interface_name"
+        ]
+      },
+      "extends": "_entity",
+      "name": "endpoint"
+    },
+    "finding_info": {
+      "attributes": {
+        "analytic": {
+          "requirement": "recommended"
+        },
+        "attack_graph": {
+          "requirement": "optional"
+        },
+        "attacks": {
+          "requirement": "optional"
+        },
+        "created_time": {
+          "requirement": "recommended"
+        },
+        "data_sources": {
+          "requirement": "optional"
+        },
+        "desc": {
+          "requirement": "optional"
+        },
+        "first_seen_time": {
+          "requirement": "optional"
+        },
+        "kill_chain": {
+          "requirement": "optional"
+        },
+        "last_seen_time": {
+          "requirement": "optional"
+        },
+        "modified_time": {
+          "requirement": "optional"
+        },
+        "product": {
+          "requirement": "optional"
+        },
+        "product_uid": {
+          "requirement": "optional"
+        },
+        "query_info": {
+          "requirement": "optional"
+        },
+        "related_analytics": {
+          "requirement": "optional"
+        },
+        "related_events": {
+          "requirement": "optional"
+        },
+        "related_events_count": {
+          "requirement": "optional"
+        },
+        "resolved_time": {
+          "requirement": "recommended"
+        },
+        "src_url": {
+          "requirement": "optional"
+        },
+        "tags": {
+          "requirement": "optional"
+        },
+        "title": {
+          "requirement": "recommended"
+        },
+        "traits": {
+          "requirement": "optional"
+        },
+        "types": {
+          "requirement": "optional"
+        },
+        "uid": {
+          "requirement": "required"
+        },
+        "uid_alt": {
+          "requirement": "optional"
+        }
+      },
+      "extends": "object",
+      "name": "finding_info"
+    },
+    "metadata": {
+      "attributes": {
+        "correlation_uid": {
+          "requirement": "optional"
+        },
+        "debug": {
+          "requirement": "optional"
+        },
+        "event_code": {
+          "requirement": "optional"
+        },
+        "extension": {
+          "requirement": "optional"
+        },
+        "extensions": {
+          "requirement": "optional"
+        },
+        "is_truncated": {
+          "requirement": "optional"
+        },
+        "labels": {
+          "requirement": "optional"
+        },
+        "log_facility": {
+          "requirement": "optional"
+        },
+        "log_facility_id": {
+          "requirement": "optional"
+        },
+        "log_format": {
+          "requirement": "optional"
+        },
+        "log_level": {
+          "requirement": "optional"
+        },
+        "log_name": {
+          "requirement": "recommended"
+        },
+        "log_provider": {
+          "requirement": "optional"
+        },
+        "log_source": {
+          "requirement": "optional"
+        },
+        "log_version": {
+          "requirement": "optional"
+        },
+        "logged_time": {
+          "requirement": "optional"
+        },
+        "loggers": {
+          "requirement": "optional"
+        },
+        "modified_time": {
+          "requirement": "optional"
+        },
+        "original_event_uid": {
+          "requirement": "optional"
+        },
+        "original_time": {
+          "requirement": "recommended"
+        },
+        "processed_time": {
+          "requirement": "optional"
+        },
+        "product": {
+          "requirement": "required"
+        },
+        "profiles": {
+          "requirement": "optional"
+        },
+        "received_time": {
+          "requirement": "optional"
+        },
+        "reporter": {
+          "requirement": "recommended"
+        },
+        "sequence": {
+          "requirement": "optional"
+        },
+        "source": {
+          "requirement": "optional"
+        },
+        "tags": {
+          "requirement": "optional"
+        },
+        "tenant_uid": {
+          "requirement": "recommended"
+        },
+        "total_queued_duration": {
+          "requirement": "optional"
+        },
+        "transformation_info_list": {
+          "requirement": "optional"
+        },
+        "transmit_time": {
+          "requirement": "optional"
+        },
+        "type": {
+          "requirement": "optional"
+        },
+        "uid": {
+          "requirement": "optional"
+        },
+        "untruncated_size": {
+          "requirement": "optional"
+        },
+        "version": {
+          "requirement": "required"
+        }
+      },
+      "extends": "object",
+      "name": "metadata"
+    },
+    "object": {
+      "attributes": {},
+      "name": "object"
+    },
+    "product": {
+      "attributes": {
+        "cpe_name": {
+          "requirement": "optional"
+        },
+        "feature": {
+          "requirement": "optional"
+        },
+        "lang": {
+          "requirement": "optional"
+        },
+        "name": {},
+        "path": {
+          "requirement": "optional"
+        },
+        "uid": {},
+        "url_string": {
+          "requirement": "optional"
+        },
+        "vendor_name": {
+          "requirement": "recommended"
+        },
+        "version": {
+          "requirement": "recommended"
+        }
+      },
+      "extends": "_entity",
+      "name": "product"
+    },
+    "vulnerability": {
+      "attributes": {
+        "advisory": {
+          "requirement": "recommended"
+        },
+        "affected_code": {
+          "requirement": "optional"
+        },
+        "affected_packages": {
+          "requirement": "optional"
+        },
+        "category": {
+          "requirement": "optional"
+        },
+        "cve": {
+          "requirement": "recommended"
+        },
+        "cwe": {
+          "requirement": "recommended"
+        },
+        "dependency_chain": {
+          "requirement": "optional"
+        },
+        "desc": {
+          "requirement": "optional"
+        },
+        "exploit_last_seen_time": {
+          "requirement": "optional"
+        },
+        "exploit_ref_url": {
+          "requirement": "optional"
+        },
+        "exploit_requirement": {
+          "requirement": "optional"
+        },
+        "exploit_type": {
+          "requirement": "optional"
+        },
+        "first_seen_time": {
+          "requirement": "optional"
+        },
+        "fix_available": {
+          "requirement": "optional"
+        },
+        "fix_coverage": {
+          "requirement": "optional"
+        },
+        "fix_coverage_id": {
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "requirement": "optional"
+        },
+        "is_exploit_available": {
+          "requirement": "optional"
+        },
+        "is_fix_available": {
+          "requirement": "optional"
+        },
+        "kb_article_list": {
+          "requirement": "optional"
+        },
+        "kb_articles": {
+          "requirement": "optional"
+        },
+        "last_seen_time": {
+          "requirement": "optional"
+        },
+        "packages": {
+          "requirement": "optional"
+        },
+        "references": {
+          "requirement": "recommended"
+        },
+        "related_vulnerabilities": {
+          "requirement": "optional"
+        },
+        "remediation": {
+          "requirement": "optional"
+        },
+        "severity": {
+          "requirement": "optional"
+        },
+        "title": {
+          "requirement": "optional"
+        },
+        "vendor_name": {
+          "requirement": "optional"
+        }
+      },
+      "constraints": {
+        "just_one": [
+          "advisory",
+          "cve",
+          "cwe"
+        ]
+      },
+      "extends": "object",
+      "name": "vulnerability"
+    }
+  },
+  "ocsf_version": "1.10.0",
+  "upstream_source": "https://github.com/ocsf/ocsf-schema/tree/v1.10.0"
+}

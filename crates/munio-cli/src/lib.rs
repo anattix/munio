@@ -19,7 +19,7 @@ use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES}
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
 use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, sha256};
 use munio_evidence::ocsf::project_to_ocsf;
-use munio_evidence::verifier::verify_evidence_bytes;
+use munio_evidence::verifier::validate_evidence_schema_bytes;
 use munio_kernel::planner::validate_plan_bytes;
 use munio_support_profiles::register::{
     IntegrationContext, MdmPrerequisiteState, OperatingMode, TargetDescriptor, TargetError,
@@ -160,7 +160,7 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self evidence verify [--ocsf] [--] <path|->  Verify an evidence 0.2 or legacy 0.1 record"
+        "  self evidence verify [--ocsf] [--] <path|->  Schema-validate an evidence 0.2 or legacy 0.1 record (unauthenticated)"
     )?;
     writeln!(
         out,
@@ -724,7 +724,7 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         Err(code) => return code,
     };
 
-    let verified = match verify_evidence_bytes(&raw, sha256) {
+    let verified = match validate_evidence_schema_bytes(&raw, sha256) {
         Ok(v) => v,
         Err(err) => {
             let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
@@ -733,7 +733,15 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
     };
 
     let mut obj = BTreeMap::new();
-    obj.insert("status".to_owned(), JsonValue::String("valid".to_owned()));
+    obj.insert(
+        "status".to_owned(),
+        JsonValue::String("schema_valid_unauthenticated".to_owned()),
+    );
+    obj.insert("authenticated".to_owned(), JsonValue::Bool(false));
+    obj.insert(
+        "signature_verification".to_owned(),
+        JsonValue::String(verified.signature_verification.as_str().to_owned()),
+    );
     obj.insert(
         "branch".to_owned(),
         JsonValue::String(verified.branch.as_str().to_owned()),
@@ -750,6 +758,12 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         "record_id".to_owned(),
         JsonValue::String(verified.record_id.clone()),
     );
+    if let Some(raw_sha256) = &verified.raw_sha256 {
+        obj.insert(
+            "raw_sha256".to_owned(),
+            JsonValue::String(raw_sha256.clone()),
+        );
+    }
     obj.insert(
         "tenant_id".to_owned(),
         JsonValue::String(verified.tenant_id.clone()),
@@ -830,7 +844,7 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
     let mut release: Option<&str> = None;
     let mut edition: Option<&str> = None;
     let mut arch: Option<&str> = None;
-    let mut mdm_state = MdmPrerequisiteState::Available;
+    let mut mdm_state: Option<MdmPrerequisiteState> = None;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -841,31 +855,79 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
             return MunioExitCode::UsageError;
         };
         match flag {
-            "--capability" => capability = Some(val),
-            "--mode" => match OperatingMode::parse(val) {
-                Some(parsed) => mode = Some(parsed),
-                None => {
-                    let safe = format_escaped_bounded(val, 64);
-                    let _ = writeln!(
-                        io.stderr,
-                        "error: unsupported mode `{safe}` (expected `server`, `remote`, or `self`)"
-                    );
+            "--capability" => {
+                if capability.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --capability option");
                     return MunioExitCode::UsageError;
                 }
-            },
-            "--profile" => profile = Some(val),
-            "--os-family" => os_family = Some(val),
-            "--release" => release = Some(val),
-            "--edition" => edition = Some(val),
-            "--arch" => arch = Some(val),
-            "--mdm-state" => match MdmPrerequisiteState::parse(val) {
-                Some(parsed) => mdm_state = parsed,
-                None => {
-                    let safe = format_escaped_bounded(val, 64);
-                    let _ = writeln!(io.stderr, "error: unsupported --mdm-state `{safe}`");
+                capability = Some(val);
+            }
+            "--mode" => {
+                if mode.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --mode option");
                     return MunioExitCode::UsageError;
                 }
-            },
+                match OperatingMode::parse(val) {
+                    Some(parsed) => mode = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(
+                            io.stderr,
+                            "error: unsupported mode `{safe}` (expected `server`, `remote`, or `self`)"
+                        );
+                        return MunioExitCode::UsageError;
+                    }
+                }
+            }
+            "--profile" => {
+                if profile.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --profile option");
+                    return MunioExitCode::UsageError;
+                }
+                profile = Some(val);
+            }
+            "--os-family" => {
+                if os_family.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --os-family option");
+                    return MunioExitCode::UsageError;
+                }
+                os_family = Some(val);
+            }
+            "--release" => {
+                if release.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --release option");
+                    return MunioExitCode::UsageError;
+                }
+                release = Some(val);
+            }
+            "--edition" => {
+                if edition.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --edition option");
+                    return MunioExitCode::UsageError;
+                }
+                edition = Some(val);
+            }
+            "--arch" => {
+                if arch.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --arch option");
+                    return MunioExitCode::UsageError;
+                }
+                arch = Some(val);
+            }
+            "--mdm-state" => {
+                if mdm_state.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --mdm-state option");
+                    return MunioExitCode::UsageError;
+                }
+                match MdmPrerequisiteState::parse(val) {
+                    Some(parsed) => mdm_state = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: unsupported --mdm-state `{safe}`");
+                        return MunioExitCode::UsageError;
+                    }
+                }
+            }
             other => {
                 let safe = format_escaped_bounded(other, 64);
                 let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
@@ -883,7 +945,19 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
         return MunioExitCode::UsageError;
     };
 
-    let ctx = IntegrationContext { mdm: mdm_state };
+    let has_any_descriptor =
+        os_family.is_some() || release.is_some() || edition.is_some() || arch.is_some();
+    if profile.is_some() && has_any_descriptor {
+        let _ = writeln!(
+            io.stderr,
+            "error: --profile cannot be combined with --os-family, --release, --edition, or --arch"
+        );
+        return MunioExitCode::UsageError;
+    }
+
+    let ctx = IntegrationContext {
+        mdm: mdm_state.unwrap_or(MdmPrerequisiteState::Unknown),
+    };
     let res = if let Some(prof_id) = profile {
         resolve_capability(cap_id, op_mode, prof_id, ctx)
     } else if let (Some(f), Some(r), Some(e), Some(a)) = (os_family, release, edition, arch) {

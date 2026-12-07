@@ -4,8 +4,13 @@
 //! `inventory-observation` -> 5001 for device/asset subjects, `vulnerability-finding` -> 2002).
 //! Whole execution receipts and attestation appraisals remain native signed records without
 //! inventing OCSF class numbers.
+//!
+//! Projected events conform to the pinned OCSF 1.10.0 schema for `compliance_finding` (2003),
+//! `inventory_info` (5001), and `vulnerability_finding` (2002). Native Munio fields that do not
+//! map 1:1 to standard OCSF attributes are preserved under the standard OCSF `unmapped` object
+//! and documented in [`OcsfCoverageManifest`].
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -13,7 +18,51 @@ use alloc::vec::Vec;
 use munio_contracts::mcj1::JsonValue;
 
 use crate::OCSF_SCHEMA_VERSION;
-use crate::verifier::{EvidenceProfile, VerifiedEvidence, status_from_status_id};
+use crate::verifier::{
+    EvidenceProfile, SchemaValidatedEvidence, parse_rfc3339_epoch_millis, status_from_status_id,
+};
+
+/// OCSF category UID for Findings (`2002`, `2003`).
+const OCSF_CATEGORY_FINDINGS: i64 = 2;
+
+/// OCSF category UID for Discovery (`5001`).
+const OCSF_CATEGORY_DISCOVERY: i64 = 5;
+
+/// OCSF finding activity ID: Create (`1`).
+const OCSF_ACTIVITY_CREATE: i64 = 1;
+
+/// OCSF discovery activity ID: Collect (`2`).
+const OCSF_ACTIVITY_COLLECT: i64 = 2;
+
+/// OCSF severity ID: Unknown (`0`).
+const OCSF_SEVERITY_UNKNOWN: i64 = 0;
+
+/// OCSF finding triage lifecycle status ID: New (`1`), independent of compliance result status.
+const OCSF_FINDING_STATUS_NEW: i64 = 1;
+
+/// OCSF device type ID: Unknown (`0`).
+const OCSF_DEVICE_TYPE_UNKNOWN: i64 = 0;
+
+/// Product metadata embedded into OCSF `metadata.product`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcsfProductMetadata {
+    /// Producer product name (`metadata.product.name`).
+    pub name: String,
+    /// Producer vendor name (`metadata.product.vendor_name`).
+    pub vendor_name: String,
+    /// Producer version (`metadata.product.version`).
+    pub version: String,
+}
+
+impl Default for OcsfProductMetadata {
+    fn default() -> Self {
+        Self {
+            name: "Munio".to_string(),
+            vendor_name: "Anattix".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+}
 
 /// Coverage and loss manifest documenting projected vs native-only fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +81,7 @@ pub struct OcsfCoverageManifest {
     pub native_only_reason: Option<&'static str>,
 }
 
-/// Output of projecting a [`VerifiedEvidence`] record to pinned OCSF 1.10.0.
+/// Output of projecting a [`SchemaValidatedEvidence`] record to pinned OCSF 1.10.0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcsfProjection {
     /// Pinned OCSF schema version (`"1.10.0"`).
@@ -43,18 +92,64 @@ pub struct OcsfProjection {
     pub manifest: OcsfCoverageManifest,
 }
 
-/// Project a [`VerifiedEvidence`] record into pinned OCSF 1.10.0 with a coverage/loss manifest.
+/// Determine the record-level eligible OCSF 1.10.0 class UID for a parsed evidence record.
+///
+/// This is the single source of truth shared between [`crate::verifier`] metadata and
+/// [`project_to_ocsf`], ensuring `SchemaValidatedEvidence::ocsf_class_uid` always matches
+/// `OcsfCoverageManifest::class_uid`.
 #[must_use]
-pub fn project_to_ocsf(evidence: &VerifiedEvidence) -> OcsfProjection {
+pub fn eligible_ocsf_class_uid(profile: EvidenceProfile, record: &JsonValue) -> Option<u16> {
+    let JsonValue::Object(map) = record else {
+        return None;
+    };
+    extract_observation_time(map)?;
+
+    match profile {
+        EvidenceProfile::ComplianceAssessment => Some(2003),
+        EvidenceProfile::InventoryObservation => {
+            let (kind, id) = extract_subject_kind_and_id(map)?;
+            if (kind == "device" || kind == "asset") && !id.is_empty() {
+                Some(5001)
+            } else {
+                None
+            }
+        }
+        EvidenceProfile::VulnerabilityFinding => {
+            if has_vulnerability_identifiers(map) {
+                Some(2002)
+            } else {
+                None
+            }
+        }
+        EvidenceProfile::ExecutionReceipt | EvidenceProfile::AttestationAppraisal => None,
+    }
+}
+
+/// Project a [`SchemaValidatedEvidence`] record into pinned OCSF 1.10.0 with default product
+/// metadata and a deterministic coverage/loss manifest.
+#[must_use]
+pub fn project_to_ocsf(evidence: &SchemaValidatedEvidence) -> OcsfProjection {
+    project_to_ocsf_with_product(evidence, &OcsfProductMetadata::default())
+}
+
+/// Project a [`SchemaValidatedEvidence`] record into pinned OCSF 1.10.0 with caller-supplied
+/// product metadata and a deterministic coverage/loss manifest.
+#[must_use]
+pub fn project_to_ocsf_with_product(
+    evidence: &SchemaValidatedEvidence,
+    product: &OcsfProductMetadata,
+) -> OcsfProjection {
     let top_keys: Vec<String> = match &evidence.record {
         JsonValue::Object(map) => map.keys().cloned().collect(),
         _ => Vec::new(),
     };
 
     match evidence.profile {
-        EvidenceProfile::ComplianceAssessment => project_compliance(evidence, &top_keys),
-        EvidenceProfile::InventoryObservation => project_inventory(evidence, &top_keys),
-        EvidenceProfile::VulnerabilityFinding => project_vulnerability(evidence, &top_keys),
+        EvidenceProfile::ComplianceAssessment => project_compliance(evidence, &top_keys, product),
+        EvidenceProfile::InventoryObservation => project_inventory(evidence, &top_keys, product),
+        EvidenceProfile::VulnerabilityFinding => {
+            project_vulnerability(evidence, &top_keys, product)
+        }
         EvidenceProfile::ExecutionReceipt => native_only(
             evidence.profile,
             &top_keys,
@@ -95,53 +190,229 @@ fn unprojected_keys(top_keys: &[String], projected: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn base_ocsf_metadata(
+fn extract_observation_time(map: &BTreeMap<String, JsonValue>) -> Option<(i64, &str)> {
+    let JsonValue::Object(obs) = map.get("observation")? else {
+        return None;
+    };
+    let JsonValue::String(collected_at) = obs.get("collected_at")? else {
+        return None;
+    };
+    let epoch_ms = parse_rfc3339_epoch_millis(collected_at)?;
+    Some((epoch_ms, collected_at.as_str()))
+}
+
+fn extract_subject_kind_and_id(map: &BTreeMap<String, JsonValue>) -> Option<(&str, &str)> {
+    let JsonValue::Object(subj) = map.get("subject")? else {
+        return None;
+    };
+    let JsonValue::String(kind) = subj.get("kind")? else {
+        return None;
+    };
+    let JsonValue::String(id) = subj.get("id")? else {
+        return None;
+    };
+    Some((kind.as_str(), id.as_str()))
+}
+
+fn has_vulnerability_identifiers(map: &BTreeMap<String, JsonValue>) -> bool {
+    if let Some(JsonValue::Array(aliases)) = map.get("vulnerability_aliases")
+        && aliases
+            .iter()
+            .any(|item| matches!(item, JsonValue::String(s) if !s.is_empty()))
+    {
+        return true;
+    }
+    if let Some(JsonValue::Object(source)) = map.get("advisory_source")
+        && let Some(JsonValue::String(doc_id)) = source.get("document_id")
+        && !doc_id.is_empty()
+    {
+        return true;
+    }
+    false
+}
+
+fn base_ocsf_event(
+    category_uid: i64,
     class_uid: i64,
-    record_id: &str,
-    tenant_id: &str,
+    activity_id: i64,
+    time_ms: i64,
+    original_time: &str,
+    evidence: &SchemaValidatedEvidence,
+    product: &OcsfProductMetadata,
 ) -> BTreeMap<String, JsonValue> {
+    let mut prod = BTreeMap::new();
+    prod.insert("name".to_string(), JsonValue::String(product.name.clone()));
+    prod.insert(
+        "vendor_name".to_string(),
+        JsonValue::String(product.vendor_name.clone()),
+    );
+    prod.insert(
+        "version".to_string(),
+        JsonValue::String(product.version.clone()),
+    );
+
     let mut meta = BTreeMap::new();
     meta.insert(
         "version".to_string(),
         JsonValue::String(OCSF_SCHEMA_VERSION.to_string()),
     );
-    meta.insert("uid".to_string(), JsonValue::String(record_id.to_string()));
+    meta.insert("product".to_string(), JsonValue::Object(prod));
+    meta.insert(
+        "uid".to_string(),
+        JsonValue::String(evidence.record_id.clone()),
+    );
     meta.insert(
         "tenant_uid".to_string(),
-        JsonValue::String(tenant_id.to_string()),
+        JsonValue::String(evidence.tenant_id.clone()),
+    );
+    meta.insert(
+        "original_time".to_string(),
+        JsonValue::String(original_time.to_string()),
     );
 
     let mut event = BTreeMap::new();
+    event.insert("category_uid".to_string(), JsonValue::Int(category_uid));
     event.insert("class_uid".to_string(), JsonValue::Int(class_uid));
+    event.insert("activity_id".to_string(), JsonValue::Int(activity_id));
+    event.insert(
+        "type_uid".to_string(),
+        JsonValue::Int(class_uid * 100 + activity_id),
+    );
+    event.insert(
+        "severity_id".to_string(),
+        JsonValue::Int(OCSF_SEVERITY_UNKNOWN),
+    );
+    event.insert("time".to_string(), JsonValue::Int(time_ms));
     event.insert("metadata".to_string(), JsonValue::Object(meta));
     event
 }
 
-fn project_compliance(evidence: &VerifiedEvidence, top_keys: &[String]) -> OcsfProjection {
-    let mut event = base_ocsf_metadata(2003, &evidence.record_id, &evidence.tenant_id);
+fn build_finding_info(record_id: &str, title: &str, created_time_ms: i64) -> JsonValue {
+    let mut info = BTreeMap::new();
+    info.insert("uid".to_string(), JsonValue::String(record_id.to_string()));
+    info.insert("title".to_string(), JsonValue::String(title.to_string()));
+    info.insert("created_time".to_string(), JsonValue::Int(created_time_ms));
+    JsonValue::Object(info)
+}
+
+fn project_compliance(
+    evidence: &SchemaValidatedEvidence,
+    top_keys: &[String],
+    product: &OcsfProductMetadata,
+) -> OcsfProjection {
+    let JsonValue::Object(map) = &evidence.record else {
+        return native_only(
+            evidence.profile,
+            top_keys,
+            "evidence record is not a JSON object; cannot project to OCSF 2003",
+        );
+    };
+    let Some((time_ms, original_time)) = extract_observation_time(map) else {
+        return native_only(
+            evidence.profile,
+            top_keys,
+            "missing valid RFC 3339 observation.collected_at; cannot project to OCSF 2003",
+        );
+    };
+
+    let mut event = base_ocsf_event(
+        OCSF_CATEGORY_FINDINGS,
+        2003,
+        OCSF_ACTIVITY_CREATE,
+        time_ms,
+        original_time,
+        evidence,
+        product,
+    );
     // Top-level finding status_id is independent triage lifecycle (1 = New), never compliance result.
-    event.insert("status_id".to_string(), JsonValue::Int(1));
+    event.insert(
+        "status_id".to_string(),
+        JsonValue::Int(OCSF_FINDING_STATUS_NEW),
+    );
 
     let mut compliance = BTreeMap::new();
-    if let JsonValue::Object(map) = &evidence.record {
-        if let Some(JsonValue::Object(result)) = map.get("result")
-            && let Some(JsonValue::Int(cid)) = result.get("status_id")
-        {
-            compliance.insert("status_id".to_string(), JsonValue::Int(*cid));
-            if let Some(label) = status_from_status_id(*cid) {
-                compliance.insert("status".to_string(), JsonValue::String(label.to_string()));
-            }
-        }
-        if let Some(check) = map.get("check") {
-            compliance.insert("check".to_string(), check.clone());
-        }
-        if let Some(mappings) = map.get("mappings") {
-            compliance.insert("controls".to_string(), mappings.clone());
+    let mut unmapped = BTreeMap::new();
+    let mut title: &str = "Compliance assessment";
+
+    if let Some(JsonValue::Object(result)) = map.get("result")
+        && let Some(JsonValue::Int(cid)) = result.get("status_id")
+    {
+        compliance.insert("status_id".to_string(), JsonValue::Int(*cid));
+        if let Some(label) = status_from_status_id(*cid) {
+            compliance.insert("status".to_string(), JsonValue::String(label.to_string()));
         }
     }
-    event.insert("compliance".to_string(), JsonValue::Object(compliance));
 
-    let projected = vec!["record_id", "tenant_id", "result", "check", "mappings"];
+    if let Some(check) = map.get("check") {
+        if let JsonValue::Object(chk) = check
+            && let Some(JsonValue::String(check_id)) = chk.get("check_id")
+            && !check_id.is_empty()
+        {
+            title = check_id.as_str();
+            compliance.insert(
+                "checks".to_string(),
+                JsonValue::Array(vec![JsonValue::String(check_id.clone())]),
+            );
+        }
+        unmapped.insert("check".to_string(), check.clone());
+    }
+
+    if let Some(mappings) = map.get("mappings") {
+        if let JsonValue::Array(items) = mappings {
+            let mut standards = BTreeSet::new();
+            let mut primary_control: Option<String> = None;
+            for item in items {
+                if let JsonValue::Object(entry) = item {
+                    if let Some(JsonValue::String(fw)) = entry.get("framework")
+                        && !fw.is_empty()
+                    {
+                        standards.insert(fw.clone());
+                    }
+                    if primary_control.is_none()
+                        && let Some(JsonValue::String(ctrl)) = entry.get("control_id")
+                        && !ctrl.is_empty()
+                    {
+                        primary_control = Some(ctrl.clone());
+                    }
+                }
+            }
+            if let Some(control) = primary_control {
+                compliance.insert("control".to_string(), JsonValue::String(control));
+            }
+            if !standards.is_empty() {
+                compliance.insert(
+                    "standards".to_string(),
+                    JsonValue::Array(standards.into_iter().map(JsonValue::String).collect()),
+                );
+            }
+        }
+        unmapped.insert("mappings".to_string(), mappings.clone());
+    }
+
+    if let Some(policy_rev) = map.get("policy_revision_digest") {
+        unmapped.insert("policy_revision_digest".to_string(), policy_rev.clone());
+    }
+    if let Some(subject) = map.get("subject") {
+        unmapped.insert("subject".to_string(), subject.clone());
+    }
+
+    event.insert(
+        "finding_info".to_string(),
+        build_finding_info(&evidence.record_id, title, time_ms),
+    );
+    event.insert("compliance".to_string(), JsonValue::Object(compliance));
+    if !unmapped.is_empty() {
+        event.insert("unmapped".to_string(), JsonValue::Object(unmapped));
+    }
+
+    let projected = vec![
+        "record_id",
+        "tenant_id",
+        "observation",
+        "result",
+        "check",
+        "mappings",
+    ];
     let unprojected = unprojected_keys(top_keys, &projected);
     OcsfProjection {
         ocsf_version: OCSF_SCHEMA_VERSION,
@@ -157,19 +428,35 @@ fn project_compliance(evidence: &VerifiedEvidence, top_keys: &[String]) -> OcsfP
     }
 }
 
-fn project_inventory(evidence: &VerifiedEvidence, top_keys: &[String]) -> OcsfProjection {
-    // OCSF 5001 applies to actual device/asset facts, not arbitrary non-device subject kinds.
-    let subject_kind = match &evidence.record {
-        JsonValue::Object(map) => match map.get("subject") {
-            Some(JsonValue::Object(subj)) => match subj.get("kind") {
-                Some(JsonValue::String(k)) => k.as_str(),
-                _ => "",
-            },
-            _ => "",
-        },
-        _ => "",
+fn project_inventory(
+    evidence: &SchemaValidatedEvidence,
+    top_keys: &[String],
+    product: &OcsfProductMetadata,
+) -> OcsfProjection {
+    let JsonValue::Object(map) = &evidence.record else {
+        return native_only(
+            evidence.profile,
+            top_keys,
+            "evidence record is not a JSON object; cannot project to OCSF 5001",
+        );
     };
-    if subject_kind != "device" && subject_kind != "asset" {
+    let Some((time_ms, original_time)) = extract_observation_time(map) else {
+        return native_only(
+            evidence.profile,
+            top_keys,
+            "missing valid RFC 3339 observation.collected_at; cannot project to OCSF 5001",
+        );
+    };
+
+    // OCSF 5001 applies to actual device/asset facts with a non-empty subject.id.
+    let Some((subject_kind, subject_id)) = extract_subject_kind_and_id(map) else {
+        return native_only(
+            evidence.profile,
+            top_keys,
+            "OCSF 5001 projects device/asset subjects with a subject.id; non-device inventory remains native",
+        );
+    };
+    if (subject_kind != "device" && subject_kind != "asset") || subject_id.is_empty() {
         return native_only(
             evidence.profile,
             top_keys,
@@ -177,17 +464,51 @@ fn project_inventory(evidence: &VerifiedEvidence, top_keys: &[String]) -> OcsfPr
         );
     }
 
-    let mut event = base_ocsf_metadata(5001, &evidence.record_id, &evidence.tenant_id);
-    if let JsonValue::Object(map) = &evidence.record {
-        if let Some(subject) = map.get("subject") {
-            event.insert("device".to_string(), subject.clone());
+    let mut event = base_ocsf_event(
+        OCSF_CATEGORY_DISCOVERY,
+        5001,
+        OCSF_ACTIVITY_COLLECT,
+        time_ms,
+        original_time,
+        evidence,
+        product,
+    );
+
+    let mut device = BTreeMap::new();
+    device.insert(
+        "type_id".to_string(),
+        JsonValue::Int(OCSF_DEVICE_TYPE_UNKNOWN),
+    );
+    device.insert("uid".to_string(), JsonValue::String(subject_id.to_string()));
+    if let Some(JsonValue::Object(subj)) = map.get("subject") {
+        if let Some(JsonValue::String(name)) = subj.get("name")
+            && !name.is_empty()
+        {
+            device.insert("name".to_string(), JsonValue::String(name.clone()));
         }
-        if let Some(digest) = map.get("snapshot_digest") {
-            event.insert("snapshot_digest".to_string(), digest.clone());
+        if let Some(JsonValue::String(hostname)) = subj.get("hostname")
+            && !hostname.is_empty()
+        {
+            device.insert("hostname".to_string(), JsonValue::String(hostname.clone()));
         }
     }
+    event.insert("device".to_string(), JsonValue::Object(device));
 
-    let projected = vec!["record_id", "tenant_id", "subject", "snapshot_digest"];
+    let mut unmapped = BTreeMap::new();
+    if let Some(subject) = map.get("subject") {
+        unmapped.insert("subject".to_string(), subject.clone());
+    }
+    if let Some(digest) = map.get("snapshot_digest") {
+        unmapped.insert("snapshot_digest".to_string(), digest.clone());
+    }
+    if let Some(inv_ver) = map.get("inventory_schema_version") {
+        unmapped.insert("inventory_schema_version".to_string(), inv_ver.clone());
+    }
+    if !unmapped.is_empty() {
+        event.insert("unmapped".to_string(), JsonValue::Object(unmapped));
+    }
+
+    let projected = vec!["record_id", "tenant_id", "observation", "subject"];
     let unprojected = unprojected_keys(top_keys, &projected);
     OcsfProjection {
         ocsf_version: OCSF_SCHEMA_VERSION,
@@ -203,23 +524,120 @@ fn project_inventory(evidence: &VerifiedEvidence, top_keys: &[String]) -> OcsfPr
     }
 }
 
-fn project_vulnerability(evidence: &VerifiedEvidence, top_keys: &[String]) -> OcsfProjection {
-    let mut event = base_ocsf_metadata(2002, &evidence.record_id, &evidence.tenant_id);
-    event.insert("status_id".to_string(), JsonValue::Int(1));
-    if let JsonValue::Object(map) = &evidence.record {
-        if let Some(aliases) = map.get("vulnerability_aliases") {
-            event.insert("vulnerabilities".to_string(), aliases.clone());
+fn vulnerability_entry_from_alias(alias: &str) -> JsonValue {
+    let mut inner = BTreeMap::new();
+    inner.insert("uid".to_string(), JsonValue::String(alias.to_string()));
+    let mut vuln = BTreeMap::new();
+    let key = if alias.starts_with("CVE-") {
+        "cve"
+    } else if alias.starts_with("CWE-") {
+        "cwe"
+    } else {
+        "advisory"
+    };
+    vuln.insert(key.to_string(), JsonValue::Object(inner));
+    JsonValue::Object(vuln)
+}
+
+fn project_vulnerability(
+    evidence: &SchemaValidatedEvidence,
+    top_keys: &[String],
+    product: &OcsfProductMetadata,
+) -> OcsfProjection {
+    let JsonValue::Object(map) = &evidence.record else {
+        return native_only(
+            evidence.profile,
+            top_keys,
+            "evidence record is not a JSON object; cannot project to OCSF 2002",
+        );
+    };
+    let Some((time_ms, original_time)) = extract_observation_time(map) else {
+        return native_only(
+            evidence.profile,
+            top_keys,
+            "missing valid RFC 3339 observation.collected_at; cannot project to OCSF 2002",
+        );
+    };
+
+    let mut vulnerabilities = Vec::new();
+    let mut title: Option<&str> = None;
+
+    if let Some(JsonValue::Array(aliases)) = map.get("vulnerability_aliases") {
+        for item in aliases {
+            if let JsonValue::String(alias) = item
+                && !alias.is_empty()
+            {
+                if title.is_none() {
+                    title = Some(alias.as_str());
+                }
+                vulnerabilities.push(vulnerability_entry_from_alias(alias));
+            }
         }
-        if let Some(source) = map.get("advisory_source") {
-            event.insert("advisory_source".to_string(), source.clone());
-        }
+    }
+
+    if vulnerabilities.is_empty()
+        && let Some(JsonValue::Object(source)) = map.get("advisory_source")
+        && let Some(JsonValue::String(doc_id)) = source.get("document_id")
+        && !doc_id.is_empty()
+    {
+        title = Some(doc_id.as_str());
+        let mut adv = BTreeMap::new();
+        adv.insert("uid".to_string(), JsonValue::String(doc_id.clone()));
+        let mut vuln = BTreeMap::new();
+        vuln.insert("advisory".to_string(), JsonValue::Object(adv));
+        vulnerabilities.push(JsonValue::Object(vuln));
+    }
+
+    if vulnerabilities.is_empty() {
+        return native_only(
+            evidence.profile,
+            top_keys,
+            "vulnerability-finding lacks CVE/CWE/advisory identifiers; cannot project to OCSF 2002",
+        );
+    }
+
+    let mut event = base_ocsf_event(
+        OCSF_CATEGORY_FINDINGS,
+        2002,
+        OCSF_ACTIVITY_CREATE,
+        time_ms,
+        original_time,
+        evidence,
+        product,
+    );
+    event.insert(
+        "status_id".to_string(),
+        JsonValue::Int(OCSF_FINDING_STATUS_NEW),
+    );
+    event.insert(
+        "finding_info".to_string(),
+        build_finding_info(
+            &evidence.record_id,
+            title.unwrap_or("Vulnerability finding"),
+            time_ms,
+        ),
+    );
+    event.insert(
+        "vulnerabilities".to_string(),
+        JsonValue::Array(vulnerabilities),
+    );
+
+    let mut unmapped = BTreeMap::new();
+    if let Some(source) = map.get("advisory_source") {
+        unmapped.insert("advisory_source".to_string(), source.clone());
+    }
+    if let Some(subject) = map.get("subject") {
+        unmapped.insert("subject".to_string(), subject.clone());
+    }
+    if !unmapped.is_empty() {
+        event.insert("unmapped".to_string(), JsonValue::Object(unmapped));
     }
 
     let projected = vec![
         "record_id",
         "tenant_id",
+        "observation",
         "vulnerability_aliases",
-        "advisory_source",
     ];
     let unprojected = unprojected_keys(top_keys, &projected);
     OcsfProjection {
@@ -245,27 +663,58 @@ mod tests {
     use munio_contracts::mcj1::JsonValue;
 
     use super::*;
-    use crate::verifier::{AuthorityOrigin, DispatchBranch};
+    use crate::verifier::{AuthorityOrigin, DispatchBranch, SignatureVerificationState};
 
-    fn make_verified(profile: EvidenceProfile, record: JsonValue) -> VerifiedEvidence {
-        VerifiedEvidence {
+    fn make_validated(profile: EvidenceProfile, record: JsonValue) -> SchemaValidatedEvidence {
+        let ocsf_class_uid = eligible_ocsf_class_uid(profile, &record);
+        SchemaValidatedEvidence {
             branch: DispatchBranch::Current02,
             schema_version: "0.2",
             record_id: "rec-1".to_string(),
             tenant_id: "tenant-1".to_string(),
             profile,
             origin: AuthorityOrigin::Native,
-            ocsf_class_uid: None,
+            ocsf_class_uid,
+            signature_verification: SignatureVerificationState::UnverifiedSchemaOnly,
+            raw_sha256: None,
             unmapped_legacy_fields: Vec::new(),
             record,
         }
     }
 
+    fn valid_obs() -> JsonValue {
+        let mut obs = BTreeMap::new();
+        obs.insert("method".to_string(), JsonValue::String("agent".to_string()));
+        obs.insert(
+            "collected_at".to_string(),
+            JsonValue::String("2026-12-01T00:00:00Z".to_string()),
+        );
+        JsonValue::Object(obs)
+    }
+
     #[test]
     fn compliance_inventory_vulnerability_and_native_only_projections_are_exact() {
-        // Compliance assessment with result/check/mappings.
+        // Compliance assessment with result/check/mappings/policy_revision_digest/subject.
         let mut res = BTreeMap::new();
         res.insert("status_id".to_string(), JsonValue::Int(1));
+        let mut chk = BTreeMap::new();
+        chk.insert(
+            "check_id".to_string(),
+            JsonValue::String("chk-1".to_string()),
+        );
+        let mut map_entry = BTreeMap::new();
+        map_entry.insert(
+            "framework".to_string(),
+            JsonValue::String("CIS".to_string()),
+        );
+        map_entry.insert(
+            "control_id".to_string(),
+            JsonValue::String("1.1".to_string()),
+        );
+        let mut subj = BTreeMap::new();
+        subj.insert("kind".to_string(), JsonValue::String("asset".to_string()));
+        subj.insert("id".to_string(), JsonValue::String("asset-1".to_string()));
+
         let mut rec = BTreeMap::new();
         rec.insert(
             "record_id".to_string(),
@@ -275,142 +724,325 @@ mod tests {
             "tenant_id".to_string(),
             JsonValue::String("tenant-1".to_string()),
         );
+        rec.insert("observation".to_string(), valid_obs());
         rec.insert("result".to_string(), JsonValue::Object(res));
-        rec.insert("check".to_string(), JsonValue::String("chk-1".to_string()));
-        rec.insert("mappings".to_string(), JsonValue::Array(vec![]));
+        rec.insert("check".to_string(), JsonValue::Object(chk));
+        rec.insert(
+            "mappings".to_string(),
+            JsonValue::Array(vec![JsonValue::Object(map_entry)]),
+        );
+        rec.insert(
+            "policy_revision_digest".to_string(),
+            JsonValue::String("pol-1".to_string()),
+        );
+        rec.insert("subject".to_string(), JsonValue::Object(subj));
         rec.insert(
             "signature".to_string(),
             JsonValue::String("sig".to_string()),
         );
 
-        let comp = project_to_ocsf(&make_verified(
+        let comp_ev = make_validated(
             EvidenceProfile::ComplianceAssessment,
             JsonValue::Object(rec),
-        ));
+        );
+        assert_eq!(comp_ev.ocsf_class_uid, Some(2003));
+        let comp = project_to_ocsf(&comp_ev);
         assert_eq!(comp.manifest.class_uid, Some(2003));
         assert_eq!(
             comp.manifest.unprojected_native_fields,
-            vec!["signature".to_string()]
+            vec![
+                "policy_revision_digest".to_string(),
+                "signature".to_string(),
+                "subject".to_string(),
+            ]
         );
         let Some(JsonValue::Object(ev)) = comp.event else {
             return;
         };
         assert_eq!(ev.get("class_uid"), Some(&JsonValue::Int(2003)));
+        assert_eq!(ev.get("category_uid"), Some(&JsonValue::Int(2)));
+        assert_eq!(ev.get("activity_id"), Some(&JsonValue::Int(1)));
+        assert_eq!(ev.get("type_uid"), Some(&JsonValue::Int(200301)));
+        assert_eq!(ev.get("severity_id"), Some(&JsonValue::Int(0)));
         assert_eq!(ev.get("status_id"), Some(&JsonValue::Int(1)));
+        assert!(ev.contains_key("time"));
+        assert!(ev.contains_key("finding_info"));
+        assert!(ev.contains_key("unmapped"));
         if let Some(JsonValue::Object(c)) = ev.get("compliance") {
             assert_eq!(
                 c.get("status"),
                 Some(&JsonValue::String("pass".to_string()))
             );
             assert_eq!(c.get("status_id"), Some(&JsonValue::Int(1)));
-            assert!(c.contains_key("check"));
-            assert!(c.contains_key("controls"));
+            assert_eq!(
+                c.get("checks"),
+                Some(&JsonValue::Array(vec![JsonValue::String(
+                    "chk-1".to_string()
+                )]))
+            );
+            assert_eq!(
+                c.get("control"),
+                Some(&JsonValue::String("1.1".to_string()))
+            );
+            assert_eq!(
+                c.get("standards"),
+                Some(&JsonValue::Array(vec![JsonValue::String(
+                    "CIS".to_string()
+                )]))
+            );
+            assert!(!c.contains_key("check"));
+            assert!(!c.contains_key("controls"));
         }
 
-        // Inventory with device subject -> 5001.
+        // Inventory with device subject + name/hostname -> 5001.
         let mut subj_dev = BTreeMap::new();
         subj_dev.insert("kind".to_string(), JsonValue::String("device".to_string()));
+        subj_dev.insert("id".to_string(), JsonValue::String("dev-1".to_string()));
+        subj_dev.insert("name".to_string(), JsonValue::String("ward-01".to_string()));
+        subj_dev.insert(
+            "hostname".to_string(),
+            JsonValue::String("ward-01.local".to_string()),
+        );
         let mut inv_rec = BTreeMap::new();
+        inv_rec.insert("observation".to_string(), valid_obs());
         inv_rec.insert("subject".to_string(), JsonValue::Object(subj_dev));
         inv_rec.insert(
             "snapshot_digest".to_string(),
             JsonValue::String("sha256:abc".to_string()),
         );
-        let inv_dev = project_to_ocsf(&make_verified(
+        inv_rec.insert(
+            "inventory_schema_version".to_string(),
+            JsonValue::String("0.2".to_string()),
+        );
+        let inv_ev = make_validated(
             EvidenceProfile::InventoryObservation,
             JsonValue::Object(inv_rec),
-        ));
+        );
+        assert_eq!(inv_ev.ocsf_class_uid, Some(5001));
+        let inv_dev = project_to_ocsf(&inv_ev);
         assert_eq!(inv_dev.manifest.class_uid, Some(5001));
-        assert!(inv_dev.event.is_some());
+        if let Some(JsonValue::Object(ev)) = inv_dev.event {
+            assert_eq!(ev.get("type_uid"), Some(&JsonValue::Int(500102)));
+            assert!(!ev.contains_key("snapshot_digest"));
+            assert!(ev.contains_key("unmapped"));
+            if let Some(JsonValue::Object(dev)) = ev.get("device") {
+                assert_eq!(dev.get("type_id"), Some(&JsonValue::Int(0)));
+                assert_eq!(
+                    dev.get("uid"),
+                    Some(&JsonValue::String("dev-1".to_string()))
+                );
+                assert_eq!(
+                    dev.get("name"),
+                    Some(&JsonValue::String("ward-01".to_string()))
+                );
+                assert_eq!(
+                    dev.get("hostname"),
+                    Some(&JsonValue::String("ward-01.local".to_string()))
+                );
+            }
+        }
 
-        // Inventory with non-device subject -> native-only.
+        // Inventory with non-device subject -> native-only (and eligible_ocsf_class_uid == None).
         let mut subj_svc = BTreeMap::new();
         subj_svc.insert("kind".to_string(), JsonValue::String("service".to_string()));
+        subj_svc.insert("id".to_string(), JsonValue::String("svc-1".to_string()));
         let mut inv_svc_rec = BTreeMap::new();
+        inv_svc_rec.insert("observation".to_string(), valid_obs());
         inv_svc_rec.insert("subject".to_string(), JsonValue::Object(subj_svc));
-        let inv_svc = project_to_ocsf(&make_verified(
+        let inv_svc_ev = make_validated(
             EvidenceProfile::InventoryObservation,
             JsonValue::Object(inv_svc_rec),
-        ));
+        );
+        assert_eq!(inv_svc_ev.ocsf_class_uid, None);
+        let inv_svc = project_to_ocsf(&inv_svc_ev);
         assert_eq!(inv_svc.manifest.class_uid, None);
         assert!(inv_svc.event.is_none());
         assert!(inv_svc.manifest.native_only_reason.is_some());
 
-        // Inventory with non-object / malformed subject -> native-only without panicking.
-        let inv_bad = project_to_ocsf(&make_verified(
-            EvidenceProfile::InventoryObservation,
+        // Inventory with malformed / missing observation or subject -> native-only without panicking.
+        for bad_val in [
             JsonValue::Null,
-        ));
-        assert_eq!(inv_bad.manifest.class_uid, None);
-        let mut inv_no_subj = BTreeMap::new();
-        inv_no_subj.insert("subject".to_string(), JsonValue::Null);
-        assert_eq!(
-            project_to_ocsf(&make_verified(
-                EvidenceProfile::InventoryObservation,
-                JsonValue::Object(inv_no_subj),
-            ))
-            .manifest
-            .class_uid,
-            None
-        );
-        let mut bad_kind = BTreeMap::new();
-        bad_kind.insert("kind".to_string(), JsonValue::Int(7));
-        let mut inv_bad_kind = BTreeMap::new();
-        inv_bad_kind.insert("subject".to_string(), JsonValue::Object(bad_kind));
-        assert_eq!(
-            project_to_ocsf(&make_verified(
-                EvidenceProfile::InventoryObservation,
-                JsonValue::Object(inv_bad_kind),
-            ))
-            .manifest
-            .class_uid,
-            None
-        );
+            JsonValue::Object(BTreeMap::new()),
+            {
+                let mut m = BTreeMap::new();
+                m.insert("observation".to_string(), valid_obs());
+                m.insert("subject".to_string(), JsonValue::Null);
+                JsonValue::Object(m)
+            },
+            {
+                let mut bad_kind = BTreeMap::new();
+                bad_kind.insert("kind".to_string(), JsonValue::Int(7));
+                bad_kind.insert("id".to_string(), JsonValue::String("x".to_string()));
+                let mut m = BTreeMap::new();
+                m.insert("observation".to_string(), valid_obs());
+                m.insert("subject".to_string(), JsonValue::Object(bad_kind));
+                JsonValue::Object(m)
+            },
+            {
+                let mut empty_id = BTreeMap::new();
+                empty_id.insert("kind".to_string(), JsonValue::String("device".to_string()));
+                empty_id.insert("id".to_string(), JsonValue::String(String::new()));
+                let mut m = BTreeMap::new();
+                m.insert("observation".to_string(), valid_obs());
+                m.insert("subject".to_string(), JsonValue::Object(empty_id));
+                JsonValue::Object(m)
+            },
+        ] {
+            let ev = make_validated(EvidenceProfile::InventoryObservation, bad_val);
+            assert_eq!(ev.ocsf_class_uid, None);
+            assert_eq!(project_to_ocsf(&ev).manifest.class_uid, None);
+        }
 
-        // Vulnerability finding -> 2002.
+        // Vulnerability finding with CVE, CWE, and GHSA aliases -> 2002.
+        let mut vuln_src = BTreeMap::new();
+        vuln_src.insert(
+            "document_id".to_string(),
+            JsonValue::String("ADV-1".to_string()),
+        );
         let mut vuln_rec = BTreeMap::new();
+        vuln_rec.insert("observation".to_string(), valid_obs());
         vuln_rec.insert(
+            "vulnerability_aliases".to_string(),
+            JsonValue::Array(vec![
+                JsonValue::String("CVE-2026-0001".to_string()),
+                JsonValue::String("CWE-79".to_string()),
+                JsonValue::String("GHSA-1234-5678".to_string()),
+            ]),
+        );
+        vuln_rec.insert("advisory_source".to_string(), JsonValue::Object(vuln_src));
+        let vuln_ev = make_validated(
+            EvidenceProfile::VulnerabilityFinding,
+            JsonValue::Object(vuln_rec),
+        );
+        assert_eq!(vuln_ev.ocsf_class_uid, Some(2002));
+        let vuln = project_to_ocsf(&vuln_ev);
+        assert_eq!(vuln.manifest.class_uid, Some(2002));
+        if let Some(JsonValue::Object(ev)) = vuln.event {
+            assert_eq!(ev.get("type_uid"), Some(&JsonValue::Int(200201)));
+            assert!(!ev.contains_key("advisory_source"));
+            assert!(ev.contains_key("unmapped"));
+            if let Some(JsonValue::Array(items)) = ev.get("vulnerabilities") {
+                assert_eq!(items.len(), 3);
+            }
+        }
+
+        // Minimal vulnerability finding without advisory_source or subject omits `unmapped`.
+        let mut min_vuln_rec = BTreeMap::new();
+        min_vuln_rec.insert("observation".to_string(), valid_obs());
+        min_vuln_rec.insert(
+            "vulnerability_aliases".to_string(),
+            JsonValue::Array(vec![JsonValue::String("CVE-2026-0001".to_string())]),
+        );
+        let min_vuln_ev = make_validated(
+            EvidenceProfile::VulnerabilityFinding,
+            JsonValue::Object(min_vuln_rec),
+        );
+        let min_vuln_proj = project_to_ocsf(&min_vuln_ev);
+        if let Some(JsonValue::Object(ev)) = min_vuln_proj.event {
+            assert!(!ev.contains_key("unmapped"));
+        }
+
+        // Vulnerability finding with empty aliases falls back to advisory_source.document_id
+        // and carries advisory_source under `unmapped`.
+        let mut fallback_src = BTreeMap::new();
+        fallback_src.insert(
+            "document_id".to_string(),
+            JsonValue::String("CSAF-2026-99".to_string()),
+        );
+        let mut fallback_rec = BTreeMap::new();
+        fallback_rec.insert("observation".to_string(), valid_obs());
+        fallback_rec.insert(
             "vulnerability_aliases".to_string(),
             JsonValue::Array(vec![]),
         );
-        vuln_rec.insert(
+        fallback_rec.insert(
             "advisory_source".to_string(),
+            JsonValue::Object(fallback_src),
+        );
+        let fallback_ev = make_validated(
+            EvidenceProfile::VulnerabilityFinding,
+            JsonValue::Object(fallback_rec),
+        );
+        assert_eq!(fallback_ev.ocsf_class_uid, Some(2002));
+        let fallback_proj = project_to_ocsf(&fallback_ev);
+        assert_eq!(fallback_proj.manifest.class_uid, Some(2002));
+        if let Some(JsonValue::Object(ev)) = fallback_proj.event {
+            assert!(ev.contains_key("unmapped"));
+        }
+
+        // Vulnerability finding without any identifier or without valid observation -> native-only.
+        let empty_vuln = make_validated(
+            EvidenceProfile::VulnerabilityFinding,
             JsonValue::Object(BTreeMap::new()),
         );
-        let vuln = project_to_ocsf(&make_verified(
-            EvidenceProfile::VulnerabilityFinding,
-            JsonValue::Object(vuln_rec),
-        ));
-        assert_eq!(vuln.manifest.class_uid, Some(2002));
-        assert!(vuln.event.is_some());
+        assert_eq!(empty_vuln.ocsf_class_uid, None);
+        assert_eq!(project_to_ocsf(&empty_vuln).manifest.class_uid, None);
 
-        // Minimal empty-object records exercise missing-optional-field paths safely.
-        let min_comp = project_to_ocsf(&make_verified(
+        let mut no_id_vuln_map = BTreeMap::new();
+        no_id_vuln_map.insert("observation".to_string(), valid_obs());
+        no_id_vuln_map.insert(
+            "vulnerability_aliases".to_string(),
+            JsonValue::Array(vec![]),
+        );
+        let no_id_vuln = make_validated(
+            EvidenceProfile::VulnerabilityFinding,
+            JsonValue::Object(no_id_vuln_map),
+        );
+        assert_eq!(no_id_vuln.ocsf_class_uid, None);
+        assert_eq!(project_to_ocsf(&no_id_vuln).manifest.class_uid, None);
+
+        // Compliance without object or without valid observation -> native-only.
+        let non_obj_comp = make_validated(EvidenceProfile::ComplianceAssessment, JsonValue::Null);
+        assert_eq!(non_obj_comp.ocsf_class_uid, None);
+        assert_eq!(project_to_ocsf(&non_obj_comp).manifest.class_uid, None);
+
+        let no_obs_comp = make_validated(
             EvidenceProfile::ComplianceAssessment,
             JsonValue::Object(BTreeMap::new()),
-        ));
-        assert_eq!(min_comp.manifest.class_uid, Some(2003));
+        );
+        assert_eq!(no_obs_comp.ocsf_class_uid, None);
+        assert_eq!(project_to_ocsf(&no_obs_comp).manifest.class_uid, None);
+
+        let non_obj_vuln = make_validated(EvidenceProfile::VulnerabilityFinding, JsonValue::Null);
+        assert_eq!(project_to_ocsf(&non_obj_vuln).manifest.class_uid, None);
+
+        // Minimal compliance with observation only -> 2003 with default title and no unmapped.
+        let mut min_comp_map = BTreeMap::new();
+        min_comp_map.insert("observation".to_string(), valid_obs());
+        let min_comp_ev = make_validated(
+            EvidenceProfile::ComplianceAssessment,
+            JsonValue::Object(min_comp_map),
+        );
+        assert_eq!(min_comp_ev.ocsf_class_uid, Some(2003));
+        assert_eq!(project_to_ocsf(&min_comp_ev).manifest.class_uid, Some(2003));
+
+        // Minimal inventory with asset subject -> 5001.
         let mut min_inv_subj = BTreeMap::new();
         min_inv_subj.insert("kind".to_string(), JsonValue::String("asset".to_string()));
+        min_inv_subj.insert("id".to_string(), JsonValue::String("asset-2".to_string()));
         let mut min_inv = BTreeMap::new();
+        min_inv.insert("observation".to_string(), valid_obs());
         min_inv.insert("subject".to_string(), JsonValue::Object(min_inv_subj));
-        assert_eq!(
-            project_to_ocsf(&make_verified(
-                EvidenceProfile::InventoryObservation,
-                JsonValue::Object(min_inv),
-            ))
-            .manifest
-            .class_uid,
-            Some(5001)
+        let min_inv_ev = make_validated(
+            EvidenceProfile::InventoryObservation,
+            JsonValue::Object(min_inv),
         );
-        assert_eq!(
-            project_to_ocsf(&make_verified(
-                EvidenceProfile::VulnerabilityFinding,
-                JsonValue::Object(BTreeMap::new()),
-            ))
-            .manifest
-            .class_uid,
-            Some(2002)
-        );
+        assert_eq!(min_inv_ev.ocsf_class_uid, Some(5001));
+        assert_eq!(project_to_ocsf(&min_inv_ev).manifest.class_uid, Some(5001));
+
+        // Native-only profiles return None.
+        let mut obs_only = BTreeMap::new();
+        obs_only.insert("observation".to_string(), valid_obs());
+        for native_profile in [
+            EvidenceProfile::ExecutionReceipt,
+            EvidenceProfile::AttestationAppraisal,
+        ] {
+            let ev = make_validated(native_profile, JsonValue::Object(obs_only.clone()));
+            assert_eq!(ev.ocsf_class_uid, None);
+            let proj = project_to_ocsf(&ev);
+            assert_eq!(proj.manifest.class_uid, None);
+            assert!(proj.event.is_none());
+            assert!(proj.manifest.native_only_reason.is_some());
+        }
     }
 }
