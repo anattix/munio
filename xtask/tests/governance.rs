@@ -566,6 +566,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/policy.rs",
         "xtask/src/hygiene.rs",
         "xtask/src/evidence.rs",
+        "xtask/src/mutants.rs",
         "crates/munio-contracts/src/ids.rs",
         "crates/munio-contracts/src/mcj1.rs",
         "crates/munio-contracts/src/plan.rs",
@@ -2904,6 +2905,168 @@ fn evidence_check_accepts_registered_contributor_and_rejects_unregistered_automa
         Err(err) => assert_eq!(err.reason(), "unmapped-contributor-identity"),
         Ok(()) => {
             return Err("expected unmapped-contributor-identity for unregistered bot".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_mutants_plan_and_ci_diff_scoping_fail_closed() -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let root = repo_root()?;
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml"))
+        .map_err(|e| format!("read ci.yml: {e}"))?;
+    assert!(
+        ci_yml.contains("schedule:")
+            && ci_yml.contains("cron:")
+            && ci_yml.contains("mutation-plan:")
+            && ci_yml.contains("verify-mutants --plan --diff-base")
+            && ci_yml.contains("fromJson(needs.mutation-plan.outputs.shards)")
+            && ci_yml.contains("needs: [coverage-check, mutation-plan, mutation-shards]"),
+        "ci.yml must wire nightly schedule, fail-closed mutation-plan, and aggregated coverage-and-mutants gate"
+    );
+
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    let root_str = root
+        .to_str()
+        .ok_or_else(|| "non-utf8-repo-root".to_owned())?;
+
+    // Full plan (no --diff-base) emits deterministic 12-shard full-workspace JSON.
+    let full_out = Command::new(xtask_bin)
+        .args(["verify-mutants", "--plan", "--root", root_str])
+        .output()
+        .map_err(|e| format!("spawn verify-mutants --plan: {e}"))?;
+    if !full_out.status.success() {
+        return Err(format!(
+            "verify-mutants --plan failed: {}",
+            String::from_utf8_lossy(&full_out.stderr)
+        ));
+    }
+    let full_json =
+        String::from_utf8(full_out.stdout).map_err(|e| format!("non-utf8 plan stdout: {e}"))?;
+    assert!(
+        full_json.contains(r#""mode":"full""#)
+            && full_json.contains(r#""reason":"full-workspace-requested""#)
+            && full_json.contains(r#""0/12""#)
+            && full_json.contains(r#""11/12""#),
+        "unexpected full plan JSON: {full_json}"
+    );
+
+    // Non-git root with --diff-base must fail closed to full-workspace sweep in both --plan
+    // and sharded execution (omitting --in-diff when invoking cargo mutants).
+    let tmp = create_private_temp_dir("munio-xtask-mutants-plan")?;
+    let _guard = TempDirGuard(tmp.clone());
+    fs::create_dir_all(tmp.join("ci")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(tmp.join("crates/sample/src")).map_err(|e| e.to_string())?;
+    fs::write(
+        tmp.join("ci/gates.toml"),
+        "schema_version = 1\n\n[coverage.core_decisions]\npaths = [\"crates/sample/src/lib.rs\"]\nminimum_line_percent_per_file = 95\nmaximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        tmp.join("crates/sample/src/lib.rs"),
+        "pub fn ok() -> bool { true }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let tmp_str = tmp.to_str().ok_or_else(|| "non-utf8-temp-dir".to_owned())?;
+
+    let fallback_out = Command::new(xtask_bin)
+        .args([
+            "verify-mutants",
+            "--plan",
+            "--root",
+            tmp_str,
+            "--diff-base",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--pr-shards",
+            "2",
+            "--full-shards",
+            "6",
+        ])
+        .output()
+        .map_err(|e| format!("spawn fallback verify-mutants --plan: {e}"))?;
+    if !fallback_out.status.success() {
+        return Err(format!(
+            "fallback verify-mutants --plan failed: {}",
+            String::from_utf8_lossy(&fallback_out.stderr)
+        ));
+    }
+    let fallback_json = String::from_utf8(fallback_out.stdout)
+        .map_err(|e| format!("non-utf8 fallback plan stdout: {e}"))?;
+    assert_eq!(
+        fallback_json.trim(),
+        r#"{"mode":"full","reason":"diff-computation-failed","shards":["0/6","1/6","2/6","3/6","4/6","5/6"]}"#
+    );
+
+    let cargo_log = tmp.join("cargo-mutants.log");
+    let fake_cargo = tmp.join("fake-cargo.sh");
+    let mut script_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o755)
+        .open(&fake_cargo)
+        .map_err(|e| format!("create fake-cargo: {e}"))?;
+    script_file
+        .write_all(
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                cargo_log.display()
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| format!("write fake-cargo: {e}"))?;
+    drop(script_file);
+
+    let run_out = Command::new(xtask_bin)
+        .args([
+            "verify-mutants",
+            "--root",
+            tmp_str,
+            "--shard",
+            "0/6",
+            "--diff-base",
+            "0123456789abcdef0123456789abcdef01234567",
+        ])
+        .env("CARGO", &fake_cargo)
+        .output()
+        .map_err(|e| format!("spawn fallback verify-mutants: {e}"))?;
+    if !run_out.status.success() {
+        return Err(format!(
+            "fallback verify-mutants failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        ));
+    }
+    let logged = fs::read_to_string(&cargo_log).map_err(|e| e.to_string())?;
+    assert!(
+        logged.contains("mutants --no-times --timeout 60")
+            && logged.contains("--shard 0/6 --sharding round-robin")
+            && logged.contains("-f crates/sample/src/lib.rs")
+            && !logged.contains("--in-diff"),
+        "fail-closed fallback must omit --in-diff and sweep declared targets: {logged}"
+    );
+
+    // Conflicting and invalid verify-mutants flags fail closed.
+    for (argv, expected_err) in [
+        (
+            vec!["verify-mutants", "--plan", "--shard", "0/4"],
+            "conflicting-verify-mutants-flags",
+        ),
+        (
+            vec!["verify-mutants", "--pr-shards", "4"],
+            "shard-count-requires-plan",
+        ),
+        (
+            vec!["verify-mutants", "--plan", "--diff-base", "-bad"],
+            "invalid-diff-base-argument",
+        ),
+    ] {
+        let res = xtask::run(argv);
+        assert!(res.is_err(), "expected `{expected_err}`");
+        if let Err(err) = res {
+            assert_eq!(err.reason(), expected_err);
         }
     }
     Ok(())

@@ -6,12 +6,14 @@ on:
     types: [opened, synchronize, reopened]
   push:
     branches: ["main"]
+  schedule:
+    - cron: "17 3 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -100,13 +102,51 @@ jobs:
       - name: Enforce per-file coverage floors
         run: cargo xtask verify-coverage
 
+  mutation-plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      reason: ${{ steps.plan.outputs.reason }}
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compute fail-closed mutation plan
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            plan_json="$(cargo xtask verify-mutants --plan --diff-base "${PR_BASE_SHA}")"
+          else
+            plan_json="$(cargo xtask verify-mutants --plan)"
+          fi
+          mode="$(printf '%s' "${plan_json}" | jq -er '.mode')"
+          reason="$(printf '%s' "${plan_json}" | jq -er '.reason')"
+          shards="$(printf '%s' "${plan_json}" | jq -ec '.shards')"
+          case "${mode}" in
+            diff|full) ;;
+            *) echo "unexpected mutation mode: ${mode}" >&2; exit 1 ;;
+          esac
+          echo "mode=${mode}" >> "${GITHUB_OUTPUT}"
+          echo "reason=${reason}" >> "${GITHUB_OUTPUT}"
+          echo "shards=${shards}" >> "${GITHUB_OUTPUT}"
+          echo "Mutation plan: mode=${mode} reason=${reason} shards=${shards}"
+
   mutation-shards:
+    needs: [mutation-plan]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        shard: ["0/12", "1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12"]
+        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -118,19 +158,34 @@ jobs:
       - name: Enforce zero surviving mutants (shard ${{ matrix.shard }})
         env:
           CARGO_MUTANTS_JOBS: "4"
-        run: cargo xtask verify-mutants --shard "${{ matrix.shard }}"
+          EVENT_NAME: ${{ github.event_name }}
+          MUTATION_MODE: ${{ needs.mutation-plan.outputs.mode }}
+          MUTANT_SHARD: ${{ matrix.shard }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ "${MUTATION_MODE}" = "diff" ] && [ -n "${PR_BASE_SHA}" ]; then
+            cargo xtask verify-mutants --shard "${MUTANT_SHARD}" --diff-base "${PR_BASE_SHA}"
+          else
+            cargo xtask verify-mutants --shard "${MUTANT_SHARD}"
+          fi
 
   coverage-and-mutants:
     name: Coverage & Mutation Gates
     if: always()
-    needs: [coverage-check, mutation-shards]
+    needs: [coverage-check, mutation-plan, mutation-shards]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify coverage and all mutation shards succeeded
+        env:
+          COVERAGE_RESULT: ${{ needs.coverage-check.result }}
+          PLAN_RESULT: ${{ needs.mutation-plan.result }}
+          SHARDS_RESULT: ${{ needs.mutation-shards.result }}
         run: |
-          if [ "${{ needs.coverage-check.result }}" != "success" ] || [ "${{ needs.mutation-shards.result }}" != "success" ]; then
-            echo "Coverage (${{ needs.coverage-check.result }}) or mutation shards (${{ needs.mutation-shards.result }}) failed"
+          set -euo pipefail
+          if [ "${COVERAGE_RESULT}" != "success" ] || [ "${PLAN_RESULT}" != "success" ] || [ "${SHARDS_RESULT}" != "success" ]; then
+            echo "Coverage (${COVERAGE_RESULT}), mutation plan (${PLAN_RESULT}), or mutation shards (${SHARDS_RESULT}) failed"
             exit 1
           fi
 

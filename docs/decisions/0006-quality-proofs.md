@@ -9,9 +9,9 @@
 Quality assurance is enforced through executable Rust gates in `xtask` and `ci/gates.toml`:
 
 - **Task Decision Scope (`coverage.xtask_decisions`):** `xtask/src/cli.rs`,
-  `xtask/src/policy.rs`, `xtask/src/hygiene.rs`, and `xtask/src/evidence.rs` each require
-  `>= 95%` line coverage (`cargo-llvm-cov`) and `0` surviving viable non-equivalent mutants
-  (`cargo-mutants`).
+  `xtask/src/policy.rs`, `xtask/src/hygiene.rs`, `xtask/src/evidence.rs`, and
+  `xtask/src/mutants.rs` each require `>= 95%` line coverage (`cargo-llvm-cov`) and `0` surviving
+  viable non-equivalent mutants (`cargo-mutants`).
 - **Core Decision Scope (`coverage.core_decisions`):** All core domain, cryptographic primitive,
   canonicalization, planner, quorum, and trust-floor decision files (`munio-contracts`,
   `munio-crypto` including `sha256.rs`/`sha512.rs`/`sha3.rs`, and `munio-kernel`) require
@@ -37,6 +37,12 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   subsequent vertical slice. Added mandatory per-harness process-group isolation and Linux
   address-space memory ceiling enforcement in `xtask` so solver descendants cannot outlive timeout
   or exhaust runner memory.
+- **2026-12-07:** Added fail-closed diff-scoped pull request mutation planning in
+  `xtask/src/mutants.rs` (`xtask verify-mutants --plan` / `--diff-base`). Pull requests run
+  diff-scoped `cargo-mutants --in-diff` across bounded shards unless diff discovery fails, the
+  working tree is dirty, or shared CI/workspace/harness/support files change, in which case
+  execution fails closed to the full-workspace sweep. Pushes to `main` and nightly scheduled CI
+  runs unconditionally execute the full-workspace mutation sweep.
 
 ## Alternatives Considered
 

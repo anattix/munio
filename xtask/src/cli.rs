@@ -2,6 +2,24 @@
 
 use std::path::{Path, PathBuf};
 
+/// Default round-robin shard count for diff-scoped pull request mutation runs.
+pub(crate) const DEFAULT_PR_MUTANT_SHARDS: u32 = 4;
+/// Default round-robin shard count for full-workspace mutation runs.
+pub(crate) const DEFAULT_FULL_MUTANT_SHARDS: u32 = 12;
+/// Upper bound on round-robin mutation shards accepted by `xtask verify-mutants`.
+pub(crate) const MAX_MUTANT_SHARDS: u32 = 64;
+
+/// Parsed arguments for `xtask verify-mutants`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifyMutantsArgs<'a> {
+    pub(crate) root: PathBuf,
+    pub(crate) shard: Option<&'a str>,
+    pub(crate) diff_base: Option<&'a str>,
+    pub(crate) plan: bool,
+    pub(crate) pr_shards: u32,
+    pub(crate) full_shards: u32,
+}
+
 /// Parsed arguments for `xtask evidence-check`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EvidenceCheckArgs<'a> {
@@ -48,6 +66,33 @@ pub(crate) struct HygieneArgs<'a> {
     pub(crate) check_text_file: Option<&'a str>,
     pub(crate) check_text_stdin: bool,
     pub(crate) check_git_range: Option<&'a str>,
+}
+
+/// Validate a single Git commit-ish argument passed to `--diff-base`.
+pub(crate) fn validate_git_rev_arg(raw: &str) -> Result<(), String> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.contains("..")
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("invalid-diff-base-argument".to_owned());
+    }
+    Ok(())
+}
+
+fn parse_shard_count(raw: &str) -> Result<u32, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid-shard-count".to_owned());
+    }
+    let count = raw
+        .parse::<u32>()
+        .map_err(|_| "invalid-shard-count".to_owned())?;
+    if count == 0 || count > MAX_MUTANT_SHARDS {
+        return Err("invalid-shard-count".to_owned());
+    }
+    Ok(count)
 }
 
 /// Validate a `cargo mutants --shard <K/N>` specification (`0 <= K < N`, ASCII digits only).
@@ -139,13 +184,18 @@ pub(crate) fn parse_root_only_args(
     Ok(root.unwrap_or_else(|| default_root.to_path_buf()))
 }
 
-/// Parse arguments for `xtask verify-mutants` (`--root <dir>`, optional `--shard <K/N>`).
+/// Parse arguments for `xtask verify-mutants` (`--root`, `--shard`, `--diff-base`, `--plan`,
+/// `--pr-shards`, `--full-shards`).
 pub(crate) fn parse_verify_mutants_args<'a>(
     args: &'a [String],
     default_root: &Path,
-) -> Result<(PathBuf, Option<&'a str>), String> {
+) -> Result<VerifyMutantsArgs<'a>, String> {
     let mut root: Option<PathBuf> = None;
     let mut shard: Option<&'a str> = None;
+    let mut diff_base: Option<&'a str> = None;
+    let mut plan = false;
+    let mut pr_shards: Option<u32> = None;
+    let mut full_shards: Option<u32> = None;
     let mut iter = args.iter();
     while let Some(flag) = iter.next().map(String::as_str) {
         match flag {
@@ -166,10 +216,56 @@ pub(crate) fn parse_verify_mutants_args<'a>(
                 validate_mutant_shard(val)?;
                 shard = Some(val);
             }
+            "--diff-base" => {
+                if diff_base.is_some() {
+                    return Err("duplicate-diff-base-flag".to_owned());
+                }
+                let val = next_non_flag(&mut iter, "missing-diff-base-argument")?;
+                validate_git_rev_arg(val)?;
+                diff_base = Some(val);
+            }
+            "--plan" => {
+                if plan {
+                    return Err("duplicate-plan-flag".to_owned());
+                }
+                plan = true;
+            }
+            "--pr-shards" => {
+                if pr_shards.is_some() {
+                    return Err("duplicate-pr-shards-flag".to_owned());
+                }
+                let val = next_non_flag(&mut iter, "missing-pr-shards-argument")?;
+                pr_shards = Some(parse_shard_count(val)?);
+            }
+            "--full-shards" => {
+                if full_shards.is_some() {
+                    return Err("duplicate-full-shards-flag".to_owned());
+                }
+                let val = next_non_flag(&mut iter, "missing-full-shards-argument")?;
+                full_shards = Some(parse_shard_count(val)?);
+            }
             _ => return Err("unknown-flag".to_owned()),
         }
     }
-    Ok((root.unwrap_or_else(|| default_root.to_path_buf()), shard))
+    if plan && shard.is_some() {
+        return Err("conflicting-verify-mutants-flags".to_owned());
+    }
+    if !plan && (pr_shards.is_some() || full_shards.is_some()) {
+        return Err("shard-count-requires-plan".to_owned());
+    }
+    let pr_shards_val = pr_shards.unwrap_or(DEFAULT_PR_MUTANT_SHARDS);
+    let full_shards_val = full_shards.unwrap_or(DEFAULT_FULL_MUTANT_SHARDS);
+    if pr_shards_val > full_shards_val {
+        return Err("invalid-shard-count".to_owned());
+    }
+    Ok(VerifyMutantsArgs {
+        root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        shard,
+        diff_base,
+        plan,
+        pr_shards: pr_shards_val,
+        full_shards: full_shards_val,
+    })
 }
 
 fn is_known_evidence_check_flag(val: &str) -> bool {
@@ -630,16 +726,100 @@ mod tests {
 
         assert_eq!(
             parse_verify_mutants_args(&[], def),
-            Ok((PathBuf::from("/default"), None))
+            Ok(VerifyMutantsArgs {
+                root: PathBuf::from("/default"),
+                shard: None,
+                diff_base: None,
+                plan: false,
+                pr_shards: DEFAULT_PR_MUTANT_SHARDS,
+                full_shards: DEFAULT_FULL_MUTANT_SHARDS,
+            })
         );
         assert_eq!(
-            parse_verify_mutants_args(&vec_s(&["--root", "/repo", "--shard", "0/12"]), def),
-            Ok((PathBuf::from("/repo"), Some("0/12")))
+            parse_verify_mutants_args(
+                &vec_s(&[
+                    "--root",
+                    "/repo",
+                    "--shard",
+                    "0/12",
+                    "--diff-base",
+                    "origin/main",
+                ]),
+                def,
+            ),
+            Ok(VerifyMutantsArgs {
+                root: PathBuf::from("/repo"),
+                shard: Some("0/12"),
+                diff_base: Some("origin/main"),
+                plan: false,
+                pr_shards: DEFAULT_PR_MUTANT_SHARDS,
+                full_shards: DEFAULT_FULL_MUTANT_SHARDS,
+            })
         );
         assert_eq!(
             parse_verify_mutants_args(&vec_s(&["--shard", "11/12"]), def),
-            Ok((PathBuf::from("/default"), Some("11/12")))
+            Ok(VerifyMutantsArgs {
+                root: PathBuf::from("/default"),
+                shard: Some("11/12"),
+                diff_base: None,
+                plan: false,
+                pr_shards: DEFAULT_PR_MUTANT_SHARDS,
+                full_shards: DEFAULT_FULL_MUTANT_SHARDS,
+            })
         );
+        assert_eq!(
+            parse_verify_mutants_args(
+                &vec_s(&[
+                    "--plan",
+                    "--diff-base",
+                    "0123456789abcdef0123456789abcdef01234567",
+                    "--pr-shards",
+                    "4",
+                    "--full-shards",
+                    "64",
+                ]),
+                def,
+            ),
+            Ok(VerifyMutantsArgs {
+                root: PathBuf::from("/default"),
+                shard: None,
+                diff_base: Some("0123456789abcdef0123456789abcdef01234567"),
+                plan: true,
+                pr_shards: 4,
+                full_shards: 64,
+            })
+        );
+        assert_eq!(
+            parse_verify_mutants_args(
+                &vec_s(&["--plan", "--pr-shards", "4", "--full-shards", "4"]),
+                def,
+            ),
+            Ok(VerifyMutantsArgs {
+                root: PathBuf::from("/default"),
+                shard: None,
+                diff_base: None,
+                plan: true,
+                pr_shards: 4,
+                full_shards: 4,
+            })
+        );
+        assert_eq!(validate_git_rev_arg("origin/main"), Ok(()));
+        assert_eq!(validate_git_rev_arg("HEAD~1"), Ok(()));
+        for bad_rev in [
+            "",
+            "-HEAD",
+            "--all",
+            "a..b",
+            "origin main",
+            "origin\nmain",
+            "origin\x00main",
+        ] {
+            assert_eq!(
+                validate_git_rev_arg(bad_rev),
+                Err("invalid-diff-base-argument".to_owned()),
+                "validate_git_rev_arg({bad_rev:?})"
+            );
+        }
         for (args, expected) in [
             (vec_s(&["--root"]), "missing-root-argument"),
             (vec_s(&["--root", "--shard"]), "missing-root-argument"),
@@ -656,6 +836,77 @@ mod tests {
             (vec_s(&["--shard", "+0/12"]), "invalid-mutant-shard"),
             (vec_s(&["--shard", "0/+12"]), "invalid-mutant-shard"),
             (vec_s(&["--shard", "12/12"]), "invalid-mutant-shard"),
+            (vec_s(&["--diff-base"]), "missing-diff-base-argument"),
+            (
+                vec_s(&["--diff-base", "--plan"]),
+                "missing-diff-base-argument",
+            ),
+            (
+                vec_s(&["--diff-base", "main", "--diff-base", "HEAD"]),
+                "duplicate-diff-base-flag",
+            ),
+            (
+                vec_s(&["--diff-base", "-bad"]),
+                "invalid-diff-base-argument",
+            ),
+            (
+                vec_s(&["--diff-base", "a..b"]),
+                "invalid-diff-base-argument",
+            ),
+            (vec_s(&["--plan", "--plan"]), "duplicate-plan-flag"),
+            (
+                vec_s(&["--plan", "--shard", "0/4"]),
+                "conflicting-verify-mutants-flags",
+            ),
+            (vec_s(&["--pr-shards"]), "missing-pr-shards-argument"),
+            (
+                vec_s(&["--pr-shards", "--plan"]),
+                "missing-pr-shards-argument",
+            ),
+            (
+                vec_s(&["--plan", "--pr-shards", "2", "--pr-shards", "4"]),
+                "duplicate-pr-shards-flag",
+            ),
+            (vec_s(&["--plan", "--pr-shards", ""]), "invalid-shard-count"),
+            (
+                vec_s(&["--plan", "--pr-shards", "+4"]),
+                "invalid-shard-count",
+            ),
+            (
+                vec_s(&["--plan", "--pr-shards", "0"]),
+                "invalid-shard-count",
+            ),
+            (
+                vec_s(&["--plan", "--pr-shards", "65"]),
+                "invalid-shard-count",
+            ),
+            (
+                vec_s(&["--plan", "--pr-shards", "999999999999999"]),
+                "invalid-shard-count",
+            ),
+            (vec_s(&["--full-shards"]), "missing-full-shards-argument"),
+            (
+                vec_s(&["--full-shards", "--plan"]),
+                "missing-full-shards-argument",
+            ),
+            (
+                vec_s(&["--plan", "--full-shards", "8", "--full-shards", "12"]),
+                "duplicate-full-shards-flag",
+            ),
+            (
+                vec_s(&["--plan", "--full-shards", "0"]),
+                "invalid-shard-count",
+            ),
+            (
+                vec_s(&["--plan", "--full-shards", "65"]),
+                "invalid-shard-count",
+            ),
+            (vec_s(&["--pr-shards", "4"]), "shard-count-requires-plan"),
+            (vec_s(&["--full-shards", "12"]), "shard-count-requires-plan"),
+            (
+                vec_s(&["--plan", "--pr-shards", "13", "--full-shards", "12"]),
+                "invalid-shard-count",
+            ),
             (vec_s(&["--unknown"]), "unknown-flag"),
         ] {
             assert_eq!(
