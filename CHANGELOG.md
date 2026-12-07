@@ -45,6 +45,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   evidence schema (`ADR-0002-A1`).
 - Removed `PayloadClass`, `ClearZeroize`, `Clear`, `PayloadClassification`, `Sealed`,
   `PublicMetadataMarker`, `BundleAtRestMarker`, `SecretMaterialMarker`, and `EvidenceWithPiiMarker`
-  from `munio_contracts::ids`. Callers must migrate to `munio_contracts::protection` (`Clear<T>`
-  now admits only non-secret sealed-marker [`Unprotected`] contract types rather than
-  drop-zeroizing arbitrary clear byte buffers; protected payloads require `Sealed<C>`).
+  from `munio_contracts::ids`. Callers must migrate to `munio_contracts::protection`: the removed
+  `ids::Clear<T>` zeroized its payload in `Drop`, whereas `protection::Clear<T>` has no zeroizing
+  `Drop` and accepts only non-secret types implementing the sealed `Unprotected` trait (protected
+  payloads require `Sealed<C>`).

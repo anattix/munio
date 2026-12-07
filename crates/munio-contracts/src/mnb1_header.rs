@@ -8,12 +8,20 @@
 //!
 //! Header validation enforces syntactic path confinement only; archive extraction implementations
 //! must additionally enforce:
-//! - Archive-wide path uniqueness and collision rejection across entries via [`Mnb1PathSet`]:
-//!   exact duplicate paths (after directory trailing-slash normalization), ASCII case-fold
-//!   collisions on case-insensitive filesystems such as APFS and NTFS (both on leaf names and
-//!   shared ancestor directories, for example `Manifest.json` vs `manifest.json` or `Dir/a` vs
-//!   `dir/b`), and file/directory prefix conflicts in either order (for example `a` as a regular
-//!   file alongside `a/b`, or `a` as both a file and a directory).
+//! - Archive-wide lexical path uniqueness and collision rejection across entries via
+//!   [`Mnb1PathSet`]: exact duplicate paths (after directory trailing-slash normalization), ASCII
+//!   case-fold collisions on case-insensitive filesystems such as APFS and NTFS (both on leaf
+//!   names and shared ancestor directories, for example `Manifest.json` vs `manifest.json` or
+//!   `Dir/a` vs `dir/b`), and file/directory prefix conflicts in either order (for example `a` as a
+//!   regular file alongside `a/b`, or `a` as both a file and a directory).
+//! - Filesystem short-name (8.3) alias handling: syntactic validation conservatively rejects
+//!   tilde-digit short-name stems (such as `PROGRA~1` or `FILE~12`), and [`Mnb1PathSet`] checks
+//!   only lexical ASCII exact, case-fold, and prefix collisions — it cannot detect all on-disk
+//!   filesystem aliases (such as pre-existing 8.3 short-name aliases on Windows volumes,
+//!   filesystem-specific Unicode normalization, hard links, or reparse points). Extraction
+//!   adapters must handle filesystem short-name aliases (for example by disabling 8.3 short-name
+//!   generation on extraction directories or opening strictly by handle) rather than relying on
+//!   lexical path-set checks alone.
 //! - OS-level destination confinement (for example `O_NOFOLLOW`, `openat2`, or canonicalized root
 //!   checks) against pre-existing symlinks or mount points.
 
@@ -30,6 +38,14 @@ pub const MAX_USTAR_PATH_LEN: usize = 255;
 
 /// Default maximum number of archive entries admitted by [`Mnb1PathSet::new`].
 pub const DEFAULT_MAX_ARCHIVE_ENTRIES: usize = 4_096;
+
+/// Default maximum number of retained trie nodes (admitted entries plus implicit ancestor
+/// directories) held by [`Mnb1PathSet::new`].
+pub const DEFAULT_MAX_PATH_NODES: usize = 16_384;
+
+/// Default maximum total retained path-component string bytes (exact segment text stored once per
+/// unique trie node) held by [`Mnb1PathSet::new`].
+pub const DEFAULT_MAX_PATH_BYTES: usize = 1_048_576;
 
 /// Caller-declared archive bounds enforced during header parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,12 +194,23 @@ fn is_windows_reserved_device_stem_trimmed(trimmed: &[u8]) -> bool {
     }
 }
 
+/// Returns `true` if `trimmed` (the segment stem before its first `'.'`, already stripped of
+/// trailing ASCII spaces) ends with a Windows 8.3 short-name tilde-digit suffix (`~` followed by
+/// one or more ASCII digits, such as `PROGRA~1` or `FILE~12`).
+fn is_windows_short_name_tilde_stem(trimmed: &[u8]) -> bool {
+    let Some(last_non_digit) = trimmed.iter().rposition(|b| !b.is_ascii_digit()) else {
+        return false;
+    };
+    last_non_digit + 1 < trimmed.len() && trimmed[last_non_digit] == b'~'
+}
+
 fn validate_segment(seg: &[u8], stem_trimmed_len: usize) -> Result<(), Mnb1HeaderError> {
     // Rejects empty segments (`//`), `.`, `..`, and any segment ending in `.` or space.
     if seg.is_empty() || seg.ends_with(b".") || seg.ends_with(b" ") {
         return Err(Mnb1HeaderError::InvalidPath);
     }
-    if is_windows_reserved_device_stem_trimmed(&seg[..stem_trimmed_len]) {
+    let stem = &seg[..stem_trimmed_len];
+    if is_windows_reserved_device_stem_trimmed(stem) || is_windows_short_name_tilde_stem(stem) {
         return Err(Mnb1HeaderError::InvalidPath);
     }
     Ok(())
@@ -196,11 +223,13 @@ fn validate_segment(seg: &[u8], stem_trimmed_len: usize) -> Result<(), Mnb1Heade
 /// `$` (conservatively excluding Windows console/special device names such as `CONIN$`,
 /// `CONOUT$`, `CLOCK$`, and their extension forms), Windows-forbidden characters
 /// (`<`, `>`, `"`, `|`, `?`, `*`), leading/trailing `/`, empty segments (`//`), `.` or `..`
-/// components, segments ending in `.` or space, and Windows reserved device names
+/// components, segments ending in `.` or space, Windows reserved device names
 /// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`, bare or with extensions,
-/// case-insensitive, including stems with trailing ASCII spaces immediately before `'.'`).
-/// Archive-wide collision checks are enforced by [`Mnb1PathSet`], and extraction-time filesystem
-/// confinement remains an adapter obligation.
+/// case-insensitive, including stems with trailing ASCII spaces immediately before `'.'`), and
+/// Windows 8.3 short-name tilde-digit stems (`<prefix>~<digits>`, bare or with extensions).
+/// Archive-wide lexical collision checks are enforced by [`Mnb1PathSet`], and extraction-time
+/// filesystem confinement (including on-disk short-name alias handling) remains an adapter
+/// obligation.
 fn validate_confined_path_bytes(bytes: &[u8]) -> Result<(), Mnb1HeaderError> {
     if bytes.is_empty() || bytes.len() > MAX_USTAR_PATH_LEN {
         return Err(Mnb1HeaderError::InvalidPath);
@@ -341,6 +370,9 @@ pub enum Mnb1ArchivePathError {
     /// Entry conflicts between a regular file and a directory prefix or directory entry (in either
     /// admission order, for example `a` alongside `a/b`).
     FileDirectoryConflict,
+    /// Admitting this entry would exceed the retained trie-node or component-byte budget of this
+    /// [`Mnb1PathSet`].
+    PathBudgetExceeded,
 }
 
 impl fmt::Display for Mnb1ArchivePathError {
@@ -360,6 +392,9 @@ impl fmt::Display for Mnb1ArchivePathError {
             Self::FileDirectoryConflict => {
                 f.write_str("MNB-1 archive contains file/directory prefix conflict")
             }
+            Self::PathBudgetExceeded => {
+                f.write_str("MNB-1 archive path set retained node or byte budget exceeded")
+            }
         }
     }
 }
@@ -373,18 +408,64 @@ enum PathEntryKind {
     ImplicitDir,
 }
 
-/// Archive-wide path admission set rejecting exact duplicates, ASCII case-fold collisions (on
-/// leaves and shared ancestor directories), and file/directory prefix conflicts in any entry order.
+/// Exact single path component ordered and compared by ASCII case-folding so each unique trie
+/// edge retains only one copy of its component string.
+#[derive(Debug, Clone)]
+struct AsciiFoldedSegment(String);
+
+impl PartialEq for AsciiFoldedSegment {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+}
+
+impl Eq for AsciiFoldedSegment {}
+
+impl PartialOrd for AsciiFoldedSegment {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AsciiFoldedSegment {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.0
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(other.0.bytes().map(|b| b.to_ascii_lowercase()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrieNode {
+    kind: PathEntryKind,
+    children: BTreeMap<AsciiFoldedSegment, usize>,
+}
+
+/// Archive-wide lexical path admission set rejecting exact duplicates, ASCII case-fold collisions
+/// (on leaves and shared ancestor directories), and file/directory prefix conflicts in any entry
+/// order.
 ///
-/// Total admitted entry cardinality is strictly bounded (defaulting to
-/// [`DEFAULT_MAX_ARCHIVE_ENTRIES`] or configured via [`Mnb1PathSet::with_limits`]) so adversarial
-/// streams cannot cause unbounded memory growth. Admission is atomic: a rejected entry leaves the
-/// set unmodified.
+/// Paths are indexed in a component trie where each unique path segment is stored once (no
+/// full-prefix string duplication and no separate lowercase copy). Resource usage is bounded
+/// fail-closed along three explicit dimensions — admitted entry count
+/// ([`DEFAULT_MAX_ARCHIVE_ENTRIES`]), total retained trie nodes including implicit ancestors
+/// ([`DEFAULT_MAX_PATH_NODES`]), and total retained component string bytes
+/// ([`DEFAULT_MAX_PATH_BYTES`]) — configurable via [`Mnb1PathSet::with_budgets`]. Admission is
+/// atomic: any rejected entry leaves the set unmodified.
+///
+/// This set checks lexical ASCII path equivalence only; it does not detect filesystem-generated
+/// short-name (8.3) aliases or other on-disk aliasing mechanisms, which remain extraction-adapter
+/// obligations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mnb1PathSet {
-    entries: BTreeMap<String, (String, PathEntryKind)>,
+    root: BTreeMap<AsciiFoldedSegment, usize>,
+    nodes: Vec<TrieNode>,
     admitted_count: usize,
+    retained_bytes: usize,
     max_entries: usize,
+    max_nodes: usize,
+    max_path_bytes: usize,
 }
 
 impl Default for Mnb1PathSet {
@@ -394,23 +475,40 @@ impl Default for Mnb1PathSet {
 }
 
 impl Mnb1PathSet {
-    /// Construct an empty archive path admission set bounded by [`DEFAULT_MAX_ARCHIVE_ENTRIES`].
+    /// Construct an empty archive path admission set bounded by [`DEFAULT_MAX_ARCHIVE_ENTRIES`],
+    /// [`DEFAULT_MAX_PATH_NODES`], and [`DEFAULT_MAX_PATH_BYTES`].
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            admitted_count: 0,
-            max_entries: DEFAULT_MAX_ARCHIVE_ENTRIES,
-        }
+        Self::with_budgets(
+            DEFAULT_MAX_ARCHIVE_ENTRIES,
+            DEFAULT_MAX_PATH_NODES,
+            DEFAULT_MAX_PATH_BYTES,
+        )
     }
 
-    /// Construct an empty archive path admission set bounded by `limits.max_entries`.
+    /// Construct an empty archive path admission set bounded by `limits.max_entries`,
+    /// [`DEFAULT_MAX_PATH_NODES`], and [`DEFAULT_MAX_PATH_BYTES`].
     #[must_use]
     pub const fn with_limits(limits: Mnb1Limits) -> Self {
+        Self::with_budgets(
+            limits.max_entries,
+            DEFAULT_MAX_PATH_NODES,
+            DEFAULT_MAX_PATH_BYTES,
+        )
+    }
+
+    /// Construct an empty archive path admission set with explicit entry, retained trie-node, and
+    /// retained component-byte budgets.
+    #[must_use]
+    pub const fn with_budgets(max_entries: usize, max_nodes: usize, max_path_bytes: usize) -> Self {
         Self {
-            entries: BTreeMap::new(),
+            root: BTreeMap::new(),
+            nodes: Vec::new(),
             admitted_count: 0,
-            max_entries: limits.max_entries,
+            retained_bytes: 0,
+            max_entries,
+            max_nodes,
+            max_path_bytes,
         }
     }
 
@@ -418,6 +516,30 @@ impl Mnb1PathSet {
     #[must_use]
     pub const fn max_entries(&self) -> usize {
         self.max_entries
+    }
+
+    /// Maximum number of retained trie nodes (admitted entries plus implicit ancestor directories).
+    #[must_use]
+    pub const fn max_nodes(&self) -> usize {
+        self.max_nodes
+    }
+
+    /// Maximum total retained path-component string bytes across all unique trie nodes.
+    #[must_use]
+    pub const fn max_path_bytes(&self) -> usize {
+        self.max_path_bytes
+    }
+
+    /// Current number of retained trie nodes (explicit entries plus implicit ancestor directories).
+    #[must_use]
+    pub const fn retained_nodes(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Current total retained path-component string bytes across all unique trie nodes.
+    #[must_use]
+    pub const fn retained_bytes(&self) -> usize {
+        self.retained_bytes
     }
 
     /// Number of archive entries admitted into this set.
@@ -441,9 +563,11 @@ impl Mnb1PathSet {
     /// single-entry confinement rules, [`Mnb1ArchivePathError::UnsupportedTypeflag`] if
     /// `entry.typeflag` is not `'0'`, `'\0'`, or `'5'`, [`Mnb1ArchivePathError::DuplicatePath`] if
     /// the exact normalized path was already admitted, [`Mnb1ArchivePathError::CaseFoldCollision`]
-    /// if the path or any ancestor directory differs only by ASCII case from an admitted entry, or
+    /// if the path or any ancestor directory differs only by ASCII case from an admitted entry,
     /// [`Mnb1ArchivePathError::FileDirectoryConflict`] if a regular file and a directory (or
-    /// descendant path) share the same prefix.
+    /// descendant path) share the same prefix, or [`Mnb1ArchivePathError::PathBudgetExceeded`] if
+    /// retaining the new path components would exceed `self.max_nodes()` or
+    /// `self.max_path_bytes()`.
     pub fn admit(&mut self, entry: &Mnb1EntryHeader) -> Result<(), Mnb1ArchivePathError> {
         if self.admitted_count == self.max_entries {
             return Err(Mnb1ArchivePathError::EntryCountExceeded);
@@ -454,63 +578,88 @@ impl Mnb1PathSet {
             return Err(Mnb1ArchivePathError::UnsupportedTypeflag);
         }
         let is_dir = entry.typeflag == b'5';
+        let segments: Vec<&str> = entry.path.split('/').collect();
 
-        let mut pending_ancestors: Vec<(String, String)> = Vec::new();
-        for (idx, &b) in entry.path.as_bytes().iter().enumerate() {
-            if b == b'/' {
-                let ancestor = &entry.path[..idx];
-                let key = ancestor.to_ascii_lowercase();
-                match self.entries.get(&key) {
-                    Some((_, PathEntryKind::File)) => {
-                        return Err(Mnb1ArchivePathError::FileDirectoryConflict);
-                    }
-                    Some((
-                        existing_exact,
-                        PathEntryKind::ExplicitDir | PathEntryKind::ImplicitDir,
-                    )) => {
-                        if existing_exact != ancestor {
-                            return Err(Mnb1ArchivePathError::CaseFoldCollision);
+        let mut current_node: Option<usize> = None;
+        let mut first_missing: Option<usize> = None;
+        for (pos, &seg) in segments.iter().enumerate() {
+            let is_leaf = pos + 1 == segments.len();
+            let children = current_node.map_or(&self.root, |idx| &self.nodes[idx].children);
+            let query = AsciiFoldedSegment(String::from(seg));
+            if let Some((existing_seg, &child_idx)) = children.get_key_value(&query) {
+                let child_kind = self.nodes[child_idx].kind;
+                if !is_leaf {
+                    match child_kind {
+                        PathEntryKind::File => {
+                            return Err(Mnb1ArchivePathError::FileDirectoryConflict);
+                        }
+                        PathEntryKind::ExplicitDir | PathEntryKind::ImplicitDir => {
+                            if existing_seg.0 != seg {
+                                return Err(Mnb1ArchivePathError::CaseFoldCollision);
+                            }
+                            current_node = Some(child_idx);
                         }
                     }
-                    None => {
-                        pending_ancestors.push((key, String::from(ancestor)));
+                } else {
+                    match (child_kind, is_dir) {
+                        (PathEntryKind::File, true)
+                        | (PathEntryKind::ExplicitDir | PathEntryKind::ImplicitDir, false) => {
+                            return Err(Mnb1ArchivePathError::FileDirectoryConflict);
+                        }
+                        (PathEntryKind::File, false) | (PathEntryKind::ExplicitDir, true) => {
+                            if existing_seg.0 == seg {
+                                return Err(Mnb1ArchivePathError::DuplicatePath);
+                            }
+                            return Err(Mnb1ArchivePathError::CaseFoldCollision);
+                        }
+                        (PathEntryKind::ImplicitDir, true) => {
+                            if existing_seg.0 != seg {
+                                return Err(Mnb1ArchivePathError::CaseFoldCollision);
+                            }
+                            self.nodes[child_idx].kind = PathEntryKind::ExplicitDir;
+                            self.admitted_count += 1;
+                            return Ok(());
+                        }
                     }
                 }
+            } else {
+                first_missing = Some(pos);
+                break;
             }
         }
 
-        let leaf_key = entry.path.to_ascii_lowercase();
-        let new_kind = if is_dir {
-            PathEntryKind::ExplicitDir
-        } else {
-            PathEntryKind::File
+        let Some(missing_pos) = first_missing else {
+            return Err(Mnb1ArchivePathError::InvalidPath);
         };
-        if let Some((existing_exact, existing_kind)) = self.entries.get(&leaf_key) {
-            match (existing_kind, is_dir) {
-                (PathEntryKind::File, true)
-                | (PathEntryKind::ExplicitDir | PathEntryKind::ImplicitDir, false) => {
-                    return Err(Mnb1ArchivePathError::FileDirectoryConflict);
-                }
-                (PathEntryKind::File, false) | (PathEntryKind::ExplicitDir, true) => {
-                    if existing_exact == &entry.path {
-                        return Err(Mnb1ArchivePathError::DuplicatePath);
-                    }
-                    return Err(Mnb1ArchivePathError::CaseFoldCollision);
-                }
-                (PathEntryKind::ImplicitDir, true) => {
-                    if existing_exact != &entry.path {
-                        return Err(Mnb1ArchivePathError::CaseFoldCollision);
-                    }
-                }
-            }
+        let new_nodes = segments.len() - missing_pos;
+        let new_bytes: usize = segments[missing_pos..].iter().map(|s| s.len()).sum();
+        if self.nodes.len().saturating_add(new_nodes) > self.max_nodes
+            || self.retained_bytes.saturating_add(new_bytes) > self.max_path_bytes
+        {
+            return Err(Mnb1ArchivePathError::PathBudgetExceeded);
         }
 
-        for (key, exact) in pending_ancestors {
-            self.entries
-                .insert(key, (exact, PathEntryKind::ImplicitDir));
+        let mut parent = current_node;
+        for (offset, &new_seg) in segments[missing_pos..].iter().enumerate() {
+            let kind = if missing_pos + offset + 1 == segments.len() {
+                if is_dir {
+                    PathEntryKind::ExplicitDir
+                } else {
+                    PathEntryKind::File
+                }
+            } else {
+                PathEntryKind::ImplicitDir
+            };
+            let new_idx = self.nodes.len();
+            self.nodes.push(TrieNode {
+                kind,
+                children: BTreeMap::new(),
+            });
+            let children = parent.map_or(&mut self.root, |idx| &mut self.nodes[idx].children);
+            children.insert(AsciiFoldedSegment(String::from(new_seg)), new_idx);
+            parent = Some(new_idx);
         }
-        self.entries
-            .insert(leaf_key, (entry.path.clone(), new_kind));
+        self.retained_bytes += new_bytes;
         self.admitted_count += 1;
         Ok(())
     }
@@ -703,10 +852,17 @@ mod kani_proofs {
             false
         };
 
+        let mut digit_start = stem.len();
+        while digit_start > 0 && stem[digit_start - 1].is_ascii_digit() {
+            digit_start -= 1;
+        }
+        let is_tilde_short =
+            digit_start < stem.len() && digit_start > 0 && stem[digit_start - 1] == b'~';
+
         let seg_res = validate_segment(seg, trimmed_end);
         let path_res = validate_confined_path_bytes(seg);
 
-        if is_reserved {
+        if is_reserved || is_tilde_short {
             assert_eq!(seg_res, Err(Mnb1HeaderError::InvalidPath));
             assert_eq!(path_res, Err(Mnb1HeaderError::InvalidPath));
         }
@@ -717,10 +873,12 @@ mod kani_proofs {
             assert_ne!(seg[seg.len() - 1], b'.');
             assert_ne!(seg[seg.len() - 1], b' ');
             assert!(!is_reserved);
+            assert!(!is_tilde_short);
         }
         if path_res.is_ok() {
             assert!(seg_res.is_ok());
             assert!(!is_reserved);
+            assert!(!is_tilde_short);
         }
     }
 
@@ -1002,6 +1160,12 @@ mod tests {
             "a/CONIN$.txt",
             "dir/conout$.log",
             "a$b",
+            "PROGRA~1",
+            "progra~1.txt",
+            "PROGRA~1 .txt",
+            "dir/FILE~12/manifest.json",
+            "~1",
+            "a~0.bin",
         ] {
             let hdr = make_valid_header(bad_name, "", 0, b'0');
             assert_eq!(
@@ -1011,8 +1175,16 @@ mod tests {
             );
         }
 
-        // Legitimate non-reserved names with spaces remain admitted.
-        for ok_name in ["my file.txt", "cone .txt", "dir/sub file.v2.tar"] {
+        // Legitimate non-reserved names with spaces or non-8.3 tildes remain admitted.
+        for ok_name in [
+            "my file.txt",
+            "cone .txt",
+            "dir/sub file.v2.tar",
+            "backup~",
+            "~home/config.toml",
+            "a~1b.txt",
+            "1234",
+        ] {
             let hdr = make_valid_header(ok_name, "", 0, b'0');
             assert!(
                 parse(&hdr, limits, 0).is_ok(),
@@ -1207,11 +1379,115 @@ mod tests {
             Mnb1ArchivePathError::DuplicatePath,
             Mnb1ArchivePathError::CaseFoldCollision,
             Mnb1ArchivePathError::FileDirectoryConflict,
+            Mnb1ArchivePathError::PathBudgetExceeded,
         ] {
             assert!(!format!("{err}").is_empty());
             let dyn_err: &dyn core::error::Error = &err;
             assert!(dyn_err.source().is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn path_set_enforces_retained_node_and_byte_budgets_without_prefix_amplification()
+    -> Result<(), Mnb1ArchivePathError> {
+        fn file_entry(path: &str) -> Mnb1EntryHeader {
+            Mnb1EntryHeader {
+                path: String::from(path),
+                mode: 0o644,
+                size: 0,
+                mtime: 0,
+                typeflag: b'0',
+            }
+        }
+
+        // Direct equality and ordering checks for AsciiFoldedSegment.
+        let lower = AsciiFoldedSegment(String::from("alpha"));
+        let upper = AsciiFoldedSegment(String::from("ALPHA"));
+        let beta = AsciiFoldedSegment(String::from("Beta"));
+        assert_eq!(lower, upper);
+        assert_ne!(lower, beta);
+        assert_eq!(lower.partial_cmp(&upper), Some(core::cmp::Ordering::Equal));
+        assert_eq!(lower.partial_cmp(&beta), Some(core::cmp::Ordering::Less));
+        assert_eq!(beta.partial_cmp(&upper), Some(core::cmp::Ordering::Greater));
+
+        // Component trie stores each unique path segment once, avoiding O(depth^2) prefix
+        // duplication and dual lowercase/exact storage.
+        let mut deep = Mnb1PathSet::new();
+        assert_eq!(deep.max_nodes(), DEFAULT_MAX_PATH_NODES);
+        assert_eq!(deep.max_path_bytes(), DEFAULT_MAX_PATH_BYTES);
+        assert_eq!(deep.retained_nodes(), 0);
+        assert_eq!(deep.retained_bytes(), 0);
+
+        // Build a 127-component 255-byte path: 3-byte root + 126 single-byte components
+        // (`r00/a/a/.../a` = 3 + 126 * 2 = 255 bytes).
+        let mut suffix = String::new();
+        for _ in 0..126 {
+            suffix.push_str("/a");
+        }
+        let path_one = format!("r00{suffix}");
+        let path_two = format!("r00{suffix}/");
+        assert_eq!(path_one.len(), MAX_USTAR_PATH_LEN);
+        assert!(path_two.len() > MAX_USTAR_PATH_LEN);
+        deep.admit(&file_entry(&path_one))?;
+        assert_eq!(deep.len(), 1);
+        assert_eq!(deep.retained_nodes(), 127);
+        // Stored bytes = 3 ("r00") + 126 * 1 ("a") = 129 bytes (NOT ~16 KiB of duplicated prefixes).
+        assert_eq!(deep.retained_bytes(), 129);
+
+        // A sibling sharing 126 ancestors adds only 1 node and 1 component byte.
+        let mut sibling_prefix = String::from("r00");
+        for _ in 0..125 {
+            sibling_prefix.push_str("/a");
+        }
+        let sibling_path = format!("{sibling_prefix}/b");
+        deep.admit(&file_entry(&sibling_path))?;
+        assert_eq!(deep.len(), 2);
+        assert_eq!(deep.retained_nodes(), 128);
+        assert_eq!(deep.retained_bytes(), 130);
+
+        // Exact retained-node budget boundary succeeds; one node beyond fails atomically.
+        let mut node_bounded = Mnb1PathSet::with_budgets(10, 4, 1_024);
+        assert_eq!(node_bounded.max_nodes(), 4);
+        node_bounded.admit(&file_entry("a/b/c"))?;
+        assert_eq!(node_bounded.retained_nodes(), 3);
+        assert_eq!(node_bounded.retained_bytes(), 3);
+        // Adding "a/b/d" adds exactly 1 node (reaches 4/4) -> succeeds.
+        node_bounded.admit(&file_entry("a/b/d"))?;
+        assert_eq!(node_bounded.retained_nodes(), 4);
+        // Adding "x/y" would need 2 nodes (6 > 4) -> fails atomically.
+        assert_eq!(
+            node_bounded.admit(&file_entry("x/y")),
+            Err(Mnb1ArchivePathError::PathBudgetExceeded)
+        );
+        assert_eq!(node_bounded.len(), 2);
+        assert_eq!(node_bounded.retained_nodes(), 4);
+        assert_eq!(node_bounded.retained_bytes(), 4);
+        // Upgrading an existing implicit ancestor "a/b" adds 0 nodes and 0 bytes -> succeeds.
+        node_bounded.admit(&Mnb1EntryHeader {
+            path: String::from("a/b"),
+            mode: 0o755,
+            size: 0,
+            mtime: 0,
+            typeflag: b'5',
+        })?;
+        assert_eq!(node_bounded.len(), 3);
+        assert_eq!(node_bounded.retained_nodes(), 4);
+
+        // Exact retained-byte budget boundary succeeds; one byte beyond fails atomically.
+        let mut byte_bounded = Mnb1PathSet::with_budgets(10, 100, 10);
+        assert_eq!(byte_bounded.max_path_bytes(), 10);
+        byte_bounded.admit(&file_entry("dir/file"))?; // 3 + 4 = 7 bytes
+        assert_eq!(byte_bounded.retained_bytes(), 7);
+        byte_bounded.admit(&file_entry("dir/xyz"))?; // +3 bytes = 10/10 -> succeeds
+        assert_eq!(byte_bounded.retained_bytes(), 10);
+        assert_eq!(
+            byte_bounded.admit(&file_entry("dir/w")),
+            Err(Mnb1ArchivePathError::PathBudgetExceeded)
+        );
+        assert_eq!(byte_bounded.len(), 2);
+        assert_eq!(byte_bounded.retained_nodes(), 3);
+        assert_eq!(byte_bounded.retained_bytes(), 10);
         Ok(())
     }
 }
