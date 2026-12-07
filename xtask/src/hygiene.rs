@@ -3075,8 +3075,8 @@ fn handle_git_log_output(
 }
 
 /// Parse a unified diff hunk header (`@@ -old_start[,old_count] +new_start[,new_count] @@...`)
-/// into `(old_line_count, new_line_count)`.
-fn parse_hunk_header_counts(line: &str) -> Option<(usize, usize)> {
+/// and return `new_line_count` after validating both range specifiers.
+fn parse_hunk_new_line_count(line: &str) -> Option<usize> {
     let body = line.strip_prefix("@@ ")?;
     let (ranges, _) = body.split_once(" @@")?;
     let mut parts = ranges.split_whitespace();
@@ -3088,7 +3088,8 @@ fn parse_hunk_header_counts(line: &str) -> Option<(usize, usize)> {
             None => Some(1),
         }
     };
-    Some((parse_count(old_part)?, parse_count(new_part)?))
+    let _ = parse_count(old_part)?;
+    parse_count(new_part)
 }
 
 fn is_gitattributes_path(path: &str) -> bool {
@@ -3118,7 +3119,6 @@ fn validate_git_patch_added_content_with_limit(
     let mut current_path = String::new();
     let mut current_added = String::new();
     let mut total_added_bytes: usize = 0;
-    let mut old_rem: usize = 0;
     let mut new_rem: usize = 0;
 
     let flush_file = |added: &mut String| -> Result<(), String> {
@@ -3130,7 +3130,7 @@ fn validate_git_patch_added_content_with_limit(
     };
 
     for line in patch.lines() {
-        if old_rem > 0 || new_rem > 0 {
+        if new_rem != 0 {
             if let Some(rest) = line.strip_prefix('+') {
                 new_rem = new_rem.saturating_sub(1);
                 if is_gitattributes_path(&current_path) && line_disables_git_diff(rest) {
@@ -3145,19 +3145,16 @@ fn validate_git_patch_added_content_with_limit(
                 total_added_bytes = next_total;
                 current_added.push_str(rest);
                 current_added.push('\n');
-            } else if line.starts_with('-') {
-                old_rem = old_rem.saturating_sub(1);
+                continue;
+            } else if matches!(line.as_bytes().first(), Some(b'-' | b'\\')) {
+                // Deletion or `\ No newline at end of file` line inside an active hunk.
+                continue;
             } else if line.starts_with(' ') {
-                old_rem = old_rem.saturating_sub(1);
                 new_rem = new_rem.saturating_sub(1);
-            } else if line.starts_with('\\') {
-                // `\ No newline at end of file` metadata line inside a hunk.
-            } else {
-                // Defensive resync if a malformed stream ends a hunk early.
-                old_rem = 0;
-                new_rem = 0;
+                continue;
             }
-            continue;
+            // Defensive resync if a malformed stream ends a hunk early: re-evaluate as header.
+            new_rem = 0;
         }
 
         if line.starts_with("diff --git ") {
@@ -3172,8 +3169,7 @@ fn validate_git_patch_added_content_with_limit(
             current_path = b_path.to_owned();
         } else if line.starts_with("Binary files ") {
             return Err("binary-diff-not-allowed".to_owned());
-        } else if let Some((o, n)) = parse_hunk_header_counts(line) {
-            old_rem = o;
+        } else if let Some(n) = parse_hunk_new_line_count(line) {
             new_rem = n;
         }
     }
@@ -7519,6 +7515,22 @@ diff --git a/README.md b/README.md
             "xexample.org and sub.example.org",
             "example.org"
         ));
+        let patch_with_del = concat!(
+            "diff --git a/README.md b/README.md\n",
+            "+++ b/README.md\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old line\n",
+            "\\ No newline at end of file\n",
+            "+safe replacement\n",
+        );
+        assert_eq!(
+            validate_git_patch_added_content_with_limit(
+                patch_with_del,
+                &TextHygienePolicy::default(),
+                4096
+            ),
+            Ok(())
+        );
         assert_eq!(
             strip_markdown_formatting("a`b*c~d"),
             ("abcd".to_owned(), true)
