@@ -1,8 +1,9 @@
 //! Single production implementation of MNE-01 envelope framing primitives.
 //!
-//! Provides length-prefixed framing (`LP(x) = u32be(len) || x`), bounded chunk nonces
-//! (`prefix || u64be(index)` for `index < 1024`), strict component-order validation, and
-//! injective direction labels (`sender + "->" + receiver`).
+//! Provides length-prefixed framing (`LP(x) = u32be(len) || x`), domain-separated bounded chunk
+//! nonces (`prefix || u64be(index | final_bit)` for `index < 1024`), stateful receiver stream
+//! completion tracking (`StreamCompletionTracker`), strict component-order validation, and
+//! injective direction labels (`sender + "->" + receiver`). See `docs/decisions/0007-mne01-envelope-framing.md`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -14,6 +15,17 @@ pub const MAX_LP_LEN: usize = 16_777_216;
 /// Maximum admitted chunk count for a single MNE-01 payload (1,024 chunks).
 pub const MAX_CHUNKS: u64 = 1_024;
 
+/// High-bit domain separator set in the 64-bit big-endian counter field of [`ChunkKind::Final`]
+/// chunk nonces (`1 << 63`), disjoint from all valid chunk indices `0..MAX_CHUNKS`.
+pub const FINAL_CHUNK_NONCE_BIT: u64 = 1u64 << 63;
+
+/// Most-significant byte value corresponding to [`FINAL_CHUNK_NONCE_BIT`].
+const FINAL_CHUNK_NONCE_MSB: u8 = 0x80;
+
+const _: () = assert!(
+    FINAL_CHUNK_NONCE_BIT == (FINAL_CHUNK_NONCE_MSB as u64) << 56 && MAX_CHUNKS <= (1u64 << 56)
+);
+
 /// Maximum admitted length in bytes of a direction-label identity.
 pub const MAX_IDENTITY_LEN: usize = 255;
 
@@ -21,6 +33,9 @@ pub const MAX_IDENTITY_LEN: usize = 255;
 ///
 /// Cryptographic decapsulation paths intentionally map every framing or component-order
 /// defect to `Integrity` so no individual component acts as a decapsulation oracle.
+///
+/// This enum is intentionally exhaustive (without `#[non_exhaustive]`): adding distinguishing
+/// framing error variants would violate the uniform-integrity oracle-resistance contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeFrameError {
     /// Generic integrity failure (malformed frame, length limit exceeded, trailing bytes,
@@ -119,11 +134,26 @@ pub fn read_lp_exact(input: &[u8]) -> Result<&[u8], EnvelopeFrameError> {
     Ok(payload)
 }
 
-/// Construct the 12-byte AES-256-GCM chunk nonce `prefix || u64be(chunk_index)`.
+/// Position role of an encrypted chunk within an MNE-01 payload stream.
 ///
-/// Enforces `chunk_index < MAX_CHUNKS` (`1024`), guaranteeing injectivity across all
-/// valid chunk indices for any fixed [`EnvelopeNoncePrefix`]. Callers must supply a fresh
-/// per-envelope AEAD key and derived prefix per the [`EnvelopeNoncePrefix`] contract.
+/// [`chunk_nonce`] binds `ChunkKind` into the 12-byte AEAD nonce via [`FINAL_CHUNK_NONCE_BIT`],
+/// guaranteeing that intermediate and terminal chunk nonces occupy disjoint domains so a
+/// truncating attacker cannot present an intermediate chunk as the end of the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChunkKind {
+    /// Non-terminal chunk; additional chunks must follow before stream completion.
+    Intermediate,
+    /// Terminal chunk; authenticates stream completion and forbids any trailing chunks.
+    Final,
+}
+
+/// Construct the 12-byte AES-256-GCM chunk nonce `prefix || u64be(chunk_index | final_bit)`.
+///
+/// Enforces `chunk_index < MAX_CHUNKS` (`1024`) and sets [`FINAL_CHUNK_NONCE_BIT`] (`1 << 63`)
+/// if and only if `kind == ChunkKind::Final`. This guarantees injectivity across all valid
+/// `(chunk_index, kind)` pairs and cryptographic separation between intermediate and terminal
+/// chunk nonces for any fixed [`EnvelopeNoncePrefix`]. Callers must supply a fresh per-envelope
+/// AEAD key and derived prefix per the [`EnvelopeNoncePrefix`] contract.
 ///
 /// # Errors
 ///
@@ -131,6 +161,7 @@ pub fn read_lp_exact(input: &[u8]) -> Result<&[u8], EnvelopeFrameError> {
 pub fn chunk_nonce(
     prefix: EnvelopeNoncePrefix,
     chunk_index: u64,
+    kind: ChunkKind,
 ) -> Result<[u8; 12], EnvelopeFrameError> {
     if chunk_index >= MAX_CHUNKS {
         return Err(EnvelopeFrameError::Integrity);
@@ -139,7 +170,77 @@ pub fn chunk_nonce(
     let mut nonce = [0u8; 12];
     nonce[0..4].copy_from_slice(&prefix.as_bytes());
     nonce[4..12].copy_from_slice(&idx_bytes);
+    if matches!(kind, ChunkKind::Final) {
+        nonce[4] = FINAL_CHUNK_NONCE_MSB;
+    }
     Ok(nonce)
+}
+
+/// Receiver-side state machine enforcing authenticated MNE-01 chunked stream completion.
+///
+/// Enforces strict sequential chunk indexing (`0, 1, ...`), derives the domain-separated AEAD
+/// nonce for each chunk via [`chunk_nonce`], rejects duplicate, skipped, or reordered chunks,
+/// rejects any trailing chunk after [`ChunkKind::Final`], and refuses stream completion
+/// (`finish`) until a [`ChunkKind::Final`] chunk has been accepted.
+///
+/// Receivers must abort and discard the entire stream (and this tracker) if AEAD authentication
+/// fails on any chunk; decrypted payload must not be accepted as complete until [`Self::finish`]
+/// returns `Ok`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamCompletionTracker {
+    prefix: EnvelopeNoncePrefix,
+    next_index: u64,
+    completed: bool,
+}
+
+impl StreamCompletionTracker {
+    /// Initialize a fresh stream completion tracker bound to a per-envelope `prefix`.
+    #[must_use]
+    pub const fn new(prefix: EnvelopeNoncePrefix) -> Self {
+        Self {
+            prefix,
+            next_index: 0,
+            completed: false,
+        }
+    }
+
+    /// Validate that `(chunk_index, kind)` is the next admissible chunk and derive its AEAD nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvelopeFrameError::Integrity`] if the stream already accepted a
+    /// [`ChunkKind::Final`] chunk (trailing chunk), if `chunk_index` does not equal the next
+    /// expected sequential index (missing, duplicate, or reordered chunk), or if
+    /// `chunk_index >= MAX_CHUNKS`.
+    pub fn advance_chunk(
+        &mut self,
+        chunk_index: u64,
+        kind: ChunkKind,
+    ) -> Result<[u8; 12], EnvelopeFrameError> {
+        if self.completed || chunk_index != self.next_index {
+            return Err(EnvelopeFrameError::Integrity);
+        }
+        let nonce = chunk_nonce(self.prefix, chunk_index, kind)?;
+        self.next_index += 1;
+        if kind == ChunkKind::Final {
+            self.completed = true;
+        }
+        Ok(nonce)
+    }
+
+    /// Assert that EOF was reached only after authenticating a [`ChunkKind::Final`] chunk,
+    /// returning the total number of authenticated chunks (`1..=MAX_CHUNKS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvelopeFrameError::Integrity`] if zero chunks were processed (empty stream) or
+    /// if the stream terminated without an authenticated [`ChunkKind::Final`] chunk (truncation).
+    pub const fn finish(&self) -> Result<u64, EnvelopeFrameError> {
+        if !self.completed {
+            return Err(EnvelopeFrameError::Integrity);
+        }
+        Ok(self.next_index)
+    }
 }
 
 /// Validate that `observed` component identifiers match `expected` in exact suite order,
@@ -294,16 +395,75 @@ mod kani_proofs {
         let prefix = EnvelopeNoncePrefix::from_derived_key_schedule(kani::any());
         let i: u64 = kani::any();
         let j: u64 = kani::any();
+        let k1 = if kani::any() {
+            ChunkKind::Final
+        } else {
+            ChunkKind::Intermediate
+        };
+        let k2 = if kani::any() {
+            ChunkKind::Final
+        } else {
+            ChunkKind::Intermediate
+        };
         if i >= MAX_CHUNKS {
-            assert_eq!(chunk_nonce(prefix, i), Err(EnvelopeFrameError::Integrity));
+            assert_eq!(
+                chunk_nonce(prefix, i, k1),
+                Err(EnvelopeFrameError::Integrity)
+            );
         } else if j < MAX_CHUNKS {
-            let n1 = chunk_nonce(prefix, i);
-            let n2 = chunk_nonce(prefix, j);
+            let n1 = chunk_nonce(prefix, i, k1);
+            let n2 = chunk_nonce(prefix, j, k2);
             assert!(n1.is_ok());
             assert!(n2.is_ok());
-            if n1 == n2 {
-                assert_eq!(i, j);
+            if let (Ok(b1), Ok(b2)) = (n1, n2) {
+                assert_eq!((b1[4] & 0x80) != 0, k1 == ChunkKind::Final);
+                assert_eq!((b2[4] & 0x80) != 0, k2 == ChunkKind::Final);
+                if k1 != k2 {
+                    assert_ne!(b1, b2);
+                }
+                if b1 == b2 {
+                    assert_eq!(i, j);
+                    assert_eq!(k1, k2);
+                }
             }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    #[kani::solver(cadical)]
+    fn kani_stream_completion_rejects_truncation_and_trailing() {
+        let prefix = EnvelopeNoncePrefix::from_derived_key_schedule(kani::any());
+        let mut tracker = StreamCompletionTracker::new(prefix);
+        // Empty stream must never finish.
+        assert_eq!(tracker.finish(), Err(EnvelopeFrameError::Integrity));
+
+        let mut expected_count: u64 = 0;
+        let mut saw_final = false;
+        let mut round = 0u8;
+        while round < 3 {
+            let idx: u64 = kani::any();
+            let kind = if kani::any() {
+                ChunkKind::Final
+            } else {
+                ChunkKind::Intermediate
+            };
+            let res = tracker.advance_chunk(idx, kind);
+            if saw_final || idx != expected_count || idx >= MAX_CHUNKS {
+                assert_eq!(res, Err(EnvelopeFrameError::Integrity));
+            } else {
+                assert_eq!(res, chunk_nonce(prefix, idx, kind));
+                expected_count += 1;
+                if kind == ChunkKind::Final {
+                    saw_final = true;
+                }
+            }
+            if saw_final {
+                assert_eq!(tracker.finish(), Ok(expected_count));
+            } else {
+                assert_eq!(tracker.finish(), Err(EnvelopeFrameError::Integrity));
+            }
+            round += 1;
         }
     }
 
@@ -438,15 +598,67 @@ mod tests {
     {
         let prefix = EnvelopeNoncePrefix::from_derived_key_schedule([1, 2, 3, 4]);
         assert_eq!(prefix.as_bytes(), [1, 2, 3, 4]);
-        let n0 = chunk_nonce(prefix, 0)?;
+        let n0 = chunk_nonce(prefix, 0, ChunkKind::Intermediate)?;
         assert_eq!(n0, [1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let n_last = chunk_nonce(prefix, MAX_CHUNKS - 1)?;
+        let n0_final = chunk_nonce(prefix, 0, ChunkKind::Final)?;
+        assert_eq!(n0_final, [1, 2, 3, 4, 0x80, 0, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(n0, n0_final);
+        let n_last = chunk_nonce(prefix, MAX_CHUNKS - 1, ChunkKind::Intermediate)?;
         assert_eq!(n_last[0..4], [1, 2, 3, 4]);
         assert_eq!(n_last[4..12], (MAX_CHUNKS - 1).to_be_bytes());
+        let n_last_final = chunk_nonce(prefix, MAX_CHUNKS - 1, ChunkKind::Final)?;
         assert_eq!(
-            chunk_nonce(prefix, MAX_CHUNKS),
+            n_last_final[4..12],
+            ((MAX_CHUNKS - 1) | FINAL_CHUNK_NONCE_BIT).to_be_bytes()
+        );
+        assert_ne!(n_last, n_last_final);
+        assert_eq!(
+            chunk_nonce(prefix, MAX_CHUNKS, ChunkKind::Intermediate),
             Err(EnvelopeFrameError::Integrity)
         );
+        assert_eq!(
+            chunk_nonce(prefix, MAX_CHUNKS, ChunkKind::Final),
+            Err(EnvelopeFrameError::Integrity)
+        );
+
+        // StreamCompletionTracker enforces sequential order, final-chunk authentication, and
+        // rejection of empty, truncated, reordered, duplicate, and trailing chunks.
+        let mut tracker = StreamCompletionTracker::new(prefix);
+        assert_eq!(tracker.finish(), Err(EnvelopeFrameError::Integrity));
+        // Skipping chunk 0 is rejected without advancing state.
+        assert_eq!(
+            tracker.advance_chunk(1, ChunkKind::Intermediate),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(tracker.advance_chunk(0, ChunkKind::Intermediate)?, n0);
+        // Truncated stream (only intermediate chunk) cannot finish.
+        assert_eq!(tracker.finish(), Err(EnvelopeFrameError::Integrity));
+        // Duplicate chunk 0 or skipped chunk 2 is rejected.
+        assert_eq!(
+            tracker.advance_chunk(0, ChunkKind::Final),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(
+            tracker.advance_chunk(2, ChunkKind::Final),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        // Accepting final chunk 1 uses the final-domain nonce and allows finish().
+        let n1_final = tracker.advance_chunk(1, ChunkKind::Final)?;
+        assert_eq!(n1_final, chunk_nonce(prefix, 1, ChunkKind::Final)?);
+        assert_eq!(tracker.finish(), Ok(2));
+        // Any trailing chunk after Final is rejected.
+        assert_eq!(
+            tracker.advance_chunk(2, ChunkKind::Final),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(
+            tracker.advance_chunk(2, ChunkKind::Intermediate),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        // Single-chunk stream (chunk 0 as Final) finishes cleanly with count 1.
+        let mut single = StreamCompletionTracker::new(prefix);
+        assert_eq!(single.advance_chunk(0, ChunkKind::Final)?, n0_final);
+        assert_eq!(single.finish(), Ok(1));
 
         let expected = ["x25519", "ml-kem-768", "hqc-3"];
         check_component_order(&expected, &["x25519", "ml-kem-768", "hqc-3"])?;

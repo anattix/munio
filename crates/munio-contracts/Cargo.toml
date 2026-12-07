@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
-# Opt-in API-surface feature gate exposing `CustodySealCapability::CUSTODY_GATE` for caller-asserted sealing.
+# Opt-in API-surface feature gate exposing `AssertedCustodySeal::ASSERTED_SEAL` for caller-asserted sealing.
 custody-seal-gate = []
 
 [lints]

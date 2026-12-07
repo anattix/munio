@@ -311,48 +311,58 @@ pub struct FloorVector {
     pub recovery_generation: u64,
 }
 
-/// Tenant-bound restored floor vector asserted to have passed upstream verification.
+/// Restored floor snapshot observation supplied by the upstream verification boundary.
 ///
-/// `munio-kernel` does not execute cryptography itself: callers must set `verified` to `true`
-/// only after an upstream cryptographic verification boundary has validated the restored state's
-/// authenticity and tenant binding.
+/// `munio-kernel` does not execute cryptography itself: adapters must construct
+/// [`RestoredFloorObservation::AssertedVerified`] only after validating the restored snapshot's
+/// authenticity and tenant binding, and must map any failed or absent verification to
+/// [`RestoredFloorObservation::Unverified`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedRestoredFloors {
-    /// Tenant identifier bound to the restored floor snapshot.
-    pub tenant_id: TenantId,
-    /// Caller/adapter assertion that the restored snapshot passed cryptographic verification.
-    pub verified: bool,
-    /// Restored monotonic floor vector.
-    pub floors: FloorVector,
+pub enum RestoredFloorObservation {
+    /// Upstream verification boundary asserted that the restored snapshot passed cryptographic
+    /// verification for `tenant_id`.
+    AssertedVerified {
+        /// Tenant identifier bound to the restored floor snapshot.
+        tenant_id: TenantId,
+        /// Restored monotonic floor vector.
+        floors: FloorVector,
+    },
+    /// Restored snapshot failed cryptographic verification or was not authenticated.
+    Unverified,
 }
 
-/// Tenant-bound endpoint receipt asserted to have passed upstream cryptographic verification.
+/// Endpoint floor-receipt observation supplied by the upstream verification boundary.
 ///
-/// Callers must set `verified` to `true` only after verifying the endpoint receipt signature,
-/// tenant binding, and trust chain at the upstream verification boundary.
+/// Adapters must construct [`FloorReceiptObservation::AssertedVerified`] only after verifying
+/// the endpoint receipt signature, tenant binding, and trust chain, and must map any failed or
+/// absent verification to [`FloorReceiptObservation::Unverified`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedFloorReceipt {
-    /// Tenant identifier bound to the endpoint receipt.
-    pub tenant_id: TenantId,
-    /// Caller/adapter assertion that the endpoint receipt passed cryptographic verification.
-    pub verified: bool,
-    /// Monotonic floor vector observed in the receipt.
-    pub floors: FloorVector,
+pub enum FloorReceiptObservation {
+    /// Upstream verification boundary asserted that the endpoint receipt passed cryptographic
+    /// verification for `tenant_id`.
+    AssertedVerified {
+        /// Tenant identifier bound to the endpoint receipt.
+        tenant_id: TenantId,
+        /// Monotonic floor vector observed in the receipt.
+        floors: FloorVector,
+    },
+    /// Endpoint receipt failed cryptographic verification or was not authenticated.
+    Unverified,
 }
 
 /// Freshness-anchor observation used during floor reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnchorRead {
-    /// Caller/adapter assertion that the anchor returned a cryptographically verified checkpoint;
-    /// `nonce_matches` asserts challenge-nonce freshness and `tenant_id` binds the tenant scope.
-    FreshVerified {
+    /// Upstream verification boundary asserted that the anchor returned a fresh,
+    /// cryptographically verified checkpoint whose challenge nonce matched the current request.
+    AssertedFreshVerified {
         /// Tenant identifier bound to the anchored checkpoint.
         tenant_id: TenantId,
-        /// Whether the challenge nonce matches the current reconciliation request.
-        nonce_matches: bool,
         /// Anchored monotonic floor vector.
         floors: FloorVector,
     },
+    /// Independent anchor response was stale (challenge nonce mismatch).
+    Stale,
     /// Independent anchor is unreachable or absent.
     Missing,
     /// Independent anchor response failed cryptographic verification.
@@ -454,11 +464,11 @@ where
 /// Reconcile tenant-bound, verified `restored` floors with `anchor` and endpoint `receipts`.
 ///
 /// Returns [`ReconcileOutcome::RecoveryRequired`] whenever:
-/// - `anchor` is missing, stale (`nonce_matches == false`), unverifiable, or bound to a different
-///   tenant than `expected_tenant`;
-/// - `restored` or any entry in `receipts` has `verified == false` or a `tenant_id` different from
+/// - `anchor` is missing, stale, unverifiable, or bound to a different tenant than
 ///   `expected_tenant`;
-/// - any component of `restored.floors` or any receipt exceeds the corresponding component of the
+/// - `restored` or any entry in `receipts` is `Unverified` or bound to a `tenant_id` different
+///   from `expected_tenant`;
+/// - any component of `restored` or any receipt exceeds the corresponding component of the
 ///   fresh anchor by more than `max_receipt_advance` (preventing an unbounded receipt or stale
 ///   snapshot from jumping floors near `u64::MAX`);
 /// - any reconciled floor component exceeds [`MAX_RECONCILABLE_FLOOR`] (`u64::MAX - 2`), or the
@@ -467,31 +477,55 @@ where
 #[must_use]
 pub fn reconcile(
     expected_tenant: &TenantId,
-    restored: &VerifiedRestoredFloors,
+    restored: &RestoredFloorObservation,
     anchor: &AnchorRead,
-    receipts: &[VerifiedFloorReceipt],
+    receipts: &[FloorReceiptObservation],
     max_receipt_advance: u64,
 ) -> ReconcileOutcome {
     let anchor_view = match anchor {
-        AnchorRead::FreshVerified {
-            tenant_id,
-            nonce_matches,
-            floors,
-        } => Some((tenant_id == expected_tenant, *nonce_matches, *floors)),
-        AnchorRead::Missing | AnchorRead::Unverifiable => None,
+        AnchorRead::AssertedFreshVerified { tenant_id, floors } => {
+            Some((tenant_id == expected_tenant, true, *floors))
+        }
+        AnchorRead::Stale | AnchorRead::Missing | AnchorRead::Unverifiable => None,
+    };
+
+    let restored_input = match restored {
+        RestoredFloorObservation::AssertedVerified { tenant_id, floors } => CheckedFloorInput {
+            same_tenant: tenant_id == expected_tenant,
+            verified: true,
+            floors: *floors,
+        },
+        RestoredFloorObservation::Unverified => CheckedFloorInput {
+            same_tenant: false,
+            verified: false,
+            floors: FloorVector {
+                trust_floor: 0,
+                revocation_epoch: 0,
+                profile_epoch: 0,
+                recovery_generation: 0,
+            },
+        },
     };
 
     reconcile_iter(
-        CheckedFloorInput {
-            same_tenant: restored.tenant_id == *expected_tenant,
-            verified: restored.verified,
-            floors: restored.floors,
-        },
+        restored_input,
         anchor_view,
-        receipts.iter().map(|r| CheckedFloorInput {
-            same_tenant: r.tenant_id == *expected_tenant,
-            verified: r.verified,
-            floors: r.floors,
+        receipts.iter().map(|r| match r {
+            FloorReceiptObservation::AssertedVerified { tenant_id, floors } => CheckedFloorInput {
+                same_tenant: tenant_id == expected_tenant,
+                verified: true,
+                floors: *floors,
+            },
+            FloorReceiptObservation::Unverified => CheckedFloorInput {
+                same_tenant: false,
+                verified: false,
+                floors: FloorVector {
+                    trust_floor: 0,
+                    revocation_epoch: 0,
+                    profile_epoch: 0,
+                    recovery_generation: 0,
+                },
+            },
         }),
         max_receipt_advance,
     )
@@ -512,7 +546,7 @@ pub enum RestoreAnchorRead {
     /// Caller/adapter assertion that the anchor returned a cryptographically verified fresh
     /// tenant-bound epoch, latest checkpoint digest, and optional verified replay-chain origin
     /// checkpoint.
-    FreshVerified {
+    AssertedFreshVerified {
         /// Tenant identifier authenticated on the anchor observation.
         tenant_id: TenantId,
         /// Latest epoch acknowledged by the independent anchor.
@@ -567,7 +601,7 @@ pub enum RestoreDecision {
 ///
 /// Admission rules:
 /// - Tenant binding is enforced first: if `backup_tenant != expected_tenant`, or if `anchor_read`
-///   is not [`RestoreAnchorRead::FreshVerified`], or if `anchor.tenant_id != expected_tenant`,
+///   is not [`RestoreAnchorRead::AssertedFreshVerified`], or if `anchor.tenant_id != expected_tenant`,
 ///   returns [`RestoreDecision::Refused`] before evaluating any epoch or digest.
 /// - If `backup_epoch > anchor_epoch || local_epoch > anchor_epoch`, returns
 ///   [`RestoreDecision::AheadOfAnchor`] unconditionally (even if `chain_complete == true` or
@@ -593,7 +627,7 @@ pub fn restore_admission(
     if backup_tenant != expected_tenant {
         return RestoreDecision::Refused;
     }
-    let RestoreAnchorRead::FreshVerified {
+    let RestoreAnchorRead::AssertedFreshVerified {
         tenant_id,
         anchor_epoch,
         anchor_digest,
@@ -903,7 +937,7 @@ mod kani_proofs {
         let chain_complete: bool = kani::any();
         let kind: u8 = kani::any();
         let anchor = match kind {
-            0 => RestoreAnchorRead::FreshVerified {
+            0 => RestoreAnchorRead::AssertedFreshVerified {
                 tenant_id: anchor_tenant.clone(),
                 anchor_epoch,
                 anchor_digest,
@@ -1233,9 +1267,8 @@ mod tests {
             profile_epoch: 2,
             recovery_generation: 3,
         };
-        let restored = VerifiedRestoredFloors {
+        let restored = RestoredFloorObservation::AssertedVerified {
             tenant_id: t1.clone(),
-            verified: true,
             floors: restored_vec,
         };
         let anchor_floors = FloorVector {
@@ -1244,14 +1277,12 @@ mod tests {
             profile_epoch: 4,
             recovery_generation: 6,
         };
-        let anchor = AnchorRead::FreshVerified {
+        let anchor = AnchorRead::AssertedFreshVerified {
             tenant_id: t1.clone(),
-            nonce_matches: true,
             floors: anchor_floors,
         };
-        let receipt = VerifiedFloorReceipt {
+        let receipt = FloorReceiptObservation::AssertedVerified {
             tenant_id: t1.clone(),
-            verified: true,
             floors: FloorVector {
                 trust_floor: 6,
                 revocation_epoch: 12,
@@ -1295,18 +1326,16 @@ mod tests {
                 ..anchor_floors
             },
         ] {
-            let over_restored = VerifiedRestoredFloors {
+            let over_restored = RestoredFloorObservation::AssertedVerified {
                 tenant_id: t1.clone(),
-                verified: true,
                 floors: over_vec,
             };
             assert_eq!(
                 reconcile(&t1, &over_restored, &anchor, &[], 4),
                 ReconcileOutcome::RecoveryRequired
             );
-            let over_receipt = VerifiedFloorReceipt {
+            let over_receipt = FloorReceiptObservation::AssertedVerified {
                 tenant_id: t1.clone(),
-                verified: true,
                 floors: over_vec,
             };
             assert_eq!(
@@ -1318,10 +1347,7 @@ mod tests {
         assert_eq!(
             reconcile(
                 &t1,
-                &VerifiedRestoredFloors {
-                    verified: false,
-                    ..restored.clone()
-                },
+                &RestoredFloorObservation::Unverified,
                 &anchor,
                 &[],
                 100,
@@ -1331,9 +1357,9 @@ mod tests {
         assert_eq!(
             reconcile(
                 &t1,
-                &VerifiedRestoredFloors {
+                &RestoredFloorObservation::AssertedVerified {
                     tenant_id: t2.clone(),
-                    ..restored.clone()
+                    floors: restored_vec,
                 },
                 &anchor,
                 &[],
@@ -1345,9 +1371,8 @@ mod tests {
             reconcile(
                 &t1,
                 &restored,
-                &AnchorRead::FreshVerified {
+                &AnchorRead::AssertedFreshVerified {
                     tenant_id: t2.clone(),
-                    nonce_matches: true,
                     floors: anchor_floors,
                 },
                 &[],
@@ -1360,10 +1385,7 @@ mod tests {
                 &t1,
                 &restored,
                 &anchor,
-                &[VerifiedFloorReceipt {
-                    verified: false,
-                    ..receipt.clone()
-                }],
+                &[FloorReceiptObservation::Unverified],
                 100,
             ),
             ReconcileOutcome::RecoveryRequired
@@ -1373,9 +1395,9 @@ mod tests {
                 &t1,
                 &restored,
                 &anchor,
-                &[VerifiedFloorReceipt {
+                &[FloorReceiptObservation::AssertedVerified {
                     tenant_id: t2.clone(),
-                    ..receipt
+                    floors: anchor_floors,
                 }],
                 100,
             ),
@@ -1383,17 +1405,7 @@ mod tests {
         );
         // Stale, missing, or unverifiable anchor yields RecoveryRequired.
         assert_eq!(
-            reconcile(
-                &t1,
-                &restored,
-                &AnchorRead::FreshVerified {
-                    tenant_id: t1.clone(),
-                    nonce_matches: false,
-                    floors: anchor_floors,
-                },
-                &[],
-                100,
-            ),
+            reconcile(&t1, &restored, &AnchorRead::Stale, &[], 100),
             ReconcileOutcome::RecoveryRequired
         );
         assert_eq!(
@@ -1416,14 +1428,12 @@ mod tests {
         assert_eq!(
             reconcile(
                 &t1,
-                &VerifiedRestoredFloors {
+                &RestoredFloorObservation::AssertedVerified {
                     tenant_id: t1.clone(),
-                    verified: true,
                     floors: at_ceiling,
                 },
-                &AnchorRead::FreshVerified {
+                &AnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
-                    nonce_matches: true,
                     floors: at_ceiling,
                 },
                 &[],
@@ -1457,14 +1467,12 @@ mod tests {
             assert_eq!(
                 reconcile(
                     &t1,
-                    &VerifiedRestoredFloors {
+                    &RestoredFloorObservation::AssertedVerified {
                         tenant_id: t1.clone(),
-                        verified: true,
                         floors: exhausted,
                     },
-                    &AnchorRead::FreshVerified {
+                    &AnchorRead::AssertedFreshVerified {
                         tenant_id: t1.clone(),
-                        nonce_matches: true,
                         floors: exhausted,
                     },
                     &[],
@@ -1484,7 +1492,7 @@ mod tests {
                 10,
                 &d_match,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1501,7 +1509,7 @@ mod tests {
                 10,
                 &d_match,
                 8,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1519,7 +1527,7 @@ mod tests {
                 10,
                 &d_match,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1536,7 +1544,7 @@ mod tests {
                 99,
                 &d_match,
                 99,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1553,7 +1561,7 @@ mod tests {
                 10,
                 &d_match,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t2.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1570,7 +1578,7 @@ mod tests {
                 99,
                 &d_match,
                 99,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t2.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1588,7 +1596,7 @@ mod tests {
                 10,
                 &d_fork,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1605,7 +1613,7 @@ mod tests {
                 10,
                 &d_fork,
                 8,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1623,7 +1631,7 @@ mod tests {
                 1000,
                 &d_match,
                 5,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 5,
                     anchor_digest: d_match,
@@ -1640,7 +1648,7 @@ mod tests {
                 11,
                 &d_match,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1658,7 +1666,7 @@ mod tests {
                 10,
                 &d_match,
                 11,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
@@ -1676,7 +1684,7 @@ mod tests {
                 10,
                 &d_origin,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 11,
                     anchor_digest: d_match,
@@ -1696,7 +1704,7 @@ mod tests {
                 8,
                 &d_origin,
                 9,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 11,
                     anchor_digest: d_match,
@@ -1717,7 +1725,7 @@ mod tests {
                 10,
                 &d_fork,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 11,
                     anchor_digest: d_match,
@@ -1738,7 +1746,7 @@ mod tests {
                 10,
                 &d_origin,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 11,
                     anchor_digest: d_match,
@@ -1755,7 +1763,7 @@ mod tests {
                 10,
                 &d_origin,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 11,
                     anchor_digest: d_match,
@@ -1776,7 +1784,7 @@ mod tests {
                 10,
                 &d_origin,
                 10,
-                &RestoreAnchorRead::FreshVerified {
+                &RestoreAnchorRead::AssertedFreshVerified {
                     tenant_id: t1.clone(),
                     anchor_epoch: 11,
                     anchor_digest: d_match,

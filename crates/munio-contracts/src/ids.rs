@@ -1,11 +1,7 @@
-//! Canonical identifiers, transaction context-binding markers, exit codes, and protection carriers.
+//! Canonical identifiers, transaction context-binding markers, and CLI exit codes.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::fmt;
-use core::hint::black_box;
-use core::marker::PhantomData;
-use core::sync::atomic::{Ordering, compiler_fence};
 
 /// Maximum byte length for a canonical [`PrincipalId`].
 pub const MAX_PRINCIPAL_ID_LEN: usize = 128;
@@ -210,167 +206,6 @@ impl MunioExitCode {
     }
 }
 
-/// Payload sensitivity classification for protection carriers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PayloadClass {
-    /// Non-sensitive operational metadata.
-    PublicMetadata,
-    /// Bundle-at-rest archive payload.
-    BundleAtRest,
-    /// Secret or credential material.
-    SecretMaterial,
-    /// Evidence payload containing personally identifiable information.
-    EvidenceWithPii,
-}
-
-/// Best-effort safe-Rust hygiene contract for non-secret cleartext buffers held inside [`Clear`].
-///
-/// Note: In `#![forbid(unsafe_code)]` Rust without volatile writes or OS memory locking,
-/// overwriting a buffer is best-effort hygiene only — it cannot guarantee erasure of prior heap
-/// reallocations, stack copies, or compiler register spills. Do not use `ClearZeroize` or
-/// [`Clear`] for cryptographic keys or `SecretMaterial` custody; volatile secret zeroization
-/// and constant-time comparison require a vetted provider introduced under `RFC-0002`.
-pub trait ClearZeroize {
-    /// Overwrite cleartext bytes in place (including spare capacity where applicable) before drop.
-    fn zeroize_clear(&mut self);
-}
-
-impl ClearZeroize for Vec<u8> {
-    fn zeroize_clear(&mut self) {
-        let cap = self.capacity();
-        self.clear();
-        self.resize(cap, 0);
-        black_box(self.as_mut_slice());
-        compiler_fence(Ordering::SeqCst);
-        self.clear();
-    }
-}
-
-impl ClearZeroize for String {
-    fn zeroize_clear(&mut self) {
-        let mut bytes = core::mem::take(self).into_bytes();
-        bytes.zeroize_clear();
-    }
-}
-
-/// Explicit cleartext value carrier whose [`fmt::Debug`] output is always redacted and whose
-/// heap-backed storage invokes best-effort [`ClearZeroize`] on drop.
-///
-/// Scoped strictly to non-secret redacted cleartext carriers (such as PII or diagnostic strings).
-/// Fixed-size `[u8; N]` arrays are intentionally excluded so callers cannot move stack buffers by
-/// value into `Clear::new`. Intentionally does not implement `Clone`, `PartialEq`, or `Eq`.
-pub struct Clear<T: ClearZeroize>(T);
-
-impl<T: ClearZeroize> Drop for Clear<T> {
-    fn drop(&mut self) {
-        self.0.zeroize_clear();
-    }
-}
-
-impl<T: ClearZeroize> fmt::Debug for Clear<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Clear(<redacted>)")
-    }
-}
-
-impl<T: ClearZeroize> Clear<T> {
-    /// Wrap a cleartext value.
-    #[must_use]
-    pub const fn new(value: T) -> Self {
-        Self(value)
-    }
-
-    /// Access the inner cleartext value within a scoped closure.
-    ///
-    /// Scoped borrowing reduces accidental reference escape, though callers must still avoid
-    /// copying sensitive bytes out into unredacted storage.
-    pub fn with_inner<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        f(&self.0)
-    }
-}
-
-mod sealed_private {
-    pub trait SealedClassification {}
-}
-
-/// Sealed marker trait implemented only by approved Munio payload classification markers.
-pub trait PayloadClassification: sealed_private::SealedClassification {
-    /// Runtime payload classification corresponding to this marker type.
-    const CLASS: PayloadClass;
-}
-
-/// Marker type for [`PayloadClass::PublicMetadata`] sealed payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PublicMetadataMarker;
-
-/// Marker type for [`PayloadClass::BundleAtRest`] sealed payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BundleAtRestMarker;
-
-/// Marker type for [`PayloadClass::SecretMaterial`] sealed payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SecretMaterialMarker;
-
-/// Marker type for [`PayloadClass::EvidenceWithPii`] sealed payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EvidenceWithPiiMarker;
-
-impl sealed_private::SealedClassification for PublicMetadataMarker {}
-impl sealed_private::SealedClassification for BundleAtRestMarker {}
-impl sealed_private::SealedClassification for SecretMaterialMarker {}
-impl sealed_private::SealedClassification for EvidenceWithPiiMarker {}
-
-impl PayloadClassification for PublicMetadataMarker {
-    const CLASS: PayloadClass = PayloadClass::PublicMetadata;
-}
-
-impl PayloadClassification for BundleAtRestMarker {
-    const CLASS: PayloadClass = PayloadClass::BundleAtRest;
-}
-
-impl PayloadClassification for SecretMaterialMarker {
-    const CLASS: PayloadClass = PayloadClass::SecretMaterial;
-}
-
-impl PayloadClassification for EvidenceWithPiiMarker {
-    const CLASS: PayloadClass = PayloadClass::EvidenceWithPii;
-}
-
-/// Opaque sealed-ciphertext carrier parameterized by a sealed [`PayloadClassification`] marker `C`.
-///
-/// Construction is intentionally restricted so arbitrary unencrypted bytes cannot be wrapped as
-/// verified ciphertext by external callers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sealed<C: PayloadClassification> {
-    class: PayloadClass,
-    ciphertext: Vec<u8>,
-    _marker: PhantomData<C>,
-}
-
-impl<C: PayloadClassification> Sealed<C> {
-    /// Return the payload classification.
-    #[must_use]
-    pub const fn class(&self) -> PayloadClass {
-        self.class
-    }
-
-    /// Borrow the sealed ciphertext bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.ciphertext
-    }
-
-    #[cfg(test)]
-    fn from_verified_test_bytes(ciphertext: Vec<u8>) -> Self {
-        Self {
-            class: C::CLASS,
-            ciphertext,
-            _marker: PhantomData,
-        }
-    }
-}
-
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -513,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn tenant_context_exit_codes_and_protection_carriers_hold_invariants() {
+    fn tenant_context_and_exit_codes_hold_invariants() {
         assert_ne!(
             TenantContextBinding::SetTenantId,
             TenantContextBinding::SetPrincipalId
@@ -527,39 +362,6 @@ mod tests {
         assert_eq!(MunioExitCode::Conflict.code(), 6);
         assert_eq!(MunioExitCode::PolicyRefused.code(), 7);
         assert_eq!(MunioExitCode::CryptoProfileUnavailable.code(), 8);
-
-        let secret = Clear::new(String::from("super-secret-token"));
-        assert_eq!(format!("{secret:?}"), "Clear(<redacted>)");
-        assert_eq!(secret.with_inner(String::len), 18);
-
-        let mut vec_buf = Vec::with_capacity(16);
-        vec_buf.extend_from_slice(&[0xAAu8, 0xBBu8, 0xCCu8]);
-        vec_buf.zeroize_clear();
-        assert!(vec_buf.is_empty());
-
-        let mut str_buf = String::from("cleartext-pii");
-        str_buf.zeroize_clear();
-        assert!(str_buf.is_empty());
-
-        struct TrackZeroize<'a>(&'a core::cell::Cell<bool>);
-        impl ClearZeroize for TrackZeroize<'_> {
-            fn zeroize_clear(&mut self) {
-                self.0.set(true);
-            }
-        }
-        let zeroized = core::cell::Cell::new(false);
-        {
-            let tracked = Clear::new(TrackZeroize(&zeroized));
-            assert!(!tracked.with_inner(|inner| inner.0.get()));
-        }
-        assert!(zeroized.get());
-
-        let sealed = Sealed::<SecretMaterialMarker>::from_verified_test_bytes(alloc::vec![1, 2, 3]);
-        assert_eq!(sealed.class(), PayloadClass::SecretMaterial);
-        assert_eq!(sealed.as_bytes(), &[1, 2, 3]);
-        assert_eq!(PublicMetadataMarker::CLASS, PayloadClass::PublicMetadata);
-        assert_eq!(BundleAtRestMarker::CLASS, PayloadClass::BundleAtRest);
-        assert_eq!(EvidenceWithPiiMarker::CLASS, PayloadClass::EvidenceWithPii);
 
         let err: &dyn core::error::Error = &TenantIdError::InvalidFormat;
         assert!(err.source().is_none());

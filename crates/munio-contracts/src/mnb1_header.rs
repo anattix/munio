@@ -7,10 +7,19 @@
 //! and bounded to the 100 + 155 byte ustar path fields).
 //!
 //! Header validation enforces syntactic path confinement only; archive extraction implementations
-//! must additionally enforce OS-level destination confinement (for example `O_NOFOLLOW`,
-//! `openat2`, or canonicalized root checks) against pre-existing symlinks or mount points.
+//! must additionally enforce:
+//! - Archive-wide path uniqueness and collision rejection across entries via [`Mnb1PathSet`]:
+//!   exact duplicate paths (after directory trailing-slash normalization), ASCII case-fold
+//!   collisions on case-insensitive filesystems such as APFS and NTFS (both on leaf names and
+//!   shared ancestor directories, for example `Manifest.json` vs `manifest.json` or `Dir/a` vs
+//!   `dir/b`), and file/directory prefix conflicts in either order (for example `a` as a regular
+//!   file alongside `a/b`, or `a` as both a file and a directory).
+//! - OS-level destination confinement (for example `O_NOFOLLOW`, `openat2`, or canonicalized root
+//!   checks) against pre-existing symlinks or mount points.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt;
 
 /// Fixed byte length of a POSIX ustar archive header block.
@@ -45,6 +54,7 @@ pub struct Mnb1EntryHeader {
 
 /// Typed rejection reasons for `MNB-1` archive headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mnb1HeaderError {
     /// Entry index meets or exceeds `limits.max_entries`.
     EntryCountExceeded,
@@ -139,14 +149,10 @@ fn extract_ustar_str(field: &[u8]) -> Result<&str, Mnb1HeaderError> {
     core::str::from_utf8(&field[..len]).map_err(|_| Mnb1HeaderError::InvalidPath)
 }
 
-/// Returns `true` if `stem` (the portion of a path segment before its first `'.'`), after
-/// trimming any trailing ASCII spaces, matches a Windows reserved device name
+/// Returns `true` if `trimmed` (the segment stem before its first `'.'`, already stripped of
+/// trailing ASCII spaces) matches a Windows reserved device name
 /// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`), case-insensitively.
-fn is_windows_reserved_device_stem(stem: &[u8]) -> bool {
-    let mut trimmed = stem;
-    while let Some((&b' ', rest)) = trimmed.split_last() {
-        trimmed = rest;
-    }
+fn is_windows_reserved_device_stem_trimmed(trimmed: &[u8]) -> bool {
     match trimmed.len() {
         3 => {
             let a = trimmed[0].to_ascii_uppercase();
@@ -169,12 +175,12 @@ fn is_windows_reserved_device_stem(stem: &[u8]) -> bool {
     }
 }
 
-fn validate_segment(seg: &[u8], stem_len: usize) -> Result<(), Mnb1HeaderError> {
+fn validate_segment(seg: &[u8], stem_trimmed_len: usize) -> Result<(), Mnb1HeaderError> {
     // Rejects empty segments (`//`), `.`, `..`, and any segment ending in `.` or space.
     if seg.is_empty() || seg.ends_with(b".") || seg.ends_with(b" ") {
         return Err(Mnb1HeaderError::InvalidPath);
     }
-    if is_windows_reserved_device_stem(&seg[..stem_len]) {
+    if is_windows_reserved_device_stem_trimmed(&seg[..stem_trimmed_len]) {
         return Err(Mnb1HeaderError::InvalidPath);
     }
     Ok(())
@@ -190,13 +196,15 @@ fn validate_segment(seg: &[u8], stem_len: usize) -> Result<(), Mnb1HeaderError> 
 /// components, segments ending in `.` or space, and Windows reserved device names
 /// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`, bare or with extensions,
 /// case-insensitive, including stems with trailing ASCII spaces immediately before `'.'`).
-/// Extraction-time filesystem confinement remains an adapter obligation.
+/// Archive-wide collision checks are enforced by [`Mnb1PathSet`], and extraction-time filesystem
+/// confinement remains an adapter obligation.
 fn validate_confined_path_bytes(bytes: &[u8]) -> Result<(), Mnb1HeaderError> {
     if bytes.is_empty() || bytes.len() > MAX_USTAR_PATH_LEN {
         return Err(Mnb1HeaderError::InvalidPath);
     }
     let mut seg_start: usize = 0;
-    let mut stem_end: Option<usize> = None;
+    let mut stem_trimmed_len: usize = 0;
+    let mut saw_dot = false;
     for (idx, &b) in bytes.iter().enumerate() {
         if !(0x20..=0x7E).contains(&b)
             || matches!(
@@ -208,17 +216,20 @@ fn validate_confined_path_bytes(bytes: &[u8]) -> Result<(), Mnb1HeaderError> {
         }
         if b == b'/' {
             let seg = &bytes[seg_start..idx];
-            let stem_len = stem_end.map_or(seg.len(), |dot| dot - seg_start);
-            validate_segment(seg, stem_len)?;
+            validate_segment(seg, stem_trimmed_len)?;
             seg_start = idx + 1;
-            stem_end = None;
-        } else if b == b'.' && stem_end.is_none() {
-            stem_end = Some(idx);
+            stem_trimmed_len = 0;
+            saw_dot = false;
+        } else if !saw_dot {
+            if b == b'.' {
+                saw_dot = true;
+            } else if b != b' ' {
+                stem_trimmed_len = (idx - seg_start) + 1;
+            }
         }
     }
     let seg = &bytes[seg_start..];
-    let stem_len = stem_end.map_or(seg.len(), |dot| dot - seg_start);
-    validate_segment(seg, stem_len)
+    validate_segment(seg, stem_trimmed_len)
 }
 
 /// Validate entry count, mode, typeflag, and size bounds for an `MNB-1` archive entry.
@@ -309,6 +320,163 @@ pub fn parse(
     })
 }
 
+/// Typed archive-wide path collision rejection reasons enforced by [`Mnb1PathSet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mnb1ArchivePathError {
+    /// Entry path does not satisfy single-header confinement rules.
+    InvalidPath,
+    /// Entry typeflag is not a regular file (`'0'` / `'\0'`) or directory (`'5'`).
+    UnsupportedTypeflag,
+    /// An identical normalized entry path was already admitted in the archive.
+    DuplicatePath,
+    /// Entry path or one of its ancestor directories collides under ASCII case-folding with an
+    /// already admitted path (which would alias on case-insensitive filesystems such as APFS/NTFS).
+    CaseFoldCollision,
+    /// Entry conflicts between a regular file and a directory prefix or directory entry (in either
+    /// admission order, for example `a` alongside `a/b`).
+    FileDirectoryConflict,
+}
+
+impl fmt::Display for Mnb1ArchivePathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath => f.write_str("MNB-1 archive entry path violates confinement rules"),
+            Self::UnsupportedTypeflag => {
+                f.write_str("MNB-1 archive entry typeflag is not supported")
+            }
+            Self::DuplicatePath => f.write_str("MNB-1 archive contains duplicate entry path"),
+            Self::CaseFoldCollision => {
+                f.write_str("MNB-1 archive contains ASCII case-fold path collision")
+            }
+            Self::FileDirectoryConflict => {
+                f.write_str("MNB-1 archive contains file/directory prefix conflict")
+            }
+        }
+    }
+}
+
+impl core::error::Error for Mnb1ArchivePathError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathEntryKind {
+    File,
+    ExplicitDir,
+    ImplicitDir,
+}
+
+/// Archive-wide path admission set rejecting exact duplicates, ASCII case-fold collisions (on
+/// leaves and shared ancestor directories), and file/directory prefix conflicts in any entry order.
+///
+/// Admission is atomic: a rejected entry leaves the set unmodified.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mnb1PathSet {
+    entries: BTreeMap<String, (String, PathEntryKind)>,
+    admitted_count: usize,
+}
+
+impl Mnb1PathSet {
+    /// Construct an empty archive path admission set.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            admitted_count: 0,
+        }
+    }
+
+    /// Number of archive entries admitted into this set.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.admitted_count
+    }
+
+    /// Returns `true` if no archive entries have been admitted yet.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.admitted_count == 0
+    }
+
+    /// Validate and admit `entry` into the archive path set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Mnb1ArchivePathError::InvalidPath`] if `entry.path` violates single-entry
+    /// confinement rules, [`Mnb1ArchivePathError::UnsupportedTypeflag`] if `entry.typeflag` is not
+    /// `'0'`, `'\0'`, or `'5'`, [`Mnb1ArchivePathError::DuplicatePath`] if the exact normalized
+    /// path was already admitted, [`Mnb1ArchivePathError::CaseFoldCollision`] if the path or any
+    /// ancestor directory differs only by ASCII case from an admitted entry, or
+    /// [`Mnb1ArchivePathError::FileDirectoryConflict`] if a regular file and a directory (or
+    /// descendant path) share the same prefix.
+    pub fn admit(&mut self, entry: &Mnb1EntryHeader) -> Result<(), Mnb1ArchivePathError> {
+        validate_confined_path_bytes(entry.path.as_bytes())
+            .map_err(|_| Mnb1ArchivePathError::InvalidPath)?;
+        if entry.typeflag != b'0' && entry.typeflag != 0 && entry.typeflag != b'5' {
+            return Err(Mnb1ArchivePathError::UnsupportedTypeflag);
+        }
+        let is_dir = entry.typeflag == b'5';
+
+        let mut pending_ancestors: Vec<(String, String)> = Vec::new();
+        for (idx, &b) in entry.path.as_bytes().iter().enumerate() {
+            if b == b'/' {
+                let ancestor = &entry.path[..idx];
+                let key = ancestor.to_ascii_lowercase();
+                match self.entries.get(&key) {
+                    Some((_, PathEntryKind::File)) => {
+                        return Err(Mnb1ArchivePathError::FileDirectoryConflict);
+                    }
+                    Some((
+                        existing_exact,
+                        PathEntryKind::ExplicitDir | PathEntryKind::ImplicitDir,
+                    )) => {
+                        if existing_exact != ancestor {
+                            return Err(Mnb1ArchivePathError::CaseFoldCollision);
+                        }
+                    }
+                    None => {
+                        pending_ancestors.push((key, String::from(ancestor)));
+                    }
+                }
+            }
+        }
+
+        let leaf_key = entry.path.to_ascii_lowercase();
+        let new_kind = if is_dir {
+            PathEntryKind::ExplicitDir
+        } else {
+            PathEntryKind::File
+        };
+        if let Some((existing_exact, existing_kind)) = self.entries.get(&leaf_key) {
+            match (existing_kind, is_dir) {
+                (PathEntryKind::File, true)
+                | (PathEntryKind::ExplicitDir | PathEntryKind::ImplicitDir, false) => {
+                    return Err(Mnb1ArchivePathError::FileDirectoryConflict);
+                }
+                (PathEntryKind::File, false) | (PathEntryKind::ExplicitDir, true) => {
+                    if existing_exact == &entry.path {
+                        return Err(Mnb1ArchivePathError::DuplicatePath);
+                    }
+                    return Err(Mnb1ArchivePathError::CaseFoldCollision);
+                }
+                (PathEntryKind::ImplicitDir, true) => {
+                    if existing_exact != &entry.path {
+                        return Err(Mnb1ArchivePathError::CaseFoldCollision);
+                    }
+                }
+            }
+        }
+
+        for (key, exact) in pending_ancestors {
+            self.entries
+                .insert(key, (exact, PathEntryKind::ImplicitDir));
+        }
+        self.entries
+            .insert(leaf_key, (entry.path.clone(), new_kind));
+        self.admitted_count += 1;
+        Ok(())
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -367,6 +535,21 @@ mod kani_proofs {
         }
     }
 
+    /// Path-to-segment confinement proof over unconstrained 10-byte symbolic paths (`0..=255`).
+    ///
+    /// Together with [`kani_mnb1_segment_reserved_names`] and [`kani_mnb1_path_full_length_bounds`],
+    /// these three obligations compose without dropping any input byte value or length bound:
+    /// 1. `kani_mnb1_path_full_length_bounds` proves empty (`0`) and over-length (`256..=512`)
+    ///    paths are rejected before scanning bytes.
+    /// 2. `kani_mnb1_path_confined` proves that any admitted path (`1..=10` arbitrary bytes) has
+    ///    no leading/trailing `'/'`, contains only allowed printable ASCII bytes, and every
+    ///    `'/'`-delimited segment `seg` is non-empty, neither `"."` nor `".."`, does not end in
+    ///    `'.'` or `' '`, and satisfies `validate_segment(seg, trimmed_len).is_ok()` for its exact
+    ///    space-trimmed pre-dot stem length `trimmed_len`.
+    /// 3. `kani_mnb1_segment_reserved_names` proves over all unconstrained 10-byte single segments
+    ///    (no `'/'`) that `validate_segment` (and single-segment `validate_confined_path_bytes`)
+    ///    rejects every case-insensitive Windows reserved device stem (with arbitrary trailing
+    ///    spaces before `'.'`) and never admits a reserved stem.
     #[kani::proof]
     #[kani::unwind(12)]
     #[kani::solver(cadical)]
@@ -401,8 +584,18 @@ mod kani_proofs {
             kani::assume(seg_start == 0 || slice[seg_start - 1] == b'/');
             kani::assume(seg_end == slice.len() || slice[seg_end] == b'/');
             let mut k = seg_start;
+            let mut trimmed_len: usize = 0;
+            let mut saw_dot = false;
             while k < seg_end {
-                kani::assume(slice[k] != b'/');
+                let c = slice[k];
+                kani::assume(c != b'/');
+                if !saw_dot {
+                    if c == b'.' {
+                        saw_dot = true;
+                    } else if c != b' ' {
+                        trimmed_len = (k - seg_start) + 1;
+                    }
+                }
                 k += 1;
             }
             let seg = &slice[seg_start..seg_end];
@@ -412,36 +605,77 @@ mod kani_proofs {
             let last = seg[seg.len() - 1];
             assert_ne!(last, b'.');
             assert_ne!(last, b' ');
-            let mut dot = 0;
-            while dot < seg.len() && seg[dot] != b'.' {
-                dot += 1;
-            }
-            let mut trimmed_end = dot;
-            while trimmed_end > 0 && seg[trimmed_end - 1] == b' ' {
-                trimmed_end -= 1;
-            }
-            let stem = &seg[..trimmed_end];
-            if stem.len() == 3 {
-                let s0 = stem[0].to_ascii_uppercase();
-                let s1 = stem[1].to_ascii_uppercase();
-                let s2 = stem[2].to_ascii_uppercase();
-                assert!(!matches!(
-                    (s0, s1, s2),
-                    (b'C', b'O', b'N')
-                        | (b'P', b'R', b'N')
-                        | (b'A', b'U', b'X')
-                        | (b'N', b'U', b'L')
-                ));
-            } else if stem.len() == 4 {
-                let s0 = stem[0].to_ascii_uppercase();
-                let s1 = stem[1].to_ascii_uppercase();
-                let s2 = stem[2].to_ascii_uppercase();
-                let s3 = stem[3];
-                assert!(
-                    !(matches!((s0, s1, s2), (b'C', b'O', b'M') | (b'L', b'P', b'T'))
-                        && (b'1'..=b'9').contains(&s3))
-                );
-            }
+            assert!(validate_segment(seg, trimmed_len).is_ok());
+        }
+    }
+
+    /// Complementary segment-level bidirectional proof over unconstrained 10-byte single segments
+    /// (`0..=255`, free of `'/'`), proving exact rejection of all case-insensitive Windows reserved
+    /// device stems (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`) including stems
+    /// with arbitrary trailing ASCII spaces before `'.'`.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    #[kani::solver(cadical)]
+    fn kani_mnb1_segment_reserved_names() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let mut buf = [0u8; 10];
+        let mut i = 0;
+        while i < len {
+            let b: u8 = kani::any();
+            kani::assume(b != b'/');
+            buf[i] = b;
+            i += 1;
+        }
+        let seg = &buf[..len];
+
+        // Independent reference specification: locate first '.', then trim trailing ASCII spaces.
+        let mut dot = 0;
+        while dot < seg.len() && seg[dot] != b'.' {
+            dot += 1;
+        }
+        let mut trimmed_end = dot;
+        while trimmed_end > 0 && seg[trimmed_end - 1] == b' ' {
+            trimmed_end -= 1;
+        }
+        let stem = &seg[..trimmed_end];
+        let is_reserved = if stem.len() == 3 {
+            let s0 = stem[0].to_ascii_uppercase();
+            let s1 = stem[1].to_ascii_uppercase();
+            let s2 = stem[2].to_ascii_uppercase();
+            matches!(
+                (s0, s1, s2),
+                (b'C', b'O', b'N') | (b'P', b'R', b'N') | (b'A', b'U', b'X') | (b'N', b'U', b'L')
+            )
+        } else if stem.len() == 4 {
+            let s0 = stem[0].to_ascii_uppercase();
+            let s1 = stem[1].to_ascii_uppercase();
+            let s2 = stem[2].to_ascii_uppercase();
+            let s3 = stem[3];
+            matches!((s0, s1, s2), (b'C', b'O', b'M') | (b'L', b'P', b'T'))
+                && (b'1'..=b'9').contains(&s3)
+        } else {
+            false
+        };
+
+        let seg_res = validate_segment(seg, trimmed_end);
+        let path_res = validate_confined_path_bytes(seg);
+
+        if is_reserved {
+            assert_eq!(seg_res, Err(Mnb1HeaderError::InvalidPath));
+            assert_eq!(path_res, Err(Mnb1HeaderError::InvalidPath));
+        }
+        if seg_res.is_ok() {
+            assert!(!seg.is_empty());
+            assert!(seg != b".");
+            assert!(seg != b"..");
+            assert_ne!(seg[seg.len() - 1], b'.');
+            assert_ne!(seg[seg.len() - 1], b' ');
+            assert!(!is_reserved);
+        }
+        if path_res.is_ok() {
+            assert!(seg_res.is_ok());
+            assert!(!is_reserved);
         }
     }
 
@@ -788,5 +1022,118 @@ mod tests {
             let dyn_err: &dyn core::error::Error = &err;
             assert!(dyn_err.source().is_none());
         }
+    }
+
+    #[test]
+    fn path_set_rejects_duplicates_case_fold_collisions_and_file_dir_conflicts()
+    -> Result<(), Mnb1ArchivePathError> {
+        fn entry(path: &str, typeflag: u8) -> Mnb1EntryHeader {
+            Mnb1EntryHeader {
+                path: String::from(path),
+                mode: 0o644,
+                size: 0,
+                mtime: 0,
+                typeflag,
+            }
+        }
+
+        let mut set = Mnb1PathSet::new();
+        assert!(set.is_empty());
+        assert_eq!(set.len(), 0);
+
+        // Valid hierarchy: explicit dir -> subdir -> regular file -> NUL-typeflag regular file.
+        set.admit(&entry("bundle", b'5'))?;
+        set.admit(&entry("bundle/meta", b'5'))?;
+        set.admit(&entry("bundle/meta/manifest.json", b'0'))?;
+        set.admit(&entry("bundle/meta/readme.txt", 0))?;
+        assert!(!set.is_empty());
+        assert_eq!(set.len(), 4);
+
+        // Exact duplicates rejected for both files and directories.
+        assert_eq!(
+            set.admit(&entry("bundle/meta/manifest.json", b'0')),
+            Err(Mnb1ArchivePathError::DuplicatePath)
+        );
+        assert_eq!(
+            set.admit(&entry("bundle", b'5')),
+            Err(Mnb1ArchivePathError::DuplicatePath)
+        );
+
+        // ASCII case-fold collisions rejected on leaves and on ancestor directories.
+        assert_eq!(
+            set.admit(&entry("bundle/meta/Manifest.JSON", b'0')),
+            Err(Mnb1ArchivePathError::CaseFoldCollision)
+        );
+        assert_eq!(
+            set.admit(&entry("Bundle", b'5')),
+            Err(Mnb1ArchivePathError::CaseFoldCollision)
+        );
+        assert_eq!(
+            set.admit(&entry("Bundle/other.txt", b'0')),
+            Err(Mnb1ArchivePathError::CaseFoldCollision)
+        );
+
+        // File/directory conflicts rejected in both orders (file-as-ancestor, file-vs-dir, dir-vs-file).
+        assert_eq!(
+            set.admit(&entry("bundle/meta/manifest.json/child", b'0')),
+            Err(Mnb1ArchivePathError::FileDirectoryConflict)
+        );
+        assert_eq!(
+            set.admit(&entry("bundle/meta/manifest.json", b'5')),
+            Err(Mnb1ArchivePathError::FileDirectoryConflict)
+        );
+        assert_eq!(
+            set.admit(&entry("bundle/meta", b'0')),
+            Err(Mnb1ArchivePathError::FileDirectoryConflict)
+        );
+
+        // Implicit ancestor directory created by a child path may be upgraded by an exact-case
+        // directory entry, rejects a case-fold directory entry, rejects a file at the ancestor,
+        // and rejects a subsequent duplicate explicit directory entry.
+        set.admit(&entry("pkg/sub/file.bin", b'0'))?;
+        assert_eq!(
+            set.admit(&entry("pkg", b'0')),
+            Err(Mnb1ArchivePathError::FileDirectoryConflict)
+        );
+        assert_eq!(
+            set.admit(&entry("Pkg", b'5')),
+            Err(Mnb1ArchivePathError::CaseFoldCollision)
+        );
+        set.admit(&entry("pkg", b'5'))?;
+        assert_eq!(
+            set.admit(&entry("pkg", b'5')),
+            Err(Mnb1ArchivePathError::DuplicatePath)
+        );
+
+        // Manual invalid path and unsupported typeflag are rejected without mutating the set.
+        let count_before = set.len();
+        assert_eq!(
+            set.admit(&entry("../escape", b'0')),
+            Err(Mnb1ArchivePathError::InvalidPath)
+        );
+        assert_eq!(
+            set.admit(&entry("symlink", b'2')),
+            Err(Mnb1ArchivePathError::UnsupportedTypeflag)
+        );
+        // Atomic rollback: failed admission with fresh ancestors must not pollute the set.
+        assert_eq!(
+            set.admit(&entry("fresh/nested/../../bad", b'0')),
+            Err(Mnb1ArchivePathError::InvalidPath)
+        );
+        assert_eq!(set.len(), count_before);
+
+        // Display and Error coverage for all archive path error variants.
+        for err in [
+            Mnb1ArchivePathError::InvalidPath,
+            Mnb1ArchivePathError::UnsupportedTypeflag,
+            Mnb1ArchivePathError::DuplicatePath,
+            Mnb1ArchivePathError::CaseFoldCollision,
+            Mnb1ArchivePathError::FileDirectoryConflict,
+        ] {
+            assert!(!format!("{err}").is_empty());
+            let dyn_err: &dyn core::error::Error = &err;
+            assert!(dyn_err.source().is_none());
+        }
+        Ok(())
     }
 }

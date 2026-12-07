@@ -115,6 +115,7 @@ impl RequiredSuite {
 
 /// Error returned when validating an [`EncryptedEnvelopeRef`] or constructing a [`Sealed`] carrier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProtectionError {
     /// Suite identifier is not [`MNE3_SUITE_ID`].
     InvalidSuite,
@@ -359,11 +360,11 @@ impl Unprotected for u64 {}
 impl sealed::UnprotectedSealed for bool {}
 impl Unprotected for bool {}
 
-/// Opt-in API-surface caller-assertion token passed to [`Sealed::seal_with_capability`].
+/// Opt-in API-surface caller-assertion token passed to [`Sealed::seal_with_assertion`].
 ///
 /// # Boundary Semantics
 ///
-/// Enabling the Cargo feature `custody-seal-gate` exposes [`CustodySealCapability::CUSTODY_GATE`]
+/// Enabling the Cargo feature `custody-seal-gate` exposes [`AssertedCustodySeal::ASSERTED_SEAL`]
 /// publicly across the unified Cargo feature graph. Because Cargo unifies crate features across a
 /// workspace build, this token is a build-time API-surface caller assertion rather than a Rust
 /// crate-identity authorization barrier; cryptographic sealing authority and dependency-boundary
@@ -372,31 +373,31 @@ impl Unprotected for bool {}
 /// Direct struct literal construction is always prevented by the private field:
 ///
 /// ```compile_fail
-/// use munio_contracts::protection::CustodySealCapability;
+/// use munio_contracts::protection::AssertedCustodySeal;
 ///
-/// let _cap = CustodySealCapability { _private: () };
+/// let _cap = AssertedCustodySeal { _private: () };
 /// ```
 #[cfg_attr(
     not(feature = "custody-seal-gate"),
-    doc = "Under default features (`custody-seal-gate` disabled), `CUSTODY_GATE` is absent:\n\n```compile_fail\nuse munio_contracts::protection::CustodySealCapability;\n\nlet _cap = CustodySealCapability::CUSTODY_GATE;\n```"
+    doc = "Under default features (`custody-seal-gate` disabled), `ASSERTED_SEAL` is absent:\n\n```compile_fail\nuse munio_contracts::protection::AssertedCustodySeal;\n\nlet _cap = AssertedCustodySeal::ASSERTED_SEAL;\n```"
 )]
 #[cfg_attr(
     feature = "custody-seal-gate",
-    doc = "When `custody-seal-gate` is enabled, callers that assert a validated custody envelope can construct [`Sealed`] explicitly:\n\n```rust\n# fn main() -> Result<(), Box<dyn std::error::Error>> {\nuse munio_contracts::digest::Sha512Digest;\nuse munio_contracts::ids::TenantId;\nuse munio_contracts::protection::{\n    CustodySealCapability, EncryptedEnvelopeRef, EscrowSecret, MNE3_SUITE_ID, PayloadClass, Sealed,\n};\n\nlet tenant = TenantId::parse(\"0193a8b2-7c4d-7e01-8a9b-0123456789ab\")?;\nlet env = EncryptedEnvelopeRef::new(\n    MNE3_SUITE_ID,\n    PayloadClass::EscrowSecret,\n    tenant,\n    String::from(\"ks-custody\"),\n    Sha512Digest::from_bytes([0xAB; 64]),\n)?;\nlet sealed = Sealed::<EscrowSecret>::seal_with_capability(\n    env,\n    &CustodySealCapability::CUSTODY_GATE,\n)?;\nassert_eq!(sealed.class(), PayloadClass::EscrowSecret);\n# Ok(())\n# }\n```"
+    doc = "When `custody-seal-gate` is enabled, callers that assert a validated custody envelope can construct [`Sealed`] explicitly:\n\n```rust\n# fn main() -> Result<(), Box<dyn std::error::Error>> {\nuse munio_contracts::digest::Sha512Digest;\nuse munio_contracts::ids::TenantId;\nuse munio_contracts::protection::{\n    AssertedCustodySeal, EncryptedEnvelopeRef, EscrowSecret, MNE3_SUITE_ID, PayloadClass, Sealed,\n};\n\nlet tenant = TenantId::parse(\"0193a8b2-7c4d-7e01-8a9b-0123456789ab\")?;\nlet env = EncryptedEnvelopeRef::new(\n    MNE3_SUITE_ID,\n    PayloadClass::EscrowSecret,\n    tenant,\n    String::from(\"ks-custody\"),\n    Sha512Digest::from_bytes([0xAB; 64]),\n)?;\nlet sealed = Sealed::<EscrowSecret>::seal_with_assertion(\n    env,\n    &AssertedCustodySeal::ASSERTED_SEAL,\n)?;\nassert_eq!(sealed.class(), PayloadClass::EscrowSecret);\n# Ok(())\n# }\n```"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CustodySealCapability {
+pub struct AssertedCustodySeal {
     _private: (),
 }
 
-impl CustodySealCapability {
+impl AssertedCustodySeal {
     /// Opt-in caller-assertion token exposed when the `custody-seal-gate` Cargo feature is enabled.
     ///
     /// Callers using this constant assert that `envelope` was produced by an authorized custody
     /// sealing path; Cargo feature unification makes this constant visible to all dependents of
     /// the unified feature graph.
     #[cfg(feature = "custody-seal-gate")]
-    pub const CUSTODY_GATE: Self = Self { _private: () };
+    pub const ASSERTED_SEAL: Self = Self { _private: () };
 
     #[cfg(test)]
     const fn for_unit_tests() -> Self {
@@ -413,14 +414,14 @@ pub struct Sealed<C: ProtectedClass> {
 
 impl<C: ProtectedClass> Sealed<C> {
     /// Construct a typed sealed carrier from a validated `mne3` envelope reference using an
-    /// explicit [`CustodySealCapability`].
+    /// explicit [`AssertedCustodySeal`] caller assertion.
     ///
     /// # Errors
     ///
     /// Returns [`ProtectionError::ClassMismatch`] if `envelope.payload_class() != C::CLASS`.
-    pub fn seal_with_capability(
+    pub fn seal_with_assertion(
         envelope: EncryptedEnvelopeRef,
-        _capability: &CustodySealCapability,
+        _assertion: &AssertedCustodySeal,
     ) -> Result<Self, ProtectionError> {
         if envelope.payload_class() != C::CLASS {
             return Err(ProtectionError::ClassMismatch);
@@ -591,13 +592,13 @@ mod tests {
             assert_eq!(env_ref.recipient_keyset_id(), "ks:prod/key_1.v2-a");
             assert_eq!(env_ref.envelope_digest(), &digest);
 
-            let cap = CustodySealCapability::for_unit_tests();
+            let assertion = AssertedCustodySeal::for_unit_tests();
             let mismatched: Result<Sealed<EscrowSecret>, ProtectionError> =
-                Sealed::seal_with_capability(env_ref.clone(), &cap);
+                Sealed::seal_with_assertion(env_ref.clone(), &assertion);
             assert_eq!(mismatched, Err(ProtectionError::ClassMismatch));
 
             let sealed: Result<Sealed<PlanWithSealedRefs>, ProtectionError> =
-                Sealed::seal_with_capability(env_ref, &cap);
+                Sealed::seal_with_assertion(env_ref, &assertion);
             assert!(sealed.is_ok());
             if let Ok(sealed_ok) = sealed {
                 assert_eq!(sealed_ok.class(), PayloadClass::PlanWithSealedRefs);
@@ -639,7 +640,7 @@ mod tests {
 
     #[cfg(feature = "custody-seal-gate")]
     #[test]
-    fn custody_seal_gate_feature_mints_capability() -> Result<(), TenantIdError> {
+    fn custody_seal_gate_feature_exposes_assertion_token() -> Result<(), TenantIdError> {
         let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
         let digest = Sha512Digest::from_bytes([0xCD; 64]);
         let env = EncryptedEnvelopeRef::new(
@@ -651,9 +652,9 @@ mod tests {
         );
         assert!(env.is_ok());
         if let Ok(env_ref) = env {
-            let cap = CustodySealCapability::CUSTODY_GATE;
+            let assertion = AssertedCustodySeal::ASSERTED_SEAL;
             let sealed: Result<Sealed<EscrowSecret>, ProtectionError> =
-                Sealed::seal_with_capability(env_ref, &cap);
+                Sealed::seal_with_assertion(env_ref, &assertion);
             assert!(sealed.is_ok());
         }
         Ok(())
