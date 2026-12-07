@@ -36,6 +36,34 @@ impl fmt::Display for EnvelopeFrameError {
     }
 }
 
+impl core::error::Error for EnvelopeFrameError {}
+
+/// Cryptographically derived 4-byte nonce prefix for a single MNE-01 envelope.
+///
+/// # Cross-Envelope Uniqueness Contract
+///
+/// A 32-bit prefix does not provide birthday-safe collision resistance if reused under the same
+/// AEAD key. Callers must derive both the per-envelope AES-256-GCM key and this 4-byte prefix
+/// from a fresh, domain-separated KDF expansion bound to the per-envelope hybrid KEM shared
+/// secret and transcript hash. Never pass a static constant or reuse an AEAD key across
+/// envelopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EnvelopeNoncePrefix([u8; 4]);
+
+impl EnvelopeNoncePrefix {
+    /// Construct a nonce prefix from the 4-byte KDF output of a per-envelope key schedule.
+    #[must_use]
+    pub const fn from_derived_key_schedule(bytes: [u8; 4]) -> Self {
+        Self(bytes)
+    }
+
+    /// Return the underlying 4-byte prefix.
+    #[must_use]
+    pub const fn as_bytes(self) -> [u8; 4] {
+        self.0
+    }
+}
+
 /// Encode `payload` as `u32be(len(payload)) || payload` into `out`.
 ///
 /// # Errors
@@ -91,18 +119,22 @@ pub fn read_lp_exact(input: &[u8]) -> Result<&[u8], EnvelopeFrameError> {
 /// Construct the 12-byte AES-256-GCM chunk nonce `prefix || u64be(chunk_index)`.
 ///
 /// Enforces `chunk_index < MAX_CHUNKS` (`1024`), guaranteeing injectivity across all
-/// valid chunk indices for any fixed 4-byte `prefix`.
+/// valid chunk indices for any fixed [`EnvelopeNoncePrefix`]. Callers must supply a fresh
+/// per-envelope AEAD key and derived prefix per the [`EnvelopeNoncePrefix`] contract.
 ///
 /// # Errors
 ///
 /// Returns [`EnvelopeFrameError::Integrity`] if `chunk_index >= MAX_CHUNKS`.
-pub fn chunk_nonce(prefix: [u8; 4], chunk_index: u64) -> Result<[u8; 12], EnvelopeFrameError> {
+pub fn chunk_nonce(
+    prefix: EnvelopeNoncePrefix,
+    chunk_index: u64,
+) -> Result<[u8; 12], EnvelopeFrameError> {
     if chunk_index >= MAX_CHUNKS {
         return Err(EnvelopeFrameError::Integrity);
     }
     let idx_bytes = chunk_index.to_be_bytes();
     let mut nonce = [0u8; 12];
-    nonce[0..4].copy_from_slice(&prefix);
+    nonce[0..4].copy_from_slice(&prefix.as_bytes());
     nonce[4..12].copy_from_slice(&idx_bytes);
     Ok(nonce)
 }
@@ -182,6 +214,9 @@ pub fn write_direction_label_into(
     Ok(total)
 }
 
+/// Maximum length of a valid direction label (`sender + "->" + receiver`).
+const MAX_DIRECTION_LABEL_LEN: usize = 2 * MAX_IDENTITY_LEN + 2;
+
 /// Build the injective MNE-01 direction label `sender + "->" + receiver`.
 ///
 /// Both identities must be non-empty, printable ASCII (`0x21..=0x7E`), at most 255 bytes,
@@ -192,10 +227,10 @@ pub fn write_direction_label_into(
 ///
 /// Returns [`EnvelopeFrameError::Integrity`] if either identity violates the admission rules.
 pub fn direction_label(sender: &str, receiver: &str) -> Result<String, EnvelopeFrameError> {
-    let mut buf = alloc::vec![0u8; sender.len() + 2 + receiver.len()];
+    let mut buf = [0u8; MAX_DIRECTION_LABEL_LEN];
     let written = write_direction_label_into(sender.as_bytes(), receiver.as_bytes(), &mut buf)?;
-    buf.truncate(written);
-    String::from_utf8(buf).map_err(|_| EnvelopeFrameError::Integrity)
+    let label = core::str::from_utf8(&buf[..written]).map_err(|_| EnvelopeFrameError::Integrity)?;
+    Ok(String::from(label))
 }
 
 #[cfg(kani)]
@@ -253,7 +288,7 @@ mod kani_proofs {
     #[kani::unwind(14)]
     #[kani::solver(cadical)]
     fn kani_chunk_nonce_injective() {
-        let prefix: [u8; 4] = kani::any();
+        let prefix = EnvelopeNoncePrefix::from_derived_key_schedule(kani::any());
         let i: u64 = kani::any();
         let j: u64 = kani::any();
         if i >= MAX_CHUNKS {
@@ -390,19 +425,23 @@ mod tests {
             format!("{}", EnvelopeFrameError::Integrity),
             "envelope frame integrity error"
         );
+        let err: &dyn core::error::Error = &EnvelopeFrameError::Integrity;
+        assert!(err.source().is_none());
         Ok(())
     }
 
     #[test]
     fn chunk_nonce_and_component_order_enforce_bounds_and_order() -> Result<(), EnvelopeFrameError>
     {
-        let n0 = chunk_nonce([1, 2, 3, 4], 0)?;
+        let prefix = EnvelopeNoncePrefix::from_derived_key_schedule([1, 2, 3, 4]);
+        assert_eq!(prefix.as_bytes(), [1, 2, 3, 4]);
+        let n0 = chunk_nonce(prefix, 0)?;
         assert_eq!(n0, [1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let n_last = chunk_nonce([1, 2, 3, 4], MAX_CHUNKS - 1)?;
+        let n_last = chunk_nonce(prefix, MAX_CHUNKS - 1)?;
         assert_eq!(n_last[0..4], [1, 2, 3, 4]);
         assert_eq!(n_last[4..12], (MAX_CHUNKS - 1).to_be_bytes());
         assert_eq!(
-            chunk_nonce([1, 2, 3, 4], MAX_CHUNKS),
+            chunk_nonce(prefix, MAX_CHUNKS),
             Err(EnvelopeFrameError::Integrity)
         );
 
@@ -463,6 +502,8 @@ mod tests {
         );
         let max_id = "x".repeat(MAX_IDENTITY_LEN);
         assert!(direction_label(&max_id, "r").is_ok());
+        let max_pair = direction_label(&max_id, &max_id)?;
+        assert_eq!(max_pair.len(), MAX_DIRECTION_LABEL_LEN);
         let too_long = "x".repeat(MAX_IDENTITY_LEN + 1);
         assert_eq!(
             direction_label(&too_long, "r"),

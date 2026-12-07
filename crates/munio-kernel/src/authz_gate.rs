@@ -27,21 +27,6 @@ pub struct AuthzGateInput<'a> {
     pub matching_forbids: usize,
 }
 
-/// Core boolean truth table over tenant equality, diagnostics, permit presence, and forbid presence.
-#[must_use]
-const fn decide_core(
-    same_tenant: bool,
-    has_diagnostics: bool,
-    has_permit: bool,
-    has_forbid: bool,
-) -> AuthzDecision {
-    if same_tenant && !has_diagnostics && has_permit && !has_forbid {
-        AuthzDecision::Allow
-    } else {
-        AuthzDecision::Deny
-    }
-}
-
 /// Evaluate the total authorization truth table over `input`.
 ///
 /// Returns [`AuthzDecision::Allow`] if and only if:
@@ -53,29 +38,53 @@ const fn decide_core(
 /// Every other combination fails closed with [`AuthzDecision::Deny`].
 #[must_use]
 pub fn decide(input: &AuthzGateInput<'_>) -> AuthzDecision {
-    decide_core(
-        input.principal_tenant == input.resource_tenant,
-        input.has_diagnostics,
-        input.matching_permits >= 1,
-        input.matching_forbids > 0,
-    )
+    if input.principal_tenant == input.resource_tenant
+        && !input.has_diagnostics
+        && input.matching_permits >= 1
+        && input.matching_forbids == 0
+    {
+        AuthzDecision::Allow
+    } else {
+        AuthzDecision::Deny
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
+    fn symbolic_tenant_id() -> TenantId {
+        let Ok(t0) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab") else {
+            unreachable!();
+        };
+        let Ok(t1) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac") else {
+            unreachable!();
+        };
+        if kani::any() { t0 } else { t1 }
+    }
+
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(38)]
     #[kani::solver(cadical)]
     fn kani_authz_truth_table() {
-        let same_tenant: bool = kani::any();
+        let principal_tenant = symbolic_tenant_id();
+        let resource_tenant = symbolic_tenant_id();
         let has_diagnostics: bool = kani::any();
-        let has_permit: bool = kani::any();
-        let has_forbid: bool = kani::any();
+        let matching_permits: usize = kani::any();
+        let matching_forbids: usize = kani::any();
 
-        let decision = decide_core(same_tenant, has_diagnostics, has_permit, has_forbid);
-        let expected_allow = same_tenant && !has_diagnostics && has_permit && !has_forbid;
+        let input = AuthzGateInput {
+            principal_tenant: &principal_tenant,
+            resource_tenant: &resource_tenant,
+            has_diagnostics,
+            matching_permits,
+            matching_forbids,
+        };
+        let decision = decide(&input);
+        let expected_allow = principal_tenant == resource_tenant
+            && !has_diagnostics
+            && matching_permits >= 1
+            && matching_forbids == 0;
         if expected_allow {
             assert_eq!(decision, AuthzDecision::Allow);
         } else {
@@ -84,19 +93,24 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(38)]
     #[kani::solver(cadical)]
     fn kani_authz_cross_tenant_deny() {
-        let t1: [u8; 16] = kani::any();
-        let t2: [u8; 16] = kani::any();
-        kani::assume(t1 != t2);
+        let principal_tenant = symbolic_tenant_id();
+        let resource_tenant = symbolic_tenant_id();
+        kani::assume(principal_tenant != resource_tenant);
         let has_diagnostics: bool = kani::any();
-        let has_permit: bool = kani::any();
-        let has_forbid: bool = kani::any();
-        assert_eq!(
-            decide_core(t1 == t2, has_diagnostics, has_permit, has_forbid),
-            AuthzDecision::Deny
-        );
+        let matching_permits: usize = kani::any();
+        let matching_forbids: usize = kani::any();
+
+        let input = AuthzGateInput {
+            principal_tenant: &principal_tenant,
+            resource_tenant: &resource_tenant,
+            has_diagnostics,
+            matching_permits,
+            matching_forbids,
+        };
+        assert_eq!(decide(&input), AuthzDecision::Deny);
     }
 }
 

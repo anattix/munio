@@ -8,5 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Capability gate enabling `CustodySealCapability::for_custody_gate`, reserved for custody crates.
+custody-seal-gate = []
+
 [lints]
 workspace = true

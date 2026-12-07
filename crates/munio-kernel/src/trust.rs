@@ -251,16 +251,6 @@ impl AdvanceOutcome {
     }
 }
 
-/// Pure core two-phase anchor-first commit transition.
-#[must_use]
-const fn commit_advance_core(ack_kind: u8, all_fields_match: bool) -> AdvanceOutcome {
-    match ack_kind {
-        1 if all_fields_match => AdvanceOutcome::Committed,
-        2 => AdvanceOutcome::Unknown,
-        _ => AdvanceOutcome::Pending,
-    }
-}
-
 /// Decide whether a pending floor advance may commit locally given `ack`.
 ///
 /// Yields [`AdvanceOutcome::Committed`] if and only if `ack` is [`AnchorAckState::Verified`]
@@ -275,10 +265,14 @@ pub fn commit_advance(pending: &PendingAdvance, ack: &AnchorAckState) -> Advance
                 && record.role_id == pending.role_id
                 && record.sequence == pending.sequence
                 && record.checkpoint_digest == pending.checkpoint_digest;
-            commit_advance_core(1, matches)
+            if matches {
+                AdvanceOutcome::Committed
+            } else {
+                AdvanceOutcome::Pending
+            }
         }
-        AnchorAckState::Uncertain => commit_advance_core(2, false),
-        AnchorAckState::Absent => commit_advance_core(0, false),
+        AnchorAckState::Uncertain => AdvanceOutcome::Unknown,
+        AnchorAckState::Absent => AdvanceOutcome::Pending,
     }
 }
 
@@ -388,10 +382,14 @@ pub enum RestoreAnchorRead {
 /// Epoch-fenced restore admission decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreDecision {
-    /// Backup epoch is at or ahead of both local and fresh anchor epochs; safe to admit.
+    /// Backup epoch equals the fresh anchor epoch and is at or ahead of local state; safe to admit.
     Admit,
-    /// Backup trails local or anchor epoch, but the anchored chain is complete for replay.
+    /// Backup trails the fresh anchor epoch, local does not exceed the anchor, and the anchored
+    /// replay chain is complete.
     ReplayRequired,
+    /// Either the backup epoch or the local epoch exceeds the fresh anchor epoch; refuse before
+    /// any replay or admission to prevent unanchored forks or forged-epoch admission.
+    AheadOfAnchor,
     /// Anchor is missing/stale/unverifiable or the replay chain is incomplete; stay fenced.
     Refused,
 }
@@ -399,8 +397,16 @@ pub enum RestoreDecision {
 /// Decide whether a backup at `backup_epoch` may be admitted as authoritative given
 /// `local_epoch` and `anchor_read`.
 ///
-/// Never activates raw restored floors when either `local_epoch` or `anchor_epoch` exceeds
-/// `backup_epoch`, or when the freshness anchor is missing, stale, or unverifiable.
+/// Admission rules under a fresh verified anchor:
+/// - If `backup_epoch > anchor_epoch || local_epoch > anchor_epoch`, returns
+///   [`RestoreDecision::AheadOfAnchor`] unconditionally (even if `chain_complete == true`).
+/// - If `backup_epoch == anchor_epoch` (and hence `local_epoch <= anchor_epoch`), returns
+///   [`RestoreDecision::Admit`].
+/// - If `backup_epoch < anchor_epoch` (and `local_epoch <= anchor_epoch`), returns
+///   [`RestoreDecision::ReplayRequired`] when `chain_complete` is `true`, otherwise
+///   [`RestoreDecision::Refused`].
+/// - If the freshness anchor is missing, stale, or unverifiable, returns
+///   [`RestoreDecision::Refused`].
 #[must_use]
 pub const fn restore_admission(
     backup_epoch: u64,
@@ -415,7 +421,9 @@ pub const fn restore_admission(
         return RestoreDecision::Refused;
     };
 
-    if anchor_epoch <= backup_epoch && local_epoch <= backup_epoch {
+    if backup_epoch > anchor_epoch || local_epoch > anchor_epoch {
+        RestoreDecision::AheadOfAnchor
+    } else if backup_epoch == anchor_epoch {
         RestoreDecision::Admit
     } else if chain_complete {
         RestoreDecision::ReplayRequired
@@ -481,26 +489,64 @@ mod kani_proofs {
         }
     }
 
+    fn symbolic_tenant_id() -> TenantId {
+        let Ok(t0) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab") else {
+            unreachable!();
+        };
+        let Ok(t1) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac") else {
+            unreachable!();
+        };
+        if kani::any() { t0 } else { t1 }
+    }
+
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(66)]
     #[kani::solver(cadical)]
     fn kani_floor_commit_requires_anchor_ack() {
+        let pending = PendingAdvance {
+            tenant_id: symbolic_tenant_id(),
+            trust_root_id: kani::any(),
+            role_id: kani::any(),
+            sequence: kani::any(),
+            checkpoint_digest: Sha512Digest::from_bytes(kani::any()),
+        };
         let ack_kind: u8 = kani::any();
-        let tenant_match: bool = kani::any();
-        let root_match: bool = kani::any();
-        let role_match: bool = kani::any();
-        let seq_match: bool = kani::any();
-        let digest_match: bool = kani::any();
-        let all_match = tenant_match && root_match && role_match && seq_match && digest_match;
+        let ack = match ack_kind {
+            1 => AnchorAckState::Verified(AnchorAckRecord {
+                tenant_id: symbolic_tenant_id(),
+                trust_root_id: kani::any(),
+                role_id: kani::any(),
+                sequence: kani::any(),
+                checkpoint_digest: Sha512Digest::from_bytes(kani::any()),
+            }),
+            2 => AnchorAckState::Uncertain,
+            _ => AnchorAckState::Absent,
+        };
 
-        let outcome = commit_advance_core(ack_kind, all_match);
-        if outcome.is_success_response() {
-            assert_eq!(outcome, AdvanceOutcome::Committed);
-            assert_eq!(ack_kind, 1);
-            assert!(all_match);
-        }
-        if ack_kind == 2 {
-            assert_eq!(outcome, AdvanceOutcome::Unknown);
+        let outcome = commit_advance(&pending, &ack);
+        match &ack {
+            AnchorAckState::Verified(record) => {
+                let exact_match = record.tenant_id == pending.tenant_id
+                    && record.trust_root_id == pending.trust_root_id
+                    && record.role_id == pending.role_id
+                    && record.sequence == pending.sequence
+                    && record.checkpoint_digest == pending.checkpoint_digest;
+                if exact_match {
+                    assert_eq!(outcome, AdvanceOutcome::Committed);
+                    assert!(outcome.is_success_response());
+                } else {
+                    assert_eq!(outcome, AdvanceOutcome::Pending);
+                    assert!(!outcome.is_success_response());
+                }
+            }
+            AnchorAckState::Uncertain => {
+                assert_eq!(outcome, AdvanceOutcome::Unknown);
+                assert!(!outcome.is_success_response());
+            }
+            AnchorAckState::Absent => {
+                assert_eq!(outcome, AdvanceOutcome::Pending);
+                assert!(!outcome.is_success_response());
+            }
         }
     }
 
@@ -581,14 +627,16 @@ mod kani_proofs {
         };
 
         let decision = restore_admission(backup_epoch, local_epoch, &anchor);
-        if decision == RestoreDecision::Admit {
-            assert_eq!(kind, 0);
-            assert!(anchor_epoch <= backup_epoch);
-            assert!(local_epoch <= backup_epoch);
-        } else if decision == RestoreDecision::ReplayRequired {
-            assert_eq!(kind, 0);
-            assert!(anchor_epoch > backup_epoch || local_epoch > backup_epoch);
-            assert!(chain_complete);
+        if kind != 0 {
+            assert_eq!(decision, RestoreDecision::Refused);
+        } else if backup_epoch > anchor_epoch || local_epoch > anchor_epoch {
+            assert_eq!(decision, RestoreDecision::AheadOfAnchor);
+        } else if backup_epoch == anchor_epoch {
+            assert_eq!(decision, RestoreDecision::Admit);
+        } else if chain_complete {
+            assert_eq!(decision, RestoreDecision::ReplayRequired);
+        } else {
+            assert_eq!(decision, RestoreDecision::Refused);
         }
     }
 }
@@ -935,6 +983,7 @@ mod tests {
         );
 
         // Restore admission fence.
+        // Backup equals fresh anchor and local <= anchor -> Admit.
         assert_eq!(
             restore_admission(
                 10,
@@ -949,9 +998,56 @@ mod tests {
         assert_eq!(
             restore_admission(
                 10,
+                8,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 10,
+                    chain_complete: false,
+                }
+            ),
+            RestoreDecision::Admit
+        );
+        // Backup ahead of anchor (forged or unanchored epoch) -> AheadOfAnchor even without replay.
+        assert_eq!(
+            restore_admission(
+                1000,
+                5,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 5,
+                    chain_complete: false,
+                }
+            ),
+            RestoreDecision::AheadOfAnchor
+        );
+        assert_eq!(
+            restore_admission(
+                11,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 10,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::AheadOfAnchor
+        );
+        // Local ahead of anchor -> AheadOfAnchor unconditionally (even if chain_complete == true).
+        assert_eq!(
+            restore_admission(
+                10,
                 11,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 10,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::AheadOfAnchor
+        );
+        // Backup trails anchor with local <= anchor -> ReplayRequired iff chain_complete, else Refused.
+        assert_eq!(
+            restore_admission(
+                10,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    anchor_epoch: 11,
                     chain_complete: true,
                 }
             ),
@@ -959,8 +1055,8 @@ mod tests {
         );
         assert_eq!(
             restore_admission(
-                10,
-                10,
+                8,
+                9,
                 &RestoreAnchorRead::FreshVerified {
                     anchor_epoch: 11,
                     chain_complete: true,

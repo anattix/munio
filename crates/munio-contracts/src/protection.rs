@@ -8,11 +8,14 @@ use alloc::string::String;
 use core::fmt;
 use core::marker::PhantomData;
 
-use crate::digest::Sha512Digest;
-use crate::ids::TenantId;
+use crate::digest::{Sha3_512Digest, Sha256Digest, Sha512Digest};
+use crate::ids::{PrincipalId, TenantId};
 
 /// Normative suite identifier required for all six protected payload classes.
 pub const MNE3_SUITE_ID: &str = "mne3-x25519-mlkem768-hqc3-r20261012-01";
+
+/// Maximum admitted byte length of a recipient key-set identifier.
+pub const MAX_RECIPIENT_KEYSET_ID_LEN: usize = 128;
 
 /// Closed register of payload protection classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,42 +113,73 @@ impl RequiredSuite {
     }
 }
 
-/// Error returned when validating an [`EncryptedEnvelopeRef`].
+/// Error returned when validating an [`EncryptedEnvelopeRef`] or constructing a [`Sealed`] carrier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtectionError {
     /// Suite identifier is not [`MNE3_SUITE_ID`].
     InvalidSuite,
+    /// Envelope payload class is [`PayloadClass::Unprotected`], which cannot be sealed as a protected class.
+    UnprotectedClass,
     /// Recipient key-set identifier is empty.
     EmptyRecipientKeyset,
+    /// Recipient key-set identifier exceeds [`MAX_RECIPIENT_KEYSET_ID_LEN`] or contains disallowed characters.
+    InvalidRecipientKeyset,
+    /// Envelope payload class does not match the target [`Sealed`] marker class `C`.
+    ClassMismatch,
 }
 
 impl fmt::Display for ProtectionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSuite => f.write_str("protected payload requires suite mne3"),
+            Self::UnprotectedClass => {
+                f.write_str("encrypted envelope ref cannot carry unprotected payload class")
+            }
             Self::EmptyRecipientKeyset => f.write_str("recipient key-set identifier is empty"),
+            Self::InvalidRecipientKeyset => f.write_str(
+                "recipient key-set identifier must be 1..=128 ASCII bytes ([a-zA-Z0-9._:/-])",
+            ),
+            Self::ClassMismatch => {
+                f.write_str("envelope payload class does not match target sealed carrier class")
+            }
         }
     }
+}
+
+impl core::error::Error for ProtectionError {}
+
+fn is_valid_recipient_keyset_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_RECIPIENT_KEYSET_ID_LEN
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
 }
 
 /// Validated reference to an `mne3`-sealed encrypted envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncryptedEnvelopeRef {
     suite_id: String,
+    payload_class: PayloadClass,
     tenant_id: TenantId,
     recipient_keyset_id: String,
     envelope_digest: Sha512Digest,
 }
 
 impl EncryptedEnvelopeRef {
-    /// Construct a validated reference bound to [`MNE3_SUITE_ID`].
+    /// Construct a validated reference bound to [`MNE3_SUITE_ID`] and a protected [`PayloadClass`].
     ///
     /// # Errors
     ///
-    /// Returns [`ProtectionError::InvalidSuite`] if `suite_id != MNE3_SUITE_ID` or
-    /// [`ProtectionError::EmptyRecipientKeyset`] if `recipient_keyset_id` is empty.
+    /// Returns [`ProtectionError::InvalidSuite`] if `suite_id != MNE3_SUITE_ID`,
+    /// [`ProtectionError::UnprotectedClass`] if `!payload_class.is_protected()`,
+    /// [`ProtectionError::EmptyRecipientKeyset`] if `recipient_keyset_id` is empty, or
+    /// [`ProtectionError::InvalidRecipientKeyset`] if `recipient_keyset_id` exceeds
+    /// [`MAX_RECIPIENT_KEYSET_ID_LEN`] or contains characters outside `[a-zA-Z0-9._:/-]`.
     pub fn new(
         suite_id: &str,
+        payload_class: PayloadClass,
         tenant_id: TenantId,
         recipient_keyset_id: String,
         envelope_digest: Sha512Digest,
@@ -153,11 +187,18 @@ impl EncryptedEnvelopeRef {
         if suite_id != MNE3_SUITE_ID {
             return Err(ProtectionError::InvalidSuite);
         }
+        if !payload_class.is_protected() {
+            return Err(ProtectionError::UnprotectedClass);
+        }
         if recipient_keyset_id.is_empty() {
             return Err(ProtectionError::EmptyRecipientKeyset);
         }
+        if !is_valid_recipient_keyset_id(&recipient_keyset_id) {
+            return Err(ProtectionError::InvalidRecipientKeyset);
+        }
         Ok(Self {
             suite_id: String::from(suite_id),
+            payload_class,
             tenant_id,
             recipient_keyset_id,
             envelope_digest,
@@ -168,6 +209,12 @@ impl EncryptedEnvelopeRef {
     #[must_use]
     pub fn suite_id(&self) -> &str {
         &self.suite_id
+    }
+
+    /// Protected payload class bound to this sealed envelope reference.
+    #[must_use]
+    pub const fn payload_class(&self) -> PayloadClass {
+        self.payload_class
     }
 
     /// Owning tenant identifier.
@@ -189,8 +236,24 @@ impl EncryptedEnvelopeRef {
     }
 }
 
-/// Marker trait for the six protected payload classes.
-pub trait ProtectedClass {
+mod sealed {
+    pub trait ProtectedSealed {}
+    pub trait UnprotectedSealed {}
+}
+
+/// Sealed marker trait for the six protected payload classes.
+///
+/// Downstream crates cannot implement `ProtectedClass`:
+///
+/// ```compile_fail
+/// use munio_contracts::protection::{PayloadClass, ProtectedClass};
+///
+/// struct ForgedClass;
+/// impl ProtectedClass for ForgedClass {
+///     const CLASS: PayloadClass = PayloadClass::Unprotected;
+/// }
+/// ```
+pub trait ProtectedClass: sealed::ProtectedSealed {
     /// Corresponding [`PayloadClass`] variant.
     const CLASS: PayloadClass;
 }
@@ -198,6 +261,7 @@ pub trait ProtectedClass {
 /// Marker type for [`PayloadClass::EscrowSecret`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EscrowSecret;
+impl sealed::ProtectedSealed for EscrowSecret {}
 impl ProtectedClass for EscrowSecret {
     const CLASS: PayloadClass = PayloadClass::EscrowSecret;
 }
@@ -205,6 +269,7 @@ impl ProtectedClass for EscrowSecret {
 /// Marker type for [`PayloadClass::SealedResourceValue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealedResourceValue;
+impl sealed::ProtectedSealed for SealedResourceValue {}
 impl ProtectedClass for SealedResourceValue {
     const CLASS: PayloadClass = PayloadClass::SealedResourceValue;
 }
@@ -212,6 +277,7 @@ impl ProtectedClass for SealedResourceValue {
 /// Marker type for [`PayloadClass::BundleAtRest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BundleAtRest;
+impl sealed::ProtectedSealed for BundleAtRest {}
 impl ProtectedClass for BundleAtRest {
     const CLASS: PayloadClass = PayloadClass::BundleAtRest;
 }
@@ -219,6 +285,7 @@ impl ProtectedClass for BundleAtRest {
 /// Marker type for [`PayloadClass::Backup`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Backup;
+impl sealed::ProtectedSealed for Backup {}
 impl ProtectedClass for Backup {
     const CLASS: PayloadClass = PayloadClass::Backup;
 }
@@ -226,6 +293,7 @@ impl ProtectedClass for Backup {
 /// Marker type for [`PayloadClass::EvidenceWithPii`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvidenceWithPii;
+impl sealed::ProtectedSealed for EvidenceWithPii {}
 impl ProtectedClass for EvidenceWithPii {
     const CLASS: PayloadClass = PayloadClass::EvidenceWithPii;
 }
@@ -233,12 +301,83 @@ impl ProtectedClass for EvidenceWithPii {
 /// Marker type for [`PayloadClass::PlanWithSealedRefs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanWithSealedRefs;
+impl sealed::ProtectedSealed for PlanWithSealedRefs {}
 impl ProtectedClass for PlanWithSealedRefs {
     const CLASS: PayloadClass = PayloadClass::PlanWithSealedRefs;
 }
 
-/// Marker trait for payloads explicitly permitted in [`Clear<T>`] carriers.
-pub trait Unprotected {}
+/// Sealed marker trait for contract types explicitly admitted into [`Clear<T>`] carriers.
+///
+/// Downstream crates cannot implement `Unprotected` for arbitrary or secret-bearing types:
+///
+/// ```compile_fail
+/// use munio_contracts::protection::Unprotected;
+///
+/// struct ArbitrarySecret(String);
+/// impl Unprotected for ArbitrarySecret {}
+/// ```
+pub trait Unprotected: sealed::UnprotectedSealed {}
+
+impl sealed::UnprotectedSealed for TenantId {}
+impl Unprotected for TenantId {}
+
+impl sealed::UnprotectedSealed for PrincipalId {}
+impl Unprotected for PrincipalId {}
+
+impl sealed::UnprotectedSealed for Sha256Digest {}
+impl Unprotected for Sha256Digest {}
+
+impl sealed::UnprotectedSealed for Sha512Digest {}
+impl Unprotected for Sha512Digest {}
+
+impl sealed::UnprotectedSealed for Sha3_512Digest {}
+impl Unprotected for Sha3_512Digest {}
+
+impl sealed::UnprotectedSealed for PayloadClass {}
+impl Unprotected for PayloadClass {}
+
+impl sealed::UnprotectedSealed for PayloadMode {}
+impl Unprotected for PayloadMode {}
+
+impl sealed::UnprotectedSealed for RequiredSuite {}
+impl Unprotected for RequiredSuite {}
+
+impl sealed::UnprotectedSealed for u64 {}
+impl Unprotected for u64 {}
+
+impl sealed::UnprotectedSealed for bool {}
+impl Unprotected for bool {}
+
+/// Capability token restricting [`Sealed::seal_with_capability`] to explicit custody sealing gates.
+///
+/// Under default features, downstream crates cannot construct `CustodySealCapability`:
+///
+/// ```compile_fail
+/// use munio_contracts::protection::CustodySealCapability;
+///
+/// let _cap = CustodySealCapability { _private: () };
+/// ```
+///
+/// ```compile_fail
+/// use munio_contracts::protection::CustodySealCapability;
+///
+/// let _cap = CustodySealCapability::CUSTODY_GATE;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustodySealCapability {
+    _private: (),
+}
+
+impl CustodySealCapability {
+    /// Sealing capability available only to custody crates that explicitly enable `custody-seal-gate`.
+    #[cfg(feature = "custody-seal-gate")]
+    pub const CUSTODY_GATE: Self = Self { _private: () };
+
+    #[cfg(test)]
+    const fn for_unit_tests() -> Self {
+        Self { _private: () }
+    }
+}
 
 /// Typed sealed carrier wrapping a validated [`EncryptedEnvelopeRef`] for protected class `C`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,15 +387,23 @@ pub struct Sealed<C: ProtectedClass> {
 }
 
 impl<C: ProtectedClass> Sealed<C> {
-    /// Construct a typed sealed carrier from a validated `mne3` envelope reference.
+    /// Construct a typed sealed carrier from a validated `mne3` envelope reference using an
+    /// explicit [`CustodySealCapability`].
     ///
-    /// Callers in custody crates are the sole sealing gate permitted to invoke this constructor.
-    #[must_use]
-    pub const fn new_unchecked(envelope: EncryptedEnvelopeRef) -> Self {
-        Self {
+    /// # Errors
+    ///
+    /// Returns [`ProtectionError::ClassMismatch`] if `envelope.payload_class() != C::CLASS`.
+    pub fn seal_with_capability(
+        envelope: EncryptedEnvelopeRef,
+        _capability: &CustodySealCapability,
+    ) -> Result<Self, ProtectionError> {
+        if envelope.payload_class() != C::CLASS {
+            return Err(ProtectionError::ClassMismatch);
+        }
+        Ok(Self {
             envelope,
             _class: PhantomData,
-        }
+        })
     }
 
     /// Borrow the underlying validated envelope reference.
@@ -272,7 +419,15 @@ impl<C: ProtectedClass> Sealed<C> {
     }
 }
 
-/// Typed clear carrier restricted at compile time to [`Unprotected`] payloads.
+/// Typed clear carrier restricted at compile time to sealed [`Unprotected`] contract types.
+///
+/// Arbitrary or protected structs cannot be placed inside `Clear<T>`:
+///
+/// ```compile_fail
+/// use munio_contracts::protection::{Clear, EscrowSecret};
+///
+/// let _forbidden = Clear::new(EscrowSecret);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Clear<T: Unprotected>(T);
 
@@ -304,10 +459,6 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, PartialEq, Eq)]
-    struct DummyPublic(u32);
-    impl Unprotected for DummyPublic {}
-
     #[test]
     fn payload_classes_modes_suites_and_carriers_roundtrip() -> Result<(), TenantIdError> {
         let all = [
@@ -332,39 +483,151 @@ mod tests {
         let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
         let digest = Sha512Digest::from_bytes([0xAB; 64]);
         assert_eq!(
-            EncryptedEnvelopeRef::new("mne2-wrong", tenant.clone(), String::from("ks-1"), digest),
+            EncryptedEnvelopeRef::new(
+                "mne2-wrong",
+                PayloadClass::PlanWithSealedRefs,
+                tenant.clone(),
+                String::from("ks-1"),
+                digest,
+            ),
             Err(ProtectionError::InvalidSuite)
         );
         assert_eq!(
-            EncryptedEnvelopeRef::new(MNE3_SUITE_ID, tenant.clone(), String::new(), digest),
+            EncryptedEnvelopeRef::new(
+                MNE3_SUITE_ID,
+                PayloadClass::Unprotected,
+                tenant.clone(),
+                String::from("ks-1"),
+                digest,
+            ),
+            Err(ProtectionError::UnprotectedClass)
+        );
+        assert_eq!(
+            EncryptedEnvelopeRef::new(
+                MNE3_SUITE_ID,
+                PayloadClass::PlanWithSealedRefs,
+                tenant.clone(),
+                String::new(),
+                digest,
+            ),
             Err(ProtectionError::EmptyRecipientKeyset)
         );
-        let env =
-            EncryptedEnvelopeRef::new(MNE3_SUITE_ID, tenant.clone(), String::from("ks-1"), digest);
+        // Oversized and disallowed characters in recipient key-set identifier are rejected.
+        let max_ks = "K".repeat(MAX_RECIPIENT_KEYSET_ID_LEN);
+        assert!(
+            EncryptedEnvelopeRef::new(
+                MNE3_SUITE_ID,
+                PayloadClass::Backup,
+                tenant.clone(),
+                max_ks,
+                digest,
+            )
+            .is_ok()
+        );
+        let too_long_ks = "K".repeat(MAX_RECIPIENT_KEYSET_ID_LEN + 1);
+        assert_eq!(
+            EncryptedEnvelopeRef::new(
+                MNE3_SUITE_ID,
+                PayloadClass::Backup,
+                tenant.clone(),
+                too_long_ks,
+                digest,
+            ),
+            Err(ProtectionError::InvalidRecipientKeyset)
+        );
+        for bad_ks in ["ks 1", "ks\n1", "ks\0", "ks?1", "ks@1"] {
+            assert_eq!(
+                EncryptedEnvelopeRef::new(
+                    MNE3_SUITE_ID,
+                    PayloadClass::Backup,
+                    tenant.clone(),
+                    String::from(bad_ks),
+                    digest,
+                ),
+                Err(ProtectionError::InvalidRecipientKeyset)
+            );
+        }
+
+        let env = EncryptedEnvelopeRef::new(
+            MNE3_SUITE_ID,
+            PayloadClass::PlanWithSealedRefs,
+            tenant.clone(),
+            String::from("ks:prod/key_1.v2-a"),
+            digest,
+        );
         assert!(env.is_ok());
         if let Ok(env_ref) = env {
             assert_eq!(env_ref.suite_id(), MNE3_SUITE_ID);
+            assert_eq!(env_ref.payload_class(), PayloadClass::PlanWithSealedRefs);
             assert_eq!(env_ref.tenant_id(), &tenant);
-            assert_eq!(env_ref.recipient_keyset_id(), "ks-1");
+            assert_eq!(env_ref.recipient_keyset_id(), "ks:prod/key_1.v2-a");
             assert_eq!(env_ref.envelope_digest(), &digest);
 
-            let sealed: Sealed<PlanWithSealedRefs> = Sealed::new_unchecked(env_ref);
-            assert_eq!(sealed.class(), PayloadClass::PlanWithSealedRefs);
-            assert_eq!(sealed.envelope().suite_id(), MNE3_SUITE_ID);
+            let cap = CustodySealCapability::for_unit_tests();
+            let mismatched: Result<Sealed<EscrowSecret>, ProtectionError> =
+                Sealed::seal_with_capability(env_ref.clone(), &cap);
+            assert_eq!(mismatched, Err(ProtectionError::ClassMismatch));
+
+            let sealed: Result<Sealed<PlanWithSealedRefs>, ProtectionError> =
+                Sealed::seal_with_capability(env_ref, &cap);
+            assert!(sealed.is_ok());
+            if let Ok(sealed_ok) = sealed {
+                assert_eq!(sealed_ok.class(), PayloadClass::PlanWithSealedRefs);
+                assert_eq!(sealed_ok.envelope().suite_id(), MNE3_SUITE_ID);
+            }
         }
 
-        let clear = Clear::new(DummyPublic(42));
-        assert_eq!(clear.get(), &DummyPublic(42));
-        assert_eq!(clear.into_inner(), DummyPublic(42));
+        // All six protected marker types bind their canonical class constants.
+        assert_eq!(EscrowSecret::CLASS, PayloadClass::EscrowSecret);
+        assert_eq!(
+            SealedResourceValue::CLASS,
+            PayloadClass::SealedResourceValue
+        );
+        assert_eq!(BundleAtRest::CLASS, PayloadClass::BundleAtRest);
+        assert_eq!(Backup::CLASS, PayloadClass::Backup);
+        assert_eq!(EvidenceWithPii::CLASS, PayloadClass::EvidenceWithPii);
+        assert_eq!(PlanWithSealedRefs::CLASS, PayloadClass::PlanWithSealedRefs);
 
-        assert_eq!(
-            format!("{}", ProtectionError::InvalidSuite),
-            "protected payload requires suite mne3"
+        let clear = Clear::new(tenant.clone());
+        assert_eq!(clear.get(), &tenant);
+        assert_eq!(clear.into_inner(), tenant);
+        let clear_u64 = Clear::new(42u64);
+        assert_eq!(clear_u64.get(), &42u64);
+        assert_eq!(clear_u64.into_inner(), 42u64);
+
+        for err in [
+            ProtectionError::InvalidSuite,
+            ProtectionError::UnprotectedClass,
+            ProtectionError::EmptyRecipientKeyset,
+            ProtectionError::InvalidRecipientKeyset,
+            ProtectionError::ClassMismatch,
+        ] {
+            assert!(!format!("{err}").is_empty());
+            let dyn_err: &dyn core::error::Error = &err;
+            assert!(dyn_err.source().is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "custody-seal-gate")]
+    #[test]
+    fn custody_seal_gate_feature_mints_capability() -> Result<(), TenantIdError> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let digest = Sha512Digest::from_bytes([0xCD; 64]);
+        let env = EncryptedEnvelopeRef::new(
+            MNE3_SUITE_ID,
+            PayloadClass::EscrowSecret,
+            tenant,
+            String::from("ks-custody"),
+            digest,
         );
-        assert_eq!(
-            format!("{}", ProtectionError::EmptyRecipientKeyset),
-            "recipient key-set identifier is empty"
-        );
+        assert!(env.is_ok());
+        if let Ok(env_ref) = env {
+            let cap = CustodySealCapability::CUSTODY_GATE;
+            let sealed: Result<Sealed<EscrowSecret>, ProtectionError> =
+                Sealed::seal_with_capability(env_ref, &cap);
+            assert!(sealed.is_ok());
+        }
         Ok(())
     }
 }
