@@ -566,6 +566,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/policy.rs",
         "xtask/src/hygiene.rs",
         "xtask/src/evidence.rs",
+        "xtask/src/mutants.rs",
         "crates/munio-contracts/src/ids.rs",
         "crates/munio-contracts/src/mcj1.rs",
         "crates/munio-contracts/src/plan.rs",
@@ -2904,6 +2905,558 @@ fn evidence_check_accepts_registered_contributor_and_rejects_unregistered_automa
         Err(err) => assert_eq!(err.reason(), "unmapped-contributor-identity"),
         Ok(()) => {
             return Err("expected unmapped-contributor-identity for unregistered bot".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_mutants_plan_and_ci_diff_scoping_fail_closed() -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let root = repo_root()?;
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml"))
+        .map_err(|e| format!("read ci.yml: {e}"))?;
+    assert!(
+        ci_yml.contains("schedule:")
+            && ci_yml.contains("cron:")
+            && ci_yml.contains("mutation-plan:")
+            && ci_yml.contains("verify-mutants --plan --diff-base")
+            && ci_yml.contains("plan_digest:")
+            && ci_yml.contains("plan_json:")
+            && ci_yml.contains("needs.mutation-plan.outputs.mode != 'skip'")
+            && ci_yml.contains("fromJson(needs.mutation-plan.outputs.shards)")
+            && ci_yml.contains("--plan-file \"${plan_file}\"")
+            && ci_yml.contains("--expected-plan-digest \"${PLAN_DIGEST}\"")
+            && ci_yml.contains("inert-files-only")
+            && ci_yml.contains("needs: [coverage-check, mutation-plan, mutation-shards]")
+            && !ci_yml.contains("--in-diff"),
+        "ci.yml must wire nightly schedule, digest-bound mutation-plan, fail-closed worker verification, skip handling, and aggregated coverage-and-mutants gate"
+    );
+
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    let root_str = root
+        .to_str()
+        .ok_or_else(|| "non-utf8-repo-root".to_owned())?;
+
+    // Full plan against the live workspace when `.git` is present (skipped in stripped mutation
+    // test copies that intentionally omit `.git`; covered unconditionally below with fake git).
+    if root.join(".git").exists() {
+        let full_out = Command::new(xtask_bin)
+            .args(["verify-mutants", "--plan", "--root", root_str])
+            .output()
+            .map_err(|e| format!("spawn verify-mutants --plan: {e}"))?;
+        if !full_out.status.success() {
+            return Err(format!(
+                "verify-mutants --plan failed: {}",
+                String::from_utf8_lossy(&full_out.stderr)
+            ));
+        }
+        let full_json =
+            String::from_utf8(full_out.stdout).map_err(|e| format!("non-utf8 plan stdout: {e}"))?;
+        assert!(
+            full_json.contains(r#""schema_version":1"#)
+                && full_json.contains(r#""mode":"full""#)
+                && full_json.contains(r#""reason":"full-workspace-requested""#)
+                && full_json.contains(r#""plan_digest":""#)
+                && full_json.contains(r#""0/12""#)
+                && full_json.contains(r#""11/12""#),
+            "unexpected full plan JSON: {full_json}"
+        );
+    }
+
+    // Build an isolated repository fixture with declared targets and hermetic fake git/cargo
+    // executables created directly with mode 0o755 (zero git init, zero chmod).
+    let tmp = create_private_temp_dir("munio-xtask-mutants-plan")?;
+    let _guard = TempDirGuard(tmp.clone());
+    let repo_dir = tmp.join("repo");
+    let bin_dir = tmp.join("bin");
+    fs::create_dir_all(repo_dir.join("ci")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(repo_dir.join("xtask/src")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(repo_dir.join("crates/sample/src")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    fs::write(
+        repo_dir.join("ci/gates.toml"),
+        "schema_version = 1\n\n[coverage.xtask_decisions]\npaths = [\"xtask/src/cli.rs\"]\nminimum_line_percent_per_file = 95\nmaximum_surviving_viable_non_equivalent_mutants_per_file = 0\n\n[coverage.core_decisions]\npaths = [\"crates/sample/src/a.rs\", \"crates/sample/src/b.rs\"]\nminimum_line_percent_per_file = 95\nmaximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+    )
+    .map_err(|e| e.to_string())?;
+    for rel in [
+        "xtask/src/cli.rs",
+        "crates/sample/src/a.rs",
+        "crates/sample/src/b.rs",
+    ] {
+        fs::write(repo_dir.join(rel), "pub fn ok() -> bool { true }\n")
+            .map_err(|e| e.to_string())?;
+    }
+    let repo_str = repo_dir
+        .to_str()
+        .ok_or_else(|| "non-utf8-repo-dir".to_owned())?;
+
+    // Non-git root fails closed when HEAD cannot be resolved.
+    let no_git_out = Command::new(xtask_bin)
+        .args(["verify-mutants", "--plan", "--root", repo_str])
+        .output()
+        .map_err(|e| format!("spawn non-git verify-mutants --plan: {e}"))?;
+    if no_git_out.status.success() {
+        return Err("verify-mutants --plan unexpectedly succeeded without a Git HEAD".to_owned());
+    }
+    assert!(
+        String::from_utf8_lossy(&no_git_out.stderr).contains("git-head-resolution-failed"),
+        "unexpected non-git stderr: {}",
+        String::from_utf8_lossy(&no_git_out.stderr)
+    );
+
+    let fake_git = bin_dir.join("git");
+    let mut git_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o755)
+        .open(&fake_git)
+        .map_err(|e| format!("create fake git: {e}"))?;
+    git_file
+        .write_all(
+            br#"#!/bin/sh
+if [ "$1" = "rev-parse" ]; then
+  if [ "$FAKE_GIT_FAIL" = "rev-parse" ]; then exit 1; fi
+  if [ "$4" = "HEAD^{commit}" ]; then
+    printf '%s\n' "${FAKE_GIT_HEAD}"
+    exit 0
+  fi
+  printf '%s\n' "${FAKE_GIT_BASE}"
+  exit 0
+fi
+if [ "$1" = "status" ]; then
+  if [ "$FAKE_GIT_FAIL" = "status" ]; then exit 1; fi
+  if [ -n "${FAKE_GIT_STATUS}" ]; then
+    printf '%s\0' "${FAKE_GIT_STATUS}"
+  fi
+  exit 0
+fi
+if [ "$1" = "merge-base" ]; then
+  if [ "$FAKE_GIT_FAIL" = "merge-base" ]; then exit 1; fi
+  printf '%s\n' "${FAKE_GIT_MERGE_BASE}"
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$5" = "diff" ]; then
+  if [ "$FAKE_GIT_FAIL" = "diff" ]; then exit 1; fi
+  if [ -n "${FAKE_GIT_DIFF_LINES}" ]; then
+    printf '%s\n' "${FAKE_GIT_DIFF_LINES}" | tr '\n' '\0'
+  fi
+  exit 0
+fi
+echo "unexpected git args: $*" >&2
+exit 2
+"#,
+        )
+        .map_err(|e| format!("write fake git: {e}"))?;
+    drop(git_file);
+
+    let cargo_log = tmp.join("cargo-mutants.log");
+    let fake_cargo = tmp.join("fake-cargo.sh");
+    let mut cargo_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o755)
+        .open(&fake_cargo)
+        .map_err(|e| format!("create fake cargo: {e}"))?;
+    cargo_file
+        .write_all(
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                cargo_log.display()
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| format!("write fake cargo: {e}"))?;
+    drop(cargo_file);
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let fake_path = format!("{}:{existing_path}", bin_dir.display());
+    let head_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let drifted_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let base_oid = "1111111111111111111111111111111111111111";
+    let merge_base_oid = "2222222222222222222222222222222222222222";
+
+    let extract_digest = |plan_json: &str| -> Result<String, String> {
+        let marker = r#""plan_digest":""#;
+        let rest = plan_json
+            .split_once(marker)
+            .map(|(_, r)| r)
+            .ok_or_else(|| format!("missing plan_digest in {plan_json}"))?;
+        let digest = rest
+            .split_once('"')
+            .map(|(d, _)| d)
+            .ok_or_else(|| format!("unterminated plan_digest in {plan_json}"))?;
+        Ok(digest.to_owned())
+    };
+
+    // 0. Hermetic full plan (no --diff-base) emits deterministic digest-bound 12-shard JSON.
+    let hermetic_full_out = Command::new(xtask_bin)
+        .args(["verify-mutants", "--plan", "--root", repo_str])
+        .env("PATH", &fake_path)
+        .env("FAKE_GIT_HEAD", head_oid)
+        .output()
+        .map_err(|e| format!("spawn hermetic verify-mutants --plan: {e}"))?;
+    if !hermetic_full_out.status.success() {
+        return Err(format!(
+            "hermetic verify-mutants --plan failed: {}",
+            String::from_utf8_lossy(&hermetic_full_out.stderr)
+        ));
+    }
+    let hermetic_full_json = String::from_utf8(hermetic_full_out.stdout)
+        .map_err(|e| format!("non-utf8 hermetic full plan stdout: {e}"))?;
+    assert!(
+        hermetic_full_json.contains(r#""schema_version":1"#)
+            && hermetic_full_json.contains(r#""mode":"full""#)
+            && hermetic_full_json.contains(r#""reason":"full-workspace-requested""#)
+            && hermetic_full_json.contains(&format!(r#""head_oid":"{head_oid}""#))
+            && hermetic_full_json.contains(r#""plan_digest":""#)
+            && hermetic_full_json.contains(r#""0/12""#)
+            && hermetic_full_json.contains(r#""11/12""#),
+        "unexpected hermetic full plan JSON: {hermetic_full_json}"
+    );
+
+    // 1. Clean PR touching one declared core target + inert file -> Scoped plan; worker runs
+    //    full-file `-f crates/sample/src/a.rs` with zero `--in-diff`.
+    let scoped_out = Command::new(xtask_bin)
+        .args([
+            "verify-mutants",
+            "--plan",
+            "--root",
+            repo_str,
+            "--diff-base",
+            base_oid,
+            "--pr-shards",
+            "2",
+            "--full-shards",
+            "6",
+        ])
+        .env("PATH", &fake_path)
+        .env("FAKE_GIT_HEAD", head_oid)
+        .env("FAKE_GIT_BASE", base_oid)
+        .env("FAKE_GIT_MERGE_BASE", merge_base_oid)
+        .env(
+            "FAKE_GIT_DIFF_LINES",
+            "crates/sample/src/a.rs\nCHANGELOG.md",
+        )
+        .output()
+        .map_err(|e| format!("spawn scoped plan: {e}"))?;
+    if !scoped_out.status.success() {
+        return Err(format!(
+            "scoped plan failed: {}",
+            String::from_utf8_lossy(&scoped_out.stderr)
+        ));
+    }
+    let scoped_json =
+        String::from_utf8(scoped_out.stdout).map_err(|e| format!("non-utf8 scoped plan: {e}"))?;
+    let scoped_digest = extract_digest(&scoped_json)?;
+    assert!(
+        scoped_json.contains(r#""mode":"scoped""#)
+            && scoped_json.contains(r#""reason":"target-files-scoped""#)
+            && scoped_json.contains(r#""targets":["crates/sample/src/a.rs"]"#)
+            && scoped_json.contains(r#""shards":["0/2","1/2"]"#),
+        "unexpected scoped plan JSON: {scoped_json}"
+    );
+    let plan_file = tmp.join("scoped-plan.json");
+    fs::write(&plan_file, &scoped_json).map_err(|e| e.to_string())?;
+    let plan_file_str = plan_file
+        .to_str()
+        .ok_or_else(|| "non-utf8-plan-file".to_owned())?;
+
+    let worker_ok = Command::new(xtask_bin)
+        .args([
+            "verify-mutants",
+            "--root",
+            repo_str,
+            "--plan-file",
+            plan_file_str,
+            "--expected-plan-digest",
+            &scoped_digest,
+            "--shard",
+            "0/2",
+        ])
+        .env("PATH", &fake_path)
+        .env("CARGO", &fake_cargo)
+        .env("FAKE_GIT_HEAD", head_oid)
+        .output()
+        .map_err(|e| format!("spawn scoped worker: {e}"))?;
+    if !worker_ok.status.success() {
+        return Err(format!(
+            "scoped worker failed: {}",
+            String::from_utf8_lossy(&worker_ok.stderr)
+        ));
+    }
+    let logged = fs::read_to_string(&cargo_log).map_err(|e| e.to_string())?;
+    assert!(
+        logged.contains("mutants --no-times --timeout 60")
+            && logged.contains("--shard 0/2 --sharding round-robin")
+            && logged.contains("-f crates/sample/src/a.rs")
+            && !logged.contains("crates/sample/src/b.rs")
+            && !logged.contains("xtask/src/cli.rs")
+            && !logged.contains("--in-diff"),
+        "scoped worker must mutate full changed target file without --in-diff: {logged}"
+    );
+
+    // 2. Worker failure-injection tests (tampered plan, wrong digest, drifted HEAD, dirty tree,
+    //    unscheduled shard): all must fail closed without invoking cargo mutants.
+    let _ = fs::remove_file(&cargo_log);
+    let tampered_file = tmp.join("tampered-plan.json");
+    fs::write(
+        &tampered_file,
+        scoped_json.replacen("crates/sample/src/a.rs", "crates/sample/src/b.rs", 1),
+    )
+    .map_err(|e| e.to_string())?;
+    let tampered_str = tampered_file
+        .to_str()
+        .ok_or_else(|| "non-utf8-tampered-file".to_owned())?;
+    let wrong_digest = "0".repeat(64);
+    for (label, pf, dig, shard, head, status, expected_err) in [
+        (
+            "tampered-json",
+            tampered_str,
+            scoped_digest.as_str(),
+            "0/2",
+            head_oid,
+            "",
+            "mutation-plan-digest-mismatch",
+        ),
+        (
+            "wrong-digest",
+            plan_file_str,
+            wrong_digest.as_str(),
+            "0/2",
+            head_oid,
+            "",
+            "mutation-plan-digest-mismatch",
+        ),
+        (
+            "drifted-head",
+            plan_file_str,
+            scoped_digest.as_str(),
+            "0/2",
+            drifted_head,
+            "",
+            "mutation-plan-head-mismatch",
+        ),
+        (
+            "dirty-worker",
+            plan_file_str,
+            scoped_digest.as_str(),
+            "0/2",
+            head_oid,
+            " M crates/sample/src/a.rs",
+            "dirty-working-tree",
+        ),
+        (
+            "unscheduled-shard",
+            plan_file_str,
+            scoped_digest.as_str(),
+            "0/6",
+            head_oid,
+            "",
+            "unscheduled-mutation-shard",
+        ),
+    ] {
+        let out = Command::new(xtask_bin)
+            .args([
+                "verify-mutants",
+                "--root",
+                repo_str,
+                "--plan-file",
+                pf,
+                "--expected-plan-digest",
+                dig,
+                "--shard",
+                shard,
+            ])
+            .env("PATH", &fake_path)
+            .env("CARGO", &fake_cargo)
+            .env("FAKE_GIT_HEAD", head)
+            .env("FAKE_GIT_STATUS", status)
+            .output()
+            .map_err(|e| format!("spawn worker ({label}): {e}"))?;
+        if out.status.success() {
+            return Err(format!(
+                "worker failure injection `{label}` unexpectedly succeeded"
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "worker `{label}` expected `{expected_err}`, got: {stderr}"
+        );
+    }
+    assert!(
+        !cargo_log.exists(),
+        "failed worker verifications must never spawn cargo mutants"
+    );
+
+    // 3. Inert-only PR emits explicit Skip mode and is rejected if ever handed to a worker.
+    let skip_out = Command::new(xtask_bin)
+        .args([
+            "verify-mutants",
+            "--plan",
+            "--root",
+            repo_str,
+            "--diff-base",
+            base_oid,
+            "--pr-shards",
+            "2",
+            "--full-shards",
+            "6",
+        ])
+        .env("PATH", &fake_path)
+        .env("FAKE_GIT_HEAD", head_oid)
+        .env("FAKE_GIT_BASE", base_oid)
+        .env("FAKE_GIT_MERGE_BASE", merge_base_oid)
+        .env("FAKE_GIT_DIFF_LINES", "CHANGELOG.md\ndocs/rfcs/template.md")
+        .output()
+        .map_err(|e| format!("spawn skip plan: {e}"))?;
+    if !skip_out.status.success() {
+        return Err(format!(
+            "skip plan failed: {}",
+            String::from_utf8_lossy(&skip_out.stderr)
+        ));
+    }
+    let skip_json =
+        String::from_utf8(skip_out.stdout).map_err(|e| format!("non-utf8 skip plan: {e}"))?;
+    let skip_digest = extract_digest(&skip_json)?;
+    assert!(
+        skip_json.contains(r#""mode":"skip""#)
+            && skip_json.contains(r#""reason":"inert-files-only""#)
+            && skip_json.contains(r#""targets":[]"#)
+            && skip_json.contains(r#""shards":[]"#),
+        "unexpected skip plan JSON: {skip_json}"
+    );
+    let skip_file = tmp.join("skip-plan.json");
+    fs::write(&skip_file, &skip_json).map_err(|e| e.to_string())?;
+    let skip_worker = Command::new(xtask_bin)
+        .args([
+            "verify-mutants",
+            "--root",
+            repo_str,
+            "--plan-file",
+            skip_file.to_str().ok_or_else(|| "non-utf8".to_owned())?,
+            "--expected-plan-digest",
+            &skip_digest,
+            "--shard",
+            "0/1",
+        ])
+        .env("PATH", &fake_path)
+        .env("CARGO", &fake_cargo)
+        .env("FAKE_GIT_HEAD", head_oid)
+        .output()
+        .map_err(|e| format!("spawn skip worker: {e}"))?;
+    assert!(!skip_worker.status.success());
+    assert!(String::from_utf8_lossy(&skip_worker.stderr).contains("skip-plan-cannot-run-worker"));
+
+    // 4. Non-inert file change, dirty tree, and Git diff failure all fail closed to Full mode.
+    for (label, status, fail_cmd, diff_lines, expected_reason) in [
+        (
+            "non-inert-hygiene-rules",
+            "",
+            "",
+            "ci/hygiene-rules.toml",
+            "non-inert-path-changed",
+        ),
+        (
+            "dirty-tree-plan",
+            " M crates/sample/src/a.rs",
+            "",
+            "crates/sample/src/a.rs",
+            "dirty-working-tree",
+        ),
+        (
+            "diff-failure-plan",
+            "",
+            "diff",
+            "crates/sample/src/a.rs",
+            "diff-computation-failed",
+        ),
+    ] {
+        let out = Command::new(xtask_bin)
+            .args([
+                "verify-mutants",
+                "--plan",
+                "--root",
+                repo_str,
+                "--diff-base",
+                base_oid,
+                "--pr-shards",
+                "2",
+                "--full-shards",
+                "6",
+            ])
+            .env("PATH", &fake_path)
+            .env("FAKE_GIT_HEAD", head_oid)
+            .env("FAKE_GIT_BASE", base_oid)
+            .env("FAKE_GIT_MERGE_BASE", merge_base_oid)
+            .env("FAKE_GIT_STATUS", status)
+            .env("FAKE_GIT_FAIL", fail_cmd)
+            .env("FAKE_GIT_DIFF_LINES", diff_lines)
+            .output()
+            .map_err(|e| format!("spawn fallback plan ({label}): {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "fallback plan `{label}` failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let body = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
+        assert!(
+            body.contains(r#""mode":"full""#)
+                && body.contains(&format!(r#""reason":"{expected_reason}""#))
+                && body.contains(r#""0/6""#)
+                && body.contains(r#""5/6""#),
+            "fallback `{label}` expected full/{expected_reason}, got: {body}"
+        );
+    }
+
+    // 5. Conflicting and invalid verify-mutants flags fail closed.
+    for (argv, expected_err) in [
+        (
+            vec!["verify-mutants", "--plan", "--shard", "0/4"],
+            "conflicting-verify-mutants-flags",
+        ),
+        (
+            vec!["verify-mutants", "--pr-shards", "4"],
+            "shard-count-requires-plan",
+        ),
+        (
+            vec!["verify-mutants", "--diff-base", "origin/main"],
+            "diff-base-requires-plan",
+        ),
+        (
+            vec![
+                "verify-mutants",
+                "--plan-file",
+                plan_file_str,
+                "--shard",
+                "0/2",
+            ],
+            "plan-file-and-digest-must-pair",
+        ),
+        (
+            vec![
+                "verify-mutants",
+                "--plan-file",
+                plan_file_str,
+                "--expected-plan-digest",
+                &scoped_digest,
+            ],
+            "plan-file-requires-shard",
+        ),
+        (
+            vec!["verify-mutants", "--plan", "--diff-base", "-bad"],
+            "invalid-diff-base-argument",
+        ),
+    ] {
+        let res = xtask::run(argv);
+        assert!(res.is_err(), "expected `{expected_err}`");
+        if let Err(err) = res {
+            assert_eq!(err.reason(), expected_err);
         }
     }
     Ok(())

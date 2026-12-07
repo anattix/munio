@@ -9,9 +9,9 @@
 Quality assurance is enforced through executable Rust gates in `xtask` and `ci/gates.toml`:
 
 - **Task Decision Scope (`coverage.xtask_decisions`):** `xtask/src/cli.rs`,
-  `xtask/src/policy.rs`, `xtask/src/hygiene.rs`, and `xtask/src/evidence.rs` each require
-  `>= 95%` line coverage (`cargo-llvm-cov`) and `0` surviving viable non-equivalent mutants
-  (`cargo-mutants`).
+  `xtask/src/policy.rs`, `xtask/src/hygiene.rs`, `xtask/src/evidence.rs`, and
+  `xtask/src/mutants.rs` each require `>= 95%` line coverage (`cargo-llvm-cov`) and `0` surviving
+  viable non-equivalent mutants (`cargo-mutants`).
 - **Core Decision Scope (`coverage.core_decisions`):** All core domain, cryptographic primitive,
   canonicalization, planner, quorum, and trust-floor decision files (`munio-contracts`,
   `munio-crypto` including `sha256.rs`/`sha512.rs`/`sha3.rs`, and `munio-kernel`) require
@@ -37,6 +37,18 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   subsequent vertical slice. Added mandatory per-harness process-group isolation and Linux
   address-space memory ceiling enforcement in `xtask` so solver descendants cannot outlive timeout
   or exhaust runner memory.
+- **2026-12-07:** Added fail-closed target-file pull request mutation planning and digest-bound
+  shard worker verification in `xtask/src/mutants.rs` (`xtask verify-mutants --plan` /
+  `--plan-file` / `--expected-plan-digest`). The planner produces one canonical SHA-256-digested
+  plan bound to `HEAD`: pull requests that modify only declared non-`xtask` mutation target files
+  (plus explicitly allowlisted inert prose/editor paths) run full-file `cargo-mutants -f <target>`
+  sweeps over the changed target files without `--in-diff` (so inline `#[cfg(test)]` edits still
+  verify every production mutant in the changed target file); pull requests that modify only
+  explicitly allowlisted inert paths emit an explicit `skip` plan validated by the aggregator job;
+  and any dirty working tree, Git failure, empty diff, or non-inert file change fails closed to a
+  full-workspace sweep. Shard workers verify the plan digest, schema, `HEAD`, clean tree, shard
+  membership, and `ci/gates.toml` targets without local fallback. Pushes to `main` and nightly
+  scheduled CI runs unconditionally execute the full-workspace mutation sweep.
 
 ## Alternatives Considered
 

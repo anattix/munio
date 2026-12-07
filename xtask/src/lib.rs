@@ -1,7 +1,8 @@
 //! Executable governance, hygiene, evidence, and quality-gate runner for Munio.
 //!
 //! This crate root is thin dispatch glue (`ADR-0006`); all CLI parsing and validation decisions
-//! live in the mutation- and coverage-gated decision modules (`cli`, `policy`, `hygiene`, `evidence`).
+//! live in the mutation- and coverage-gated decision modules
+//! (`cli`, `policy`, `hygiene`, `evidence`, `mutants`).
 //!
 //! # Example
 //!
@@ -25,6 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) mod cli;
 pub(crate) mod evidence;
 pub(crate) mod hygiene;
+pub(crate) mod mutants;
 pub(crate) mod policy;
 pub(crate) mod quality;
 
@@ -245,9 +247,30 @@ where
             quality::run_verify_coverage(&root).map_err(XtaskError::new)
         }
         "verify-mutants" => {
-            let (root, shard) =
+            let parsed =
                 cli::parse_verify_mutants_args(rest, &default_root).map_err(XtaskError::new)?;
-            quality::run_verify_mutants_sharded(&root, shard).map_err(XtaskError::new)
+            if parsed.plan {
+                quality::run_plan_mutants(
+                    &parsed.root,
+                    parsed.diff_base,
+                    parsed.pr_shards,
+                    parsed.full_shards,
+                )
+                .map_err(XtaskError::new)
+            } else if let (Some(plan_file), Some(expected_digest), Some(shard)) =
+                (parsed.plan_file, parsed.expected_plan_digest, parsed.shard)
+            {
+                quality::run_verify_mutants_from_plan(
+                    &parsed.root,
+                    plan_file,
+                    expected_digest,
+                    shard,
+                )
+                .map_err(XtaskError::new)
+            } else {
+                quality::run_verify_mutants_direct(&parsed.root, parsed.shard)
+                    .map_err(XtaskError::new)
+            }
         }
         "verify-kani" => {
             let root = cli::parse_root_only_args(rest, &default_root).map_err(XtaskError::new)?;

@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::cli::validate_mutant_shard;
+use crate::cli::{resolve_input_path, validate_mutant_shard};
 use crate::evidence::{
     mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
     verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
+use crate::mutants::{
+    GitRunner, build_cargo_mutants_args, parse_and_verify_worker_plan, plan_mutations,
+    render_mutation_plan_json,
+};
 use crate::policy::run_policy_check;
 
 fn cargo_bin() -> String {
@@ -283,15 +287,39 @@ pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
     verify_llvm_cov_json(&gates_toml, &cov_json)
 }
 
-/// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`,
-/// optionally scoped to one deterministic round-robin shard (`K/N`).
-pub(crate) fn run_verify_mutants_sharded(
+fn run_step_capture_stdout_bytes(
     repo_root: &Path,
-    shard: Option<&str>,
-) -> Result<(), String> {
-    if let Some(s) = shard {
-        validate_mutant_shard(s)?;
+    program: &str,
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "command `{program} {}` failed with {}: {}",
+            args.join(" "),
+            output.status,
+            stderr.trim()
+        ));
     }
+    Ok(output.stdout)
+}
+
+struct SystemGitRunner<'a> {
+    repo_root: &'a Path,
+}
+
+impl GitRunner for SystemGitRunner<'_> {
+    fn run_git(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        run_step_capture_stdout_bytes(self.repo_root, "git", args)
+    }
+}
+
+fn load_declared_mutation_targets(repo_root: &Path) -> Result<Vec<String>, String> {
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
     let mutation_paths = mutation_target_paths(&gates_toml)?;
@@ -302,38 +330,78 @@ pub(crate) fn run_verify_mutants_sharded(
             ));
         }
     }
-    let cargo = cargo_bin();
+    Ok(mutation_paths)
+}
 
+fn execute_cargo_mutants(
+    repo_root: &Path,
+    shard: Option<&str>,
+    mutation_targets: &[String],
+) -> Result<(), String> {
+    let cargo = cargo_bin();
     let mutants_out = create_exclusive_temp_dir("munio-xtask-mutants")?;
     let mutants_out_str = mutants_out
         .to_str()
         .ok_or_else(|| "non-utf8 mutants output directory".to_owned())?;
-    let mut mutants_args: Vec<&str> = vec![
-        "mutants",
-        "--no-times",
-        "--timeout",
-        "60",
-        "-o",
-        mutants_out_str,
-    ];
-    if let Some(s) = shard {
-        mutants_args.push("--shard");
-        mutants_args.push(s);
-        mutants_args.push("--sharding");
-        mutants_args.push("round-robin");
-    }
-    for path in &mutation_paths {
-        mutants_args.push("-f");
-        mutants_args.push(path.as_str());
-    }
-    let mutants_res = run_step(repo_root, &cargo, &mutants_args);
+    let owned_args = build_cargo_mutants_args(mutants_out_str, shard, mutation_targets);
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let mutants_res = run_step(repo_root, &cargo, &arg_refs);
     let _ = fs::remove_dir_all(&mutants_out);
     mutants_res
 }
 
+/// Compute and print the deterministic digest-bound mutation execution plan JSON to stdout.
+pub(crate) fn run_plan_mutants(
+    repo_root: &Path,
+    diff_base: Option<&str>,
+    pr_shards: u32,
+    full_shards: u32,
+) -> Result<(), String> {
+    let mutation_paths = load_declared_mutation_targets(repo_root)?;
+    let git = SystemGitRunner { repo_root };
+    let plan = plan_mutations(&git, diff_base, &mutation_paths, pr_shards, full_shards)?;
+    println!("{}", render_mutation_plan_json(&plan));
+    Ok(())
+}
+
+/// Verify an immutable planner-produced mutation plan file against its expected SHA-256 digest
+/// and live Git state, then execute `cargo mutants` for the requested shard.
+pub(crate) fn run_verify_mutants_from_plan(
+    repo_root: &Path,
+    plan_file: &str,
+    expected_digest: &str,
+    shard: &str,
+) -> Result<(), String> {
+    let mutation_paths = load_declared_mutation_targets(repo_root)?;
+    let plan_path = resolve_input_path(repo_root, plan_file);
+    let plan_json = fs::read_to_string(&plan_path).map_err(|e| {
+        format!(
+            "failed to read mutation plan `{}`: {e}",
+            plan_path.display()
+        )
+    })?;
+    let git = SystemGitRunner { repo_root };
+    let plan =
+        parse_and_verify_worker_plan(&git, &plan_json, expected_digest, shard, &mutation_paths)?;
+    execute_cargo_mutants(repo_root, Some(shard), &plan.targets)
+}
+
+/// Run `cargo mutants` across all declared targets in `ci/gates.toml`, optionally scoped to one
+/// deterministic round-robin shard (`K/N`).
+pub(crate) fn run_verify_mutants_direct(
+    repo_root: &Path,
+    shard: Option<&str>,
+) -> Result<(), String> {
+    if let Some(s) = shard {
+        validate_mutant_shard(s)?;
+    }
+    let mutation_paths = load_declared_mutation_targets(repo_root)?;
+    execute_cargo_mutants(repo_root, shard, &mutation_paths)
+}
+
 /// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`.
 pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
-    run_verify_mutants_sharded(repo_root, None)
+    run_verify_mutants_direct(repo_root, None)
 }
 
 fn read_tightening_override(var: &str, ceiling: u64) -> Result<u64, String> {

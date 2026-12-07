@@ -6,12 +6,14 @@ on:
     types: [opened, synchronize, reopened]
   push:
     branches: ["main"]
+  schedule:
+    - cron: "17 3 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -100,13 +102,73 @@ jobs:
       - name: Enforce per-file coverage floors
         run: cargo xtask verify-coverage
 
+  mutation-plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      reason: ${{ steps.plan.outputs.reason }}
+      shards: ${{ steps.plan.outputs.shards }}
+      plan_digest: ${{ steps.plan.outputs.plan_digest }}
+      plan_json: ${{ steps.plan.outputs.plan_json }}
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compute digest-bound fail-closed mutation plan
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            plan_raw="$(cargo xtask verify-mutants --plan --diff-base "${PR_BASE_SHA}")"
+          else
+            plan_raw="$(cargo xtask verify-mutants --plan)"
+          fi
+          plan_compact="$(printf '%s' "${plan_raw}" | jq -ec '.')"
+          mode="$(printf '%s' "${plan_compact}" | jq -er '.mode')"
+          reason="$(printf '%s' "${plan_compact}" | jq -er '.reason')"
+          shards="$(printf '%s' "${plan_compact}" | jq -ec '.shards')"
+          plan_digest="$(printf '%s' "${plan_compact}" | jq -er '.plan_digest')"
+          target_count="$(printf '%s' "${plan_compact}" | jq -er '.targets | length')"
+          case "${mode}" in
+            full|scoped)
+              if [ "${shards}" = "[]" ] || [ "${target_count}" -le 0 ]; then
+                echo "invalid non-skip mutation plan: targets=${target_count} shards=${shards}" >&2
+                exit 1
+              fi
+              ;;
+            skip)
+              if [ "${EVENT_NAME}" != "pull_request" ] || [ "${reason}" != "inert-files-only" ] || [ "${shards}" != "[]" ] || [ "${target_count}" -ne 0 ]; then
+                echo "invalid skip mutation plan: event=${EVENT_NAME} reason=${reason} targets=${target_count} shards=${shards}" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "unexpected mutation mode: ${mode}" >&2
+              exit 1
+              ;;
+          esac
+          echo "mode=${mode}" >> "${GITHUB_OUTPUT}"
+          echo "reason=${reason}" >> "${GITHUB_OUTPUT}"
+          echo "shards=${shards}" >> "${GITHUB_OUTPUT}"
+          echo "plan_digest=${plan_digest}" >> "${GITHUB_OUTPUT}"
+          echo "plan_json=${plan_compact}" >> "${GITHUB_OUTPUT}"
+          echo "Mutation plan: mode=${mode} reason=${reason} targets=${target_count} shards=${shards} digest=${plan_digest}"
+
   mutation-shards:
+    needs: [mutation-plan]
+    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        shard: ["0/12", "1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12"]
+        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -118,21 +180,58 @@ jobs:
       - name: Enforce zero surviving mutants (shard ${{ matrix.shard }})
         env:
           CARGO_MUTANTS_JOBS: "4"
-        run: cargo xtask verify-mutants --shard "${{ matrix.shard }}"
+          MUTANT_SHARD: ${{ matrix.shard }}
+          PLAN_DIGEST: ${{ needs.mutation-plan.outputs.plan_digest }}
+          PLAN_JSON: ${{ needs.mutation-plan.outputs.plan_json }}
+        run: |
+          set -euo pipefail
+          plan_file="${RUNNER_TEMP}/mutation-plan.json"
+          printf '%s\n' "${PLAN_JSON}" > "${plan_file}"
+          cargo xtask verify-mutants \
+            --plan-file "${plan_file}" \
+            --expected-plan-digest "${PLAN_DIGEST}" \
+            --shard "${MUTANT_SHARD}"
 
   coverage-and-mutants:
     name: Coverage & Mutation Gates
     if: always()
-    needs: [coverage-check, mutation-shards]
+    needs: [coverage-check, mutation-plan, mutation-shards]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Verify coverage and all mutation shards succeeded
+      - name: Verify coverage and mutation execution contract
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COVERAGE_RESULT: ${{ needs.coverage-check.result }}
+          PLAN_RESULT: ${{ needs.mutation-plan.result }}
+          SHARDS_RESULT: ${{ needs.mutation-shards.result }}
+          PLAN_MODE: ${{ needs.mutation-plan.outputs.mode }}
+          PLAN_REASON: ${{ needs.mutation-plan.outputs.reason }}
+          PLAN_SHARDS: ${{ needs.mutation-plan.outputs.shards }}
         run: |
-          if [ "${{ needs.coverage-check.result }}" != "success" ] || [ "${{ needs.mutation-shards.result }}" != "success" ]; then
-            echo "Coverage (${{ needs.coverage-check.result }}) or mutation shards (${{ needs.mutation-shards.result }}) failed"
+          set -euo pipefail
+          if [ "${COVERAGE_RESULT}" != "success" ] || [ "${PLAN_RESULT}" != "success" ]; then
+            echo "Coverage (${COVERAGE_RESULT}) or mutation plan (${PLAN_RESULT}) failed" >&2
             exit 1
           fi
+          case "${PLAN_MODE}" in
+            full|scoped)
+              if [ "${SHARDS_RESULT}" != "success" ]; then
+                echo "Mutation shards (${SHARDS_RESULT}) failed for mode=${PLAN_MODE}" >&2
+                exit 1
+              fi
+              ;;
+            skip)
+              if [ "${EVENT_NAME}" != "pull_request" ] || [ "${PLAN_REASON}" != "inert-files-only" ] || [ "${PLAN_SHARDS}" != "[]" ] || [ "${SHARDS_RESULT}" != "skipped" ]; then
+                echo "Invalid mutation skip state: event=${EVENT_NAME} reason=${PLAN_REASON} shards=${PLAN_SHARDS} result=${SHARDS_RESULT}" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unexpected mutation plan mode: ${PLAN_MODE}" >&2
+              exit 1
+              ;;
+          esac
 
   kani-proofs:
     name: Bounded Kani Formal Verification
