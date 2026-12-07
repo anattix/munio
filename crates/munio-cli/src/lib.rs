@@ -25,7 +25,7 @@ use munio_support_profiles::register::{
     IntegrationContext, MdmPrerequisiteState, OperatingMode, TargetDescriptor, TargetError,
 };
 use munio_support_profiles::resolver::{
-    ResolutionOutcome, resolve_capability, resolve_capability_for_target,
+    ResolutionOutcome, resolve_capability_for_target_with_profile, resolve_capability_with_profile,
 };
 
 /// Maximum plan input size accepted from a file or stdin (16 MiB).
@@ -700,6 +700,10 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
             continue;
         }
         if !end_of_options && arg == "--ocsf" {
+            if include_ocsf {
+                let _ = writeln!(io.stderr, "error: duplicate --ocsf option");
+                return MunioExitCode::UsageError;
+            }
             include_ocsf = true;
             continue;
         }
@@ -823,6 +827,16 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
             ),
         );
         ocsf_obj.insert(
+            "projected_and_preserved_fields".to_owned(),
+            JsonValue::Array(
+                proj.manifest
+                    .projected_and_preserved_fields
+                    .into_iter()
+                    .map(|s| JsonValue::String(s.to_owned()))
+                    .collect(),
+            ),
+        );
+        ocsf_obj.insert(
             "unmapped_preserved_fields".to_owned(),
             JsonValue::Array(
                 proj.manifest
@@ -839,6 +853,16 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
                     .unprojected_native_fields
                     .into_iter()
                     .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        ocsf_obj.insert(
+            "truncated_unmapped_fields".to_owned(),
+            JsonValue::Array(
+                proj.manifest
+                    .truncated_unmapped_fields
+                    .into_iter()
+                    .map(|s| JsonValue::String(s.to_owned()))
                     .collect(),
             ),
         );
@@ -865,11 +889,41 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
 
     let mut idx = 0usize;
     while idx < args.len() {
-        let flag = args[idx].as_str();
-        let Some(val) = args.get(idx + 1).map(String::as_str) else {
-            let safe = format_escaped_bounded(flag, 64);
-            let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
+        let raw_arg = args[idx].as_str();
+        let (flag, inline_val) = match raw_arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw_arg, None),
+        };
+        let is_known_flag = matches!(
+            flag,
+            "--capability"
+                | "--mode"
+                | "--profile"
+                | "--os-family"
+                | "--release"
+                | "--edition"
+                | "--arch"
+                | "--mdm-state"
+        );
+        if !is_known_flag {
+            let safe = format_escaped_bounded(raw_arg, 64);
+            let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
             return MunioExitCode::UsageError;
+        }
+        let (val, step) = if let Some(v) = inline_val {
+            (v, 1usize)
+        } else {
+            let Some(v) = args.get(idx + 1).map(String::as_str) else {
+                let safe = format_escaped_bounded(flag, 64);
+                let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
+                return MunioExitCode::UsageError;
+            };
+            if v.starts_with("--") {
+                let safe = format_escaped_bounded(flag, 64);
+                let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
+                return MunioExitCode::UsageError;
+            }
+            (v, 2usize)
         };
         match flag {
             "--capability" => {
@@ -945,13 +999,9 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
                     }
                 }
             }
-            other => {
-                let safe = format_escaped_bounded(other, 64);
-                let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
-                return MunioExitCode::UsageError;
-            }
+            _ => unreachable!("is_known_flag validated all arms"),
         }
-        idx += 2;
+        idx += step;
     }
 
     let (Some(cap_id), Some(op_mode)) = (capability, mode) else {
@@ -976,7 +1026,7 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
         mdm: mdm_state.unwrap_or(MdmPrerequisiteState::Unknown),
     };
     let res = if let Some(prof_id) = profile {
-        resolve_capability(cap_id, op_mode, prof_id, ctx)
+        resolve_capability_with_profile(cap_id, op_mode, prof_id, ctx)
     } else if let (Some(f), Some(r), Some(e), Some(a)) = (os_family, release, edition, arch) {
         let target = TargetDescriptor {
             os_family: f.to_owned(),
@@ -984,7 +1034,7 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
             edition: e.to_owned(),
             arch: a.to_owned(),
         };
-        resolve_capability_for_target(cap_id, op_mode, &target, ctx)
+        resolve_capability_for_target_with_profile(cap_id, op_mode, &target, ctx)
     } else {
         let _ = writeln!(
             io.stderr,
@@ -994,7 +1044,7 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
     };
 
     match res {
-        Ok(outcome) => {
+        Ok((resolved_profile, outcome)) => {
             let mut obj = match outcome.to_json() {
                 JsonValue::Object(map) => map,
                 _ => BTreeMap::new(),
@@ -1007,9 +1057,10 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
                 "mode".to_owned(),
                 JsonValue::String(op_mode.as_str().to_owned()),
             );
-            if let Some(prof_id) = profile {
-                obj.insert("profile".to_owned(), JsonValue::String(prof_id.to_owned()));
-            }
+            obj.insert(
+                "profile".to_owned(),
+                JsonValue::String(resolved_profile.as_str().to_owned()),
+            );
             let write_code = write_json_line(io, &JsonValue::Object(obj));
             if write_code != MunioExitCode::Ok {
                 return write_code;

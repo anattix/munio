@@ -104,13 +104,24 @@ pub fn resolve_triple(
     }
 
     // 2. OS-cell check for the named support profile.
+    // A capability is OS-independent only when EVERY OS column is `NotApplicable`.
+    // Otherwise an OS-specific `NotApplicable` cell means this profile's OS column is excluded.
+    let os_independent = capability
+        .os_cells
+        .iter()
+        .all(|c| *c == CellState::NotApplicable);
     let os_cell = capability.os_cells[info.os_cell as usize];
     if os_cell == CellState::NotSupported {
         return Ok(ResolutionOutcome::NotSupported { limit_id: None });
     }
+    if !os_independent && os_cell == CellState::NotApplicable {
+        return Ok(ResolutionOutcome::NotSupported {
+            limit_id: Some("LIM-OS-NOT-APPLICABLE"),
+        });
+    }
 
     // 3. Profile host-role exclusions for OS-scoped capabilities.
-    if os_cell != CellState::NotApplicable {
+    if !os_independent {
         if mode == OperatingMode::SelfMode && !info.supports_self_host {
             return Ok(ResolutionOutcome::NotSupported {
                 limit_id: info.profile_limit_id.or(Some("LIM-SP-NO-SELF-HOST")),
@@ -123,11 +134,8 @@ pub fn resolve_triple(
         }
     }
 
-    // 4. AF-25 INT-007 MDM prerequisite check in `self` mode on `SP-MAC-ARM64`.
-    if capability.requires_mdm
-        && mode == OperatingMode::SelfMode
-        && profile == SupportProfileId::SpMacArm64
-    {
+    // 4. AF-25 INT-007 MDM prerequisite check in `self` mode for every applicable profile.
+    if capability.requires_mdm && mode == OperatingMode::SelfMode {
         match ctx.mdm {
             MdmPrerequisiteState::Available => {}
             MdmPrerequisiteState::Unknown => {
@@ -165,9 +173,7 @@ pub fn resolve_triple(
     }
 
     // 6. Profile-wide limit (e.g. SP-MAC-X64 unclaimed runtime support or agent-only profile).
-    if os_cell != CellState::NotApplicable
-        && let Some(profile_limit) = info.profile_limit_id
-    {
+    if !os_independent && let Some(profile_limit) = info.profile_limit_id {
         return Ok(ResolutionOutcome::Partial {
             limit_id: profile_limit,
         });
@@ -199,13 +205,40 @@ const fn os_partial_limit(profile: SupportProfileId) -> &'static str {
     }
 }
 
-/// Resolve a `(capability_id, mode, profile_id)` triple by wire identifiers.
-///
-/// An unrecognized `profile_id` yields `Ok(ResolutionOutcome::UnknownTarget { code: "unknown-profile" })`.
+/// Resolve a `(capability_id, mode, profile_id)` triple by wire identifiers, returning both the
+/// validated canonical [`SupportProfileId`] and the [`ResolutionOutcome`].
 ///
 /// # Errors
 ///
-/// Returns [`TargetError::UnknownCapability`] if `capability_id` is not registered, or
+/// Returns [`TargetError::UnknownCapability`] if `capability_id` is not registered,
+/// [`TargetError::UnknownProfile`] if `profile_id` is not a recognized support profile, or
+/// [`TargetError::MissingIntegrationPrerequisite`] if a required integration prerequisite fails.
+pub fn resolve_capability_with_profile(
+    capability_id: &str,
+    mode: OperatingMode,
+    profile_id: &str,
+    ctx: IntegrationContext,
+) -> Result<(SupportProfileId, ResolutionOutcome), TargetError> {
+    let Some(cap) = find_capability(capability_id) else {
+        return Err(TargetError::UnknownCapability {
+            capability: capability_id.to_string(),
+        });
+    };
+    let Some(profile) = SupportProfileId::parse(profile_id) else {
+        return Err(TargetError::UnknownProfile {
+            profile: profile_id.to_string(),
+        });
+    };
+    let outcome = resolve_triple(cap, mode, profile, ctx)?;
+    Ok((profile, outcome))
+}
+
+/// Resolve a `(capability_id, mode, profile_id)` triple by wire identifiers.
+///
+/// # Errors
+///
+/// Returns [`TargetError::UnknownCapability`] if `capability_id` is not registered,
+/// [`TargetError::UnknownProfile`] if `profile_id` is not a recognized support profile, or
 /// [`TargetError::MissingIntegrationPrerequisite`] if a required integration prerequisite fails.
 pub fn resolve_capability(
     capability_id: &str,
@@ -213,24 +246,38 @@ pub fn resolve_capability(
     profile_id: &str,
     ctx: IntegrationContext,
 ) -> Result<ResolutionOutcome, TargetError> {
+    resolve_capability_with_profile(capability_id, mode, profile_id, ctx)
+        .map(|(_, outcome)| outcome)
+}
+
+/// Discover the support profile for a raw [`TargetDescriptor`] and resolve `capability_id`,
+/// returning both the discovered canonical [`SupportProfileId`] and the [`ResolutionOutcome`].
+///
+/// # Errors
+///
+/// Returns typed [`TargetError`] for unknown capability, unknown OS family/release/edition/architecture,
+/// or missing integration prerequisite.
+pub fn resolve_capability_for_target_with_profile(
+    capability_id: &str,
+    mode: OperatingMode,
+    target: &TargetDescriptor,
+    ctx: IntegrationContext,
+) -> Result<(SupportProfileId, ResolutionOutcome), TargetError> {
     let Some(cap) = find_capability(capability_id) else {
         return Err(TargetError::UnknownCapability {
             capability: capability_id.to_string(),
         });
     };
-    let Some(profile) = SupportProfileId::parse(profile_id) else {
-        return Ok(ResolutionOutcome::UnknownTarget {
-            code: "unknown-profile",
-        });
-    };
-    resolve_triple(cap, mode, profile, ctx)
+    let profile = discover_profile(target)?;
+    let outcome = resolve_triple(cap, mode, profile, ctx)?;
+    Ok((profile, outcome))
 }
 
 /// Discover the support profile for a raw [`TargetDescriptor`] and resolve `capability_id`.
 ///
 /// # Errors
 ///
-/// Returns typed [`TargetError`] for unknown capability, unknown OS release/edition/architecture,
+/// Returns typed [`TargetError`] for unknown capability, unknown OS family/release/edition/architecture,
 /// or missing integration prerequisite.
 pub fn resolve_capability_for_target(
     capability_id: &str,
@@ -238,13 +285,8 @@ pub fn resolve_capability_for_target(
     target: &TargetDescriptor,
     ctx: IntegrationContext,
 ) -> Result<ResolutionOutcome, TargetError> {
-    let Some(cap) = find_capability(capability_id) else {
-        return Err(TargetError::UnknownCapability {
-            capability: capability_id.to_string(),
-        });
-    };
-    let profile = discover_profile(target)?;
-    resolve_triple(cap, mode, profile, ctx)
+    resolve_capability_for_target_with_profile(capability_id, mode, target, ctx)
+        .map(|(_, outcome)| outcome)
 }
 
 #[cfg(test)]
@@ -268,9 +310,22 @@ mod tests {
         let mut not_supported = 0usize;
 
         for cap in CAPABILITIES {
+            let os_independent = cap.os_cells.iter().all(|c| *c == CellState::NotApplicable);
             for mode in OperatingMode::ALL {
                 for profile in SupportProfileId::ALL {
+                    let info = profile.info();
+                    let os_cell = cap.os_cells[info.os_cell as usize];
                     let outcome = resolve_triple(cap, mode, profile, ctx)?;
+                    if !os_independent && os_cell == CellState::NotApplicable {
+                        assert!(
+                            matches!(outcome, ResolutionOutcome::NotSupported { .. }),
+                            "OS-scoped capability {} with NotApplicable cell on {} ({}) must resolve to NotSupported, got {:?}",
+                            cap.id,
+                            profile.as_str(),
+                            mode.as_str(),
+                            outcome
+                        );
+                    }
                     match outcome {
                         ResolutionOutcome::Supported => supported += 1,
                         ResolutionOutcome::Partial { limit_id } => {
@@ -386,10 +441,10 @@ mod tests {
                 OperatingMode::SelfMode,
                 "SP-IOS-ARM64",
                 IntegrationContext::default()
-            )?,
-            ResolutionOutcome::UnknownTarget {
-                code: "unknown-profile",
-            }
+            ),
+            Err(TargetError::UnknownProfile {
+                profile: "SP-IOS-ARM64".to_string(),
+            })
         );
         assert_eq!(
             resolve_capability(
@@ -545,7 +600,91 @@ mod tests {
             ResolutionOutcome::Supported
         );
 
-        // INT-007 MDM prerequisite error applies only in SelfMode on SpMacArm64.
+        // OS-scoped capabilities with NotApplicable OS cell resolve to NotSupported (never Supported).
+        for prof in [
+            SupportProfileId::SpPreUefi,
+            SupportProfileId::SpK8s,
+            SupportProfileId::SpLnxPkgX64,
+        ] {
+            assert_eq!(
+                resolve_capability(
+                    "INT-007",
+                    OperatingMode::SelfMode,
+                    prof.as_str(),
+                    IntegrationContext {
+                        mdm: MdmPrerequisiteState::Available,
+                    }
+                )?,
+                ResolutionOutcome::NotSupported {
+                    limit_id: Some("LIM-OS-NOT-APPLICABLE"),
+                }
+            );
+            assert_eq!(
+                resolve_capability(
+                    "PAT-005",
+                    OperatingMode::Server,
+                    prof.as_str(),
+                    IntegrationContext::default()
+                )?,
+                ResolutionOutcome::NotSupported {
+                    limit_id: Some("LIM-OS-NOT-APPLICABLE"),
+                }
+            );
+        }
+        // PAT-005 is macOS-only: Windows 32-bit agent profile is NotApplicable -> NotSupported.
+        assert_eq!(
+            resolve_capability(
+                "PAT-005",
+                OperatingMode::Server,
+                SupportProfileId::SpWinAgentI686.as_str(),
+                IntegrationContext::default()
+            )?,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-OS-NOT-APPLICABLE"),
+            }
+        );
+        assert_eq!(
+            resolve_capability(
+                "PAT-005",
+                OperatingMode::SelfMode,
+                SupportProfileId::SpWinAgentI686.as_str(),
+                IntegrationContext {
+                    mdm: MdmPrerequisiteState::Available,
+                }
+            )?,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-OS-NOT-APPLICABLE"),
+            }
+        );
+        // INT-007 applies to Windows clients, so SP-WIN-AGENT-I686 hits its agent-only profile limit.
+        assert_eq!(
+            resolve_capability(
+                "INT-007",
+                OperatingMode::Server,
+                SupportProfileId::SpWinAgentI686.as_str(),
+                IntegrationContext::default()
+            )?,
+            ResolutionOutcome::Partial {
+                limit_id: "LIM-SP-AGENT-ONLY",
+            }
+        );
+        assert_eq!(
+            resolve_capability(
+                "INT-007",
+                OperatingMode::SelfMode,
+                SupportProfileId::SpWinAgentI686.as_str(),
+                IntegrationContext {
+                    mdm: MdmPrerequisiteState::Available,
+                }
+            )?,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-SP-AGENT-ONLY"),
+            }
+        );
+
+        // INT-007 MDM prerequisite error applies in SelfMode across all applicable self-hostable profiles,
+        // NOT only SpMacArm64; non-self-hostable profiles (SP-VDI-MS) and non-applicable OSes (Linux)
+        // resolve to NotSupported before the MDM prerequisite check.
         let unenrolled = IntegrationContext {
             mdm: MdmPrerequisiteState::TargetUnenrolled,
         };
@@ -558,14 +697,73 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(
+        for applicable_self_prof in [
+            SupportProfileId::SpMacArm64,
+            SupportProfileId::SpWinClX64,
+            SupportProfileId::SpWinClArm64,
+            SupportProfileId::SpWinSvX64,
+        ] {
+            assert_eq!(
+                resolve_capability(
+                    "INT-007",
+                    OperatingMode::SelfMode,
+                    applicable_self_prof.as_str(),
+                    IntegrationContext::default(),
+                ),
+                Err(TargetError::MissingIntegrationPrerequisite {
+                    integration: "INT-007",
+                    code: "mdm-prerequisite-unknown",
+                }),
+                "profile {} must fail closed on unknown MDM state",
+                applicable_self_prof.as_str()
+            );
+            assert_eq!(
+                resolve_capability(
+                    "INT-007",
+                    OperatingMode::SelfMode,
+                    applicable_self_prof.as_str(),
+                    unenrolled,
+                ),
+                Err(TargetError::MissingIntegrationPrerequisite {
+                    integration: "INT-007",
+                    code: "mdm-enrolment-missing",
+                }),
+                "profile {} must fail closed on unenrolled MDM state",
+                applicable_self_prof.as_str()
+            );
+        }
+        assert_eq!(
+            resolve_capability(
+                "INT-007",
+                OperatingMode::SelfMode,
+                SupportProfileId::SpMacX64.as_str(),
+                unenrolled,
+            )?,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-SP-MAC-X64-UNCLAIMED"),
+            }
+        );
+        assert_eq!(
+            resolve_capability(
+                "INT-007",
+                OperatingMode::SelfMode,
+                SupportProfileId::SpVdiMs.as_str(),
+                unenrolled,
+            )?,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-SP-NO-SELF-HOST"),
+            }
+        );
+        assert_eq!(
             resolve_capability(
                 "INT-007",
                 OperatingMode::SelfMode,
                 SupportProfileId::SpLnxPkgX64.as_str(),
-                unenrolled
-            )
-            .is_ok()
+                unenrolled,
+            )?,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-OS-NOT-APPLICABLE"),
+            }
         );
         Ok(())
     }

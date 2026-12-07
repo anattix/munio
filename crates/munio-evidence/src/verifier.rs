@@ -1,7 +1,7 @@
 //! Evidence 0.2 five-profile schema validator, authenticated signature verifier,
 //! exact `schema_version` dispatcher, and lossless legacy 0.1 adapter.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -18,6 +18,14 @@ use crate::{EVIDENCE_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION};
 
 /// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
 pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio.evidence.legacy01.record_id.v1\0";
+
+/// Domain-separation prefix for outer cryptographic signing payloads of Evidence 0.2 records.
+///
+/// The v0.2 outer signing payload is `DOMAIN_EVIDENCE_OUTER_SIGNING_V1` concatenated with the
+/// canonical MCJ-1 JSON of the record where `"signature"` is replaced by
+/// `{"algorithm": <signature.algorithm>, "signer": <signature.signer>}`, binding both signer
+/// identity and declared algorithm under the signature while excluding `digest` and `value`.
+pub const DOMAIN_EVIDENCE_OUTER_SIGNING_V1: &[u8] = b"munio:evidence:mcj1:outer:v1\0";
 
 /// Maximum byte length for bounded identifier, provenance, version, and digest tokens.
 const MAX_TOKEN_BYTES: usize = 256;
@@ -255,13 +263,27 @@ pub struct SignatureEnvelope {
 }
 
 /// Cryptographic signature verification seam injected by callers that hold trust roots.
+///
+/// # Security requirements for implementations
+///
+/// - Implementations **must** pin the set of allowed algorithms per `signature.signer` identity
+///   rather than trusting `signature.algorithm` unconditionally.
+/// - Implementations **must** enforce domain separation on `context` (never treating an
+///   [`SignatureContext::EmbeddedLegacyOriginal`] verification as interchangeable with
+///   [`SignatureContext::OuterRecord`]).
+/// - For `0.2` outer records ([`DispatchBranch::Current02`]), `signing_payload` is prefixed with
+///   [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`] and binds `signature.signer` and `signature.algorithm`
+///   inside the canonical MCJ-1 object. For legacy `0.1` records ([`DispatchBranch::Legacy01`] and
+///   [`SignatureContext::EmbeddedLegacyOriginal`]), `signing_payload` is the untagged canonical
+///   MCJ-1 JSON with `"signature"` removed for historical `0.1` wire compatibility.
 pub trait EvidenceSignatureVerifier {
     /// Verify `signature` over the canonical `signing_payload` bytes in `context`.
     ///
     /// # Errors
     ///
     /// Implementations must return an error whenever the signature is missing, untrusted,
-    /// malformed, or does not authenticate `signing_payload`.
+    /// malformed, uses an algorithm not pinned for `signature.signer`, or does not authenticate
+    /// `signing_payload`.
     fn verify_signature(
         &self,
         context: SignatureContext,
@@ -319,6 +341,7 @@ pub struct LegacyImportContext {
 ///     tenant_id: String::from("tenant"),
 ///     origin: AuthorityOrigin::Native,
 ///     signature_verification: SignatureVerificationState::Authenticated,
+///     original_signature_status: None,
 ///     record: JsonValue::Null,
 ///     unmapped_legacy_fields: Vec::new(),
 ///     ocsf_class_uid: None,
@@ -352,6 +375,8 @@ pub struct SchemaValidatedEvidence {
     origin: AuthorityOrigin,
     /// Explicit cryptographic signature verification state.
     signature_verification: SignatureVerificationState,
+    /// Verified/unverifiable status of an embedded legacy 0.1 original signature when authenticated.
+    original_signature_status: Option<OriginalSignatureCheck>,
     /// Parsed JSON record preserving all unknown optional fields at every depth.
     record: JsonValue,
     /// Top-level field names outside the 0.1 contract (populated for 0.1 records).
@@ -409,6 +434,12 @@ impl SchemaValidatedEvidence {
         self.signature_verification
     }
 
+    /// Outcome of embedded legacy 0.1 original signature verification when authenticated.
+    #[must_use]
+    pub const fn original_signature_status(&self) -> Option<OriginalSignatureCheck> {
+        self.original_signature_status
+    }
+
     /// Immutable reference to the parsed JSON record preserving unknown optional fields.
     #[must_use]
     pub const fn record(&self) -> &JsonValue {
@@ -448,6 +479,7 @@ impl SchemaValidatedEvidence {
             tenant_id: "tenant-1".to_string(),
             origin: AuthorityOrigin::Native,
             signature_verification: SignatureVerificationState::UnverifiedSchemaOnly,
+            original_signature_status: None,
             record,
             unmapped_legacy_fields: Vec::new(),
             ocsf_class_uid,
@@ -790,13 +822,15 @@ pub fn validate_evidence_schema_bytes(
 
 /// Schema-validate AND cryptographically authenticate raw evidence JSON bytes.
 ///
-/// Verifies the outer signature over canonical MCJ-1 JSON (excluding `"signature"`). When an
-/// imported 0.2 record carries `legacy_source` and claims
-/// `import_provenance.original_signature_check == "verified"`, this function also decodes the
-/// embedded legacy 0.1 record and requires `verifier` to authenticate `original_signature` over
-/// the decoded original canonical payload (failing closed with
-/// [`EvidenceError::OriginalSignatureFailed`] if verification fails). An `"unverifiable"` claim is
-/// preserved explicitly and never promoted to verified.
+/// For `0.2` records, verifies the outer signature over the domain-separated payload
+/// ([`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`] + canonical MCJ-1 JSON binding `signature.signer` and
+/// `signature.algorithm`). For legacy `0.1` records, verifies the outer signature over untagged
+/// canonical MCJ-1 JSON (excluding `"signature"`). When an imported `0.2` record carries
+/// `legacy_source` and claims `import_provenance.original_signature_check == "verified"`, this
+/// function also decodes the embedded legacy `0.1` record and requires `verifier` to authenticate
+/// `original_signature` over the decoded original canonical payload (failing closed with
+/// [`EvidenceError::SignatureVerificationFailed`] if verification fails). An `"unverifiable"`
+/// claim is preserved explicitly and never promoted to verified.
 ///
 /// # Errors
 ///
@@ -820,13 +854,12 @@ pub fn verify_evidence_authenticated(
         "signature.digest",
         "signature.value",
     )?;
-    let outer_payload = canonical_signing_payload(obj)?;
+    let outer_payload = match validated.branch {
+        DispatchBranch::Current02 => canonical_v02_outer_signing_payload(obj, &outer_sig)?,
+        DispatchBranch::Legacy01 => canonical_legacy_signing_payload(obj)?,
+    };
     verifier
-        .verify_signature(
-            SignatureContext::OuterRecord,
-            outer_payload.as_bytes(),
-            &outer_sig,
-        )
+        .verify_signature(SignatureContext::OuterRecord, &outer_payload, &outer_sig)
         .map_err(|_| EvidenceError::SignatureVerificationFailed {
             context: SignatureContext::OuterRecord,
         })?;
@@ -872,11 +905,11 @@ pub fn verify_evidence_authenticated(
                     "legacy_source.original_signature.digest",
                     "legacy_source.original_signature.value",
                 )?;
-                let orig_payload = canonical_signing_payload(orig_obj)?;
+                let orig_payload = canonical_legacy_signing_payload(orig_obj)?;
                 verifier
                     .verify_signature(
                         SignatureContext::EmbeddedLegacyOriginal,
-                        orig_payload.as_bytes(),
+                        &orig_payload,
                         &orig_sig,
                     )
                     .map_err(|_| EvidenceError::SignatureVerificationFailed {
@@ -892,18 +925,32 @@ pub fn verify_evidence_authenticated(
     }
 
     validated.signature_verification = SignatureVerificationState::Authenticated;
+    validated.original_signature_status = original_signature_status;
     Ok(AuthenticatedEvidence {
         evidence: validated,
         original_signature_status,
     })
 }
 
-/// Reject imported evidence or `legacy_source` payloads presented at an execution boundary (EC-07).
+/// Fail-closed negative exclusion guard at an execution boundary (EC-07).
+///
+/// Rejects any payload that is not a valid `0.2` JSON object carrying explicit
+/// `authority.origin == "native"` without `legacy_source`. Direct legacy `0.1` records (absent
+/// `schema_version` matching the legacy 0.1 key set), imported `0.2` records, `legacy_source`
+/// payloads, unsupported schema versions, and malformed or missing `authority.origin` objects are
+/// all rejected.
+///
+/// Returning `Ok(())` is solely a negative exclusion guard proving the payload is not imported or
+/// legacy evidence. It is **not** a positive grant of execution authority; callers must still
+/// cryptographically authenticate signatures and authorize execution separately.
 ///
 /// # Errors
 ///
-/// Returns [`EvidenceError::ImportedExecutionAuthorityForbidden`] when the payload carries
-/// `authority.origin == "imported"` or a `legacy_source` field.
+/// Returns [`EvidenceError::ImportedExecutionAuthorityForbidden`] for imported `0.2` evidence,
+/// `legacy_source`-bearing payloads, or direct legacy `0.1` records; returns
+/// [`EvidenceError::UnsupportedVersion`], [`EvidenceError::SchemaViolation`],
+/// [`EvidenceError::InvalidUtf8`], [`EvidenceError::InvalidJson`], or
+/// [`EvidenceError::NotAnObject`] for malformed or non-`0.2` payloads.
 pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), EvidenceError> {
     let text = core::str::from_utf8(raw).map_err(|_| EvidenceError::InvalidUtf8)?;
     let value = mcj1::parse(text).map_err(EvidenceError::InvalidJson)?;
@@ -913,13 +960,30 @@ pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), Eviden
     if obj.contains_key("legacy_source") {
         return Err(EvidenceError::ImportedExecutionAuthorityForbidden);
     }
-    if let Some(JsonValue::Object(auth)) = obj.get("authority")
-        && let Some(JsonValue::String(origin)) = auth.get("origin")
-        && origin == "imported"
-    {
-        return Err(EvidenceError::ImportedExecutionAuthorityForbidden);
+    match obj.get("schema_version") {
+        Some(JsonValue::String(ver)) if ver == EVIDENCE_SCHEMA_VERSION => {}
+        Some(JsonValue::String(other)) => {
+            return Err(EvidenceError::UnsupportedVersion {
+                found: Some(other.clone()),
+            });
+        }
+        Some(_) => {
+            return Err(EvidenceError::UnsupportedVersion { found: None });
+        }
+        None => {
+            admit_legacy_01_object(obj)?;
+            return Err(EvidenceError::ImportedExecutionAuthorityForbidden);
+        }
     }
-    Ok(())
+    let auth = require_obj(obj, "authority")?;
+    match require_str(auth, "authority.origin", "origin")? {
+        "native" => Ok(()),
+        "imported" => Err(EvidenceError::ImportedExecutionAuthorityForbidden),
+        _ => Err(EvidenceError::SchemaViolation {
+            field: "authority.origin",
+            detail: "must be \"native\" or \"imported\"",
+        }),
+    }
 }
 
 /// Losslessly adapt verified legacy 0.1 compliance record bytes into a 0.2 `compliance-assessment` record.
@@ -1132,12 +1196,39 @@ fn admit_legacy_01_object(obj: &BTreeMap<String, JsonValue>) -> Result<(), Evide
     Ok(())
 }
 
-fn canonical_signing_payload(obj: &BTreeMap<String, JsonValue>) -> Result<String, EvidenceError> {
+fn canonical_legacy_signing_payload(
+    obj: &BTreeMap<String, JsonValue>,
+) -> Result<Vec<u8>, EvidenceError> {
     let mut unsigned = obj.clone();
     unsigned.remove("signature");
     JsonValue::Object(unsigned)
         .to_canonical_string()
+        .map(String::into_bytes)
         .map_err(EvidenceError::InvalidJson)
+}
+
+fn canonical_v02_outer_signing_payload(
+    obj: &BTreeMap<String, JsonValue>,
+    outer_sig: &SignatureEnvelope,
+) -> Result<Vec<u8>, EvidenceError> {
+    let mut bound = obj.clone();
+    let mut sig_binding = BTreeMap::new();
+    sig_binding.insert(
+        "algorithm".to_string(),
+        JsonValue::String(outer_sig.algorithm.clone()),
+    );
+    sig_binding.insert(
+        "signer".to_string(),
+        JsonValue::String(outer_sig.signer.clone()),
+    );
+    bound.insert("signature".to_string(), JsonValue::Object(sig_binding));
+    let canonical = JsonValue::Object(bound)
+        .to_canonical_string()
+        .map_err(EvidenceError::InvalidJson)?;
+    let mut payload = Vec::with_capacity(DOMAIN_EVIDENCE_OUTER_SIGNING_V1.len() + canonical.len());
+    payload.extend_from_slice(DOMAIN_EVIDENCE_OUTER_SIGNING_V1);
+    payload.extend_from_slice(canonical.as_bytes());
+    Ok(payload)
 }
 
 fn extract_signature_envelope(
@@ -1598,6 +1689,7 @@ fn verify_legacy_01(
         tenant_id: tenant_id.to_string(),
         origin: AuthorityOrigin::Imported,
         signature_verification: SignatureVerificationState::UnverifiedSchemaOnly,
+        original_signature_status: None,
         record: full_value.clone(),
         unmapped_legacy_fields,
         ocsf_class_uid,
@@ -1838,6 +1930,7 @@ fn verify_v02(
         tenant_id: tenant_id.to_string(),
         origin,
         signature_verification: SignatureVerificationState::UnverifiedSchemaOnly,
+        original_signature_status: None,
         record: full_value.clone(),
         unmapped_legacy_fields,
         ocsf_class_uid,
@@ -1979,18 +2072,22 @@ fn verify_legacy_source(
     if let Some(JsonValue::Array(orig_aliases)) = orig_asset.get("aliases")
         && let Some(JsonValue::Array(promoted_aliases)) = subject.get("aliases")
     {
+        let mut orig_set = BTreeSet::new();
         for orig_alias in orig_aliases {
-            if let JsonValue::Object(oa) = orig_alias {
-                let ons = oa.get("namespace");
-                let oval = oa.get("value");
-                for pa_val in promoted_aliases {
-                    if let JsonValue::Object(pa) = pa_val
-                        && pa.get("namespace") == ons
-                        && pa.get("value") == oval
-                    {
-                        return Err(EvidenceError::LegacyAliasPromoted);
-                    }
-                }
+            if let JsonValue::Object(oa) = orig_alias
+                && let (Some(JsonValue::String(ns)), Some(JsonValue::String(val))) =
+                    (oa.get("namespace"), oa.get("value"))
+            {
+                orig_set.insert((ns.as_str(), val.as_str()));
+            }
+        }
+        for pa_val in promoted_aliases {
+            if let JsonValue::Object(pa) = pa_val
+                && let (Some(JsonValue::String(ns)), Some(JsonValue::String(val))) =
+                    (pa.get("namespace"), pa.get("value"))
+                && orig_set.contains(&(ns.as_str(), val.as_str()))
+            {
+                return Err(EvidenceError::LegacyAliasPromoted);
             }
         }
     }

@@ -15,7 +15,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use munio_contracts::mcj1::JsonValue;
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_DEPTH};
 
 use crate::OCSF_SCHEMA_VERSION;
 use crate::verifier::{
@@ -44,6 +44,13 @@ const OCSF_FINDING_STATUS_NEW: i64 = 1;
 /// OCSF device type ID: Unknown (`0`).
 const OCSF_DEVICE_TYPE_UNKNOWN: i64 = 0;
 
+/// Maximum nested container depth permitted inside any single value preserved under `event.unmapped`.
+///
+/// Leaves explicit headroom below [`MCJ1_MAX_DEPTH`] so both standalone OCSF events (`event -> unmapped -> key`)
+/// and CLI-wrapped projections (`root -> ocsf_projection -> event -> unmapped -> key`) always serialize
+/// within [`MCJ1_MAX_DEPTH`], including the sentinel truncation object itself.
+const UNMAPPED_MAX_SUBTREE_DEPTH: usize = MCJ1_MAX_DEPTH - 6;
+
 /// Product metadata embedded into OCSF `metadata.product`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcsfProductMetadata {
@@ -65,11 +72,12 @@ impl Default for OcsfProductMetadata {
     }
 }
 
-/// Coverage and loss manifest documenting projected, preserved-in-unmapped, and native-only fields.
+/// Coverage and loss manifest documenting projected, dual-mapped, preserved-in-unmapped,
+/// and native-only fields.
 ///
-/// For every projected event, `projected_fields`, `unmapped_preserved_fields`, and
-/// `unprojected_native_fields` form a pairwise-disjoint, complete partition of the input record's
-/// top-level JSON keys.
+/// For every projected event, `projected_fields`, `projected_and_preserved_fields`,
+/// `unmapped_preserved_fields`, and `unprojected_native_fields` form a pairwise-disjoint,
+/// complete partition of the input record's top-level JSON keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcsfCoverageManifest {
     /// Pinned OCSF schema version (`"1.10.0"`).
@@ -78,12 +86,16 @@ pub struct OcsfCoverageManifest {
     pub profile: &'static str,
     /// Projected OCSF class UID, or `None` when the record remains native-only.
     pub class_uid: Option<u16>,
-    /// Native top-level fields mapped into standard OCSF attributes.
+    /// Native top-level fields mapped exclusively into standard OCSF attributes.
     pub projected_fields: Vec<&'static str>,
-    /// Native top-level fields preserved verbatim under `event.unmapped` without a standard OCSF slot.
+    /// Native top-level fields both projected into standard OCSF attributes and preserved under `event.unmapped`.
+    pub projected_and_preserved_fields: Vec<&'static str>,
+    /// Native top-level fields preserved exclusively under `event.unmapped` without a standard OCSF slot.
     pub unmapped_preserved_fields: Vec<&'static str>,
     /// Native top-level fields omitted from OCSF (retained in the signed native record).
     pub unprojected_native_fields: Vec<String>,
+    /// Native top-level fields whose `event.unmapped` copy was truncated for MCJ-1 depth headroom.
+    pub truncated_unmapped_fields: Vec<&'static str>,
     /// Explanation when no OCSF class is emitted.
     pub native_only_reason: Option<&'static str>,
 }
@@ -144,12 +156,15 @@ pub fn project_to_ocsf(evidence: &SchemaValidatedEvidence) -> OcsfProjection {
 
 /// Project a [`SchemaValidatedEvidence`] record into pinned OCSF 1.10.0 with caller-supplied
 /// product metadata and a deterministic coverage/loss manifest.
+///
+/// Preserves [`SchemaValidatedEvidence::original_signature_status`] identically to
+/// [`project_authenticated_to_ocsf_with_product`] whenever the record was authenticated.
 #[must_use]
 pub fn project_to_ocsf_with_product(
     evidence: &SchemaValidatedEvidence,
     product: &OcsfProductMetadata,
 ) -> OcsfProjection {
-    project_inner(evidence, None, product)
+    project_inner(evidence, evidence.original_signature_status(), product)
 }
 
 /// Project a cryptographically [`AuthenticatedEvidence`] record into pinned OCSF 1.10.0 with
@@ -222,37 +237,114 @@ fn native_only(
             profile: profile.as_str(),
             class_uid: None,
             projected_fields: Vec::new(),
+            projected_and_preserved_fields: Vec::new(),
             unmapped_preserved_fields: Vec::new(),
             unprojected_native_fields: top_keys.to_vec(),
+            truncated_unmapped_fields: Vec::new(),
             native_only_reason: Some(reason),
         },
     }
 }
 
-fn filter_present_keys(
-    map: &BTreeMap<String, JsonValue>,
-    candidates: &[&'static str],
-) -> Vec<&'static str> {
-    candidates
-        .iter()
-        .copied()
-        .filter(|k| map.contains_key(*k))
-        .collect()
+fn truncation_sentinel() -> JsonValue {
+    let mut marker = BTreeMap::new();
+    marker.insert("_munio_truncated".to_string(), JsonValue::Bool(true));
+    marker.insert(
+        "reason".to_string(),
+        JsonValue::String("mcj1_depth_headroom".to_string()),
+    );
+    JsonValue::Object(marker)
 }
 
-fn unprojected_keys(
+fn truncate_for_unmapped(value: &JsonValue, remaining_containers: usize) -> (JsonValue, bool) {
+    match value {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::String(_) => {
+            (value.clone(), false)
+        }
+        JsonValue::Array(items) => {
+            if remaining_containers == 0 {
+                return (truncation_sentinel(), true);
+            }
+            let mut truncated = false;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let (v, t) = truncate_for_unmapped(item, remaining_containers - 1);
+                truncated |= t;
+                out.push(v);
+            }
+            (JsonValue::Array(out), truncated)
+        }
+        JsonValue::Object(entries) => {
+            if remaining_containers == 0 {
+                return (truncation_sentinel(), true);
+            }
+            let mut truncated = false;
+            let mut out = BTreeMap::new();
+            for (k, v) in entries {
+                let (nv, t) = truncate_for_unmapped(v, remaining_containers - 1);
+                truncated |= t;
+                out.insert(k.clone(), nv);
+            }
+            (JsonValue::Object(out), truncated)
+        }
+    }
+}
+
+fn preserve_in_unmapped(
+    unmapped: &mut BTreeMap<String, JsonValue>,
+    unmapped_keys: &mut BTreeSet<&'static str>,
+    truncated_fields: &mut BTreeSet<&'static str>,
+    key: &'static str,
+    value: &JsonValue,
+) {
+    let (bounded, was_truncated) = truncate_for_unmapped(value, UNMAPPED_MAX_SUBTREE_DEPTH);
+    unmapped.insert(key.to_string(), bounded);
+    unmapped_keys.insert(key);
+    if was_truncated {
+        truncated_fields.insert(key);
+    }
+}
+
+fn build_manifest_partition(
+    map: &BTreeMap<String, JsonValue>,
     top_keys: &[String],
-    projected: &[&str],
-    unmapped_preserved: &[&str],
-) -> Vec<String> {
-    top_keys
+    mapped_keys: &BTreeSet<&'static str>,
+    unmapped_keys: &BTreeSet<&'static str>,
+) -> (
+    Vec<&'static str>,
+    Vec<&'static str>,
+    Vec<&'static str>,
+    Vec<String>,
+) {
+    let projected_only: Vec<&'static str> = mapped_keys
+        .iter()
+        .copied()
+        .filter(|k| map.contains_key(*k) && !unmapped_keys.contains(k))
+        .collect();
+    let projected_and_preserved: Vec<&'static str> = mapped_keys
+        .iter()
+        .copied()
+        .filter(|k| map.contains_key(*k) && unmapped_keys.contains(k))
+        .collect();
+    let unmapped_only: Vec<&'static str> = unmapped_keys
+        .iter()
+        .copied()
+        .filter(|k| map.contains_key(*k) && !mapped_keys.contains(k))
+        .collect();
+    let unprojected: Vec<String> = top_keys
         .iter()
         .filter(|k| {
             let s = k.as_str();
-            !projected.contains(&s) && !unmapped_preserved.contains(&s)
+            !mapped_keys.contains(s) && !unmapped_keys.contains(s)
         })
         .cloned()
-        .collect()
+        .collect();
+    (
+        projected_only,
+        projected_and_preserved,
+        unmapped_only,
+        unprojected,
+    )
 }
 
 fn insert_verification_metadata(
@@ -415,6 +507,9 @@ fn project_compliance(
 
     let mut compliance = BTreeMap::new();
     let mut unmapped = BTreeMap::new();
+    let mut mapped_keys = BTreeSet::from(["observation", "record_id", "tenant_id"]);
+    let mut unmapped_keys = BTreeSet::new();
+    let mut truncated_fields = BTreeSet::new();
     let mut title: &str = "Compliance assessment";
 
     let mut result_status_id: Option<i64> = None;
@@ -422,6 +517,7 @@ fn project_compliance(
     if let Some(JsonValue::Object(result)) = map.get("result")
         && let Some(JsonValue::Int(cid)) = result.get("status_id")
     {
+        mapped_keys.insert("result");
         result_status_id = Some(*cid);
         compliance.insert("status_id".to_string(), JsonValue::Int(*cid));
         if let Some(label) = status_from_status_id(*cid) {
@@ -432,6 +528,7 @@ fn project_compliance(
 
     let mut standards_list: Vec<String> = Vec::new();
     if let Some(mappings) = map.get("mappings") {
+        let mut mappings_contributed = false;
         if let JsonValue::Array(items) = mappings {
             let mut standards = BTreeSet::new();
             let mut primary_control: Option<String> = None;
@@ -452,6 +549,7 @@ fn project_compliance(
             }
             if let Some(control) = primary_control {
                 compliance.insert("control".to_string(), JsonValue::String(control));
+                mappings_contributed = true;
             }
             if !standards.is_empty() {
                 standards_list = standards.into_iter().collect();
@@ -465,9 +563,19 @@ fn project_compliance(
                             .collect(),
                     ),
                 );
+                mappings_contributed = true;
             }
         }
-        unmapped.insert("mappings".to_string(), mappings.clone());
+        if mappings_contributed {
+            mapped_keys.insert("mappings");
+        }
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "mappings",
+            mappings,
+        );
     }
 
     if let Some(check) = map.get("check") {
@@ -475,6 +583,7 @@ fn project_compliance(
             && let Some(JsonValue::String(check_id)) = chk.get("check_id")
             && !check_id.is_empty()
         {
+            mapped_keys.insert("check");
             title = check_id.as_str();
             let mut check_obj = BTreeMap::new();
             check_obj.insert("uid".to_string(), JsonValue::String(check_id.clone()));
@@ -510,17 +619,41 @@ fn project_compliance(
                 JsonValue::Array(vec![JsonValue::Object(check_obj)]),
             );
         }
-        unmapped.insert("check".to_string(), check.clone());
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "check",
+            check,
+        );
     }
 
     if let Some(policy_rev) = map.get("policy_revision_digest") {
-        unmapped.insert("policy_revision_digest".to_string(), policy_rev.clone());
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "policy_revision_digest",
+            policy_rev,
+        );
     }
     if let Some(subject) = map.get("subject") {
-        unmapped.insert("subject".to_string(), subject.clone());
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "subject",
+            subject,
+        );
     }
     if let Some(asset) = map.get("asset") {
-        unmapped.insert("asset".to_string(), asset.clone());
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "asset",
+            asset,
+        );
     }
     insert_verification_metadata(&mut unmapped, evidence, original_sig_status);
 
@@ -531,20 +664,8 @@ fn project_compliance(
     event.insert("compliance".to_string(), JsonValue::Object(compliance));
     event.insert("unmapped".to_string(), JsonValue::Object(unmapped));
 
-    let projected = filter_present_keys(
-        map,
-        &[
-            "check",
-            "mappings",
-            "observation",
-            "record_id",
-            "result",
-            "tenant_id",
-        ],
-    );
-    let unmapped_preserved =
-        filter_present_keys(map, &["asset", "policy_revision_digest", "subject"]);
-    let unprojected = unprojected_keys(top_keys, &projected, &unmapped_preserved);
+    let (projected, projected_and_preserved, unmapped_preserved, unprojected) =
+        build_manifest_partition(map, top_keys, &mapped_keys, &unmapped_keys);
     OcsfProjection {
         ocsf_version: OCSF_SCHEMA_VERSION,
         event: Some(JsonValue::Object(event)),
@@ -553,8 +674,10 @@ fn project_compliance(
             profile: evidence.profile().as_str(),
             class_uid: Some(2003),
             projected_fields: projected,
+            projected_and_preserved_fields: projected_and_preserved,
             unmapped_preserved_fields: unmapped_preserved,
             unprojected_native_fields: unprojected,
+            truncated_unmapped_fields: truncated_fields.into_iter().collect(),
             native_only_reason: None,
         },
     }
@@ -628,22 +751,41 @@ fn project_inventory(
     event.insert("device".to_string(), JsonValue::Object(device));
 
     let mut unmapped = BTreeMap::new();
+    let mapped_keys = BTreeSet::from(["observation", "record_id", "subject", "tenant_id"]);
+    let mut unmapped_keys = BTreeSet::new();
+    let mut truncated_fields = BTreeSet::new();
     if let Some(subject) = map.get("subject") {
-        unmapped.insert("subject".to_string(), subject.clone());
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "subject",
+            subject,
+        );
     }
     if let Some(digest) = map.get("snapshot_digest") {
-        unmapped.insert("snapshot_digest".to_string(), digest.clone());
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "snapshot_digest",
+            digest,
+        );
     }
     if let Some(inv_ver) = map.get("inventory_schema_version") {
-        unmapped.insert("inventory_schema_version".to_string(), inv_ver.clone());
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "inventory_schema_version",
+            inv_ver,
+        );
     }
     insert_verification_metadata(&mut unmapped, evidence, original_sig_status);
     event.insert("unmapped".to_string(), JsonValue::Object(unmapped));
 
-    let projected = filter_present_keys(map, &["observation", "record_id", "subject", "tenant_id"]);
-    let unmapped_preserved =
-        filter_present_keys(map, &["inventory_schema_version", "snapshot_digest"]);
-    let unprojected = unprojected_keys(top_keys, &projected, &unmapped_preserved);
+    let (projected, projected_and_preserved, unmapped_preserved, unprojected) =
+        build_manifest_partition(map, top_keys, &mapped_keys, &unmapped_keys);
     OcsfProjection {
         ocsf_version: OCSF_SCHEMA_VERSION,
         event: Some(JsonValue::Object(event)),
@@ -652,20 +794,41 @@ fn project_inventory(
             profile: evidence.profile().as_str(),
             class_uid: Some(5001),
             projected_fields: projected,
+            projected_and_preserved_fields: projected_and_preserved,
             unmapped_preserved_fields: unmapped_preserved,
             unprojected_native_fields: unprojected,
+            truncated_unmapped_fields: truncated_fields.into_iter().collect(),
             native_only_reason: None,
         },
     }
+}
+
+fn is_valid_cve_id(alias: &str) -> bool {
+    let bytes = alias.as_bytes();
+    if bytes.len() < 13 {
+        return false;
+    }
+    bytes[..4].eq_ignore_ascii_case(b"CVE-")
+        && bytes[4..8].iter().all(u8::is_ascii_digit)
+        && bytes[8] == b'-'
+        && bytes[9..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_valid_cwe_id(alias: &str) -> bool {
+    let bytes = alias.as_bytes();
+    if bytes.len() < 5 {
+        return false;
+    }
+    bytes[..4].eq_ignore_ascii_case(b"CWE-") && bytes[4..].iter().all(u8::is_ascii_digit)
 }
 
 fn vulnerability_entry_from_alias(alias: &str) -> JsonValue {
     let mut inner = BTreeMap::new();
     inner.insert("uid".to_string(), JsonValue::String(alias.to_string()));
     let mut vuln = BTreeMap::new();
-    let key = if alias.starts_with("CVE-") {
+    let key = if is_valid_cve_id(alias) {
         "cve"
-    } else if alias.starts_with("CWE-") {
+    } else if is_valid_cwe_id(alias) {
         "cwe"
     } else {
         "advisory"
@@ -761,43 +924,37 @@ fn project_vulnerability(
     );
 
     let mut unmapped = BTreeMap::new();
+    let mut mapped_keys = BTreeSet::from(["observation", "record_id", "tenant_id"]);
+    if used_advisory_fallback {
+        mapped_keys.insert("advisory_source");
+    } else {
+        mapped_keys.insert("vulnerability_aliases");
+    }
+    let mut unmapped_keys = BTreeSet::new();
+    let mut truncated_fields = BTreeSet::new();
     if let Some(source) = map.get("advisory_source") {
-        unmapped.insert("advisory_source".to_string(), source.clone());
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "advisory_source",
+            source,
+        );
     }
     if let Some(subject) = map.get("subject") {
-        unmapped.insert("subject".to_string(), subject.clone());
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "subject",
+            subject,
+        );
     }
     insert_verification_metadata(&mut unmapped, evidence, original_sig_status);
     event.insert("unmapped".to_string(), JsonValue::Object(unmapped));
 
-    let projected = if used_advisory_fallback {
-        filter_present_keys(
-            map,
-            &[
-                "advisory_source",
-                "observation",
-                "record_id",
-                "tenant_id",
-                "vulnerability_aliases",
-            ],
-        )
-    } else {
-        filter_present_keys(
-            map,
-            &[
-                "observation",
-                "record_id",
-                "tenant_id",
-                "vulnerability_aliases",
-            ],
-        )
-    };
-    let unmapped_preserved = if used_advisory_fallback {
-        filter_present_keys(map, &["subject"])
-    } else {
-        filter_present_keys(map, &["advisory_source", "subject"])
-    };
-    let unprojected = unprojected_keys(top_keys, &projected, &unmapped_preserved);
+    let (projected, projected_and_preserved, unmapped_preserved, unprojected) =
+        build_manifest_partition(map, top_keys, &mapped_keys, &unmapped_keys);
     OcsfProjection {
         ocsf_version: OCSF_SCHEMA_VERSION,
         event: Some(JsonValue::Object(event)),
@@ -806,8 +963,10 @@ fn project_vulnerability(
             profile: evidence.profile().as_str(),
             class_uid: Some(2002),
             projected_fields: projected,
+            projected_and_preserved_fields: projected_and_preserved,
             unmapped_preserved_fields: unmapped_preserved,
             unprojected_native_fields: unprojected,
+            truncated_unmapped_fields: truncated_fields.into_iter().collect(),
             native_only_reason: None,
         },
     }
@@ -819,7 +978,7 @@ mod tests {
     use alloc::string::ToString;
     use alloc::vec;
 
-    use munio_contracts::mcj1::JsonValue;
+    use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_DEPTH};
 
     use super::*;
 
@@ -837,16 +996,27 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
+        let both: BTreeSet<String> = manifest
+            .projected_and_preserved_fields
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         let unmap: BTreeSet<String> = manifest
             .unmapped_preserved_fields
             .iter()
             .map(|s| (*s).to_string())
             .collect();
         let unproj: BTreeSet<String> = manifest.unprojected_native_fields.iter().cloned().collect();
+        assert!(proj.is_disjoint(&both), "projected vs dual-mapped overlap");
         assert!(proj.is_disjoint(&unmap), "projected vs unmapped overlap");
         assert!(
             proj.is_disjoint(&unproj),
             "projected vs unprojected overlap"
+        );
+        assert!(both.is_disjoint(&unmap), "dual-mapped vs unmapped overlap");
+        assert!(
+            both.is_disjoint(&unproj),
+            "dual-mapped vs unprojected overlap"
         );
         assert!(
             unmap.is_disjoint(&unproj),
@@ -854,6 +1024,7 @@ mod tests {
         );
         let mut union = BTreeSet::new();
         union.extend(proj);
+        union.extend(both);
         union.extend(unmap);
         union.extend(unproj);
         assert_eq!(union, expected);
@@ -930,6 +1101,10 @@ mod tests {
         let comp = project_to_ocsf(&comp_ev);
         assert_eq!(comp.manifest.class_uid, Some(2003));
         assert_eq!(
+            comp.manifest.projected_and_preserved_fields,
+            vec!["check", "mappings"]
+        );
+        assert_eq!(
             comp.manifest.unmapped_preserved_fields,
             vec!["policy_revision_digest", "subject"]
         );
@@ -937,6 +1112,7 @@ mod tests {
             comp.manifest.unprojected_native_fields,
             vec!["signature".to_string()]
         );
+        assert!(comp.manifest.truncated_unmapped_fields.is_empty());
         assert_disjoint_complete_partition(comp_ev.record(), &comp.manifest);
         let Some(JsonValue::Object(ev)) = comp.event else {
             return;
@@ -1024,9 +1200,14 @@ mod tests {
         let inv_dev = project_to_ocsf(&inv_ev);
         assert_eq!(inv_dev.manifest.class_uid, Some(5001));
         assert_eq!(
+            inv_dev.manifest.projected_and_preserved_fields,
+            vec!["subject"]
+        );
+        assert_eq!(
             inv_dev.manifest.unmapped_preserved_fields,
             vec!["inventory_schema_version", "snapshot_digest"]
         );
+        assert!(inv_dev.manifest.truncated_unmapped_fields.is_empty());
         assert_disjoint_complete_partition(inv_ev.record(), &inv_dev.manifest);
         if let Some(JsonValue::Object(ev)) = inv_dev.event {
             assert_eq!(ev.get("type_uid"), Some(&JsonValue::Int(500102)));
@@ -1187,11 +1368,19 @@ mod tests {
         assert_eq!(fallback_ev.ocsf_class_uid(), Some(2002));
         let fallback_proj = project_to_ocsf(&fallback_ev);
         assert_eq!(fallback_proj.manifest.class_uid, Some(2002));
+        assert_eq!(
+            fallback_proj.manifest.projected_and_preserved_fields,
+            vec!["advisory_source"]
+        );
+        assert_eq!(
+            fallback_proj.manifest.unprojected_native_fields,
+            vec!["vulnerability_aliases".to_string()]
+        );
         assert!(
-            fallback_proj
+            !fallback_proj
                 .manifest
                 .projected_fields
-                .contains(&"advisory_source")
+                .contains(&"vulnerability_aliases")
         );
         assert_disjoint_complete_partition(fallback_ev.record(), &fallback_proj.manifest);
         if let Some(JsonValue::Object(ev)) = fallback_proj.event {
@@ -1273,5 +1462,105 @@ mod tests {
             assert!(proj.manifest.native_only_reason.is_some());
             assert_disjoint_complete_partition(ev.record(), &proj.manifest);
         }
+    }
+
+    #[test]
+    fn cve_and_cwe_alias_classification_is_case_insensitive_and_strict() {
+        for (alias, expected_key) in [
+            ("CVE-2026-0001", "cve"),
+            ("cve-2026-12345", "cve"),
+            ("Cve-1999-0001", "cve"),
+            ("CVE-2026-123", "advisory"),
+            ("CVE-garbage", "advisory"),
+            ("CVE-2026-abcd", "advisory"),
+            ("CVE-20ab-0001", "advisory"),
+            ("CVE-2026_0001", "advisory"),
+            ("CWE-7", "cwe"),
+            ("CWE-79", "cwe"),
+            ("cwe-1234", "cwe"),
+            ("CWE-", "advisory"),
+            ("CWE-abc", "advisory"),
+            ("CWE-79a", "advisory"),
+            ("GHSA-1234-5678", "advisory"),
+        ] {
+            let entry = vulnerability_entry_from_alias(alias);
+            assert!(
+                matches!(entry, JsonValue::Object(_)),
+                "expected object for alias {alias}"
+            );
+            if let JsonValue::Object(obj) = entry {
+                assert!(
+                    obj.contains_key(expected_key),
+                    "alias `{alias}` must classify under `{expected_key}`, got {obj:?}"
+                );
+                assert_eq!(obj.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn unmapped_depth_headroom_truncates_max_depth_inputs_without_failing_mcj1_encoding() {
+        // Build an array/object nested to exact MCJ1_MAX_DEPTH - 2 inside `subject`
+        // (so the full evidence object is at exact MCJ1_MAX_DEPTH = 64).
+        let mut deep_leaf = JsonValue::String("deep".to_string());
+        for i in 0..(MCJ1_MAX_DEPTH - 2) {
+            if i % 2 == 0 {
+                let mut m = BTreeMap::new();
+                m.insert("n".to_string(), deep_leaf);
+                deep_leaf = JsonValue::Object(m);
+            } else {
+                deep_leaf = JsonValue::Array(vec![deep_leaf]);
+            }
+        }
+        let mut subj = BTreeMap::new();
+        subj.insert("kind".to_string(), JsonValue::String("device".to_string()));
+        subj.insert("id".to_string(), JsonValue::String("dev-deep".to_string()));
+        subj.insert("extra".to_string(), deep_leaf);
+
+        let mut rec = BTreeMap::new();
+        rec.insert("observation".to_string(), valid_obs());
+        rec.insert("subject".to_string(), JsonValue::Object(subj));
+        let full_val = JsonValue::Object(rec);
+        // Confirm the input itself is valid MCJ-1 at the boundary.
+        assert!(full_val.to_canonical_string().is_ok());
+
+        let ev = make_validated(EvidenceProfile::InventoryObservation, full_val);
+        let proj = project_to_ocsf(&ev);
+        assert_eq!(proj.manifest.truncated_unmapped_fields, vec!["subject"]);
+        assert!(proj.event.is_some());
+        if let Some(event) = proj.event {
+            // Standalone serialization succeeds.
+            assert!(event.to_canonical_string().is_ok());
+            // CLI-wrapped serialization (`root -> ocsf_projection -> event`) also succeeds!
+            let mut ocsf_wrapper = BTreeMap::new();
+            ocsf_wrapper.insert("event".to_string(), event);
+            let mut cli_root = BTreeMap::new();
+            cli_root.insert(
+                "ocsf_projection".to_string(),
+                JsonValue::Object(ocsf_wrapper),
+            );
+            assert!(JsonValue::Object(cli_root).to_canonical_string().is_ok());
+        }
+
+        // A moderately nested (depth 20) input is preserved verbatim with zero truncation.
+        let mut mid = JsonValue::String("ok".to_string());
+        for _ in 0..20 {
+            let mut m = BTreeMap::new();
+            m.insert("k".to_string(), mid);
+            mid = JsonValue::Object(m);
+        }
+        let mut subj_mid = BTreeMap::new();
+        subj_mid.insert("kind".to_string(), JsonValue::String("device".to_string()));
+        subj_mid.insert("id".to_string(), JsonValue::String("dev-mid".to_string()));
+        subj_mid.insert("extra".to_string(), mid);
+        let mut rec_mid = BTreeMap::new();
+        rec_mid.insert("observation".to_string(), valid_obs());
+        rec_mid.insert("subject".to_string(), JsonValue::Object(subj_mid));
+        let ev_mid = make_validated(
+            EvidenceProfile::InventoryObservation,
+            JsonValue::Object(rec_mid),
+        );
+        let proj_mid = project_to_ocsf(&ev_mid);
+        assert!(proj_mid.manifest.truncated_unmapped_fields.is_empty());
     }
 }

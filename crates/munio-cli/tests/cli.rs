@@ -799,10 +799,41 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     assert_eq!(code, MunioExitCode::UsageError);
     let (code, _out, _err) = invoke(&["self", "evidence", "verify"], b"", &[]);
     assert_eq!(code, MunioExitCode::UsageError);
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "--ocsf", "-"],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::UsageError);
+    assert!(err.contains("duplicate --ocsf"), "stderr: {err}");
     let (code, _out, _err) = invoke(&["self", "evidence", "verify", "--bogus", "-"], b"", &[]);
     assert_eq!(code, MunioExitCode::UsageError);
     let (code, _out, _err) = invoke(&["self", "evidence", "verify", "-", "extra"], b"", &[]);
     assert_eq!(code, MunioExitCode::UsageError);
+
+    // Depth-boundary evidence record at exact MCJ1_MAX_DEPTH succeeds with `--ocsf` via headroom truncation.
+    let mut deep_json = String::from("\"leaf\"");
+    for _ in 0..62 {
+        deep_json = format!("{{\"k\":{deep_json}}}");
+    }
+    let deep_evidence = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-deep-cli","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}},"subject":{{"kind":"device","id":"dev-deep","extra":{deep_json}}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","result":{{"status":"collected"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "-"],
+        deep_evidence.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(
+        out.contains("\"truncated_unmapped_fields\":[\"subject\"]"),
+        "stdout: {out}"
+    );
+    assert!(
+        out.contains("\"projected_and_preserved_fields\":[\"subject\"]"),
+        "stdout: {out}"
+    );
+    assert!(out.contains("\"_munio_truncated\":true"), "stdout: {out}");
 }
 
 #[test]
@@ -849,8 +880,30 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
     assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
     assert!(out.contains("\"outcome\":\"partial\""));
     assert!(out.contains("\"limit_id\":\"LIM-L-P-TENANT\""));
+    assert!(
+        out.contains("\"profile\":\"SP-LNX-PKG-X64\""),
+        "stdout: {out}"
+    );
 
-    let (code, out, _err) = invoke(
+    // `--flag=value` syntax works identically across all flags.
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability=MOD-011",
+            "--mode=self",
+            "--profile=SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"outcome\":\"supported\""));
+    assert!(out.contains("\"profile\":\"SP-LNX-PKG-X64\""));
+
+    // Unknown --profile now fails through typed TargetError::UnknownProfile on stderr (empty stdout).
+    let (code, out, err) = invoke(
         &[
             "self",
             "capability",
@@ -866,7 +919,37 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
         &[],
     );
     assert_eq!(code, MunioExitCode::PolicyRefused);
-    assert!(out.contains("\"outcome\":\"unknown-target\""));
+    assert!(
+        out.is_empty(),
+        "expected empty stdout on TargetError, got: {out}"
+    );
+    assert!(err.contains("unknown-profile"), "stderr: {err}");
+
+    // Trailing unknown flag reports `unexpected option`, not `missing value`.
+    let (code, _out, err) = invoke(&["self", "capability", "resolve", "--bogus"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    assert!(err.contains("unexpected option"), "stderr: {err}");
+
+    // Missing value followed by another `--flag` reports `missing value`, never misparsing the next flag.
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "--mode",
+            "server",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::UsageError);
+    assert!(
+        err.contains("missing value for `--capability`"),
+        "stderr: {err}"
+    );
 
     // Omitting --mdm-state for INT-007 in self mode on SP-MAC-ARM64 fails closed.
     let (code, _out, err) = invoke(

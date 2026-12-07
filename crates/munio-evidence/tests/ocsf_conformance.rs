@@ -218,8 +218,7 @@ fn validate_object_against_schema(
             let JsonValue::Int(n) = val else {
                 return Err(format!("{path}.{attr}: enum value must be integer"));
             };
-            // OCSF dictionary defines 0 (Unknown) and 99 (Other) on sibling *_id enums.
-            if !allowed.contains(n) && *n != 0 && *n != 99 {
+            if !allowed.contains(n) {
                 return Err(format!(
                     "{path}.{attr}: value {n} not in allowed enum {allowed:?}"
                 ));
@@ -343,6 +342,11 @@ fn assert_manifest_partition(
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
+    let dual: BTreeSet<String> = manifest
+        .projected_and_preserved_fields
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
     let unmapped: BTreeSet<String> = manifest
         .unmapped_preserved_fields
         .iter()
@@ -351,12 +355,16 @@ fn assert_manifest_partition(
     let unprojected: BTreeSet<String> =
         manifest.unprojected_native_fields.iter().cloned().collect();
 
+    assert!(projected.is_disjoint(&dual));
     assert!(projected.is_disjoint(&unmapped));
     assert!(projected.is_disjoint(&unprojected));
+    assert!(dual.is_disjoint(&unmapped));
+    assert!(dual.is_disjoint(&unprojected));
     assert!(unmapped.is_disjoint(&unprojected));
 
     let union: BTreeSet<String> = projected
-        .union(&unmapped)
+        .union(&dual)
+        .chain(unmapped.iter())
         .chain(unprojected.iter())
         .cloned()
         .collect();
@@ -436,10 +444,12 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
         return Err("expected compliance.checks[0] object".into());
     }
 
-    // Authenticated compliance projection marks unmapped.munio_verification_state == "authenticated".
+    // Authenticated compliance projection marks unmapped.munio_verification_state == "authenticated"
+    // and produces identical output whether called via `project_authenticated_to_ocsf` or `project_to_ocsf`.
     let comp_auth =
         verify_evidence_authenticated(compliance_json.as_bytes(), sha256, &AcceptAllVerifier)?;
     let comp_auth_proj = project_authenticated_to_ocsf(&comp_auth);
+    assert_eq!(comp_auth_proj, project_to_ocsf(comp_auth.evidence()));
     let comp_auth_event = comp_auth_proj
         .event
         .as_ref()
@@ -535,6 +545,54 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
         Some("unverified_schema_only")
     );
 
+    // Authenticated adapted legacy records preserve `munio_original_signature_status` identically
+    // through both `project_authenticated_to_ocsf` and `project_to_ocsf(auth.evidence())`.
+    for (orig_check, expected_status_str) in [
+        (
+            munio_evidence::verifier::OriginalSignatureCheck::Verified,
+            "verified",
+        ),
+        (
+            munio_evidence::verifier::OriginalSignatureCheck::Unverifiable,
+            "unverifiable",
+        ),
+    ] {
+        let import_ctx = munio_evidence::verifier::LegacyImportContext {
+            authority_source: munio_evidence::verifier::AuthoritySource::Server,
+            executed_via: "server-connector".to_owned(),
+            import_ref: "import-ref-ocsf".to_owned(),
+            imported_at: "2026-12-01T01:00:00Z".to_owned(),
+            importer: "server-connector:evidence-import".to_owned(),
+            original_signature_check: orig_check,
+            import_signer: "importer-01".to_owned(),
+            import_algorithm: "ml-dsa-65".to_owned(),
+            import_digest: DIG_C.to_owned(),
+            import_signature_value: None,
+        };
+        let adapted = munio_evidence::verifier::adapt_legacy_01_to_02(
+            legacy_01.as_bytes(),
+            &import_ctx,
+            sha256,
+        )?;
+        let encoded = adapted.to_canonical_string()?;
+        let auth_imp =
+            verify_evidence_authenticated(encoded.as_bytes(), sha256, &AcceptAllVerifier)?;
+        let proj_auth = project_authenticated_to_ocsf(&auth_imp);
+        let proj_plain = project_to_ocsf(auth_imp.evidence());
+        assert_eq!(proj_auth, proj_plain);
+        assert_manifest_partition(auth_imp.evidence().record(), &proj_auth.manifest)?;
+        let ev_imp = proj_auth.event.as_ref().ok_or("missing adapted event")?;
+        validate_ocsf_event(ev_imp, "compliance_finding", 2003, 2)?;
+        assert_eq!(
+            unmapped_string(ev_imp, "munio_verification_state"),
+            Some("authenticated")
+        );
+        assert_eq!(
+            unmapped_string(ev_imp, "munio_original_signature_status"),
+            Some(expected_status_str)
+        );
+    }
+
     Ok(())
 }
 
@@ -596,7 +654,7 @@ fn ocsf_conformance_validator_rejects_illegal_keys_missing_required_type_mismatc
     assert!(validate_ocsf_event(&bad_checks_strings, "compliance_finding", 2003, 2).is_err());
 
     // 5. Illegal attribute inside nested `compliance.checks[0]` must be rejected.
-    let mut bad_check_attr = comp_base;
+    let mut bad_check_attr = comp_base.clone();
     if let JsonValue::Object(ref mut m) = bad_check_attr
         && let Some(JsonValue::Object(comp)) = m.get_mut("compliance")
         && let Some(JsonValue::Array(checks)) = comp.get_mut("checks")
@@ -605,6 +663,19 @@ fn ocsf_conformance_validator_rejects_illegal_keys_missing_required_type_mismatc
         check0.insert("bogus_key".to_owned(), JsonValue::String("nope".to_owned()));
     }
     assert!(validate_ocsf_event(&bad_check_attr, "compliance_finding", 2003, 2).is_err());
+
+    // 6. Invalid enum values on `severity_id` and `status_id` must be rejected by the schema.
+    let mut bad_severity = comp_base.clone();
+    if let JsonValue::Object(ref mut m) = bad_severity {
+        m.insert("severity_id".to_owned(), JsonValue::Int(42));
+    }
+    assert!(validate_ocsf_event(&bad_severity, "compliance_finding", 2003, 2).is_err());
+
+    let mut bad_status = comp_base;
+    if let JsonValue::Object(ref mut m) = bad_status {
+        m.insert("status_id".to_owned(), JsonValue::Int(77));
+    }
+    assert!(validate_ocsf_event(&bad_status, "compliance_finding", 2003, 2).is_err());
 
     Ok(())
 }

@@ -604,13 +604,64 @@ fn dispatch_execution_boundary_and_adapter_edge_cases_fail_closed()
         Err(EvidenceError::NotAnObject)
     );
     assert_eq!(
-        reject_execution_authority_from_evidence(b"{\"authority\":{\"origin\":\"imported\"}}"),
+        reject_execution_authority_from_evidence(
+            b"{\"schema_version\":\"0.2\",\"authority\":{\"origin\":\"imported\"}}"
+        ),
         Err(EvidenceError::ImportedExecutionAuthorityForbidden)
     );
     assert_eq!(
-        reject_execution_authority_from_evidence(b"{\"authority\":{\"origin\":\"native\"}}"),
+        reject_execution_authority_from_evidence(
+            b"{\"schema_version\":\"0.2\",\"authority\":{\"origin\":\"native\"}}"
+        ),
         Ok(())
     );
+    // Missing schema_version, unsupported versions, missing authority, and bogus authority.origin
+    // MUST fail closed; direct legacy 0.1 records (EF-01, EF-03) MUST be rejected as imported.
+    assert_eq!(
+        reject_execution_authority_from_evidence(b"{\"authority\":{\"origin\":\"native\"}}"),
+        Err(EvidenceError::UnsupportedVersion { found: None })
+    );
+    assert_eq!(
+        reject_execution_authority_from_evidence(
+            b"{\"schema_version\":\"0.3\",\"authority\":{\"origin\":\"native\"}}"
+        ),
+        Err(EvidenceError::UnsupportedVersion {
+            found: Some("0.3".to_owned())
+        })
+    );
+    assert_eq!(
+        reject_execution_authority_from_evidence(
+            b"{\"schema_version\":2,\"authority\":{\"origin\":\"native\"}}"
+        ),
+        Err(EvidenceError::UnsupportedVersion { found: None })
+    );
+    assert!(matches!(
+        reject_execution_authority_from_evidence(b"{\"schema_version\":\"0.2\"}"),
+        Err(EvidenceError::SchemaViolation {
+            field: "authority",
+            ..
+        })
+    ));
+    assert!(matches!(
+        reject_execution_authority_from_evidence(
+            b"{\"schema_version\":\"0.2\",\"authority\":{\"origin\":\"forged\"}}"
+        ),
+        Err(EvidenceError::SchemaViolation {
+            field: "authority.origin",
+            ..
+        })
+    ));
+    for legacy_id in ["EF-01", "EF-03"] {
+        let fx = FIXTURES
+            .iter()
+            .find(|f| f.id == legacy_id)
+            .ok_or("missing legacy fixture")?;
+        assert_eq!(
+            reject_execution_authority_from_evidence(fx.payload.as_bytes()),
+            Err(EvidenceError::ImportedExecutionAuthorityForbidden),
+            "direct legacy 0.1 fixture {legacy_id} must be rejected at execution boundary"
+        );
+    }
 
     let mut ctx = LegacyImportContext {
         authority_source: AuthoritySource::SelfMode,
@@ -1187,14 +1238,38 @@ impl EvidenceSignatureVerifier for RecordingSignatureVerifier {
     }
 }
 
-fn expected_canonical_without_signature(
-    raw_json: &str,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn expected_legacy_signing_payload(raw_json: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut parsed = mcj1::parse(raw_json)?;
     if let JsonValue::Object(ref mut map) = parsed {
         map.remove("signature");
     }
     Ok(parsed.to_canonical_string()?.into_bytes())
+}
+
+fn expected_v02_outer_signing_payload(
+    raw_json: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut parsed = mcj1::parse(raw_json)?;
+    if let JsonValue::Object(ref mut map) = parsed {
+        let (alg, signer) = match map.get("signature") {
+            Some(JsonValue::Object(sig)) => (
+                sig.get("algorithm").cloned().ok_or("missing algorithm")?,
+                sig.get("signer").cloned().ok_or("missing signer")?,
+            ),
+            _ => return Err("missing signature object".into()),
+        };
+        let mut bound_sig = BTreeMap::new();
+        bound_sig.insert("algorithm".to_owned(), alg);
+        bound_sig.insert("signer".to_owned(), signer);
+        map.insert("signature".to_owned(), JsonValue::Object(bound_sig));
+    }
+    let canonical = parsed.to_canonical_string()?;
+    let mut out = Vec::with_capacity(
+        munio_evidence::verifier::DOMAIN_EVIDENCE_OUTER_SIGNING_V1.len() + canonical.len(),
+    );
+    out.extend_from_slice(munio_evidence::verifier::DOMAIN_EVIDENCE_OUTER_SIGNING_V1);
+    out.extend_from_slice(canonical.as_bytes());
+    Ok(out)
 }
 
 #[test]
@@ -1225,8 +1300,9 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
         .find(|f| f.id == "EF-10")
         .ok_or("missing EF-10")?;
 
-    // 1. Native record (EF-05) and extension-bearing native record (EF-10): exact canonical bytes
-    //    excluding ONLY top-level `signature` (preserving `x_site_note`, `x_rack`, `x_probe_build`).
+    // 1. Native record (EF-05) and extension-bearing native record (EF-10): domain-separated v0.2
+    //    outer signing payload binding `signature.signer` + `signature.algorithm` while preserving
+    //    `x_site_note`, `x_rack`, `x_probe_build` and excluding `signature.digest` / `signature.value`.
     let ok_all = RecordingSignatureVerifier::new(true, true);
     let auth_native = verify_evidence_authenticated(ef05.payload.as_bytes(), sha256, &ok_all)?;
     assert_eq!(
@@ -1241,9 +1317,14 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
     let calls = ok_all.take_calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].context, SignatureContext::OuterRecord);
+    assert!(
+        calls[0]
+            .signing_payload
+            .starts_with(munio_evidence::verifier::DOMAIN_EVIDENCE_OUTER_SIGNING_V1)
+    );
     assert_eq!(
         calls[0].signing_payload,
-        expected_canonical_without_signature(ef05.payload)?
+        expected_v02_outer_signing_payload(ef05.payload)?
     );
     assert_eq!(
         calls[0].signature,
@@ -1256,19 +1337,59 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
         }
     );
 
+    // Mutating `signature.signer` or `signature.algorithm` MUST change the signed bytes.
+    let mut tampered_signer = mcj1::parse(ef05.payload)?;
+    if let JsonValue::Object(ref mut m) = tampered_signer
+        && let Some(JsonValue::Object(sig)) = m.get_mut("signature")
+    {
+        sig.insert(
+            "signer".to_owned(),
+            JsonValue::String("other-signer".to_owned()),
+        );
+    }
+    let tampered_signer_str = tampered_signer.to_canonical_string()?;
+    let _ = verify_evidence_authenticated(tampered_signer_str.as_bytes(), sha256, &ok_all)?;
+    let tamper_signer_calls = ok_all.take_calls();
+    assert_ne!(
+        tamper_signer_calls[0].signing_payload,
+        calls[0].signing_payload
+    );
+
+    let mut tampered_alg = mcj1::parse(ef05.payload)?;
+    if let JsonValue::Object(ref mut m) = tampered_alg
+        && let Some(JsonValue::Object(sig)) = m.get_mut("signature")
+    {
+        sig.insert(
+            "algorithm".to_owned(),
+            JsonValue::String("other-alg".to_owned()),
+        );
+    }
+    let tampered_alg_str = tampered_alg.to_canonical_string()?;
+    let _ = verify_evidence_authenticated(tampered_alg_str.as_bytes(), sha256, &ok_all)?;
+    let tamper_alg_calls = ok_all.take_calls();
+    assert_ne!(
+        tamper_alg_calls[0].signing_payload,
+        calls[0].signing_payload
+    );
+
     let _ = verify_evidence_authenticated(ef10.payload.as_bytes(), sha256, &ok_all)?;
     let ext_calls = ok_all.take_calls();
     assert_eq!(ext_calls.len(), 1);
     assert_eq!(
         ext_calls[0].signing_payload,
-        expected_canonical_without_signature(ef10.payload)?
+        expected_v02_outer_signing_payload(ef10.payload)?
     );
-    let ext_payload_str = std::str::from_utf8(&ext_calls[0].signing_payload)?;
+    let ext_payload_str = std::str::from_utf8(
+        &ext_calls[0].signing_payload
+            [munio_evidence::verifier::DOMAIN_EVIDENCE_OUTER_SIGNING_V1.len()..],
+    )?;
     assert!(ext_payload_str.contains("\"x_site_note\""));
     assert!(ext_payload_str.contains("\"x_rack\""));
-    assert!(!ext_payload_str.contains("\"signature\""));
+    assert!(ext_payload_str.contains("\"signature\":{\"algorithm\":"));
+    assert!(!ext_payload_str.contains("\"digest\""));
 
-    // 2. Direct legacy 0.1 record (EF-03): single OuterRecord call covering `x_site_note`.
+    // 2. Direct legacy 0.1 record (EF-03): single OuterRecord call covering `x_site_note`
+    //    using historical untagged canonical MCJ-1 bytes.
     let auth_leg = verify_evidence_authenticated(ef03.payload.as_bytes(), sha256, &ok_all)?;
     assert_eq!(auth_leg.evidence().branch(), DispatchBranch::Legacy01);
     assert_eq!(auth_leg.original_signature_status(), None);
@@ -1277,7 +1398,7 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
     assert_eq!(leg_calls[0].context, SignatureContext::OuterRecord);
     assert_eq!(
         leg_calls[0].signing_payload,
-        expected_canonical_without_signature(ef03.payload)?
+        expected_legacy_signing_payload(ef03.payload)?
     );
     assert!(std::str::from_utf8(&leg_calls[0].signing_payload)?.contains("\"x_site_note\""));
 
@@ -1309,7 +1430,7 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
     assert_eq!(imp_calls[0].context, SignatureContext::OuterRecord);
     assert_eq!(
         imp_calls[0].signing_payload,
-        expected_canonical_without_signature(ef04.payload)?
+        expected_v02_outer_signing_payload(ef04.payload)?
     );
     assert_eq!(
         imp_calls[0].signature,
@@ -1327,7 +1448,7 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
     );
     assert_eq!(
         imp_calls[1].signing_payload,
-        expected_canonical_without_signature(ef03.payload)?
+        expected_legacy_signing_payload(ef03.payload)?
     );
     assert_eq!(
         imp_calls[1].signature,
@@ -1386,7 +1507,7 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
     assert_eq!(unv_calls[0].context, SignatureContext::OuterRecord);
     assert_eq!(
         unv_calls[0].signing_payload,
-        expected_canonical_without_signature(&encoded_unverifiable)?
+        expected_v02_outer_signing_payload(&encoded_unverifiable)?
     );
 
     Ok(())
