@@ -12,9 +12,10 @@ Do **not** open a public GitHub issue for security vulnerabilities.
 1. Acknowledgment target: within 48 hours of receipt.
 2. Embargoed fixes are developed in a private GHSA fork without exposing unpatched details in
    public checks or comments (`ADR-0002`).
-3. Actively exploited or embargoed fixes may use the `EMERGENCY-SEC` single-lane path with a
-   signed `security` authorization and a mandatory 72-hour completion deadline for the second
-   independent Maintainer lane.
+3. Actively exploited or embargoed fixes may use the `EMERGENCY-SEC` expedited review path: at
+   least `1` of `2` independent maintainer reviews (`emergency_pre_merge_reviews = 1`) plus signed
+   `security` authorization before merge, with the remaining independent review completed within
+   a mandatory 72-hour deadline (`ADR-0002-A1`).
 
 ## Supported Versions
 

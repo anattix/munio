@@ -22,6 +22,30 @@
           {
             "context": "munio/gatekeeper",
             "integration_id": 5978459
+          },
+          {
+            "context": "Governance & Rust Checks",
+            "integration_id": 15368
+          },
+          {
+            "context": "Pull Request Neutrality",
+            "integration_id": 15368
+          },
+          {
+            "context": "Pull Request Metadata Neutrality",
+            "integration_id": 15368
+          },
+          {
+            "context": "Supply-Chain Gates",
+            "integration_id": 15368
+          },
+          {
+            "context": "Coverage & Mutation Gates",
+            "integration_id": 15368
+          },
+          {
+            "context": "Bounded Kani Formal Verification",
+            "integration_id": 15368
           }
         ]
       }

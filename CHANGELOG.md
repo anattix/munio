@@ -6,7 +6,21 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ## [Unreleased]
 
 ### Added
-- Commit 1 executable governance seed (`xtask` workspace member, Rust `1.100.1` Edition `2024`
+- Executable governance baseline (`xtask` workspace member, Rust `1.100.1` Edition `2024`
   toolchain pin, workspace lints with `unsafe_code = "forbid"`, `deny.toml`, `supply-chain/`
-  cargo-vet configuration, `ci/` and `governance/` registries, `docs/stage0-charter.md`,
+  cargo-vet configuration, `ci/` and `governance/` registries, `docs/governance-charter.md`,
   `ADR-0001` through `ADR-0006`, and offline positive/negative governance fixtures).
+- Core foundation crates (`munio-contracts`, `munio-crypto`, `munio-kernel`, `munio-cli`, and
+  the `munio` binary facade) with bounded Kani proofs and zero-mutant verification gates.
+
+### Changed
+- Consolidated repository gatekeeper evidence validation around a single global gatekeeper
+  authority (`munio-gatekeeper`) with machine-readable quorum and `EMERGENCY-SEC` policy
+  enforcement (`minimum_independent_reviews = 2`, `emergency_pre_merge_reviews = 1`,
+  `emergency_sec_deadline_hours = 72`, and distinct opaque commit-bound `reviews` attestations,
+  `ADR-0002-A1`), and added automated hygiene, commit-identity, and DCO checks for tracked files,
+  commits, and pull request metadata.
+
+### Removed
+- Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper
+  evidence schema (`ADR-0002-A1`).

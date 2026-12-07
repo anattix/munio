@@ -1,6 +1,6 @@
 ## Summary
 - Linked Issue: #
-- Ratified Architecture / ADR / Wave Reference:
+- Ratified Architecture / ADR / RFC Reference:
 
 ## Scope & Risk Assessment
 - Bounded contexts / paths touched:
@@ -19,6 +19,6 @@
 
 ## Provenance & Compliance
 - [ ] All commits are cryptographically signed and carry `Signed-off-by:` (DCO)
-- [ ] AI assistance disclosure (model / lane / scope):
+- [ ] Automated authoring / verification notes (if applicable):
 - [ ] No private internal network endpoints or credentials introduced
 - [ ] License / FTO / legal register updated if applicable (`governance/legal-register.toml`)

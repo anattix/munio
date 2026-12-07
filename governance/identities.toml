@@ -47,3 +47,16 @@ registered = [
   "release-dispatch",
   "registry-runner",
 ]
+
+[reviewers]
+registered = []
+
+[reviewers.aliases]
+
+[security_authorizers]
+registered = []
+
+[security_authorizers.aliases]
+
+[contributors]
+non_reviewers = ["Munio Contributor", "munio-contributor@anattix.com"]

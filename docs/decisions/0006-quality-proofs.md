@@ -8,9 +8,10 @@
 
 Quality assurance is enforced through executable Rust gates in `xtask` and `ci/gates.toml`:
 
-- **Task Decision Scope (`coverage.xtask_decisions`):** `xtask/src/policy.rs`,
-  `xtask/src/hygiene.rs`, and `xtask/src/evidence.rs` each require `>= 95%` line coverage
-  (`cargo-llvm-cov`) and `0` surviving viable non-equivalent mutants (`cargo-mutants`).
+- **Task Decision Scope (`coverage.xtask_decisions`):** `xtask/src/cli.rs`,
+  `xtask/src/policy.rs`, `xtask/src/hygiene.rs`, and `xtask/src/evidence.rs` each require
+  `>= 95%` line coverage (`cargo-llvm-cov`) and `0` surviving viable non-equivalent mutants
+  (`cargo-mutants`).
 - **Core Decision Scope (`coverage.core_decisions`):** All core domain, cryptographic primitive,
   canonicalization, planner, quorum, and trust-floor decision files (`munio-contracts`,
   `munio-crypto` including `sha256.rs`/`sha512.rs`/`sha3.rs`, and `munio-kernel`) require

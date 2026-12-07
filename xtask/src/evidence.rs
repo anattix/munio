@@ -323,13 +323,13 @@ pub(crate) fn mutation_target_paths(gates_toml: &str) -> Result<Vec<String>, Str
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum JsonNumber {
+pub(crate) enum JsonNumber {
     Uint(u64),
-    Other,
+    Other(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Number(JsonNumber),
@@ -572,12 +572,12 @@ impl<'a> JsonParser<'a> {
                 .map(JsonNumber::Uint)
                 .map_err(|_| "malformed llvm-cov json: unsigned integer overflow".to_owned())
         } else {
-            Ok(JsonNumber::Other)
+            Ok(JsonNumber::Other(token.to_owned()))
         }
     }
 }
 
-fn parse_json_strict(input: &str) -> Result<JsonValue, String> {
+pub(crate) fn parse_json_strict(input: &str) -> Result<JsonValue, String> {
     let mut parser = JsonParser { rest: input };
     let value = parser.parse_value(0)?;
     parser.skip_ws();
@@ -741,59 +741,920 @@ fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-/// Parse `required_provider_lanes` from `governance/gatekeeper.toml`, failing closed when
-/// missing, malformed, or empty.
-pub(crate) fn parse_required_provider_lanes(gatekeeper_toml: &str) -> Result<Vec<String>, String> {
-    let mut in_array = false;
-    let mut lanes = Vec::new();
-    let mut found = false;
+/// Parsed root-level gatekeeper policy from `governance/gatekeeper.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GatekeeperPolicy {
+    pub(crate) activation_enabled: bool,
+    pub(crate) authority: String,
+    pub(crate) expected_app_id: u64,
+    pub(crate) required_check_context: String,
+    pub(crate) allowed_ruleset_source_type: String,
+    pub(crate) minimum_independent_reviews: u64,
+    pub(crate) emergency_pre_merge_reviews: u64,
+    pub(crate) emergency_sec_deadline_hours: u64,
+    pub(crate) max_evidence_validity_hours: u64,
+}
 
-    for raw_line in gatekeeper_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+/// Parsed reviewer, security-authorizer, alias, and gatekeeper-app registries from
+/// `governance/identities.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct IdentityRegistry {
+    pub(crate) registered_reviewers: BTreeSet<String>,
+    pub(crate) registered_security_authorizers: BTreeSet<String>,
+    pub(crate) identity_aliases: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) non_reviewer_contributors: BTreeSet<String>,
+    pub(crate) gatekeeper_app_id: Option<u64>,
+    pub(crate) gatekeeper_check_context: Option<String>,
+}
+
+/// Parse and strictly validate `governance/identities.toml`, extracting `[reviewers]`,
+/// `[reviewers.aliases]`, `[security_authorizers]`, `[security_authorizers.aliases]`, and
+/// `[apps.gatekeeper]` while rejecting duplicate tables/keys, multiline strings, or malformed
+/// syntax.
+pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityRegistry, String> {
+    let mut registry = IdentityRegistry::default();
+    let mut alias_owners: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_keys: BTreeSet<(ScopedTomlPath, String)> = BTreeSet::new();
+    let mut declared_tables: BTreeMap<ScopedTomlPath, bool> = BTreeMap::new();
+    let mut declared_array_tables: BTreeMap<ScopedTomlPath, usize> = BTreeMap::new();
+    let mut declared_scalar_paths: BTreeSet<ScopedTomlPath> = BTreeSet::new();
+    let mut current_table: ScopedTomlPath = Vec::new();
+    let mut in_array = false;
+    let mut array_expecting_comma = false;
+    let mut active_array_target: Option<(Vec<String>, String)> = None;
+    let mut active_array_items: Vec<TomlScalar> = Vec::new();
+
+    let mut flush_array = |target: Option<(Vec<String>, String)>,
+                           items: &mut Vec<TomlScalar>,
+                           registry: &mut IdentityRegistry|
+     -> Result<(), String> {
+        let Some((table_names, key)) = target else {
+            items.clear();
+            return Ok(());
+        };
+        let as_strings = |vals: &[TomlScalar]| -> Result<Vec<String>, String> {
+            let mut out = Vec::with_capacity(vals.len());
+            for val in vals {
+                let TomlScalar::Str(s) = val else {
+                    return Err("malformed-identity-registry".to_owned());
+                };
+                out.push(s.clone());
+            }
+            Ok(out)
+        };
+        match (table_names.as_slice(), key.as_str()) {
+            ([sec], "registered") if sec == "reviewers" || sec == "security_authorizers" => {
+                for item in as_strings(items)? {
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() {
+                        return Err("empty-registered-identity".to_owned());
+                    }
+                    if !is_valid_reviewer_id(trimmed) {
+                        return Err("invalid-registered-identity".to_owned());
+                    }
+                    if sec == "reviewers" {
+                        registry.registered_reviewers.insert(trimmed.to_owned());
+                    } else {
+                        registry
+                            .registered_security_authorizers
+                            .insert(trimmed.to_owned());
+                    }
+                }
+            }
+            ([sec, sub], id_key)
+                if (sec == "reviewers" || sec == "security_authorizers") && sub == "aliases" =>
+            {
+                if !is_valid_reviewer_id(id_key) {
+                    return Err("invalid-registered-identity".to_owned());
+                }
+                let aliases = registry
+                    .identity_aliases
+                    .entry(id_key.to_owned())
+                    .or_default();
+                for alias in as_strings(items)? {
+                    let trimmed = alias.trim();
+                    if trimmed.is_empty() {
+                        return Err("empty-identity-alias".to_owned());
+                    }
+                    let lowered = trimmed.to_ascii_lowercase();
+                    if let Some(existing_owner) = alias_owners.get(&lowered)
+                        && existing_owner != id_key
+                    {
+                        return Err("duplicate-identity-alias".to_owned());
+                    }
+                    alias_owners.insert(lowered.clone(), id_key.to_owned());
+                    aliases.insert(lowered);
+                }
+            }
+            ([sec], "non_reviewers") if sec == "contributors" => {
+                for item in as_strings(items)? {
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() {
+                        return Err("empty-contributor-identity".to_owned());
+                    }
+                    registry
+                        .non_reviewer_contributors
+                        .insert(trimmed.to_ascii_lowercase());
+                }
+            }
+            _ => {}
+        }
+        items.clear();
+        Ok(())
+    };
+
+    for raw_line in identities_toml.lines() {
+        let stripped_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line = trim_toml_ws(strip_toml_comment(stripped_cr));
         if line.is_empty() {
             continue;
         }
         if in_array {
-            lanes.extend(parse_quoted_strings(line)?);
-            if line.contains(']') {
+            if let Some(before_close) = line.strip_suffix(']') {
+                parse_toml_array_scalars(
+                    before_close,
+                    &mut array_expecting_comma,
+                    &mut active_array_items,
+                )
+                .map_err(|_| "malformed-identity-registry".to_owned())?;
+                flush_array(
+                    active_array_target.take(),
+                    &mut active_array_items,
+                    &mut registry,
+                )?;
                 in_array = false;
+                array_expecting_comma = false;
+            } else {
+                parse_toml_array_scalars(line, &mut array_expecting_comma, &mut active_array_items)
+                    .map_err(|_| "malformed-identity-registry".to_owned())?;
             }
             continue;
         }
-        if let Some(rhs) = line.strip_prefix("required_provider_lanes")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        if line.starts_with('[') {
+            let (is_array_table, raw_inner) = if let Some(inner) =
+                line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
+            {
+                (true, trim_toml_ws(inner))
+            } else if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                (false, trim_toml_ws(inner))
+            } else {
+                return Err("malformed-identity-registry".to_owned());
+            };
+            let segments = parse_table_path_segments(raw_inner)
+                .map_err(|_| "malformed-identity-registry".to_owned())?;
+            let mut scoped: ScopedTomlPath = Vec::with_capacity(segments.len());
+            for (idx_pos, seg) in segments.iter().enumerate() {
+                let is_last = idx_pos + 1 == segments.len();
+                let mut probe = scoped.clone();
+                probe.push((seg.clone(), 0));
+                if declared_scalar_paths.contains(&probe) {
+                    return Err("malformed-identity-registry".to_owned());
+                }
+                if is_last {
+                    if is_array_table {
+                        if declared_tables.contains_key(&probe) {
+                            return Err("malformed-identity-registry".to_owned());
+                        }
+                        let count = declared_array_tables.entry(probe).or_insert(0);
+                        *count += 1;
+                        scoped.push((seg.clone(), *count));
+                    } else {
+                        if declared_array_tables.contains_key(&probe) {
+                            return Err("duplicate-identity-registry-table".to_owned());
+                        }
+                        match declared_tables.get_mut(&probe) {
+                            Some(explicit) if *explicit => {
+                                return Err("duplicate-identity-registry-table".to_owned());
+                            }
+                            Some(explicit) => {
+                                *explicit = true;
+                            }
+                            None => {
+                                declared_tables.insert(probe, true);
+                            }
+                        }
+                        scoped.push((seg.clone(), 0));
+                    }
+                } else if let Some(&active_elem) = declared_array_tables.get(&probe) {
+                    scoped.push((seg.clone(), active_elem));
+                } else {
+                    declared_tables.entry(probe).or_insert(false);
+                    scoped.push((seg.clone(), 0));
+                }
+            }
+            current_table = scoped;
+            continue;
+        }
+        let Some((lhs, rhs)) = split_toml_kv(line) else {
+            return Err("malformed-identity-registry".to_owned());
+        };
+        let key = parse_toml_key(trim_toml_ws(lhs))
+            .map_err(|_| "malformed-identity-registry".to_owned())?;
+        let mut full_path = current_table.clone();
+        full_path.push((key.clone(), 0));
+        if declared_tables.contains_key(&full_path)
+            || declared_array_tables.contains_key(&full_path)
         {
-            found = true;
-            let val = val.trim();
-            if !val.starts_with('[') {
-                return Err("malformed-required-provider-lanes".to_owned());
-            }
-            lanes.extend(parse_quoted_strings(val)?);
-            if !val.contains(']') {
+            return Err("malformed-identity-registry".to_owned());
+        }
+        if !seen_keys.insert((current_table.clone(), key.clone())) {
+            return Err("duplicate-identity-registry-key".to_owned());
+        }
+        declared_scalar_paths.insert(full_path);
+
+        let table_names: Vec<String> = current_table.iter().map(|(name, _)| name.clone()).collect();
+        let val_raw = trim_toml_ws(rhs);
+        let is_managed_array = matches!(
+            (table_names.as_slice(), key.as_str()),
+            ([sec], "registered") if sec == "reviewers" || sec == "security_authorizers"
+        ) || matches!(
+            (table_names.as_slice(), key.as_str()),
+            ([sec], "non_reviewers") if sec == "contributors"
+        ) || matches!(
+            table_names.as_slice(),
+            [sec, sub] if (sec == "reviewers" || sec == "security_authorizers") && sub == "aliases"
+        );
+
+        if let Some(after_open) = val_raw.strip_prefix('[') {
+            array_expecting_comma = false;
+            active_array_items.clear();
+            if let Some(inner) = after_open.strip_suffix(']') {
+                parse_toml_array_scalars(
+                    inner,
+                    &mut array_expecting_comma,
+                    &mut active_array_items,
+                )
+                .map_err(|_| "malformed-identity-registry".to_owned())?;
+                flush_array(
+                    Some((table_names, key)),
+                    &mut active_array_items,
+                    &mut registry,
+                )?;
+            } else {
+                parse_toml_array_scalars(
+                    after_open,
+                    &mut array_expecting_comma,
+                    &mut active_array_items,
+                )
+                .map_err(|_| "malformed-identity-registry".to_owned())?;
                 in_array = true;
+                active_array_target = Some((table_names, key));
             }
+        } else {
+            if is_managed_array {
+                return Err("malformed-identity-registry".to_owned());
+            }
+            let scalar = validate_toml_scalar_token(val_raw)
+                .map_err(|_| "malformed-identity-registry".to_owned())?;
+            if table_names.len() == 2 && table_names[0] == "apps" && table_names[1] == "gatekeeper"
+            {
+                match (key.as_str(), scalar) {
+                    ("app_id", TomlScalar::Int(n)) if n > 0 => {
+                        registry.gatekeeper_app_id = u64::try_from(n).ok();
+                    }
+                    ("app_id", _) => return Err("malformed-identity-registry".to_owned()),
+                    ("required_check_context", TomlScalar::Str(s)) if !s.trim().is_empty() => {
+                        registry.gatekeeper_check_context = Some(s);
+                    }
+                    ("required_check_context", _) => {
+                        return Err("malformed-identity-registry".to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if in_array {
+        return Err("malformed-identity-registry".to_owned());
+    }
+    for canonical in registry
+        .registered_reviewers
+        .iter()
+        .chain(registry.registered_security_authorizers.iter())
+    {
+        if let Some(alias_owner) = alias_owners.get(&canonical.to_ascii_lowercase())
+            && alias_owner != canonical
+        {
+            return Err("duplicate-identity-alias".to_owned());
+        }
+        if !registry
+            .identity_aliases
+            .get(canonical)
+            .is_some_and(|aliases| !aliases.is_empty())
+        {
+            return Err("missing-identity-alias".to_owned());
+        }
+    }
+    for contributor in &registry.non_reviewer_contributors {
+        if alias_owners.contains_key(contributor)
+            || registry
+                .registered_reviewers
+                .iter()
+                .chain(registry.registered_security_authorizers.iter())
+                .any(|id| id.eq_ignore_ascii_case(contributor))
+        {
+            return Err("duplicate-identity-alias".to_owned());
+        }
+    }
+    Ok(registry)
+}
+
+fn is_valid_authority_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_reviewer_id(id: &str) -> bool {
+    (3..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn is_valid_signature_syntax(sig: &str) -> bool {
+    sig.strip_prefix("sig:v1:")
+        .is_some_and(|hex| hex.len() >= 64 && hex.bytes().all(is_lower_hex))
+}
+
+fn is_valid_bare_toml_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Strip a `#` comment outside double-quoted TOML strings.
+pub(crate) fn strip_toml_comment(raw_line: &str) -> &str {
+    let bytes = raw_line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' {
+            return &raw_line[..idx];
+        }
+    }
+    raw_line
+}
+
+/// Split a `key = value` line at the first `=` outside double quotes.
+fn split_toml_kv(line: &str) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, b) in line.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b'=' {
+            return Some((&line[..idx], &line[idx + 1..]));
+        }
+    }
+    None
+}
+
+/// Parse a strict TOML basic string (`"..."`) with no trailing characters.
+fn parse_toml_basic_string(raw: &str) -> Result<String, String> {
+    let Some(rest) = raw.strip_prefix('"') else {
+        return Err("malformed-gatekeeper-config".to_owned());
+    };
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if chars.next().is_none() {
+                    return Ok(out);
+                }
+                return Err("malformed-gatekeeper-config".to_owned());
+            }
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                _ => return Err("malformed-gatekeeper-config".to_owned()),
+            },
+            c if ((c as u32) < 0x20 && c != '\t') || c == '\u{007F}' => {
+                return Err("malformed-gatekeeper-config".to_owned());
+            }
+            c => out.push(c),
+        }
+    }
+    Err("malformed-gatekeeper-config".to_owned())
+}
+
+/// Parse a canonical TOML key (bare or basic-quoted) so `"key"` and `key` normalize identically.
+fn parse_toml_key(raw: &str) -> Result<String, String> {
+    if raw.starts_with('"') {
+        let decoded = parse_toml_basic_string(raw)?;
+        if decoded.is_empty() {
+            return Err("malformed-gatekeeper-config".to_owned());
+        }
+        Ok(decoded)
+    } else if is_valid_bare_toml_key(raw) {
+        Ok(raw.to_owned())
+    } else {
+        Err("malformed-gatekeeper-config".to_owned())
+    }
+}
+
+/// Parse a strict TOML base-10 integer (optional leading `+`/`-`, rejecting leading zeros).
+fn parse_toml_int(raw: &str) -> Result<i64, String> {
+    let digits = raw
+        .strip_prefix('+')
+        .or_else(|| raw.strip_prefix('-'))
+        .unwrap_or(raw);
+    if digits.len() > 1 && digits.starts_with('0') {
+        return Err("malformed-gatekeeper-config".to_owned());
+    }
+    raw.parse::<i64>()
+        .map_err(|_| "malformed-gatekeeper-config".to_owned())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TomlScalar {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    ArrayStart,
+    ArrayComplete,
+}
+
+fn validate_toml_scalar_token(raw: &str) -> Result<TomlScalar, String> {
+    if raw == "true" {
+        return Ok(TomlScalar::Bool(true));
+    }
+    if raw == "false" {
+        return Ok(TomlScalar::Bool(false));
+    }
+    if raw.starts_with('"') {
+        return parse_toml_basic_string(raw).map(TomlScalar::Str);
+    }
+    parse_toml_int(raw).map(TomlScalar::Int)
+}
+
+const fn is_toml_ws(ch: char) -> bool {
+    matches!(ch, ' ' | '\t')
+}
+
+fn trim_toml_ws(s: &str) -> &str {
+    s.trim_matches(is_toml_ws)
+}
+
+fn trim_toml_ws_start(s: &str) -> &str {
+    s.trim_start_matches(is_toml_ws)
+}
+
+/// Parse and validate comma-separated scalar items inside a TOML array fragment while
+/// preserving cross-line comma state in `expecting_comma`.
+fn parse_toml_array_scalars(
+    fragment: &str,
+    expecting_comma: &mut bool,
+    out: &mut Vec<TomlScalar>,
+) -> Result<(), String> {
+    let mut rest = trim_toml_ws(fragment);
+    while !rest.is_empty() {
+        if *expecting_comma {
+            let Some(after_comma) = rest.strip_prefix(',') else {
+                return Err("malformed-gatekeeper-config".to_owned());
+            };
+            *expecting_comma = false;
+            rest = trim_toml_ws_start(after_comma);
+            if rest.is_empty() {
+                break;
+            }
+        }
+        let item_end = if rest.starts_with('"') {
+            let mut end = None;
+            let mut escaped = false;
+            for (idx, b) in rest.bytes().enumerate().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    end = Some(idx + 1);
+                    break;
+                }
+            }
+            end.ok_or_else(|| "malformed-gatekeeper-config".to_owned())?
+        } else {
+            rest.find(',').unwrap_or(rest.len())
+        };
+        let token = trim_toml_ws(&rest[..item_end]);
+        out.push(validate_toml_scalar_token(token)?);
+        rest = trim_toml_ws_start(&rest[item_end..]);
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            *expecting_comma = false;
+            rest = trim_toml_ws_start(after_comma);
+        } else {
+            *expecting_comma = true;
+            if !rest.is_empty() {
+                return Err("malformed-gatekeeper-config".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate comma-separated scalar items inside a TOML array fragment while preserving
+/// cross-line comma state in `expecting_comma`.
+fn validate_toml_array_items(fragment: &str, expecting_comma: &mut bool) -> Result<(), String> {
+    let mut scratch = Vec::new();
+    parse_toml_array_scalars(fragment, expecting_comma, &mut scratch)
+}
+
+fn parse_toml_value(raw: &str, expecting_comma: &mut bool) -> Result<TomlScalar, String> {
+    if let Some(after_open) = raw.strip_prefix('[') {
+        *expecting_comma = false;
+        if let Some(inner) = after_open.strip_suffix(']') {
+            validate_toml_array_items(inner, expecting_comma)?;
+            Ok(TomlScalar::ArrayComplete)
+        } else {
+            validate_toml_array_items(after_open, expecting_comma)?;
+            Ok(TomlScalar::ArrayStart)
+        }
+    } else {
+        validate_toml_scalar_token(raw)
+    }
+}
+
+type ScopedTomlPath = Vec<(String, usize)>;
+
+fn parse_table_path_segments(inner: &str) -> Result<Vec<String>, String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if in_quotes {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+            current.push(ch);
+        } else if ch == '.' {
+            let key = parse_toml_key(trim_toml_ws(&current))?;
+            parts.push(key);
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if in_quotes {
+        return Err("malformed-gatekeeper-config".to_owned());
+    }
+    let key = parse_toml_key(trim_toml_ws(&current))?;
+    parts.push(key);
+    Ok(parts)
+}
+
+/// Parse and completely validate `governance/gatekeeper.toml`, extracting root-level
+/// `gatekeeper_authority`, `minimum_independent_reviews`, `emergency_pre_merge_reviews`,
+/// `emergency_sec_deadline_hours`, and `max_evidence_validity_hours`.
+pub(crate) fn parse_gatekeeper_policy(gatekeeper_toml: &str) -> Result<GatekeeperPolicy, String> {
+    let mut seen_keys: BTreeSet<(ScopedTomlPath, String)> = BTreeSet::new();
+    let mut declared_tables: BTreeMap<ScopedTomlPath, bool> = BTreeMap::new();
+    let mut declared_array_tables: BTreeMap<ScopedTomlPath, usize> = BTreeMap::new();
+    let mut declared_scalar_paths: BTreeSet<ScopedTomlPath> = BTreeSet::new();
+    let mut current_table: ScopedTomlPath = Vec::new();
+    let mut in_array = false;
+    let mut array_expecting_comma = false;
+    let mut activation_enabled: Option<bool> = None;
+    let mut authority: Option<String> = None;
+    let mut expected_app_id: Option<u64> = None;
+    let mut required_check_context: Option<String> = None;
+    let mut allowed_ruleset_source_type: Option<String> = None;
+    let mut minimum_independent_reviews: Option<u64> = None;
+    let mut emergency_pre_merge_reviews: Option<u64> = None;
+    let mut emergency_sec_deadline_hours: Option<u64> = None;
+    let mut max_evidence_validity_hours: Option<u64> = None;
+
+    for raw_line in gatekeeper_toml.lines() {
+        let stripped_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line = trim_toml_ws(strip_toml_comment(stripped_cr));
+        if line.is_empty() {
+            continue;
+        }
+        if in_array {
+            if let Some(before_close) = line.strip_suffix(']') {
+                validate_toml_array_items(before_close, &mut array_expecting_comma)?;
+                in_array = false;
+                array_expecting_comma = false;
+            } else {
+                validate_toml_array_items(line, &mut array_expecting_comma)?;
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            let (is_array_table, raw_inner) = if let Some(inner) =
+                line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
+            {
+                (true, trim_toml_ws(inner))
+            } else if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                (false, trim_toml_ws(inner))
+            } else {
+                return Err("malformed-gatekeeper-config".to_owned());
+            };
+            let segments = parse_table_path_segments(raw_inner)?;
+            let mut scoped: ScopedTomlPath = Vec::with_capacity(segments.len());
+            for (idx_pos, seg) in segments.iter().enumerate() {
+                let is_last = idx_pos + 1 == segments.len();
+                let mut probe = scoped.clone();
+                probe.push((seg.clone(), 0));
+                if declared_scalar_paths.contains(&probe) {
+                    return Err("malformed-gatekeeper-config".to_owned());
+                }
+                if is_last {
+                    if is_array_table {
+                        if declared_tables.contains_key(&probe) {
+                            return Err("malformed-gatekeeper-config".to_owned());
+                        }
+                        let count = declared_array_tables.entry(probe).or_insert(0);
+                        *count += 1;
+                        scoped.push((seg.clone(), *count));
+                    } else {
+                        if declared_array_tables.contains_key(&probe) {
+                            return Err("duplicate-gatekeeper-config-table".to_owned());
+                        }
+                        match declared_tables.get_mut(&probe) {
+                            Some(explicit) if *explicit => {
+                                return Err("duplicate-gatekeeper-config-table".to_owned());
+                            }
+                            Some(explicit) => {
+                                *explicit = true;
+                            }
+                            None => {
+                                declared_tables.insert(probe, true);
+                            }
+                        }
+                        scoped.push((seg.clone(), 0));
+                    }
+                } else if let Some(&active_elem) = declared_array_tables.get(&probe) {
+                    scoped.push((seg.clone(), active_elem));
+                } else {
+                    declared_tables.entry(probe).or_insert(false);
+                    scoped.push((seg.clone(), 0));
+                }
+            }
+            current_table = scoped;
+            continue;
+        }
+        let Some((lhs, rhs)) = split_toml_kv(line) else {
+            return Err("malformed-gatekeeper-config".to_owned());
+        };
+        let key = parse_toml_key(trim_toml_ws(lhs))?;
+        let mut full_path = current_table.clone();
+        full_path.push((key.clone(), 0));
+        if declared_tables.contains_key(&full_path)
+            || declared_array_tables.contains_key(&full_path)
+        {
+            return Err("malformed-gatekeeper-config".to_owned());
+        }
+        if !seen_keys.insert((current_table.clone(), key.clone())) {
+            return Err("duplicate-gatekeeper-config-key".to_owned());
+        }
+        declared_scalar_paths.insert(full_path);
+        let val_raw = trim_toml_ws(rhs);
+        let parsed_val = parse_toml_value(val_raw, &mut array_expecting_comma);
+        if current_table.is_empty() {
+            match key.as_str() {
+                "activation_enabled" => match parsed_val {
+                    Ok(TomlScalar::Bool(b)) => activation_enabled = Some(b),
+                    _ => return Err("invalid-gatekeeper-activation-flag".to_owned()),
+                },
+                "gatekeeper_authority" => match parsed_val {
+                    Ok(TomlScalar::Str(s)) if is_valid_authority_name(&s) => {
+                        authority = Some(s);
+                    }
+                    _ => return Err("malformed-gatekeeper-authority".to_owned()),
+                },
+                "minimum_independent_reviews" => match parsed_val {
+                    Ok(TomlScalar::Int(n)) if n >= 2 => {
+                        minimum_independent_reviews = u64::try_from(n).ok();
+                    }
+                    _ => return Err("invalid-minimum-independent-reviews".to_owned()),
+                },
+                "emergency_pre_merge_reviews" => match parsed_val {
+                    Ok(TomlScalar::Int(n)) if n >= 1 => {
+                        emergency_pre_merge_reviews = u64::try_from(n).ok();
+                    }
+                    _ => return Err("invalid-emergency-pre-merge-reviews".to_owned()),
+                },
+                "emergency_sec_deadline_hours" => match parsed_val {
+                    Ok(TomlScalar::Int(n)) if (1..=72).contains(&n) => {
+                        emergency_sec_deadline_hours = u64::try_from(n).ok();
+                    }
+                    _ => return Err("invalid-emergency-sec-deadline-hours".to_owned()),
+                },
+                "max_evidence_validity_hours" => match parsed_val {
+                    Ok(TomlScalar::Int(n)) if (1..=168).contains(&n) => {
+                        max_evidence_validity_hours = u64::try_from(n).ok();
+                    }
+                    _ => return Err("invalid-max-evidence-validity-hours".to_owned()),
+                },
+                "schema_version" => match parsed_val {
+                    Ok(TomlScalar::Int(1)) => {}
+                    _ => return Err("malformed-gatekeeper-config".to_owned()),
+                },
+                "expected_app_id" => match parsed_val {
+                    Ok(TomlScalar::Int(n)) if n > 0 => {
+                        expected_app_id = u64::try_from(n).ok();
+                    }
+                    _ => return Err("malformed-gatekeeper-config".to_owned()),
+                },
+                "required_check_context" => match parsed_val {
+                    Ok(TomlScalar::Str(s)) if !s.trim().is_empty() => {
+                        required_check_context = Some(s);
+                    }
+                    _ => return Err("malformed-gatekeeper-config".to_owned()),
+                },
+                "allowed_ruleset_source_type" => match parsed_val {
+                    Ok(TomlScalar::Str(s)) if !s.trim().is_empty() => {
+                        allowed_ruleset_source_type = Some(s);
+                    }
+                    _ => return Err("malformed-gatekeeper-config".to_owned()),
+                },
+                _ => {
+                    let _ = parsed_val?;
+                    return Err("unknown-gatekeeper-config-key".to_owned());
+                }
+            }
+        } else if matches!(parsed_val?, TomlScalar::ArrayStart) {
+            in_array = true;
         }
     }
 
     if in_array {
-        return Err("unterminated-required-provider-lanes".to_owned());
+        return Err("malformed-gatekeeper-config".to_owned());
     }
-    if !found || lanes.is_empty() || lanes.iter().any(String::is_empty) {
-        return Err("missing-or-empty-required-provider-lanes".to_owned());
-    }
-    Ok(lanes)
+
+    let authority = authority.ok_or_else(|| "missing-or-empty-gatekeeper-authority".to_owned())?;
+    let expected_app_id =
+        expected_app_id.ok_or_else(|| "malformed-gatekeeper-config".to_owned())?;
+    let required_check_context =
+        required_check_context.ok_or_else(|| "malformed-gatekeeper-config".to_owned())?;
+    let allowed_ruleset_source_type =
+        allowed_ruleset_source_type.ok_or_else(|| "malformed-gatekeeper-config".to_owned())?;
+    let minimum_independent_reviews = minimum_independent_reviews
+        .ok_or_else(|| "missing-minimum-independent-reviews".to_owned())?;
+    let emergency_pre_merge_reviews = emergency_pre_merge_reviews
+        .filter(|&n| n < minimum_independent_reviews)
+        .ok_or_else(|| "invalid-emergency-pre-merge-reviews".to_owned())?;
+    let emergency_sec_deadline_hours = emergency_sec_deadline_hours
+        .ok_or_else(|| "invalid-emergency-sec-deadline-hours".to_owned())?;
+    let max_evidence_validity_hours = max_evidence_validity_hours
+        .ok_or_else(|| "missing-max-evidence-validity-hours".to_owned())?;
+    let activation_enabled =
+        activation_enabled.ok_or_else(|| "invalid-gatekeeper-activation-flag".to_owned())?;
+    Ok(GatekeeperPolicy {
+        activation_enabled,
+        authority,
+        expected_app_id,
+        required_check_context,
+        allowed_ruleset_source_type,
+        minimum_independent_reviews,
+        emergency_pre_merge_reviews,
+        emergency_sec_deadline_hours,
+        max_evidence_validity_hours,
+    })
 }
 
-/// Validate the schema, temporal validity window, commit binding, and detached signature
-/// syntax of a maintainer evidence payload without asserting cryptographic authenticity.
-pub(crate) fn validate_evidence_schema_for_lanes(
+/// Trusted reviewer/security-authorizer registry and contribution author/committer exclusion set
+/// required to establish true reviewer and emergency-authorizer independence during authenticated
+/// admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContributionIdentityContext<'a> {
+    /// Registered reviewer identities sourced from `governance/identities.toml`.
+    pub(crate) registered_reviewers: &'a BTreeSet<String>,
+    /// Registered security-role authorizer identities sourced from `governance/identities.toml`.
+    pub(crate) registered_security_authorizers: &'a BTreeSet<String>,
+    /// Canonical-ID -> lowercase Git/GitHub identity aliases sourced from
+    /// `governance/identities.toml` (`[reviewers.aliases]` / `[security_authorizers.aliases]`).
+    pub(crate) identity_aliases: &'a BTreeMap<String, BTreeSet<String>>,
+    /// Declared non-reviewer contributor identities sourced from
+    /// `governance/identities.toml` (`[contributors].non_reviewers`).
+    pub(crate) non_reviewer_contributors: &'a BTreeSet<String>,
+    /// Author and committer identities excluded from counting toward independent review quorum
+    /// or emergency security authorization.
+    pub(crate) excluded_identities: &'a BTreeSet<String>,
+}
+
+impl ContributionIdentityContext<'_> {
+    fn is_excluded(&self, canonical_id: &str) -> bool {
+        let lower_id = canonical_id.to_ascii_lowercase();
+        let excluded_has = |needle: &str| {
+            self.excluded_identities
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(needle))
+        };
+        if excluded_has(&lower_id) {
+            return true;
+        }
+        self.identity_aliases
+            .get(canonical_id)
+            .is_some_and(|aliases| aliases.iter().any(|alias| excluded_has(alias)))
+    }
+
+    fn is_mapped_contributor_identity(&self, observed: &str) -> bool {
+        self.registered_reviewers
+            .iter()
+            .chain(self.registered_security_authorizers.iter())
+            .any(|id| id.eq_ignore_ascii_case(observed))
+            || self
+                .identity_aliases
+                .values()
+                .any(|aliases| aliases.iter().any(|a| a.eq_ignore_ascii_case(observed)))
+            || self
+                .non_reviewer_contributors
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(observed))
+    }
+}
+
+/// Validate the schema, mode, distinct commit-bound reviewer quorum, temporal validity window,
+/// commit binding, and detached signature syntax of a gatekeeper evidence payload without
+/// asserting cryptographic authenticity or binding `reviewer_id` values to a trusted registry.
+///
+/// For authenticated admission, callers MUST use [`validate_evidence_schema_with_identities`]
+/// with registered identities from `governance/identities.toml` and excluded author/committer
+/// identities before verifying cryptographic signatures.
+pub(crate) fn validate_evidence_schema_for_policy(
     json: &str,
-    allowed_lanes: &[String],
+    policy: &GatekeeperPolicy,
     expected_commit: &str,
     as_of_unix: u64,
 ) -> Result<(), String> {
-    if allowed_lanes.is_empty() {
-        return Err("missing-or-empty-required-provider-lanes".to_owned());
+    validate_evidence_schema_inner(json, policy, expected_commit, as_of_unix, None)
+}
+
+/// Validate a gatekeeper evidence payload schema AND enforce reviewer registration and
+/// author/committer independence against [`ContributionIdentityContext`].
+pub(crate) fn validate_evidence_schema_with_identities(
+    json: &str,
+    policy: &GatekeeperPolicy,
+    expected_commit: &str,
+    as_of_unix: u64,
+    identities: &ContributionIdentityContext<'_>,
+) -> Result<(), String> {
+    validate_evidence_schema_inner(json, policy, expected_commit, as_of_unix, Some(identities))
+}
+
+fn validate_evidence_schema_inner(
+    json: &str,
+    policy: &GatekeeperPolicy,
+    expected_commit: &str,
+    as_of_unix: u64,
+    identities: Option<&ContributionIdentityContext<'_>>,
+) -> Result<(), String> {
+    if !is_valid_authority_name(&policy.authority) {
+        return Err("missing-or-empty-gatekeeper-authority".to_owned());
+    }
+    if policy.minimum_independent_reviews < 2 {
+        return Err("invalid-minimum-independent-reviews".to_owned());
+    }
+    if policy.emergency_pre_merge_reviews < 1
+        || policy.emergency_pre_merge_reviews >= policy.minimum_independent_reviews
+    {
+        return Err("invalid-emergency-pre-merge-reviews".to_owned());
+    }
+    if !(1..=72).contains(&policy.emergency_sec_deadline_hours) {
+        return Err("invalid-emergency-sec-deadline-hours".to_owned());
+    }
+    if !(1..=168).contains(&policy.max_evidence_validity_hours) {
+        return Err("invalid-max-evidence-validity-hours".to_owned());
     }
     if expected_commit.len() != 40 || !expected_commit.bytes().all(is_lower_hex) {
         return Err("invalid-expected-commit-sha".to_owned());
@@ -803,9 +1664,9 @@ pub(crate) fn validate_evidence_schema_for_lanes(
         return Err("invalid-evidence-json".to_owned());
     };
 
-    match map.get("lane") {
-        Some(JsonValue::String(lane)) if allowed_lanes.iter().any(|allowed| allowed == lane) => {}
-        _ => return Err("untrusted-provider-lane".to_owned()),
+    match map.get("authority") {
+        Some(JsonValue::String(authority)) if authority == &policy.authority => {}
+        _ => return Err("untrusted-gatekeeper-authority".to_owned()),
     }
 
     match map.get("verdict") {
@@ -813,10 +1674,11 @@ pub(crate) fn validate_evidence_schema_for_lanes(
         _ => return Err("evidence-verdict-not-pass".to_owned()),
     }
 
-    match map.get("score") {
-        Some(JsonValue::Number(JsonNumber::Uint(score))) if (95..=100).contains(score) => {}
-        _ => return Err("evidence-score-below-threshold".to_owned()),
-    }
+    let is_emergency = match map.get("review_mode") {
+        Some(JsonValue::String(mode)) if mode == "standard" => false,
+        Some(JsonValue::String(mode)) if mode == "emergency_sec" => true,
+        _ => return Err("invalid-review-mode".to_owned()),
+    };
 
     match map.get("commit_sha") {
         Some(JsonValue::String(sha)) if sha.len() == 40 && sha.bytes().all(is_lower_hex) => {
@@ -841,33 +1703,181 @@ pub(crate) fn validate_evidence_schema_for_lanes(
     if as_of_unix >= expires_at {
         return Err("evidence-expired".to_owned());
     }
+    let max_validity_secs = policy
+        .max_evidence_validity_hours
+        .checked_mul(3600)
+        .ok_or_else(|| "invalid-max-evidence-validity-hours".to_owned())?;
+    let max_expires_at = issued_at
+        .checked_add(max_validity_secs)
+        .ok_or_else(|| "evidence-validity-exceeds-policy".to_owned())?;
+    if expires_at > max_expires_at {
+        return Err("evidence-validity-exceeds-policy".to_owned());
+    }
 
     match map.get("signature") {
-        Some(JsonValue::String(sig))
-            if sig
-                .strip_prefix("sig:v1:")
-                .is_some_and(|hex| hex.len() >= 64 && hex.bytes().all(is_lower_hex)) => {}
+        Some(JsonValue::String(sig)) if is_valid_signature_syntax(sig) => {}
         _ => return Err("unsigned-evidence-payload".to_owned()),
     }
 
-    if map.len() != 7 {
+    let Some(JsonValue::Array(reviews)) = map.get("reviews") else {
+        return Err("insufficient-independent-reviews".to_owned());
+    };
+    let mut seen_reviewers = BTreeSet::new();
+    let mut seen_digests = BTreeSet::new();
+    for review in reviews {
+        let JsonValue::Object(rev_map) = review else {
+            return Err("invalid-review-attestation".to_owned());
+        };
+        let Some(JsonValue::String(reviewer_id)) = rev_map.get("reviewer_id") else {
+            return Err("invalid-review-attestation".to_owned());
+        };
+        if !is_valid_reviewer_id(reviewer_id) {
+            return Err("invalid-review-attestation".to_owned());
+        }
+        if let Some(ctx) = identities {
+            if !ctx.registered_reviewers.contains(reviewer_id) {
+                return Err("unregistered-reviewer-identity".to_owned());
+            }
+            if ctx.is_excluded(reviewer_id) {
+                return Err("non-independent-reviewer-identity".to_owned());
+            }
+        }
+        if !seen_reviewers.insert(reviewer_id.as_str()) {
+            return Err("duplicate-independent-reviewer".to_owned());
+        }
+        match rev_map.get("verdict") {
+            Some(JsonValue::String(v)) if v == "PASS" => {}
+            _ => return Err("evidence-verdict-not-pass".to_owned()),
+        }
+        match rev_map.get("commit_sha") {
+            Some(JsonValue::String(sha)) if sha == expected_commit => {}
+            _ => return Err("commit-sha-mismatch".to_owned()),
+        }
+        match rev_map.get("attestation_digest") {
+            Some(JsonValue::String(digest))
+                if digest.len() == 64 && digest.bytes().all(is_lower_hex) =>
+            {
+                if !seen_digests.insert(digest.as_str()) {
+                    return Err("duplicate-review-attestation-digest".to_owned());
+                }
+            }
+            _ => return Err("invalid-review-attestation-digest".to_owned()),
+        }
+        if rev_map.len() != 4 {
+            return Err("invalid-review-attestation".to_owned());
+        }
+    }
+
+    let review_count = u64::try_from(seen_reviewers.len()).unwrap_or(0);
+    let expected_field_count = if is_emergency {
+        let Some(JsonValue::Object(sec_auth)) = map.get("security_authorization") else {
+            return Err("missing-security-authorization".to_owned());
+        };
+        let Some(JsonValue::String(authorizer_id)) = sec_auth.get("authorizer_id") else {
+            return Err("invalid-security-authorization".to_owned());
+        };
+        if !is_valid_reviewer_id(authorizer_id) {
+            return Err("invalid-security-authorization".to_owned());
+        }
+        if seen_reviewers.contains(authorizer_id.as_str()) {
+            return Err("non-independent-security-authorizer".to_owned());
+        }
+        if let Some(ctx) = identities {
+            if !ctx.registered_security_authorizers.contains(authorizer_id) {
+                if ctx.registered_reviewers.contains(authorizer_id) {
+                    return Err("unauthorized-security-authorizer-role".to_owned());
+                }
+                return Err("unregistered-security-authorizer".to_owned());
+            }
+            if ctx.is_excluded(authorizer_id) {
+                return Err("non-independent-security-authorizer".to_owned());
+            }
+        }
+        match sec_auth.get("role") {
+            Some(JsonValue::String(role)) if role == "security" => {}
+            _ => return Err("invalid-security-authorization".to_owned()),
+        }
+        match sec_auth.get("commit_sha") {
+            Some(JsonValue::String(sha)) if sha == expected_commit => {}
+            _ => return Err("commit-sha-mismatch".to_owned()),
+        }
+        match sec_auth.get("signature") {
+            Some(JsonValue::String(sig)) if is_valid_signature_syntax(sig) => {}
+            _ => return Err("invalid-security-authorization".to_owned()),
+        }
+        let max_deadline = issued_at
+            .checked_add(
+                policy
+                    .emergency_sec_deadline_hours
+                    .checked_mul(3600)
+                    .ok_or_else(|| "invalid-emergency-sec-deadline-hours".to_owned())?,
+            )
+            .ok_or_else(|| "invalid-emergency-followup-deadline".to_owned())?;
+        let followup_deadline = match sec_auth.get("followup_deadline_unix") {
+            Some(JsonValue::Number(JsonNumber::Uint(ts)))
+                if *ts > issued_at && *ts <= max_deadline =>
+            {
+                *ts
+            }
+            _ => return Err("invalid-emergency-followup-deadline".to_owned()),
+        };
+        if sec_auth.len() != 5 {
+            return Err("invalid-security-authorization".to_owned());
+        }
+        if review_count < policy.emergency_pre_merge_reviews {
+            return Err("insufficient-independent-reviews".to_owned());
+        }
+        if review_count < policy.minimum_independent_reviews {
+            if as_of_unix >= followup_deadline {
+                return Err("emergency-followup-overdue".to_owned());
+            }
+            if expires_at > followup_deadline {
+                return Err("emergency-partial-evidence-exceeds-deadline".to_owned());
+            }
+        }
+        9
+    } else {
+        if review_count < policy.minimum_independent_reviews {
+            return Err("insufficient-independent-reviews".to_owned());
+        }
+        8
+    };
+
+    if map.len() != expected_field_count {
         return Err("unexpected-evidence-fields".to_owned());
+    }
+
+    if let Some(ctx) = identities {
+        for observed in ctx.excluded_identities {
+            if !ctx.is_mapped_contributor_identity(observed) {
+                return Err("unmapped-contributor-identity".to_owned());
+            }
+        }
     }
 
     Ok(())
 }
 
-/// Verify an evidence payload with cryptographic authentication.
+/// Verify an evidence payload with cryptographic authentication and identity enforcement.
 ///
 /// Always fails closed until `RFC-0002` provisions a vetted signature verifier backed by
-/// pinned public keys from `governance/identities.toml`.
+/// pinned public keys from `governance/identities.toml`. Schema validation runs through
+/// [`validate_evidence_schema_with_identities`] so reviewer registration and contribution
+/// identity exclusion are enforced before any future authenticated admission.
 pub(crate) fn verify_authenticated_evidence(
     json: &str,
-    allowed_lanes: &[String],
+    policy: &GatekeeperPolicy,
     expected_commit: &str,
     as_of_unix: u64,
+    identities: &ContributionIdentityContext<'_>,
 ) -> Result<(), String> {
-    validate_evidence_schema_for_lanes(json, allowed_lanes, expected_commit, as_of_unix)?;
+    validate_evidence_schema_with_identities(
+        json,
+        policy,
+        expected_commit,
+        as_of_unix,
+        identities,
+    )?;
     Err("blocked: cryptographic-signature-verifier-unprovisioned".to_owned())
 }
 
@@ -882,9 +1892,54 @@ mod tests {
     const SAMPLE_NOW: u64 = 1_700_000_500;
     const SAMPLE_EXPIRES: u64 = 1_700_001_000;
 
+    const SAMPLE_AUTHORITY: &str = "munio-gatekeeper";
+    const SAMPLE_DIGEST_A: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SAMPLE_DIGEST_B: &str =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn sample_policy() -> GatekeeperPolicy {
+        GatekeeperPolicy {
+            activation_enabled: false,
+            authority: SAMPLE_AUTHORITY.to_owned(),
+            expected_app_id: 5_978_459,
+            required_check_context: "munio/gatekeeper".to_owned(),
+            allowed_ruleset_source_type: "Repository".to_owned(),
+            minimum_independent_reviews: 2,
+            emergency_pre_merge_reviews: 1,
+            emergency_sec_deadline_hours: 72,
+            max_evidence_validity_hours: 24,
+        }
+    }
+
+    fn sample_reviews(sha: &str) -> String {
+        format!(
+            r#"[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_A}"}},{{"reviewer_id":"rev-02","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_B}"}}]"#
+        )
+    }
+
+    fn sample_single_review(sha: &str) -> String {
+        format!(
+            r#"[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_A}"}}]"#
+        )
+    }
+
+    fn sample_standard_payload(
+        auth: &str,
+        verdict: &str,
+        sha: &str,
+        issued: u64,
+        expires: u64,
+        sig: &str,
+        reviews: &str,
+    ) -> String {
+        format!(
+            r#"{{"authority":"{auth}","verdict":"{verdict}","review_mode":"standard","reviews":{reviews},"commit_sha":"{sha}","issued_at_unix":{issued},"expires_at_unix":{expires},"signature":"{sig}"}}"#
+        )
+    }
+
     fn validate_evidence_schema(json: &str) -> Result<(), String> {
-        let lanes = vec!["lane-a".to_owned(), "lane-b".to_owned()];
-        validate_evidence_schema_for_lanes(json, &lanes, SAMPLE_SHA, SAMPLE_NOW)
+        validate_evidence_schema_for_policy(json, &sample_policy(), SAMPLE_SHA, SAMPLE_NOW)
     }
 
     #[test]
@@ -908,198 +1963,454 @@ mod tests {
     }
 
     #[test]
-    fn evidence_schema_enforces_lane_verdict_score_sha_window_signature_and_auth_fail_closed() {
+    fn evidence_schema_enforces_authority_quorum_emergency_mode_window_signature_and_fail_closed() {
         let sha = SAMPLE_SHA;
         let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
         let sig = SAMPLE_SIG;
-        let lanes = vec!["lane-a".to_owned(), "lane-b".to_owned()];
-        let lane_a_ok = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":95,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
-        );
-        let lane_b_ok = format!(
-            r#"{{"lane":"lane-b","verdict":"PASS","score":100,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_NOW},"expires_at_unix":{},"signature":"{sig}"}}"#,
-            SAMPLE_NOW + 1
-        );
-        assert_eq!(validate_evidence_schema(&lane_a_ok), Ok(()));
-        assert_eq!(validate_evidence_schema(&lane_b_ok), Ok(()));
+        let auth = SAMPLE_AUTHORITY;
+        let policy = sample_policy();
+        let reviews = sample_reviews(sha);
+        let single_review = sample_single_review(sha);
 
-        // Authenticated verification always fails closed until RFC-0002 provisions signature verification.
+        let valid_ok = sample_standard_payload(
+            auth,
+            "PASS",
+            sha,
+            SAMPLE_ISSUED,
+            SAMPLE_EXPIRES,
+            sig,
+            &reviews,
+        );
+        let boundary_ok =
+            sample_standard_payload(auth, "PASS", sha, SAMPLE_NOW, SAMPLE_NOW + 1, sig, &reviews);
+        assert_eq!(validate_evidence_schema(&valid_ok), Ok(()));
+        assert_eq!(validate_evidence_schema(&boundary_ok), Ok(()));
+
+        // Authenticated verification enforces identity registration & exclusion and always
+        // fails closed until RFC-0002 provisions signature verification.
+        let registered_reviewers = BTreeSet::from(["rev_01".to_owned(), "rev-02".to_owned()]);
+        let partial_reviewers = BTreeSet::from(["rev_01".to_owned()]);
+        let registered_sec = BTreeSet::from(["sec-lead".to_owned()]);
+        let excluded_author = BTreeSet::from(["pr-author".to_owned()]);
+        let non_reviewer_contributors = BTreeSet::from(["pr-author".to_owned()]);
+        let excluded_empty = BTreeSet::new();
+        let excluded_self = BTreeSet::from(["rev-02".to_owned()]);
+        let empty_aliases = BTreeMap::new();
+        let identities = ContributionIdentityContext {
+            registered_reviewers: &registered_reviewers,
+            registered_security_authorizers: &registered_sec,
+            identity_aliases: &empty_aliases,
+            non_reviewer_contributors: &non_reviewer_contributors,
+            excluded_identities: &excluded_author,
+        };
         assert_eq!(
-            verify_authenticated_evidence(&lane_a_ok, &lanes, sha, SAMPLE_NOW),
+            verify_authenticated_evidence(&valid_ok, &policy, sha, SAMPLE_NOW, &identities),
             Err("blocked: cryptographic-signature-verifier-unprovisioned".to_owned())
         );
-        // Invalid schema still surfaces its schema error before the verifier-unprovisioned block.
         assert_eq!(
-            verify_authenticated_evidence("{}", &lanes, sha, SAMPLE_NOW),
-            Err("untrusted-provider-lane".to_owned())
+            verify_authenticated_evidence("{}", &policy, sha, SAMPLE_NOW, &identities),
+            Err("untrusted-gatekeeper-authority".to_owned())
+        );
+        let unregistered_ctx = ContributionIdentityContext {
+            registered_reviewers: &partial_reviewers,
+            registered_security_authorizers: &registered_sec,
+            identity_aliases: &empty_aliases,
+            non_reviewer_contributors: &excluded_empty,
+            excluded_identities: &excluded_empty,
+        };
+        assert_eq!(
+            verify_authenticated_evidence(&valid_ok, &policy, sha, SAMPLE_NOW, &unregistered_ctx),
+            Err("unregistered-reviewer-identity".to_owned())
+        );
+        let excluded_ctx = ContributionIdentityContext {
+            registered_reviewers: &registered_reviewers,
+            registered_security_authorizers: &registered_sec,
+            identity_aliases: &empty_aliases,
+            non_reviewer_contributors: &excluded_empty,
+            excluded_identities: &excluded_self,
+        };
+        assert_eq!(
+            verify_authenticated_evidence(&valid_ok, &policy, sha, SAMPLE_NOW, &excluded_ctx),
+            Err("non-independent-reviewer-identity".to_owned())
+        );
+        // Unmapped contributor identity (neither a registered reviewer/authorizer nor declared
+        // in `[contributors].non_reviewers`) must fail closed.
+        let unmapped_ctx = ContributionIdentityContext {
+            registered_reviewers: &registered_reviewers,
+            registered_security_authorizers: &registered_sec,
+            identity_aliases: &empty_aliases,
+            non_reviewer_contributors: &excluded_empty,
+            excluded_identities: &excluded_author,
+        };
+        assert_eq!(
+            verify_authenticated_evidence(&valid_ok, &policy, sha, SAMPLE_NOW, &unmapped_ctx),
+            Err("unmapped-contributor-identity".to_owned())
         );
 
-        let bad_lane = format!(
-            r#"{{"lane":"unknown","verdict":"PASS","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
+        // EMERGENCY-SEC mode: 1 review + valid security_authorization within 72h deadline passes schema.
+        let max_deadline = SAMPLE_ISSUED + 72 * 3600;
+        let emergency_ok = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"sec-lead","role":"security","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":{max_deadline}}}}}"#
         );
-        assert_eq!(
-            validate_evidence_schema(&bad_lane),
-            Err("untrusted-provider-lane".to_owned())
-        );
+        assert_eq!(validate_evidence_schema(&emergency_ok), Ok(()));
 
-        let bad_verdict = format!(
-            r#"{{"lane":"lane-a","verdict":"FAIL","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
+        // Emergency mode missing security_authorization, missing/bad authorizer_id, wrong role,
+        // bad commit, bad sig, bad deadline, extra field.
+        let emergency_no_auth = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
         );
         assert_eq!(
-            validate_evidence_schema(&bad_verdict),
-            Err("evidence-verdict-not-pass".to_owned())
+            validate_evidence_schema(&emergency_no_auth),
+            Err("missing-security-authorization".to_owned())
         );
-
-        let low_score = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":94,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
-        );
-        assert_eq!(
-            validate_evidence_schema(&low_score),
-            Err("evidence-score-below-threshold".to_owned())
-        );
-
-        let high_score = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":101,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
+        let emergency_missing_authorizer = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"role":"security","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":{max_deadline}}}}}"#
         );
         assert_eq!(
-            validate_evidence_schema(&high_score),
-            Err("evidence-score-below-threshold".to_owned())
+            validate_evidence_schema(&emergency_missing_authorizer),
+            Err("invalid-security-authorization".to_owned())
         );
-
-        let bad_sha = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"short","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
-        );
-        assert_eq!(
-            validate_evidence_schema(&bad_sha),
-            Err("invalid-evidence-commit-sha".to_owned())
-        );
-
-        let bad_sha_chars = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"g123456789abcdef0123456789abcdef01234567","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
+        let emergency_bad_authorizer = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"bad id!","role":"security","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":{max_deadline}}}}}"#
         );
         assert_eq!(
-            validate_evidence_schema(&bad_sha_chars),
-            Err("invalid-evidence-commit-sha".to_owned())
+            validate_evidence_schema(&emergency_bad_authorizer),
+            Err("invalid-security-authorization".to_owned())
         );
-
-        let replayed_sha = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{other_sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
+        let emergency_reviewer_as_authorizer = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"rev_01","role":"security","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":{max_deadline}}}}}"#
         );
         assert_eq!(
-            validate_evidence_schema(&replayed_sha),
+            validate_evidence_schema(&emergency_reviewer_as_authorizer),
+            Err("non-independent-security-authorizer".to_owned())
+        );
+        let emergency_bad_role = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"sec-lead","role":"lead","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":{max_deadline}}}}}"#
+        );
+        assert_eq!(
+            validate_evidence_schema(&emergency_bad_role),
+            Err("invalid-security-authorization".to_owned())
+        );
+        let emergency_bad_commit = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"sec-lead","role":"security","commit_sha":"{other_sha}","signature":"{sig}","followup_deadline_unix":{max_deadline}}}}}"#
+        );
+        assert_eq!(
+            validate_evidence_schema(&emergency_bad_commit),
             Err("commit-sha-mismatch".to_owned())
         );
+        let emergency_bad_sig = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"sec-lead","role":"security","commit_sha":"{sha}","signature":"bad","followup_deadline_unix":{max_deadline}}}}}"#
+        );
+        assert_eq!(
+            validate_evidence_schema(&emergency_bad_sig),
+            Err("invalid-security-authorization".to_owned())
+        );
+        let emergency_deadline_too_late = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"sec-lead","role":"security","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":{}}}}}"#,
+            max_deadline + 1
+        );
+        assert_eq!(
+            validate_evidence_schema(&emergency_deadline_too_late),
+            Err("invalid-emergency-followup-deadline".to_owned())
+        );
+        let emergency_deadline_not_after = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"sec-lead","role":"security","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":{SAMPLE_ISSUED}}}}}"#
+        );
+        assert_eq!(
+            validate_evidence_schema(&emergency_deadline_not_after),
+            Err("invalid-emergency-followup-deadline".to_owned())
+        );
+        let emergency_extra_sec_field = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"sec-lead","role":"security","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":{max_deadline},"extra":1}}}}"#
+        );
+        assert_eq!(
+            validate_evidence_schema(&emergency_extra_sec_field),
+            Err("invalid-security-authorization".to_owned())
+        );
+        let emergency_zero_reviews = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"emergency_sec","reviews":[],"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","security_authorization":{{"authorizer_id":"sec-lead","role":"security","commit_sha":"{sha}","signature":"{sig}","followup_deadline_unix":{max_deadline}}}}}"#
+        );
+        assert_eq!(
+            validate_evidence_schema(&emergency_zero_reviews),
+            Err("insufficient-independent-reviews".to_owned())
+        );
 
+        // Standard mode errors.
+        assert_eq!(
+            validate_evidence_schema(&sample_standard_payload(
+                "unknown",
+                "PASS",
+                sha,
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                sig,
+                &reviews
+            )),
+            Err("untrusted-gatekeeper-authority".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "FAIL",
+                sha,
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                sig,
+                &reviews
+            )),
+            Err("evidence-verdict-not-pass".to_owned())
+        );
+        let bad_mode = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"bypass","reviews":{reviews},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
+        );
+        assert_eq!(
+            validate_evidence_schema(&bad_mode),
+            Err("invalid-review-mode".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                sha,
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                sig,
+                &single_review
+            )),
+            Err("insufficient-independent-reviews".to_owned())
+        );
+
+        // Duplicate reviewer_id, invalid reviewer_id, non-PASS review, mismatched review commit, bad digest, extra review field, non-object review.
+        let dup_reviews = format!(
+            r#"[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_A}"}},{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_B}"}}]"#
+        );
+        assert_eq!(
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                sha,
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                sig,
+                &dup_reviews
+            )),
+            Err("duplicate-independent-reviewer".to_owned())
+        );
+        for (bad_rev, expected_err) in [
+            (r#"[123]"#.to_owned(), "invalid-review-attestation"),
+            (
+                format!(
+                    r#"[{{"reviewer_id":123,"verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_A}"}}]"#
+                ),
+                "invalid-review-attestation",
+            ),
+            (
+                format!(
+                    r#"[{{"reviewer_id":"ab","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_A}"}}]"#
+                ),
+                "invalid-review-attestation",
+            ),
+            (
+                format!(
+                    r#"[{{"reviewer_id":"REV_01","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_A}"}}]"#
+                ),
+                "invalid-review-attestation",
+            ),
+            (
+                format!(
+                    r#"[{{"reviewer_id":"rev_01","verdict":"FAIL","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_A}"}}]"#
+                ),
+                "evidence-verdict-not-pass",
+            ),
+            (
+                format!(
+                    r#"[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{other_sha}","attestation_digest":"{SAMPLE_DIGEST_A}"}}]"#
+                ),
+                "commit-sha-mismatch",
+            ),
+            (
+                format!(
+                    r#"[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"short"}}]"#
+                ),
+                "invalid-review-attestation-digest",
+            ),
+            (
+                format!(
+                    r#"[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"g{}"}}]"#,
+                    "a".repeat(63)
+                ),
+                "invalid-review-attestation-digest",
+            ),
+            (
+                format!(
+                    r#"[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{sha}","attestation_digest":"{SAMPLE_DIGEST_A}","extra":1}}]"#
+                ),
+                "invalid-review-attestation",
+            ),
+        ] {
+            assert_eq!(
+                validate_evidence_schema(&sample_standard_payload(
+                    auth,
+                    "PASS",
+                    sha,
+                    SAMPLE_ISSUED,
+                    SAMPLE_EXPIRES,
+                    sig,
+                    &bad_rev
+                )),
+                Err(expected_err.to_owned())
+            );
+        }
+
+        // Commit, window, signature, and JSON structure errors.
+        assert_eq!(
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                "short",
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                sig,
+                &reviews
+            )),
+            Err("invalid-evidence-commit-sha".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                "g123456789abcdef0123456789abcdef01234567",
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                sig,
+                &reviews
+            )),
+            Err("invalid-evidence-commit-sha".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                other_sha,
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                sig,
+                &reviews
+            )),
+            Err("commit-sha-mismatch".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                sha,
+                SAMPLE_NOW + 1,
+                SAMPLE_EXPIRES,
+                sig,
+                &reviews
+            )),
+            Err("evidence-not-yet-valid".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                sha,
+                SAMPLE_ISSUED,
+                SAMPLE_NOW,
+                sig,
+                &reviews
+            )),
+            Err("evidence-expired".to_owned())
+        );
         let missing_issued = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"standard","reviews":{reviews},"commit_sha":"{sha}","expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_schema(&missing_issued),
             Err("invalid-evidence-issued-at".to_owned())
         );
-
         let missing_expires = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"signature":"{sig}"}}"#
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"standard","reviews":{reviews},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_schema(&missing_expires),
             Err("invalid-evidence-expires-at".to_owned())
         );
-
-        let not_yet_valid = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","issued_at_unix":{},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#,
-            SAMPLE_NOW + 1
-        );
-        assert_eq!(
-            validate_evidence_schema(&not_yet_valid),
-            Err("evidence-not-yet-valid".to_owned())
-        );
-
-        let expired_at_boundary = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_NOW},"signature":"{sig}"}}"#
-        );
-        assert_eq!(
-            validate_evidence_schema(&expired_at_boundary),
-            Err("evidence-expired".to_owned())
-        );
-
         let missing_sig = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES}}}"#
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"standard","reviews":{reviews},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES}}}"#
         );
         assert_eq!(
             validate_evidence_schema(&missing_sig),
             Err("unsigned-evidence-payload".to_owned())
         );
-
-        let short_sig = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"sig:v1:{}"}}"#,
-            "a".repeat(63)
-        );
+        let short_sig = format!("sig:v1:{}", "a".repeat(63));
         assert_eq!(
-            validate_evidence_schema(&short_sig),
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                sha,
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                &short_sig,
+                &reviews
+            )),
             Err("unsigned-evidence-payload".to_owned())
         );
-
-        let non_hex_sig = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"sig:v1:g{}"}}"#,
-            "a".repeat(63)
-        );
+        let non_hex_sig = format!("sig:v1:g{}", "a".repeat(63));
         assert_eq!(
-            validate_evidence_schema(&non_hex_sig),
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                sha,
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                &non_hex_sig,
+                &reviews
+            )),
             Err("unsigned-evidence-payload".to_owned())
         );
-
-        let bad_prefix_sig = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"raw:{}"}}"#,
-            "a".repeat(64)
-        );
+        let bad_prefix_sig = format!("raw:{}", "a".repeat(64));
         assert_eq!(
-            validate_evidence_schema(&bad_prefix_sig),
+            validate_evidence_schema(&sample_standard_payload(
+                auth,
+                "PASS",
+                sha,
+                SAMPLE_ISSUED,
+                SAMPLE_EXPIRES,
+                &bad_prefix_sig,
+                &reviews
+            )),
             Err("unsigned-evidence-payload".to_owned())
         );
-
+        let missing_reviews = format!(
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"standard","commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
+        );
+        assert_eq!(
+            validate_evidence_schema(&missing_reviews),
+            Err("insufficient-independent-reviews".to_owned())
+        );
         assert_eq!(
             validate_evidence_schema("{}"),
-            Err("untrusted-provider-lane".to_owned())
+            Err("untrusted-gatekeeper-authority".to_owned())
         );
         assert_eq!(
-            validate_evidence_schema(r#"{"lane":"lane-a"}"#),
-            Err("evidence-verdict-not-pass".to_owned())
-        );
-        assert_eq!(
-            validate_evidence_schema(r#"{"lane":"lane-a","verdict":"PASS","score":}"#),
+            validate_evidence_schema(r#"{"authority":"munio-gatekeeper","verdict":}"#),
             Err("invalid-evidence-json".to_owned())
         );
         assert_eq!(
             validate_evidence_schema("[]"),
             Err("invalid-evidence-json".to_owned())
         );
-        assert_eq!(
-            validate_evidence_schema(r#"{"lane":"lane-a","verdict":"PASS","score":"nan"}"#),
-            Err("evidence-score-below-threshold".to_owned())
-        );
-        assert_eq!(
-            validate_evidence_schema(r#"{"lane":"lane-a","verdict":"PASS","score":96}"#),
-            Err("invalid-evidence-commit-sha".to_owned())
-        );
-
-        // Reject nested spoofed keys, duplicate keys, and unexpected extra fields.
-        let nested_spoof = format!(
-            r#"{{"meta":{{"verdict":"PASS","score":99}},"lane":"lane-a","verdict":"FAIL","score":40,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
-        );
-        assert_eq!(
-            validate_evidence_schema(&nested_spoof),
-            Err("evidence-verdict-not-pass".to_owned())
-        );
         let duplicate_key = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","verdict":"FAIL","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
+            r#"{{"authority":"{auth}","verdict":"PASS","verdict":"FAIL","review_mode":"standard","reviews":{reviews},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}"}}"#
         );
         assert_eq!(
             validate_evidence_schema(&duplicate_key),
             Err("invalid-evidence-json".to_owned())
         );
         let extra_field = format!(
-            r#"{{"lane":"lane-a","verdict":"PASS","score":96,"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","extra":1}}"#
+            r#"{{"authority":"{auth}","verdict":"PASS","review_mode":"standard","reviews":{reviews},"commit_sha":"{sha}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{sig}","extra":1}}"#
         );
         assert_eq!(
             validate_evidence_schema(&extra_field),
@@ -1331,8 +2642,11 @@ mutation_requirement = "none"
         );
         assert_eq!(
             parse_json_strict("-0.5"),
-            Ok(JsonValue::Number(JsonNumber::Other))
+            Ok(JsonValue::Number(JsonNumber::Other("-0.5".to_owned())))
         );
+        assert_ne!(parse_json_strict("1.5"), parse_json_strict("1.6"));
+        assert_ne!(parse_json_strict("-1"), parse_json_strict("-2"));
+        assert_ne!(parse_json_strict("1e2"), parse_json_strict("1e3"));
 
         let exact_array_depth = format!("{}0{}", "[".repeat(64), "]".repeat(64));
         assert!(parse_json_strict(&exact_array_depth).is_ok());
@@ -1443,65 +2757,923 @@ ignored = true
     }
 
     #[test]
-    fn parse_required_provider_lanes_and_dynamic_validation_work() {
-        let cfg = "required_provider_lanes = [\"alpha\", \"beta\"]\n";
-        let lanes_res = parse_required_provider_lanes(cfg);
-        assert_eq!(lanes_res, Ok(vec!["alpha".to_owned(), "beta".to_owned()]));
-        let Ok(lanes) = lanes_res else {
+    fn parse_gatekeeper_policy_and_dynamic_validation_work() {
+        let cfg = "\
+# comment
+schema_version = 1
+activation_enabled = false
+gatekeeper_authority = \"munio-gatekeeper\" # trailing
+expected_app_id = 5978459
+required_check_context = \"munio/gatekeeper\"
+allowed_ruleset_source_type = \"Repository\"
+minimum_independent_reviews = +2 # signed positive integer is valid TOML
+emergency_pre_merge_reviews = 1
+emergency_sec_deadline_hours = 72
+max_evidence_validity_hours = 24
+[nested.section]
+gatekeeper_authority = \"ignored\"
+tags = [\"a\", \"b\"]
+multiline = [
+  \"x\",
+  \"y\",
+]
+items = [\"one\", 2, true]
+";
+        let policy_res = parse_gatekeeper_policy(cfg);
+        assert_eq!(
+            policy_res,
+            Ok(GatekeeperPolicy {
+                activation_enabled: false,
+                authority: "munio-gatekeeper".to_owned(),
+                expected_app_id: 5_978_459,
+                required_check_context: "munio/gatekeeper".to_owned(),
+                allowed_ruleset_source_type: "Repository".to_owned(),
+                minimum_independent_reviews: 2,
+                emergency_pre_merge_reviews: 1,
+                emergency_sec_deadline_hours: 72,
+                max_evidence_validity_hours: 24,
+            })
+        );
+        // Equivalent whitespace spelling `activation_enabled=true` parses as `true`.
+        let compact_enabled = "\
+activation_enabled=true
+expected_app_id = 5978459
+required_check_context = \"munio/gatekeeper\"
+allowed_ruleset_source_type = \"Repository\"
+gatekeeper_authority = \"munio-gatekeeper\"
+minimum_independent_reviews = 2
+emergency_pre_merge_reviews = 1
+emergency_sec_deadline_hours = 72
+max_evidence_validity_hours = 24
+";
+        assert_eq!(
+            parse_gatekeeper_policy(compact_enabled).map(|p| p.activation_enabled),
+            Ok(true)
+        );
+        // Unknown root keys and non-boolean activation flags must fail closed.
+        assert_eq!(
+            parse_gatekeeper_policy(&format!("{compact_enabled}unknown_key = 1\n")),
+            Err("unknown-gatekeeper-config-key".to_owned())
+        );
+        assert_eq!(
+            parse_gatekeeper_policy(
+                &compact_enabled
+                    .replace("activation_enabled=true", "activation_enabled = \"true\"")
+            ),
+            Err("invalid-gatekeeper-activation-flag".to_owned())
+        );
+        assert_eq!(
+            parse_gatekeeper_policy(
+                &compact_enabled.replace("activation_enabled=true", "activation_enabled = 1")
+            ),
+            Err("invalid-gatekeeper-activation-flag".to_owned())
+        );
+        let Ok(policy) = policy_res else {
             return;
         };
-        assert_eq!(lanes, vec!["alpha".to_owned(), "beta".to_owned()]);
 
-        let multiline = "required_provider_lanes = [\n  \"alpha\",\n  \"gamma\",\n]\n";
-        assert_eq!(
-            parse_required_provider_lanes(multiline),
-            Ok(vec!["alpha".to_owned(), "gamma".to_owned()])
-        );
-
-        let payload_alpha = format!(
-            r#"{{"lane":"alpha","verdict":"PASS","score":96,"commit_sha":"{SAMPLE_SHA}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{SAMPLE_SIG}"}}"#
-        );
-        let payload_removed = format!(
-            r#"{{"lane":"removed","verdict":"PASS","score":96,"commit_sha":"{SAMPLE_SHA}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{SAMPLE_SIG}"}}"#
+        let reviews = sample_reviews(SAMPLE_SHA);
+        let payload_ok = sample_standard_payload(
+            "munio-gatekeeper",
+            "PASS",
+            SAMPLE_SHA,
+            SAMPLE_ISSUED,
+            SAMPLE_EXPIRES,
+            SAMPLE_SIG,
+            &reviews,
         );
         assert_eq!(
-            validate_evidence_schema_for_lanes(&payload_alpha, &lanes, SAMPLE_SHA, SAMPLE_NOW),
+            validate_evidence_schema_for_policy(&payload_ok, &policy, SAMPLE_SHA, SAMPLE_NOW),
+            Ok(())
+        );
+        for (bad_policy, expected_err) in [
+            (
+                GatekeeperPolicy {
+                    authority: "   ".to_owned(),
+                    ..sample_policy()
+                },
+                "missing-or-empty-gatekeeper-authority",
+            ),
+            (
+                GatekeeperPolicy {
+                    minimum_independent_reviews: 1,
+                    ..sample_policy()
+                },
+                "invalid-minimum-independent-reviews",
+            ),
+            (
+                GatekeeperPolicy {
+                    emergency_pre_merge_reviews: 0,
+                    ..sample_policy()
+                },
+                "invalid-emergency-pre-merge-reviews",
+            ),
+            (
+                GatekeeperPolicy {
+                    emergency_pre_merge_reviews: 2,
+                    ..sample_policy()
+                },
+                "invalid-emergency-pre-merge-reviews",
+            ),
+            (
+                GatekeeperPolicy {
+                    emergency_sec_deadline_hours: 0,
+                    ..sample_policy()
+                },
+                "invalid-emergency-sec-deadline-hours",
+            ),
+            (
+                GatekeeperPolicy {
+                    emergency_sec_deadline_hours: 73,
+                    ..sample_policy()
+                },
+                "invalid-emergency-sec-deadline-hours",
+            ),
+            (
+                GatekeeperPolicy {
+                    max_evidence_validity_hours: 0,
+                    ..sample_policy()
+                },
+                "invalid-max-evidence-validity-hours",
+            ),
+        ] {
+            assert_eq!(
+                validate_evidence_schema_for_policy(
+                    &payload_ok,
+                    &bad_policy,
+                    SAMPLE_SHA,
+                    SAMPLE_NOW
+                ),
+                Err(expected_err.to_owned())
+            );
+        }
+        assert_eq!(
+            validate_evidence_schema_for_policy(&payload_ok, &policy, "0123", SAMPLE_NOW),
+            Err("invalid-expected-commit-sha".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_schema_for_policy(&payload_ok, &policy, &"g".repeat(40), SAMPLE_NOW),
+            Err("invalid-expected-commit-sha".to_owned())
+        );
+
+        let base_valid = "activation_enabled = false\ngatekeeper_authority = \"munio-gatekeeper\"\nexpected_app_id = 5978459\nrequired_check_context = \"munio/gatekeeper\"\nallowed_ruleset_source_type = \"Repository\"\nminimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\nmax_evidence_validity_hours = 24\n[meta]\n\"quoted=key\" = \"hello world\"\nzero_val = 0\n";
+        assert!(parse_gatekeeper_policy(base_valid).is_ok());
+
+        let required_app_fields = "expected_app_id = 5978459\nrequired_check_context = \"munio/gatekeeper\"\nallowed_ruleset_source_type = \"Repository\"\n";
+        // Complete TOML validation rejects unterminated headers, invalid values, leading-zero ints, quoted duplicate keys, and unterminated arrays.
+        for (bad_toml, expected_err) in [
+            ("", "missing-or-empty-gatekeeper-authority"),
+            (
+                "[other]\ngatekeeper_authority = \"munio-gatekeeper\"\nminimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\n",
+                "missing-or-empty-gatekeeper-authority",
+            ),
+            (
+                &format!("gatekeeper_authority = \"munio-gatekeeper\"\n{required_app_fields}"),
+                "missing-minimum-independent-reviews",
+            ),
+            (
+                &format!(
+                    "gatekeeper_authority = \"munio-gatekeeper\"\n{required_app_fields}minimum_independent_reviews = 2\nemergency_sec_deadline_hours = 72\n"
+                ),
+                "invalid-emergency-pre-merge-reviews",
+            ),
+            (
+                &format!(
+                    "gatekeeper_authority = \"munio-gatekeeper\"\n{required_app_fields}minimum_independent_reviews = 2\nemergency_pre_merge_reviews = 0\nemergency_sec_deadline_hours = 72\n"
+                ),
+                "invalid-emergency-pre-merge-reviews",
+            ),
+            (
+                &format!(
+                    "gatekeeper_authority = \"munio-gatekeeper\"\n{required_app_fields}minimum_independent_reviews = 2\nemergency_pre_merge_reviews = 2\nemergency_sec_deadline_hours = 72\n"
+                ),
+                "invalid-emergency-pre-merge-reviews",
+            ),
+            (
+                &format!(
+                    "gatekeeper_authority = \"munio-gatekeeper\"\n{required_app_fields}minimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\n"
+                ),
+                "invalid-emergency-sec-deadline-hours",
+            ),
+            (
+                &format!(
+                    "gatekeeper_authority = \"munio-gatekeeper\"\n{required_app_fields}minimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 0\n"
+                ),
+                "invalid-emergency-sec-deadline-hours",
+            ),
+            (
+                &format!(
+                    "gatekeeper_authority = \"munio-gatekeeper\"\n{required_app_fields}minimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 73\n"
+                ),
+                "invalid-emergency-sec-deadline-hours",
+            ),
+            (
+                "gatekeeper_authority = \"munio-gatekeeper\"\n\"gatekeeper_authority\" = \"other\"\nminimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\n",
+                "duplicate-gatekeeper-config-key",
+            ),
+            (
+                &format!("{base_valid}[unterminated\n"),
+                "malformed-gatekeeper-config",
+            ),
+            (&format!("{base_valid}[]\n"), "malformed-gatekeeper-config"),
+            (
+                &format!("{base_valid}schema_version = invalid\n"),
+                "malformed-gatekeeper-config",
+            ),
+            (
+                "gatekeeper_authority = \"munio-gatekeeper\"\nminimum_independent_reviews = 02\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\n",
+                "invalid-minimum-independent-reviews",
+            ),
+            (
+                "gatekeeper_authority = \"munio-gatekeeper\"\nminimum_independent_reviews = 1\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\n",
+                "invalid-minimum-independent-reviews",
+            ),
+            ("not_an_assignment\n", "malformed-gatekeeper-config"),
+            ("\"\" = 1\n", "malformed-gatekeeper-config"),
+            ("bad key = 1\n", "malformed-gatekeeper-config"),
+            (
+                &format!("{base_valid}arr = [\"a\" \"b\"]\n"),
+                "malformed-gatekeeper-config",
+            ),
+            (
+                &format!("{base_valid}arr = [\n  \"unterminated\"\n"),
+                "malformed-gatekeeper-config",
+            ),
+            (
+                &format!("{base_valid}bad_str = \"a\" extra\n"),
+                "malformed-gatekeeper-config",
+            ),
+            (
+                &format!("{base_valid}bad_esc = \"\\x\"\n"),
+                "malformed-gatekeeper-config",
+            ),
+            (
+                &format!("{base_valid}bad_ctrl = \"a\x01b\"\n"),
+                "malformed-gatekeeper-config",
+            ),
+        ] {
+            assert_eq!(
+                parse_gatekeeper_policy(bad_toml),
+                Err(expected_err.to_owned()),
+                "expected `{expected_err}` for:\n{bad_toml}"
+            );
+        }
+
+        for bad_auth in [
+            "gatekeeper_authority = \"\"\nminimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\n",
+            "gatekeeper_authority = \"Munio-Gatekeeper\"\nminimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\n",
+            "gatekeeper_authority = 123\nminimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\n",
+        ] {
+            assert_eq!(
+                parse_gatekeeper_policy(bad_auth),
+                Err("malformed-gatekeeper-authority".to_owned())
+            );
+        }
+
+        assert_eq!(
+            parse_toml_basic_string(r#""a\"\\b\n\r\t""#),
+            Ok("a\"\\b\n\r\t".to_owned())
+        );
+        assert_eq!(strip_toml_comment("k = \"a#b\" # trailing"), "k = \"a#b\" ");
+        assert_eq!(
+            strip_toml_comment("k = \"a\\\"#b\" # trailing"),
+            "k = \"a\\\"#b\" "
+        );
+        assert_eq!(
+            strip_toml_comment("k = \"a\\\\\" # trailing"),
+            "k = \"a\\\\\" "
+        );
+    }
+
+    #[test]
+    fn evidence_rejects_duplicate_digest_and_excessive_lifetime() {
+        let policy = sample_policy();
+        let dup_reviews = format!(
+            r#"[{{"reviewer_id":"rev_01","verdict":"PASS","commit_sha":"{SAMPLE_SHA}","attestation_digest":"{SAMPLE_DIGEST_A}"}},{{"reviewer_id":"rev_02","verdict":"PASS","commit_sha":"{SAMPLE_SHA}","attestation_digest":"{SAMPLE_DIGEST_A}"}}]"#
+        );
+        let dup_payload = sample_standard_payload(
+            SAMPLE_AUTHORITY,
+            "PASS",
+            SAMPLE_SHA,
+            SAMPLE_ISSUED,
+            SAMPLE_EXPIRES,
+            SAMPLE_SIG,
+            &dup_reviews,
+        );
+        assert_eq!(
+            validate_evidence_schema_for_policy(&dup_payload, &policy, SAMPLE_SHA, SAMPLE_NOW),
+            Err("duplicate-review-attestation-digest".to_owned())
+        );
+
+        let reviews = sample_reviews(SAMPLE_SHA);
+        let max_valid_exp = SAMPLE_ISSUED + policy.max_evidence_validity_hours * 3600;
+        let ok_edge = sample_standard_payload(
+            SAMPLE_AUTHORITY,
+            "PASS",
+            SAMPLE_SHA,
+            SAMPLE_ISSUED,
+            max_valid_exp,
+            SAMPLE_SIG,
+            &reviews,
+        );
+        assert_eq!(
+            validate_evidence_schema_for_policy(&ok_edge, &policy, SAMPLE_SHA, SAMPLE_NOW),
+            Ok(())
+        );
+        for too_long in [max_valid_exp + 1, u64::MAX] {
+            let bad = sample_standard_payload(
+                SAMPLE_AUTHORITY,
+                "PASS",
+                SAMPLE_SHA,
+                SAMPLE_ISSUED,
+                too_long,
+                SAMPLE_SIG,
+                &reviews,
+            );
+            assert_eq!(
+                validate_evidence_schema_for_policy(&bad, &policy, SAMPLE_SHA, SAMPLE_NOW),
+                Err("evidence-validity-exceeds-policy".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn emergency_evidence_enforces_followup_deadline_and_partial_quorum_expiry() {
+        let policy = sample_policy();
+        let deadline = SAMPLE_ISSUED + 1000;
+        let one_review = sample_single_review(SAMPLE_SHA);
+        let two_reviews = sample_reviews(SAMPLE_SHA);
+        let mk_emergency = |reviews: &str, expires: u64| {
+            format!(
+                r#"{{"authority":"{SAMPLE_AUTHORITY}","verdict":"PASS","review_mode":"emergency_sec","commit_sha":"{SAMPLE_SHA}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{expires},"signature":"{SAMPLE_SIG}","reviews":{reviews},"security_authorization":{{"authorizer_id":"sec-lead","role":"security","commit_sha":"{SAMPLE_SHA}","signature":"{SAMPLE_SIG}","followup_deadline_unix":{deadline}}}}}"#
+            )
+        };
+
+        // Partial quorum before deadline with expiry <= deadline passes.
+        let partial_ok = mk_emergency(&one_review, deadline);
+        assert_eq!(
+            validate_evidence_schema_for_policy(&partial_ok, &policy, SAMPLE_SHA, deadline - 1),
+            Ok(())
+        );
+        // Partial quorum whose expiry exceeds the follow-up deadline fails.
+        let partial_over_exp = mk_emergency(&one_review, deadline + 100);
+        assert_eq!(
+            validate_evidence_schema_for_policy(
+                &partial_over_exp,
+                &policy,
+                SAMPLE_SHA,
+                deadline - 1
+            ),
+            Err("emergency-partial-evidence-exceeds-deadline".to_owned())
+        );
+        // Partial quorum evaluated at or after deadline fails.
+        assert_eq!(
+            validate_evidence_schema_for_policy(&partial_over_exp, &policy, SAMPLE_SHA, deadline),
+            Err("emergency-followup-overdue".to_owned())
+        );
+        // Complete quorum (>= minimum_independent_reviews) remains valid at/after deadline
+        // within normal bounded validity.
+        let complete = mk_emergency(&two_reviews, deadline + 500);
+        assert_eq!(
+            validate_evidence_schema_for_policy(&complete, &policy, SAMPLE_SHA, deadline),
             Ok(())
         );
         assert_eq!(
-            validate_evidence_schema_for_lanes(&payload_removed, &lanes, SAMPLE_SHA, SAMPLE_NOW),
-            Err("untrusted-provider-lane".to_owned())
+            validate_evidence_schema_for_policy(&complete, &policy, SAMPLE_SHA, deadline + 100),
+            Ok(())
         );
-        assert_eq!(
-            validate_evidence_schema_for_lanes(&payload_alpha, &[], SAMPLE_SHA, SAMPLE_NOW),
-            Err("missing-or-empty-required-provider-lanes".to_owned())
-        );
-        assert_eq!(
-            validate_evidence_schema_for_lanes(&payload_alpha, &lanes, "short", SAMPLE_NOW),
-            Err("invalid-expected-commit-sha".to_owned())
-        );
-        assert_eq!(
-            validate_evidence_schema_for_lanes(
-                &payload_alpha,
-                &lanes,
-                "g123456789abcdef0123456789abcdef01234567",
-                SAMPLE_NOW
-            ),
-            Err("invalid-expected-commit-sha".to_owned())
-        );
+    }
 
-        for bad_cfg in [
-            "",
-            "required_provider_lanes = []\n",
-            "required_provider_lanes = [\"\"]\n",
-            "required_provider_lanes = ['alpha']\n",
-            "required_provider_lanes = \"alpha\"]\n",
-            "required_provider_lanes = [\n  \"alpha\",\n",
+    #[test]
+    fn toml_parser_rejects_missing_cross_line_comma_duplicate_tables_and_supports_array_of_tables()
+    {
+        let base = "activation_enabled = false\ngatekeeper_authority = \"munio-gatekeeper\"\nexpected_app_id = 5978459\nrequired_check_context = \"munio/gatekeeper\"\nallowed_ruleset_source_type = \"Repository\"\nminimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\nmax_evidence_validity_hours = 24\n";
+        // Omitting max_evidence_validity_hours must fail closed.
+        let missing_validity = "activation_enabled = false\ngatekeeper_authority = \"munio-gatekeeper\"\nexpected_app_id = 5978459\nrequired_check_context = \"munio/gatekeeper\"\nallowed_ruleset_source_type = \"Repository\"\nminimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\n";
+        assert_eq!(
+            parse_gatekeeper_policy(missing_validity),
+            Err("missing-max-evidence-validity-hours".to_owned())
+        );
+        // Missing comma across multiline array lines must fail.
+        let missing_comma = format!("{base}[extra]\narr = [\n  \"a\"\n  \"b\"\n]\n");
+        assert_eq!(
+            parse_gatekeeper_policy(&missing_comma),
+            Err("malformed-gatekeeper-config".to_owned())
+        );
+        // Repeated table declaration with different keys must fail.
+        let dup_table = format!("{base}[extra]\na = 1\n[extra]\nb = 2\n");
+        assert_eq!(
+            parse_gatekeeper_policy(&dup_table),
+            Err("duplicate-gatekeeper-config-table".to_owned())
+        );
+        // Whitespace-aliased table header must be canonicalized and rejected as duplicate.
+        let alias_table = format!("{base}[a.b]\nx = 1\n[a . b]\ny = 2\n");
+        assert_eq!(
+            parse_gatekeeper_policy(&alias_table),
+            Err("duplicate-gatekeeper-config-table".to_owned())
+        );
+        // Scalar/table path conflict must fail.
+        let scalar_conflict = format!("{base}[parent]\nextra = 1\n[parent.extra]\na = 2\n");
+        assert_eq!(
+            parse_gatekeeper_policy(&scalar_conflict),
+            Err("malformed-gatekeeper-config".to_owned())
+        );
+        // Valid repeated [[extra]] array-of-tables elements with the same key must pass.
+        let valid_aot = format!("{base}[[extra]]\nk = \"one\"\n[[extra]]\nk = \"two\"\n");
+        assert!(parse_gatekeeper_policy(&valid_aot).is_ok());
+        // Valid repeated subtable [annotation.detail] under distinct [[annotation]] elements.
+        let valid_aot_subtable = format!(
+            "{base}[[annotation]]\nname = \"a\"\n[annotation.detail]\ncode = 1\n[[annotation]]\nname = \"b\"\n[annotation.detail]\ncode = 2\n"
+        );
+        assert!(parse_gatekeeper_policy(&valid_aot_subtable).is_ok());
+        // Duplicate [annotation.detail] under the SAME [[annotation]] element must still fail.
+        let dup_aot_subtable = format!(
+            "{base}[[annotation]]\nname = \"a\"\n[annotation.detail]\ncode = 1\n[annotation.detail]\ncode = 2\n"
+        );
+        assert_eq!(
+            parse_gatekeeper_policy(&dup_aot_subtable),
+            Err("duplicate-gatekeeper-config-table".to_owned())
+        );
+        // Quoted dotted key `"meta.x"` inside a table is distinct from nested table `[outer.meta.x]`.
+        let valid_quoted_dotted =
+            format!("{base}[outer]\n\"meta.x\" = \"scalar\"\n[outer.meta.x]\nk = 1\n");
+        assert!(parse_gatekeeper_policy(&valid_quoted_dotted).is_ok());
+        // True scalar/nested-table prefix conflict (`meta = 1` vs `[outer.meta.x]`) must still fail.
+        let prefix_conflict = format!("{base}[outer]\nmeta = 1\n[outer.meta.x]\nk = 1\n");
+        assert_eq!(
+            parse_gatekeeper_policy(&prefix_conflict),
+            Err("malformed-gatekeeper-config".to_owned())
+        );
+        // Implicit ancestor tables created by `[t.a.b]` cannot later be redefined as scalars
+        // or arrays of tables, while explicit reopening `[t.a]` remains valid TOML.
+        let implicit_to_scalar = format!("{base}[t.a.b]\nx = 1\n[t]\na = 1\n");
+        assert_eq!(
+            parse_gatekeeper_policy(&implicit_to_scalar),
+            Err("malformed-gatekeeper-config".to_owned())
+        );
+        let implicit_to_aot = format!("{base}[t.a.b]\nx = 1\n[[t.a]]\nx = 2\n");
+        assert_eq!(
+            parse_gatekeeper_policy(&implicit_to_aot),
+            Err("malformed-gatekeeper-config".to_owned())
+        );
+        let implicit_to_explicit = format!("{base}[t.a.b]\nx = 1\n[t.a]\ny = 2\n");
+        assert!(parse_gatekeeper_policy(&implicit_to_explicit).is_ok());
+        // TOML 1.0 basic strings allow literal TAB (U+0009) and forbid unescaped DEL (U+007F)
+        // in both values and quoted keys.
+        let valid_tab = format!("{base}[extra]\nnote = \"col1\tcol2\"\n");
+        assert!(parse_gatekeeper_policy(&valid_tab).is_ok());
+        let del_in_value = format!("{base}[extra]\nnote = \"bad\u{007F}val\"\n");
+        assert_eq!(
+            parse_gatekeeper_policy(&del_in_value),
+            Err("malformed-gatekeeper-config".to_owned())
+        );
+        let del_in_key = format!("{base}[extra]\n\"bad\u{007F}key\" = \"ok\"\n");
+        assert_eq!(
+            parse_gatekeeper_policy(&del_in_key),
+            Err("malformed-gatekeeper-config".to_owned())
+        );
+        // TOML 1.0 lexical whitespace is strictly ASCII space (0x20) and TAB (0x09).
+        // Non-TOML Unicode whitespace (e.g. NBSP U+00A0) must be rejected at lexical boundaries,
+        // while ASCII space/TAB and Unicode inside quoted strings remain accepted.
+        let valid_ascii_ws = "\tactivation_enabled\t = \tfalse\t\n\tgatekeeper_authority\t = \t\"munio-gatekeeper\"\t\nexpected_app_id = 5978459\nrequired_check_context = \"munio/gatekeeper\"\nallowed_ruleset_source_type = \"Repository\"\nminimum_independent_reviews =\t2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\nmax_evidence_validity_hours = 24\n[\textra\t]\nitems = [\t\"ok\u{00A0}inside\"\t,\t\"two\"\t]\n";
+        assert!(parse_gatekeeper_policy(valid_ascii_ws).is_ok());
+        for bad_ws in [
+            "activation_enabled = false\ngatekeeper_authority = \"munio-gatekeeper\"\nminimum_independent_reviews =\u{00A0}2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\nmax_evidence_validity_hours = 24\n".to_owned(),
+            format!("{base}\u{00A0}extra = 1\n"),
+            format!("{base}[\u{00A0}extra]\na = 1\n"),
+            format!("{base}[extra]\narr = [\"a\"\u{00A0}, \"b\"]\n"),
         ] {
             assert!(
-                parse_required_provider_lanes(bad_cfg).is_err(),
-                "expected error for:\n{bad_cfg}"
+                parse_gatekeeper_policy(&bad_ws).is_err(),
+                "expected rejection for non-TOML lexical whitespace"
             );
         }
+        // Quoted table path segments with escaped quotes/backslashes and out-of-range
+        // max_evidence_validity_hours bounds.
+        let escaped_table_path = format!("{base}[\"a.b\".\"c\\\"d\\\\e\"]\nk = 1\n");
+        assert!(parse_gatekeeper_policy(&escaped_table_path).is_ok());
+        for bad_validity in [0, 169] {
+            let bad_cfg = format!(
+                "activation_enabled = false\ngatekeeper_authority = \"munio-gatekeeper\"\nminimum_independent_reviews = 2\nemergency_pre_merge_reviews = 1\nemergency_sec_deadline_hours = 72\nmax_evidence_validity_hours = {bad_validity}\n"
+            );
+            assert_eq!(
+                parse_gatekeeper_policy(&bad_cfg),
+                Err("invalid-max-evidence-validity-hours".to_owned())
+            );
+        }
+        // Identity registry parsing covers single-line, multi-line, empty, and malformed inputs.
+        let reg = parse_identity_registry(
+            "[reviewers]\nregistered = [\n  \"rev_01\",\n  \"rev_02\",\n]\n[reviewers.aliases]\nrev_01 = [\"r1@example.org\"]\nrev_02 = [\"r2@example.org\"]\n[security_authorizers]\nregistered = [\"sec_01\"]\n[security_authorizers.aliases]\nsec_01 = [\"s1@example.org\"]\n",
+        );
+        assert!(reg.is_ok());
+        if let Ok(r) = reg {
+            assert!(r.registered_reviewers.contains("rev_01"));
+            assert!(r.registered_reviewers.contains("rev_02"));
+            assert!(r.registered_security_authorizers.contains("sec_01"));
+        }
+        assert_eq!(
+            parse_identity_registry("[reviewers]\nregistered = \"not-an-array\"\n"),
+            Err("malformed-identity-registry".to_owned())
+        );
+        assert_eq!(
+            parse_identity_registry("[reviewers]\nregistered = [\"rev_01\"\n"),
+            Err("malformed-identity-registry".to_owned())
+        );
+        assert_eq!(
+            parse_identity_registry("[reviewers]\nregistered = [\"   \"]\n"),
+            Err("empty-registered-identity".to_owned())
+        );
+    }
+
+    #[test]
+    fn evidence_schema_with_identities_enforces_registration_and_author_exclusion() {
+        let policy = sample_policy();
+        let payload = sample_standard_payload(
+            SAMPLE_AUTHORITY,
+            "PASS",
+            SAMPLE_SHA,
+            SAMPLE_ISSUED,
+            SAMPLE_EXPIRES,
+            SAMPLE_SIG,
+            &sample_reviews(SAMPLE_SHA),
+        );
+        let registered: BTreeSet<String> = ["rev_01".to_owned(), "rev-02".to_owned()]
+            .into_iter()
+            .collect();
+        let security_authorizers: BTreeSet<String> = ["sec-lead".to_owned()].into_iter().collect();
+        let excluded: BTreeSet<String> = ["contrib-author".to_owned()].into_iter().collect();
+        let declared_non_reviewers: BTreeSet<String> =
+            ["contrib-author".to_owned()].into_iter().collect();
+        let empty_non_reviewers = BTreeSet::new();
+        let empty_aliases = BTreeMap::new();
+        let ok_ctx = ContributionIdentityContext {
+            registered_reviewers: &registered,
+            registered_security_authorizers: &security_authorizers,
+            identity_aliases: &empty_aliases,
+            non_reviewer_contributors: &declared_non_reviewers,
+            excluded_identities: &excluded,
+        };
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &payload, &policy, SAMPLE_SHA, SAMPLE_NOW, &ok_ctx
+            ),
+            Ok(())
+        );
+        let unmapped_contrib_ctx = ContributionIdentityContext {
+            registered_reviewers: &registered,
+            registered_security_authorizers: &security_authorizers,
+            identity_aliases: &empty_aliases,
+            non_reviewer_contributors: &empty_non_reviewers,
+            excluded_identities: &excluded,
+        };
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &payload,
+                &policy,
+                SAMPLE_SHA,
+                SAMPLE_NOW,
+                &unmapped_contrib_ctx
+            ),
+            Err("unmapped-contributor-identity".to_owned())
+        );
+
+        // Unregistered reviewer identity must fail closed.
+        let incomplete_registry: BTreeSet<String> = ["rev_01".to_owned()].into_iter().collect();
+        let unregistered_ctx = ContributionIdentityContext {
+            registered_reviewers: &incomplete_registry,
+            registered_security_authorizers: &security_authorizers,
+            identity_aliases: &empty_aliases,
+            non_reviewer_contributors: &declared_non_reviewers,
+            excluded_identities: &excluded,
+        };
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &payload,
+                &policy,
+                SAMPLE_SHA,
+                SAMPLE_NOW,
+                &unregistered_ctx
+            ),
+            Err("unregistered-reviewer-identity".to_owned())
+        );
+
+        // Author or committer appearing in the reviewer quorum (directly or via alias) must fail closed.
+        let self_review_excluded: BTreeSet<String> = ["rev-02".to_owned()].into_iter().collect();
+        let non_independent_ctx = ContributionIdentityContext {
+            registered_reviewers: &registered,
+            registered_security_authorizers: &security_authorizers,
+            identity_aliases: &empty_aliases,
+            non_reviewer_contributors: &empty_non_reviewers,
+            excluded_identities: &self_review_excluded,
+        };
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &payload,
+                &policy,
+                SAMPLE_SHA,
+                SAMPLE_NOW,
+                &non_independent_ctx
+            ),
+            Err("non-independent-reviewer-identity".to_owned())
+        );
+        let alias_map = BTreeMap::from([(
+            "rev-02".to_owned(),
+            BTreeSet::from(["alice@example.org".to_owned()]),
+        )]);
+        let email_excluded: BTreeSet<String> =
+            ["Alice@Example.Org".to_owned()].into_iter().collect();
+        let alias_excluded_ctx = ContributionIdentityContext {
+            registered_reviewers: &registered,
+            registered_security_authorizers: &security_authorizers,
+            identity_aliases: &alias_map,
+            non_reviewer_contributors: &empty_non_reviewers,
+            excluded_identities: &email_excluded,
+        };
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &payload,
+                &policy,
+                SAMPLE_SHA,
+                SAMPLE_NOW,
+                &alias_excluded_ctx
+            ),
+            Err("non-independent-reviewer-identity".to_owned())
+        );
+
+        // Emergency security authorization identity binding: distinct registered security
+        // principal passes; unregistered, wrong-role, excluded author/committer, and counted
+        // reviewer all fail closed.
+        let deadline = SAMPLE_ISSUED + 72 * 3600;
+        let single_review = sample_single_review(SAMPLE_SHA);
+        let mk_emergency = |authorizer_id: &str| {
+            format!(
+                r#"{{"authority":"{SAMPLE_AUTHORITY}","verdict":"PASS","review_mode":"emergency_sec","reviews":{single_review},"commit_sha":"{SAMPLE_SHA}","issued_at_unix":{SAMPLE_ISSUED},"expires_at_unix":{SAMPLE_EXPIRES},"signature":"{SAMPLE_SIG}","security_authorization":{{"authorizer_id":"{authorizer_id}","role":"security","commit_sha":"{SAMPLE_SHA}","signature":"{SAMPLE_SIG}","followup_deadline_unix":{deadline}}}}}"#
+            )
+        };
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &mk_emergency("sec-lead"),
+                &policy,
+                SAMPLE_SHA,
+                SAMPLE_NOW,
+                &ok_ctx,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &mk_emergency("unknown-sec"),
+                &policy,
+                SAMPLE_SHA,
+                SAMPLE_NOW,
+                &ok_ctx,
+            ),
+            Err("unregistered-security-authorizer".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &mk_emergency("rev-02"),
+                &policy,
+                SAMPLE_SHA,
+                SAMPLE_NOW,
+                &ok_ctx,
+            ),
+            Err("unauthorized-security-authorizer-role".to_owned())
+        );
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &mk_emergency("rev_01"),
+                &policy,
+                SAMPLE_SHA,
+                SAMPLE_NOW,
+                &ok_ctx,
+            ),
+            Err("non-independent-security-authorizer".to_owned())
+        );
+        let excluded_sec: BTreeSet<String> = ["sec-lead".to_owned()].into_iter().collect();
+        let excluded_sec_ctx = ContributionIdentityContext {
+            registered_reviewers: &registered,
+            registered_security_authorizers: &security_authorizers,
+            identity_aliases: &empty_aliases,
+            non_reviewer_contributors: &empty_non_reviewers,
+            excluded_identities: &excluded_sec,
+        };
+        assert_eq!(
+            validate_evidence_schema_with_identities(
+                &mk_emergency("sec-lead"),
+                &policy,
+                SAMPLE_SHA,
+                SAMPLE_NOW,
+                &excluded_sec_ctx,
+            ),
+            Err("non-independent-security-authorizer".to_owned())
+        );
+
+        let zero_app_id = "schema_version = 1\n\
+            activation_enabled = false\n\
+            required_check_context = \"munio/gatekeeper\"\n\
+            expected_app_id = 0\n\
+            gatekeeper_authority = \"munio-gatekeeper\"\n\
+            minimum_independent_reviews = 2\n\
+            emergency_pre_merge_reviews = 1\n\
+            emergency_sec_deadline_hours = 72\n\
+            max_evidence_validity_hours = 24\n\
+            allowed_ruleset_source_type = \"Repository\"\n";
+        assert_eq!(
+            parse_gatekeeper_policy(zero_app_id),
+            Err("malformed-gatekeeper-config".to_owned())
+        );
+        for blank_field_cfg in [
+            zero_app_id
+                .replace("expected_app_id = 0", "expected_app_id = 5978459")
+                .replace(
+                    "required_check_context = \"munio/gatekeeper\"",
+                    "required_check_context = \"   \"",
+                ),
+            zero_app_id
+                .replace("expected_app_id = 0", "expected_app_id = 5978459")
+                .replace(
+                    "allowed_ruleset_source_type = \"Repository\"",
+                    "allowed_ruleset_source_type = \"   \"",
+                ),
+        ] {
+            assert_eq!(
+                parse_gatekeeper_policy(&blank_field_cfg),
+                Err("malformed-gatekeeper-config".to_owned())
+            );
+        }
+
+        // `parse_identity_registry` parses reviewers, security authorizers, aliases, and gatekeeper app metadata,
+        // while ignoring unrelated sections and array-of-tables entries cleanly.
+        let reg_toml = "\
+[apps.gatekeeper]
+app_id = 5978459
+required_check_context = \"munio/gatekeeper\"
+
+[apps.other]
+app_id = 0
+
+[reviewers]
+registered = [\"rev_alpha\", \"rev_beta\"]
+
+[reviewers.aliases]
+rev_alpha = [\"Alice Example\", \"alice@example.org\"]
+rev_beta = [\"Bob Example\", \"bob@example.org\"]
+
+[reviewers.other]
+notes = [\"ignored\"]
+
+[security_authorizers]
+registered = [\"sec_lead\"]
+
+[security_authorizers.aliases]
+sec_lead = [\"sec@example.org\"]
+
+[other]
+registered = [\"NOT VALID ID!\"]
+
+[other.aliases]
+foo = [\"   \"]
+
+[[custom_entries]]
+name = \"first\"
+
+[[custom_entries]]
+name = \"second\"
+
+[[custom_entries]]
+name = \"third\"
+";
+        let parsed = parse_identity_registry(reg_toml);
+        assert!(parsed.is_ok(), "valid registry must parse: {parsed:?}");
+        if let Ok(reg) = parsed {
+            assert_eq!(reg.gatekeeper_app_id, Some(5_978_459));
+            assert_eq!(
+                reg.gatekeeper_check_context.as_deref(),
+                Some("munio/gatekeeper")
+            );
+            assert!(reg.registered_reviewers.contains("rev_alpha"));
+            assert!(reg.registered_security_authorizers.contains("sec_lead"));
+            assert!(!reg.registered_reviewers.contains("NOT VALID ID!"));
+            assert!(!reg.identity_aliases.contains_key("foo"));
+            assert_eq!(
+                reg.identity_aliases
+                    .get("rev_alpha")
+                    .map(|set| set.contains("alice example") && set.contains("alice@example.org")),
+                Some(true)
+            );
+            let excluded_by_alias: BTreeSet<String> =
+                ["alice@example.org".to_owned()].into_iter().collect();
+            let alias_ctx = ContributionIdentityContext {
+                registered_reviewers: &reg.registered_reviewers,
+                registered_security_authorizers: &reg.registered_security_authorizers,
+                identity_aliases: &reg.identity_aliases,
+                non_reviewer_contributors: &reg.non_reviewer_contributors,
+                excluded_identities: &excluded_by_alias,
+            };
+            assert!(alias_ctx.is_excluded("rev_alpha"));
+            assert!(!alias_ctx.is_excluded("rev_beta"));
+            assert!(alias_ctx.is_mapped_contributor_identity("alice@example.org"));
+            assert!(alias_ctx.is_mapped_contributor_identity("rev_alpha"));
+            assert!(!alias_ctx.is_mapped_contributor_identity("unknown@example.org"));
+        }
+        let reg_with_contributors = parse_identity_registry(
+            "[contributors]\nnon_reviewers = [\"ext@example.org\", \"External Contrib\"]\n",
+        );
+        assert!(reg_with_contributors.is_ok());
+        if let Ok(reg) = reg_with_contributors {
+            assert!(reg.non_reviewer_contributors.contains("ext@example.org"));
+            assert!(reg.non_reviewer_contributors.contains("external contrib"));
+        }
+
+        // Duplicate table, duplicate key, scalar/table conflict, invalid reviewer ID, empty alias,
+        // and invalid `[apps.gatekeeper]` fields must fail closed.
+        for (bad_reg, expected_err) in [
+            (
+                "[reviewers]\nregistered = [\"rev_a\"]\n[reviewers]\nregistered = [\"rev_b\"]\n",
+                "duplicate-identity-registry-table",
+            ),
+            (
+                "[reviewers]\nregistered = [\"rev_a\"]\nregistered = [\"rev_b\"]\n",
+                "duplicate-identity-registry-key",
+            ),
+            (
+                "[parent.extra]\na = 1\n[parent]\nextra = 2\n",
+                "malformed-identity-registry",
+            ),
+            (
+                "[reviewers]\nregistered = [\"BAD ID!\"]\n",
+                "invalid-registered-identity",
+            ),
+            (
+                "[reviewers.aliases]\nrev_alpha = [\"   \"]\n",
+                "empty-identity-alias",
+            ),
+            (
+                "[apps.gatekeeper]\napp_id = 0\n",
+                "malformed-identity-registry",
+            ),
+            (
+                "[apps.gatekeeper]\nrequired_check_context = \"   \"\n",
+                "malformed-identity-registry",
+            ),
+            (
+                "[apps.gatekeeper]\nrequired_check_context = 123\n",
+                "malformed-identity-registry",
+            ),
+            (
+                "[reviewers.aliases]\nrev_alpha = [\"shared@example.org\"]\nrev_beta = [\"SHARED@example.org\"]\n",
+                "duplicate-identity-alias",
+            ),
+            (
+                "[reviewers.aliases]\nrev_alpha = [\"shared@example.org\"]\n[security_authorizers.aliases]\nsec_lead = [\"shared@example.org\"]\n",
+                "duplicate-identity-alias",
+            ),
+            (
+                "[reviewers]\nregistered = [\"rev_alpha\", \"rev_beta\"]\n[reviewers.aliases]\nrev_alpha = [\"rev_beta\"]\n",
+                "duplicate-identity-alias",
+            ),
+            (
+                "[reviewers]\nregistered = [\"rev_alpha\"]\n",
+                "missing-identity-alias",
+            ),
+            (
+                "[reviewers]\nregistered = [\"rev_alpha\"]\n[reviewers.aliases]\nrev_alpha = []\n",
+                "missing-identity-alias",
+            ),
+            (
+                "[security_authorizers]\nregistered = [\"sec_lead\"]\n",
+                "missing-identity-alias",
+            ),
+            (
+                "[contributors]\nnon_reviewers = [\"   \"]\n",
+                "empty-contributor-identity",
+            ),
+            (
+                "[contributors]\nnon_reviewers = \"not-an-array\"\n",
+                "malformed-identity-registry",
+            ),
+            (
+                "[reviewers]\nregistered = [\"rev_alpha\"]\n[reviewers.aliases]\nrev_alpha = [\"alice@example.org\"]\n[contributors]\nnon_reviewers = [\"alice@example.org\"]\n",
+                "duplicate-identity-alias",
+            ),
+            (
+                "[reviewers]\nregistered = [\"rev_alpha\"]\n[reviewers.aliases]\nrev_alpha = [\"alice@example.org\"]\n[contributors]\nnon_reviewers = [\"rev_alpha\"]\n",
+                "duplicate-identity-alias",
+            ),
+        ] {
+            assert_eq!(
+                parse_identity_registry(bad_reg),
+                Err(expected_err.to_owned()),
+                "expected {expected_err} for:\n{bad_reg}"
+            );
+        }
+        let unrelated_section = parse_identity_registry("[other]\nnon_reviewers = [\"ghost\"]\n");
+        assert!(unrelated_section.is_ok());
+        assert!(
+            unrelated_section
+                .map(|r| r.non_reviewer_contributors.is_empty())
+                .unwrap_or(false)
+        );
     }
 }

@@ -1,5 +1,8 @@
 //! Executable governance, hygiene, evidence, and quality-gate runner for Munio.
 //!
+//! This crate root is thin dispatch glue (`ADR-0006`); all CLI parsing and validation decisions
+//! live in the mutation- and coverage-gated decision modules (`cli`, `policy`, `hygiene`, `evidence`).
+//!
 //! # Example
 //!
 //! ```
@@ -16,9 +19,10 @@
 
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) mod cli;
 pub(crate) mod evidence;
 pub(crate) mod hygiene;
 pub(crate) mod policy;
@@ -65,105 +69,144 @@ fn default_repo_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn parse_optional_root(args: &[String]) -> Result<PathBuf, XtaskError> {
-    let mut idx = 0;
-    while idx < args.len() {
-        if args[idx] == "--root" {
-            let val = args
-                .get(idx + 1)
-                .ok_or_else(|| XtaskError::new("missing-root-argument"))?;
-            return Ok(PathBuf::from(val));
-        }
-        idx += 1;
-    }
-    Ok(default_repo_root())
-}
-
-fn find_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    let mut idx = 0;
-    while idx < args.len() {
-        if args[idx] == flag {
-            return args.get(idx + 1).map(String::as_str);
-        }
-        idx += 1;
-    }
-    None
-}
-
 fn run_evidence_check(args: &[String]) -> Result<(), XtaskError> {
-    let root = parse_optional_root(args)?;
-    let expected_commit = find_flag_value(args, "--expected-commit")
-        .ok_or_else(|| XtaskError::new("missing-expected-commit"))?;
-    let as_of_unix = match find_flag_value(args, "--as-of-unix") {
-        Some(raw) => raw
-            .parse::<u64>()
-            .map_err(|_| XtaskError::new("invalid-as-of-unix"))?,
+    let default_root = default_repo_root();
+    let parsed = cli::parse_evidence_check_args(args, &default_root).map_err(XtaskError::new)?;
+    let as_of_unix = match parsed.as_of_unix {
+        Some(ts) => ts,
         None => SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| XtaskError::new("system-clock-before-unix-epoch"))?
             .as_secs(),
     };
-    let schema_only = args.iter().any(|a| a == "--schema-only");
-    let gatekeeper_toml = fs::read_to_string(root.join("governance/gatekeeper.toml"))
+    let gatekeeper_toml = fs::read_to_string(parsed.root.join("governance/gatekeeper.toml"))
         .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
-    let allowed_lanes =
-        evidence::parse_required_provider_lanes(&gatekeeper_toml).map_err(XtaskError::new)?;
+    let gatekeeper_policy =
+        evidence::parse_gatekeeper_policy(&gatekeeper_toml).map_err(XtaskError::new)?;
     let payload_owned: String;
-    let payload: &str = if let Some(inline) = find_flag_value(args, "--payload") {
+    let payload: &str = if let Some(inline) = parsed.payload {
         inline
-    } else if let Some(path) = find_flag_value(args, "--file") {
-        payload_owned = fs::read_to_string(Path::new(path))
-            .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
+    } else if let Some(path) = parsed.file {
+        let resolved = cli::resolve_input_path(&parsed.root, path);
+        payload_owned =
+            fs::read_to_string(&resolved).map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
         &payload_owned
     } else {
-        return Err(XtaskError::new("missing-evidence-input"));
+        return Err(XtaskError::new("io-error: missing-payload"));
     };
 
-    if schema_only {
-        evidence::validate_evidence_schema_for_lanes(
+    if parsed.schema_only {
+        evidence::validate_evidence_schema_for_policy(
             payload,
-            &allowed_lanes,
-            expected_commit,
+            &gatekeeper_policy,
+            parsed.expected_commit,
             as_of_unix,
         )
         .map_err(XtaskError::new)
+    } else if !gatekeeper_policy.activation_enabled {
+        evidence::validate_evidence_schema_for_policy(
+            payload,
+            &gatekeeper_policy,
+            parsed.expected_commit,
+            as_of_unix,
+        )
+        .map_err(XtaskError::new)?;
+        Err(XtaskError::new(
+            "blocked: cryptographic-signature-verifier-unprovisioned",
+        ))
     } else {
+        let base_commit = parsed
+            .base_commit
+            .ok_or_else(|| XtaskError::new("missing-base-commit"))?;
+        let identities_toml = fs::read_to_string(parsed.root.join("governance/identities.toml"))
+            .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
+        let registry =
+            evidence::parse_identity_registry(&identities_toml).map_err(XtaskError::new)?;
+        let mut excluded = hygiene::collect_commit_range_identities(
+            &parsed.root,
+            base_commit,
+            parsed.expected_commit,
+        )
+        .map_err(XtaskError::new)?;
+        for extra in parsed.exclude_identities {
+            excluded.insert(extra.trim().to_ascii_lowercase());
+        }
+        let identities = evidence::ContributionIdentityContext {
+            registered_reviewers: &registry.registered_reviewers,
+            registered_security_authorizers: &registry.registered_security_authorizers,
+            identity_aliases: &registry.identity_aliases,
+            non_reviewer_contributors: &registry.non_reviewer_contributors,
+            excluded_identities: &excluded,
+        };
         evidence::verify_authenticated_evidence(
             payload,
-            &allowed_lanes,
-            expected_commit,
+            &gatekeeper_policy,
+            parsed.expected_commit,
             as_of_unix,
+            &identities,
         )
         .map_err(XtaskError::new)
     }
 }
 
 fn run_ruleset_drift(args: &[String]) -> Result<(), XtaskError> {
-    let expected_path = find_flag_value(args, "--expected")
-        .ok_or_else(|| XtaskError::new("missing-expected-ruleset-path"))?;
-    let observed_path = find_flag_value(args, "--observed")
-        .ok_or_else(|| XtaskError::new("missing-observed-ruleset-path"))?;
-    let expected =
-        fs::read_to_string(expected_path).map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
-    let observed =
-        fs::read_to_string(observed_path).map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
-    policy::compare_ruleset_snapshot(&expected, &observed).map_err(XtaskError::new)
+    let default_root = default_repo_root();
+    let parsed = cli::parse_ruleset_drift_args(args, &default_root).map_err(XtaskError::new)?;
+    let gatekeeper_toml = fs::read_to_string(parsed.root.join("governance/gatekeeper.toml"))
+        .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
+    let gatekeeper_policy =
+        evidence::parse_gatekeeper_policy(&gatekeeper_toml).map_err(XtaskError::new)?;
+    let expected = fs::read_to_string(parsed.expected_path)
+        .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
+    let observed = fs::read_to_string(parsed.observed_path)
+        .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
+    policy::compare_ruleset_snapshot_for_policy(&expected, &observed, &gatekeeper_policy)
+        .map_err(XtaskError::new)
 }
 
 fn run_deps_update(args: &[String]) -> Result<(), XtaskError> {
-    if !args.iter().any(|a| a == "--plan") {
-        return Err(XtaskError::new("deps-update-requires-plan-flag"));
-    }
-    let as_of = find_flag_value(args, "--as-of")
-        .ok_or_else(|| XtaskError::new("missing-as-of-argument"))?;
-    let min_age = match find_flag_value(args, "--min-age-days") {
-        Some(raw) => raw
-            .parse::<u64>()
-            .map_err(|_| XtaskError::new("invalid-minimum-publish-age"))?,
-        None => 7,
-    };
-    let _plan = hygiene::plan_dependency_updates(as_of, min_age).map_err(XtaskError::new)?;
+    let parsed = cli::parse_deps_update_args(args).map_err(XtaskError::new)?;
+    let _plan = hygiene::plan_dependency_updates(parsed.as_of, parsed.min_age_days)
+        .map_err(XtaskError::new)?;
     Ok(())
+}
+
+fn run_hygiene_cmd(args: &[String]) -> Result<(), XtaskError> {
+    let default_root = default_repo_root();
+    let parsed = cli::parse_hygiene_args(args, &default_root).map_err(XtaskError::new)?;
+    let mut policy = match parsed.rules_file {
+        Some(path) => {
+            let resolved = cli::resolve_input_path(&parsed.root, path);
+            hygiene::load_enforced_text_hygiene_rules(&resolved).map_err(XtaskError::new)?
+        }
+        None => hygiene::load_pinned_text_hygiene_rules(&parsed.root).map_err(XtaskError::new)?,
+    };
+    if let Some(extra_path) = parsed.extra_rules_file {
+        let resolved = cli::resolve_input_path(&parsed.root, extra_path);
+        let extra = hygiene::load_text_hygiene_rules(&resolved).map_err(XtaskError::new)?;
+        policy.merge(extra);
+    }
+    if let Some(text) = parsed.check_text {
+        hygiene::validate_text_neutrality_with_policy(text, &policy).map_err(XtaskError::new)
+    } else if let Some(path) = parsed.check_text_file {
+        let resolved = cli::resolve_input_path(&parsed.root, path);
+        let bytes = hygiene::read_file_bounded(&resolved, hygiene::MAX_HYGIENE_FILE_BYTES)
+            .map_err(XtaskError::new)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| XtaskError::new("invalid-utf8-repository-file"))?;
+        hygiene::validate_text_neutrality_with_policy(&text, &policy).map_err(XtaskError::new)
+    } else if parsed.check_text_stdin {
+        let bytes = hygiene::read_bounded(std::io::stdin(), hygiene::MAX_HYGIENE_FILE_BYTES)
+            .map_err(XtaskError::new)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| XtaskError::new("invalid-utf8-repository-file"))?;
+        hygiene::validate_text_neutrality_with_policy(&text, &policy).map_err(XtaskError::new)
+    } else if let Some(range) = parsed.check_git_range {
+        hygiene::validate_git_commit_range_with_policy(&parsed.root, range, &policy, true)
+            .map_err(XtaskError::new)
+    } else {
+        hygiene::run_hygiene_with_policy(&parsed.root, &policy).map_err(XtaskError::new)
+    }
 }
 
 /// Dispatch an `xtask` CLI invocation from an iterator of argument strings.
@@ -182,34 +225,32 @@ where
         return Err(XtaskError::new("missing-subcommand"));
     };
     let rest = &argv[1..];
+    let default_root = default_repo_root();
     match cmd {
         "policy-check" => {
-            let root = parse_optional_root(rest)?;
+            let root = cli::parse_root_only_args(rest, &default_root).map_err(XtaskError::new)?;
             policy::run_policy_check(&root).map_err(XtaskError::new)
         }
-        "hygiene" => {
-            let root = parse_optional_root(rest)?;
-            hygiene::run_hygiene(&root).map_err(XtaskError::new)
-        }
+        "hygiene" => run_hygiene_cmd(rest),
         "evidence-check" => run_evidence_check(rest),
         "ruleset-drift" => run_ruleset_drift(rest),
         "deps-update" => run_deps_update(rest),
         "ci" => {
-            let root = parse_optional_root(rest)?;
-            let tier = find_flag_value(rest, "--tier").unwrap_or("fast");
-            let digest = find_flag_value(rest, "--bootstrap-tree-digest");
-            quality::run_ci(&root, tier, digest).map_err(XtaskError::new)
+            let parsed = cli::parse_ci_args(rest, &default_root).map_err(XtaskError::new)?;
+            quality::run_ci(&parsed.root, parsed.tier, parsed.bootstrap_tree_digest)
+                .map_err(XtaskError::new)
         }
         "verify-coverage" => {
-            let root = parse_optional_root(rest)?;
+            let root = cli::parse_root_only_args(rest, &default_root).map_err(XtaskError::new)?;
             quality::run_verify_coverage(&root).map_err(XtaskError::new)
         }
         "verify-mutants" => {
-            let root = parse_optional_root(rest)?;
-            quality::run_verify_mutants(&root).map_err(XtaskError::new)
+            let (root, shard) =
+                cli::parse_verify_mutants_args(rest, &default_root).map_err(XtaskError::new)?;
+            quality::run_verify_mutants_sharded(&root, shard).map_err(XtaskError::new)
         }
         "verify-kani" => {
-            let root = parse_optional_root(rest)?;
+            let root = cli::parse_root_only_args(rest, &default_root).map_err(XtaskError::new)?;
             quality::run_verify_kani(&root).map_err(XtaskError::new)
         }
         other => Err(XtaskError::new(format!("unknown-subcommand: {other}"))),

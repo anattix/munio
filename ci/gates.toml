@@ -3,7 +3,12 @@ schema_version = 1
 [coverage.xtask_decisions]
 owner = "lead"
 decision = "ADR-0006"
-paths = ["xtask/src/policy.rs", "xtask/src/hygiene.rs", "xtask/src/evidence.rs"]
+paths = [
+    "xtask/src/cli.rs",
+    "xtask/src/policy.rs",
+    "xtask/src/hygiene.rs",
+    "xtask/src/evidence.rs",
+]
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0
 
@@ -20,13 +25,39 @@ scope_guard = "hygiene-glue-ownership"
 [gates.hygiene_glue_ownership]
 command = ["cargo", "xtask", "hygiene"]
 network = "none"
+provisioning_network = "declared-mirror"
 required_at = ["bootstrap", "every-change", "release"]
+expected_exit = 0
+
+[gates.pr_tree_and_commits_neutrality]
+command = ["cargo", "xtask", "hygiene", "--rules-file", "ci/hygiene-rules.toml", "--check-git-range"]
+operand_source = "github.event.pull_request.base.sha..github.event.pull_request.head.sha"
+status_context = "Pull Request Neutrality"
+trust_role = "fast-feedback-public-baseline"
+authoritative_controller = "munio/gatekeeper"
+network = "none"
+provisioning_network = "declared-mirror"
+precondition = "locked-toolchain-cache-and-git-history-provisioned"
+required_at = ["every-change"]
+expected_exit = 0
+
+[gates.pr_metadata_neutrality]
+command = ["cargo", "xtask", "hygiene", "--rules-file", "ci/hygiene-rules.toml", "--check-text-stdin"]
+stdin_source = "github.event.pull_request.title+body"
+status_context = "Pull Request Metadata Neutrality"
+trust_role = "fast-feedback-public-baseline"
+authoritative_controller = "munio/gatekeeper"
+network = "none"
+provisioning_network = "declared-mirror"
+precondition = "locked-toolchain-and-cache-provisioned"
+required_at = ["every-change"]
 expected_exit = 0
 
 [gates.offline_decision_fixtures]
 command = ["cargo", "nextest", "run", "--workspace", "--locked", "--profile", "ci"]
 network = "none"
-precondition = "locked-toolchain-tools-and-dependency-cache-provisioned"
+provisioning_network = "declared-mirror"
+precondition = "locked-toolchain-tools-cache-git-and-writable-tmpdir-provisioned"
 required_at = ["bootstrap", "every-change", "release"]
 expected_exit = 0
 minimum_test_count = 1
@@ -73,6 +104,7 @@ commands = [
     ["cargo", "vet", "--locked"],
 ]
 network = "none"
+provisioning_network = "declared-mirror"
 precondition = "advisory-db-fetched-and-supply-chain-audits-provisioned"
 required_at = ["every-change", "release"]
 expected_exit = 0
@@ -81,6 +113,7 @@ missing_input_result = "blocked"
 [gates.kani_proofs]
 command = ["cargo", "xtask", "verify-kani"]
 network = "none"
+provisioning_network = "declared-mirror"
 precondition = "locked-toolchain-and-kani-verifier-provisioned"
 required_at = ["every-change", "release"]
 expected_exit = 0

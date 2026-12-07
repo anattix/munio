@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::cli::validate_mutant_shard;
 use crate::evidence::{
     mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
     verify_llvm_cov_json,
@@ -282,8 +283,15 @@ pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
     verify_llvm_cov_json(&gates_toml, &cov_json)
 }
 
-/// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`.
-pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
+/// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`,
+/// optionally scoped to one deterministic round-robin shard (`K/N`).
+pub(crate) fn run_verify_mutants_sharded(
+    repo_root: &Path,
+    shard: Option<&str>,
+) -> Result<(), String> {
+    if let Some(s) = shard {
+        validate_mutant_shard(s)?;
+    }
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
     let mutation_paths = mutation_target_paths(&gates_toml)?;
@@ -308,6 +316,12 @@ pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
         "-o",
         mutants_out_str,
     ];
+    if let Some(s) = shard {
+        mutants_args.push("--shard");
+        mutants_args.push(s);
+        mutants_args.push("--sharding");
+        mutants_args.push("round-robin");
+    }
     for path in &mutation_paths {
         mutants_args.push("-f");
         mutants_args.push(path.as_str());
@@ -317,21 +331,17 @@ pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
     mutants_res
 }
 
-fn parse_tightening_override(var: &str, ceiling: u64) -> Result<u64, String> {
+/// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`.
+pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
+    run_verify_mutants_sharded(repo_root, None)
+}
+
+fn read_tightening_override(var: &str, ceiling: u64) -> Result<u64, String> {
     match std::env::var(var) {
-        Ok(raw) => {
-            let parsed =
-                raw.parse::<u64>().ok().filter(|&v| v > 0).ok_or_else(|| {
-                    format!("blocked: invalid positive integer for {var}: `{raw}`")
-                })?;
-            if parsed > ceiling {
-                return Err(format!(
-                    "blocked: {var} ({parsed}) exceeds ci/gates.toml policy ceiling ({ceiling})"
-                ));
-            }
-            Ok(parsed)
+        Ok(raw) => crate::cli::validate_tightening_override(var, Some(&raw), ceiling),
+        Err(std::env::VarError::NotPresent) => {
+            crate::cli::validate_tightening_override(var, None, ceiling)
         }
-        Err(std::env::VarError::NotPresent) => Ok(ceiling),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(format!("blocked: non-UTF-8 value for {var}"))
         }
@@ -345,11 +355,11 @@ pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
     let kani_cfg = parse_kani_gate_config(&gates_toml)?;
     let cargo = cargo_bin();
 
-    let kani_timeout_secs = parse_tightening_override(
+    let kani_timeout_secs = read_tightening_override(
         "MUNIO_XTASK_KANI_TIMEOUT_SECS",
         kani_cfg.harness_timeout_seconds,
     )?;
-    let kani_memory_limit_bytes = parse_tightening_override(
+    let kani_memory_limit_bytes = read_tightening_override(
         "MUNIO_XTASK_KANI_MEMORY_LIMIT_BYTES",
         kani_cfg.harness_memory_limit_bytes,
     )?;

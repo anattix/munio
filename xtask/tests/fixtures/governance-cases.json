@@ -6,13 +6,13 @@
       "expected_exit": 0
     },
     {
-      "id": "B3-F01-name-keyed-ban",
+      "id": "ban-name-keyed-selector",
       "deny_toml": "[bans]\ndeny = [{ name = \"openssl-sys\", reason = \"legacy selector\" }]\n",
       "expected_exit": 1,
       "expected_reason": "deprecated-ban-package-spec"
     },
     {
-      "id": "B3-F01-mixed-name-and-crate",
+      "id": "ban-mixed-name-and-crate-selector",
       "deny_toml": "[bans]\ndeny = [{ name = \"openssl-sys\", crate = \"openssl-sys\", reason = \"mixed selector\" }]\n",
       "expected_exit": 1,
       "expected_reason": "deprecated-ban-package-spec"
@@ -24,14 +24,14 @@
       "expected_exit": 0
     },
     {
-      "id": "B3-F08-cargo-older-than-planner",
+      "id": "cooldown-cargo-older-than-planner",
       "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"14 days\"\n",
       "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 7\n",
       "expected_exit": 1,
       "expected_reason": "dependency-cooldown-projection-mismatch"
     },
     {
-      "id": "B3-F08-cargo-younger-than-planner",
+      "id": "cooldown-cargo-younger-than-planner",
       "cargo_config_toml": "[registry]\nglobal-min-publish-age = \"7 days\"\n",
       "gates_toml": "[dependency_updates]\nminimum_publish_age_days = 14\n",
       "expected_exit": 1,
@@ -126,6 +126,241 @@
       "context": "complete-valid-seed-with-one-role-field-mutated",
       "expected_exit": 1,
       "expected_reason": "unmapped-governance-role"
+    }
+  ],
+  "ruleset_invariant_cases": [
+    {
+      "id": "ruleset-duplicate-status-checks-rule",
+      "mutation": "duplicate_status_checks_rule",
+      "expected_exit": 1,
+      "expected_reason": "duplicate-required-status-checks-rule"
+    },
+    {
+      "id": "ruleset-duplicate-status-check-context",
+      "mutation": "duplicate_status_check_context",
+      "expected_exit": 1,
+      "expected_reason": "duplicate-required-status-check-context"
+    },
+    {
+      "id": "ruleset-zero-integration-id",
+      "mutation": "zero_integration_id",
+      "expected_exit": 1,
+      "expected_reason": "ruleset-integration-id-mismatch"
+    },
+    {
+      "id": "ruleset-missing-integration-id",
+      "mutation": "missing_integration_id",
+      "expected_exit": 1,
+      "expected_reason": "ruleset-integration-id-mismatch"
+    },
+    {
+      "id": "ruleset-missing-deletion-protection",
+      "mutation": "missing_deletion_rule",
+      "expected_exit": 1,
+      "expected_reason": "ruleset-missing-deletion-protection"
+    },
+    {
+      "id": "ruleset-missing-non-fast-forward-protection",
+      "mutation": "missing_non_fast_forward_rule",
+      "expected_exit": 1,
+      "expected_reason": "ruleset-missing-non-fast-forward-protection"
+    },
+    {
+      "id": "ruleset-duplicate-deletion-rule",
+      "mutation": "duplicate_deletion_rule",
+      "expected_exit": 1,
+      "expected_reason": "duplicate-ruleset-rule-type"
+    },
+    {
+      "id": "ruleset-unsupported-rule-type",
+      "mutation": "unsupported_rule_type",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-ruleset-rule-type"
+    }
+  ],
+  "hygiene_regression_cases": [
+    {
+      "id": "html-entity-decimal-forbidden-term",
+      "text": "Generated with &#99;&#111;&#98;&#97;&#108;&#116; tooling",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "html-entity-hex-forbidden-term",
+      "text": "Generated with &#x63;&#x6f;&#x62;&#x61;&#x6c;&#x74; tooling",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "percent-encoded-forbidden-term",
+      "text": "Review notes %63%6f%62%61%6c%74",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "unicode-escape-forbidden-term",
+      "text": "Review notes \\u{63}\\u006fbalt",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "spaced-numbered-prefix",
+      "text": "Deliverable for e p o c h 0",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "spaced-roman-prefix",
+      "text": "Deliverable for e p o c h II",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "spaced-lettered-prefix",
+      "text": "Checked by c h a n n e l a",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "synthetic-extra-forbidden-domain",
+      "text": "https://artifact.corp.example.invalid/pkg",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-internal-endpoint"
+    },
+    {
+      "id": "synthetic-extra-forbidden-domain-encoded",
+      "text": "https://artifact.%63%6f%72%70.example.invalid/pkg",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-internal-endpoint"
+    },
+    {
+      "id": "benign-percent-and-entity-control",
+      "text": "Release is 100% complete and verified (&#x2605;) on self.internal.",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-prose-control",
+      "text": "Epoch timestamps and channel buffers are validated independently.",
+      "expected_exit": 0
+    },
+    {
+      "id": "review-ratio-score-marker",
+      "text": "Review outcome: 46/50",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "audit-ratio-score-marker",
+      "text": "Audit result 47 out of 50",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "standalone-ratio-score-marker",
+      "text": "46/50",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "bracketed-ratio-score-marker",
+      "text": "Summary [46/50] ready",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "table-ratio-score-marker",
+      "text": "| Summary | 46/50 |",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "benign-unit-tests-tally",
+      "text": "46/50 unit tests passed cleanly.",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-files-checked-tally",
+      "text": "Files checked: 46/50",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-date-and-timestamp-control",
+      "text": "Recorded on 2026/50/01 at 12:50:00 UTC.",
+      "expected_exit": 0
+    }
+  ],
+  "workflow_binding_regression_cases": [
+    {
+      "id": "ci-quoted-continue-on-error",
+      "mutation": "ci_quoted_continue_on_error",
+      "expected_exit": 1,
+      "expected_reason": "ci-hygiene-job-drift"
+    },
+    {
+      "id": "ci-quoted-if-false",
+      "mutation": "ci_quoted_if_false",
+      "expected_exit": 1,
+      "expected_reason": "ci-hygiene-job-drift"
+    },
+    {
+      "id": "ci-step-shell-override",
+      "mutation": "ci_step_shell_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-hygiene-step-property"
+    },
+    {
+      "id": "ci-step-working-directory-override",
+      "mutation": "ci_step_working_directory_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-hygiene-step-property"
+    },
+    {
+      "id": "ci-job-defaults-override",
+      "mutation": "ci_job_defaults_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-hygiene-job-property"
+    },
+    {
+      "id": "ci-job-container-override",
+      "mutation": "ci_job_container_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-hygiene-job-property"
+    },
+    {
+      "id": "ci-workflow-defaults-override",
+      "mutation": "ci_workflow_defaults_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-workflow-property"
+    },
+    {
+      "id": "ci-pr-branch-filter-drift",
+      "mutation": "ci_pr_branch_filter_drift",
+      "expected_exit": 1,
+      "expected_reason": "invalid-ci-pr-branch-filter"
+    },
+    {
+      "id": "ci-pr-paths-filter",
+      "mutation": "ci_pr_paths_filter",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-pr-trigger-property"
+    },
+    {
+      "id": "ci-pr-branches-ignore-filter",
+      "mutation": "ci_pr_branches_ignore_filter",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-pr-trigger-property"
+    },
+    {
+      "id": "meta-quoted-paths-ignore-filter",
+      "mutation": "meta_quoted_paths_ignore_filter",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-pr-trigger-property"
+    },
+    {
+      "id": "meta-extra-env-override",
+      "mutation": "meta_extra_env_override",
+      "expected_exit": 1,
+      "expected_reason": "pr-metadata-hygiene-job-drift"
     }
   ]
 }

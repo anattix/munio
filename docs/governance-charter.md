@@ -1,4 +1,4 @@
-# Munio Stage 0 Governance Charter (Index)
+# Munio Governance Charter
 
 This document indexes the six ratified Architecture Decision Records governing the Munio
 monorepo (`github.com/anattix/munio`, license `Apache-2.0`, Rust `1.100.1`, Edition `2024`).

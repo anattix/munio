@@ -2,6 +2,19 @@ schema_version = 1
 activation_enabled = false
 required_check_context = "munio/gatekeeper"
 expected_app_id = 5978459
-required_provider_lanes = ["claudecode", "codex"]
+gatekeeper_authority = "munio-gatekeeper"
+minimum_independent_reviews = 2
+emergency_pre_merge_reviews = 1
 emergency_sec_deadline_hours = 72
+max_evidence_validity_hours = 24
 allowed_ruleset_source_type = "Repository"
+
+[ci_admission]
+required_contexts = [
+  "Governance & Rust Checks",
+  "Pull Request Neutrality",
+  "Pull Request Metadata Neutrality",
+  "Supply-Chain Gates",
+  "Coverage & Mutation Gates",
+  "Bounded Kani Formal Verification",
+]

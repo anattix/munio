@@ -1,0 +1,90 @@
+# Pinned public-text hygiene policy for Munio.
+# Contains strictly public, generic vocabulary (public AI vendor/model/editor-agent names,
+# letter-suffixed and multi-word review labels, and generic transient planning prefixes).
+# Bare two-character optimization tokens (e.g. `-O1`/`-O3`) are intentionally excluded to
+# avoid false positives in ordinary compiler/performance prose; unambiguous multi-token
+# identifiers are matched instead.
+#
+# Confidentiality boundary (non-secret digests):
+# - `term_sha256`, `lettered_prefix_sha256`, and `numbered_prefix_sha256` entries are unsalted
+#   SHA-256 digests of normalized lowercase tokens. They are dictionary-reversible and provide
+#   NO confidentiality; their sole purpose is to prevent self-matching the scanner's own files.
+# - Public digests in this file are restricted to a reviewed public-vocabulary allowlist.
+# - Private or internal-only vocabulary and private domain suffixes (`forbidden_domain = ...`)
+#   MUST NEVER be added here; supply them exclusively out-of-band via `--extra-rules-file`.
+#
+# Integrity boundary:
+# - `PINNED_HYGIENE_RULES_SHA256` in `xtask/src/hygiene.rs` is a local self-consistency drift check
+#   only; it cannot independently authorize a PR that modifies both this file and the compiled digest.
+# - GitHub Actions `Pull Request Neutrality` and `Pull Request Metadata Neutrality` run fast-feedback
+#   public-baseline checks with zero secrets against the candidate pull request.
+# - Out-of-band tamper-resistant enforcement (evaluating candidate PRs strictly as untrusted data
+#   against immutable base policy, applying any private out-of-band vocabulary via `--extra-rules-file`,
+#   verifying DCO and cryptographic signatures, and checking independent maintainer approval) is the
+#   target responsibility of the `munio/gatekeeper` controller (`integration_id: 5978459`), which
+#   currently remains disabled and fail-closed (`activation_enabled = false`) until cryptographic
+#   evidence verification is provisioned.
+
+term_sha256 = c70eca6b0f88f44d81a41311647e50fda1ac454ec04ffd442b0eb4743a993131
+term_sha256 = c857d09db23e6822e3600bc06ad8d58f92ed62bc8efd81c753f77048662cb97d
+term_sha256 = a625159d18da57180b7215e56c4ca20cabf8bcd9b7030c8c460aeed7b5588c6c
+term_sha256 = b5cf43ae07a7364e0c0ca9e838f01f278fc6a71c207a6f8c3de8d908608b2db1
+term_sha256 = e12ce8285efc67c6d93d3a122e2589ed95089bcbb775ba5634d94e2b8385db07
+term_sha256 = c9ad8f2cc1294afa0ef22fc2c019ff7243cdd272b2147ddca3f34c5036b05768
+term_sha256 = 5a5110ebe1544b31e6d4207a419bc1deb148735f89ae984ff0a2ab809b51f1df
+term_sha256 = 7d3194f79e645c42e4396dda38be04766810ec6a00d00aced3ffc2a0a1f1a9ef
+term_sha256 = 57de4cf40144bdf7d00010f2f5557a7d642c2b9705309bfade167dd313e2ca93
+term_sha256 = 053ea4804ef1bb33d4a3d6fb024a614b6d257cebc2bc7cd915da9c9522f37ffc
+term_sha256 = 60965168ce762e949600281ba6d01fee136e5b6e8257b1f216f9025ed324474c
+term_sha256 = 3f79f87e17923962ef945ef6033be3a570ccb417edcdcd38660f24b7cbc4964b
+term_sha256 = efa53141dd45652d6673f06186d9b25f5bbb37e7bdb8a0eebe06000f99a78821
+term_sha256 = 78d1b5d36f053dc1bf002f9dd8f15cb8bb70e15a78c653db7ad10b4dc33501e2
+term_sha256 = 222c230eca0977dfade7069337d4d4cfc224573546635e12a51a405164860242
+term_sha256 = e733ec33c4c6f77fad731806624b34771acaedbb506bc74d26cd6c5f47544de8
+term_sha256 = 5d72436256ada53828b51895a94bb8489e9f1ac4fe937a8024ef1594e7045ff6
+term_sha256 = 3ea125d0bff386e6754b3782b300016fc79a9cf8f8669c0a5c3db64467ddb681
+term_sha256 = ceaf6109c3cc4fea4dfda2b5ba0665b95cda7bc99efbf0b5c4e5826fce812bf0
+term_sha256 = 713b3a085b0be0a3df09ed2a19e083db889c622763047aaf9bbf3d61239e55ae
+term_sha256 = 3b8869394641afe3a15a9c4b3c27d7075c44ae76efe6745d910734951b8e28ea
+term_sha256 = 5d0c0ab127fdea24d94e7e3326b6ceb965ab82ad897f9de1bd6b1a9a23f87578
+term_sha256 = ebde709e306badca2f843f1ef91c7fb216a99aa4417b32fe911e15acfff8bedd
+term_sha256 = 84829dbd815311888f0e3d85822e9b07d14be89a480a3c09ee67353f0e806e3b
+term_sha256 = 5792d2981981be5a2677cd353db6f55cd9d2779570061ae8d86176635b3cc745
+term_sha256 = cef45f9cda3cd80412fe529bb8ee7812afd56b5f8855f0b8641bca25be69063e
+term_sha256 = 733b686f02ace3f411edf5dab85390748dd1040aa6bdd398052ddcba035af8c6
+term_sha256 = 97f128115e33c7693db6156c493d1fcbe0ebf4a870b6b49cd4b6b865233f7725
+term_sha256 = 5e650e77fb06e0a8f0c97359e939b86df7940dd1a48d567d8c96d61229e88ebc
+term_sha256 = fc5a1047f5919892fcdf8aa79ea5d6bb6531b5c176939ef0110906cb225941c1
+term_sha256 = 920510199770f4d65cb8aaa2cd12bdb2b8c37f5b3907c50a734a0e3409da2823
+term_sha256 = 6f7ac1823da81d2e52d1a1549ee69c85bbf8bb56d06682849e7c09da2785ce3b
+term_sha256 = 67f2d22514622d1be30c14ee9f3cb104503a159a33a656ca91a1953aa9616429
+term_sha256 = add92b9cde2bdbf3daaf65a0db79e9b1a7fa428b71b4d6ce38c742eb6dca0c1c
+term_sha256 = 45d780f82c9247fc1142f8b60c12b6c6cd3d9f23dd836cfa6e84c498d2f83292
+term_sha256 = 042d4efde46937a288d6e10e28f9775fc8ef480f47d05b24f53f02f60dd9e713
+term_sha256 = 226b88241ac2c98e847068b76d0f177829e399a696c4dd2123307cbebf580dde
+term_sha256 = 9dc8f70abfafc183e168e572eb7237e0787c110cedc49f1ebcdcff34eebf2366
+term_sha256 = a06f46888ad2f6cf5507db601bce1871a954692fc188aeceb2b0feccec8ea409
+term_sha256 = ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32
+term_sha256 = 3fb22a5597fb91ee4f9abbf30ea69d318be150e0fcf3ca1db8ca334b520d2894
+term_sha256 = c97504235ab15009f6c5f11ba890007a5f3fdd20c9e57b53ea74855033572ddf
+term_sha256 = 1c33f1f4e5c5bec3255747e748adb07b48832d5fe0dedef5239df15255f6b2dc
+term_sha256 = 756ec6d4df0447abfbf0261522477f2c4956a6530878f5daf4c716d815ab0196
+term_sha256 = 72e8088a05b38ae3cffbc126c1c2095046c7700edab31ce35867ce8ee3ac8932
+term_sha256 = 90642c3dd333bc0e602c9fa887ab0f0482886d0ed52ce8762a27a5f901528fcc
+term_sha256 = 76e3c7bfe641ea125c0c2e1c5f89349e17b352ed128d528de2443794e7acf870
+term_sha256 = 751a16d8cb41ea83c7b7c76d8deaa859cb1d10760163b5f184be6a79ed913c85
+term_sha256 = e4f9c522e1c89280e9561b825f4f24fe32b51ff82d61e5c2b1dfd0321c35a90b
+term_sha256 = e1517be14d06cdb72af7bb52a289a0d5eab667e8b52ec4bac02914e1245f8a40
+term_sha256 = 2f64000c252b33ed2f09a6b0bad35201cc85d8e043aa58389f89a7141a891bfb
+
+lettered_prefix_sha256 = d93244e7b08131ef10eda16a0717627450cf0e51d1ca713c41d301a51b9a6e54
+lettered_prefix_sha256 = 9c5646b582f10531c791dd2372854409c96e8276f979c0aa4a505ec760e06100
+lettered_prefix_sha256 = 2d70999ae1805e4bcef9b4ab3a4b827f578c61740f30076fcdc35c7ae7f586b3
+
+numbered_prefix_sha256 = c7ff6dcd94d7161eff5da0585684a8d16fb00090c0f38336d31950819e2f2003:1
+numbered_prefix_sha256 = 02195b8e989603e4dfb45352b902e8dc34bff40bb228f3c26e56a6ddebdb85ad:1
+numbered_prefix_sha256 = 4b125ec99a74470517f9f51ac1a70eafa3dbd1ddd4bae409fe59a98ed720a3a4:1
+numbered_prefix_sha256 = 3e64cc41cf8e07b43936d7bc4eaf8bdb8e2abcec1f44c7b915ac0a0c27ebc41a:1
+
+ratio_denominator = 100
+ratio_denominator = 10
