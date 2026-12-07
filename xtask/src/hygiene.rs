@@ -2385,31 +2385,27 @@ fn strip_authorship_suffix(tok: &str) -> Option<&str> {
     None
 }
 
+fn lookup_hashed_term_direct(tok: &str, hashes: &HashSet<[u8; 32]>, memo: &mut HashMemo) -> bool {
+    if memo.contains_hash(tok, hashes) {
+        return true;
+    }
+    strip_authorship_suffix(tok).is_some_and(|stem| memo.contains_hash(stem, hashes))
+}
+
 fn lookup_hashed_term_or_plural(
     tok: &str,
     hashes: &HashSet<[u8; 32]>,
     memo: &mut HashMemo,
 ) -> bool {
-    if memo.contains_hash(tok, hashes) {
-        return true;
-    }
-    if let Some(stem) = strip_authorship_suffix(tok)
-        && memo.contains_hash(stem, hashes)
-    {
+    if lookup_hashed_term_direct(tok, hashes, memo) {
         return true;
     }
     for suffix in ["es", "s"] {
         if let Some(singular) = tok.strip_suffix(suffix)
             && !singular.is_empty()
+            && lookup_hashed_term_direct(singular, hashes, memo)
         {
-            if memo.contains_hash(singular, hashes) {
-                return true;
-            }
-            if let Some(stem) = strip_authorship_suffix(singular)
-                && memo.contains_hash(stem, hashes)
-            {
-                return true;
-            }
+            return true;
         }
     }
     false
@@ -2574,12 +2570,14 @@ fn matches_concatenated_lettered_prefix(
     if stem.is_empty() {
         return false;
     }
-    if last == 's' {
-        // Preserve ordinary bare plurals (`<prefix>s`); still catch plural-stem glued
-        // labels ending in `s` (`<prefix>ss` / `<prefix>ess`).
+    if matches!(last, 'd' | 'r' | 's' | 'y') {
+        // Preserve ordinary inflected forms (`<prefix>d`, `<prefix>r`, `<prefix>s`, `<prefix>y`);
+        // still catch plural-stem glued labels ending in those letters (`<prefix>s<l>` /
+        // `<prefix>es<l>`), routing through the shared direct-lookup helper so authorship-suffix
+        // folding stays consistent with `lookup_hashed_term_or_plural`.
         return ["es", "s"].into_iter().any(|suffix| {
             stem.strip_suffix(suffix).is_some_and(|singular| {
-                !singular.is_empty() && memo.contains_hash(singular, prefixes)
+                !singular.is_empty() && lookup_hashed_term_direct(singular, prefixes, memo)
             })
         });
     }
@@ -6035,6 +6033,10 @@ ratio_denominator = 50
         for bad_lettered in [
             "track a",
             "track-c",
+            "track-d",
+            "track r",
+            "track-s",
+            "track y",
             "track_z",
             "tracks b",
             "trackA",
@@ -6043,7 +6045,10 @@ ratio_denominator = 50
             "tracka",
             "tracksA",
             "tracksa",
+            "tracksd",
+            "tracksr",
             "tracksS",
+            "tracksy",
             "Verified in TrackB during integration.",
             "Checked by tracksC before release.",
         ] {
@@ -6055,7 +6060,10 @@ ratio_denominator = 50
         }
         for benign_lettered in [
             "track alpha",
+            "trackd",
+            "trackr",
             "tracks",
+            "tracky",
             "Tracks",
             "TRACKS",
             "Multiple tracks remain open.",
@@ -6069,7 +6077,8 @@ ratio_denominator = 50
             );
         }
         // Direct boundary checks for `matches_concatenated_lettered_prefix` (zero hash work on
-        // empty/single-char/non-lowercase/empty-singular inputs, plus `-es` plural-stem handling).
+        // empty/single-char/non-lowercase/empty-singular inputs, benign `d`/`r`/`s`/`y`
+        // inflections, plural-stem glued labels, and shared authorship-suffix folding).
         let mut concat_prefixes = HashSet::new();
         if let Some(h) = hex_to_sha256_bytes(&sha256_hex(b"track")) {
             concat_prefixes.insert(h);
@@ -6093,12 +6102,12 @@ ratio_denominator = 50
             );
         }
         // Even if the empty digest were present in the prefix set, single-char and empty-singular
-        // tokens (`a`, `ss`, `ess`) must never match.
+        // tokens (`a`, `sd`, `sr`, `ss`, `sy`, `esd`, `esr`, `ess`, `esy`) must never match.
         let mut empty_digest_set = HashSet::new();
         if let Some(h) = hex_to_sha256_bytes(&sha256_hex(b"")) {
             empty_digest_set.insert(h);
         }
-        for empty_singular_tok in ["", "a", "ss", "ess"] {
+        for empty_singular_tok in ["", "a", "sd", "sr", "ss", "sy", "esd", "esr", "ess", "esy"] {
             assert!(
                 !matches_concatenated_lettered_prefix(
                     empty_singular_tok,
@@ -6108,36 +6117,43 @@ ratio_denominator = 50
                 "expected empty-stem guard to reject `{empty_singular_tok}`"
             );
         }
-        assert!(!matches_concatenated_lettered_prefix(
-            "tracks",
-            &concat_prefixes,
-            &mut empty_memo
-        ));
-        assert!(!matches_concatenated_lettered_prefix(
-            "batches",
-            &concat_prefixes,
-            &mut empty_memo
-        ));
-        assert!(matches_concatenated_lettered_prefix(
+        for benign_inflection in [
+            "trackd", "trackr", "tracks", "tracky", "batchd", "batchr", "batches", "batchy",
+        ] {
+            assert!(
+                !matches_concatenated_lettered_prefix(
+                    benign_inflection,
+                    &concat_prefixes,
+                    &mut empty_memo
+                ),
+                "expected benign inflection `{benign_inflection}` to pass"
+            );
+        }
+        for glued_match in [
             "tracka",
-            &concat_prefixes,
-            &mut empty_memo
-        ));
-        assert!(matches_concatenated_lettered_prefix(
+            "tracksd",
+            "tracksr",
             "trackss",
-            &concat_prefixes,
-            &mut empty_memo
-        ));
-        assert!(matches_concatenated_lettered_prefix(
+            "tracksy",
             "batchesa",
-            &concat_prefixes,
-            &mut empty_memo
-        ));
-        assert!(matches_concatenated_lettered_prefix(
+            "batchesd",
+            "batchesr",
             "batchess",
-            &concat_prefixes,
-            &mut empty_memo
-        ));
+            "batchesy",
+            "trackcodesd",
+            "trackcodesr",
+            "trackcodess",
+            "trackcodesy",
+        ] {
+            assert!(
+                matches_concatenated_lettered_prefix(
+                    glued_match,
+                    &concat_prefixes,
+                    &mut empty_memo
+                ),
+                "expected glued lettered match for `{glued_match}`"
+            );
+        }
         for overlong_num in ["batch 12345", "batch 1234567", "lot 1234567"] {
             assert_eq!(
                 validate_text_neutrality_with_policy(overlong_num, &lb_policy),

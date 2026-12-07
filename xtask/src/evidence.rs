@@ -1881,6 +1881,63 @@ pub(crate) fn verify_authenticated_evidence(
     Err("blocked: cryptographic-signature-verifier-unprovisioned".to_owned())
 }
 
+/// Observed lifecycle state of a monitored Unix process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessState {
+    /// Process is still executing (not a zombie or dead task).
+    Alive,
+    /// Process is absent or confirmed in zombie (`Z`) / dead (`X`/`x`) state.
+    Terminated,
+}
+
+fn classify_unix_state_char(state_char: char) -> ProcessState {
+    if matches!(state_char, 'Z' | 'X' | 'x') {
+        ProcessState::Terminated
+    } else {
+        ProcessState::Alive
+    }
+}
+
+/// Parse the single-character process state from Linux `/proc/<pid>/stat`, skipping the
+/// parenthesized `comm` field via the last `')'` so process names containing spaces or nested
+/// parentheses cannot corrupt state extraction.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_proc_stat_state(stat_contents: &str) -> Result<ProcessState, String> {
+    let close_paren = stat_contents
+        .rfind(')')
+        .ok_or_else(|| "malformed /proc/<pid>/stat: missing closing parenthesis".to_owned())?;
+    let state_char = stat_contents[close_paren + 1..]
+        .trim_start()
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)
+        .ok_or_else(|| "malformed /proc/<pid>/stat: missing state field".to_owned())?;
+    Ok(classify_unix_state_char(state_char))
+}
+
+/// Parse the output of `/bin/ps -o state= -p <pid>` on non-Linux Unix hosts.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+pub(crate) fn parse_unix_ps_state(
+    succeeded: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<ProcessState, String> {
+    let trimmed = stdout.trim();
+    if !succeeded {
+        if trimmed.is_empty() && stderr.trim().is_empty() {
+            return Ok(ProcessState::Terminated);
+        }
+        return Err(format!("ps failed: {}", stderr.trim()));
+    }
+    let Some(state_char) = trimmed.chars().next() else {
+        return Ok(ProcessState::Terminated);
+    };
+    if !state_char.is_ascii_alphabetic() {
+        return Err(format!("malformed ps state `{trimmed}`"));
+    }
+    Ok(classify_unix_state_char(state_char))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3679,5 +3736,60 @@ name = \"third\"
                 .map(|r| r.non_reviewer_contributors.is_empty())
                 .unwrap_or(false)
         );
+    }
+
+    #[test]
+    fn process_state_parsers_classify_live_zombie_dead_and_malformed_outputs() {
+        assert_eq!(
+            parse_linux_proc_stat_state("123 (sleep) S 1 123 123 0 -1"),
+            Ok(ProcessState::Alive)
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("123 (foo (bar) baz) R 1 123 123 0 -1"),
+            Ok(ProcessState::Alive)
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("123 (foo (bar)) Z 1 123 123 0 -1"),
+            Ok(ProcessState::Terminated)
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("123 (dead) X 1 123 123 0 -1"),
+            Ok(ProcessState::Terminated)
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("123 (dead) x 1 123 123 0 -1"),
+            Ok(ProcessState::Terminated)
+        );
+        assert!(parse_linux_proc_stat_state("123 (unterminated S").is_err());
+        assert!(parse_linux_proc_stat_state("123 (empty-state)   ").is_err());
+        assert!(parse_linux_proc_stat_state("123 (numeric-state) 9 1").is_err());
+
+        assert_eq!(
+            parse_unix_ps_state(true, " S+\n", ""),
+            Ok(ProcessState::Alive)
+        );
+        assert_eq!(
+            parse_unix_ps_state(true, " Z+\n", ""),
+            Ok(ProcessState::Terminated)
+        );
+        assert_eq!(
+            parse_unix_ps_state(true, "X\n", ""),
+            Ok(ProcessState::Terminated)
+        );
+        assert_eq!(
+            parse_unix_ps_state(true, "x\n", ""),
+            Ok(ProcessState::Terminated)
+        );
+        assert_eq!(
+            parse_unix_ps_state(true, "  \n", ""),
+            Ok(ProcessState::Terminated)
+        );
+        assert!(parse_unix_ps_state(true, "9\n", "").is_err());
+        assert_eq!(
+            parse_unix_ps_state(false, "", ""),
+            Ok(ProcessState::Terminated)
+        );
+        assert!(parse_unix_ps_state(false, "", "ps: illegal option").is_err());
+        assert!(parse_unix_ps_state(false, "S", "").is_err());
     }
 }

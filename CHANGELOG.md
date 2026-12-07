@@ -20,6 +20,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `emergency_sec_deadline_hours = 72`, and distinct opaque commit-bound `reviews` attestations,
   `ADR-0002-A1`), and added automated hygiene, commit-identity, and DCO checks for tracked files,
   commits, and pull request metadata.
+- Hardened `xtask` process-group supervision (`quality.rs`) to normalize `MUNIO_TEST_TMPDIR`
+  supervisor status paths to absolute paths, detect premature supervisor termination without
+  reaping so process-group teardown always precedes `wait`, and redirect bounded workload stdin
+  from `/dev/null` (guaranteed immediate EOF instead of inheriting caller stdin); tightened
+  concatenated letter-prefix neutrality matching (`hygiene.rs`) while preserving ordinary
+  `-d`/`-r`/`-s`/`-y` inflections.
 
 ### Removed
 - Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper
