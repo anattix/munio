@@ -5445,3 +5445,106 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
 pub fn find_capability(id: &str) -> Option<&'static CapabilityEntry> {
     CAPABILITIES.iter().find(|entry| entry.id == id)
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeSet;
+
+    use super::*;
+
+    /// Registered mode-level limit identifiers mirroring `docs/decisions/0008-support-profiles.md` §3.
+    const REGISTERED_MODE_LIMIT_IDS: &[&str] = &[
+        // Self-mode limits (`LIM-L-*`)
+        "LIM-L-N-INFRA",
+        "LIM-L-N-MDM",
+        "LIM-L-N-MODULE",
+        "LIM-L-N-MSP",
+        "LIM-L-N-REACH",
+        "LIM-L-P-CACHE",
+        "LIM-L-P-LOCALHOST",
+        "LIM-L-P-MDM",
+        "LIM-L-P-MDMCONN",
+        "LIM-L-P-PORTAL",
+        "LIM-L-P-TENANT",
+        // Remote-mode limits (`LIM-R-*`)
+        "LIM-R-I-AUTHORITY",
+        "LIM-R-N-AGENT",
+        "LIM-R-N-AI",
+        "LIM-R-N-MDM",
+        "LIM-R-N-PERSISTENT",
+        "LIM-R-P-CHANGE",
+        "LIM-R-P-FIRMWARE",
+        "LIM-R-P-IMAGE",
+        "LIM-R-P-LEGACY",
+        "LIM-R-P-LIVEQUERY",
+        "LIM-R-P-SESSION",
+        "LIM-R-P-TARGETED",
+        "LIM-R-P-USER",
+    ];
+
+    const MDM_LIMIT_IDS: &[&str] = &[
+        "LIM-L-N-MDM",
+        "LIM-L-P-MDM",
+        "LIM-L-P-MDMCONN",
+        "LIM-R-N-MDM",
+    ];
+
+    #[test]
+    fn capability_table_integrity_invariants_hold() {
+        assert_eq!(CAPABILITIES.len(), 257);
+
+        let allowlist: BTreeSet<&str> = REGISTERED_MODE_LIMIT_IDS.iter().copied().collect();
+        let mdm_limits: BTreeSet<&str> = MDM_LIMIT_IDS.iter().copied().collect();
+        let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+
+        for entry in CAPABILITIES {
+            assert!(
+                seen_ids.insert(entry.id),
+                "duplicate capability id `{}` in CAPABILITIES",
+                entry.id
+            );
+
+            for (mode_name, state, limit) in [
+                ("server", entry.server, entry.server_limit),
+                ("remote", entry.remote, entry.remote_limit),
+                ("self", entry.self_mode, entry.self_limit),
+            ] {
+                match state {
+                    CellState::Partial | CellState::Inherited => {
+                        assert!(
+                            limit.is_some(),
+                            "{} ({mode_name}) is {state:?} and must carry a limit ID",
+                            entry.id
+                        );
+                    }
+                    CellState::Full => {
+                        assert!(
+                            limit.is_none(),
+                            "{} ({mode_name}) is Full and must not carry a limit ID (found {limit:?})",
+                            entry.id
+                        );
+                    }
+                    CellState::NotSupported | CellState::NotApplicable => {}
+                }
+
+                if let Some(limit_id) = limit {
+                    assert!(
+                        allowlist.contains(limit_id),
+                        "{} ({mode_name}) references unregistered limit ID `{limit_id}`",
+                        entry.id
+                    );
+                }
+            }
+
+            let has_mdm_limit = [entry.server_limit, entry.remote_limit, entry.self_limit]
+                .into_iter()
+                .flatten()
+                .any(|lim| mdm_limits.contains(lim));
+            assert_eq!(
+                entry.requires_mdm, has_mdm_limit,
+                "{} has requires_mdm={} but MDM limit presence is {}",
+                entry.id, entry.requires_mdm, has_mdm_limit
+            );
+        }
+    }
+}

@@ -2401,3 +2401,91 @@ fn legacy_01_logical_record_id_is_stable_across_signature_representations()
 
     Ok(())
 }
+
+#[test]
+fn native_v02_rejects_import_provenance_and_non_null_import_ref()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ef05 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-05")
+        .ok_or("missing EF-05")?;
+
+    // Native 0.2 records must never carry `import_provenance`, regardless of its fields or
+    // `original_signature_check` value (including `"verified"`, `"unverifiable"`, `"failed"`, or `null`).
+    for sig_check in ["verified", "unverifiable", "failed"] {
+        let mut rec = mcj1::parse(ef05.payload)?;
+        let mut prov = BTreeMap::new();
+        prov.insert(
+            "imported_at".to_owned(),
+            JsonValue::String("2026-12-01T01:00:00Z".to_owned()),
+        );
+        prov.insert(
+            "importer".to_owned(),
+            JsonValue::String("server-connector:evidence-import".to_owned()),
+        );
+        prov.insert(
+            "source_contract_version".to_owned(),
+            JsonValue::String("0.2".to_owned()),
+        );
+        prov.insert(
+            "original_signature_check".to_owned(),
+            JsonValue::String(sig_check.to_owned()),
+        );
+        if let JsonValue::Object(ref mut m) = rec {
+            m.insert("import_provenance".to_owned(), JsonValue::Object(prov));
+        }
+        let bytes = rec.to_canonical_string()?;
+        assert_eq!(
+            validate_evidence_schema_bytes(bytes.as_bytes(), sha256),
+            Err(EvidenceError::SchemaViolation {
+                field: "import_provenance",
+                detail: "import_provenance is forbidden when authority.origin is native",
+            }),
+            "native record with import_provenance ({sig_check}) must fail closed"
+        );
+    }
+
+    let mut rec_null_prov = mcj1::parse(ef05.payload)?;
+    if let JsonValue::Object(ref mut m) = rec_null_prov {
+        m.insert("import_provenance".to_owned(), JsonValue::Null);
+    }
+    assert_eq!(
+        validate_evidence_schema_bytes(rec_null_prov.to_canonical_string()?.as_bytes(), sha256),
+        Err(EvidenceError::SchemaViolation {
+            field: "import_provenance",
+            detail: "import_provenance is forbidden when authority.origin is native",
+        })
+    );
+
+    // Native 0.2 records must also reject any non-null `authority.import_ref`, while allowing
+    // `import_ref: null` or omitted `import_ref`.
+    let mut rec_bad_ref = mcj1::parse(ef05.payload)?;
+    if let JsonValue::Object(ref mut m) = rec_bad_ref
+        && let Some(JsonValue::Object(auth)) = m.get_mut("authority")
+    {
+        auth.insert(
+            "import_ref".to_owned(),
+            JsonValue::String("forged-import-ref".to_owned()),
+        );
+    }
+    assert_eq!(
+        validate_evidence_schema_bytes(rec_bad_ref.to_canonical_string()?.as_bytes(), sha256),
+        Err(EvidenceError::SchemaViolation {
+            field: "authority.import_ref",
+            detail: "import_ref must be null or omitted when authority.origin is native",
+        })
+    );
+
+    let mut rec_omitted_ref = mcj1::parse(ef05.payload)?;
+    if let JsonValue::Object(ref mut m) = rec_omitted_ref
+        && let Some(JsonValue::Object(auth)) = m.get_mut("authority")
+    {
+        auth.remove("import_ref");
+    }
+    assert!(
+        validate_evidence_schema_bytes(rec_omitted_ref.to_canonical_string()?.as_bytes(), sha256)
+            .is_ok()
+    );
+
+    Ok(())
+}

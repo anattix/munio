@@ -7,8 +7,8 @@ use alloc::string::{String, ToString};
 use munio_contracts::mcj1::JsonValue;
 
 use crate::register::{
-    IntegrationContext, MdmPrerequisiteState, OperatingMode, SupportProfileId, TargetDescriptor,
-    TargetError, discover_profile,
+    IntegrationContext, MdmPrerequisiteState, OperatingMode, OsCell, SupportProfileId,
+    TargetDescriptor, TargetError, discover_profile,
 };
 use crate::table::{CapabilityEntry, CellState, find_capability};
 
@@ -116,18 +116,16 @@ pub fn resolve_triple(
         });
     }
 
-    // 3. Profile host-role exclusions for OS-scoped capabilities.
-    if !os_independent {
-        if mode == OperatingMode::SelfMode && !info.supports_self_host {
-            return Ok(ResolutionOutcome::NotSupported {
-                limit_id: info.profile_limit_id.or(Some("LIM-SP-NO-SELF-HOST")),
-            });
-        }
-        if mode == OperatingMode::Remote && !info.supports_remote_target {
-            return Ok(ResolutionOutcome::NotSupported {
-                limit_id: info.profile_limit_id.or(Some("LIM-SP-NO-REMOTE-TARGET")),
-            });
-        }
+    // 3. Profile host-role exclusions apply regardless of whether a capability is OS-scoped.
+    if mode == OperatingMode::SelfMode && !info.supports_self_host {
+        return Ok(ResolutionOutcome::NotSupported {
+            limit_id: info.profile_limit_id.or(Some("LIM-SP-NO-SELF-HOST")),
+        });
+    }
+    if mode == OperatingMode::Remote && !info.supports_remote_target {
+        return Ok(ResolutionOutcome::NotSupported {
+            limit_id: info.profile_limit_id.or(Some("LIM-SP-NO-REMOTE-TARGET")),
+        });
     }
 
     // 4. External MDM (`INT-007`) prerequisite check in `self` mode for every applicable profile.
@@ -168,8 +166,9 @@ pub fn resolve_triple(
         });
     }
 
-    // 6. Profile-wide limit (e.g. SP-MAC-X64 unclaimed runtime support or agent-only profile).
-    if !os_independent && let Some(profile_limit) = info.profile_limit_id {
+    // 6. Profile-wide limit (e.g. SP-MAC-X64 unclaimed runtime support or agent-only profile),
+    //    applied regardless of whether a capability is OS-scoped.
+    if let Some(profile_limit) = info.profile_limit_id {
         return Ok(ResolutionOutcome::Partial {
             limit_id: profile_limit,
         });
@@ -178,26 +177,24 @@ pub fn resolve_triple(
     // 7. OS-cell partial qualification.
     if os_cell == CellState::Partial {
         return Ok(ResolutionOutcome::Partial {
-            limit_id: os_partial_limit(profile),
+            limit_id: os_partial_limit(info.os_cell),
         });
     }
 
     Ok(ResolutionOutcome::Supported)
 }
 
-const fn os_partial_limit(profile: SupportProfileId) -> &'static str {
-    match profile {
-        SupportProfileId::SpWinClX64 | SupportProfileId::SpWinClArm64 => "LIM-OS-WIN-CL-PARTIAL",
-        SupportProfileId::SpWinAgentI686 => "LIM-SP-AGENT-ONLY",
-        SupportProfileId::SpWinSvX64 => "LIM-OS-WIN-SV-PARTIAL",
-        SupportProfileId::SpWinScX64 => "LIM-OS-WIN-SC-NO-UI",
-        SupportProfileId::SpVdiMs => "LIM-OS-VDI-GOLDEN-IMAGE",
-        SupportProfileId::SpLnxPkgX64 | SupportProfileId::SpLnxPkgArm64 => "LIM-OS-LNX-PKG-PARTIAL",
-        SupportProfileId::SpLnxImg => "LIM-OS-LNX-IMG-STAGING",
-        SupportProfileId::SpMacArm64 => "LIM-OS-MAC-MDM-PARTIAL",
-        SupportProfileId::SpMacX64 => "LIM-SP-MAC-X64-UNCLAIMED",
-        SupportProfileId::SpK8s => "LIM-OS-K8S-API-ONLY",
-        SupportProfileId::SpPreUefi => "LIM-OS-PRE-UEFI-PARTIAL",
+const fn os_partial_limit(cell: OsCell) -> &'static str {
+    match cell {
+        OsCell::WCl => "LIM-OS-WIN-CL-PARTIAL",
+        OsCell::WSv => "LIM-OS-WIN-SV-PARTIAL",
+        OsCell::WSc => "LIM-OS-WIN-SC-NO-UI",
+        OsCell::Vdi => "LIM-OS-VDI-GOLDEN-IMAGE",
+        OsCell::LPkg => "LIM-OS-LNX-PKG-PARTIAL",
+        OsCell::LImg => "LIM-OS-LNX-IMG-STAGING",
+        OsCell::Mac => "LIM-OS-MAC-MDM-PARTIAL",
+        OsCell::K8s => "LIM-OS-K8S-API-ONLY",
+        OsCell::Pre => "LIM-OS-PRE-UEFI-PARTIAL",
     }
 }
 
@@ -544,8 +541,8 @@ mod tests {
                 limit_id: Some("LIM-SP-AGENT-ONLY")
             }
         );
-        // DLV-005 on SpMacX64 (OS-scoped) gets profile-wide unclaimed limit;
-        // MOD-011 (os_cell = NotApplicable) on SpWinAgentI686 / SpMacX64 is NOT excluded or limited.
+        // Profile host-role exclusions and profile-wide limits apply equally to OS-scoped
+        // capabilities (DLV-005) and OS-independent capabilities (MOD-011).
         assert_eq!(
             resolve_capability(
                 "DLV-005",
@@ -564,7 +561,9 @@ mod tests {
                 SupportProfileId::SpWinAgentI686.as_str(),
                 IntegrationContext::default()
             )?,
-            ResolutionOutcome::Supported
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-SP-AGENT-ONLY")
+            }
         );
         assert_eq!(
             resolve_capability(
@@ -573,7 +572,9 @@ mod tests {
                 SupportProfileId::SpWinAgentI686.as_str(),
                 IntegrationContext::default()
             )?,
-            ResolutionOutcome::Supported
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-SP-AGENT-ONLY")
+            }
         );
         assert_eq!(
             resolve_capability(
@@ -582,7 +583,97 @@ mod tests {
                 SupportProfileId::SpMacX64.as_str(),
                 IntegrationContext::default()
             )?,
-            ResolutionOutcome::Supported
+            ResolutionOutcome::Partial {
+                limit_id: "LIM-SP-MAC-X64-UNCLAIMED"
+            }
+        );
+        assert_eq!(
+            resolve_capability(
+                "MOD-011",
+                OperatingMode::Server,
+                SupportProfileId::SpWinAgentI686.as_str(),
+                IntegrationContext::default()
+            )?,
+            ResolutionOutcome::Partial {
+                limit_id: "LIM-SP-AGENT-ONLY"
+            }
+        );
+
+        // Exhaustive host-role and profile-limit invariants across all 257 capabilities.
+        let avail_ctx = IntegrationContext {
+            mdm: MdmPrerequisiteState::Available,
+        };
+        for &profile in &SupportProfileId::ALL {
+            let info = profile.info();
+            for cap in CAPABILITIES {
+                if !info.supports_self_host {
+                    let out = resolve_triple(cap, OperatingMode::SelfMode, profile, avail_ctx)?;
+                    assert!(
+                        matches!(out, ResolutionOutcome::NotSupported { .. }),
+                        "profile {} (supports_self_host=false) must reject {} in self mode, got {:?}",
+                        info.code,
+                        cap.id,
+                        out
+                    );
+                }
+                if !info.supports_remote_target {
+                    let out = resolve_triple(cap, OperatingMode::Remote, profile, avail_ctx)?;
+                    assert!(
+                        matches!(out, ResolutionOutcome::NotSupported { .. }),
+                        "profile {} (supports_remote_target=false) must reject {} in remote mode, got {:?}",
+                        info.code,
+                        cap.id,
+                        out
+                    );
+                }
+                if info.profile_limit_id.is_some() {
+                    for mode in OperatingMode::ALL {
+                        let out = resolve_triple(cap, mode, profile, avail_ctx)?;
+                        assert_ne!(
+                            out,
+                            ResolutionOutcome::Supported,
+                            "profile {} with profile_limit_id must never resolve Supported for {} in {:?}",
+                            info.code,
+                            cap.id,
+                            mode
+                        );
+                    }
+                }
+            }
+        }
+
+        // Cover OsCell::Pre partial mapping explicitly (no static row currently marks PRE Partial).
+        let synthetic_pre_partial = CapabilityEntry {
+            id: "SYN-PRE-PARTIAL",
+            server: CellState::Full,
+            remote: CellState::Full,
+            self_mode: CellState::Full,
+            server_limit: None,
+            remote_limit: None,
+            self_limit: None,
+            os_cells: [
+                CellState::NotApplicable,
+                CellState::NotApplicable,
+                CellState::NotApplicable,
+                CellState::NotApplicable,
+                CellState::NotApplicable,
+                CellState::NotApplicable,
+                CellState::NotApplicable,
+                CellState::NotApplicable,
+                CellState::Partial,
+            ],
+            requires_mdm: false,
+        };
+        assert_eq!(
+            resolve_triple(
+                &synthetic_pre_partial,
+                OperatingMode::Server,
+                SupportProfileId::SpPreUefi,
+                IntegrationContext::default(),
+            )?,
+            ResolutionOutcome::Partial {
+                limit_id: "LIM-OS-PRE-UEFI-PARTIAL"
+            }
         );
 
         // OS-scoped capabilities with NotApplicable OS cell resolve to NotSupported (never Supported).

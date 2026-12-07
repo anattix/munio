@@ -50,10 +50,10 @@ or `INT-007` for external MDM integration), `resolve_triple` evaluates rules in 
    `NotApplicable`. For OS-scoped capabilities, `NotSupported` returns
    `NotSupported { limit_id: None }` and `NotApplicable` returns
    `NotSupported { limit_id: Some("LIM-OS-NOT-APPLICABLE") }`.
-3. **Profile host-role exclusion (OS-scoped capabilities):** If `mode == self` and
-   `!supports_self_host`, return `NotSupported` with `profile_limit_id` or `LIM-SP-NO-SELF-HOST`.
-   If `mode == remote` and `!supports_remote_target`, return `NotSupported` with
-   `profile_limit_id` or `LIM-SP-NO-REMOTE-TARGET`.
+3. **Profile host-role exclusion:** Applies regardless of whether a capability is OS-scoped or
+   OS-independent. If `mode == self` and `!supports_self_host`, return `NotSupported` with
+   `profile_limit_id` or `LIM-SP-NO-SELF-HOST`. If `mode == remote` and `!supports_remote_target`,
+   return `NotSupported` with `profile_limit_id` or `LIM-SP-NO-REMOTE-TARGET`.
 4. **External MDM prerequisite (`INT-007`) in `self` mode:** For every capability flagged
    `requires_mdm` evaluated in `self` mode on an applicable self-hostable profile (after the three
    preceding checks),
@@ -65,8 +65,9 @@ or `INT-007` for external MDM integration), `resolve_triple` evaluates rules in 
    - `PushCertificateExpired` -> `mdm-push-certificate-expired`
 5. **Mode-level partial / inherited qualification:** `Partial` or `Inherited` mode cells return
    `Partial { limit_id: mode_limit.unwrap_or("LIM-MODE-PARTIAL") }`.
-6. **Profile-wide partial qualification (OS-scoped capabilities):** If `profile_limit_id` is set
-   (`SP-WIN-AGENT-I686` or `SP-MAC-X64`), return `Partial { limit_id }`.
+6. **Profile-wide partial qualification:** Applies regardless of whether a capability is OS-scoped
+   or OS-independent. If `profile_limit_id` is set (`SP-WIN-AGENT-I686` or `SP-MAC-X64`), return
+   `Partial { limit_id }`.
 7. **OS-cell partial qualification:** If the profile's OS cell is `Partial`, return `Partial` with
    the profile's OS partial limit ID; otherwise return `Supported`.
 
@@ -123,7 +124,8 @@ All wire `limit_id` tokens emitted by the resolver are stable, machine-readable 
 
 - `0` (`Ok`): Resolution succeeded with `ResolutionOutcome::Supported` or `ResolutionOutcome::Partial`.
 - `2` (`UsageError`): Invalid CLI syntax, unknown flag, duplicate flag, missing value, unsupported
-  `--mode` or `--mdm-state`, or combining `--profile` with raw target descriptors.
+  `--mode` or `--mdm-state`, passing `--mdm-state` outside `--mode self`, or combining `--profile`
+  with raw target descriptors.
 - `4` (`NotFound`): Unknown capability identifier (`TargetError::UnknownCapability`) or unknown
   named support profile identifier (`TargetError::UnknownProfile`).
 - `7` (`PolicyRefused`): Resolved `ResolutionOutcome::NotSupported`, unsupported target platform

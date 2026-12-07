@@ -24,11 +24,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   cryptographic signature verification hook (`verify_evidence_authenticated`) separating
   authenticated content from unbound outer signature envelope metadata, lossless legacy `0.1`
   read-only adapter with domain-separated unsigned-content canonical record IDs (`legacy-sha256:`)
-  and separate raw-byte digests (`raw_sha256`), and pinned OCSF `1.10.0` event projections
-  validated against the vendored Apache-2.0 OCSF `1.10.0` schema subset.
+  and separate raw-byte digests (`raw_sha256`), pinned OCSF `1.10.0` event projections validated
+  against the vendored Apache-2.0 OCSF `1.10.0` schema subset, and the `munio self evidence verify`
+  CLI command.
 - Support-profile register and total capability resolver (`munio-support-profiles`) covering all
   257 catalog capabilities, 13 named support profiles, fail-closed MDM prerequisite evaluation, and
-  `munio self evidence verify` / `munio self capability resolve` CLI commands.
+  the `munio self capability resolve` CLI command.
 
 ### Changed
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper

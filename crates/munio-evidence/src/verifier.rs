@@ -1996,6 +1996,22 @@ fn verify_v02(
                 });
             }
         }
+    } else {
+        if matches!(authority.get("import_ref"), Some(v) if *v != JsonValue::Null) {
+            return Err(EvidenceError::SchemaViolation {
+                field: "authority.import_ref",
+                detail: "import_ref must be null or omitted when authority.origin is native",
+            });
+        }
+        if has_legacy_source {
+            return Err(EvidenceError::LegacySourceRequiresImportedOrigin);
+        }
+        if obj.contains_key("import_provenance") {
+            return Err(EvidenceError::SchemaViolation {
+                field: "import_provenance",
+                detail: "import_provenance is forbidden when authority.origin is native",
+            });
+        }
     }
 
     // Profile-specific required fields
@@ -2053,12 +2069,10 @@ fn verify_v02(
     }
 
     // EC-03, EC-04, EC-05: validate legacy_source if present.
+    // Origin is already verified to be Imported whenever legacy_source is present.
     let mut unmapped_legacy_fields = Vec::new();
     let mut raw_sha256 = None;
     if let Some(legacy_val) = obj.get("legacy_source") {
-        if origin != AuthorityOrigin::Imported {
-            return Err(EvidenceError::LegacySourceRequiresImportedOrigin);
-        }
         if profile != EvidenceProfile::ComplianceAssessment {
             return Err(EvidenceError::LegacySourceProfileMismatch {
                 profile: profile.as_str(),

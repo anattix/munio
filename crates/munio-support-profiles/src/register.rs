@@ -166,7 +166,7 @@ pub struct SupportProfileInfo {
     pub supports_self_host: bool,
     /// Whether the profile supports acting as a `remote` target.
     pub supports_remote_target: bool,
-    /// Optional profile-wide limit ID when OS-scoped capabilities are partial/unclaimed.
+    /// Optional profile-wide limit ID when capabilities are partial/unclaimed on this profile.
     pub profile_limit_id: Option<&'static str>,
 }
 
