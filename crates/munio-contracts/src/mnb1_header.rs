@@ -28,6 +28,9 @@ pub const USTAR_HEADER_LEN: usize = 512;
 /// Maximum combined path length in bytes (`prefix <= 155`, `'/'`, `name <= 100`, total `<= 255`).
 pub const MAX_USTAR_PATH_LEN: usize = 255;
 
+/// Default maximum number of archive entries admitted by [`Mnb1PathSet::new`].
+pub const DEFAULT_MAX_ARCHIVE_ENTRIES: usize = 4_096;
+
 /// Caller-declared archive bounds enforced during header parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mnb1Limits {
@@ -324,6 +327,8 @@ pub fn parse(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Mnb1ArchivePathError {
+    /// Archive entry count reached the maximum admitted by this [`Mnb1PathSet`].
+    EntryCountExceeded,
     /// Entry path does not satisfy single-header confinement rules.
     InvalidPath,
     /// Entry typeflag is not a regular file (`'0'` / `'\0'`) or directory (`'5'`).
@@ -341,6 +346,9 @@ pub enum Mnb1ArchivePathError {
 impl fmt::Display for Mnb1ArchivePathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EntryCountExceeded => {
+                f.write_str("MNB-1 archive path set entry count exceeds limit")
+            }
             Self::InvalidPath => f.write_str("MNB-1 archive entry path violates confinement rules"),
             Self::UnsupportedTypeflag => {
                 f.write_str("MNB-1 archive entry typeflag is not supported")
@@ -368,21 +376,48 @@ enum PathEntryKind {
 /// Archive-wide path admission set rejecting exact duplicates, ASCII case-fold collisions (on
 /// leaves and shared ancestor directories), and file/directory prefix conflicts in any entry order.
 ///
-/// Admission is atomic: a rejected entry leaves the set unmodified.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Total admitted entry cardinality is strictly bounded (defaulting to
+/// [`DEFAULT_MAX_ARCHIVE_ENTRIES`] or configured via [`Mnb1PathSet::with_limits`]) so adversarial
+/// streams cannot cause unbounded memory growth. Admission is atomic: a rejected entry leaves the
+/// set unmodified.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mnb1PathSet {
     entries: BTreeMap<String, (String, PathEntryKind)>,
     admitted_count: usize,
+    max_entries: usize,
+}
+
+impl Default for Mnb1PathSet {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Mnb1PathSet {
-    /// Construct an empty archive path admission set.
+    /// Construct an empty archive path admission set bounded by [`DEFAULT_MAX_ARCHIVE_ENTRIES`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
             admitted_count: 0,
+            max_entries: DEFAULT_MAX_ARCHIVE_ENTRIES,
         }
+    }
+
+    /// Construct an empty archive path admission set bounded by `limits.max_entries`.
+    #[must_use]
+    pub const fn with_limits(limits: Mnb1Limits) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            admitted_count: 0,
+            max_entries: limits.max_entries,
+        }
+    }
+
+    /// Maximum number of archive entries admitted by this set.
+    #[must_use]
+    pub const fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     /// Number of archive entries admitted into this set.
@@ -401,14 +436,18 @@ impl Mnb1PathSet {
     ///
     /// # Errors
     ///
-    /// Returns [`Mnb1ArchivePathError::InvalidPath`] if `entry.path` violates single-entry
-    /// confinement rules, [`Mnb1ArchivePathError::UnsupportedTypeflag`] if `entry.typeflag` is not
-    /// `'0'`, `'\0'`, or `'5'`, [`Mnb1ArchivePathError::DuplicatePath`] if the exact normalized
-    /// path was already admitted, [`Mnb1ArchivePathError::CaseFoldCollision`] if the path or any
-    /// ancestor directory differs only by ASCII case from an admitted entry, or
+    /// Returns [`Mnb1ArchivePathError::EntryCountExceeded`] if this set has already admitted
+    /// `self.max_entries()` entries, [`Mnb1ArchivePathError::InvalidPath`] if `entry.path` violates
+    /// single-entry confinement rules, [`Mnb1ArchivePathError::UnsupportedTypeflag`] if
+    /// `entry.typeflag` is not `'0'`, `'\0'`, or `'5'`, [`Mnb1ArchivePathError::DuplicatePath`] if
+    /// the exact normalized path was already admitted, [`Mnb1ArchivePathError::CaseFoldCollision`]
+    /// if the path or any ancestor directory differs only by ASCII case from an admitted entry, or
     /// [`Mnb1ArchivePathError::FileDirectoryConflict`] if a regular file and a directory (or
     /// descendant path) share the same prefix.
     pub fn admit(&mut self, entry: &Mnb1EntryHeader) -> Result<(), Mnb1ArchivePathError> {
+        if self.admitted_count == self.max_entries {
+            return Err(Mnb1ArchivePathError::EntryCountExceeded);
+        }
         validate_confined_path_bytes(entry.path.as_bytes())
             .map_err(|_| Mnb1ArchivePathError::InvalidPath)?;
         if entry.typeflag != b'0' && entry.typeflag != 0 && entry.typeflag != b'5' {
@@ -535,21 +574,27 @@ mod kani_proofs {
         }
     }
 
-    /// Path-to-segment confinement proof over unconstrained 10-byte symbolic paths (`0..=255`).
+    /// Bounded path-to-segment confinement proof over unconstrained symbolic paths of length
+    /// `0..=10` bytes (`0x00..=0xFF`).
     ///
-    /// Together with [`kani_mnb1_segment_reserved_names`] and [`kani_mnb1_path_full_length_bounds`],
-    /// these three obligations compose without dropping any input byte value or length bound:
+    /// Together with [`kani_mnb1_segment_reserved_names`] (unconstrained single segments of length
+    /// `0..=10` bytes, `0x00..=0xFF`, excluding `'/'`) and [`kani_mnb1_path_full_length_bounds`]
+    /// (exact length-gate proof for empty `0`-byte and over-length `256..=512`-byte inputs), these
+    /// three Kani harnesses verify the bounded symbolic obligations below:
     /// 1. `kani_mnb1_path_full_length_bounds` proves empty (`0`) and over-length (`256..=512`)
     ///    paths are rejected before scanning bytes.
-    /// 2. `kani_mnb1_path_confined` proves that any admitted path (`1..=10` arbitrary bytes) has
+    /// 2. `kani_mnb1_path_confined` proves that any admitted path of `1..=10` arbitrary bytes has
     ///    no leading/trailing `'/'`, contains only allowed printable ASCII bytes, and every
     ///    `'/'`-delimited segment `seg` is non-empty, neither `"."` nor `".."`, does not end in
     ///    `'.'` or `' '`, and satisfies `validate_segment(seg, trimmed_len).is_ok()` for its exact
     ///    space-trimmed pre-dot stem length `trimmed_len`.
-    /// 3. `kani_mnb1_segment_reserved_names` proves over all unconstrained 10-byte single segments
-    ///    (no `'/'`) that `validate_segment` (and single-segment `validate_confined_path_bytes`)
-    ///    rejects every case-insensitive Windows reserved device stem (with arbitrary trailing
-    ///    spaces before `'.'`) and never admits a reserved stem.
+    /// 3. `kani_mnb1_segment_reserved_names` proves over all unconstrained `0..=10`-byte single
+    ///    segments (no `'/'`) that `validate_segment` (and single-segment
+    ///    `validate_confined_path_bytes`) rejects every case-insensitive Windows reserved device
+    ///    stem (with arbitrary trailing spaces before `'.'`) and never admits a reserved stem.
+    ///
+    /// Longer admissible paths (`11..=255` bytes, including the `255`/`256`-byte ustar prefix+name
+    /// boundary) are verified separately by unit tests rather than symbolic model checking.
     #[kani::proof]
     #[kani::unwind(12)]
     #[kani::solver(cadical)]
@@ -1122,8 +1167,41 @@ mod tests {
         );
         assert_eq!(set.len(), count_before);
 
+        // Default and explicit cardinality limits prevent unbounded memory growth.
+        assert_eq!(set.max_entries(), DEFAULT_MAX_ARCHIVE_ENTRIES);
+        assert_eq!(
+            Mnb1PathSet::default().max_entries(),
+            DEFAULT_MAX_ARCHIVE_ENTRIES
+        );
+
+        let mut zero_cap = Mnb1PathSet::with_limits(Mnb1Limits {
+            max_entry_bytes: 0,
+            max_entries: 0,
+        });
+        assert_eq!(zero_cap.max_entries(), 0);
+        assert_eq!(
+            zero_cap.admit(&entry("a.txt", b'0')),
+            Err(Mnb1ArchivePathError::EntryCountExceeded)
+        );
+        assert!(zero_cap.is_empty());
+
+        let mut bounded = Mnb1PathSet::with_limits(Mnb1Limits {
+            max_entry_bytes: 1024,
+            max_entries: 2,
+        });
+        assert_eq!(bounded.max_entries(), 2);
+        bounded.admit(&entry("dir/one.txt", b'0'))?;
+        bounded.admit(&entry("dir/two.txt", b'0'))?;
+        assert_eq!(bounded.len(), 2);
+        assert_eq!(
+            bounded.admit(&entry("fresh/three.txt", b'0')),
+            Err(Mnb1ArchivePathError::EntryCountExceeded)
+        );
+        assert_eq!(bounded.len(), 2);
+
         // Display and Error coverage for all archive path error variants.
         for err in [
+            Mnb1ArchivePathError::EntryCountExceeded,
             Mnb1ArchivePathError::InvalidPath,
             Mnb1ArchivePathError::UnsupportedTypeflag,
             Mnb1ArchivePathError::DuplicatePath,

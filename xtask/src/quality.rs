@@ -38,6 +38,23 @@ fn cargo_bin() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
 }
 
+/// Read offline, locked workspace package metadata JSON via `cargo metadata`.
+pub(crate) fn read_workspace_cargo_metadata(repo_root: &Path) -> Result<String, String> {
+    let cargo = cargo_bin();
+    run_step_capture_stdout(
+        repo_root,
+        &cargo,
+        &[
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+            "--locked",
+        ],
+    )
+}
+
 fn run_step(repo_root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
     let status = Command::new(program)
         .args(args)

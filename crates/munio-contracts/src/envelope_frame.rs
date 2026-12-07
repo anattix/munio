@@ -155,6 +155,14 @@ pub enum ChunkKind {
 /// chunk nonces for any fixed [`EnvelopeNoncePrefix`]. Callers must supply a fresh per-envelope
 /// AEAD key and derived prefix per the [`EnvelopeNoncePrefix`] contract.
 ///
+/// # Sender Nonce-Uniqueness Contract
+///
+/// Senders encrypting chunks MUST NEVER reuse any `(chunk_index, kind)` pair under the same
+/// per-envelope AEAD key and [`EnvelopeNoncePrefix`] (for example across retries, duplicate chunk
+/// emission, or copied sender state). Cryptographic encryption adapters must wrap sender nonce
+/// generation in a non-`Clone`, strictly monotonic sender sequencer before any AEAD encryption
+/// path is introduced.
+///
 /// # Errors
 ///
 /// Returns [`EnvelopeFrameError::Integrity`] if `chunk_index >= MAX_CHUNKS`.
@@ -186,6 +194,9 @@ pub fn chunk_nonce(
 /// Receivers must abort and discard the entire stream (and this tracker) if AEAD authentication
 /// fails on any chunk; decrypted payload must not be accepted as complete until [`Self::finish`]
 /// returns `Ok`.
+///
+/// This type is strictly a receiver-side decryption/verification tracker (`Clone` is safe only for
+/// receiver-side inspection/testing) and must never be used as a sender-side AEAD nonce generator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCompletionTracker {
     prefix: EnvelopeNoncePrefix,

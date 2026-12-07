@@ -117,6 +117,15 @@ required_at = ["every-change", "release"]
 expected_exit = 0
 missing_input_result = "blocked"
 
+[gates.custody_seal_gate]
+command = ["cargo", "xtask", "policy-check"]
+owner = "lead"
+network = "none"
+provisioning_network = "declared-mirror"
+required_at = ["every-change", "release"]
+expected_exit = 0
+allowed_crates = []
+
 [gates.kani_proofs]
 command = ["cargo", "xtask", "verify-kani"]
 network = "none"

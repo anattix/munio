@@ -367,8 +367,10 @@ impl Unprotected for bool {}
 /// Enabling the Cargo feature `custody-seal-gate` exposes [`AssertedCustodySeal::ASSERTED_SEAL`]
 /// publicly across the unified Cargo feature graph. Because Cargo unifies crate features across a
 /// workspace build, this token is a build-time API-surface caller assertion rather than a Rust
-/// crate-identity authorization barrier; cryptographic sealing authority and dependency-boundary
-/// enforcement belong to the custody boundary and workspace policy checks.
+/// crate-identity authorization barrier; cryptographic sealing authority belongs to the custody
+/// boundary, and workspace activation of `custody-seal-gate` is restricted to the explicit
+/// allowlist declared under `[gates.custody_seal_gate].allowed_crates` in `ci/gates.toml` and
+/// enforced by `cargo xtask policy-check`.
 ///
 /// Direct struct literal construction is always prevented by the private field:
 ///
