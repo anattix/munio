@@ -782,8 +782,15 @@ pub const fn status_from_status_id(status_id: i64) -> Option<&'static str> {
 /// [`verify_evidence_authenticated`] to authenticate signatures with a trusted verifier.
 ///
 /// Timestamps (`observation.collected_at`, `import_provenance.imported_at`, `appraised_at`) must
-/// follow the strict canonical RFC 3339 subset: uppercase `T` and `Z` separators, Unix epoch or
-/// later (`>= 1970-01-01T00:00:00Z`), up to 9 fractional digits, and leap-second `60` excluded.
+/// follow the strict RFC 3339 §5.6 subset accepted by [`parse_rfc3339_epoch_millis`]: uppercase
+/// `T` date-time separator, uppercase `Z` or numeric offset `±HH:MM` (`00:00..=23:59`) resolving
+/// to a non-negative Unix instant (`>= 1970-01-01T00:00:00Z`), calendar years `1970..=9999`, up
+/// to 9 fractional second digits (truncated to milliseconds), and leap-second `60` excluded.
+///
+/// Deterministic legacy record identifiers (`legacy-sha256:<hex>`) hash MCJ-1 canonical JSON
+/// bytes without semantic timestamp normalization, so distinct valid textual encodings of the
+/// same instant (such as different numeric offsets or fractional-second precision) retain
+/// distinct legacy identifiers.
 ///
 /// # Errors
 ///
@@ -1445,17 +1452,26 @@ const fn days_from_unix_epoch(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Parse a strict canonical RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into
-/// Unix epoch milliseconds.
+/// Parse a strict RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into Unix epoch
+/// milliseconds.
 ///
-/// This intentionally enforces the strict canonical subset of RFC 3339 §5.6:
-/// - uppercase `T` date-time separator and uppercase `Z` UTC indicator only;
-/// - calendar years `1970..=9999` resolving to non-negative Unix epoch seconds;
+/// This enforces a strict subset of RFC 3339 §5.6:
+/// - uppercase `T` date-time separator;
+/// - uppercase `Z` UTC indicator or signed numeric offset `±HH:MM` (`00:00..=23:59`);
+/// - calendar years `1970..=9999` resolving to non-negative Unix epoch seconds (`>= 0`);
 /// - up to 9 fractional second digits (truncated to millisecond precision);
 /// - seconds strictly `00..=59` (leap second `60` excluded).
+///
+/// Because legacy 0.1 record identifiers hash MCJ-1 canonical JSON verbatim without semantic
+/// timestamp normalization, equivalent instants encoded with different numeric offsets or
+/// fractional digit counts remain syntactically distinct inputs and yield distinct legacy IDs.
 #[must_use]
 pub(crate) fn parse_rfc3339_epoch_millis(raw: &str) -> Option<i64> {
-    let b = raw.as_bytes();
+    parse_rfc3339_epoch_millis_bytes(raw.as_bytes())
+}
+
+#[must_use]
+fn parse_rfc3339_epoch_millis_bytes(b: &[u8]) -> Option<i64> {
     if b.len() < 20 {
         return None;
     }
@@ -1702,13 +1718,20 @@ fn verify_v02(
     sha256: &impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<SchemaValidatedEvidence, EvidenceError> {
     let record_id = require_token(obj, "record_id", "record_id")?;
-    if let Some(hex) = record_id.strip_prefix("legacy-sha256:")
-        && Sha256Digest::from_hex(hex).is_err()
-    {
-        return Err(EvidenceError::SchemaViolation {
-            field: "record_id",
-            detail: "legacy-sha256: record_id must carry 64 lowercase hex characters",
-        });
+    let has_legacy_source = obj.contains_key("legacy_source");
+    if let Some(hex) = record_id.strip_prefix("legacy-sha256:") {
+        if !has_legacy_source {
+            return Err(EvidenceError::SchemaViolation {
+                field: "record_id",
+                detail: "legacy-sha256: prefix is reserved for records carrying legacy_source",
+            });
+        }
+        if Sha256Digest::from_hex(hex).is_err() {
+            return Err(EvidenceError::SchemaViolation {
+                field: "record_id",
+                detail: "legacy-sha256: record_id must carry 64 lowercase hex characters",
+            });
+        }
     }
     let tenant_id = require_token(obj, "tenant_id", "tenant_id")?;
 
@@ -1814,7 +1837,6 @@ fn verify_v02(
             "import_provenance.source_contract_version",
             "source_contract_version",
         )?;
-        let has_legacy_source = obj.contains_key("legacy_source");
         if has_legacy_source && source_contract_ver != LEGACY_SCHEMA_VERSION {
             return Err(EvidenceError::SchemaViolation {
                 field: "import_provenance.source_contract_version",
@@ -1828,7 +1850,10 @@ fn verify_v02(
         )? {
             "verified" => {
                 if !has_legacy_source {
-                    return Err(EvidenceError::OriginalSignatureFailed);
+                    return Err(EvidenceError::SchemaViolation {
+                        field: "import_provenance.original_signature_check",
+                        detail: "cannot claim verified original signature without legacy_source",
+                    });
                 }
             }
             "unverifiable" => {}
@@ -1914,7 +1939,11 @@ fn verify_v02(
                 detail: "expected JSON object",
             });
         };
-        let (unmapped, orig_raw_sha) = verify_legacy_source(obj, subject, result, legacy, sha256)?;
+        let (verified_legacy_id, unmapped, orig_raw_sha) =
+            verify_legacy_source(obj, subject, result, legacy, sha256)?;
+        if record_id != verified_legacy_id {
+            return Err(EvidenceError::LegacyFieldMismatch { field: "record_id" });
+        }
         unmapped_legacy_fields = unmapped;
         raw_sha256 = Some(orig_raw_sha);
     }
@@ -1943,7 +1972,7 @@ fn verify_legacy_source(
     outer_result: &BTreeMap<String, JsonValue>,
     legacy: &BTreeMap<String, JsonValue>,
     sha256: &impl Fn(&[u8]) -> Sha256Digest,
-) -> Result<(Vec<String>, String), EvidenceError> {
+) -> Result<(String, Vec<String>, String), EvidenceError> {
     // EC-05: reject reserved members fabricating authority or observation.
     for reserved in RESERVED_LEGACY_SOURCE_MEMBERS {
         if legacy.contains_key(reserved) {
@@ -2068,6 +2097,18 @@ fn verify_legacy_source(
         });
     }
 
+    // EC-05: preserved subject.legacy_aliases must match non-empty original aliases verbatim
+    // and must be absent when original aliases are empty or omitted.
+    let expected_legacy_aliases = match orig_asset.get("aliases") {
+        Some(orig_aliases @ JsonValue::Array(items)) if !items.is_empty() => Some(orig_aliases),
+        _ => None,
+    };
+    if subject.get("legacy_aliases") != expected_legacy_aliases {
+        return Err(EvidenceError::LegacyFieldMismatch {
+            field: "subject.legacy_aliases",
+        });
+    }
+
     // EC-05: legacy aliases must never be promoted into subject.aliases.
     if let Some(JsonValue::Array(orig_aliases)) = orig_asset.get("aliases")
         && let Some(JsonValue::Array(promoted_aliases)) = subject.get("aliases")
@@ -2092,7 +2133,118 @@ fn verify_legacy_source(
         }
     }
 
-    Ok((orig_verified.unmapped_legacy_fields, actual_sha256))
+    Ok((
+        orig_verified.record_id,
+        orig_verified.unmapped_legacy_fields,
+        actual_sha256,
+    ))
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::parse_rfc3339_epoch_millis_bytes;
+
+    fn write_2d(buf: &mut [u8], pos: usize, val: u8) {
+        buf[pos] = b'0' + (val / 10);
+        buf[pos + 1] = b'0' + (val % 10);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    #[kani::solver(cadical)]
+    fn kani_rfc3339_calendar_validity_and_bounds() {
+        let year: u16 = kani::any();
+        let month: u8 = kani::any();
+        let day: u8 = kani::any();
+        let hour: u8 = kani::any();
+        let minute: u8 = kani::any();
+        let second: u8 = kani::any();
+        let has_offset: bool = kani::any();
+        let offset_neg: bool = kani::any();
+        let off_h: u8 = kani::any();
+        let off_m: u8 = kani::any();
+
+        kani::assume(year <= 9999);
+        kani::assume(month <= 99);
+        kani::assume(day <= 99);
+        kani::assume(hour <= 99);
+        kani::assume(minute <= 99);
+        kani::assume(second <= 99);
+        kani::assume(off_h <= 99);
+        kani::assume(off_m <= 99);
+
+        let mut buf = [0u8; 25];
+        buf[0] = b'0' + ((year / 1000) as u8);
+        buf[1] = b'0' + (((year / 100) % 10) as u8);
+        buf[2] = b'0' + (((year / 10) % 10) as u8);
+        buf[3] = b'0' + ((year % 10) as u8);
+        buf[4] = b'-';
+        write_2d(&mut buf, 5, month);
+        buf[7] = b'-';
+        write_2d(&mut buf, 8, day);
+        buf[10] = b'T';
+        write_2d(&mut buf, 11, hour);
+        buf[13] = b':';
+        write_2d(&mut buf, 14, minute);
+        buf[16] = b':';
+        write_2d(&mut buf, 17, second);
+
+        let len = if has_offset {
+            buf[19] = if offset_neg { b'-' } else { b'+' };
+            write_2d(&mut buf, 20, off_h);
+            buf[22] = b':';
+            write_2d(&mut buf, 23, off_m);
+            25
+        } else {
+            buf[19] = b'Z';
+            20
+        };
+
+        let is_leap =
+            (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+        let max_day = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if is_leap {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 0,
+        };
+        let calendar_valid = year >= 1970
+            && (1..=12).contains(&month)
+            && day >= 1
+            && day <= max_day
+            && hour <= 23
+            && minute <= 59
+            && second <= 59
+            && (!has_offset || (off_h <= 23 && off_m <= 59));
+
+        let res = parse_rfc3339_epoch_millis_bytes(&buf[..len]);
+        if !calendar_valid {
+            assert!(res.is_none());
+        } else if let Some(ms) = res {
+            assert!(ms >= 0);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    #[kani::solver(cadical)]
+    fn kani_rfc3339_arbitrary_ascii_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 32);
+        let buf: [u8; 32] = kani::any();
+        let res = parse_rfc3339_epoch_millis_bytes(&buf[..len]);
+        if len < 20 {
+            assert!(res.is_none());
+        } else if let Some(ms) = res {
+            assert!(ms >= 0);
+        }
+    }
 }
 
 #[cfg(test)]

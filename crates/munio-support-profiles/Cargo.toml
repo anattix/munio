@@ -1,6 +1,6 @@
 [package]
 name = "munio-support-profiles"
-description = "MOD-011 support-profile register and total deterministic capability resolver for Munio"
+description = "Named support-profile register and total deterministic capability resolver for Munio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

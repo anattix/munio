@@ -1869,10 +1869,13 @@ fn legacy_source_rejected_on_all_non_compliance_profiles_and_verified_claim_requ
         m.insert("import_provenance".to_owned(), JsonValue::Object(prov));
     }
     let encoded_verified = imported_no_legacy_verified.to_canonical_string()?;
-    assert_eq!(
+    assert!(matches!(
         validate_evidence_schema_bytes(encoded_verified.as_bytes(), sha256),
-        Err(EvidenceError::OriginalSignatureFailed)
-    );
+        Err(EvidenceError::SchemaViolation {
+            field: "import_provenance.original_signature_check",
+            ..
+        })
+    ));
 
     // Changing original_signature_check to "unverifiable" when legacy_source is absent succeeds.
     if let JsonValue::Object(ref mut m) = imported_no_legacy_verified
@@ -1971,6 +1974,139 @@ fn pq_inline_signature_value_accepts_mldsa65_and_mldsa87_and_rejects_malformed()
                 ..
             })
         ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn legacy_record_id_binding_and_aliases_integrity_are_enforced()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Native / non-legacy records MUST NOT claim the reserved `legacy-sha256:` record_id namespace.
+    let ef06 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-06")
+        .ok_or("missing EF-06")?;
+    let mut spoofed_native = mcj1::parse(ef06.payload)?;
+    if let JsonValue::Object(ref mut m) = spoofed_native {
+        m.insert(
+            "record_id".to_owned(),
+            JsonValue::String(
+                "legacy-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_owned(),
+            ),
+        );
+    }
+    let encoded_spoof = spoofed_native.to_canonical_string()?;
+    assert!(matches!(
+        validate_evidence_schema_bytes(encoded_spoof.as_bytes(), sha256),
+        Err(EvidenceError::SchemaViolation {
+            field: "record_id",
+            ..
+        })
+    ));
+
+    // 2. Imported legacy records MUST match the deterministic `legacy-sha256:<digest>` of embedded original.
+    let ef01 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-01")
+        .ok_or("missing EF-01")?;
+    let ctx = LegacyImportContext {
+        authority_source: AuthoritySource::Server,
+        executed_via: "server-connector".to_owned(),
+        import_ref: "import-ref-bind".to_owned(),
+        imported_at: "2026-12-01T01:00:00Z".to_owned(),
+        importer: "server-connector:evidence-import".to_owned(),
+        original_signature_check: OriginalSignatureCheck::Verified,
+        import_signer: "importer-bind-01".to_owned(),
+        import_algorithm: "ml-dsa-65".to_owned(),
+        import_digest: TEST_DIG_3.to_owned(),
+        import_signature_value: None,
+    };
+    let adapted = adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256)?;
+    assert!(
+        validate_evidence_schema_bytes(adapted.to_canonical_string()?.as_bytes(), sha256).is_ok()
+    );
+
+    for bad_record_id in [
+        "rec-forged-native-id",
+        "legacy-sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    ] {
+        let mut forged = adapted.clone();
+        if let JsonValue::Object(ref mut m) = forged {
+            m.insert(
+                "record_id".to_owned(),
+                JsonValue::String(bad_record_id.to_owned()),
+            );
+        }
+        let encoded = forged.to_canonical_string()?;
+        assert_eq!(
+            validate_evidence_schema_bytes(encoded.as_bytes(), sha256),
+            Err(EvidenceError::LegacyFieldMismatch { field: "record_id" })
+        );
+    }
+
+    // 3. `subject.legacy_aliases` MUST match embedded legacy `asset.aliases` when non-empty.
+    let legacy_with_aliases = format!(
+        r#"{{"tenant_id":"t1","asset":{{"asset_id":"a1","aliases":[{{"namespace":"hostname","value":"ward-01.local"}}]}},"policy_revision_digest":"{TEST_DIG_1}","check":{{"check_id":"c1","pack_id":"pk1","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s1","algorithm":"ml-dsa-65","digest":"{TEST_DIG_2}"}}}}"#
+    );
+    let adapted_with_aliases = adapt_legacy_01_to_02(legacy_with_aliases.as_bytes(), &ctx, sha256)?;
+    assert!(
+        validate_evidence_schema_bytes(
+            adapted_with_aliases.to_canonical_string()?.as_bytes(),
+            sha256
+        )
+        .is_ok()
+    );
+
+    // 3a. Omitting `subject.legacy_aliases` when original had aliases -> LegacyFieldMismatch.
+    let mut omitted_aliases = adapted_with_aliases.clone();
+    if let JsonValue::Object(ref mut m) = omitted_aliases
+        && let Some(JsonValue::Object(subj)) = m.get_mut("subject")
+    {
+        subj.remove("legacy_aliases");
+    }
+    assert_eq!(
+        validate_evidence_schema_bytes(omitted_aliases.to_canonical_string()?.as_bytes(), sha256),
+        Err(EvidenceError::LegacyFieldMismatch {
+            field: "subject.legacy_aliases"
+        })
+    );
+
+    // 3b. Modifying `subject.legacy_aliases` -> LegacyFieldMismatch.
+    let mut mutated_aliases = adapted_with_aliases;
+    if let JsonValue::Object(ref mut m) = mutated_aliases
+        && let Some(JsonValue::Object(subj)) = m.get_mut("subject")
+    {
+        subj.insert(
+            "legacy_aliases".to_owned(),
+            JsonValue::Array(vec![JsonValue::String("forged-alias".to_owned())]),
+        );
+    }
+    assert_eq!(
+        validate_evidence_schema_bytes(mutated_aliases.to_canonical_string()?.as_bytes(), sha256),
+        Err(EvidenceError::LegacyFieldMismatch {
+            field: "subject.legacy_aliases"
+        })
+    );
+
+    // 4. Spurious `subject.legacy_aliases` when embedded legacy `asset.aliases` is absent/empty -> LegacyFieldMismatch.
+    for spurious in [
+        JsonValue::Array(vec![]),
+        JsonValue::Array(vec![JsonValue::String("injected-alias".to_owned())]),
+    ] {
+        let mut with_spurious = adapted.clone();
+        if let JsonValue::Object(ref mut m) = with_spurious
+            && let Some(JsonValue::Object(subj)) = m.get_mut("subject")
+        {
+            subj.insert("legacy_aliases".to_owned(), spurious);
+        }
+        assert_eq!(
+            validate_evidence_schema_bytes(with_spurious.to_canonical_string()?.as_bytes(), sha256),
+            Err(EvidenceError::LegacyFieldMismatch {
+                field: "subject.legacy_aliases"
+            })
+        );
     }
 
     Ok(())

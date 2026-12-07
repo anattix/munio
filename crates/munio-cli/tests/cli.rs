@@ -918,12 +918,103 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
         b"",
         &[],
     );
-    assert_eq!(code, MunioExitCode::PolicyRefused);
+    assert_eq!(code, MunioExitCode::NotFound);
     assert!(
         out.is_empty(),
         "expected empty stdout on TargetError, got: {out}"
     );
     assert!(err.contains("unknown-profile"), "stderr: {err}");
+
+    // Unknown --capability also returns NotFound (matching ADR-0008 lookup semantics).
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "NOPE-999",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound);
+    assert!(out.is_empty());
+    assert!(err.contains("unknown-capability"), "stderr: {err}");
+
+    // Unsupported target descriptors (family/release/edition/arch) return PolicyRefused.
+    for (desc_args, expected_err) in [
+        (
+            [
+                "--os-family",
+                "ios",
+                "--release",
+                "ios-18",
+                "--edition",
+                "mobile",
+                "--arch",
+                "aarch64",
+            ],
+            "unknown-os-family",
+        ),
+        (
+            [
+                "--os-family",
+                "linux",
+                "--release",
+                "sles-15",
+                "--edition",
+                "pkg",
+                "--arch",
+                "x86_64",
+            ],
+            "unknown-os-release",
+        ),
+        (
+            [
+                "--os-family",
+                "linux",
+                "--release",
+                "ubuntu-24.04",
+                "--edition",
+                "appliance",
+                "--arch",
+                "x86_64",
+            ],
+            "unknown-edition",
+        ),
+        (
+            [
+                "--os-family",
+                "pre-uefi",
+                "--release",
+                "uefi-secure-boot",
+                "--edition",
+                "bare-metal",
+                "--arch",
+                "aarch64",
+            ],
+            "unknown-architecture",
+        ),
+    ] {
+        let mut full = vec![
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "server",
+        ];
+        full.extend_from_slice(&desc_args);
+        let (c, o, e) = invoke(&full, b"", &[]);
+        assert_eq!(c, MunioExitCode::PolicyRefused, "stderr: {e}");
+        assert!(o.is_empty());
+        assert!(e.contains(expected_err), "stderr: {e}");
+    }
 
     // Trailing unknown flag reports `unexpected option`, not `missing value`.
     let (code, _out, err) = invoke(&["self", "capability", "resolve", "--bogus"], b"", &[]);
@@ -1267,4 +1358,88 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
         let (c, _, _) = invoke(bad_args, b"", &[]);
         assert_eq!(c, MunioExitCode::UsageError, "args: {bad_args:?}");
     }
+}
+
+#[test]
+fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
+    let dig_a = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dig_b = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    // 1. Valid input right below the 1 MiB cumulative string-byte limit whose OCSF projection
+    //    (base CLI wrapper + OCSF event + unmapped copy) would exceed 1 MiB without budgeting.
+    let big_str = "x".repeat(1_047_800);
+    let near_str_limit = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-big-str","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{dig_a}"}},"subject":{{"kind":"device","id":"dev-01","blob":"{big_str}"}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{dig_b}","result":{{"status":"collected"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "-"],
+        near_str_limit.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    let parsed_str = munio_contracts::mcj1::parse(out.trim());
+    assert!(parsed_str.is_ok(), "output must be valid MCJ-1: {err}");
+    assert!(
+        out.contains(r#""truncated_unmapped_fields":["subject"]"#),
+        "expected subject truncation in manifest: {out}"
+    );
+    assert!(
+        out.contains(r#""munio_verification_state":"unverified_schema_only""#),
+        "expected verification state preserved: {out}"
+    );
+
+    // 2. Valid input right below the 65,536-node MCJ-1 limit whose unmapped copy + OCSF wrapper
+    //    would exceed 65,536 nodes without budgeting.
+    let mut nums = String::with_capacity(65_490 * 2);
+    for i in 0..65_490usize {
+        if i > 0 {
+            nums.push(',');
+        }
+        nums.push('1');
+    }
+    let near_node_limit = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-big-nodes","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{dig_a}"}},"subject":{{"kind":"device","id":"dev-02","items":[{nums}]}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{dig_b}","result":{{"status":"collected"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "-"],
+        near_node_limit.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    let parsed_nodes = munio_contracts::mcj1::parse(out.trim());
+    assert!(parsed_nodes.is_ok(), "output must be valid MCJ-1: {err}");
+    assert!(
+        out.contains(r#""truncated_unmapped_fields":["subject"]"#),
+        "expected subject truncation in manifest: {out}"
+    );
+
+    // 3. Valid vulnerability record whose standard `vulnerabilities` array itself expands past
+    //    65,536 nodes (each alias becomes 3 nodes in OCSF!) -> degrades cleanly to native_only.
+    let mut aliases = String::with_capacity(23_000 * 16);
+    for i in 0..23_000usize {
+        if i > 0 {
+            aliases.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(aliases, r#""CVE-2026-{i:05}""#);
+    }
+    let huge_vulns = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-big-vuln","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{dig_a}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"vulnerability-finding","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"vulnerability_aliases":[{aliases}],"advisory_source":{{"format":"csaf","document_id":"CSAF-1","revision":"1"}},"result":{{"status":"affected"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "-"],
+        huge_vulns.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    let parsed_vuln = munio_contracts::mcj1::parse(out.trim());
+    assert!(parsed_vuln.is_ok(), "output must be valid MCJ-1: {err}");
+    assert!(
+        out.contains(r#""event":null"#),
+        "expected native_only fallback when event exceeds node budget: {out}"
+    );
+    assert!(
+        out.contains(r#""native_only_reason":"OCSF projection exceeded MCJ-1 response budget; native evidence remains authoritative""#),
+        "expected explicit budget degradation reason: {out}"
+    );
 }

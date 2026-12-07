@@ -1,4 +1,5 @@
-//! Named MOD-011 support profiles, operating modes, OS cells, and target discovery.
+//! Named support profiles, operating modes, OS cells, and target discovery
+//! (see `docs/decisions/0008-support-profiles.md`).
 
 use alloc::string::{String, ToString};
 use core::fmt;
@@ -115,7 +116,7 @@ impl SupportTier {
     }
 }
 
-/// The 13 named MOD-011 support profiles.
+/// The 13 named support profiles defined in `docs/decisions/0008-support-profiles.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SupportProfileId {
     /// `SP-WIN-CL-X64` — Windows 11 x86_64.
@@ -146,7 +147,7 @@ pub enum SupportProfileId {
     SpPreUefi,
 }
 
-/// Static metadata for a named MOD-011 support profile.
+/// Static metadata for a named support profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SupportProfileInfo {
     /// Profile enum identifier.
@@ -170,7 +171,7 @@ pub struct SupportProfileInfo {
 }
 
 impl SupportProfileId {
-    /// All 13 named MOD-011 support profiles in canonical order.
+    /// All 13 named support profiles in canonical order.
     pub const ALL: [Self; 13] = [
         Self::SpWinClX64,
         Self::SpWinClArm64,
@@ -365,7 +366,7 @@ impl SupportProfileId {
     }
 }
 
-/// INT-007 external MDM prerequisite state table (AF-25).
+/// External MDM (`INT-007`) prerequisite state table (see `docs/decisions/0008-support-profiles.md`).
 ///
 /// Defaults to [`MdmPrerequisiteState::Unknown`] so callers cannot implicitly claim MDM
 /// availability without observing or supplying an explicit prerequisite state.
@@ -413,7 +414,7 @@ impl Default for IntegrationContext {
     }
 }
 
-/// Raw target platform descriptor used for support-profile discovery (MOD-011).
+/// Raw target platform descriptor used for support-profile discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetDescriptor {
     /// Operating system family (e.g. `windows`, `linux`, `macos`, `kubernetes`, `pre-uefi`).
@@ -426,7 +427,7 @@ pub struct TargetDescriptor {
     pub arch: String,
 }
 
-/// Typed error for unknown targets or missing integration prerequisites (MOD-011).
+/// Typed error for unknown targets or missing integration prerequisites.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TargetError {

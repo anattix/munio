@@ -33,34 +33,53 @@ impl fmt::Display for Base64Error {
 
 impl core::error::Error for Base64Error {}
 
-/// Encode `input` bytes using RFC 4648 standard Base64 with `=` padding.
-#[must_use]
-pub fn encode_standard(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+/// Encode `input` bytes into caller-provided `out` slice as RFC 4648 standard Base64.
+/// Returns `None` if `out.len() < input.len().div_ceil(3) * 4`.
+pub(crate) fn encode_standard_into(input: &[u8], out: &mut [u8]) -> Option<usize> {
+    let needed = input.len().div_ceil(3) * 4;
+    if out.len() < needed {
+        return None;
+    }
+    let mut pos = 0usize;
     let (chunks, rem) = input.as_chunks::<3>();
     for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) + (u32::from(chunk[1]) << 8) + u32::from(chunk[2]);
-        out.push(char::from(ENCODE_TABLE[((n >> 18) & 0x3F) as usize]));
-        out.push(char::from(ENCODE_TABLE[((n >> 12) & 0x3F) as usize]));
-        out.push(char::from(ENCODE_TABLE[((n >> 6) & 0x3F) as usize]));
-        out.push(char::from(ENCODE_TABLE[(n & 0x3F) as usize]));
+        out[pos] = ENCODE_TABLE[((n >> 18) & 0x3F) as usize];
+        out[pos + 1] = ENCODE_TABLE[((n >> 12) & 0x3F) as usize];
+        out[pos + 2] = ENCODE_TABLE[((n >> 6) & 0x3F) as usize];
+        out[pos + 3] = ENCODE_TABLE[(n & 0x3F) as usize];
+        pos += 4;
     }
     match rem.len() {
         1 => {
             let n = u32::from(rem[0]) << 16;
-            out.push(char::from(ENCODE_TABLE[((n >> 18) & 0x3F) as usize]));
-            out.push(char::from(ENCODE_TABLE[((n >> 12) & 0x3F) as usize]));
-            out.push('=');
-            out.push('=');
+            out[pos] = ENCODE_TABLE[((n >> 18) & 0x3F) as usize];
+            out[pos + 1] = ENCODE_TABLE[((n >> 12) & 0x3F) as usize];
+            out[pos + 2] = b'=';
+            out[pos + 3] = b'=';
+            pos += 4;
         }
         2 => {
             let n = (u32::from(rem[0]) << 16) + (u32::from(rem[1]) << 8);
-            out.push(char::from(ENCODE_TABLE[((n >> 18) & 0x3F) as usize]));
-            out.push(char::from(ENCODE_TABLE[((n >> 12) & 0x3F) as usize]));
-            out.push(char::from(ENCODE_TABLE[((n >> 6) & 0x3F) as usize]));
-            out.push('=');
+            out[pos] = ENCODE_TABLE[((n >> 18) & 0x3F) as usize];
+            out[pos + 1] = ENCODE_TABLE[((n >> 12) & 0x3F) as usize];
+            out[pos + 2] = ENCODE_TABLE[((n >> 6) & 0x3F) as usize];
+            out[pos + 3] = b'=';
+            pos += 4;
         }
         _ => {}
+    }
+    Some(pos)
+}
+
+/// Encode `input` bytes using RFC 4648 standard Base64 with `=` padding.
+#[must_use]
+pub fn encode_standard(input: &[u8]) -> String {
+    let mut buf = alloc::vec![0u8; input.len().div_ceil(3) * 4];
+    let _ = encode_standard_into(input, &mut buf);
+    let mut out = String::with_capacity(buf.len());
+    for b in buf {
+        out.push(char::from(b));
     }
     out
 }
@@ -76,20 +95,19 @@ fn decode_val(b: u8, index: usize) -> Result<u8, Base64Error> {
     }
 }
 
-/// Decode strict RFC 4648 standard Base64 with canonical `=` padding.
-///
-/// # Errors
-///
-/// Returns [`Base64Error`] if length, alphabet, padding placement, or trailing bits are invalid.
-pub fn decode_standard(input: &str) -> Result<Vec<u8>, Base64Error> {
-    let bytes = input.as_bytes();
+/// Decode strict RFC 4648 standard Base64 bytes into caller-provided `out` slice.
+pub(crate) fn decode_standard_into(bytes: &[u8], out: &mut [u8]) -> Result<usize, Base64Error> {
     if !bytes.len().is_multiple_of(4) {
         return Err(Base64Error::InvalidLength);
     }
     if bytes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(0);
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let max_out = (bytes.len() / 4) * 3;
+    if out.len() < max_out {
+        return Err(Base64Error::InvalidLength);
+    }
+    let mut pos = 0usize;
     let (quads, _) = bytes.as_chunks::<4>();
     let total_quads = quads.len();
     for (q_idx, quad) in quads.iter().enumerate() {
@@ -104,7 +122,8 @@ pub fn decode_standard(input: &str) -> Result<Vec<u8>, Base64Error> {
             if (v1 & 0x0F) != 0 {
                 return Err(Base64Error::NonCanonicalPadding);
             }
-            out.push((v0 << 2) + (v1 >> 4));
+            out[pos] = (v0 << 2) + (v1 >> 4);
+            pos += 1;
         } else {
             let v2 = decode_val(quad[2], base + 2)?;
             if quad[3] == b'=' {
@@ -114,17 +133,77 @@ pub fn decode_standard(input: &str) -> Result<Vec<u8>, Base64Error> {
                 if (v2 & 0x03) != 0 {
                     return Err(Base64Error::NonCanonicalPadding);
                 }
-                out.push((v0 << 2) + (v1 >> 4));
-                out.push((v1 << 4) + (v2 >> 2));
+                out[pos] = (v0 << 2) + (v1 >> 4);
+                out[pos + 1] = (v1 << 4) + (v2 >> 2);
+                pos += 2;
             } else {
                 let v3 = decode_val(quad[3], base + 3)?;
-                out.push((v0 << 2) + (v1 >> 4));
-                out.push((v1 << 4) + (v2 >> 2));
-                out.push((v2 << 6) + v3);
+                out[pos] = (v0 << 2) + (v1 >> 4);
+                out[pos + 1] = (v1 << 4) + (v2 >> 2);
+                out[pos + 2] = (v2 << 6) + v3;
+                pos += 3;
             }
         }
     }
+    Ok(pos)
+}
+
+/// Decode strict RFC 4648 standard Base64 with canonical `=` padding.
+///
+/// # Errors
+///
+/// Returns [`Base64Error`] if length, alphabet, padding placement, or trailing bits are invalid.
+pub fn decode_standard(input: &str) -> Result<Vec<u8>, Base64Error> {
+    let bytes = input.as_bytes();
+    let mut out = alloc::vec![0u8; (bytes.len() / 4) * 3];
+    let written = decode_standard_into(bytes, &mut out)?;
+    out.truncate(written);
     Ok(out)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{Base64Error, decode_standard_into, encode_standard_into};
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::solver(cadical)]
+    fn kani_base64_encode_decode_roundtrip() {
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        let raw: [u8; 6] = kani::any();
+        let slice = &raw[..len];
+        let mut enc_buf = [0u8; 8];
+        let enc_len = encode_standard_into(slice, &mut enc_buf);
+        assert!(enc_len.is_some());
+        if let Some(n) = enc_len {
+            assert!(n.is_multiple_of(4));
+            let mut dec_buf = [0u8; 6];
+            let dec = decode_standard_into(&enc_buf[..n], &mut dec_buf);
+            assert_eq!(dec, Ok(len));
+            assert_eq!(&dec_buf[..len], slice);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::solver(cadical)]
+    fn kani_base64_decode_no_panic_and_canonical() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        let input = &buf[..len];
+        let mut dec_buf = [0u8; 6];
+        let res = decode_standard_into(input, &mut dec_buf);
+        if !len.is_multiple_of(4) {
+            assert_eq!(res, Err(Base64Error::InvalidLength));
+        } else if let Ok(dec_len) = res {
+            let mut reenc_buf = [0u8; 8];
+            let reenc_len = encode_standard_into(&dec_buf[..dec_len], &mut reenc_buf);
+            assert_eq!(reenc_len, Some(len));
+            assert_eq!(&reenc_buf[..len], input);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +232,18 @@ mod tests {
         let full = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let decoded = decode_standard(full)?;
         assert_eq!(encode_standard(&decoded), full);
+        // Short output buffers fail closed cleanly; exact return lengths cover all remainders.
+        assert_eq!(encode_standard_into(b"foo", &mut [0u8; 3]), None);
+        assert_eq!(encode_standard_into(b"foo", &mut [0u8; 4]), Some(4));
+        assert_eq!(encode_standard_into(b"f", &mut [0u8; 4]), Some(4));
+        assert_eq!(encode_standard_into(b"fo", &mut [0u8; 4]), Some(4));
+        assert_eq!(encode_standard_into(b"foob", &mut [0u8; 8]), Some(8));
+        assert_eq!(encode_standard_into(b"fooba", &mut [0u8; 8]), Some(8));
+        assert_eq!(
+            decode_standard_into(b"Zm9v", &mut [0u8; 2]),
+            Err(Base64Error::InvalidLength)
+        );
+        assert_eq!(decode_standard_into(b"Zm9v", &mut [0u8; 3]), Ok(3));
         Ok(())
     }
 

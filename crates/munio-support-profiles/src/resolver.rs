@@ -1,4 +1,5 @@
-//! Total deterministic MOD-011 capability resolver across `(capability, mode, support_profile)`.
+//! Total deterministic capability resolver across `(capability, mode, support_profile)`
+//! (see `docs/decisions/0008-support-profiles.md`).
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -26,22 +27,16 @@ pub enum ResolutionOutcome {
         /// Optional registered limit identifier explaining why support is absent.
         limit_id: Option<&'static str>,
     },
-    /// Target profile is unknown or outside the 13 named MOD-011 support profiles.
-    UnknownTarget {
-        /// Stable machine-readable reason code.
-        code: &'static str,
-    },
 }
 
 impl ResolutionOutcome {
-    /// Wire status label (`supported`, `partial`, `not-supported`, `unknown-target`).
+    /// Wire status label (`supported`, `partial`, `not-supported`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Supported => "supported",
             Self::Partial { .. } => "partial",
             Self::NotSupported { .. } => "not-supported",
-            Self::UnknownTarget { .. } => "unknown-target",
         }
     }
 
@@ -66,9 +61,6 @@ impl ResolutionOutcome {
                     obj.insert(String::from("limit_id"), JsonValue::String(id.to_string()));
                 }
             }
-            Self::UnknownTarget { code } => {
-                obj.insert(String::from("reason"), JsonValue::String(code.to_string()));
-            }
         }
         JsonValue::Object(obj)
     }
@@ -76,10 +68,14 @@ impl ResolutionOutcome {
 
 /// Evaluate a known `(capability, mode, support_profile)` triple with runtime integration context.
 ///
+/// Precedence rules are documented in `docs/decisions/0008-support-profiles.md`.
+///
 /// # Errors
 ///
-/// Returns [`TargetError::MissingIntegrationPrerequisite`] when a required integration
-/// prerequisite (such as INT-007 external MDM in `self` mode on `SP-MAC-ARM64`) is unavailable.
+/// Returns [`TargetError::MissingIntegrationPrerequisite`] when a capability requires external
+/// MDM integration (`INT-007`) in `self` mode on any applicable self-hostable profile (after
+/// mode, OS-cell, and host-role exclusions) and `ctx.mdm` is not
+/// [`MdmPrerequisiteState::Available`].
 pub fn resolve_triple(
     capability: &CapabilityEntry,
     mode: OperatingMode,
@@ -134,7 +130,7 @@ pub fn resolve_triple(
         }
     }
 
-    // 4. AF-25 INT-007 MDM prerequisite check in `self` mode for every applicable profile.
+    // 4. External MDM (`INT-007`) prerequisite check in `self` mode for every applicable profile.
     if capability.requires_mdm && mode == OperatingMode::SelfMode {
         match ctx.mdm {
             MdmPrerequisiteState::Available => {}
@@ -333,13 +329,6 @@ mod tests {
                             partial += 1;
                         }
                         ResolutionOutcome::NotSupported { .. } => not_supported += 1,
-                        ResolutionOutcome::UnknownTarget { .. } => {
-                            assert!(
-                                !matches!(outcome, ResolutionOutcome::UnknownTarget { .. }),
-                                "named profile {} must never resolve to UnknownTarget",
-                                profile.as_str()
-                            );
-                        }
                     }
                 }
             }
@@ -350,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn af25_int007_mdm_four_state_table_is_identical_for_discovery_and_dependents()
+    fn external_mdm_four_state_table_is_identical_for_discovery_and_dependents()
     -> Result<(), TargetError> {
         let int007 = find_capability("INT-007");
         assert!(int007.is_some_and(|c| c.requires_mdm));
@@ -520,10 +509,6 @@ mod tests {
         assert_eq!(
             ResolutionOutcome::NotSupported { limit_id: None }.as_str(),
             "not-supported"
-        );
-        assert_eq!(
-            ResolutionOutcome::UnknownTarget { code: "c" }.as_str(),
-            "unknown-target"
         );
         assert_eq!(
             format!(

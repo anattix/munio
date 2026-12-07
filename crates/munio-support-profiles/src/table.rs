@@ -1,4 +1,5 @@
-//! Static MOD-011 capability matrix across operating modes and OS cells.
+//! Static capability matrix across operating modes and OS cells
+//! (see `docs/decisions/0008-support-profiles.md`).
 
 /// Support state declared for a capability in a mode or OS cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -15,7 +16,7 @@ pub enum CellState {
     NotApplicable,
 }
 
-/// Static capability catalog row used by the MOD-011 total resolver.
+/// Static capability catalog row used by the total deterministic capability resolver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapabilityEntry {
     /// Stable capability identifier (e.g. `"MOD-011"`).
@@ -34,7 +35,7 @@ pub struct CapabilityEntry {
     pub self_limit: Option<&'static str>,
     /// OS matrix cells ordered as `[W-CL, W-SV, W-SC, VDI, L-PKG, L-IMG, MAC, K8S, PRE]`.
     pub os_cells: [CellState; 9],
-    /// Whether this capability requires the INT-007 external MDM integration.
+    /// Whether this capability requires the external MDM integration (`INT-007`).
     pub requires_mdm: bool,
 }
 

@@ -15,10 +15,10 @@ use munio_contracts::digest::{
     CAS_OBJECT_DIGEST_PROFILE, PLAN_CANONICAL_DIGEST_PROFILE, Sha512Digest,
 };
 use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
-use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
 use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, sha256};
-use munio_evidence::ocsf::project_to_ocsf;
+use munio_evidence::ocsf::{measure_object_budget, project_to_ocsf};
 use munio_evidence::verifier::validate_evidence_schema_bytes;
 use munio_kernel::planner::validate_plan_bytes;
 use munio_support_profiles::register::{
@@ -802,79 +802,46 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         ),
     );
     if include_ocsf {
-        let proj = project_to_ocsf(&verified);
-        let mut ocsf_obj = BTreeMap::new();
-        ocsf_obj.insert(
-            "ocsf_version".to_owned(),
-            JsonValue::String(proj.ocsf_version.to_owned()),
+        let mut proj = project_to_ocsf(&verified);
+        let base_usage = measure_object_budget(&obj);
+        let rem_nodes = MCJ1_MAX_NODES.saturating_sub(base_usage.nodes);
+        let rem_str = MCJ1_MAX_STRING_BYTES.saturating_sub(
+            base_usage
+                .string_bytes
+                .saturating_add("ocsf_projection".len()),
         );
-        ocsf_obj.insert(
-            "class_uid".to_owned(),
-            match proj.manifest.class_uid {
-                Some(uid) => JsonValue::Int(i64::from(uid)),
-                None => JsonValue::Null,
-            },
-        );
-        ocsf_obj.insert("event".to_owned(), proj.event.unwrap_or(JsonValue::Null));
-        ocsf_obj.insert(
-            "projected_fields".to_owned(),
-            JsonValue::Array(
-                proj.manifest
-                    .projected_fields
-                    .into_iter()
-                    .map(|s| JsonValue::String(s.to_owned()))
-                    .collect(),
-            ),
-        );
-        ocsf_obj.insert(
-            "projected_and_preserved_fields".to_owned(),
-            JsonValue::Array(
-                proj.manifest
-                    .projected_and_preserved_fields
-                    .into_iter()
-                    .map(|s| JsonValue::String(s.to_owned()))
-                    .collect(),
-            ),
-        );
-        ocsf_obj.insert(
-            "unmapped_preserved_fields".to_owned(),
-            JsonValue::Array(
-                proj.manifest
-                    .unmapped_preserved_fields
-                    .into_iter()
-                    .map(|s| JsonValue::String(s.to_owned()))
-                    .collect(),
-            ),
-        );
-        ocsf_obj.insert(
-            "unprojected_native_fields".to_owned(),
-            JsonValue::Array(
-                proj.manifest
-                    .unprojected_native_fields
-                    .into_iter()
-                    .map(JsonValue::String)
-                    .collect(),
-            ),
-        );
-        ocsf_obj.insert(
-            "truncated_unmapped_fields".to_owned(),
-            JsonValue::Array(
-                proj.manifest
-                    .truncated_unmapped_fields
-                    .into_iter()
-                    .map(|s| JsonValue::String(s.to_owned()))
-                    .collect(),
-            ),
-        );
-        if let Some(reason) = proj.manifest.native_only_reason {
-            ocsf_obj.insert(
-                "native_only_reason".to_owned(),
-                JsonValue::String(reason.to_owned()),
-            );
-        }
-        obj.insert("ocsf_projection".to_owned(), JsonValue::Object(ocsf_obj));
+        proj.fit_within_budget(rem_nodes, rem_str);
+        obj.insert("ocsf_projection".to_owned(), proj.to_json_object());
     }
     write_json_line(io, &JsonValue::Object(obj))
+}
+
+#[derive(Clone, Copy)]
+enum CapabilityResolveFlag {
+    Capability,
+    Mode,
+    Profile,
+    OsFamily,
+    Release,
+    Edition,
+    Arch,
+    MdmState,
+}
+
+impl CapabilityResolveFlag {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "--capability" => Some(Self::Capability),
+            "--mode" => Some(Self::Mode),
+            "--profile" => Some(Self::Profile),
+            "--os-family" => Some(Self::OsFamily),
+            "--release" => Some(Self::Release),
+            "--edition" => Some(Self::Edition),
+            "--arch" => Some(Self::Arch),
+            "--mdm-state" => Some(Self::MdmState),
+            _ => None,
+        }
+    }
 }
 
 fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
@@ -894,22 +861,11 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
             Some((f, v)) => (f, Some(v)),
             None => (raw_arg, None),
         };
-        let is_known_flag = matches!(
-            flag,
-            "--capability"
-                | "--mode"
-                | "--profile"
-                | "--os-family"
-                | "--release"
-                | "--edition"
-                | "--arch"
-                | "--mdm-state"
-        );
-        if !is_known_flag {
+        let Some(parsed_flag) = CapabilityResolveFlag::parse(flag) else {
             let safe = format_escaped_bounded(raw_arg, 64);
             let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
             return MunioExitCode::UsageError;
-        }
+        };
         let (val, step) = if let Some(v) = inline_val {
             (v, 1usize)
         } else {
@@ -925,15 +881,15 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
             }
             (v, 2usize)
         };
-        match flag {
-            "--capability" => {
+        match parsed_flag {
+            CapabilityResolveFlag::Capability => {
                 if capability.is_some() {
                     let _ = writeln!(io.stderr, "error: duplicate --capability option");
                     return MunioExitCode::UsageError;
                 }
                 capability = Some(val);
             }
-            "--mode" => {
+            CapabilityResolveFlag::Mode => {
                 if mode.is_some() {
                     let _ = writeln!(io.stderr, "error: duplicate --mode option");
                     return MunioExitCode::UsageError;
@@ -950,42 +906,42 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
                     }
                 }
             }
-            "--profile" => {
+            CapabilityResolveFlag::Profile => {
                 if profile.is_some() {
                     let _ = writeln!(io.stderr, "error: duplicate --profile option");
                     return MunioExitCode::UsageError;
                 }
                 profile = Some(val);
             }
-            "--os-family" => {
+            CapabilityResolveFlag::OsFamily => {
                 if os_family.is_some() {
                     let _ = writeln!(io.stderr, "error: duplicate --os-family option");
                     return MunioExitCode::UsageError;
                 }
                 os_family = Some(val);
             }
-            "--release" => {
+            CapabilityResolveFlag::Release => {
                 if release.is_some() {
                     let _ = writeln!(io.stderr, "error: duplicate --release option");
                     return MunioExitCode::UsageError;
                 }
                 release = Some(val);
             }
-            "--edition" => {
+            CapabilityResolveFlag::Edition => {
                 if edition.is_some() {
                     let _ = writeln!(io.stderr, "error: duplicate --edition option");
                     return MunioExitCode::UsageError;
                 }
                 edition = Some(val);
             }
-            "--arch" => {
+            CapabilityResolveFlag::Arch => {
                 if arch.is_some() {
                     let _ = writeln!(io.stderr, "error: duplicate --arch option");
                     return MunioExitCode::UsageError;
                 }
                 arch = Some(val);
             }
-            "--mdm-state" => {
+            CapabilityResolveFlag::MdmState => {
                 if mdm_state.is_some() {
                     let _ = writeln!(io.stderr, "error: duplicate --mdm-state option");
                     return MunioExitCode::UsageError;
@@ -999,7 +955,6 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
                     }
                 }
             }
-            _ => unreachable!("is_known_flag validated all arms"),
         }
         idx += step;
     }
@@ -1069,14 +1024,15 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
                 ResolutionOutcome::Supported | ResolutionOutcome::Partial { .. } => {
                     MunioExitCode::Ok
                 }
-                ResolutionOutcome::NotSupported { .. }
-                | ResolutionOutcome::UnknownTarget { .. } => MunioExitCode::PolicyRefused,
+                ResolutionOutcome::NotSupported { .. } => MunioExitCode::PolicyRefused,
             }
         }
         Err(err) => {
             let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
             match err {
-                TargetError::UnknownCapability { .. } => MunioExitCode::NotFound,
+                TargetError::UnknownCapability { .. } | TargetError::UnknownProfile { .. } => {
+                    MunioExitCode::NotFound
+                }
                 _ => MunioExitCode::PolicyRefused,
             }
         }

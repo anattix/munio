@@ -15,12 +15,12 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_DEPTH};
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_DEPTH, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES};
 
 use crate::OCSF_SCHEMA_VERSION;
 use crate::verifier::{
     AuthenticatedEvidence, EvidenceProfile, OriginalSignatureCheck, SchemaValidatedEvidence,
-    parse_rfc3339_epoch_millis, status_from_status_id,
+    parse_rfc3339_epoch_millis,
 };
 
 /// OCSF category UID for Findings (`2002`, `2003`).
@@ -94,10 +94,95 @@ pub struct OcsfCoverageManifest {
     pub unmapped_preserved_fields: Vec<&'static str>,
     /// Native top-level fields omitted from OCSF (retained in the signed native record).
     pub unprojected_native_fields: Vec<String>,
-    /// Native top-level fields whose `event.unmapped` copy was truncated for MCJ-1 depth headroom.
+    /// Native top-level fields whose `event.unmapped` copy was truncated for MCJ-1 depth or budget headroom.
     pub truncated_unmapped_fields: Vec<&'static str>,
     /// Explanation when no OCSF class is emitted.
     pub native_only_reason: Option<&'static str>,
+}
+
+/// Exact MCJ-1 structural budget consumed by a [`JsonValue`] tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonBudgetUsage {
+    /// Total JSON value nodes counted against [`MCJ1_MAX_NODES`].
+    pub nodes: usize,
+    /// Cumulative UTF-8 string bytes across keys and string values counted against [`MCJ1_MAX_STRING_BYTES`].
+    pub string_bytes: usize,
+}
+
+impl JsonBudgetUsage {
+    /// Check whether this usage fits within the supplied node and string-byte limits.
+    #[must_use]
+    pub const fn fits(self, max_nodes: usize, max_string_bytes: usize) -> bool {
+        self.nodes <= max_nodes && self.string_bytes <= max_string_bytes
+    }
+}
+
+/// Measure the exact MCJ-1 node count and cumulative UTF-8 string bytes of a JSON object map
+/// (counting the object container itself as 1 node).
+#[must_use]
+pub fn measure_object_budget(entries: &BTreeMap<String, JsonValue>) -> JsonBudgetUsage {
+    let mut nodes = 1usize;
+    let mut string_bytes = 0usize;
+    for (k, v) in entries {
+        string_bytes = string_bytes.saturating_add(k.len());
+        let sub = measure_json_budget(v);
+        nodes = nodes.saturating_add(sub.nodes);
+        string_bytes = string_bytes.saturating_add(sub.string_bytes);
+    }
+    JsonBudgetUsage {
+        nodes,
+        string_bytes,
+    }
+}
+
+/// Measure the exact MCJ-1 node count and cumulative UTF-8 string bytes of `value`.
+///
+/// Matches [`JsonValue::to_canonical_string`] accounting: every [`JsonValue`] counts as 1 node,
+/// every [`JsonValue::String`] adds `s.len()` bytes, and every object entry adds `key.len()`
+/// bytes plus the recursive usage of its value.
+#[must_use]
+pub fn measure_json_budget(value: &JsonValue) -> JsonBudgetUsage {
+    match value {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) => JsonBudgetUsage {
+            nodes: 1,
+            string_bytes: 0,
+        },
+        JsonValue::String(s) => JsonBudgetUsage {
+            nodes: 1,
+            string_bytes: s.len(),
+        },
+        JsonValue::Array(items) => {
+            let mut nodes = 1usize;
+            let mut string_bytes = 0usize;
+            for item in items {
+                let sub = measure_json_budget(item);
+                nodes = nodes.saturating_add(sub.nodes);
+                string_bytes = string_bytes.saturating_add(sub.string_bytes);
+            }
+            JsonBudgetUsage {
+                nodes,
+                string_bytes,
+            }
+        }
+        JsonValue::Object(entries) => measure_object_budget(entries),
+    }
+}
+
+/// Map a compliance `status_id` to its canonical OCSF 1.10.0 caption.
+///
+/// Per the pinned OCSF 1.10.0 `compliance` and `check` schemas:
+/// `0` = `"Unknown"`, `1` = `"Pass"`, `2` = `"Warning"`, `3` = `"Fail"`, and `99` = `"Other"`
+/// (OCSF defines ID `99` as `"Other"` for source-defined status values).
+#[must_use]
+pub const fn ocsf_compliance_status_caption(status_id: i64) -> Option<&'static str> {
+    match status_id {
+        0 => Some("Unknown"),
+        1 => Some("Pass"),
+        2 => Some("Warning"),
+        3 => Some("Fail"),
+        99 => Some("Other"),
+        _ => None,
+    }
 }
 
 /// Output of projecting a [`SchemaValidatedEvidence`] record to pinned OCSF 1.10.0.
@@ -109,6 +194,201 @@ pub struct OcsfProjection {
     pub event: Option<JsonValue>,
     /// Deterministic coverage and loss manifest for auditability.
     pub manifest: OcsfCoverageManifest,
+}
+
+impl OcsfProjection {
+    /// Render this projection and its coverage manifest as a canonical JSON object.
+    #[must_use]
+    pub fn to_json_object(&self) -> JsonValue {
+        let mut ocsf_obj = BTreeMap::new();
+        ocsf_obj.insert(
+            "ocsf_version".to_string(),
+            JsonValue::String(self.ocsf_version.to_string()),
+        );
+        ocsf_obj.insert(
+            "class_uid".to_string(),
+            match self.manifest.class_uid {
+                Some(uid) => JsonValue::Int(i64::from(uid)),
+                None => JsonValue::Null,
+            },
+        );
+        ocsf_obj.insert(
+            "event".to_string(),
+            self.event.clone().unwrap_or(JsonValue::Null),
+        );
+        ocsf_obj.insert(
+            "projected_fields".to_string(),
+            JsonValue::Array(
+                self.manifest
+                    .projected_fields
+                    .iter()
+                    .map(|s| JsonValue::String((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        ocsf_obj.insert(
+            "projected_and_preserved_fields".to_string(),
+            JsonValue::Array(
+                self.manifest
+                    .projected_and_preserved_fields
+                    .iter()
+                    .map(|s| JsonValue::String((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        ocsf_obj.insert(
+            "unmapped_preserved_fields".to_string(),
+            JsonValue::Array(
+                self.manifest
+                    .unmapped_preserved_fields
+                    .iter()
+                    .map(|s| JsonValue::String((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        ocsf_obj.insert(
+            "unprojected_native_fields".to_string(),
+            JsonValue::Array(
+                self.manifest
+                    .unprojected_native_fields
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        ocsf_obj.insert(
+            "truncated_unmapped_fields".to_string(),
+            JsonValue::Array(
+                self.manifest
+                    .truncated_unmapped_fields
+                    .iter()
+                    .map(|s| JsonValue::String((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        if let Some(reason) = self.manifest.native_only_reason {
+            ocsf_obj.insert(
+                "native_only_reason".to_string(),
+                JsonValue::String(reason.to_string()),
+            );
+        }
+        JsonValue::Object(ocsf_obj)
+    }
+
+    /// Deterministically bound this projection so [`Self::to_json_object`] fits within
+    /// `(max_nodes, max_string_bytes)` under MCJ-1 accounting.
+    ///
+    /// Preserved optional entries under `event.unmapped` are replaced with a compact truncation
+    /// sentinel (largest savings first, deterministic key tie-break) and recorded in
+    /// `manifest.truncated_unmapped_fields`, without ever dropping `munio_verification_state` or
+    /// `munio_original_signature_status`. If the projection still exceeds the budget after all
+    /// optional `unmapped` entries are truncated, it degrades cleanly to a bounded `native_only`
+    /// projection with an explicit `native_only_reason`.
+    pub fn fit_within_budget(&mut self, max_nodes: usize, max_string_bytes: usize) {
+        let sentinel = budget_truncation_sentinel();
+        let sentinel_usage = measure_json_budget(&sentinel);
+
+        while self.event.is_some() {
+            let usage = measure_json_budget(&self.to_json_object());
+            let over_nodes = usage.nodes > max_nodes;
+            let over_bytes = usage.string_bytes > max_string_bytes;
+            if !over_nodes && !over_bytes {
+                return;
+            }
+
+            let best_key = self.select_largest_unmapped_candidate(sentinel_usage, over_nodes);
+
+            if let Some(key) = best_key
+                && let Some(JsonValue::Object(ev)) = self.event.as_mut()
+                && let Some(JsonValue::Object(unmapped)) = ev.get_mut("unmapped")
+            {
+                unmapped.insert(key.to_string(), sentinel.clone());
+                if !self.manifest.truncated_unmapped_fields.contains(&key) {
+                    self.manifest.truncated_unmapped_fields.push(key);
+                    self.manifest.truncated_unmapped_fields.sort_unstable();
+                }
+                continue;
+            }
+
+            self.degrade_to_native_only(
+                "OCSF projection exceeded MCJ-1 response budget; native evidence remains authoritative",
+            );
+            break;
+        }
+
+        let mut usage = measure_json_budget(&self.to_json_object());
+        while !usage.fits(max_nodes, max_string_bytes)
+            && let Some(dropped) = self.manifest.unprojected_native_fields.pop()
+        {
+            usage.nodes = usage.nodes.saturating_sub(1);
+            usage.string_bytes = usage.string_bytes.saturating_sub(dropped.len());
+        }
+    }
+
+    fn select_largest_unmapped_candidate(
+        &self,
+        sentinel_usage: JsonBudgetUsage,
+        prioritize_nodes: bool,
+    ) -> Option<&'static str> {
+        let Some(JsonValue::Object(ev)) = self.event.as_ref() else {
+            return None;
+        };
+        let Some(JsonValue::Object(unmapped)) = ev.get("unmapped") else {
+            return None;
+        };
+
+        self.manifest
+            .projected_and_preserved_fields
+            .iter()
+            .chain(self.manifest.unmapped_preserved_fields.iter())
+            .filter_map(|&key| {
+                let val = unmapped.get(key)?;
+                if is_truncation_sentinel(val) {
+                    return None;
+                }
+                let val_usage = measure_json_budget(val);
+                let saves_nodes = val_usage.nodes.saturating_sub(sentinel_usage.nodes);
+                let saves_bytes = val_usage
+                    .string_bytes
+                    .saturating_sub(sentinel_usage.string_bytes);
+                let (primary, secondary) = if prioritize_nodes {
+                    (saves_nodes, saves_bytes)
+                } else {
+                    (saves_bytes, saves_nodes)
+                };
+                if primary == 0 {
+                    return None;
+                }
+                Some((key, primary, secondary))
+            })
+            .max_by_key(|&(key, primary, secondary)| (primary, secondary, core::cmp::Reverse(key)))
+            .map(|(k, _, _)| k)
+    }
+
+    fn degrade_to_native_only(&mut self, reason: &'static str) {
+        let mut all_native: BTreeSet<String> = BTreeSet::new();
+        for &k in &self.manifest.projected_fields {
+            all_native.insert(k.to_string());
+        }
+        for &k in &self.manifest.projected_and_preserved_fields {
+            all_native.insert(k.to_string());
+        }
+        for &k in &self.manifest.unmapped_preserved_fields {
+            all_native.insert(k.to_string());
+        }
+        for k in &self.manifest.unprojected_native_fields {
+            all_native.insert(k.clone());
+        }
+        self.event = None;
+        self.manifest.class_uid = None;
+        self.manifest.projected_fields.clear();
+        self.manifest.projected_and_preserved_fields.clear();
+        self.manifest.unmapped_preserved_fields.clear();
+        self.manifest.truncated_unmapped_fields.clear();
+        self.manifest.unprojected_native_fields = all_native.into_iter().collect();
+        self.manifest.native_only_reason = Some(reason);
+    }
 }
 
 /// Determine the record-level eligible OCSF 1.10.0 class UID for a parsed evidence record.
@@ -201,7 +481,7 @@ fn project_inner(
         _ => Vec::new(),
     };
 
-    match evidence.profile() {
+    let mut proj = match evidence.profile() {
         EvidenceProfile::ComplianceAssessment => {
             project_compliance(evidence, original_sig_status, &top_keys, product)
         }
@@ -221,7 +501,9 @@ fn project_inner(
             &top_keys,
             "attestation-appraisal remains a signed native record; no ratified OCSF class",
         ),
-    }
+    };
+    proj.fit_within_budget(MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES);
+    proj
 }
 
 fn native_only(
@@ -254,6 +536,26 @@ fn truncation_sentinel() -> JsonValue {
         JsonValue::String("mcj1_depth_headroom".to_string()),
     );
     JsonValue::Object(marker)
+}
+
+fn budget_truncation_sentinel() -> JsonValue {
+    let mut marker = BTreeMap::new();
+    marker.insert("_munio_truncated".to_string(), JsonValue::Bool(true));
+    marker.insert(
+        "reason".to_string(),
+        JsonValue::String("mcj1_budget_limit".to_string()),
+    );
+    JsonValue::Object(marker)
+}
+
+fn is_truncation_sentinel(value: &JsonValue) -> bool {
+    matches!(
+        value,
+        JsonValue::Object(map)
+            if map.len() == 2
+                && map.get("_munio_truncated") == Some(&JsonValue::Bool(true))
+                && matches!(map.get("reason"), Some(JsonValue::String(_)))
+    )
 }
 
 fn truncate_for_unmapped(value: &JsonValue, remaining_containers: usize) -> (JsonValue, bool) {
@@ -520,7 +822,7 @@ fn project_compliance(
         mapped_keys.insert("result");
         result_status_id = Some(*cid);
         compliance.insert("status_id".to_string(), JsonValue::Int(*cid));
-        if let Some(label) = status_from_status_id(*cid) {
+        if let Some(label) = ocsf_compliance_status_caption(*cid) {
             result_status_label = Some(label);
             compliance.insert("status".to_string(), JsonValue::String(label.to_string()));
         }
@@ -1138,7 +1440,7 @@ mod tests {
         if let Some(JsonValue::Object(c)) = ev.get("compliance") {
             assert_eq!(
                 c.get("status"),
-                Some(&JsonValue::String("pass".to_string()))
+                Some(&JsonValue::String("Pass".to_string()))
             );
             assert_eq!(c.get("status_id"), Some(&JsonValue::Int(1)));
             let mut expected_check = BTreeMap::new();
@@ -1149,7 +1451,7 @@ mod tests {
                 JsonValue::String("0.2.0".to_string()),
             );
             expected_check.insert("status_id".to_string(), JsonValue::Int(1));
-            expected_check.insert("status".to_string(), JsonValue::String("pass".to_string()));
+            expected_check.insert("status".to_string(), JsonValue::String("Pass".to_string()));
             expected_check.insert(
                 "standards".to_string(),
                 JsonValue::Array(vec![JsonValue::String("CIS".to_string())]),
@@ -1562,5 +1864,177 @@ mod tests {
         );
         let proj_mid = project_to_ocsf(&ev_mid);
         assert!(proj_mid.manifest.truncated_unmapped_fields.is_empty());
+    }
+
+    #[test]
+    fn ocsf_compliance_status_captions_cover_all_supported_ids() {
+        assert_eq!(ocsf_compliance_status_caption(0), Some("Unknown"));
+        assert_eq!(ocsf_compliance_status_caption(1), Some("Pass"));
+        assert_eq!(ocsf_compliance_status_caption(2), Some("Warning"));
+        assert_eq!(ocsf_compliance_status_caption(3), Some("Fail"));
+        assert_eq!(ocsf_compliance_status_caption(99), Some("Other"));
+        assert_eq!(ocsf_compliance_status_caption(4), None);
+        assert_eq!(ocsf_compliance_status_caption(-1), None);
+    }
+
+    #[test]
+    fn fit_within_budget_truncates_unmapped_and_degrades_deterministically() {
+        // Build a compliance record with two large preserved unmapped fields (`subject` and `asset`).
+        let mut res = BTreeMap::new();
+        res.insert("status_id".to_string(), JsonValue::Int(3));
+        let mut subj = BTreeMap::new();
+        subj.insert("kind".to_string(), JsonValue::String("asset".to_string()));
+        subj.insert("id".to_string(), JsonValue::String("a-1".to_string()));
+        subj.insert("blob".to_string(), JsonValue::String("x".repeat(400)));
+        let mut asset = BTreeMap::new();
+        asset.insert(
+            "items".to_string(),
+            JsonValue::Array((0..60).map(JsonValue::Int).collect()),
+        );
+        let mut rec = BTreeMap::new();
+        rec.insert(
+            "record_id".to_string(),
+            JsonValue::String("rec-b".to_string()),
+        );
+        rec.insert(
+            "tenant_id".to_string(),
+            JsonValue::String("ten-b".to_string()),
+        );
+        rec.insert("observation".to_string(), valid_obs());
+        rec.insert("result".to_string(), JsonValue::Object(res));
+        rec.insert("subject".to_string(), JsonValue::Object(subj));
+        rec.insert("asset".to_string(), JsonValue::Object(asset));
+        let ev = make_validated(
+            EvidenceProfile::ComplianceAssessment,
+            JsonValue::Object(rec),
+        );
+
+        // 1. Tight string-byte budget truncates `subject` (400-byte blob) while keeping event intact.
+        let mut proj_str = project_to_ocsf(&ev);
+        let full_usage = measure_json_budget(&proj_str.to_json_object());
+        let target_str = full_usage.string_bytes - 200;
+        proj_str.fit_within_budget(full_usage.nodes + 100, target_str);
+        assert!(proj_str.event.is_some());
+        assert_eq!(proj_str.manifest.class_uid, Some(2003));
+        assert_eq!(proj_str.manifest.truncated_unmapped_fields, vec!["subject"]);
+        let post_str = measure_json_budget(&proj_str.to_json_object());
+        assert!(post_str.fits(full_usage.nodes + 100, target_str));
+        assert_disjoint_complete_partition(ev.record(), &proj_str.manifest);
+        if let Some(JsonValue::Object(ev_obj)) = &proj_str.event
+            && let Some(JsonValue::Object(unm)) = ev_obj.get("unmapped")
+        {
+            assert!(unm.contains_key("munio_verification_state"));
+            assert!(unm.get("subject").is_some_and(is_truncation_sentinel));
+            assert!(!unm.get("asset").is_some_and(is_truncation_sentinel));
+        }
+
+        // 2. Tight node budget truncates `asset` (60-element array) while keeping `subject` intact.
+        let mut proj_nodes = project_to_ocsf(&ev);
+        let target_nodes = full_usage.nodes - 30;
+        proj_nodes.fit_within_budget(target_nodes, full_usage.string_bytes + 1000);
+        assert!(proj_nodes.event.is_some());
+        assert_eq!(proj_nodes.manifest.truncated_unmapped_fields, vec!["asset"]);
+        let post_nodes = measure_json_budget(&proj_nodes.to_json_object());
+        assert!(post_nodes.fits(target_nodes, full_usage.string_bytes + 1000));
+
+        // 3. Equal-savings tie-break picks lexicographically smaller key (`asset` before `subject`).
+        let mut tie_rec = BTreeMap::new();
+        tie_rec.insert(
+            "record_id".to_string(),
+            JsonValue::String("rec-tie".to_string()),
+        );
+        tie_rec.insert(
+            "tenant_id".to_string(),
+            JsonValue::String("ten-tie".to_string()),
+        );
+        tie_rec.insert("observation".to_string(), valid_obs());
+        tie_rec.insert("subject".to_string(), JsonValue::String("s".repeat(300)));
+        tie_rec.insert("asset".to_string(), JsonValue::String("a".repeat(300)));
+        let tie_ev = make_validated(
+            EvidenceProfile::ComplianceAssessment,
+            JsonValue::Object(tie_rec),
+        );
+        let mut proj_tie = project_to_ocsf(&tie_ev);
+        let tie_usage = measure_json_budget(&proj_tie.to_json_object());
+        proj_tie.fit_within_budget(tie_usage.nodes + 100, tie_usage.string_bytes - 100);
+        assert_eq!(proj_tie.manifest.truncated_unmapped_fields, vec!["asset"]);
+
+        // 4. Budget smaller than base OCSF event degrades cleanly to native_only with full key set.
+        let mut proj_degrade = project_to_ocsf(&ev);
+        proj_degrade.fit_within_budget(30, 500);
+        assert!(proj_degrade.event.is_none());
+        assert_eq!(proj_degrade.manifest.class_uid, None);
+        assert!(proj_degrade.manifest.native_only_reason.is_some());
+        assert!(proj_degrade.manifest.truncated_unmapped_fields.is_empty());
+        assert_disjoint_complete_partition(ev.record(), &proj_degrade.manifest);
+        assert!(measure_json_budget(&proj_degrade.to_json_object()).fits(30, 500));
+
+        // 5. Extreme budget trims `unprojected_native_fields` from the tail to stay bounded.
+        let mut proj_tiny = project_to_ocsf(&ev);
+        proj_tiny.fit_within_budget(18, 300);
+        assert!(proj_tiny.event.is_none());
+        assert!(proj_tiny.manifest.unprojected_native_fields.len() < 6);
+        assert!(measure_json_budget(&proj_tiny.to_json_object()).fits(18, 300));
+
+        // 6. Exact-boundary checks:
+        //    (a) Exact budget match (`nodes == max_nodes && string_bytes == max_string_bytes`)
+        //        performs zero truncation and keeps the full event intact.
+        let mut proj_exact = project_to_ocsf(&ev);
+        proj_exact.fit_within_budget(full_usage.nodes, full_usage.string_bytes);
+        assert!(proj_exact.event.is_some());
+        assert!(proj_exact.manifest.truncated_unmapped_fields.is_empty());
+
+        //    (b) When `nodes == max_nodes` and only `string_bytes` exceeds budget, a node-only
+        //        candidate (`asset`: 60 ints, saves_bytes == 0) is NOT eligible; if no byte-saving
+        //        candidate exists, projection degrades cleanly to `native_only`.
+        let mut nodes_only_rec = BTreeMap::new();
+        nodes_only_rec.insert(
+            "record_id".to_string(),
+            JsonValue::String("rec-no".to_string()),
+        );
+        nodes_only_rec.insert(
+            "tenant_id".to_string(),
+            JsonValue::String("ten-no".to_string()),
+        );
+        nodes_only_rec.insert("observation".to_string(), valid_obs());
+        nodes_only_rec.insert(
+            "asset".to_string(),
+            JsonValue::Array((0..60).map(JsonValue::Int).collect()),
+        );
+        nodes_only_rec.insert("authority".to_string(), JsonValue::Int(1));
+        let nodes_only_ev = make_validated(
+            EvidenceProfile::ComplianceAssessment,
+            JsonValue::Object(nodes_only_rec),
+        );
+        let mut proj_no = project_to_ocsf(&nodes_only_ev);
+        let no_usage = measure_json_budget(&proj_no.to_json_object());
+        proj_no.fit_within_budget(no_usage.nodes, no_usage.string_bytes - 10);
+        assert!(proj_no.event.is_none());
+        assert!(proj_no.manifest.truncated_unmapped_fields.is_empty());
+
+        //    (b) When `string_bytes == max_string_bytes` and only `nodes` exceeds budget, a
+        //        byte-only candidate (`subject`: 1-node 400-byte string, saves_nodes == 0) is NOT
+        //        eligible; projection degrades cleanly to `native_only`.
+        let mut bytes_only_rec = BTreeMap::new();
+        bytes_only_rec.insert(
+            "record_id".to_string(),
+            JsonValue::String("rec-bo".to_string()),
+        );
+        bytes_only_rec.insert(
+            "tenant_id".to_string(),
+            JsonValue::String("ten-bo".to_string()),
+        );
+        bytes_only_rec.insert("observation".to_string(), valid_obs());
+        bytes_only_rec.insert("subject".to_string(), JsonValue::String("z".repeat(400)));
+        bytes_only_rec.insert("authority".to_string(), JsonValue::Int(1));
+        let bytes_only_ev = make_validated(
+            EvidenceProfile::ComplianceAssessment,
+            JsonValue::Object(bytes_only_rec),
+        );
+        let mut proj_bo = project_to_ocsf(&bytes_only_ev);
+        let bo_usage = measure_json_budget(&proj_bo.to_json_object());
+        proj_bo.fit_within_budget(bo_usage.nodes - 1, bo_usage.string_bytes);
+        assert!(proj_bo.event.is_none());
+        assert!(proj_bo.manifest.truncated_unmapped_fields.is_empty());
     }
 }

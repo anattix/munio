@@ -317,6 +317,22 @@ fn validate_ocsf_event(
         Some(&JsonValue::String(OCSF_SCHEMA_VERSION.to_owned()))
     );
 
+    if expected_event_name == "compliance_finding"
+        && let Some(JsonValue::Object(comp)) = ev_map.get("compliance")
+    {
+        validate_ocsf_compliance_caption(comp, "compliance")?;
+        if let Some(JsonValue::Array(checks)) = comp.get("checks") {
+            for (idx, chk) in checks.iter().enumerate() {
+                if let JsonValue::Object(chk_map) = chk {
+                    validate_ocsf_compliance_caption(
+                        chk_map,
+                        &format!("compliance.checks[{idx}]"),
+                    )?;
+                }
+            }
+        }
+    }
+
     if expected_event_name == "vulnerability_finding" {
         let Some(JsonValue::Array(vulns)) = ev_map.get("vulnerabilities") else {
             return Err("vulnerabilities must be array".to_owned());
@@ -326,6 +342,32 @@ fn validate_ocsf_event(
         }
     }
 
+    Ok(())
+}
+
+fn validate_ocsf_compliance_caption(
+    obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+) -> Result<(), String> {
+    if let (Some(JsonValue::Int(status_id)), Some(JsonValue::String(status))) =
+        (obj.get("status_id"), obj.get("status"))
+    {
+        let expected = match *status_id {
+            0 => "Unknown",
+            1 => "Pass",
+            2 => "Warning",
+            3 => "Fail",
+            99 => "Other",
+            other => {
+                return Err(format!("{path}: unsupported compliance status_id {other}"));
+            }
+        };
+        if status != expected {
+            return Err(format!(
+                "{path}: status caption `{status}` does not match OCSF 1.10.0 caption `{expected}` for status_id {status_id}"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -438,7 +480,7 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
         assert_eq!(check0.get("status_id"), Some(&JsonValue::Int(3)));
         assert_eq!(
             check0.get("status"),
-            Some(&JsonValue::String("fail".to_owned()))
+            Some(&JsonValue::String("Fail".to_owned()))
         );
     } else {
         return Err("expected compliance.checks[0] object".into());
@@ -671,11 +713,63 @@ fn ocsf_conformance_validator_rejects_illegal_keys_missing_required_type_mismatc
     }
     assert!(validate_ocsf_event(&bad_severity, "compliance_finding", 2003, 2).is_err());
 
-    let mut bad_status = comp_base;
+    let mut bad_status = comp_base.clone();
     if let JsonValue::Object(ref mut m) = bad_status {
         m.insert("status_id".to_owned(), JsonValue::Int(77));
     }
     assert!(validate_ocsf_event(&bad_status, "compliance_finding", 2003, 2).is_err());
 
+    // 7. Lowercase/mismatched compliance status caption must be rejected by OCSF conformance check.
+    let mut bad_caption = comp_base;
+    if let JsonValue::Object(ref mut m) = bad_caption
+        && let Some(JsonValue::Object(comp)) = m.get_mut("compliance")
+    {
+        comp.insert("status".to_owned(), JsonValue::String("pass".to_owned()));
+    }
+    assert!(validate_ocsf_event(&bad_caption, "compliance_finding", 2003, 2).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn ocsf_compliance_status_captions_conform_for_all_supported_status_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (native_status, status_id, expected_caption) in [
+        ("unknown", 0, "Unknown"),
+        ("pass", 1, "Pass"),
+        ("warning", 2, "Warning"),
+        ("fail", 3, "Fail"),
+        ("other", 99, "Other"),
+    ] {
+        let json = format!(
+            r#"{{"schema_version":"0.2","record_id":"rec-cap-{status_id}","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56Z"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"CIS-1.1.1","pack_id":"cis-linux","pack_version":"1.0.0"}},"mappings":[],"result":{{"status":"{native_status}","status_id":{status_id}}}}}"#
+        );
+        let ev = validate_evidence_schema_bytes(json.as_bytes(), sha256)?;
+        let proj = project_to_ocsf(&ev);
+        let event = proj.event.as_ref().ok_or("missing compliance event")?;
+        validate_ocsf_event(event, "compliance_finding", 2003, 2)?;
+        if let JsonValue::Object(ev_map) = event
+            && let Some(JsonValue::Object(comp)) = ev_map.get("compliance")
+        {
+            assert_eq!(
+                comp.get("status"),
+                Some(&JsonValue::String(expected_caption.to_owned()))
+            );
+            assert_eq!(comp.get("status_id"), Some(&JsonValue::Int(status_id)));
+            if let Some(JsonValue::Array(checks)) = comp.get("checks")
+                && let Some(JsonValue::Object(chk0)) = checks.first()
+            {
+                assert_eq!(
+                    chk0.get("status"),
+                    Some(&JsonValue::String(expected_caption.to_owned()))
+                );
+                assert_eq!(chk0.get("status_id"), Some(&JsonValue::Int(status_id)));
+            } else {
+                return Err("expected compliance.checks[0]".into());
+            }
+        } else {
+            return Err("expected compliance object".into());
+        }
+    }
     Ok(())
 }
