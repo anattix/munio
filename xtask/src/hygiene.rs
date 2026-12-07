@@ -4504,6 +4504,7 @@ ratio_denominator = 50
             "lot alpha and lot 1alpha",
             "ratio 50/500 and a45/50 and 3/4",
             "45out of 50 and 45 out of50",
+            "score 45of 50 and score 45 of50 and score 45 out of50",
         ] {
             assert_eq!(
                 validate_public_neutrality_with_policy(benign, &policy),
@@ -8108,5 +8109,32 @@ diff --git a/README.md b/README.md
                 "expected glue ownership violation for: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn standards_citation_context_requires_numeric_standard_identifiers() {
+        let alg_tok = ["st", "ep"].concat();
+        let valid_nist_sp = [
+            ("nist", 0, 4),
+            ("sp", 5, 7),
+            ("800", 8, 11),
+            ("185", 12, 15),
+            (alg_tok.as_str(), 16, 20),
+        ];
+        assert!(is_standards_citation_context(&valid_nist_sp, 4));
+
+        let non_numeric_nist_sp = [
+            ("nist", 0, 4),
+            ("sp", 5, 7),
+            ("draft", 8, 13),
+            (alg_tok.as_str(), 14, 18),
+        ];
+        assert!(!is_standards_citation_context(&non_numeric_nist_sp, 3));
+
+        let valid_fips = [("fips", 0, 4), ("204", 5, 8), (alg_tok.as_str(), 9, 13)];
+        assert!(is_standards_citation_context(&valid_fips, 2));
+
+        let non_numeric_fips = [("fips", 0, 4), ("draft", 5, 10), (alg_tok.as_str(), 11, 15)];
+        assert!(!is_standards_citation_context(&non_numeric_fips, 2));
     }
 }

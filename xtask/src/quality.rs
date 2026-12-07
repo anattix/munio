@@ -1,5 +1,6 @@
 //! Thin process-spawning quality gate runner (`ADR-0006`: glue only, no decision logic).
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -346,15 +347,19 @@ fn run_step_with_timeout(
     }
 }
 
+fn resolve_temp_base_dir(override_dir: Option<OsString>) -> PathBuf {
+    override_dir
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base = std::env::var_os("MUNIO_TEST_TMPDIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = resolve_temp_base_dir(std::env::var_os("MUNIO_TEST_TMPDIR"));
 
     for attempt in 0u32..64 {
         let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
@@ -679,9 +684,35 @@ mod tests {
         let root = Path::new(".");
         let status_file = Path::new("exit-status");
         let res = build_bounded_command(root, "true", &[], Some(1024 * 1024), status_file);
+        let zero_res = build_bounded_command(root, "true", &[], Some(0), status_file);
         #[cfg(target_os = "linux")]
         {
             assert!(res.is_ok(), "Linux must wrap memory limit via ulimit -v");
+            if let Ok(cmd) = res {
+                let rendered = cmd
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                assert!(
+                    rendered.iter().any(|arg| arg.contains("ulimit -v")),
+                    "expected ulimit -v wrapper for non-zero limit: {rendered:?}"
+                );
+                assert!(
+                    rendered.iter().any(|arg| arg == "1024"),
+                    "expected 1024 KiB limit argument: {rendered:?}"
+                );
+            }
+            assert!(zero_res.is_ok(), "zero memory limit means unlimited");
+            if let Ok(cmd) = zero_res {
+                let rendered = cmd
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                assert!(
+                    rendered.iter().all(|arg| !arg.contains("ulimit -v")),
+                    "zero memory limit must not wrap ulimit -v: {rendered:?}"
+                );
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -692,7 +723,40 @@ mod tests {
             if let Err(err) = res {
                 assert!(err.starts_with("blocked:"), "unexpected error: {err}");
             }
+            assert!(
+                zero_res.is_ok(),
+                "non-Linux must accept zero memory limit as unlimited"
+            );
         }
+    }
+
+    #[test]
+    fn resolve_temp_base_dir_and_completed_exit_code_handle_edge_cases() -> Result<(), String> {
+        let default_dir = std::env::temp_dir();
+        assert_eq!(resolve_temp_base_dir(None), default_dir);
+        assert_eq!(resolve_temp_base_dir(Some(OsString::new())), default_dir);
+        assert_eq!(
+            resolve_temp_base_dir(Some(OsString::from("munio-custom-tmp"))),
+            PathBuf::from("munio-custom-tmp")
+        );
+
+        let dir = create_exclusive_temp_dir("munio-xtask-status-test")?;
+        let _guard = TempDirCleanup(dir.clone());
+        let missing = dir.join("missing");
+        assert_eq!(read_completed_exit_code(&missing), Ok(None));
+
+        let partial = dir.join("partial");
+        fs::write(&partial, "0").map_err(|e| format!("write partial: {e}"))?;
+        assert_eq!(read_completed_exit_code(&partial), Ok(None));
+
+        let malformed = dir.join("malformed");
+        fs::write(&malformed, "not-an-int\n").map_err(|e| format!("write malformed: {e}"))?;
+        assert!(read_completed_exit_code(&malformed).is_err());
+
+        let ok_file = dir.join("ok");
+        fs::write(&ok_file, "42\n").map_err(|e| format!("write ok: {e}"))?;
+        assert_eq!(read_completed_exit_code(&ok_file), Ok(Some(42)));
+        Ok(())
     }
 
     #[cfg(unix)]

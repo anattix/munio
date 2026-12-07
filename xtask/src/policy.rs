@@ -2698,8 +2698,12 @@ jobs:
             Ok(vec!["echo a".to_owned(), "echo b".to_owned()])
         );
         assert_eq!(parse_shell_statements("echo ok \\"), Err(()));
+        assert_eq!(parse_shell_statements("! echo ok"), Err(()));
+        assert_eq!(parse_shell_statements("echo ok; true"), Err(()));
         assert_eq!(parse_shell_statements("echo ok; :"), Err(()));
         assert_eq!(parse_shell_statements("echo ok; exit 0"), Err(()));
+        assert_eq!(parse_shell_statements("set +e; echo ok"), Err(()));
+        assert_eq!(parse_shell_statements("set +o pipefail; echo ok"), Err(()));
         assert_eq!(
             parse_yaml_kv_strict(": missing-key"),
             Err("malformed-workflow-yaml".to_owned())
