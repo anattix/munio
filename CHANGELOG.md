@@ -20,9 +20,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   (`munio-kernel::protection`), and anchor-first floor commit, reconciliation, and epoch-fenced
   restore admission (`munio-kernel::trust`) backed by bounded Kani proofs.
 - Evidence contract crate (`munio-evidence`) implementing the five-profile `0.2` schema validator,
-  cryptographic signature verification hook (`verify_evidence_authenticated`), lossless legacy `0.1`
-  read-only adapter with domain-separated canonical record IDs, and pinned OCSF `1.10.0` event
-  projections validated against the vendored Apache-2.0 OCSF `1.10.0` schema subset.
+  closed-schema signature validation with inline `sha256:` digest consistency enforcement,
+  cryptographic signature verification hook (`verify_evidence_authenticated`) separating
+  authenticated content from unbound outer signature envelope metadata, lossless legacy `0.1`
+  read-only adapter with domain-separated unsigned-content canonical record IDs (`legacy-sha256:`)
+  and separate raw-byte digests (`raw_sha256`), and pinned OCSF `1.10.0` event projections
+  validated against the vendored Apache-2.0 OCSF `1.10.0` schema subset.
 - Support-profile register and total capability resolver (`munio-support-profiles`) covering all
   257 catalog capabilities, 13 named support profiles, fail-closed MDM prerequisite evaluation, and
   `munio self evidence verify` / `munio self capability resolve` CLI commands.

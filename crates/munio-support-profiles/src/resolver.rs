@@ -752,4 +752,57 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn documented_profile_mode_boundaries_match_register_and_decisions() -> Result<(), TargetError>
+    {
+        let ctx = IntegrationContext {
+            mdm: MdmPrerequisiteState::Available,
+        };
+        // SP-LNX-IMG is agent + remote-target only (not a self-mode host).
+        assert_eq!(
+            resolve_capability("DLV-005", OperatingMode::SelfMode, "SP-LNX-IMG", ctx)?,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-SP-NO-SELF-HOST"),
+            }
+        );
+        assert_eq!(
+            resolve_capability("DLV-005", OperatingMode::Remote, "SP-LNX-IMG", ctx)?,
+            ResolutionOutcome::Partial {
+                limit_id: "LIM-R-I-AUTHORITY",
+            }
+        );
+
+        // SP-MAC-X64 is agent-only (not a self-mode host and not an agentless remote target).
+        assert_eq!(
+            resolve_capability("DLV-005", OperatingMode::SelfMode, "SP-MAC-X64", ctx)?,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-SP-MAC-X64-UNCLAIMED"),
+            }
+        );
+        assert_eq!(
+            resolve_capability("DLV-005", OperatingMode::Remote, "SP-MAC-X64", ctx)?,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-SP-MAC-X64-UNCLAIMED"),
+            }
+        );
+        assert_eq!(
+            resolve_capability("DLV-005", OperatingMode::Server, "SP-MAC-X64", ctx)?,
+            ResolutionOutcome::Partial {
+                limit_id: "LIM-SP-MAC-X64-UNCLAIMED",
+            }
+        );
+
+        // SP-K8S discovers on both x86_64 and aarch64.
+        for arch in ["x86_64", "aarch64"] {
+            let discovered = discover_profile(&TargetDescriptor {
+                os_family: "kubernetes".to_string(),
+                release: "k8s-1.32".to_string(),
+                edition: "cluster-api".to_string(),
+                arch: arch.to_string(),
+            })?;
+            assert_eq!(discovered, SupportProfileId::SpK8s);
+        }
+        Ok(())
+    }
 }

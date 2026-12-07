@@ -17,6 +17,12 @@ use crate::ocsf::eligible_ocsf_class_uid;
 use crate::{EVIDENCE_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION};
 
 /// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
+///
+/// The derived `legacy-sha256:<hex>` logical identifier hashes `LEGACY_RECORD_ID_DOMAIN`
+/// concatenated with the canonical MCJ-1 JSON of the legacy 0.1 signed content (with the
+/// unsigned `"signature"` object removed), so admitted representations of the same signed
+/// legacy content share a stable logical ID while raw input bytes remain tracked separately
+/// via `raw_sha256` / `legacy_source.original_sha256`.
 pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio.evidence.legacy01.record_id.v1\0";
 
 /// Domain-separation prefix for outer cryptographic signing payloads of Evidence 0.2 records.
@@ -62,6 +68,9 @@ const RESERVED_LEGACY_SOURCE_MEMBERS: [&str; 5] = [
     "original_observation",
     "collection_metadata",
 ];
+
+/// Closed allowlist of permitted member names in `signature` and `legacy_source.original_signature`.
+const ALLOWED_SIGNATURE_KEYS: [&str; 4] = ["signer", "algorithm", "digest", "value"];
 
 /// Evidence 0.2 five-profile discriminator union.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -493,14 +502,30 @@ impl SchemaValidatedEvidence {
 /// All fields are private so safe downstream code cannot forge an authenticated wrapper or
 /// mutate the authenticated payload in place.
 ///
+/// # Trust-boundary separation
+///
+/// [`Self::authenticated_record`] (and [`Self::evidence`]`().record()`) exposes **only** the
+/// cryptographically bound record view:
+/// - For `0.2` records, top-level `"signature"` is narrowed to `{"algorithm", "signer"}`
+///   matching [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`]; unbound `signature.digest` and
+///   `signature.value` are stripped from the record view.
+/// - For legacy `0.1` records, top-level `"signature"` is removed entirely matching the
+///   legacy `0.1` signing payload.
+///
+/// Envelope-level signature metadata (`signer`, `algorithm`, `digest`, optional inline `value`)
+/// is exposed separately via [`Self::outer_signature`].
+///
 /// External construction is rejected at compile time:
 ///
 /// ```compile_fail
-/// use munio_evidence::verifier::{AuthenticatedEvidence, SchemaValidatedEvidence};
+/// use munio_evidence::verifier::{
+///     AuthenticatedEvidence, SchemaValidatedEvidence, SignatureEnvelope,
+/// };
 ///
-/// fn forge(ev: SchemaValidatedEvidence) -> AuthenticatedEvidence {
+/// fn forge(ev: SchemaValidatedEvidence, sig: SignatureEnvelope) -> AuthenticatedEvidence {
 ///     AuthenticatedEvidence {
 ///         evidence: ev,
+///         outer_signature: sig,
 ///         original_signature_status: None,
 ///     }
 /// }
@@ -517,17 +542,42 @@ impl SchemaValidatedEvidence {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedEvidence {
-    /// Underlying schema-validated evidence with `signature_verification == Authenticated`.
+    /// Underlying schema-validated evidence with `signature_verification == Authenticated` and
+    /// unbound outer signature envelope fields stripped from `record`.
     evidence: SchemaValidatedEvidence,
+    /// Separated outer signature envelope (contains unbound `digest`/`value` metadata; for
+    /// legacy `0.1` records, the entire signature object is outside the signed payload).
+    outer_signature: SignatureEnvelope,
     /// Verified status of an embedded legacy original signature when `legacy_source` is present.
     original_signature_status: Option<OriginalSignatureCheck>,
 }
 
 impl AuthenticatedEvidence {
     /// Immutable view of the authenticated [`SchemaValidatedEvidence`] record.
+    ///
+    /// Its [`SchemaValidatedEvidence::record`] contains only cryptographically bound content
+    /// (unbound outer signature envelope fields are stripped and exposed separately via
+    /// [`Self::outer_signature`]).
     #[must_use]
     pub const fn evidence(&self) -> &SchemaValidatedEvidence {
         &self.evidence
+    }
+
+    /// Immutable view of the cryptographically bound JSON record with unbound outer signature
+    /// envelope metadata removed.
+    #[must_use]
+    pub const fn authenticated_record(&self) -> &JsonValue {
+        self.evidence.record()
+    }
+
+    /// Outer signature envelope separated from [`Self::authenticated_record`].
+    ///
+    /// For `0.2` records, `signer` and `algorithm` are bound under the signature while `digest`
+    /// and `value` are envelope-level metadata (validated for consistency when `value` is inline).
+    /// For legacy `0.1` records, all envelope fields sit outside the legacy signing payload.
+    #[must_use]
+    pub const fn outer_signature(&self) -> &SignatureEnvelope {
+        &self.outer_signature
     }
 
     /// Verified status of an embedded legacy original signature when `legacy_source` is present.
@@ -787,10 +837,13 @@ pub const fn status_from_status_id(status_id: i64) -> Option<&'static str> {
 /// to a non-negative Unix instant (`>= 1970-01-01T00:00:00Z`), calendar years `1970..=9999`, up
 /// to 9 fractional second digits (truncated to milliseconds), and leap-second `60` excluded.
 ///
-/// Deterministic legacy record identifiers (`legacy-sha256:<hex>`) hash MCJ-1 canonical JSON
-/// bytes without semantic timestamp normalization, so distinct valid textual encodings of the
-/// same instant (such as different numeric offsets or fractional-second precision) retain
-/// distinct legacy identifiers.
+/// Deterministic legacy record identifiers (`legacy-sha256:<hex>`) hash
+/// [`LEGACY_RECORD_ID_DOMAIN`] concatenated with the MCJ-1 canonical JSON of the unsigned legacy
+/// content (`"signature"` removed), without semantic timestamp normalization: admitted
+/// representations of the same signed legacy content share a stable logical identifier regardless
+/// of signature metadata representation, while distinct valid textual encodings of the same
+/// instant (such as different numeric offsets or fractional-second precision) retain distinct
+/// legacy identifiers and raw input bytes remain tracked separately via `raw_sha256`.
 ///
 /// # Errors
 ///
@@ -856,10 +909,12 @@ pub fn verify_evidence_authenticated(
     let outer_sig = extract_signature_envelope(
         obj,
         "signature",
+        "signature",
         "signature.signer",
         "signature.algorithm",
         "signature.digest",
         "signature.value",
+        &sha256,
     )?;
     let outer_payload = match validated.branch {
         DispatchBranch::Current02 => canonical_v02_outer_signing_payload(obj, &outer_sig)?,
@@ -907,10 +962,12 @@ pub fn verify_evidence_authenticated(
                 let orig_sig = extract_signature_envelope(
                     legacy,
                     "original_signature",
+                    "legacy_source.original_signature",
                     "legacy_source.original_signature.signer",
                     "legacy_source.original_signature.algorithm",
                     "legacy_source.original_signature.digest",
                     "legacy_source.original_signature.value",
+                    &sha256,
                 )?;
                 let orig_payload = canonical_legacy_signing_payload(orig_obj)?;
                 verifier
@@ -931,10 +988,32 @@ pub fn verify_evidence_authenticated(
         }
     }
 
+    // Separate unbound outer signature envelope metadata from authenticated record content.
+    if let JsonValue::Object(ref mut auth_obj) = validated.record {
+        match validated.branch {
+            DispatchBranch::Current02 => {
+                let mut bound_sig = BTreeMap::new();
+                bound_sig.insert(
+                    "algorithm".to_string(),
+                    JsonValue::String(outer_sig.algorithm.clone()),
+                );
+                bound_sig.insert(
+                    "signer".to_string(),
+                    JsonValue::String(outer_sig.signer.clone()),
+                );
+                auth_obj.insert("signature".to_string(), JsonValue::Object(bound_sig));
+            }
+            DispatchBranch::Legacy01 => {
+                auth_obj.remove("signature");
+            }
+        }
+    }
+
     validated.signature_verification = SignatureVerificationState::Authenticated;
     validated.original_signature_status = original_signature_status;
     Ok(AuthenticatedEvidence {
         evidence: validated,
+        outer_signature: outer_sig,
         original_signature_status,
     })
 }
@@ -1019,7 +1098,13 @@ pub fn adapt_legacy_01_to_02(
     validate_token_value(&ctx.import_digest, "signature.digest")?;
     validate_prefixed_digest(&ctx.import_digest, "signature.digest")?;
     if let Some(ref sig_val) = ctx.import_signature_value {
-        validate_signature_value(sig_val, "signature.value")?;
+        let decoded = validate_signature_value(sig_val, "signature.value")?;
+        validate_inline_signature_digest(
+            &ctx.import_digest,
+            &decoded,
+            "signature.digest",
+            &sha256,
+        )?;
     }
 
     let text = core::str::from_utf8(raw).map_err(|_| EvidenceError::InvalidUtf8)?;
@@ -1238,24 +1323,36 @@ fn canonical_v02_outer_signing_payload(
     Ok(payload)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit static diagnostic paths avoid dynamic formatting allocations"
+)]
 fn extract_signature_envelope(
     parent: &BTreeMap<String, JsonValue>,
     key: &'static str,
+    sig_path: &'static str,
     signer_path: &'static str,
     alg_path: &'static str,
     digest_path: &'static str,
     value_path: &'static str,
+    sha256: &impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<SignatureEnvelope, EvidenceError> {
     let sig = require_obj(parent, key)?;
+    validate_signature_obj(
+        sig,
+        sig_path,
+        signer_path,
+        alg_path,
+        digest_path,
+        value_path,
+        sha256,
+    )?;
     let signer = require_token(sig, signer_path, "signer")?.to_string();
     let algorithm = require_token(sig, alg_path, "algorithm")?.to_string();
     let digest = require_digest_token(sig, digest_path, "digest")?.to_string();
     let value = match sig.get("value") {
         None => None,
-        Some(JsonValue::String(raw)) => {
-            validate_signature_value(raw, value_path)?;
-            Some(raw.clone())
-        }
+        Some(JsonValue::String(raw)) => Some(raw.clone()),
         Some(_) => {
             return Err(EvidenceError::SchemaViolation {
                 field: value_path,
@@ -1337,17 +1434,36 @@ fn require_nonempty_text<'a>(
     Ok(s)
 }
 
-fn validate_signature_value(raw: &str, path: &'static str) -> Result<(), EvidenceError> {
+fn validate_signature_value(raw: &str, path: &'static str) -> Result<Vec<u8>, EvidenceError> {
     if raw.is_empty() || raw.len() > MAX_SIGNATURE_VALUE_BYTES {
         return Err(EvidenceError::SchemaViolation {
             field: path,
             detail: "signature value must be non-empty and at most 8192 Base64 bytes",
         });
     }
-    if decode_standard(raw).is_err() {
+    decode_standard(raw).map_err(|_| EvidenceError::SchemaViolation {
+        field: path,
+        detail: "signature value must be valid standard Base64",
+    })
+}
+
+fn validate_inline_signature_digest(
+    digest: &str,
+    decoded_value: &[u8],
+    digest_path: &'static str,
+    sha256: &impl Fn(&[u8]) -> Sha256Digest,
+) -> Result<(), EvidenceError> {
+    let Some(expected_hex) = digest.strip_prefix("sha256:") else {
         return Err(EvidenceError::SchemaViolation {
-            field: path,
-            detail: "signature value must be valid standard Base64",
+            field: digest_path,
+            detail: "inline signature.value requires a sha256: digest for consistency verification",
+        });
+    };
+    let actual_hex = sha256(decoded_value).to_hex();
+    if actual_hex != expected_hex {
+        return Err(EvidenceError::SchemaViolation {
+            field: digest_path,
+            detail: "inline signature.digest does not match decoded signature.value",
         });
     }
     Ok(())
@@ -1441,15 +1557,15 @@ const fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-/// Howard Hinnant's civil-to-days algorithm returning days since 1970-01-01.
-const fn days_from_unix_epoch(year: i64, month: i64, day: i64) -> i64 {
+/// Howard Hinnant's civil-to-days algorithm returning days since 1970-01-01 for `year >= 1970`.
+const fn days_from_unix_epoch(year: u32, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
+    let era = y / 400;
     let yoe = y - era * 400;
     let m = if month > 2 { month - 3 } else { month + 9 };
     let doy = (153 * m + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    (era * 146_097 + doe) as i64 - 719_468
 }
 
 /// Parse a strict RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into Unix epoch
@@ -1527,7 +1643,7 @@ fn parse_rfc3339_epoch_millis_bytes(b: &[u8]) -> Option<i64> {
         return None;
     };
 
-    let days = days_from_unix_epoch(i64::from(year), i64::from(month), i64::from(day));
+    let days = days_from_unix_epoch(year, month, day);
     let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
         - offset_secs;
     if secs < 0 {
@@ -1566,14 +1682,24 @@ fn require_array<'a>(
 
 fn validate_signature_obj(
     sig: &BTreeMap<String, JsonValue>,
+    sig_path: &'static str,
     signer_path: &'static str,
     alg_path: &'static str,
     digest_path: &'static str,
     value_path: &'static str,
+    sha256: &impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<(), EvidenceError> {
+    for key in sig.keys() {
+        if !ALLOWED_SIGNATURE_KEYS.contains(&key.as_str()) {
+            return Err(EvidenceError::SchemaViolation {
+                field: sig_path,
+                detail: "signature object contains unknown member",
+            });
+        }
+    }
     let _ = require_token(sig, signer_path, "signer")?;
     let _ = require_token(sig, alg_path, "algorithm")?;
-    let _ = require_digest_token(sig, digest_path, "digest")?;
+    let digest = require_digest_token(sig, digest_path, "digest")?;
     if let Some(val) = sig.get("value") {
         let JsonValue::String(s) = val else {
             return Err(EvidenceError::SchemaViolation {
@@ -1581,7 +1707,8 @@ fn validate_signature_obj(
                 detail: "expected standard Base64 JSON string",
             });
         };
-        validate_signature_value(s, value_path)?;
+        let decoded = validate_signature_value(s, value_path)?;
+        validate_inline_signature_digest(digest, &decoded, digest_path, sha256)?;
     }
     Ok(())
 }
@@ -1673,10 +1800,12 @@ fn verify_legacy_01(
     let sig = require_obj(obj, "signature")?;
     validate_signature_obj(
         sig,
+        "signature",
         "signature.signer",
         "signature.algorithm",
         "signature.digest",
         "signature.value",
+        sha256,
     )?;
 
     let unmapped_legacy_fields: Vec<String> = obj
@@ -1685,13 +1814,13 @@ fn verify_legacy_01(
         .cloned()
         .collect();
 
-    // Canonical domain-separated logical record_id (serialization-invariant), plus separate raw_sha256.
-    let canonical = full_value
-        .to_canonical_string()
-        .map_err(EvidenceError::InvalidJson)?;
-    let mut domain_input = Vec::with_capacity(LEGACY_RECORD_ID_DOMAIN.len() + canonical.len());
+    // Canonical domain-separated logical record_id over signed content (without "signature"),
+    // keeping raw-byte identity separate in raw_sha256.
+    let canonical_unsigned = canonical_legacy_signing_payload(obj)?;
+    let mut domain_input =
+        Vec::with_capacity(LEGACY_RECORD_ID_DOMAIN.len() + canonical_unsigned.len());
     domain_input.extend_from_slice(LEGACY_RECORD_ID_DOMAIN);
-    domain_input.extend_from_slice(canonical.as_bytes());
+    domain_input.extend_from_slice(&canonical_unsigned);
     let canonical_id_hex = sha256(&domain_input).to_hex();
     let raw_digest_hex = sha256(raw).to_hex();
     let ocsf_class_uid = eligible_ocsf_class_uid(EvidenceProfile::ComplianceAssessment, full_value);
@@ -1774,10 +1903,12 @@ fn verify_v02(
     let sig = require_obj(obj, "signature")?;
     validate_signature_obj(
         sig,
+        "signature",
         "signature.signer",
         "signature.algorithm",
         "signature.digest",
         "signature.value",
+        sha256,
     )?;
     let subject = require_obj(obj, "subject")?;
     let _ = require_token(subject, "subject.kind", "kind")?;
@@ -2026,10 +2157,12 @@ fn verify_legacy_source(
     let original_sig = require_obj(legacy, "original_signature")?;
     validate_signature_obj(
         original_sig,
+        "legacy_source.original_signature",
         "legacy_source.original_signature.signer",
         "legacy_source.original_signature.algorithm",
         "legacy_source.original_signature.digest",
         "legacy_source.original_signature.value",
+        sha256,
     )?;
 
     // EC-04: decode base64, verify SHA-256, and re-validate original bytes under exact 0.1 admission.
@@ -2142,58 +2275,129 @@ fn verify_legacy_source(
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::parse_rfc3339_epoch_millis_bytes;
+    use super::{days_from_unix_epoch, parse_rfc3339_epoch_millis_bytes};
 
-    fn write_2d(buf: &mut [u8], pos: usize, val: u8) {
-        buf[pos] = b'0' + (val / 10);
-        buf[pos + 1] = b'0' + (val % 10);
+    fn sym_digit() -> u8 {
+        let d: u8 = kani::any();
+        kani::assume(d <= 9);
+        d
     }
 
+    fn write_2d_digits(buf: &mut [u8], pos: usize, tens: u8, ones: u8) -> u8 {
+        buf[pos] = b'0' + tens;
+        buf[pos + 1] = b'0' + ones;
+        tens * 10 + ones
+    }
+
+    const fn ref_leaps_before(year: u32) -> i64 {
+        let prev = year - 1;
+        (prev / 4 - prev / 100 + prev / 400) as i64
+    }
+
+    const CUM_DAYS_BEFORE_MONTH: [i64; 12] =
+        [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
     #[kani::proof]
-    #[kani::unwind(16)]
     #[kani::solver(cadical)]
-    fn kani_rfc3339_calendar_validity_and_bounds() {
+    fn kani_days_from_unix_epoch_matches_gregorian_reference() {
+        // Base case + calendar anchor points across leap/non-leap centuries.
+        assert_eq!(days_from_unix_epoch(1970, 1, 1), 0);
+        assert_eq!(days_from_unix_epoch(2000, 2, 29), 11_016);
+        assert_eq!(days_from_unix_epoch(2100, 3, 1), 47_541);
+        assert_eq!(days_from_unix_epoch(9999, 12, 31), 2_932_896);
+
+        // Exhaustive inductive step over every valid Gregorian date in 1970-01-01..9999-12-31:
+        // by induction from f(1970-01-01) = 0 and f(next(d)) = f(d) + 1, days_from_unix_epoch
+        // uniquely equals the exact Gregorian day count since 1970-01-01 for all 2,932,897 dates.
         let year: u16 = kani::any();
         let month: u8 = kani::any();
         let day: u8 = kani::any();
-        let hour: u8 = kani::any();
-        let minute: u8 = kani::any();
-        let second: u8 = kani::any();
+
+        kani::assume((1970..=9999).contains(&year));
+        kani::assume((1..=12).contains(&month));
+        let is_leap =
+            (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+        let max_day = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31u8,
+            4 | 6 | 9 | 11 => 30u8,
+            2 => {
+                if is_leap {
+                    29u8
+                } else {
+                    28u8
+                }
+            }
+            _ => unreachable!(),
+        };
+        kani::assume(day >= 1 && day <= max_day);
+
+        let actual = days_from_unix_epoch(u32::from(year), u32::from(month), u32::from(day));
+        assert!(actual >= 0);
+
+        if year < 9999 || month < 12 || day < 31 {
+            let (ny, nm, nd) = if day < max_day {
+                (year, month, day + 1)
+            } else if month < 12 {
+                (year, month + 1, 1)
+            } else {
+                (year + 1, 1, 1)
+            };
+            assert_eq!(
+                days_from_unix_epoch(u32::from(ny), u32::from(nm), u32::from(nd)),
+                actual + 1
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(cadical)]
+    fn kani_rfc3339_calendar_validity_and_bounds() {
+        let y0 = sym_digit();
+        let y1 = sym_digit();
+        let y2 = sym_digit();
+        let y3 = sym_digit();
+        let m0 = sym_digit();
+        let m1 = sym_digit();
+        let d0 = sym_digit();
+        let d1 = sym_digit();
+        let h0 = sym_digit();
+        let h1 = sym_digit();
+        let mi0 = sym_digit();
+        let mi1 = sym_digit();
+        let s0 = sym_digit();
+        let s1 = sym_digit();
         let has_offset: bool = kani::any();
         let offset_neg: bool = kani::any();
-        let off_h: u8 = kani::any();
-        let off_m: u8 = kani::any();
+        let oh0 = sym_digit();
+        let oh1 = sym_digit();
+        let om0 = sym_digit();
+        let om1 = sym_digit();
 
-        kani::assume(year <= 9999);
-        kani::assume(month <= 99);
-        kani::assume(day <= 99);
-        kani::assume(hour <= 99);
-        kani::assume(minute <= 99);
-        kani::assume(second <= 99);
-        kani::assume(off_h <= 99);
-        kani::assume(off_m <= 99);
-
+        let year = u16::from(y0) * 1000 + u16::from(y1) * 100 + u16::from(y2) * 10 + u16::from(y3);
         let mut buf = [0u8; 25];
-        buf[0] = b'0' + ((year / 1000) as u8);
-        buf[1] = b'0' + (((year / 100) % 10) as u8);
-        buf[2] = b'0' + (((year / 10) % 10) as u8);
-        buf[3] = b'0' + ((year % 10) as u8);
+        buf[0] = b'0' + y0;
+        buf[1] = b'0' + y1;
+        buf[2] = b'0' + y2;
+        buf[3] = b'0' + y3;
         buf[4] = b'-';
-        write_2d(&mut buf, 5, month);
+        let month = write_2d_digits(&mut buf, 5, m0, m1);
         buf[7] = b'-';
-        write_2d(&mut buf, 8, day);
+        let day = write_2d_digits(&mut buf, 8, d0, d1);
         buf[10] = b'T';
-        write_2d(&mut buf, 11, hour);
+        let hour = write_2d_digits(&mut buf, 11, h0, h1);
         buf[13] = b':';
-        write_2d(&mut buf, 14, minute);
+        let minute = write_2d_digits(&mut buf, 14, mi0, mi1);
         buf[16] = b':';
-        write_2d(&mut buf, 17, second);
+        let second = write_2d_digits(&mut buf, 17, s0, s1);
 
+        let off_h = oh0 * 10 + oh1;
+        let off_m = om0 * 10 + om1;
         let len = if has_offset {
             buf[19] = if offset_neg { b'-' } else { b'+' };
-            write_2d(&mut buf, 20, off_h);
+            let _ = write_2d_digits(&mut buf, 20, oh0, oh1);
             buf[22] = b':';
-            write_2d(&mut buf, 23, off_m);
+            let _ = write_2d_digits(&mut buf, 23, om0, om1);
             25
         } else {
             buf[19] = b'Z';
@@ -2226,8 +2430,103 @@ mod kani_proofs {
         let res = parse_rfc3339_epoch_millis_bytes(&buf[..len]);
         if !calendar_valid {
             assert!(res.is_none());
-        } else if let Some(ms) = res {
-            assert!(ms >= 0);
+        } else {
+            // Composes with kani_days_from_unix_epoch_matches_gregorian_reference which proves
+            // days_from_unix_epoch == ref_gregorian_days for every valid date in 1970..=9999.
+            let ref_days = days_from_unix_epoch(u32::from(year), u32::from(month), u32::from(day));
+            let ref_off_secs = if has_offset {
+                let abs = i64::from(off_h) * 3600 + i64::from(off_m) * 60;
+                if offset_neg { -abs } else { abs }
+            } else {
+                0
+            };
+            let ref_secs = ref_days * 86_400
+                + i64::from(hour) * 3600
+                + i64::from(minute) * 60
+                + i64::from(second)
+                - ref_off_secs;
+            if ref_secs < 0 {
+                assert!(res.is_none());
+            } else {
+                assert_eq!(res, Some(ref_secs * 1000));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    #[kani::solver(cadical)]
+    fn kani_rfc3339_fractional_seconds_and_truncation() {
+        let frac_mode: u8 = kani::any();
+        let frac_digits: [u8; 10] = kani::any();
+        let has_offset: bool = kani::any();
+        let offset_neg: bool = kani::any();
+
+        // 0 = no dot, 1..=9 = valid 1..=9 fractional digits, 10 = bare dot, 11 = 10 digits (invalid).
+        kani::assume(frac_mode <= 11);
+        for d in frac_digits {
+            kani::assume(d <= 9);
+        }
+
+        let mut buf = [0u8; 36];
+        buf[..19].copy_from_slice(b"2026-07-15T12:34:56");
+        let mut pos = 19usize;
+        if frac_mode > 0 {
+            buf[pos] = b'.';
+            pos += 1;
+            let count = match frac_mode {
+                1..=9 => usize::from(frac_mode),
+                10 => 0,
+                _ => 10,
+            };
+            let mut idx = 0usize;
+            while idx < count {
+                buf[pos] = b'0' + frac_digits[idx];
+                pos += 1;
+                idx += 1;
+            }
+        }
+
+        let len = if has_offset {
+            buf[pos] = if offset_neg { b'-' } else { b'+' };
+            buf[pos + 1..pos + 6].copy_from_slice(b"02:30");
+            pos + 6
+        } else {
+            buf[pos] = b'Z';
+            pos + 1
+        };
+
+        let res = parse_rfc3339_epoch_millis_bytes(&buf[..len]);
+        if frac_mode > 9 {
+            assert!(res.is_none());
+        } else {
+            // Base instant 2026-07-15T12:34:56Z in Unix epoch seconds.
+            let base_days = (2026i64 - 1970) * 365
+                + (ref_leaps_before(2026) - ref_leaps_before(1970))
+                + CUM_DAYS_BEFORE_MONTH[6]
+                + 14;
+            let base_secs = base_days * 86_400 + 12 * 3600 + 34 * 60 + 56;
+            let off_secs = if has_offset {
+                if offset_neg { -9000 } else { 9000 }
+            } else {
+                0
+            };
+            let ref_millis = if frac_mode == 0 {
+                0
+            } else {
+                i64::from(frac_digits[0]) * 100
+                    + if frac_mode >= 2 {
+                        i64::from(frac_digits[1]) * 10
+                    } else {
+                        0
+                    }
+                    + if frac_mode >= 3 {
+                        i64::from(frac_digits[2])
+                    } else {
+                        0
+                    }
+            };
+            assert_eq!(res, Some((base_secs - off_secs) * 1000 + ref_millis));
         }
     }
 

@@ -33,10 +33,10 @@ refine into 13 named support profiles:
 | `SP-VDI-MS` | `VDI` | `x86_64` | Tier 1 with host tools | No | Yes | — |
 | `SP-LNX-PKG-X64` | `L-PKG` | `x86_64` | Tier 1 with host tools | Yes | Yes | — |
 | `SP-LNX-PKG-ARM64` | `L-PKG` | `aarch64` | Tier 1 with host tools | Yes | Yes | — |
-| `SP-LNX-IMG` | `L-IMG` | `x86_64`, `aarch64` | Tier 1 with host tools | Yes | Yes | — |
+| `SP-LNX-IMG` | `L-IMG` | `x86_64`, `aarch64` | Tier 1 with host tools | No | Yes | — |
 | `SP-MAC-ARM64` | `MAC` | `aarch64` | Tier 1 with host tools | Yes | Yes | — |
-| `SP-MAC-X64` | `MAC` | `x86_64` | Tier 2 with host tools | No | Yes | `LIM-SP-MAC-X64-UNCLAIMED` |
-| `SP-K8S` | `K8S` | — | API target | No | Yes | — |
+| `SP-MAC-X64` | `MAC` | `x86_64` | Tier 2 with host tools | No | No | `LIM-SP-MAC-X64-UNCLAIMED` |
+| `SP-K8S` | `K8S` | `x86_64`, `aarch64` | API target | No | Yes | — |
 | `SP-PRE-UEFI` | `PRE` | `x86_64` | External system | No | No | — |
 
 ### 2. Deterministic Resolver Precedence
@@ -124,9 +124,9 @@ All wire `limit_id` tokens emitted by the resolver are stable, machine-readable 
 - `0` (`Ok`): Resolution succeeded with `ResolutionOutcome::Supported` or `ResolutionOutcome::Partial`.
 - `2` (`UsageError`): Invalid CLI syntax, unknown flag, duplicate flag, missing value, unsupported
   `--mode` or `--mdm-state`, or combining `--profile` with raw target descriptors.
-- `5` (`NotFound`): Unknown capability identifier (`TargetError::UnknownCapability`) or unknown
+- `4` (`NotFound`): Unknown capability identifier (`TargetError::UnknownCapability`) or unknown
   named support profile identifier (`TargetError::UnknownProfile`).
-- `6` (`PolicyRefused`): Resolved `ResolutionOutcome::NotSupported`, unsupported target platform
+- `7` (`PolicyRefused`): Resolved `ResolutionOutcome::NotSupported`, unsupported target platform
   descriptors (`UnknownOsFamily`, `UnknownOsRelease`, `UnknownEdition`, `UnknownArchitecture`),
   or unsatisfied integration prerequisite (`MissingIntegrationPrerequisite`).
 
