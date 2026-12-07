@@ -6,18 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::cli::{
-    DEFAULT_FULL_MUTANT_SHARDS, DEFAULT_PR_MUTANT_SHARDS, validate_git_rev_arg,
-    validate_mutant_shard,
-};
+use crate::cli::{resolve_input_path, validate_mutant_shard};
 use crate::evidence::{
     mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
     verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
-    DiffDiscovery, MutationMode, build_cargo_mutants_args, decide_mutation_plan,
-    parse_nul_delimited_paths, render_mutation_plan_json, validate_git_oid_hex,
+    GitRunner, build_cargo_mutants_args, parse_and_verify_worker_plan, plan_mutations,
+    render_mutation_plan_json,
 };
 use crate::policy::run_policy_check;
 
@@ -312,121 +309,14 @@ fn run_step_capture_stdout_bytes(
     Ok(output.stdout)
 }
 
-fn git_resolve_commit_oid(repo_root: &Path, rev: &str) -> Result<String, String> {
-    let spec = format!("{rev}^{{commit}}");
-    let raw = run_step_capture_stdout(
-        repo_root,
-        "git",
-        &["rev-parse", "--verify", "--end-of-options", &spec],
-    )?;
-    Ok(validate_git_oid_hex(&raw)?.to_owned())
+struct SystemGitRunner<'a> {
+    repo_root: &'a Path,
 }
 
-fn git_resolve_merge_base(
-    repo_root: &Path,
-    base_oid: &str,
-    head_oid: &str,
-) -> Result<String, String> {
-    let raw = run_step_capture_stdout(repo_root, "git", &["merge-base", base_oid, head_oid])?;
-    Ok(validate_git_oid_hex(&raw)?.to_owned())
-}
-
-enum OwnedDiffDiscovery {
-    NotRequested,
-    DirtyWorkingTree,
-    Failed,
-    Clean {
-        merge_base: String,
-        head_oid: String,
-        changed_paths: Vec<String>,
-    },
-}
-
-impl OwnedDiffDiscovery {
-    fn as_decision_input(&self) -> DiffDiscovery<'_> {
-        match self {
-            Self::NotRequested => DiffDiscovery::NotRequested,
-            Self::DirtyWorkingTree => DiffDiscovery::DirtyWorkingTree,
-            Self::Failed => DiffDiscovery::Failed,
-            Self::Clean { changed_paths, .. } => DiffDiscovery::Clean(changed_paths),
-        }
+impl GitRunner for SystemGitRunner<'_> {
+    fn run_git(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        run_step_capture_stdout_bytes(self.repo_root, "git", args)
     }
-}
-
-fn collect_git_diff_discovery(repo_root: &Path, diff_base: Option<&str>) -> OwnedDiffDiscovery {
-    let Some(base_rev) = diff_base else {
-        return OwnedDiffDiscovery::NotRequested;
-    };
-    let Ok(status_bytes) =
-        run_step_capture_stdout_bytes(repo_root, "git", &["status", "--porcelain=v1", "-z"])
-    else {
-        return OwnedDiffDiscovery::Failed;
-    };
-    if !status_bytes.is_empty() {
-        return OwnedDiffDiscovery::DirtyWorkingTree;
-    }
-    let Ok(base_oid) = git_resolve_commit_oid(repo_root, base_rev) else {
-        return OwnedDiffDiscovery::Failed;
-    };
-    let Ok(head_oid) = git_resolve_commit_oid(repo_root, "HEAD") else {
-        return OwnedDiffDiscovery::Failed;
-    };
-    let Ok(merge_base) = git_resolve_merge_base(repo_root, &base_oid, &head_oid) else {
-        return OwnedDiffDiscovery::Failed;
-    };
-    let Ok(raw_paths) = run_step_capture_stdout_bytes(
-        repo_root,
-        "git",
-        &[
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "diff.renames=false",
-            "diff",
-            "--name-only",
-            "-z",
-            &merge_base,
-            &head_oid,
-        ],
-    ) else {
-        return OwnedDiffDiscovery::Failed;
-    };
-    let Ok(changed_paths) = parse_nul_delimited_paths(&raw_paths) else {
-        return OwnedDiffDiscovery::Failed;
-    };
-    OwnedDiffDiscovery::Clean {
-        merge_base,
-        head_oid,
-        changed_paths,
-    }
-}
-
-fn git_diff_unified_for_targets(
-    repo_root: &Path,
-    merge_base: &str,
-    head_oid: &str,
-    mutation_paths: &[String],
-) -> Result<String, String> {
-    let mut args: Vec<&str> = vec![
-        "-c",
-        "diff.noprefix=false",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "-c",
-        "diff.renames=false",
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        merge_base,
-        head_oid,
-        "--",
-    ];
-    for path in mutation_paths {
-        args.push(path.as_str());
-    }
-    run_step_capture_stdout(repo_root, "git", &args)
 }
 
 fn load_declared_mutation_targets(repo_root: &Path) -> Result<Vec<String>, String> {
@@ -443,96 +333,75 @@ fn load_declared_mutation_targets(repo_root: &Path) -> Result<Vec<String>, Strin
     Ok(mutation_paths)
 }
 
-/// Compute and print the deterministic fail-closed mutation execution plan JSON to stdout.
-pub(crate) fn run_plan_mutants(
-    repo_root: &Path,
-    diff_base: Option<&str>,
-    pr_shards: u32,
-    full_shards: u32,
-) -> Result<(), String> {
-    if let Some(base_rev) = diff_base {
-        validate_git_rev_arg(base_rev)?;
-    }
-    let mutation_paths = load_declared_mutation_targets(repo_root)?;
-    let discovery = collect_git_diff_discovery(repo_root, diff_base);
-    let plan = decide_mutation_plan(
-        discovery.as_decision_input(),
-        &mutation_paths,
-        pr_shards,
-        full_shards,
-    )?;
-    println!("{}", render_mutation_plan_json(&plan));
-    Ok(())
-}
-
-/// Run `cargo mutants` across declared targets in `ci/gates.toml`, optionally scoped to one
-/// deterministic round-robin shard (`K/N`) and an optional fail-closed diff base (`--diff-base`).
-pub(crate) fn run_verify_mutants_with_options(
+fn execute_cargo_mutants(
     repo_root: &Path,
     shard: Option<&str>,
-    diff_base: Option<&str>,
+    mutation_targets: &[String],
 ) -> Result<(), String> {
-    if let Some(s) = shard {
-        validate_mutant_shard(s)?;
-    }
-    if let Some(base_rev) = diff_base {
-        validate_git_rev_arg(base_rev)?;
-    }
-    let mutation_paths = load_declared_mutation_targets(repo_root)?;
-    let discovery = collect_git_diff_discovery(repo_root, diff_base);
-    let plan = decide_mutation_plan(
-        discovery.as_decision_input(),
-        &mutation_paths,
-        DEFAULT_PR_MUTANT_SHARDS,
-        DEFAULT_FULL_MUTANT_SHARDS,
-    )?;
     let cargo = cargo_bin();
-
     let mutants_out = create_exclusive_temp_dir("munio-xtask-mutants")?;
     let mutants_out_str = mutants_out
         .to_str()
         .ok_or_else(|| "non-utf8 mutants output directory".to_owned())?;
-
-    let mut diff_file_str: Option<String> = None;
-    if plan.mode == MutationMode::Diff
-        && let OwnedDiffDiscovery::Clean {
-            ref merge_base,
-            ref head_oid,
-            ..
-        } = discovery
-        && let Ok(unified_diff) =
-            git_diff_unified_for_targets(repo_root, merge_base, head_oid, &mutation_paths)
-    {
-        let diff_path = mutants_out.join("scope.diff");
-        if let Err(err) = fs::write(&diff_path, unified_diff) {
-            let _ = fs::remove_dir_all(&mutants_out);
-            return Err(format!(
-                "failed to write scoped mutation diff `{}`: {err}",
-                diff_path.display()
-            ));
-        }
-        let Some(path_str) = diff_path.to_str() else {
-            let _ = fs::remove_dir_all(&mutants_out);
-            return Err("non-utf8 scoped mutation diff path".to_owned());
-        };
-        diff_file_str = Some(path_str.to_owned());
-    }
-
-    let owned_args = build_cargo_mutants_args(
-        mutants_out_str,
-        shard,
-        diff_file_str.as_deref(),
-        &mutation_paths,
-    );
+    let owned_args = build_cargo_mutants_args(mutants_out_str, shard, mutation_targets);
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
     let mutants_res = run_step(repo_root, &cargo, &arg_refs);
     let _ = fs::remove_dir_all(&mutants_out);
     mutants_res
 }
 
+/// Compute and print the deterministic digest-bound mutation execution plan JSON to stdout.
+pub(crate) fn run_plan_mutants(
+    repo_root: &Path,
+    diff_base: Option<&str>,
+    pr_shards: u32,
+    full_shards: u32,
+) -> Result<(), String> {
+    let mutation_paths = load_declared_mutation_targets(repo_root)?;
+    let git = SystemGitRunner { repo_root };
+    let plan = plan_mutations(&git, diff_base, &mutation_paths, pr_shards, full_shards)?;
+    println!("{}", render_mutation_plan_json(&plan));
+    Ok(())
+}
+
+/// Verify an immutable planner-produced mutation plan file against its expected SHA-256 digest
+/// and live Git state, then execute `cargo mutants` for the requested shard.
+pub(crate) fn run_verify_mutants_from_plan(
+    repo_root: &Path,
+    plan_file: &str,
+    expected_digest: &str,
+    shard: &str,
+) -> Result<(), String> {
+    let mutation_paths = load_declared_mutation_targets(repo_root)?;
+    let plan_path = resolve_input_path(repo_root, plan_file);
+    let plan_json = fs::read_to_string(&plan_path).map_err(|e| {
+        format!(
+            "failed to read mutation plan `{}`: {e}",
+            plan_path.display()
+        )
+    })?;
+    let git = SystemGitRunner { repo_root };
+    let plan =
+        parse_and_verify_worker_plan(&git, &plan_json, expected_digest, shard, &mutation_paths)?;
+    execute_cargo_mutants(repo_root, Some(shard), &plan.targets)
+}
+
+/// Run `cargo mutants` across all declared targets in `ci/gates.toml`, optionally scoped to one
+/// deterministic round-robin shard (`K/N`).
+pub(crate) fn run_verify_mutants_direct(
+    repo_root: &Path,
+    shard: Option<&str>,
+) -> Result<(), String> {
+    if let Some(s) = shard {
+        validate_mutant_shard(s)?;
+    }
+    let mutation_paths = load_declared_mutation_targets(repo_root)?;
+    execute_cargo_mutants(repo_root, shard, &mutation_paths)
+}
+
 /// Run `cargo mutants` across all zero-surviving-mutant targets declared in `ci/gates.toml`.
 pub(crate) fn run_verify_mutants(repo_root: &Path) -> Result<(), String> {
-    run_verify_mutants_with_options(repo_root, None, None)
+    run_verify_mutants_direct(repo_root, None)
 }
 
 fn read_tightening_override(var: &str, ceiling: u64) -> Result<u64, String> {

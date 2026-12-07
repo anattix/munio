@@ -257,13 +257,19 @@ where
                     parsed.full_shards,
                 )
                 .map_err(XtaskError::new)
-            } else {
-                quality::run_verify_mutants_with_options(
+            } else if let (Some(plan_file), Some(expected_digest), Some(shard)) =
+                (parsed.plan_file, parsed.expected_plan_digest, parsed.shard)
+            {
+                quality::run_verify_mutants_from_plan(
                     &parsed.root,
-                    parsed.shard,
-                    parsed.diff_base,
+                    plan_file,
+                    expected_digest,
+                    shard,
                 )
                 .map_err(XtaskError::new)
+            } else {
+                quality::run_verify_mutants_direct(&parsed.root, parsed.shard)
+                    .map_err(XtaskError::new)
             }
         }
         "verify-kani" => {

@@ -37,12 +37,18 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   subsequent vertical slice. Added mandatory per-harness process-group isolation and Linux
   address-space memory ceiling enforcement in `xtask` so solver descendants cannot outlive timeout
   or exhaust runner memory.
-- **2026-12-07:** Added fail-closed diff-scoped pull request mutation planning in
-  `xtask/src/mutants.rs` (`xtask verify-mutants --plan` / `--diff-base`). Pull requests run
-  diff-scoped `cargo-mutants --in-diff` across bounded shards unless diff discovery fails, the
-  working tree is dirty, or shared CI/workspace/harness/support files change, in which case
-  execution fails closed to the full-workspace sweep. Pushes to `main` and nightly scheduled CI
-  runs unconditionally execute the full-workspace mutation sweep.
+- **2026-12-07:** Added fail-closed target-file pull request mutation planning and digest-bound
+  shard worker verification in `xtask/src/mutants.rs` (`xtask verify-mutants --plan` /
+  `--plan-file` / `--expected-plan-digest`). The planner produces one canonical SHA-256-digested
+  plan bound to `HEAD`: pull requests that modify only declared non-`xtask` mutation target files
+  (plus explicitly allowlisted inert prose/editor paths) run full-file `cargo-mutants -f <target>`
+  sweeps over the changed target files without `--in-diff` (so inline `#[cfg(test)]` edits still
+  verify every production mutant in the changed target file); pull requests that modify only
+  explicitly allowlisted inert paths emit an explicit `skip` plan validated by the aggregator job;
+  and any dirty working tree, Git failure, empty diff, or non-inert file change fails closed to a
+  full-workspace sweep. Shard workers verify the plan digest, schema, `HEAD`, clean tree, shard
+  membership, and `ci/gates.toml` targets without local fallback. Pushes to `main` and nightly
+  scheduled CI runs unconditionally execute the full-workspace mutation sweep.
 
 ## Alternatives Considered
 

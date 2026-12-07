@@ -16,6 +16,8 @@ pub(crate) struct VerifyMutantsArgs<'a> {
     pub(crate) shard: Option<&'a str>,
     pub(crate) diff_base: Option<&'a str>,
     pub(crate) plan: bool,
+    pub(crate) plan_file: Option<&'a str>,
+    pub(crate) expected_plan_digest: Option<&'a str>,
     pub(crate) pr_shards: u32,
     pub(crate) full_shards: u32,
 }
@@ -66,6 +68,14 @@ pub(crate) struct HygieneArgs<'a> {
     pub(crate) check_text_file: Option<&'a str>,
     pub(crate) check_text_stdin: bool,
     pub(crate) check_git_range: Option<&'a str>,
+}
+
+/// Validate a 64-character lowercase hexadecimal SHA-256 mutation plan digest.
+pub(crate) fn validate_plan_digest(raw: &str) -> Result<(), String> {
+    if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("invalid-plan-digest".to_owned());
+    }
+    Ok(())
 }
 
 /// Validate a single Git commit-ish argument passed to `--diff-base`.
@@ -185,7 +195,7 @@ pub(crate) fn parse_root_only_args(
 }
 
 /// Parse arguments for `xtask verify-mutants` (`--root`, `--shard`, `--diff-base`, `--plan`,
-/// `--pr-shards`, `--full-shards`).
+/// `--plan-file`, `--expected-plan-digest`, `--pr-shards`, `--full-shards`).
 pub(crate) fn parse_verify_mutants_args<'a>(
     args: &'a [String],
     default_root: &Path,
@@ -194,6 +204,8 @@ pub(crate) fn parse_verify_mutants_args<'a>(
     let mut shard: Option<&'a str> = None;
     let mut diff_base: Option<&'a str> = None;
     let mut plan = false;
+    let mut plan_file: Option<&'a str> = None;
+    let mut expected_plan_digest: Option<&'a str> = None;
     let mut pr_shards: Option<u32> = None;
     let mut full_shards: Option<u32> = None;
     let mut iter = args.iter();
@@ -230,6 +242,20 @@ pub(crate) fn parse_verify_mutants_args<'a>(
                 }
                 plan = true;
             }
+            "--plan-file" => {
+                if plan_file.is_some() {
+                    return Err("duplicate-plan-file-flag".to_owned());
+                }
+                plan_file = Some(next_non_flag(&mut iter, "missing-plan-file-argument")?);
+            }
+            "--expected-plan-digest" => {
+                if expected_plan_digest.is_some() {
+                    return Err("duplicate-expected-plan-digest-flag".to_owned());
+                }
+                let val = next_non_flag(&mut iter, "missing-expected-plan-digest-argument")?;
+                validate_plan_digest(val)?;
+                expected_plan_digest = Some(val);
+            }
             "--pr-shards" => {
                 if pr_shards.is_some() {
                     return Err("duplicate-pr-shards-flag".to_owned());
@@ -247,11 +273,20 @@ pub(crate) fn parse_verify_mutants_args<'a>(
             _ => return Err("unknown-flag".to_owned()),
         }
     }
-    if plan && shard.is_some() {
+    if plan_file.is_some() != expected_plan_digest.is_some() {
+        return Err("plan-file-and-digest-must-pair".to_owned());
+    }
+    if plan && (shard.is_some() || plan_file.is_some()) {
         return Err("conflicting-verify-mutants-flags".to_owned());
+    }
+    if !plan && diff_base.is_some() {
+        return Err("diff-base-requires-plan".to_owned());
     }
     if !plan && (pr_shards.is_some() || full_shards.is_some()) {
         return Err("shard-count-requires-plan".to_owned());
+    }
+    if plan_file.is_some() && shard.is_none() {
+        return Err("plan-file-requires-shard".to_owned());
     }
     let pr_shards_val = pr_shards.unwrap_or(DEFAULT_PR_MUTANT_SHARDS);
     let full_shards_val = full_shards.unwrap_or(DEFAULT_FULL_MUTANT_SHARDS);
@@ -263,6 +298,8 @@ pub(crate) fn parse_verify_mutants_args<'a>(
         shard,
         diff_base,
         plan,
+        plan_file,
+        expected_plan_digest,
         pr_shards: pr_shards_val,
         full_shards: full_shards_val,
     })
@@ -724,6 +761,25 @@ mod tests {
             Err("unknown-flag".to_owned())
         );
 
+        let valid_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(validate_plan_digest(valid_digest), Ok(()));
+        for bad_digest in [
+            "",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+            "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde/",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde:",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde`",
+        ] {
+            assert_eq!(
+                validate_plan_digest(bad_digest),
+                Err("invalid-plan-digest".to_owned()),
+                "validate_plan_digest({bad_digest:?})"
+            );
+        }
+
         assert_eq!(
             parse_verify_mutants_args(&[], def),
             Ok(VerifyMutantsArgs {
@@ -731,6 +787,8 @@ mod tests {
                 shard: None,
                 diff_base: None,
                 plan: false,
+                plan_file: None,
+                expected_plan_digest: None,
                 pr_shards: DEFAULT_PR_MUTANT_SHARDS,
                 full_shards: DEFAULT_FULL_MUTANT_SHARDS,
             })
@@ -741,17 +799,21 @@ mod tests {
                     "--root",
                     "/repo",
                     "--shard",
-                    "0/12",
-                    "--diff-base",
-                    "origin/main",
+                    "0/4",
+                    "--plan-file",
+                    "/tmp/plan.json",
+                    "--expected-plan-digest",
+                    valid_digest,
                 ]),
                 def,
             ),
             Ok(VerifyMutantsArgs {
                 root: PathBuf::from("/repo"),
-                shard: Some("0/12"),
-                diff_base: Some("origin/main"),
+                shard: Some("0/4"),
+                diff_base: None,
                 plan: false,
+                plan_file: Some("/tmp/plan.json"),
+                expected_plan_digest: Some(valid_digest),
                 pr_shards: DEFAULT_PR_MUTANT_SHARDS,
                 full_shards: DEFAULT_FULL_MUTANT_SHARDS,
             })
@@ -763,6 +825,8 @@ mod tests {
                 shard: Some("11/12"),
                 diff_base: None,
                 plan: false,
+                plan_file: None,
+                expected_plan_digest: None,
                 pr_shards: DEFAULT_PR_MUTANT_SHARDS,
                 full_shards: DEFAULT_FULL_MUTANT_SHARDS,
             })
@@ -785,6 +849,8 @@ mod tests {
                 shard: None,
                 diff_base: Some("0123456789abcdef0123456789abcdef01234567"),
                 plan: true,
+                plan_file: None,
+                expected_plan_digest: None,
                 pr_shards: 4,
                 full_shards: 64,
             })
@@ -799,6 +865,8 @@ mod tests {
                 shard: None,
                 diff_base: None,
                 plan: true,
+                plan_file: None,
+                expected_plan_digest: None,
                 pr_shards: 4,
                 full_shards: 4,
             })
@@ -854,9 +922,70 @@ mod tests {
                 "invalid-diff-base-argument",
             ),
             (vec_s(&["--plan", "--plan"]), "duplicate-plan-flag"),
+            (vec_s(&["--plan-file"]), "missing-plan-file-argument"),
+            (
+                vec_s(&["--plan-file", "--shard"]),
+                "missing-plan-file-argument",
+            ),
+            (
+                vec_s(&["--plan-file", "/a", "--plan-file", "/b"]),
+                "duplicate-plan-file-flag",
+            ),
+            (
+                vec_s(&["--expected-plan-digest"]),
+                "missing-expected-plan-digest-argument",
+            ),
+            (
+                vec_s(&["--expected-plan-digest", "--shard"]),
+                "missing-expected-plan-digest-argument",
+            ),
+            (
+                vec_s(&[
+                    "--expected-plan-digest",
+                    valid_digest,
+                    "--expected-plan-digest",
+                    valid_digest,
+                ]),
+                "duplicate-expected-plan-digest-flag",
+            ),
+            (
+                vec_s(&["--expected-plan-digest", "not-a-sha256"]),
+                "invalid-plan-digest",
+            ),
+            (
+                vec_s(&["--plan-file", "/tmp/plan.json", "--shard", "0/4"]),
+                "plan-file-and-digest-must-pair",
+            ),
+            (
+                vec_s(&["--expected-plan-digest", valid_digest, "--shard", "0/4"]),
+                "plan-file-and-digest-must-pair",
+            ),
             (
                 vec_s(&["--plan", "--shard", "0/4"]),
                 "conflicting-verify-mutants-flags",
+            ),
+            (
+                vec_s(&[
+                    "--plan",
+                    "--plan-file",
+                    "/tmp/plan.json",
+                    "--expected-plan-digest",
+                    valid_digest,
+                ]),
+                "conflicting-verify-mutants-flags",
+            ),
+            (
+                vec_s(&["--diff-base", "origin/main"]),
+                "diff-base-requires-plan",
+            ),
+            (
+                vec_s(&[
+                    "--plan-file",
+                    "/tmp/plan.json",
+                    "--expected-plan-digest",
+                    valid_digest,
+                ]),
+                "plan-file-requires-shard",
             ),
             (vec_s(&["--pr-shards"]), "missing-pr-shards-argument"),
             (
