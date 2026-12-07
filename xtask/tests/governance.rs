@@ -1603,8 +1603,8 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         cases.push((id, text, expected_exit, expected_reason));
     }
     assert!(
-        cases.len() >= 19,
-        "expected encoding, spaced-prefix, domain, ratio, and benign hygiene regression cases"
+        cases.len() >= 24,
+        "expected encoding, spaced/glued-prefix, domain, ratio, and benign hygiene regression cases"
     );
 
     let tmp = create_private_temp_dir("munio-hygiene-fixture")?;

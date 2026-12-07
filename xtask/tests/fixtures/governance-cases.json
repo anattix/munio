@@ -222,6 +222,35 @@
       "expected_reason": "forbidden-public-neutrality-marker"
     },
     {
+      "id": "glued-lettered-prefix-uppercase",
+      "text": "Verified by CHANNELA before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-titlecase",
+      "text": "Verified by ChannelB before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-lowercase",
+      "text": "Verified by channelc before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-plural-stem",
+      "text": "Verified by channelsA before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "benign-bare-plural-control",
+      "text": "Channels and channels remain buffered across CHANNELS.",
+      "expected_exit": 0
+    },
+    {
       "id": "synthetic-extra-forbidden-domain",
       "text": "https://artifact.corp.example.invalid/pkg",
       "expected_exit": 1,

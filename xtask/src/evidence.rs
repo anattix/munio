@@ -1085,7 +1085,7 @@ fn is_valid_bare_toml_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Strip a `#` comment outside double-quoted TOML strings.
+/// Strip a `#` comment outside basic (`"..."`) and literal (`'...'`) TOML strings.
 pub(crate) fn strip_toml_comment(raw_line: &str) -> &str {
     let bytes = raw_line.as_bytes();
     let mut in_double = false;
@@ -3043,6 +3043,10 @@ max_evidence_validity_hours = 24
             strip_toml_comment("k = \"a\\\\\" # trailing"),
             "k = \"a\\\\\" "
         );
+        assert_eq!(strip_toml_comment("k = 'a#b' # trailing"), "k = 'a#b' ");
+        assert_eq!(strip_toml_comment("k = 'a\\'#b' # trailing"), "k = 'a\\'");
+        assert_eq!(strip_toml_comment("k = '\"#a' # trailing"), "k = '\"#a' ");
+        assert_eq!(strip_toml_comment("k = \"'#a\" # trailing"), "k = \"'#a\" ");
     }
 
     #[test]

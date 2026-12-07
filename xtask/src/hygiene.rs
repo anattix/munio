@@ -2558,6 +2558,34 @@ fn lookup_hashed_prefix_or_plural(
     None
 }
 
+fn matches_concatenated_lettered_prefix(
+    tok: &str,
+    prefixes: &HashSet<[u8; 32]>,
+    memo: &mut HashMemo,
+) -> bool {
+    let mut chars = tok.chars();
+    let Some(last) = chars.next_back() else {
+        return false;
+    };
+    if !last.is_ascii_lowercase() {
+        return false;
+    }
+    let stem = chars.as_str();
+    if stem.is_empty() {
+        return false;
+    }
+    if last == 's' {
+        // Preserve ordinary bare plurals (`<prefix>s`); still catch plural-stem glued
+        // labels ending in `s` (`<prefix>ss` / `<prefix>ess`).
+        return ["es", "s"].into_iter().any(|suffix| {
+            stem.strip_suffix(suffix).is_some_and(|singular| {
+                !singular.is_empty() && memo.contains_hash(singular, prefixes)
+            })
+        });
+    }
+    lookup_hashed_term_or_plural(stem, prefixes, memo)
+}
+
 fn contains_hashed_lettered_prefix(
     tokens: &[(&str, usize, usize)],
     norm: &str,
@@ -2571,6 +2599,11 @@ fn contains_hashed_lettered_prefix(
         if memo.budget_exceeded {
             return false;
         }
+        // Case A: concatenated `<prefix><letter>` or `<prefix>(s|es)<letter>` within a single token.
+        if matches_concatenated_lettered_prefix(tok, prefixes, memo) {
+            return true;
+        }
+        // Case B: `<prefix>[s|es]?<sep>+<single ASCII lowercase letter>` across two adjacent tokens.
         if let Some(&(next_tok, next_start, _)) = tokens.get(idx + 1)
             && next_tok.len() == 1
             && next_tok.as_bytes()[0].is_ascii_lowercase()
@@ -3261,8 +3294,12 @@ fn verify_git_commit_rev(repo_root: &Path, rev: &str) -> Result<String, String> 
     }
 }
 
+/// Build the effective commit range `<merge_base>..<head_oid>` from `git merge-base` output.
+///
+/// Scoping inspection to the merge-base rather than `base_oid..head_oid` keeps verification
+/// anchored to commits introduced by `head_oid` even when the target branch has advanced
+/// independently, while still failing closed on unrelated or empty/reversed histories.
 fn select_effective_git_range(
-    base_oid: &str,
     head_oid: &str,
     merge_base_ok: bool,
     merge_base_stdout: &[u8],
@@ -3274,7 +3311,6 @@ fn select_effective_git_range(
     if merge_base.is_empty() || merge_base == head_oid {
         return Err("empty-git-commit-range".to_owned());
     }
-    let _ = base_oid;
     Ok(format!("{merge_base}..{head_oid}"))
 }
 
@@ -3290,7 +3326,7 @@ fn resolve_git_merge_base_range(
     cmd.args(["merge-base", "--end-of-options", base_oid, head_oid]);
     let (ok, stdout) =
         run_git_command_bounded(&mut cmd, MAX_GIT_STDERR_BYTES, MAX_GIT_STDERR_BYTES)?;
-    select_effective_git_range(base_oid, head_oid, ok, &stdout)
+    select_effective_git_range(head_oid, ok, &stdout)
 }
 
 fn handle_git_log_output(
@@ -5994,18 +6030,113 @@ ratio_denominator = 50
             );
         }
 
-        // Generic letter-suffixed prefixes and over-long numbered labels.
-        for bad_lettered in ["track a", "track-c", "track_z", "tracks b"] {
+        // Generic letter-suffixed prefixes (separated and glued) and over-long numbered labels.
+        for bad_lettered in [
+            "track a",
+            "track-c",
+            "track_z",
+            "tracks b",
+            "trackA",
+            "TrackA",
+            "TRACKA",
+            "tracka",
+            "tracksA",
+            "tracksa",
+            "tracksS",
+            "Verified in TrackB during integration.",
+            "Checked by tracksC before release.",
+        ] {
             assert_eq!(
                 validate_text_neutrality_with_policy(bad_lettered, &lb_policy),
                 Err("forbidden-public-neutrality-marker".to_owned()),
                 "expected lettered-prefix rejection for `{bad_lettered}`"
             );
         }
-        assert_eq!(
-            validate_text_neutrality_with_policy("track alpha", &lb_policy),
-            Ok(())
-        );
+        for benign_lettered in [
+            "track alpha",
+            "tracks",
+            "Tracks",
+            "TRACKS",
+            "Multiple tracks remain open.",
+            "tracked changes",
+            "track1",
+        ] {
+            assert_eq!(
+                validate_text_neutrality_with_policy(benign_lettered, &lb_policy),
+                Ok(()),
+                "expected benign lettered control `{benign_lettered}` to pass"
+            );
+        }
+        // Direct boundary checks for `matches_concatenated_lettered_prefix` (zero hash work on
+        // empty/single-char/non-lowercase/empty-singular inputs, plus `-es` plural-stem handling).
+        let mut concat_prefixes = HashSet::new();
+        if let Some(h) = hex_to_sha256_bytes(&sha256_hex(b"track")) {
+            concat_prefixes.insert(h);
+        }
+        if let Some(h) = hex_to_sha256_bytes(&sha256_hex(b"batch")) {
+            concat_prefixes.insert(h);
+        }
+        let mut empty_memo = HashMemo::new();
+        for no_hash_tok in ["", "a", "s", "track1", "ss"] {
+            assert!(
+                !matches_concatenated_lettered_prefix(
+                    no_hash_tok,
+                    &concat_prefixes,
+                    &mut empty_memo
+                ),
+                "expected no match for `{no_hash_tok}`"
+            );
+            assert_eq!(
+                empty_memo.hash_ops, 0,
+                "expected zero hash work for `{no_hash_tok}`"
+            );
+        }
+        // Even if the empty digest were present in the prefix set, single-char and empty-singular
+        // tokens (`a`, `ss`, `ess`) must never match.
+        let mut empty_digest_set = HashSet::new();
+        if let Some(h) = hex_to_sha256_bytes(&sha256_hex(b"")) {
+            empty_digest_set.insert(h);
+        }
+        for empty_singular_tok in ["", "a", "ss", "ess"] {
+            assert!(
+                !matches_concatenated_lettered_prefix(
+                    empty_singular_tok,
+                    &empty_digest_set,
+                    &mut empty_memo
+                ),
+                "expected empty-stem guard to reject `{empty_singular_tok}`"
+            );
+        }
+        assert!(!matches_concatenated_lettered_prefix(
+            "tracks",
+            &concat_prefixes,
+            &mut empty_memo
+        ));
+        assert!(!matches_concatenated_lettered_prefix(
+            "batches",
+            &concat_prefixes,
+            &mut empty_memo
+        ));
+        assert!(matches_concatenated_lettered_prefix(
+            "tracka",
+            &concat_prefixes,
+            &mut empty_memo
+        ));
+        assert!(matches_concatenated_lettered_prefix(
+            "trackss",
+            &concat_prefixes,
+            &mut empty_memo
+        ));
+        assert!(matches_concatenated_lettered_prefix(
+            "batchesa",
+            &concat_prefixes,
+            &mut empty_memo
+        ));
+        assert!(matches_concatenated_lettered_prefix(
+            "batchess",
+            &concat_prefixes,
+            &mut empty_memo
+        ));
         for overlong_num in ["batch 12345", "batch 1234567", "lot 1234567"] {
             assert_eq!(
                 validate_text_neutrality_with_policy(overlong_num, &lb_policy),
@@ -6591,7 +6722,6 @@ ratio_denominator = 50
         // `merge_base..head`, rejects unrelated histories and reversed/empty ranges.
         assert_eq!(
             select_effective_git_range(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 true,
                 b"1111111111111111111111111111111111111111\n",
@@ -6602,17 +6732,11 @@ ratio_denominator = 50
             )
         );
         assert_eq!(
-            select_effective_git_range(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                false,
-                b"",
-            ),
+            select_effective_git_range("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", false, b"",),
             Err("unrelated-git-commit-range".to_owned())
         );
         assert_eq!(
             select_effective_git_range(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 true,
                 b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
@@ -6620,12 +6744,7 @@ ratio_denominator = 50
             Err("empty-git-commit-range".to_owned())
         );
         assert_eq!(
-            select_effective_git_range(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                true,
-                b"   \n",
-            ),
+            select_effective_git_range("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", true, b"   \n",),
             Err("empty-git-commit-range".to_owned())
         );
 
