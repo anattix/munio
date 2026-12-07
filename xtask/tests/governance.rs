@@ -107,19 +107,24 @@ fn parse_json_string_field(obj: &str, key: &str) -> Option<String> {
     let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
     let after_open = after_colon.strip_prefix('"')?;
     let mut out = String::new();
-    let mut escaped = false;
-    for ch in after_open.chars() {
-        if escaped {
-            match ch {
+    let mut chars = after_open.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
                 other => out.push(other),
             }
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
         } else if ch == '"' {
             return Some(out);
         } else {

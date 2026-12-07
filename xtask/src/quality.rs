@@ -174,17 +174,131 @@ impl Drop for TempDirCleanup {
 }
 
 #[cfg(any(unix, test))]
+const MAX_STATUS_FILE_BYTES: usize = 64;
+
+/// Target-specific POSIX `O_NONBLOCK | O_NOFOLLOW` flags used to open the supervisor exit-status
+/// file without blocking on FIFOs/special devices or following symlinks.
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )
+))]
+const UNIX_STATUS_OPEN_FLAGS: i32 = 0x0104; // O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100)
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips64")
+))]
+const UNIX_STATUS_OPEN_FLAGS: i32 = 0x2_0080; // O_NONBLOCK (0x0080) | O_NOFOLLOW (0o400000)
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const UNIX_STATUS_OPEN_FLAGS: i32 = 0x2_4000; // O_NONBLOCK (0x4000) | O_NOFOLLOW (0o400000)
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )
+))]
+const UNIX_STATUS_OPEN_FLAGS: i32 = 0o104_000; // O_NONBLOCK (0o004000) | O_NOFOLLOW (0o100000)
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    ))
+))]
+const UNIX_STATUS_OPEN_FLAGS: i32 = 0o404_000; // O_NONBLOCK (0o004000) | O_NOFOLLOW (0o400000)
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+    ))
+))]
+compile_error!("unsupported Unix target for O_NONBLOCK | O_NOFOLLOW constants");
+
+#[cfg(any(unix, test))]
 fn read_completed_exit_code(status_file: &Path) -> Result<Option<i32>, String> {
-    let raw = match fs::read_to_string(status_file) {
-        Ok(content) => content,
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    open_opts.custom_flags(UNIX_STATUS_OPEN_FLAGS);
+
+    let file = match open_opts.open(status_file) {
+        Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(format!(
-                "failed to read supervisor exit status `{}`: {err}",
+                "failed to open supervisor exit status `{}`: {err}",
                 status_file.display()
             ));
         }
     };
+
+    let metadata = file.metadata().map_err(|err| {
+        format!(
+            "failed to inspect supervisor exit status `{}`: {err}",
+            status_file.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "supervisor exit status `{}` is not a regular file",
+            status_file.display()
+        ));
+    }
+
+    let mut buf = Vec::with_capacity(MAX_STATUS_FILE_BYTES + 1);
+    let read_limit = (MAX_STATUS_FILE_BYTES + 1) as u64;
+    file.take(read_limit).read_to_end(&mut buf).map_err(|err| {
+        format!(
+            "failed to read supervisor exit status `{}`: {err}",
+            status_file.display()
+        )
+    })?;
+    if buf.len() > MAX_STATUS_FILE_BYTES {
+        return Err(format!(
+            "supervisor exit status `{}` exceeds {MAX_STATUS_FILE_BYTES}-byte limit",
+            status_file.display()
+        ));
+    }
+    let raw = String::from_utf8(buf).map_err(|err| {
+        format!(
+            "non-utf8 supervisor exit status `{}`: {err}",
+            status_file.display()
+        )
+    })?;
     if !raw.ends_with('\n') {
         return Ok(None);
     }
@@ -1283,6 +1397,82 @@ mod tests {
         let ok_file = dir.join("ok");
         fs::write(&ok_file, "42\n").map_err(|e| format!("write ok: {e}"))?;
         assert_eq!(read_completed_exit_code(&ok_file), Ok(Some(42)));
+
+        let exact_limit = dir.join("exact-limit");
+        let mut padded_64 = " ".repeat(MAX_STATUS_FILE_BYTES - 2);
+        padded_64.push_str("0\n");
+        assert_eq!(padded_64.len(), MAX_STATUS_FILE_BYTES);
+        fs::write(&exact_limit, &padded_64).map_err(|e| format!("write exact-limit: {e}"))?;
+        assert_eq!(read_completed_exit_code(&exact_limit), Ok(Some(0)));
+
+        let over_limit = dir.join("over-limit");
+        fs::write(&over_limit, " ".repeat(MAX_STATUS_FILE_BYTES + 1))
+            .map_err(|e| format!("write over-limit: {e}"))?;
+        let over_res = read_completed_exit_code(&over_limit);
+        assert!(
+            matches!(over_res, Err(ref msg) if msg.contains("exceeds")),
+            "expected size-limit error, got {over_res:?}"
+        );
+
+        let non_utf8 = dir.join("non-utf8");
+        fs::write(&non_utf8, [0xFF_u8, b'\n']).map_err(|e| format!("write non-utf8: {e}"))?;
+        let utf8_res = read_completed_exit_code(&non_utf8);
+        assert!(
+            matches!(utf8_res, Err(ref msg) if msg.contains("non-utf8")),
+            "expected non-utf8 error, got {utf8_res:?}"
+        );
+
+        let subdir = dir.join("subdir");
+        fs::create_dir(&subdir).map_err(|e| format!("create subdir: {e}"))?;
+        assert!(
+            read_completed_exit_code(&subdir).is_err(),
+            "directory status path must fail closed"
+        );
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("status.fifo");
+            let mkfifo_status = Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map_err(|e| format!("spawn mkfifo: {e}"))?;
+            assert!(mkfifo_status.success(), "mkfifo failed: {mkfifo_status}");
+            let fifo_start = Instant::now();
+            let fifo_res = read_completed_exit_code(&fifo);
+            assert!(
+                fifo_start.elapsed() < Duration::from_secs(1),
+                "FIFO status-file open must be nonblocking"
+            );
+            assert!(
+                matches!(fifo_res, Err(ref msg) if msg.contains("not a regular file")),
+                "FIFO status path must fail closed, got {fifo_res:?}"
+            );
+
+            let symlink_dev_zero = dir.join("status-dev-zero.link");
+            std::os::unix::fs::symlink("/dev/zero", &symlink_dev_zero)
+                .map_err(|e| format!("symlink /dev/zero: {e}"))?;
+            let link_start = Instant::now();
+            let link_res = read_completed_exit_code(&symlink_dev_zero);
+            assert!(
+                link_start.elapsed() < Duration::from_secs(1),
+                "symlink status-file open must not follow /dev/zero"
+            );
+            assert!(
+                matches!(link_res, Err(ref msg) if msg.contains("failed to open")),
+                "symlink status path must fail closed via O_NOFOLLOW, got {link_res:?}"
+            );
+
+            let symlink_regular = dir.join("status-regular.link");
+            std::os::unix::fs::symlink(&ok_file, &symlink_regular)
+                .map_err(|e| format!("symlink regular: {e}"))?;
+            assert!(
+                matches!(
+                    read_completed_exit_code(&symlink_regular),
+                    Err(ref msg) if msg.contains("failed to open")
+                ),
+                "symlink to regular file must also fail closed via O_NOFOLLOW"
+            );
+        }
         Ok(())
     }
 
@@ -1452,6 +1642,118 @@ mod tests {
             .map_err(|e| format!("parse spoof hang descendant pid: {e}"))?;
         wait_for_process_terminated(spoof_hang_pid, Duration::from_secs(2))?;
 
+        // Case 4: workload replaces the status path with a FIFO (no writer open), spawns a
+        // descendant, and hangs. Parent must fail closed without blocking and complete within the
+        // configured timeout plus teardown grace while terminating the descendant.
+        let fifo_pid_file = spoof_base.join("fifo-descendant.pid");
+        let fifo_pid_str = fifo_pid_file
+            .to_str()
+            .ok_or_else(|| "non-utf8 fifo pid file".to_owned())?;
+        let fifo_script = concat!(
+            "sleep 30 & printf '%s' \"$!\" > \"$2\"; ",
+            "for d in \"$1\"/munio-xtask-pgroup-*; do ",
+            "if [ -d \"$d\" ]; then rm -f \"$d/exit-status\" && mkfifo \"$d/exit-status\"; fi; ",
+            "done; ",
+            "sleep 30",
+        );
+        let fifo_timeout_secs = 2_u64;
+        let teardown_grace = Duration::from_secs(2);
+        let fifo_start = Instant::now();
+        let fifo_step = run_step_with_timeout_options(
+            root,
+            "/bin/sh",
+            &["-c", fifo_script, "_", spoof_base_str, fifo_pid_str],
+            fifo_timeout_secs,
+            None,
+            Some(spoof_base.as_os_str().to_os_string()),
+            None,
+            None,
+        );
+        let fifo_elapsed = fifo_start.elapsed();
+        assert!(
+            fifo_elapsed <= Duration::from_secs(fifo_timeout_secs) + teardown_grace,
+            "FIFO status file must complete within timeout + teardown grace, took {fifo_elapsed:?}"
+        );
+        assert!(
+            matches!(fifo_step, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("not a regular file")),
+            "FIFO status file must fail closed, got {fifo_step:?}"
+        );
+        let fifo_descendant_pid: u32 = fs::read_to_string(&fifo_pid_file)
+            .map_err(|e| format!("read fifo descendant pid: {e}"))?
+            .trim()
+            .parse()
+            .map_err(|e| format!("parse fifo descendant pid: {e}"))?;
+        wait_for_process_terminated(fifo_descendant_pid, Duration::from_secs(2))?;
+
+        // Case 5: workload replaces the status path with a symlink to `/dev/zero`, spawns a
+        // descendant, and hangs. Parent must reject the symlink via `O_NOFOLLOW` within the
+        // configured timeout plus teardown grace without unbounded reads.
+        let link_pid_file = spoof_base.join("symlink-descendant.pid");
+        let link_pid_str = link_pid_file
+            .to_str()
+            .ok_or_else(|| "non-utf8 symlink pid file".to_owned())?;
+        let link_script = concat!(
+            "sleep 30 & printf '%s' \"$!\" > \"$2\"; ",
+            "for d in \"$1\"/munio-xtask-pgroup-*; do ",
+            "if [ -d \"$d\" ]; then ln -sf /dev/zero \"$d/exit-status\"; fi; ",
+            "done; ",
+            "sleep 30",
+        );
+        let link_start = Instant::now();
+        let link_step = run_step_with_timeout_options(
+            root,
+            "/bin/sh",
+            &["-c", link_script, "_", spoof_base_str, link_pid_str],
+            fifo_timeout_secs,
+            None,
+            Some(spoof_base.as_os_str().to_os_string()),
+            None,
+            None,
+        );
+        let link_elapsed = link_start.elapsed();
+        assert!(
+            link_elapsed <= Duration::from_secs(fifo_timeout_secs) + teardown_grace,
+            "special-file symlink status path must complete within timeout + teardown grace, took {link_elapsed:?}"
+        );
+        assert!(
+            matches!(link_step, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("failed to open")),
+            "special-file symlink status path must fail closed, got {link_step:?}"
+        );
+        let link_descendant_pid: u32 = fs::read_to_string(&link_pid_file)
+            .map_err(|e| format!("read symlink descendant pid: {e}"))?
+            .trim()
+            .parse()
+            .map_err(|e| format!("parse symlink descendant pid: {e}"))?;
+        wait_for_process_terminated(link_descendant_pid, Duration::from_secs(2))?;
+
+        // Case 6: workload writes an oversized regular status file (>64 bytes) and hangs.
+        let big_script = concat!(
+            "for d in \"$1\"/munio-xtask-pgroup-*; do ",
+            "if [ -d \"$d\" ]; then printf '%0128d\\n' 0 > \"$d/exit-status\"; fi; ",
+            "done; ",
+            "sleep 30",
+        );
+        let big_start = Instant::now();
+        let big_step = run_step_with_timeout_options(
+            root,
+            "/bin/sh",
+            &["-c", big_script, "_", spoof_base_str],
+            fifo_timeout_secs,
+            None,
+            Some(spoof_base.as_os_str().to_os_string()),
+            None,
+            None,
+        );
+        let big_elapsed = big_start.elapsed();
+        assert!(
+            big_elapsed <= Duration::from_secs(fifo_timeout_secs) + teardown_grace,
+            "oversized status file must complete within timeout + teardown grace, took {big_elapsed:?}"
+        );
+        assert!(
+            matches!(big_step, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("exceeds")),
+            "oversized status file must fail closed, got {big_step:?}"
+        );
+
         // Orphaned grandchild spawned by a succeeding command must be terminated while the
         // supervisor still owns the PGID.
         let tmp = create_exclusive_temp_dir_with_override(
@@ -1524,5 +1826,54 @@ mod tests {
         let _ = reader_handle.join();
 
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_status_open_flags_match_platform_nonblock_and_nofollow_bits() {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        let (o_nonblock, o_nofollow) = (0x0004_i32, 0x0100_i32);
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (o_nonblock, o_nofollow) = {
+            #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+            let nonblock = 0x0080_i32;
+            #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+            let nonblock = 0x4000_i32;
+            #[cfg(not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+            )))]
+            let nonblock = 0o4000_i32;
+
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+            ))]
+            let nofollow = 0o100_000_i32;
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+            )))]
+            let nofollow = 0o400_000_i32;
+
+            (nonblock, nofollow)
+        };
+
+        assert_eq!(o_nonblock & o_nofollow, 0);
+        assert_eq!(UNIX_STATUS_OPEN_FLAGS, o_nonblock | o_nofollow);
     }
 }

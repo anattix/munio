@@ -21,13 +21,17 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `ADR-0002-A1`), and added automated hygiene, commit-identity, and DCO checks for tracked files,
   commits, and pull request metadata.
 - Hardened `xtask` process-group supervision (`quality.rs`) to normalize supervisor status
-  paths to absolute paths under `std::env::temp_dir()`, require the reaped OS exit status to
-  confirm zero exit alongside completion metadata, detect premature supervisor termination
-  without reaping so process-group teardown always precedes `wait`, redirect bounded workload
-  stdin from `/dev/null`, and compile cleanly on non-Unix targets; tightened concatenated
-  letter-prefix neutrality matching (`hygiene.rs`) to preserve original suffix casing so
-  uppercase single-letter suffixes are always rejected while ordinary lowercase
-  `-d`/`-r`/`-s`/`-y` inflections remain allowed.
+  paths to absolute paths under `std::env::temp_dir()`, open completion metadata with Unix
+  nonblocking and no-follow flags (`O_NONBLOCK | O_NOFOLLOW`), verify regular-file handles, cap
+  metadata reads to 64 bytes, require the reaped OS exit status to confirm zero exit alongside
+  completion metadata, detect premature supervisor termination without reaping so process-group
+  teardown always precedes `wait`, redirect bounded workload stdin from `/dev/null`, and compile
+  cleanly on non-Unix targets; tightened concatenated letter-prefix neutrality matching
+  (`hygiene.rs`) to track positive source-casing provenance so the ordinary lowercase
+  `-d`/`-r`/`-s`/`-y` inflection exemption applies only to proven ASCII, fullwidth, or
+  mathematical lowercase suffixes, all-caps bare `-S` plurals remain allowed, and mixed-case
+  uppercase, non-plural all-caps (`-D`/`-R`/`-Y`), and confusable/small-capital/modifier folded
+  suffixes fail closed.
 
 ### Removed
 - Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper

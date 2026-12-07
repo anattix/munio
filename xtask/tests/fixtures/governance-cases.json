@@ -270,6 +270,42 @@
       "expected_reason": "forbidden-public-neutrality-marker"
     },
     {
+      "id": "glued-lettered-prefix-small-capital-d",
+      "text": "Verified by channel\u1d05 before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-modifier-capital-r",
+      "text": "Verified by channel\u1d3f before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-small-capital-s",
+      "text": "Verified by channel\ua731 before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-allcaps-small-capital-s",
+      "text": "Verified by CHANNEL\ua731 before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-small-capital-y",
+      "text": "Verified by channel\u028f before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "glued-lettered-prefix-cyrillic-s",
+      "text": "Verified by channel\u0455 before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
       "id": "benign-bare-plural-control",
       "text": "Channels and channels remain buffered across CHANNELS.",
       "expected_exit": 0
