@@ -566,63 +566,290 @@ pub(crate) fn validate_pr_hygiene_gates_for_policy(
     Ok(())
 }
 
-fn extract_pull_request_types(yaml: &str) -> Vec<String> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PullRequestTrigger {
+    branches: Option<Vec<String>>,
+    types: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+enum PrSeqField {
+    Branches,
+    Types,
+}
+
+fn reject_yaml_line_hazards(raw_line: &str) -> Result<(), String> {
+    let leading_ws = &raw_line[..raw_line.len() - raw_line.trim_start().len()];
+    if leading_ws.contains('\t') {
+        return Err("unsupported-workflow-yaml".to_owned());
+    }
+    let trimmed = strip_comment_outside_quotes(raw_line).trim();
+    if trimmed == "---" || trimmed == "..." {
+        return Err("unsupported-workflow-yaml".to_owned());
+    }
+    Ok(())
+}
+
+fn canonicalize_yaml_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("malformed-workflow-yaml".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let Some(inner) = rest.strip_suffix('"') else {
+            return Err("malformed-workflow-yaml".to_owned());
+        };
+        if inner.is_empty() || inner.contains('\\') || inner.contains('"') {
+            return Err("unsupported-workflow-yaml".to_owned());
+        }
+        return Ok(inner.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let Some(inner) = rest.strip_suffix('\'') else {
+            return Err("malformed-workflow-yaml".to_owned());
+        };
+        if inner.is_empty() || inner.contains('\'') {
+            return Err("unsupported-workflow-yaml".to_owned());
+        }
+        return Ok(inner.to_owned());
+    }
+    if trimmed == "<<"
+        || trimmed.starts_with(['&', '*', '!', '?', '{', '['])
+        || trimmed.contains(['"', '\''])
+    {
+        return Err("unsupported-workflow-yaml".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn unquote_yaml_scalar_strict(val: &str) -> Result<String, String> {
+    let trimmed = val.trim();
+    if trimmed.starts_with(['&', '*', '!', '{', '|', '>']) {
+        return Err("unsupported-workflow-yaml".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let Some(inner) = rest.strip_suffix('"') else {
+            return Err("malformed-workflow-yaml".to_owned());
+        };
+        return Ok(inner.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let Some(inner) = rest.strip_suffix('\'') else {
+            return Err("malformed-workflow-yaml".to_owned());
+        };
+        return Ok(inner.to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_yaml_kv_strict(text: &str) -> Result<Option<(String, &str)>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let colon_idx = if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        let quote = trimmed.as_bytes()[0];
+        let bytes = trimmed.as_bytes();
+        let mut close_idx = None;
+        for (idx, &b) in bytes.iter().enumerate().skip(1) {
+            if b == quote {
+                close_idx = Some(idx);
+                break;
+            }
+        }
+        let Some(end_quote) = close_idx else {
+            return Err("malformed-workflow-yaml".to_owned());
+        };
+        let after = &trimmed[end_quote + 1..];
+        let ws_len = after.len() - after.trim_start_matches(' ').len();
+        let after_ws = &after[ws_len..];
+        if !after_ws.starts_with(':') {
+            return Ok(None);
+        }
+        let colon = end_quote + 1 + ws_len;
+        if colon + 1 < bytes.len() && !bytes[colon + 1].is_ascii_whitespace() {
+            return Err("malformed-workflow-yaml".to_owned());
+        }
+        colon
+    } else {
+        let bytes = trimmed.as_bytes();
+        let mut found = None;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b':' && (idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace()) {
+                found = Some(idx);
+                break;
+            }
+        }
+        let Some(colon) = found else {
+            return Ok(None);
+        };
+        colon
+    };
+    let key = canonicalize_yaml_key(&trimmed[..colon_idx])?;
+    let val = trimmed[colon_idx + 1..].trim();
+    if val.starts_with(['&', '*', '!', '{']) {
+        return Err("unsupported-workflow-yaml".to_owned());
+    }
+    Ok(Some((key, val)))
+}
+
+fn parse_yaml_flow_string_list(val: &str) -> Result<Vec<String>, String> {
+    let Some(inner) = val
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return Err("malformed-workflow-yaml".to_owned());
+    };
+    let inner_trimmed = inner.trim();
+    if inner_trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    for raw_item in inner_trimmed.split(',') {
+        let item_trimmed = raw_item.trim();
+        if item_trimmed.is_empty() || item_trimmed.contains(['[', ']', '{', '}']) {
+            return Err("malformed-workflow-yaml".to_owned());
+        }
+        let scalar = unquote_yaml_scalar_strict(item_trimmed)?;
+        if scalar.is_empty() {
+            return Err("malformed-workflow-yaml".to_owned());
+        }
+        items.push(scalar);
+    }
+    Ok(items)
+}
+
+fn parse_workflow_top_level_and_pull_request(yaml: &str) -> Result<PullRequestTrigger, String> {
+    let mut seen_top_keys = BTreeSet::new();
+    let mut seen_on_keys = BTreeSet::new();
+    let mut seen_pr_keys = BTreeSet::new();
+    let mut in_on = false;
     let mut in_pr = false;
     let mut pr_indent = 0usize;
-    let mut in_types_block = false;
-    let mut types_indent = 0usize;
-    let mut block_items = Vec::new();
+    let mut active_pr_seq: Option<PrSeqField> = None;
+    let mut seq_indent = 0usize;
+    let mut trigger = PullRequestTrigger::default();
+
     for raw_line in yaml.lines() {
-        let line = crate::evidence::strip_toml_comment(raw_line);
-        let trimmed = line.trim();
+        reject_yaml_line_hazards(raw_line)?;
+        let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let indent = line.bytes().take_while(|b| *b == b' ').count();
-        if in_types_block {
-            if indent <= types_indent {
-                return block_items;
+        if indent == 0 {
+            in_on = false;
+            in_pr = false;
+            active_pr_seq = None;
+            let Some((key, val)) = parse_yaml_kv_strict(trimmed)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            if !seen_top_keys.insert(key.clone()) {
+                return Err("duplicate-workflow-yaml-key".to_owned());
             }
-            if let Some(item) = trimmed.strip_prefix('-') {
-                let cleaned = item.trim().trim_matches('"').trim_matches('\'');
-                if !cleaned.is_empty() {
-                    block_items.push(cleaned.to_owned());
+            if !matches!(
+                key.as_str(),
+                "name" | "on" | "permissions" | "concurrency" | "jobs"
+            ) {
+                return Err("unsupported-workflow-property".to_owned());
+            }
+            if key == "on" {
+                if !val.is_empty() {
+                    return Err("invalid-workflow-trigger".to_owned());
+                }
+                in_on = true;
+            } else if key == "jobs" && !val.is_empty() {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            continue;
+        }
+        if !in_on {
+            continue;
+        }
+        if let Some(field) = active_pr_seq {
+            if indent > seq_indent {
+                let Some(rest) = trimmed
+                    .strip_prefix("- ")
+                    .or_else(|| trimmed.strip_prefix('-').filter(|r| r.is_empty()))
+                else {
+                    return Err("malformed-workflow-yaml".to_owned());
+                };
+                let scalar = unquote_yaml_scalar_strict(rest)?;
+                if scalar.is_empty() || scalar.contains(['[', ']', '{', '}']) {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                let target = match field {
+                    PrSeqField::Branches => trigger.branches.get_or_insert_with(Vec::new),
+                    PrSeqField::Types => trigger.types.get_or_insert_with(Vec::new),
+                };
+                target.push(scalar);
+                continue;
+            }
+            active_pr_seq = None;
+        }
+        if in_pr && indent <= pr_indent {
+            in_pr = false;
+        }
+        if !in_pr {
+            if indent == 2 {
+                let Some((ev_key, ev_val)) = parse_yaml_kv_strict(trimmed)? else {
+                    return Err("malformed-workflow-yaml".to_owned());
+                };
+                if !seen_on_keys.insert(ev_key.clone()) {
+                    return Err("duplicate-workflow-yaml-key".to_owned());
+                }
+                if ev_key == "pull_request" {
+                    if !ev_val.is_empty() {
+                        return Err("invalid-workflow-trigger".to_owned());
+                    }
+                    in_pr = true;
+                    pr_indent = indent;
                 }
             }
             continue;
         }
-        if !in_pr {
-            if trimmed == "pull_request:" {
-                in_pr = true;
-                pr_indent = indent;
-            }
-            continue;
+        let Some((pr_key, pr_val)) = parse_yaml_kv_strict(trimmed)? else {
+            return Err("malformed-workflow-yaml".to_owned());
+        };
+        if !seen_pr_keys.insert(pr_key.clone()) {
+            return Err("duplicate-workflow-yaml-key".to_owned());
         }
-        if indent <= pr_indent {
-            break;
-        }
-        if let Some(rest) = trimmed.strip_prefix("types:") {
-            let trimmed_rest = rest.trim();
-            if trimmed_rest.is_empty() {
-                in_types_block = true;
-                types_indent = indent;
-                continue;
+        match pr_key.as_str() {
+            "branches" => {
+                if pr_val.is_empty() {
+                    trigger.branches = Some(Vec::new());
+                    active_pr_seq = Some(PrSeqField::Branches);
+                    seq_indent = indent;
+                } else {
+                    trigger.branches = Some(parse_yaml_flow_string_list(pr_val)?);
+                }
             }
-            let inner = trimmed_rest.trim_start_matches('[').trim_end_matches(']');
-            return inner
-                .split(',')
-                .map(|item| item.trim().trim_matches('"').trim_matches('\'').to_owned())
-                .filter(|item| !item.is_empty())
-                .collect();
+            "types" => {
+                if pr_val.is_empty() {
+                    trigger.types = Some(Vec::new());
+                    active_pr_seq = Some(PrSeqField::Types);
+                    seq_indent = indent;
+                } else {
+                    trigger.types = Some(parse_yaml_flow_string_list(pr_val)?);
+                }
+            }
+            _ => return Err("unsupported-pr-trigger-property".to_owned()),
         }
     }
-    block_items
+    if !seen_on_keys.contains("pull_request") {
+        return Err("missing-pr-trigger".to_owned());
+    }
+    Ok(trigger)
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct WorkflowStep {
     if_expr: Option<String>,
     continue_on_error: Option<String>,
+    uses: Option<String>,
+    has_with: bool,
     env: BTreeMap<String, String>,
     run: Option<String>,
 }
@@ -650,29 +877,6 @@ fn strip_comment_outside_quotes(line: &str) -> &str {
     line
 }
 
-fn parse_yaml_kv(text: &str) -> Option<(&str, &str)> {
-    let (key, val) = text.split_once(':')?;
-    let key = key.trim();
-    if key.is_empty() {
-        return None;
-    }
-    Some((key, val.trim()))
-}
-
-fn unquote_yaml_scalar(val: &str) -> String {
-    let trimmed = val.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return inner.to_owned();
-    }
-    if let Some(inner) = trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-    {
-        return inner.to_owned();
-    }
-    trimmed.to_owned()
-}
-
 fn is_yaml_literal_block_scalar(val: &str) -> bool {
     matches!(val, "|" | "|-" | "|+")
 }
@@ -681,14 +885,59 @@ fn is_yaml_folded_block_scalar(val: &str) -> bool {
     val.starts_with('>')
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepNestedSection {
+    None,
+    Env,
+    With,
+}
+
 fn parse_workflow_job(yaml: &str, expected_name: &str) -> Result<Option<WorkflowJob>, String> {
     let mut in_jobs = false;
+    let mut seen_job_ids = BTreeSet::new();
+    let mut seen_job_keys = BTreeSet::new();
+    let mut seen_step_keys = BTreeSet::new();
+    let mut seen_with_keys = BTreeSet::new();
+    let mut in_job = false;
     let mut in_steps = false;
-    let mut in_step_env = false;
+    let mut in_job_permissions = false;
+    let mut step_section = StepNestedSection::None;
     let mut in_step_run_block = false;
     let mut run_block_base_indent: Option<usize> = None;
     let mut current_matches = false;
     let mut current_job = WorkflowJob::default();
+    let mut current_job_err: Option<String> = None;
+    let mut matched_job: Option<WorkflowJob> = None;
+
+    let record_err = |slot: &mut Option<String>, err: &str| {
+        if slot.is_none() {
+            *slot = Some(err.to_owned());
+        }
+    };
+
+    let finalize_job = |matches: bool,
+                        job: WorkflowJob,
+                        job_err: Option<String>,
+                        out: &mut Option<WorkflowJob>|
+     -> Result<(), String> {
+        if !matches {
+            return Ok(());
+        }
+        if let Some(err) = job_err {
+            return Err(err);
+        }
+        for step in &job.steps {
+            if (step.uses.is_some() && step.run.is_some()) || (step.has_with && step.uses.is_none())
+            {
+                return Err("unsupported-hygiene-step-property".to_owned());
+            }
+        }
+        if out.is_some() {
+            return Err("duplicate-hygiene-job".to_owned());
+        }
+        *out = Some(job);
+        Ok(())
+    };
 
     for raw_line in yaml.lines() {
         let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
@@ -710,13 +959,18 @@ fn parse_workflow_job(yaml: &str, expected_name: &str) -> Result<Option<Workflow
             run_block_base_indent = None;
         }
 
+        reject_yaml_line_hazards(raw_line)?;
+
         let clean = strip_comment_outside_quotes(raw_line);
         let trimmed = clean.trim();
         if trimmed.is_empty() {
             continue;
         }
         if !in_jobs {
-            if indent == 0 && trimmed == "jobs:" {
+            if indent == 0
+                && let Ok(Some((key, _))) = parse_yaml_kv_strict(trimmed)
+                && key == "jobs"
+            {
                 in_jobs = true;
             }
             continue;
@@ -724,86 +978,232 @@ fn parse_workflow_job(yaml: &str, expected_name: &str) -> Result<Option<Workflow
         if indent == 0 {
             break;
         }
-        if indent == 2 && trimmed.ends_with(':') {
-            if current_matches {
-                return Ok(Some(current_job));
-            }
-            current_job = WorkflowJob::default();
+        if indent == 2 {
+            finalize_job(
+                current_matches,
+                std::mem::take(&mut current_job),
+                current_job_err.take(),
+                &mut matched_job,
+            )?;
             current_matches = false;
             in_steps = false;
-            in_step_env = false;
+            in_job_permissions = false;
+            step_section = StepNestedSection::None;
+            seen_job_keys.clear();
+            seen_step_keys.clear();
+            seen_with_keys.clear();
+            let Some((job_id, job_val)) = parse_yaml_kv_strict(trimmed)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            if !job_val.is_empty() {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            if !seen_job_ids.insert(job_id) {
+                return Err("duplicate-workflow-yaml-key".to_owned());
+            }
+            in_job = true;
+            continue;
+        }
+        if !in_job {
             continue;
         }
         if indent == 4 {
             in_steps = false;
-            in_step_env = false;
-            if let Some((key, val)) = parse_yaml_kv(trimmed) {
-                match key {
-                    "name" => {
-                        if unquote_yaml_scalar(val) == expected_name {
+            in_job_permissions = false;
+            step_section = StepNestedSection::None;
+            let parsed = match parse_yaml_kv_strict(trimmed) {
+                Ok(Some(kv)) => kv,
+                Ok(None) => {
+                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    continue;
+                }
+                Err(err) => {
+                    record_err(&mut current_job_err, &err);
+                    continue;
+                }
+            };
+            let (key, val) = parsed;
+            if !seen_job_keys.insert(key.clone()) {
+                record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                continue;
+            }
+            match key.as_str() {
+                "name" => match unquote_yaml_scalar_strict(val) {
+                    Ok(name) => {
+                        if name == expected_name {
                             current_matches = true;
                         }
                     }
-                    "if" => current_job.if_expr = Some(unquote_yaml_scalar(val)),
-                    "continue-on-error" => {
-                        current_job.continue_on_error = Some(unquote_yaml_scalar(val));
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
+                "if" => match unquote_yaml_scalar_strict(val) {
+                    Ok(expr) => current_job.if_expr = Some(expr),
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
+                "continue-on-error" => match unquote_yaml_scalar_strict(val) {
+                    Ok(flag) => current_job.continue_on_error = Some(flag),
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
+                "runs-on" | "timeout-minutes" => {
+                    if let Err(err) = unquote_yaml_scalar_strict(val) {
+                        record_err(&mut current_job_err, &err);
                     }
-                    "steps" => in_steps = true,
-                    _ => {}
                 }
+                "permissions" => {
+                    if !val.is_empty() {
+                        if let Err(err) = unquote_yaml_scalar_strict(val) {
+                            record_err(&mut current_job_err, &err);
+                        }
+                    } else {
+                        in_job_permissions = true;
+                    }
+                }
+                "steps" => {
+                    if !val.is_empty() {
+                        record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    } else {
+                        in_steps = true;
+                    }
+                }
+                _ => record_err(&mut current_job_err, "unsupported-hygiene-job-property"),
+            }
+            continue;
+        }
+        if in_job_permissions && indent == 6 {
+            if let Err(err) = parse_yaml_kv_strict(trimmed) {
+                record_err(&mut current_job_err, &err);
             }
             continue;
         }
         if !in_steps {
             continue;
         }
-        let (eff_indent, body) = if indent == 6
+        let (eff_indent, body) = if indent == 6 && trimmed == "-" {
+            current_job.steps.push(WorkflowStep::default());
+            seen_step_keys.clear();
+            seen_with_keys.clear();
+            step_section = StepNestedSection::None;
+            continue;
+        } else if indent == 6
             && let Some(rest) = trimmed.strip_prefix("- ")
         {
             current_job.steps.push(WorkflowStep::default());
-            in_step_env = false;
+            seen_step_keys.clear();
+            seen_with_keys.clear();
+            step_section = StepNestedSection::None;
             (8, rest.trim())
         } else {
             (indent, trimmed)
         };
         let Some(step) = current_job.steps.last_mut() else {
+            record_err(&mut current_job_err, "malformed-workflow-yaml");
             continue;
         };
         if eff_indent == 8 {
-            in_step_env = false;
-            if let Some((key, val)) = parse_yaml_kv(body) {
-                match key {
-                    "if" => step.if_expr = Some(unquote_yaml_scalar(val)),
-                    "continue-on-error" => {
-                        step.continue_on_error = Some(unquote_yaml_scalar(val));
+            step_section = StepNestedSection::None;
+            let parsed = match parse_yaml_kv_strict(body) {
+                Ok(Some(kv)) => kv,
+                Ok(None) => {
+                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    continue;
+                }
+                Err(err) => {
+                    record_err(&mut current_job_err, &err);
+                    continue;
+                }
+            };
+            let (key, val) = parsed;
+            if !seen_step_keys.insert(key.clone()) {
+                record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                continue;
+            }
+            match key.as_str() {
+                "name" => {
+                    if let Err(err) = unquote_yaml_scalar_strict(val) {
+                        record_err(&mut current_job_err, &err);
                     }
-                    "env" => in_step_env = true,
-                    "run" => {
-                        if is_yaml_folded_block_scalar(val) {
-                            return Err("unsupported-folded-yaml-run-scalar".to_owned());
-                        } else if is_yaml_literal_block_scalar(val) {
-                            step.run = Some(String::new());
-                            in_step_run_block = true;
-                            run_block_base_indent = None;
-                        } else {
-                            step.run = Some(unquote_yaml_scalar(val));
+                }
+                "uses" => match unquote_yaml_scalar_strict(val) {
+                    Ok(action) => step.uses = Some(action),
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
+                "with" => {
+                    if !val.is_empty() {
+                        record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    } else {
+                        step.has_with = true;
+                        step_section = StepNestedSection::With;
+                    }
+                }
+                "if" => match unquote_yaml_scalar_strict(val) {
+                    Ok(expr) => step.if_expr = Some(expr),
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
+                "continue-on-error" => match unquote_yaml_scalar_strict(val) {
+                    Ok(flag) => step.continue_on_error = Some(flag),
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
+                "env" => {
+                    if !val.is_empty() {
+                        record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    } else {
+                        step_section = StepNestedSection::Env;
+                    }
+                }
+                "run" => {
+                    if is_yaml_folded_block_scalar(val) {
+                        record_err(&mut current_job_err, "unsupported-folded-yaml-run-scalar");
+                    } else if is_yaml_literal_block_scalar(val) {
+                        step.run = Some(String::new());
+                        in_step_run_block = true;
+                        run_block_base_indent = None;
+                    } else if val.starts_with('|') {
+                        record_err(&mut current_job_err, "unsupported-workflow-yaml");
+                    } else {
+                        match unquote_yaml_scalar_strict(val) {
+                            Ok(cmd) => step.run = Some(cmd),
+                            Err(err) => record_err(&mut current_job_err, &err),
                         }
                     }
-                    _ => {}
                 }
+                _ => record_err(&mut current_job_err, "unsupported-hygiene-step-property"),
             }
-        } else if eff_indent == 10
-            && in_step_env
-            && let Some((k, v)) = parse_yaml_kv(body)
-        {
-            step.env.insert(k.to_owned(), unquote_yaml_scalar(v));
+        } else if eff_indent == 10 && step_section == StepNestedSection::Env {
+            match parse_yaml_kv_strict(body) {
+                Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
+                    Ok(val) => {
+                        if step.env.insert(k, val).is_some() {
+                            record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                        }
+                    }
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
+                Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                Err(err) => record_err(&mut current_job_err, &err),
+            }
+        } else if eff_indent == 10 && step_section == StepNestedSection::With {
+            match parse_yaml_kv_strict(body) {
+                Ok(Some((k, v))) => {
+                    if !seen_with_keys.insert(k) {
+                        record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                    } else if let Err(err) = unquote_yaml_scalar_strict(v) {
+                        record_err(&mut current_job_err, &err);
+                    }
+                }
+                Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                Err(err) => record_err(&mut current_job_err, &err),
+            }
+        } else {
+            record_err(&mut current_job_err, "malformed-workflow-yaml");
         }
     }
-    if current_matches {
-        Ok(Some(current_job))
-    } else {
-        Ok(None)
-    }
+    finalize_job(
+        current_matches,
+        current_job,
+        current_job_err,
+        &mut matched_job,
+    )?;
+    Ok(matched_job)
 }
 
 fn is_failure_suppressed_flag(val: Option<&str>) -> bool {
@@ -899,7 +1299,11 @@ fn references_shell_var(text: &str, var: &str) -> bool {
 }
 
 fn step_enforces_tree_and_range_gate(step: &WorkflowStep, range_cmd_prefix: &str) -> bool {
-    if step.if_expr.is_some() || is_failure_suppressed_flag(step.continue_on_error.as_deref()) {
+    if step.uses.is_some()
+        || step.if_expr.is_some()
+        || is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        || step.env.len() != 2
+    {
         return false;
     }
     let Some(base_var) = find_env_var_for_expr(&step.env, "github.event.pull_request.base.sha")
@@ -932,7 +1336,11 @@ fn step_enforces_tree_and_range_gate(step: &WorkflowStep, range_cmd_prefix: &str
 }
 
 fn step_enforces_metadata_gate(step: &WorkflowStep, meta_cmd: &str) -> bool {
-    if step.if_expr.is_some() || is_failure_suppressed_flag(step.continue_on_error.as_deref()) {
+    if step.uses.is_some()
+        || step.if_expr.is_some()
+        || is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        || step.env.len() != 2
+    {
         return false;
     }
     let Some(title_var) = find_env_var_for_expr(&step.env, "github.event.pull_request.title")
@@ -969,10 +1377,11 @@ fn step_enforces_metadata_gate(step: &WorkflowStep, meta_cmd: &str) -> bool {
 /// Bind declared PR hygiene gates in `ci/gates.toml` to executable GitHub Actions
 /// workflow definitions (`.github/workflows/ci.yml` and `.github/workflows/pr-metadata.yml`).
 ///
-/// This local drift check strictly parses the workflow job/step structure to verify
-/// pull-request triggers, active enforcement (no disabling `if:` or `continue-on-error`
-/// or shell failure suppression), executable gate invocation, and consumption of PR inputs;
-/// authoritative merge enforcement remains outside candidate-controlled CI in `munio/gatekeeper`.
+/// This local drift check strictly parses canonicalized workflow YAML (rejecting quoted-key
+/// bypasses, duplicate keys, anchors/aliases, execution overrides, and trigger filter drift)
+/// to verify pull-request branch/event triggers, active enforcement across every job step,
+/// executable gate invocation, and consumption of PR inputs; authoritative merge enforcement
+/// remains outside candidate-controlled CI in `munio/gatekeeper`.
 pub(crate) fn validate_ci_workflow_bindings(
     gates_toml: &str,
     ci_yml: &str,
@@ -1001,7 +1410,11 @@ pub(crate) fn validate_ci_workflow_bindings(
         .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
     let meta_cmd_joined = parse_string_list(&meta_cmd).join(" ");
 
-    let ci_events = extract_pull_request_types(ci_yml);
+    let ci_trigger = parse_workflow_top_level_and_pull_request(ci_yml)?;
+    if ci_trigger.branches.as_deref() != Some(&["main".to_owned()][..]) {
+        return Err("invalid-ci-pr-branch-filter".to_owned());
+    }
+    let ci_events = ci_trigger.types.unwrap_or_default();
     for required_event in ["opened", "synchronize", "reopened"] {
         if !ci_events.iter().any(|ev| ev == required_event) {
             return Err("missing-ci-pr-trigger-events".to_owned());
@@ -1009,8 +1422,12 @@ pub(crate) fn validate_ci_workflow_bindings(
     }
     let tree_job = parse_workflow_job(ci_yml, &tree_ctx)?
         .ok_or_else(|| "missing-ci-hygiene-job".to_owned())?;
+    let all_tree_steps_active = tree_job.steps.iter().all(|step| {
+        step.if_expr.is_none() && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+    });
     if !is_allowed_pr_job_condition(tree_job.if_expr.as_deref())
         || is_failure_suppressed_flag(tree_job.continue_on_error.as_deref())
+        || !all_tree_steps_active
         || !tree_job
             .steps
             .iter()
@@ -1019,7 +1436,11 @@ pub(crate) fn validate_ci_workflow_bindings(
         return Err("ci-hygiene-job-drift".to_owned());
     }
 
-    let meta_events = extract_pull_request_types(pr_metadata_yml);
+    let meta_trigger = parse_workflow_top_level_and_pull_request(pr_metadata_yml)?;
+    if meta_trigger.branches.as_deref() != Some(&["main".to_owned()][..]) {
+        return Err("invalid-pr-metadata-branch-filter".to_owned());
+    }
+    let meta_events = meta_trigger.types.unwrap_or_default();
     for required_event in ["opened", "edited", "synchronize", "reopened"] {
         if !meta_events.iter().any(|ev| ev == required_event) {
             return Err("missing-pr-metadata-edited-trigger".to_owned());
@@ -1027,8 +1448,12 @@ pub(crate) fn validate_ci_workflow_bindings(
     }
     let meta_job = parse_workflow_job(pr_metadata_yml, &meta_ctx)?
         .ok_or_else(|| "missing-pr-metadata-hygiene-job".to_owned())?;
+    let all_meta_steps_active = meta_job.steps.iter().all(|step| {
+        step.if_expr.is_none() && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+    });
     if !is_allowed_pr_job_condition(meta_job.if_expr.as_deref())
         || is_failure_suppressed_flag(meta_job.continue_on_error.as_deref())
+        || !all_meta_steps_active
         || !meta_job
             .steps
             .iter()
@@ -1040,7 +1465,7 @@ pub(crate) fn validate_ci_workflow_bindings(
 }
 
 /// Extract all top-level job `name:` display contexts declared under `jobs:` in a GitHub Actions
-/// workflow YAML document.
+/// workflow YAML document using canonicalized YAML keys.
 fn extract_workflow_job_names(yaml: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut in_jobs = false;
@@ -1052,26 +1477,28 @@ fn extract_workflow_job_names(yaml: &str) -> BTreeSet<String> {
             continue;
         }
         if indent == 0 {
-            in_jobs = cleaned == "jobs:";
+            in_jobs = matches!(
+                parse_yaml_kv_strict(cleaned),
+                Ok(Some((ref k, _))) if k == "jobs"
+            );
             in_job = false;
             continue;
         }
         if !in_jobs {
             continue;
         }
-        if indent == 2 && cleaned.ends_with(':') {
-            in_job = true;
+        if indent == 2 {
+            in_job = matches!(parse_yaml_kv_strict(cleaned), Ok(Some((_, ""))));
             continue;
         }
         if in_job
             && indent == 4
-            && let Some((key, val)) = parse_yaml_kv(cleaned)
+            && let Ok(Some((key, val))) = parse_yaml_kv_strict(cleaned)
             && key == "name"
+            && let Ok(name) = unquote_yaml_scalar_strict(val)
+            && !name.is_empty()
         {
-            let name = unquote_yaml_scalar(val);
-            if !name.is_empty() {
-                names.insert(name);
-            }
+            names.insert(name);
         }
     }
     names
@@ -2124,23 +2551,279 @@ jobs:
         assert_eq!(parse_shell_statements("echo ok \\"), Err(()));
         assert_eq!(parse_shell_statements("echo ok; :"), Err(()));
         assert_eq!(parse_shell_statements("echo ok; exit 0"), Err(()));
-        assert_eq!(parse_yaml_kv(": missing-key"), None);
-        assert_eq!(unquote_yaml_scalar("'single'"), "single");
-        assert_eq!(unquote_yaml_scalar("\"double\""), "double");
-
-        // YAML block-sequence `pull_request.types` is parsed equivalently to inline flow syntax.
-        let block_seq_meta = valid_meta.replace(
-            "types: [opened, edited, synchronize, reopened]",
-            "types:\n      - opened\n      - edited\n      - synchronize\n      - reopened",
+        assert_eq!(
+            parse_yaml_kv_strict(": missing-key"),
+            Err("malformed-workflow-yaml".to_owned())
         );
+        assert_eq!(
+            unquote_yaml_scalar_strict("'single'"),
+            Ok("single".to_owned())
+        );
+        assert_eq!(
+            unquote_yaml_scalar_strict("\"double\""),
+            Ok("double".to_owned())
+        );
+        assert_eq!(
+            unquote_yaml_scalar_strict("'unclosed"),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            unquote_yaml_scalar_strict("\"unclosed"),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            unquote_yaml_scalar_strict("&anchor"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("\"if\": false"),
+            Ok(Some(("if".to_owned(), "false")))
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("'continue-on-error': true"),
+            Ok(Some(("continue-on-error".to_owned(), "true")))
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("\"bad\\nkey\": true"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("<<: *base"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("key: &anchor"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("key: { a: 1 }"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("key: ${{ github.event.pull_request.title }}"),
+            Ok(Some((
+                "key".to_owned(),
+                "${{ github.event.pull_request.title }}"
+            )))
+        );
+
+        // YAML block-sequence `pull_request.types` and `branches` are parsed equivalently to inline flow syntax.
+        let block_seq_meta = valid_meta
+            .replace("branches: [\"main\"]", "branches:\n      - main")
+            .replace(
+                "types: [opened, edited, synchronize, reopened]",
+                "types:\n      - opened\n      - edited\n      - synchronize\n      - reopened",
+            );
         assert_eq!(
             validate_ci_workflow_bindings(valid_gates, valid_ci, &block_seq_meta),
             Ok(())
         );
-        let block_seq_yaml = "on:\n  pull_request:\n    types:\n      - opened\n      - \"synchronize\"\n  push:\n    branches: [main]\n";
+        let block_seq_yaml = "on:\n  pull_request:\n    branches:\n      - \"main\"\n    types:\n      - opened\n      - \"synchronize\"\n  push:\n    branches: [main]\n";
+        let parsed_pr = parse_workflow_top_level_and_pull_request(block_seq_yaml);
         assert_eq!(
-            extract_pull_request_types(block_seq_yaml),
-            vec!["opened".to_owned(), "synchronize".to_owned()]
+            parsed_pr,
+            Ok(PullRequestTrigger {
+                branches: Some(vec!["main".to_owned()]),
+                types: Some(vec!["opened".to_owned(), "synchronize".to_owned()]),
+            })
+        );
+
+        // Bare `-` step item line followed by indented step properties is parsed equivalently.
+        let bare_dash_meta = valid_meta.replace("      - env:\n", "      -\n        env:\n");
+        assert_eq!(
+            validate_ci_workflow_bindings(valid_gates, valid_ci, &bare_dash_meta),
+            Ok(())
+        );
+
+        // Quoted YAML keys, execution modifiers, trigger filters, duplicate keys, tabs, and
+        // multi-document/anchor constructs must fail closed on both CI and PR metadata workflows.
+        for (bad_ci, expected_err) in [
+            (
+                valid_ci.replace(
+                    "    continue-on-error: false\n",
+                    "    \"continue-on-error\": true\n",
+                ),
+                "ci-hygiene-job-drift",
+            ),
+            (
+                valid_ci.replace(
+                    "    if: github.event_name == 'pull_request'\n",
+                    "    'if': false\n",
+                ),
+                "ci-hygiene-job-drift",
+            ),
+            (
+                valid_ci.replace(
+                    "        continue-on-error: false\n",
+                    "        \"continue-on-error\": true\n",
+                ),
+                "ci-hygiene-job-drift",
+            ),
+            (
+                valid_ci.replace(
+                    "      - name: Check neutrality\n",
+                    "      - name: Checkout\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        if: false\n      - name: Check neutrality\n",
+                ),
+                "ci-hygiene-job-drift",
+            ),
+            (
+                valid_ci.replace(
+                    "        env:\n",
+                    "        shell: sh\n        env:\n",
+                ),
+                "unsupported-hygiene-step-property",
+            ),
+            (
+                valid_ci.replace(
+                    "        env:\n",
+                    "        working-directory: /tmp\n        env:\n",
+                ),
+                "unsupported-hygiene-step-property",
+            ),
+            (
+                valid_ci.replace(
+                    "        env:\n",
+                    "        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        env:\n",
+                ),
+                "unsupported-hygiene-step-property",
+            ),
+            (
+                valid_ci.replace(
+                    "        env:\n",
+                    "        with:\n          fetch-depth: 0\n        env:\n",
+                ),
+                "unsupported-hygiene-step-property",
+            ),
+            (
+                valid_ci.replace(
+                    "          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n",
+                    "          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n          PATH: /tmp/evil\n",
+                ),
+                "ci-hygiene-job-drift",
+            ),
+            (
+                valid_ci.replace(
+                    "    steps:\n",
+                    "    defaults:\n      run:\n        shell: sh\n    steps:\n",
+                ),
+                "unsupported-hygiene-job-property",
+            ),
+            (
+                valid_ci.replace(
+                    "    steps:\n",
+                    "    container: alpine:3.20\n    steps:\n",
+                ),
+                "unsupported-hygiene-job-property",
+            ),
+            (
+                valid_ci.replace(
+                    "    steps:\n",
+                    "    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n    steps:\n",
+                ),
+                "unsupported-hygiene-job-property",
+            ),
+            (
+                valid_ci.replace(
+                    "    steps:\n",
+                    "    env:\n      RUSTFLAGS: --version\n    steps:\n",
+                ),
+                "unsupported-hygiene-job-property",
+            ),
+            (
+                format!("defaults:\n  run:\n    shell: sh\n{valid_ci}"),
+                "unsupported-workflow-property",
+            ),
+            (
+                format!("env:\n  PATH: /tmp\n{valid_ci}"),
+                "unsupported-workflow-property",
+            ),
+            (
+                valid_ci.replace("branches: [\"main\"]", "branches: [\"release\"]"),
+                "invalid-ci-pr-branch-filter",
+            ),
+            (
+                valid_ci.replace(
+                    "    branches: [\"main\"]\n",
+                    "    branches: [\"main\"]\n    paths:\n      - \"src/**\"\n",
+                ),
+                "unsupported-pr-trigger-property",
+            ),
+            (
+                valid_ci.replace(
+                    "    branches: [\"main\"]\n",
+                    "    branches: [\"main\"]\n    \"paths-ignore\": [\"docs/**\"]\n",
+                ),
+                "unsupported-pr-trigger-property",
+            ),
+            (
+                valid_ci.replace(
+                    "    branches: [\"main\"]\n",
+                    "    branches-ignore: [\"main\"]\n",
+                ),
+                "unsupported-pr-trigger-property",
+            ),
+            (
+                valid_ci.replace(
+                    "    types: [opened, synchronize, reopened]\n",
+                    "    types: [opened, reopened]\n",
+                ),
+                "missing-ci-pr-trigger-events",
+            ),
+            (
+                format!("---\n{valid_ci}"),
+                "unsupported-workflow-yaml",
+            ),
+            (
+                valid_ci.replace("  pr-neutrality:", "\tpr-neutrality:"),
+                "unsupported-workflow-yaml",
+            ),
+            (
+                valid_ci.replace(
+                    "        run: |\n",
+                    "        run: |2\n",
+                ),
+                "unsupported-workflow-yaml",
+            ),
+            (
+                valid_ci.replace(
+                    "  other:\n    name: Other Job\n",
+                    "  other:\n    name: Pull Request Neutrality\n",
+                ),
+                "duplicate-hygiene-job",
+            ),
+            (
+                valid_ci.replace(
+                    "  other:\n",
+                    "  pr-neutrality:\n",
+                ),
+                "duplicate-workflow-yaml-key",
+            ),
+            (
+                valid_ci.replace(
+                    "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+                    "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+                ),
+                "duplicate-workflow-yaml-key",
+            ),
+        ] {
+            assert_eq!(
+                validate_ci_workflow_bindings(valid_gates, &bad_ci, valid_meta),
+                Err(expected_err.to_owned()),
+                "expected {expected_err} for:\n{bad_ci}"
+            );
+        }
+        let bad_meta_branch = valid_meta.replace("branches: [\"main\"]", "branches: [\"dev\"]");
+        assert_eq!(
+            validate_ci_workflow_bindings(valid_gates, valid_ci, &bad_meta_branch),
+            Err("invalid-pr-metadata-branch-filter".to_owned())
+        );
+        let bad_meta_extra_env = valid_meta.replace(
+            "          PR_BODY: ${{ github.event.pull_request.body }}\n",
+            "          PR_BODY: ${{ github.event.pull_request.body }}\n          BASH_ENV: /tmp/bypass\n",
+        );
+        assert_eq!(
+            validate_ci_workflow_bindings(valid_gates, valid_ci, &bad_meta_extra_env),
+            Err("pr-metadata-hygiene-job-drift".to_owned())
         );
 
         // Gatekeeper CI admission context parity and gate network declarations.
@@ -2651,5 +3334,408 @@ review_by = "2026-12-20"
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn strict_workflow_yaml_helpers_and_step_predicates_fail_closed() {
+        // canonicalize_yaml_key edge cases: empty, unclosed quotes, inner quotes, merge/anchors.
+        for (raw, expected) in [
+            ("", "malformed-workflow-yaml"),
+            ("\"unclosed", "malformed-workflow-yaml"),
+            ("'unclosed", "malformed-workflow-yaml"),
+            ("''", "unsupported-workflow-yaml"),
+            ("'a'b'", "unsupported-workflow-yaml"),
+            ("<<", "unsupported-workflow-yaml"),
+            ("&anchor", "unsupported-workflow-yaml"),
+            ("a\"b", "unsupported-workflow-yaml"),
+            ("a'b", "unsupported-workflow-yaml"),
+        ] {
+            assert_eq!(
+                canonicalize_yaml_key(raw),
+                Err(expected.to_owned()),
+                "canonicalize_yaml_key({raw:?})"
+            );
+        }
+
+        // parse_yaml_kv_strict quoted-key, spacing, and colon boundary cases.
+        assert_eq!(parse_yaml_kv_strict(""), Ok(None));
+        assert_eq!(
+            parse_yaml_kv_strict("\"a: b\": val"),
+            Ok(Some(("a: b".to_owned(), "val")))
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("'a: b': val"),
+            Ok(Some(("a: b".to_owned(), "val")))
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("\"key\"  : val"),
+            Ok(Some(("key".to_owned(), "val")))
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("\"key\":"),
+            Ok(Some(("key".to_owned(), "")))
+        );
+        assert_eq!(parse_yaml_kv_strict("\"key\" nope"), Ok(None));
+        assert_eq!(
+            parse_yaml_kv_strict("\"unclosed"),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("\"key\":x"),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_yaml_kv_strict("\"key\":val"),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+
+        // parse_yaml_flow_string_list boundary cases.
+        assert_eq!(parse_yaml_flow_string_list("[]"), Ok(Vec::new()));
+        for bad_list in ["not-a-list", "[main, ]", "[[main]]", "[\"\"]"] {
+            assert_eq!(
+                parse_yaml_flow_string_list(bad_list),
+                Err("malformed-workflow-yaml".to_owned()),
+                "parse_yaml_flow_string_list({bad_list:?})"
+            );
+        }
+
+        // parse_workflow_top_level_and_pull_request edge cases.
+        let valid_flow_pr = concat!(
+            "name: CI\n",
+            "on:\n",
+            "  pull_request:\n",
+            "    branches: [\"main\"]\n",
+            "    types: [opened, synchronize, reopened]\n",
+            "jobs:\n",
+        );
+        let parsed_flow = parse_workflow_top_level_and_pull_request(valid_flow_pr);
+        assert!(parsed_flow.is_ok());
+        for (bad_doc, expected) in [
+            ("just-a-scalar\n", "malformed-workflow-yaml"),
+            ("name: A\nname: B\n", "duplicate-workflow-yaml-key"),
+            ("on: push\n", "invalid-workflow-trigger"),
+            (
+                "on:\n  pull_request:\n    branches: [main]\njobs: []\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "on:\n  pull_request:\n    branches:\n      -\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "on:\n  pull_request:\n    branches:\n      - [main]\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "on:\n  pull_request:\n    branches:\n      main\n",
+                "malformed-workflow-yaml",
+            ),
+            ("on:\n  not-a-kv\n", "malformed-workflow-yaml"),
+            (
+                "on:\n  pull_request:\n  pull_request:\n",
+                "duplicate-workflow-yaml-key",
+            ),
+            ("on:\n  pull_request: true\n", "invalid-workflow-trigger"),
+            (
+                "on:\n  pull_request:\n    not-a-kv\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "on:\n  pull_request:\n    branches: [main]\n    branches: [main]\n",
+                "duplicate-workflow-yaml-key",
+            ),
+            ("on:\n  push:\n    branches: [main]\n", "missing-pr-trigger"),
+        ] {
+            assert_eq!(
+                parse_workflow_top_level_and_pull_request(bad_doc),
+                Err(expected.to_owned()),
+                "parse_workflow_top_level_and_pull_request({bad_doc:?})"
+            );
+        }
+
+        // Job-level permissions (inline and block) and nested env/with indentation checks.
+        let inline_perm_job = concat!(
+            "jobs:\n",
+            "  g:\n",
+            "    name: Gate\n",
+            "    permissions: read-all\n",
+            "    steps:\n",
+            "      - run: echo ok\n",
+        );
+        assert!(parse_workflow_job(inline_perm_job, "Gate").is_ok());
+
+        let bad_inline_perm_job = concat!(
+            "jobs:\n",
+            "  g:\n",
+            "    name: Gate\n",
+            "    permissions: *bad\n",
+            "    steps:\n",
+            "      - run: echo ok\n",
+        );
+        assert_eq!(
+            parse_workflow_job(bad_inline_perm_job, "Gate"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+
+        let block_perm_job = concat!(
+            "jobs:\n",
+            "  g:\n",
+            "    name: Gate\n",
+            "    permissions:\n",
+            "      contents: read\n",
+            "    steps:\n",
+            "      - run: echo ok\n",
+        );
+        assert!(parse_workflow_job(block_perm_job, "Gate").is_ok());
+
+        let bad_block_perm_job = concat!(
+            "jobs:\n",
+            "  g:\n",
+            "    name: Gate\n",
+            "    permissions:\n",
+            "      *bad: read\n",
+            "    steps:\n",
+            "      - run: echo ok\n",
+        );
+        assert_eq!(
+            parse_workflow_job(bad_block_perm_job, "Gate"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+
+        for (bad_job_yml, expected) in [
+            (
+                concat!(
+                    "jobs:\n",
+                    "  g:\n",
+                    "    name: Gate\n",
+                    "    steps:\n",
+                    "      - run: echo ok\n",
+                    "        env:\n",
+                    "            KEY: val\n",
+                ),
+                "malformed-workflow-yaml",
+            ),
+            (
+                concat!(
+                    "jobs:\n",
+                    "  g:\n",
+                    "    name: Gate\n",
+                    "    steps:\n",
+                    "      - uses: actions/checkout@abc\n",
+                    "        with:\n",
+                    "            fetch-depth: 0\n",
+                ),
+                "malformed-workflow-yaml",
+            ),
+            (
+                concat!(
+                    "jobs:\n",
+                    "  g:\n",
+                    "    name: Gate\n",
+                    "    steps:\n",
+                    "      - uses: actions/checkout@abc\n",
+                    "        with:\n",
+                    "          fetch-depth: 0\n",
+                    "          fetch-depth: 1\n",
+                ),
+                "duplicate-workflow-yaml-key",
+            ),
+            (
+                concat!(
+                    "jobs:\n",
+                    "  g:\n",
+                    "    name: Gate\n",
+                    "    steps:\n",
+                    "      - uses: actions/checkout@abc\n",
+                    "        with:\n",
+                    "          not-a-kv\n",
+                ),
+                "malformed-workflow-yaml",
+            ),
+            (
+                concat!(
+                    "jobs:\n",
+                    "  g:\n",
+                    "    name: Gate\n",
+                    "    steps:\n",
+                    "      - run: echo ok\n",
+                    "        env:\n",
+                    "          not-a-kv\n",
+                ),
+                "malformed-workflow-yaml",
+            ),
+            (
+                concat!("jobs:\n", "  g:\n", "    name: Gate\n", "    steps: []\n",),
+                "malformed-workflow-yaml",
+            ),
+            (
+                concat!(
+                    "jobs:\n",
+                    "  g:\n",
+                    "    name: Gate\n",
+                    "    steps:\n",
+                    "      - run: echo ok\n",
+                    "        env: inline\n",
+                ),
+                "malformed-workflow-yaml",
+            ),
+            (
+                concat!(
+                    "jobs:\n",
+                    "  g:\n",
+                    "    name: Gate\n",
+                    "    steps:\n",
+                    "      - uses: actions/checkout@abc\n",
+                    "        with: inline\n",
+                ),
+                "malformed-workflow-yaml",
+            ),
+        ] {
+            assert_eq!(
+                parse_workflow_job(bad_job_yml, "Gate"),
+                Err(expected.to_owned()),
+                "parse_workflow_job({bad_job_yml:?})"
+            );
+        }
+
+        // Direct step predicate checks for if_expr, continue_on_error, uses, env, and run.
+        let mut tree_env = BTreeMap::new();
+        tree_env.insert(
+            "PR_BASE_SHA".to_owned(),
+            "${{ github.event.pull_request.base.sha }}".to_owned(),
+        );
+        tree_env.insert(
+            "PR_HEAD_SHA".to_owned(),
+            "${{ github.event.pull_request.head.sha }}".to_owned(),
+        );
+        let valid_tree_step = WorkflowStep {
+            if_expr: None,
+            continue_on_error: None,
+            uses: None,
+            has_with: false,
+            env: tree_env,
+            run: Some(
+                "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\""
+                    .to_owned(),
+            ),
+        };
+        let tree_prefix =
+            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range";
+        assert!(step_enforces_tree_and_range_gate(
+            &valid_tree_step,
+            tree_prefix
+        ));
+        assert!(!step_enforces_tree_and_range_gate(
+            &WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..valid_tree_step.clone()
+            },
+            tree_prefix
+        ));
+        assert!(!step_enforces_tree_and_range_gate(
+            &WorkflowStep {
+                continue_on_error: Some("true".to_owned()),
+                ..valid_tree_step.clone()
+            },
+            tree_prefix
+        ));
+        assert!(!step_enforces_tree_and_range_gate(
+            &WorkflowStep {
+                uses: Some("actions/checkout@abc".to_owned()),
+                ..valid_tree_step.clone()
+            },
+            tree_prefix
+        ));
+        assert!(!step_enforces_tree_and_range_gate(
+            &WorkflowStep {
+                run: None,
+                ..valid_tree_step.clone()
+            },
+            tree_prefix
+        ));
+        assert!(!step_enforces_tree_and_range_gate(
+            &valid_tree_step,
+            "cargo xtask hygiene"
+        ));
+
+        let mut meta_env = BTreeMap::new();
+        meta_env.insert(
+            "PR_TITLE".to_owned(),
+            "${{ github.event.pull_request.title }}".to_owned(),
+        );
+        meta_env.insert(
+            "PR_BODY".to_owned(),
+            "${{ github.event.pull_request.body }}".to_owned(),
+        );
+        let valid_meta_step = WorkflowStep {
+            if_expr: None,
+            continue_on_error: None,
+            uses: None,
+            has_with: false,
+            env: meta_env,
+            run: Some(
+                "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-stdin"
+                    .to_owned(),
+            ),
+        };
+        let meta_cmd = "cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-stdin";
+        assert!(step_enforces_metadata_gate(&valid_meta_step, meta_cmd));
+        assert!(!step_enforces_metadata_gate(
+            &WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..valid_meta_step.clone()
+            },
+            meta_cmd
+        ));
+        assert!(!step_enforces_metadata_gate(
+            &WorkflowStep {
+                continue_on_error: Some("true".to_owned()),
+                ..valid_meta_step.clone()
+            },
+            meta_cmd
+        ));
+        assert!(!step_enforces_metadata_gate(
+            &WorkflowStep {
+                uses: Some("actions/checkout@abc".to_owned()),
+                ..valid_meta_step.clone()
+            },
+            meta_cmd
+        ));
+        assert!(!step_enforces_metadata_gate(
+            &WorkflowStep {
+                run: None,
+                ..valid_meta_step.clone()
+            },
+            meta_cmd
+        ));
+
+        // Metadata workflow checkout step with if or continue-on-error must fail closed.
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let gates = std::fs::read_to_string(repo_root.join("ci/gates.toml")).unwrap_or_default();
+        let ci =
+            std::fs::read_to_string(repo_root.join(".github/workflows/ci.yml")).unwrap_or_default();
+        let pr_meta = std::fs::read_to_string(repo_root.join(".github/workflows/pr-metadata.yml"))
+            .unwrap_or_default();
+        let meta_step_if = pr_meta.replacen(
+            "      - name: Checkout immutable revision\n",
+            "      - name: Checkout immutable revision\n        if: always()\n",
+            1,
+        );
+        assert_eq!(
+            validate_ci_workflow_bindings(&gates, &ci, &meta_step_if),
+            Err("pr-metadata-hygiene-job-drift".to_owned())
+        );
+        let meta_step_coe = pr_meta.replacen(
+            "      - name: Checkout immutable revision\n",
+            "      - name: Checkout immutable revision\n        continue-on-error: true\n",
+            1,
+        );
+        assert_eq!(
+            validate_ci_workflow_bindings(&gates, &ci, &meta_step_coe),
+            Err("pr-metadata-hygiene-job-drift".to_owned())
+        );
     }
 }

@@ -1831,7 +1831,7 @@ fn contains_numbered_prefix(norm: &str, prefix: &str, min_digits: usize) -> bool
     false
 }
 
-fn is_score_context_word(tok: &str) -> bool {
+fn is_core_score_context_word(tok: &str) -> bool {
     matches!(
         tok,
         "score"
@@ -1848,15 +1848,201 @@ fn is_score_context_word(tok: &str) -> bool {
             | "points"
             | "pts"
             | "verdict"
+            | "verdicts"
     )
+}
+
+fn is_extended_ratio_score_context_word(tok: &str) -> bool {
+    is_core_score_context_word(tok)
+        || matches!(
+            tok,
+            "review"
+                | "reviews"
+                | "reviewed"
+                | "reviewer"
+                | "reviewers"
+                | "audit"
+                | "audits"
+                | "audited"
+                | "auditor"
+                | "auditors"
+                | "quality"
+                | "health"
+                | "approval"
+                | "approve"
+                | "approved"
+                | "pass"
+                | "passes"
+                | "passed"
+                | "passing"
+                | "fail"
+                | "fails"
+                | "failed"
+                | "failing"
+                | "evaluation"
+                | "evaluations"
+                | "evaluated"
+                | "assessment"
+                | "assessments"
+                | "assessed"
+                | "readiness"
+                | "consensus"
+                | "confidence"
+                | "overall"
+                | "result"
+                | "results"
+                | "mark"
+                | "marks"
+                | "status"
+        )
+}
+
+fn is_percentage_score_context_word(tok: &str) -> bool {
+    is_core_score_context_word(tok)
+        || matches!(
+            tok,
+            "review"
+                | "reviews"
+                | "reviewed"
+                | "audit"
+                | "audits"
+                | "audited"
+                | "quality"
+                | "health"
+                | "approval"
+                | "approve"
+                | "approved"
+                | "evaluation"
+                | "evaluations"
+                | "evaluated"
+                | "assessment"
+                | "assessments"
+                | "assessed"
+                | "readiness"
+                | "consensus"
+                | "confidence"
+        )
+}
+
+fn is_counted_tally_noun(tok: &str) -> bool {
+    matches!(
+        tok,
+        "test"
+            | "tests"
+            | "check"
+            | "checks"
+            | "assertion"
+            | "assertions"
+            | "case"
+            | "cases"
+            | "file"
+            | "files"
+            | "line"
+            | "lines"
+            | "byte"
+            | "bytes"
+            | "crate"
+            | "crates"
+            | "item"
+            | "items"
+            | "entry"
+            | "entries"
+            | "record"
+            | "records"
+            | "row"
+            | "rows"
+            | "shard"
+            | "shards"
+            | "job"
+            | "jobs"
+            | "step"
+            | "steps"
+            | "rule"
+            | "rules"
+            | "harness"
+            | "harnesses"
+            | "proof"
+            | "proofs"
+            | "mutant"
+            | "mutants"
+            | "vector"
+            | "vectors"
+            | "fixture"
+            | "fixtures"
+            | "suite"
+            | "suites"
+            | "spec"
+            | "specs"
+            | "page"
+            | "pages"
+            | "part"
+            | "parts"
+            | "chunk"
+            | "chunks"
+            | "block"
+            | "blocks"
+            | "batch"
+            | "batches"
+            | "commit"
+            | "commits"
+            | "node"
+            | "nodes"
+            | "target"
+            | "targets"
+    )
+}
+
+fn is_tally_clause_boundary(ch: char) -> bool {
+    matches!(ch, '|' | '[' | ']' | '(' | ')' | '.' | ';' | ',' | '\n')
+}
+
+fn has_adjacent_counted_noun(left_before_num: &str, right_after_den: &str) -> bool {
+    let right_clause = right_after_den
+        .split(is_tally_clause_boundary)
+        .next()
+        .unwrap_or("");
+    if right_clause
+        .split(|c: char| !is_word_char(c))
+        .filter(|t| !t.is_empty())
+        .take(2)
+        .any(is_counted_tally_noun)
+    {
+        return true;
+    }
+    let left_clause = left_before_num
+        .rsplit(is_tally_clause_boundary)
+        .next()
+        .unwrap_or("");
+    left_clause
+        .split(|c: char| !is_word_char(c))
+        .rev()
+        .filter(|t| !t.is_empty())
+        .take(2)
+        .any(is_counted_tally_noun)
+}
+
+fn is_standalone_bracketed_or_table_ratio(left_before_num: &str, right_after_den: &str) -> bool {
+    let is_decor = |c: char| matches!(c, ' ' | '*' | '_' | '`' | '~');
+    let left_trim = left_before_num.trim_end_matches(is_decor);
+    let right_trim = right_after_den.trim_start_matches(is_decor);
+    if !left_trim.chars().any(is_word_char) && !right_trim.chars().any(is_word_char) {
+        return true;
+    }
+    if (left_trim.ends_with('[') && right_trim.starts_with(']'))
+        || (left_trim.ends_with('(') && right_trim.starts_with(')'))
+    {
+        return true;
+    }
+    left_trim.ends_with('|') && right_trim.starts_with('|')
 }
 
 const MAX_RATIO_CONTEXT_BYTES: usize = 512;
 
-fn has_nearby_score_context_counted(
+fn has_nearby_context_match_counted(
     left_before_num: &str,
     right_after_den: &str,
     ops: &mut usize,
+    predicate: fn(&str) -> bool,
 ) -> Result<bool, String> {
     let left_start = left_before_num.ceil_char_boundary(
         left_before_num
@@ -1873,7 +2059,7 @@ fn has_nearby_score_context_counted(
         if *ops > MAX_HASH_OPS_PER_SCAN {
             return Err("hygiene-work-budget-exceeded".to_owned());
         }
-        if is_score_context_word(tok) {
+        if predicate(tok) {
             return Ok(true);
         }
     }
@@ -1889,12 +2075,26 @@ fn has_nearby_score_context_counted(
         if *ops > MAX_HASH_OPS_PER_SCAN {
             return Err("hygiene-work-budget-exceeded".to_owned());
         }
-        if is_score_context_word(tok) {
+        if predicate(tok) {
             return Ok(true);
         }
     }
 
     Ok(false)
+}
+
+#[cfg(test)]
+fn has_nearby_score_context_counted(
+    left_before_num: &str,
+    right_after_den: &str,
+    ops: &mut usize,
+) -> Result<bool, String> {
+    has_nearby_context_match_counted(
+        left_before_num,
+        right_after_den,
+        ops,
+        is_core_score_context_word,
+    )
 }
 
 fn is_spelled_score_cardinal_word(word: &str) -> bool {
@@ -1959,19 +2159,24 @@ fn is_spelled_score_numerator(lhs: &str) -> Option<usize> {
     if matched > 0 { Some(end) } else { None }
 }
 
-/// Check whether normalized `text` contains a score-contextual `<1..=4 digits>/<denominator>`,
+/// Check whether normalized `text` contains a score-like `<1..=4 digits>/<denominator>`,
 /// `<1..=4 digits> / <denominator>`, `<1..=4 digits> of <denominator>`,
 /// `<1..=4 digits> out of <denominator>`, or spelled-out cardinal numerators, including common
 /// digit-letter homoglyphs (`o` -> `0`, `l`/`i` -> `1`).
-/// Requires nearby score/rating/grade/verdict vocabulary so benign test tallies do not trigger
-/// false positives.
+/// Matches core score/rating/grade/verdict vocabulary unconditionally, extended review/audit/
+/// quality/health/approval/pass/fail vocabulary as well as standalone, bracketed, or
+/// table-cell ratios when not immediately qualified by an explicit counted tally noun
+/// (`tests`, `checks`, `files`, `assertions`, etc.), while excluding chained dates and timestamps.
 fn contains_ratio_score_checked(
     norm: &str,
     denominator: u32,
     ops: &mut usize,
 ) -> Result<bool, String> {
     let denom = denominator.to_string();
-    let mut check_pair = |lhs_raw: &str, rhs_raw: &str| -> Result<bool, String> {
+    let mut check_pair = |lhs_raw: &str,
+                          rhs_raw: &str,
+                          chained_sep: Option<&str>|
+     -> Result<bool, String> {
         *ops = ops.saturating_add(1);
         if *ops > MAX_HASH_OPS_PER_SCAN {
             return Err("hygiene-work-budget-exceeded".to_owned());
@@ -2001,15 +2206,37 @@ fn contains_ratio_score_checked(
             } else {
                 is_spelled_score_numerator(lhs)
             };
-        if let Some(ctx_lhs_end) = numeric_lhs_start {
-            has_nearby_score_context_counted(&lhs[..ctx_lhs_end], &rhs[den_word_len..], ops)
-        } else {
-            Ok(false)
+        let Some(ctx_lhs_end) = numeric_lhs_start else {
+            return Ok(false);
+        };
+        let left_ctx = &lhs[..ctx_lhs_end];
+        let right_ctx = &rhs[den_word_len..];
+        if let Some(sep) = chained_sep
+            && (left_ctx.trim_end_matches(' ').ends_with(sep)
+                || right_ctx.trim_start_matches(' ').starts_with(sep))
+        {
+            return Ok(false);
         }
+        if has_nearby_context_match_counted(left_ctx, right_ctx, ops, is_core_score_context_word)? {
+            return Ok(true);
+        }
+        if has_adjacent_counted_noun(left_ctx, right_ctx) {
+            return Ok(false);
+        }
+        if has_nearby_context_match_counted(
+            left_ctx,
+            right_ctx,
+            ops,
+            is_extended_ratio_score_context_word,
+        )? {
+            return Ok(true);
+        }
+        Ok(is_standalone_bracketed_or_table_ratio(left_ctx, right_ctx))
     };
     for sep in ["/", ":", "\u{00F7}"] {
+        let chained = (sep == "/" || sep == ":").then_some(sep);
         for (sep_idx, _) in norm.match_indices(sep) {
-            if check_pair(&norm[..sep_idx], &norm[sep_idx + sep.len()..])? {
+            if check_pair(&norm[..sep_idx], &norm[sep_idx + sep.len()..], chained)? {
                 return Ok(true);
             }
         }
@@ -2023,7 +2250,7 @@ fn contains_ratio_score_checked(
                 .strip_suffix("out")
                 .filter(|s| s.is_empty() || s.ends_with(' '))
                 .unwrap_or(trimmed);
-            if check_pair(lhs, after)? {
+            if check_pair(lhs, after, None)? {
                 return Ok(true);
             }
         }
@@ -2033,8 +2260,8 @@ fn contains_ratio_score_checked(
 
 /// Check whether normalized `norm` contains a contextual percentage rating label
 /// (`<1..=3 digits>%`, `<1..=3 digits> %`, or `<1..=3 digits> percent`), requiring nearby
-/// rating/verdict vocabulary so ordinary prose about coverage or speedups never triggers
-/// false positives.
+/// rating/review/audit/quality/verdict vocabulary so ordinary prose about coverage or speedups
+/// never triggers false positives.
 fn contains_percentage_score_checked(norm: &str, ops: &mut usize) -> Result<bool, String> {
     let mut check_lhs = |lhs_raw: &str, rhs_raw: &str| -> Result<bool, String> {
         *ops = ops.saturating_add(1);
@@ -2057,7 +2284,12 @@ fn contains_percentage_score_checked(norm: &str, ops: &mut usize) -> Result<bool
                 is_spelled_score_numerator(lhs)
             };
         if let Some(ctx_lhs_end) = numeric_lhs_start {
-            has_nearby_score_context_counted(&lhs[..ctx_lhs_end], rhs_raw, ops)
+            has_nearby_context_match_counted(
+                &lhs[..ctx_lhs_end],
+                rhs_raw,
+                ops,
+                is_percentage_score_context_word,
+            )
         } else {
             Ok(false)
         }
@@ -5299,7 +5531,62 @@ ratio_denominator = 50
             ),
             Ok(true)
         );
-        assert_eq!(contains_ratio_score("42/5o", 50), Ok(false));
+        // Standalone, bracketed, table-contained, and expanded review/audit/quality/health/approval/
+        // pass/fail ratios are rejected, while counted-noun tallies, dates, and timestamps remain allowed.
+        assert_eq!(contains_ratio_score("42/5o", 50), Ok(true));
+        assert_eq!(contains_ratio_score("**42/50**", 50), Ok(true));
+        assert_eq!(contains_ratio_score("[42/50]", 50), Ok(true));
+        assert_eq!(contains_ratio_score("note (42 out of 50) ok", 50), Ok(true));
+        assert_eq!(contains_ratio_score("| summary | 42/50 |", 50), Ok(true));
+        assert_eq!(contains_ratio_score("review: 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("audit 42 out of 50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("quality: 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("health 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("approval 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("pass 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("evaluation 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("assessment 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("readiness 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("consensus 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("confidence 42/50", 50), Ok(true));
+        assert_eq!(contains_ratio_score("score: 42/50 tests", 50), Ok(true));
+        assert_eq!(
+            contains_ratio_score("tests passed; review: 42/50", 50),
+            Ok(true)
+        );
+        assert_eq!(contains_ratio_score("42/5o tests", 50), Ok(false));
+        assert_eq!(contains_ratio_score("files checked: 42/50", 50), Ok(false));
+        assert_eq!(contains_ratio_score("| 42/50 tests |", 50), Ok(false));
+        assert_eq!(contains_ratio_score("2026/50/01", 50), Ok(false));
+        assert_eq!(contains_ratio_score("12:50:00", 50), Ok(false));
+        assert_eq!(contains_ratio_score("path /foo/50/bar", 50), Ok(false));
+        assert_eq!(contains_ratio_score("budget 42/50 widgets", 50), Ok(false));
+        let mut pct_ops = 0usize;
+        let pct_sign = "%";
+        let pct_word = ["per", "cent"].concat();
+        for ctx in [
+            ["rev", "iew"].concat(),
+            ["au", "dit"].concat(),
+            ["qual", "ity"].concat(),
+        ] {
+            let sample_sym = format!("{ctx} 96{pct_sign}");
+            let sample_word = format!("{ctx} 96 {pct_word}");
+            assert_eq!(
+                contains_percentage_score_checked(&sample_sym, &mut pct_ops),
+                Ok(true)
+            );
+            assert_eq!(
+                contains_percentage_score_checked(&sample_word, &mut pct_ops),
+                Ok(true)
+            );
+        }
+        assert_eq!(
+            contains_percentage_score_checked(
+                &format!("coverage 96{pct_sign} must fail"),
+                &mut pct_ops
+            ),
+            Ok(false)
+        );
         let tally_denom = 50 * 2;
         let tally_slash = format!("{tally_denom}/{tally_denom} tests passed");
         let tally_of = format!("passed {tally_denom} of {tally_denom} checks");
@@ -5339,7 +5626,7 @@ ratio_denominator = 50
         );
         // Bounded ratio-context scan must remain linear in candidate count (no O(n^2) tokenization)
         // and fail closed at the exact work-budget boundary.
-        let many_tallies = "1/50 ".repeat(400);
+        let many_tallies = "1/50 tests ".repeat(400);
         let mut ratio_ops = 0usize;
         assert_eq!(
             contains_ratio_score_checked(&many_tallies, 50, &mut ratio_ops),
@@ -7584,5 +7871,53 @@ diff --git a/README.md b/README.md
         let exact_limit_short = format!("xx<div x={}", "a".repeat(4_080));
         assert!(strip_html_markup(&exact_limit_short).is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn ratio_boundary_and_counted_noun_guards_fail_closed() {
+        let mut policy = TextHygienePolicy::default();
+        policy.ratio_denominators.insert(10);
+        let r = format!("{}/{}", 9, 10);
+        let r_colon = format!("{}:{}", 9, 10);
+        // Counted tally noun on the left (including empty split tokens from multiple spaces)
+        // suppresses extended ratio context words such as "pass".
+        for benign in [
+            format!("tests  {r} pass"),
+            format!("checks {r} pass"),
+            format!("alpha {r}"),
+            format!("{r} alpha"),
+            format!("alpha [{r} beta"),
+            format!("alpha {r}] beta"),
+            format!("alpha ({r} beta"),
+            format!("alpha {r}) beta"),
+            format!("alpha | {r} beta"),
+            format!("alpha {r} | beta"),
+            format!("review {r}/2026"),
+            format!("review 2026/{r}"),
+            format!("review 12:{r_colon}"),
+        ] {
+            assert_eq!(
+                validate_public_neutrality_with_policy(&benign, &policy),
+                Ok(()),
+                "expected benign ratio boundary text to pass: {benign}"
+            );
+        }
+        // Positive standalone, bracketed, table-cell, and contextual division forms remain rejected.
+        let sample_bracketed = format!("alpha [{r}] beta");
+        let sample_parens = format!("alpha ({r}) beta");
+        let sample_table = format!("alpha | {r} | beta");
+        let sample_div = format!("review 9{}10", '\u{00F7}');
+        for rejected in [
+            sample_bracketed.as_str(),
+            sample_parens.as_str(),
+            sample_table.as_str(),
+            sample_div.as_str(),
+        ] {
+            assert_eq!(
+                validate_public_neutrality_with_policy(rejected, &policy),
+                Err("forbidden-public-neutrality-marker".to_owned()),
+                "expected ratio rating form to be rejected: {rejected}"
+            );
+        }
     }
 }

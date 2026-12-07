@@ -1584,82 +1584,21 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
     let section_idx = fixture_raw
         .find("\"hygiene_regression_cases\"")
         .ok_or_else(|| "missing hygiene_regression_cases section".to_owned())?;
-    let section = &fixture_raw[section_idx..];
-
-    // Parse each `{ ... }` object block in `hygiene_regression_cases` without external crates,
-    // respecting quoted strings so embedded braces (e.g. `\u{63}`) do not truncate an object.
+    let raw_objects = split_case_objects(&fixture_raw[section_idx..])?;
     let mut cases = Vec::new();
-    let mut cursor = 0;
-    while let Some(open_rel) = section[cursor..].find('{') {
-        let obj_start = cursor + open_rel + 1;
-        let bytes = section.as_bytes();
-        let mut i = obj_start;
-        let mut in_string = false;
-        let mut escaped = false;
-        let mut obj_end = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-            } else if b == b'"' {
-                in_string = true;
-            } else if b == b'}' {
-                obj_end = Some(i);
-                break;
-            }
-            i += 1;
-        }
-        let obj_end = obj_end.ok_or_else(|| "unterminated fixture case object".to_owned())?;
-        let obj = &section[obj_start..obj_end];
-        let extract_str = |key: &str| -> Option<String> {
-            let needle = format!("\"{key}\": \"");
-            let pos = obj.find(&needle)? + needle.len();
-            let rest = &obj[pos..];
-            let mut out = String::new();
-            let mut chars = rest.chars();
-            while let Some(ch) = chars.next() {
-                if ch == '"' {
-                    return Some(out);
-                }
-                if ch == '\\' {
-                    if let Some(esc) = chars.next() {
-                        match esc {
-                            '\\' => out.push('\\'),
-                            '"' => out.push('"'),
-                            other => {
-                                out.push('\\');
-                                out.push(other);
-                            }
-                        }
-                    }
-                } else {
-                    out.push(ch);
-                }
-            }
-            None
-        };
-        let id = extract_str("id").ok_or_else(|| "missing fixture id".to_owned())?;
-        let text = extract_str("text").ok_or_else(|| format!("missing text for `{id}`"))?;
-        let expected_exit = if obj.contains("\"expected_exit\": 0") {
-            0_u64
-        } else if obj.contains("\"expected_exit\": 1") {
-            1_u64
-        } else {
-            return Err(format!("missing expected_exit for `{id}`"));
-        };
-        let expected_reason = extract_str("expected_reason");
+    for obj in &raw_objects {
+        let id =
+            parse_json_string_field(obj, "id").ok_or_else(|| "missing fixture id".to_owned())?;
+        let text = parse_json_string_field(obj, "text")
+            .ok_or_else(|| format!("missing text for `{id}`"))?;
+        let expected_exit = parse_json_i32_field(obj, "expected_exit")
+            .ok_or_else(|| format!("missing expected_exit for `{id}`"))?;
+        let expected_reason = parse_json_string_field(obj, "expected_reason");
         cases.push((id, text, expected_exit, expected_reason));
-        cursor = obj_end + 1;
     }
     assert!(
-        cases.len() >= 11,
-        "expected encoding, spaced-prefix, domain, and benign hygiene regression cases"
+        cases.len() >= 19,
+        "expected encoding, spaced-prefix, domain, ratio, and benign hygiene regression cases"
     );
 
     let tmp = create_private_temp_dir("munio-hygiene-fixture")?;
@@ -1669,7 +1608,7 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         .map_err(|e| format!("read pinned rules: {e}"))?;
     let rules_path = tmp.join("synthetic-regression-rules.toml");
     let synthetic_extra = format!(
-        "{pinned_raw}\nterm_sha256 = {}\nlettered_prefix_sha256 = {}\nnumbered_prefix_sha256 = {}:1\nforbidden_domain = corp.example.invalid\n",
+        "{pinned_raw}\nterm_sha256 = {}\nlettered_prefix_sha256 = {}\nnumbered_prefix_sha256 = {}:1\nforbidden_domain = corp.example.invalid\nratio_denominator = 50\n",
         munio_crypto::digest::sha256(b"cobalt").to_hex(),
         munio_crypto::digest::sha256(b"channel").to_hex(),
         munio_crypto::digest::sha256(b"epoch").to_hex(),
@@ -2543,6 +2482,147 @@ fn governance_cases_ruleset_invariant_fixture_matches_expected_outcomes() -> Res
             ),
             Ok(()) => {
                 return Err(format!("ruleset invariant case `{id}` unexpectedly passed"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn governance_cases_workflow_binding_fixture_matches_expected_outcomes() -> Result<(), String> {
+    let fixture_raw = include_str!("fixtures/governance-cases.json");
+    let section_idx = fixture_raw
+        .find("\"workflow_binding_regression_cases\"")
+        .ok_or_else(|| "missing workflow_binding_regression_cases section".to_owned())?;
+    let cases = split_case_objects(&fixture_raw[section_idx..])?;
+    assert_eq!(
+        cases.len(),
+        12,
+        "expected 12 workflow binding regression fixture cases"
+    );
+
+    let root = repo_root()?;
+    let base_ci = fs::read_to_string(root.join(".github/workflows/ci.yml"))
+        .map_err(|e| format!("read ci.yml: {e}"))?;
+    let base_meta = fs::read_to_string(root.join(".github/workflows/pr-metadata.yml"))
+        .map_err(|e| format!("read pr-metadata.yml: {e}"))?;
+
+    for case in &cases {
+        let id = parse_json_string_field(case, "id").ok_or_else(|| "case-missing-id".to_owned())?;
+        let mutation = parse_json_string_field(case, "mutation")
+            .ok_or_else(|| format!("case {id} missing mutation"))?;
+        let expected_reason = parse_json_string_field(case, "expected_reason")
+            .ok_or_else(|| format!("case {id} missing expected_reason"))?;
+
+        let tmp = make_temp_seed(&id)?;
+        let _guard = TempDirGuard(tmp.clone());
+        match mutation.as_str() {
+            "ci_quoted_continue_on_error" => {
+                let mutated = base_ci.replace(
+                    "    name: Pull Request Neutrality\n",
+                    "    name: Pull Request Neutrality\n    \"continue-on-error\": true\n",
+                );
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "ci_quoted_if_false" => {
+                let mutated = base_ci.replace(
+                    "    if: github.event_name == 'pull_request'\n",
+                    "    'if': false\n",
+                );
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "ci_step_shell_override" => {
+                let mutated = base_ci.replace(
+                    "        env:\n          PR_BASE_SHA:",
+                    "        shell: sh\n        env:\n          PR_BASE_SHA:",
+                );
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "ci_step_working_directory_override" => {
+                let mutated = base_ci.replace(
+                    "        env:\n          PR_BASE_SHA:",
+                    "        working-directory: /tmp\n        env:\n          PR_BASE_SHA:",
+                );
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "ci_job_defaults_override" => {
+                let mutated = base_ci.replace(
+                    "    name: Pull Request Neutrality\n",
+                    "    name: Pull Request Neutrality\n    defaults:\n      run:\n        shell: sh\n",
+                );
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "ci_job_container_override" => {
+                let mutated = base_ci.replace(
+                    "    name: Pull Request Neutrality\n",
+                    "    name: Pull Request Neutrality\n    container: alpine:3.20\n",
+                );
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "ci_workflow_defaults_override" => {
+                let mutated = format!("defaults:\n  run:\n    shell: sh\n{base_ci}");
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "ci_pr_branch_filter_drift" => {
+                let mutated = base_ci.replacen("branches: [\"main\"]", "branches: [\"dev\"]", 1);
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "ci_pr_paths_filter" => {
+                let mutated = base_ci.replacen(
+                    "    branches: [\"main\"]\n",
+                    "    branches: [\"main\"]\n    paths:\n      - \"src/**\"\n",
+                    1,
+                );
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "ci_pr_branches_ignore_filter" => {
+                let mutated = base_ci.replacen(
+                    "    branches: [\"main\"]\n",
+                    "    branches-ignore: [\"main\"]\n",
+                    1,
+                );
+                fs::write(tmp.join(".github/workflows/ci.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "meta_quoted_paths_ignore_filter" => {
+                let mutated = base_meta.replace(
+                    "    branches: [\"main\"]\n",
+                    "    branches: [\"main\"]\n    \"paths-ignore\": [\"docs/**\"]\n",
+                );
+                fs::write(tmp.join(".github/workflows/pr-metadata.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            "meta_extra_env_override" => {
+                let mutated = base_meta.replace(
+                    "          PR_BODY: ${{ github.event.pull_request.body }}\n",
+                    "          PR_BODY: ${{ github.event.pull_request.body }}\n          BASH_ENV: /tmp/bypass\n",
+                );
+                fs::write(tmp.join(".github/workflows/pr-metadata.yml"), mutated)
+                    .map_err(|e| e.to_string())?;
+            }
+            other => return Err(format!("unknown workflow binding mutation: {other}")),
+        }
+
+        let tmp_str = tmp
+            .to_str()
+            .ok_or_else(|| "non-utf8 temp repo path".to_owned())?;
+        match xtask::run(["policy-check", "--root", tmp_str]) {
+            Err(err) => assert_eq!(
+                err.reason(),
+                expected_reason,
+                "workflow binding case `{id}` returned unexpected reason"
+            ),
+            Ok(()) => {
+                return Err(format!("workflow binding case `{id}` unexpectedly passed"));
             }
         }
     }

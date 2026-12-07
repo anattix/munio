@@ -218,6 +218,125 @@
       "id": "benign-prose-control",
       "text": "Epoch timestamps and channel buffers are validated independently.",
       "expected_exit": 0
+    },
+    {
+      "id": "review-ratio-score-marker",
+      "text": "Review outcome: 46/50",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "audit-ratio-score-marker",
+      "text": "Audit result 47 out of 50",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "standalone-ratio-score-marker",
+      "text": "46/50",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "bracketed-ratio-score-marker",
+      "text": "Summary [46/50] ready",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "table-ratio-score-marker",
+      "text": "| Summary | 46/50 |",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "benign-unit-tests-tally",
+      "text": "46/50 unit tests passed cleanly.",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-files-checked-tally",
+      "text": "Files checked: 46/50",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-date-and-timestamp-control",
+      "text": "Recorded on 2026/50/01 at 12:50:00 UTC.",
+      "expected_exit": 0
+    }
+  ],
+  "workflow_binding_regression_cases": [
+    {
+      "id": "ci-quoted-continue-on-error",
+      "mutation": "ci_quoted_continue_on_error",
+      "expected_exit": 1,
+      "expected_reason": "ci-hygiene-job-drift"
+    },
+    {
+      "id": "ci-quoted-if-false",
+      "mutation": "ci_quoted_if_false",
+      "expected_exit": 1,
+      "expected_reason": "ci-hygiene-job-drift"
+    },
+    {
+      "id": "ci-step-shell-override",
+      "mutation": "ci_step_shell_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-hygiene-step-property"
+    },
+    {
+      "id": "ci-step-working-directory-override",
+      "mutation": "ci_step_working_directory_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-hygiene-step-property"
+    },
+    {
+      "id": "ci-job-defaults-override",
+      "mutation": "ci_job_defaults_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-hygiene-job-property"
+    },
+    {
+      "id": "ci-job-container-override",
+      "mutation": "ci_job_container_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-hygiene-job-property"
+    },
+    {
+      "id": "ci-workflow-defaults-override",
+      "mutation": "ci_workflow_defaults_override",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-workflow-property"
+    },
+    {
+      "id": "ci-pr-branch-filter-drift",
+      "mutation": "ci_pr_branch_filter_drift",
+      "expected_exit": 1,
+      "expected_reason": "invalid-ci-pr-branch-filter"
+    },
+    {
+      "id": "ci-pr-paths-filter",
+      "mutation": "ci_pr_paths_filter",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-pr-trigger-property"
+    },
+    {
+      "id": "ci-pr-branches-ignore-filter",
+      "mutation": "ci_pr_branches_ignore_filter",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-pr-trigger-property"
+    },
+    {
+      "id": "meta-quoted-paths-ignore-filter",
+      "mutation": "meta_quoted_paths_ignore_filter",
+      "expected_exit": 1,
+      "expected_reason": "unsupported-pr-trigger-property"
+    },
+    {
+      "id": "meta-extra-env-override",
+      "mutation": "meta_extra_env_override",
+      "expected_exit": 1,
+      "expected_reason": "pr-metadata-hygiene-job-drift"
     }
   ]
 }
