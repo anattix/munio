@@ -25,8 +25,25 @@ pub struct PayloadFeatures {
 
 /// Classify a payload strictly from its presence vector.
 ///
-/// Whenever any protected indicator is set, the returned [`PayloadClass`] is protected.
+/// Whenever any protected indicator is set, the returned [`PayloadClass`] is protected and maps
+/// uniformly to [`PayloadMode::Sealed`] and [`RequiredSuite::Mne3`].
 /// [`PayloadClass::Unprotected`] is returned if and only if every indicator is `false`.
+///
+/// # Deterministic Precedence Order
+///
+/// When multiple protected indicators are simultaneously `true`, `classify` selects the single
+/// highest-precedence class in the following fixed order:
+/// 1. `has_escrow_secret` -> [`PayloadClass::EscrowSecret`]
+/// 2. `has_plan_sealed_refs` -> [`PayloadClass::PlanWithSealedRefs`]
+/// 3. `has_sealed_resource_value` -> [`PayloadClass::SealedResourceValue`]
+/// 4. `is_backup` -> [`PayloadClass::Backup`]
+/// 5. `is_bundle_at_rest` -> [`PayloadClass::BundleAtRest`]
+/// 6. `has_evidence_pii` -> [`PayloadClass::EvidenceWithPii`]
+/// 7. none set -> [`PayloadClass::Unprotected`]
+///
+/// If future policy differentiates retention or access rules per class (for example, backup
+/// payloads that also contain PII), callers should inspect the full [`PayloadFeatures`] vector
+/// rather than assuming only the highest-precedence class applies.
 #[must_use]
 pub const fn classify(features: &PayloadFeatures) -> PayloadClass {
     if features.has_escrow_secret {
@@ -180,6 +197,53 @@ mod tests {
                 ..PayloadFeatures::default()
             }),
             PayloadClass::EvidenceWithPii
+        );
+
+        // Multi-indicator precedence order:
+        // EscrowSecret > PlanWithSealedRefs > SealedResourceValue > Backup > BundleAtRest > EvidenceWithPii.
+        assert_eq!(
+            classify(&PayloadFeatures {
+                has_escrow_secret: true,
+                has_plan_sealed_refs: true,
+                has_sealed_resource_value: true,
+                is_backup: true,
+                is_bundle_at_rest: true,
+                has_evidence_pii: true,
+            }),
+            PayloadClass::EscrowSecret
+        );
+        assert_eq!(
+            classify(&PayloadFeatures {
+                has_plan_sealed_refs: true,
+                has_sealed_resource_value: true,
+                ..PayloadFeatures::default()
+            }),
+            PayloadClass::PlanWithSealedRefs
+        );
+        assert_eq!(
+            classify(&PayloadFeatures {
+                has_sealed_resource_value: true,
+                is_backup: true,
+                ..PayloadFeatures::default()
+            }),
+            PayloadClass::SealedResourceValue
+        );
+        assert_eq!(
+            classify(&PayloadFeatures {
+                is_backup: true,
+                is_bundle_at_rest: true,
+                has_evidence_pii: true,
+                ..PayloadFeatures::default()
+            }),
+            PayloadClass::Backup
+        );
+        assert_eq!(
+            classify(&PayloadFeatures {
+                is_bundle_at_rest: true,
+                has_evidence_pii: true,
+                ..PayloadFeatures::default()
+            }),
+            PayloadClass::BundleAtRest
         );
     }
 }

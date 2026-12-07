@@ -139,25 +139,29 @@ fn extract_ustar_str(field: &[u8]) -> Result<&str, Mnb1HeaderError> {
     core::str::from_utf8(&field[..len]).map_err(|_| Mnb1HeaderError::InvalidPath)
 }
 
-/// Returns `true` if `stem` (the portion of a path segment before its first `'.'`) matches a
-/// Windows reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`),
-/// case-insensitively.
+/// Returns `true` if `stem` (the portion of a path segment before its first `'.'`), after
+/// trimming any trailing ASCII spaces, matches a Windows reserved device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`), case-insensitively.
 fn is_windows_reserved_device_stem(stem: &[u8]) -> bool {
-    match stem.len() {
+    let mut trimmed = stem;
+    while let Some((&b' ', rest)) = trimmed.split_last() {
+        trimmed = rest;
+    }
+    match trimmed.len() {
         3 => {
-            let a = stem[0].to_ascii_uppercase();
-            let b = stem[1].to_ascii_uppercase();
-            let c = stem[2].to_ascii_uppercase();
+            let a = trimmed[0].to_ascii_uppercase();
+            let b = trimmed[1].to_ascii_uppercase();
+            let c = trimmed[2].to_ascii_uppercase();
             matches!(
                 (a, b, c),
                 (b'C', b'O', b'N') | (b'P', b'R', b'N') | (b'A', b'U', b'X') | (b'N', b'U', b'L')
             )
         }
         4 => {
-            let a = stem[0].to_ascii_uppercase();
-            let b = stem[1].to_ascii_uppercase();
-            let c = stem[2].to_ascii_uppercase();
-            let d = stem[3];
+            let a = trimmed[0].to_ascii_uppercase();
+            let b = trimmed[1].to_ascii_uppercase();
+            let c = trimmed[2].to_ascii_uppercase();
+            let d = trimmed[3];
             matches!((a, b, c), (b'C', b'O', b'M') | (b'L', b'P', b'T'))
                 && (b'1'..=b'9').contains(&d)
         }
@@ -185,7 +189,8 @@ fn validate_segment(seg: &[u8], stem_len: usize) -> Result<(), Mnb1HeaderError> 
 /// (`<`, `>`, `"`, `|`, `?`, `*`), leading/trailing `/`, empty segments (`//`), `.` or `..`
 /// components, segments ending in `.` or space, and Windows reserved device names
 /// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`, bare or with extensions,
-/// case-insensitive).
+/// case-insensitive, including stems with trailing ASCII spaces immediately before `'.'`).
+/// Extraction-time filesystem confinement remains an adapter obligation.
 fn validate_confined_path_bytes(bytes: &[u8]) -> Result<(), Mnb1HeaderError> {
     if bytes.is_empty() || bytes.len() > MAX_USTAR_PATH_LEN {
         return Err(Mnb1HeaderError::InvalidPath);
@@ -411,7 +416,11 @@ mod kani_proofs {
             while dot < seg.len() && seg[dot] != b'.' {
                 dot += 1;
             }
-            let stem = &seg[..dot];
+            let mut trimmed_end = dot;
+            while trimmed_end > 0 && seg[trimmed_end - 1] == b' ' {
+                trimmed_end -= 1;
+            }
+            let stem = &seg[..trimmed_end];
             if stem.len() == 3 {
                 let s0 = stem[0].to_ascii_uppercase();
                 let s1 = stem[1].to_ascii_uppercase();
@@ -683,19 +692,29 @@ mod tests {
             "a/sp ",
             "CON",
             "con.txt",
+            "CON .txt",
+            "con   .txt",
             "a/con.txt/b",
+            "dir/con .txt",
             "PRN",
             "prn.log",
+            "PRN  .log",
             "AUX",
             "x/aux.txt",
+            "aux .ext/file.txt",
             "NUL",
             "nul.bin",
+            "nul .a.b",
             "COM1",
             "com9.txt",
+            "COM1 .tar",
+            "com9   .txt",
             "a/COM1.tar.gz",
             "CON.a.b",
             "LPT1",
             "lpt9.dat",
+            "LPT1 .bin",
+            "lpt9  .gz",
             "CONIN$",
             "conin$",
             "CONOUT$",
@@ -710,6 +729,15 @@ mod tests {
                 parse(&hdr, limits, 0),
                 Err(Mnb1HeaderError::InvalidPath),
                 "expected InvalidPath for {bad_name:?}"
+            );
+        }
+
+        // Legitimate non-reserved names with spaces remain admitted.
+        for ok_name in ["my file.txt", "cone .txt", "dir/sub file.v2.tar"] {
+            let hdr = make_valid_header(ok_name, "", 0, b'0');
+            assert!(
+                parse(&hdr, limits, 0).is_ok(),
+                "expected valid path for {ok_name:?}"
             );
         }
 

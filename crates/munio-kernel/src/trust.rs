@@ -497,17 +497,37 @@ pub fn reconcile(
     )
 }
 
-/// Freshness-anchor observation used during restore admission.
+/// Anchored historical checkpoint binding a trailing backup epoch to its verified digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchoredCheckpoint {
+    /// Epoch of the anchored historical checkpoint.
+    pub epoch: u64,
+    /// Canonical SHA-512 checkpoint digest committed by the anchor at `epoch`.
+    pub digest: Sha512Digest,
+}
+
+/// Freshness-anchor observation used during restore admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreAnchorRead {
-    /// Caller/adapter assertion that the anchor returned a cryptographically verified fresh epoch,
-    /// anchored checkpoint digest, and anchored replay-chain completeness status.
+    /// Caller/adapter assertion that the anchor returned a cryptographically verified fresh
+    /// tenant-bound epoch, latest checkpoint digest, and optional verified replay-chain origin
+    /// checkpoint.
     FreshVerified {
+        /// Tenant identifier authenticated on the anchor observation.
+        tenant_id: TenantId,
         /// Latest epoch acknowledged by the independent anchor.
         anchor_epoch: u64,
         /// Canonical SHA-512 checkpoint digest committed by the anchor at `anchor_epoch`.
         anchor_digest: Sha512Digest,
-        /// Whether the anchored checkpoint chain from `backup_epoch` to `anchor_epoch` is complete.
+        /// Optional verified historical checkpoint at the start of an anchored replay chain
+        /// leading to `(anchor_epoch, anchor_digest)`.
+        ///
+        /// Replay is authorized only when `replay_origin` is `Some(origin)` with
+        /// `origin.epoch == backup_epoch && origin.digest == *backup_digest` and
+        /// `chain_complete == true`.
+        replay_origin: Option<AnchoredCheckpoint>,
+        /// Whether the anchored checkpoint chain from `replay_origin` to
+        /// `(anchor_epoch, anchor_digest)` is complete.
         chain_complete: bool,
     },
     /// Anchor response was stale (nonce mismatch).
@@ -518,55 +538,74 @@ pub enum RestoreAnchorRead {
     Unverifiable,
 }
 
-/// Epoch-fenced, digest-bound restore admission decision.
+/// Epoch-fenced, tenant-bound, digest-bound restore admission decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreDecision {
-    /// Backup epoch equals the fresh anchor epoch, `local_epoch <= anchor_epoch`, and
-    /// `backup_digest` matches the anchored checkpoint digest; safe to admit.
+    /// Backup and anchor match `expected_tenant`, `backup_epoch == anchor_epoch`,
+    /// `local_epoch <= anchor_epoch`, and `backup_digest` matches `anchor_digest`; safe to admit.
     Admit,
-    /// Backup epoch equals the fresh anchor epoch and `local_epoch <= anchor_epoch`, but
-    /// `backup_digest` does not match the anchored checkpoint digest (same-epoch fork/equivocation).
+    /// Backup and anchor match `expected_tenant` and `local_epoch <= anchor_epoch`, but
+    /// `backup_digest` does not match the anchored checkpoint digest for `backup_epoch`
+    /// (either same-epoch equivocation against `anchor_digest` or trailing-epoch mismatch against
+    /// `replay_origin.digest`).
     DigestMismatch,
-    /// Backup trails the fresh anchor epoch, local does not exceed the anchor, and the anchored
-    /// replay chain is complete.
+    /// Backup and anchor match `expected_tenant`, backup trails `anchor_epoch`,
+    /// `local_epoch <= anchor_epoch`, `chain_complete` is `true`, and `replay_origin` matches
+    /// `(backup_epoch, backup_digest)`.
     ReplayRequired,
-    /// Either the backup epoch or the local epoch exceeds the fresh anchor epoch; refuse before
-    /// any replay or admission to prevent unanchored forks or forged-epoch admission.
+    /// Backup and anchor match `expected_tenant`, and either `backup_epoch` or `local_epoch`
+    /// exceeds `anchor_epoch`; refuse before any replay or admission to prevent unanchored forks
+    /// or forged-epoch admission.
     AheadOfAnchor,
-    /// Anchor is missing/stale/unverifiable or the replay chain is incomplete; stay fenced.
+    /// Tenant mismatch, missing/stale/unverifiable anchor, missing/misaligned `replay_origin`,
+    /// or incomplete replay chain; stay fenced.
     Refused,
 }
 
-/// Decide whether a backup at `(backup_epoch, backup_digest)` may be admitted as authoritative
-/// given `local_epoch` and `anchor_read`.
+/// Decide whether a tenant-bound backup at `(backup_tenant, backup_epoch, backup_digest)` may be
+/// admitted as authoritative for `expected_tenant` given `local_epoch` and `anchor_read`.
 ///
-/// Admission rules under a fresh verified anchor:
+/// Admission rules:
+/// - Tenant binding is enforced first: if `backup_tenant != expected_tenant`, or if `anchor_read`
+///   is not [`RestoreAnchorRead::FreshVerified`], or if `anchor.tenant_id != expected_tenant`,
+///   returns [`RestoreDecision::Refused`] before evaluating any epoch or digest.
 /// - If `backup_epoch > anchor_epoch || local_epoch > anchor_epoch`, returns
 ///   [`RestoreDecision::AheadOfAnchor`] unconditionally (even if `chain_complete == true` or
 ///   `backup_digest == anchor_digest`).
 /// - If `backup_epoch == anchor_epoch` (and hence `local_epoch <= anchor_epoch`), returns
 ///   [`RestoreDecision::Admit`] if and only if `backup_digest == anchor_digest`, otherwise
 ///   [`RestoreDecision::DigestMismatch`].
-/// - If `backup_epoch < anchor_epoch` (and `local_epoch <= anchor_epoch`), returns
-///   [`RestoreDecision::ReplayRequired`] when `chain_complete` is `true`, otherwise
-///   [`RestoreDecision::Refused`].
-/// - If the freshness anchor is missing, stale, or unverifiable, returns
-///   [`RestoreDecision::Refused`].
+/// - If `backup_epoch < anchor_epoch` (and `local_epoch <= anchor_epoch`), requires
+///   `chain_complete == true` and `replay_origin == Some(origin)` with
+///   `origin.epoch == backup_epoch`: returns [`RestoreDecision::ReplayRequired`] if and only if
+///   `origin.digest == *backup_digest`, [`RestoreDecision::DigestMismatch`] when the epoch matches
+///   but `origin.digest != *backup_digest`, and [`RestoreDecision::Refused`] when `chain_complete`
+///   is `false`, `replay_origin` is `None`, or `origin.epoch != backup_epoch`.
 #[must_use]
 pub fn restore_admission(
+    expected_tenant: &TenantId,
+    backup_tenant: &TenantId,
     backup_epoch: u64,
     backup_digest: &Sha512Digest,
     local_epoch: u64,
     anchor_read: &RestoreAnchorRead,
 ) -> RestoreDecision {
+    if backup_tenant != expected_tenant {
+        return RestoreDecision::Refused;
+    }
     let RestoreAnchorRead::FreshVerified {
+        tenant_id,
         anchor_epoch,
         anchor_digest,
+        replay_origin,
         chain_complete,
     } = anchor_read
     else {
         return RestoreDecision::Refused;
     };
+    if tenant_id != expected_tenant {
+        return RestoreDecision::Refused;
+    }
 
     if backup_epoch > *anchor_epoch || local_epoch > *anchor_epoch {
         RestoreDecision::AheadOfAnchor
@@ -577,7 +616,16 @@ pub fn restore_admission(
             RestoreDecision::DigestMismatch
         }
     } else if *chain_complete {
-        RestoreDecision::ReplayRequired
+        match replay_origin {
+            Some(origin) if origin.epoch == backup_epoch => {
+                if origin.digest == *backup_digest {
+                    RestoreDecision::ReplayRequired
+                } else {
+                    RestoreDecision::DigestMismatch
+                }
+            }
+            Some(_) | None => RestoreDecision::Refused,
+        }
     } else {
         RestoreDecision::Refused
     }
@@ -833,17 +881,33 @@ mod kani_proofs {
     #[kani::unwind(66)]
     #[kani::solver(cadical)]
     fn kani_restore_epoch_fence() {
+        let expected_tenant = symbolic_tenant_id();
+        let backup_tenant = symbolic_tenant_id();
+        let anchor_tenant = symbolic_tenant_id();
         let backup_epoch: u64 = kani::any();
         let backup_digest = Sha512Digest::from_bytes(kani::any());
         let local_epoch: u64 = kani::any();
         let anchor_epoch: u64 = kani::any();
         let anchor_digest = Sha512Digest::from_bytes(kani::any());
+        let has_origin: bool = kani::any();
+        let origin_epoch: u64 = kani::any();
+        let origin_digest = Sha512Digest::from_bytes(kani::any());
+        let replay_origin = if has_origin {
+            Some(AnchoredCheckpoint {
+                epoch: origin_epoch,
+                digest: origin_digest,
+            })
+        } else {
+            None
+        };
         let chain_complete: bool = kani::any();
         let kind: u8 = kani::any();
         let anchor = match kind {
             0 => RestoreAnchorRead::FreshVerified {
+                tenant_id: anchor_tenant.clone(),
                 anchor_epoch,
                 anchor_digest,
+                replay_origin,
                 chain_complete,
             },
             1 => RestoreAnchorRead::Stale,
@@ -851,19 +915,36 @@ mod kani_proofs {
             _ => RestoreAnchorRead::Unverifiable,
         };
 
-        let decision = restore_admission(backup_epoch, &backup_digest, local_epoch, &anchor);
+        let decision = restore_admission(
+            &expected_tenant,
+            &backup_tenant,
+            backup_epoch,
+            &backup_digest,
+            local_epoch,
+            &anchor,
+        );
 
-        // Independent content-binding and epoch-fencing safety invariants.
+        // Independent tenant-binding, content-binding, and epoch-fencing safety invariants.
         if decision == RestoreDecision::Admit {
             assert_eq!(kind, 0);
+            assert_eq!(backup_tenant, expected_tenant);
+            assert_eq!(anchor_tenant, expected_tenant);
             assert_eq!(backup_epoch, anchor_epoch);
             assert!(local_epoch <= anchor_epoch);
             assert_eq!(backup_digest, anchor_digest);
         }
-        if backup_digest != anchor_digest {
-            assert_ne!(decision, RestoreDecision::Admit);
+        if decision == RestoreDecision::ReplayRequired {
+            assert_eq!(kind, 0);
+            assert_eq!(backup_tenant, expected_tenant);
+            assert_eq!(anchor_tenant, expected_tenant);
+            assert!(backup_epoch < anchor_epoch);
+            assert!(local_epoch <= anchor_epoch);
+            assert!(chain_complete);
+            assert!(has_origin);
+            assert_eq!(origin_epoch, backup_epoch);
+            assert_eq!(origin_digest, backup_digest);
         }
-        if kind != 0 {
+        if backup_tenant != expected_tenant || kind != 0 || anchor_tenant != expected_tenant {
             assert_eq!(decision, RestoreDecision::Refused);
         } else if backup_epoch > anchor_epoch || local_epoch > anchor_epoch {
             assert_eq!(decision, RestoreDecision::AheadOfAnchor);
@@ -873,8 +954,12 @@ mod kani_proofs {
             } else {
                 assert_eq!(decision, RestoreDecision::DigestMismatch);
             }
-        } else if chain_complete {
-            assert_eq!(decision, RestoreDecision::ReplayRequired);
+        } else if chain_complete && has_origin && origin_epoch == backup_epoch {
+            if origin_digest == backup_digest {
+                assert_eq!(decision, RestoreDecision::ReplayRequired);
+            } else {
+                assert_eq!(decision, RestoreDecision::DigestMismatch);
+            }
         } else {
             assert_eq!(decision, RestoreDecision::Refused);
         }
@@ -1289,7 +1374,7 @@ mod tests {
                 &restored,
                 &anchor,
                 &[VerifiedFloorReceipt {
-                    tenant_id: t2,
+                    tenant_id: t2.clone(),
                     ..receipt
                 }],
                 100,
@@ -1390,15 +1475,20 @@ mod tests {
         }
 
         // Restore admission fence with anchor checkpoint digest binding.
-        // Backup equals fresh anchor, local <= anchor, and digest matches -> Admit.
+        let d_origin = Sha512Digest::from_bytes([0xCC; 64]);
+        // Backup equals fresh anchor, tenant & digest match, local <= anchor -> Admit.
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 10,
                 &d_match,
                 10,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
+                    replay_origin: None,
                     chain_complete: false,
                 }
             ),
@@ -1406,26 +1496,103 @@ mod tests {
         );
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 10,
                 &d_match,
                 8,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
+                    replay_origin: None,
                     chain_complete: false,
                 }
             ),
             RestoreDecision::Admit
         );
+        // Cross-tenant backup or anchor mismatch -> Refused before evaluating epochs.
+        assert_eq!(
+            restore_admission(
+                &t1,
+                &t2,
+                10,
+                &d_match,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
+                    anchor_epoch: 10,
+                    anchor_digest: d_match,
+                    replay_origin: None,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::Refused
+        );
+        assert_eq!(
+            restore_admission(
+                &t1,
+                &t2,
+                99,
+                &d_match,
+                99,
+                &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
+                    anchor_epoch: 10,
+                    anchor_digest: d_match,
+                    replay_origin: None,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::Refused
+        );
+        assert_eq!(
+            restore_admission(
+                &t1,
+                &t1,
+                10,
+                &d_match,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t2.clone(),
+                    anchor_epoch: 10,
+                    anchor_digest: d_match,
+                    replay_origin: None,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::Refused
+        );
+        assert_eq!(
+            restore_admission(
+                &t1,
+                &t1,
+                99,
+                &d_match,
+                99,
+                &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t2.clone(),
+                    anchor_epoch: 10,
+                    anchor_digest: d_match,
+                    replay_origin: None,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::Refused
+        );
         // Same-epoch fork (backup_epoch == anchor_epoch, differing digest) -> DigestMismatch.
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 10,
                 &d_fork,
                 10,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
+                    replay_origin: None,
                     chain_complete: true,
                 }
             ),
@@ -1433,12 +1600,16 @@ mod tests {
         );
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 10,
                 &d_fork,
                 8,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
+                    replay_origin: None,
                     chain_complete: false,
                 }
             ),
@@ -1447,12 +1618,16 @@ mod tests {
         // Backup ahead of anchor (forged or unanchored epoch) -> AheadOfAnchor even without replay.
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 1000,
                 &d_match,
                 5,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 5,
                     anchor_digest: d_match,
+                    replay_origin: None,
                     chain_complete: false,
                 }
             ),
@@ -1460,12 +1635,16 @@ mod tests {
         );
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 11,
                 &d_match,
                 10,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
+                    replay_origin: None,
                     chain_complete: true,
                 }
             ),
@@ -1474,26 +1653,37 @@ mod tests {
         // Local ahead of anchor -> AheadOfAnchor unconditionally (even if digest matches).
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 10,
                 &d_match,
                 11,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 10,
                     anchor_digest: d_match,
+                    replay_origin: None,
                     chain_complete: true,
                 }
             ),
             RestoreDecision::AheadOfAnchor
         );
-        // Backup trails anchor with local <= anchor -> ReplayRequired iff chain_complete, else Refused.
+        // Trailing backup requires complete chain AND anchored replay_origin matching (epoch, digest).
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 10,
-                &d_fork,
+                &d_origin,
                 10,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 11,
                     anchor_digest: d_match,
+                    replay_origin: Some(AnchoredCheckpoint {
+                        epoch: 10,
+                        digest: d_origin,
+                    }),
                     chain_complete: true,
                 }
             ),
@@ -1501,25 +1691,99 @@ mod tests {
         );
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 8,
-                &d_fork,
+                &d_origin,
                 9,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 11,
                     anchor_digest: d_match,
+                    replay_origin: Some(AnchoredCheckpoint {
+                        epoch: 8,
+                        digest: d_origin,
+                    }),
                     chain_complete: true,
                 }
             ),
             RestoreDecision::ReplayRequired
         );
+        // Trailing backup with matching epoch in replay_origin but forged digest -> DigestMismatch.
         assert_eq!(
             restore_admission(
+                &t1,
+                &t1,
                 10,
                 &d_fork,
                 10,
                 &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
                     anchor_epoch: 11,
                     anchor_digest: d_match,
+                    replay_origin: Some(AnchoredCheckpoint {
+                        epoch: 10,
+                        digest: d_origin,
+                    }),
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::DigestMismatch
+        );
+        // Trailing backup with missing replay_origin or wrong origin epoch -> Refused.
+        assert_eq!(
+            restore_admission(
+                &t1,
+                &t1,
+                10,
+                &d_origin,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
+                    anchor_epoch: 11,
+                    anchor_digest: d_match,
+                    replay_origin: None,
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::Refused
+        );
+        assert_eq!(
+            restore_admission(
+                &t1,
+                &t1,
+                10,
+                &d_origin,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
+                    anchor_epoch: 11,
+                    anchor_digest: d_match,
+                    replay_origin: Some(AnchoredCheckpoint {
+                        epoch: 9,
+                        digest: d_origin,
+                    }),
+                    chain_complete: true,
+                }
+            ),
+            RestoreDecision::Refused
+        );
+        // Incomplete chain -> Refused even when replay_origin matches.
+        assert_eq!(
+            restore_admission(
+                &t1,
+                &t1,
+                10,
+                &d_origin,
+                10,
+                &RestoreAnchorRead::FreshVerified {
+                    tenant_id: t1.clone(),
+                    anchor_epoch: 11,
+                    anchor_digest: d_match,
+                    replay_origin: Some(AnchoredCheckpoint {
+                        epoch: 10,
+                        digest: d_origin,
+                    }),
                     chain_complete: false,
                 }
             ),
@@ -1531,7 +1795,7 @@ mod tests {
             RestoreAnchorRead::Unverifiable,
         ] {
             assert_eq!(
-                restore_admission(100, &d_match, 0, &bad),
+                restore_admission(&t1, &t1, 100, &d_match, 0, &bad),
                 RestoreDecision::Refused
             );
         }

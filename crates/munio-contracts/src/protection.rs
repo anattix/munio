@@ -137,7 +137,7 @@ impl fmt::Display for ProtectionError {
             }
             Self::EmptyRecipientKeyset => f.write_str("recipient key-set identifier is empty"),
             Self::InvalidRecipientKeyset => f.write_str(
-                "recipient key-set identifier must be 1..=128 ASCII bytes ([a-zA-Z0-9._:/-])",
+                "recipient key-set identifier must be 1..=128 ASCII bytes ([a-zA-Z0-9._:/-]) with non-empty, non-dot slash segments",
             ),
             Self::ClassMismatch => {
                 f.write_str("envelope payload class does not match target sealed carrier class")
@@ -148,13 +148,24 @@ impl fmt::Display for ProtectionError {
 
 impl core::error::Error for ProtectionError {}
 
+/// Validate an opaque recipient key-set identifier.
+///
+/// Identifiers are treated as opaque logical lookup keys (adapters must never interpolate them
+/// directly into filesystem paths or unescaped URLs), and defensively reject leading/trailing
+/// `'/'`, empty (`//`), `.`, and `..` segments.
 fn is_valid_recipient_keyset_id(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_RECIPIENT_KEYSET_ID_LEN
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+    if bytes.is_empty() || bytes.len() > MAX_RECIPIENT_KEYSET_ID_LEN {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+    {
+        return false;
+    }
+    raw.split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 /// Validated reference to an `mne3`-sealed encrypted envelope.
@@ -549,7 +560,10 @@ mod tests {
             ),
             Err(ProtectionError::InvalidRecipientKeyset)
         );
-        for bad_ks in ["ks 1", "ks\n1", "ks\0", "ks?1", "ks@1"] {
+        for bad_ks in [
+            "ks 1", "ks\n1", "ks\0", "ks?1", "ks@1", "/ks", "ks/", "ks//1", ".", "..", "../ks",
+            "ks/..", "a/../b", "a/./b",
+        ] {
             assert_eq!(
                 EncryptedEnvelopeRef::new(
                     MNE3_SUITE_ID,
