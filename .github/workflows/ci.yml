@@ -35,6 +35,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy check
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Windows cross-target check
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc
       - name: Nextest suite (CI profile)
         run: cargo nextest run --workspace --locked --profile ci
       - name: Doc tests

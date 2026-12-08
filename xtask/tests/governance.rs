@@ -32,9 +32,14 @@ fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        builder.mode(0o700);
+        let builder = {
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         match builder.create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -102,19 +107,24 @@ fn parse_json_string_field(obj: &str, key: &str) -> Option<String> {
     let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
     let after_open = after_colon.strip_prefix('"')?;
     let mut out = String::new();
-    let mut escaped = false;
-    for ch in after_open.chars() {
-        if escaped {
-            match ch {
+    let mut chars = after_open.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
                 other => out.push(other),
             }
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
         } else if ch == '"' {
             return Some(out);
         } else {
@@ -567,6 +577,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/hygiene.rs",
         "xtask/src/evidence.rs",
         "xtask/src/mutants.rs",
+        "xtask/src/supervisor.rs",
         "crates/munio-contracts/src/ids.rs",
         "crates/munio-contracts/src/mcj1.rs",
         "crates/munio-contracts/src/plan.rs",
@@ -1603,8 +1614,8 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         cases.push((id, text, expected_exit, expected_reason));
     }
     assert!(
-        cases.len() >= 19,
-        "expected encoding, spaced-prefix, domain, ratio, and benign hygiene regression cases"
+        cases.len() >= 24,
+        "expected encoding, spaced/glued-prefix, domain, ratio, and benign hygiene regression cases"
     );
 
     let tmp = create_private_temp_dir("munio-hygiene-fixture")?;

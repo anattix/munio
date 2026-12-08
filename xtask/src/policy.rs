@@ -2698,8 +2698,12 @@ jobs:
             Ok(vec!["echo a".to_owned(), "echo b".to_owned()])
         );
         assert_eq!(parse_shell_statements("echo ok \\"), Err(()));
+        assert_eq!(parse_shell_statements("! echo ok"), Err(()));
+        assert_eq!(parse_shell_statements("echo ok; true"), Err(()));
         assert_eq!(parse_shell_statements("echo ok; :"), Err(()));
         assert_eq!(parse_shell_statements("echo ok; exit 0"), Err(()));
+        assert_eq!(parse_shell_statements("set +e; echo ok"), Err(()));
+        assert_eq!(parse_shell_statements("set +o pipefail; echo ok"), Err(()));
         assert_eq!(
             parse_yaml_kv_strict(": missing-key"),
             Err("malformed-workflow-yaml".to_owned())
@@ -4267,6 +4271,25 @@ jobs:
                     "indent-8 sibling property must not be absorbed into the run block"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn parse_shell_statements_rejects_every_exit_masking_or_errexit_bypass_form() {
+        assert!(parse_shell_statements("set -euo pipefail\ncargo xtask policy-check").is_ok());
+        for bypass in [
+            "! cargo xtask policy-check",
+            "true",
+            ":",
+            "exit 0",
+            "set +e\ncargo xtask policy-check",
+            "set +o pipefail\ncargo xtask policy-check",
+        ] {
+            assert_eq!(
+                parse_shell_statements(bypass),
+                Err(()),
+                "expected shell statement bypass to be rejected: {bypass:?}"
+            );
         }
     }
 }
