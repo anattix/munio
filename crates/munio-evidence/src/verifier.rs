@@ -11,6 +11,7 @@ use core::fmt;
 use munio_contracts::digest::{Sha256Digest, Sha512Digest};
 use munio_contracts::ids::format_escaped_bounded;
 use munio_contracts::mcj1::{self, JsonValue, Mcj1Error};
+use munio_crypto::digest::sha256;
 
 use crate::base64::{decode_standard, encode_standard};
 use crate::ocsf::eligible_ocsf_class_uid;
@@ -245,7 +246,9 @@ pub enum SignatureContext {
     /// Payload: untagged canonical MCJ-1 JSON of the legacy 0.1 record with the entire
     /// `"signature"` member removed.
     LegacyOuterRecord,
-    /// Embedded legacy 0.1 `legacy_source.original_signature` inside an imported 0.2 record.
+    /// Embedded legacy 0.1 `legacy_source.original_signature` verified during legacy `0.1` -> `0.2`
+    /// import adaptation ([`adapt_legacy_01_to_02`]) and subsequent authentication of the imported
+    /// `0.2` record ([`verify_evidence_authenticated`]).
     ///
     /// Payload: untagged canonical MCJ-1 JSON of the decoded original legacy 0.1 record with the
     /// entire `"signature"` member removed.
@@ -353,7 +356,6 @@ pub struct LegacyImportContext {
 ///
 /// ```
 /// use munio_contracts::mcj1::JsonValue;
-/// use munio_crypto::digest::sha256;
 /// use munio_evidence::verifier::{
 ///     AuthorityOrigin, DispatchBranch, EvidenceError, EvidenceProfile, SchemaValidatedEvidence,
 ///     SignatureVerificationState, validate_evidence_schema_bytes,
@@ -361,7 +363,7 @@ pub struct LegacyImportContext {
 ///
 /// # fn main() -> Result<(), EvidenceError> {
 /// let raw = br#"{"schema_version":"0.2","record_id":"rec-doc-1","tenant_id":"tenant-1","authority":{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null},"critical_extensions":[],"signature":{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"agent","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","check":{"check_id":"CIS-1.1","pack_id":"cis","pack_version":"1.0.0"},"mappings":[{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0"}],"result":{"status":"pass","status_id":1}}"#;
-/// let ev: SchemaValidatedEvidence = validate_evidence_schema_bytes(raw, sha256)?;
+/// let ev: SchemaValidatedEvidence = validate_evidence_schema_bytes(raw)?;
 /// assert_eq!(ev.branch(), DispatchBranch::Current02);
 /// assert_eq!(ev.profile(), EvidenceProfile::ComplianceAssessment);
 /// assert_eq!(ev.origin(), AuthorityOrigin::Native);
@@ -567,7 +569,6 @@ impl SchemaValidatedEvidence {
 /// Valid authenticated records are obtained exclusively via [`verify_evidence_authenticated`]:
 ///
 /// ```
-/// use munio_crypto::digest::sha256;
 /// use munio_evidence::verifier::{
 ///     AuthenticatedEvidence, EvidenceError, EvidenceSignatureVerifier, SchemaValidatedEvidence,
 ///     SignatureContext, SignatureEnvelope, verify_evidence_authenticated,
@@ -593,7 +594,7 @@ impl SchemaValidatedEvidence {
 ///
 /// # fn main() -> Result<(), EvidenceError> {
 /// let raw = br#"{"schema_version":"0.2","record_id":"rec-doc-2","tenant_id":"tenant-1","authority":{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null},"critical_extensions":[],"signature":{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"agent","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","check":{"check_id":"CIS-1.1","pack_id":"cis","pack_version":"1.0.0"},"mappings":[{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0"}],"result":{"status":"pass","status_id":1}}"#;
-/// let auth = verify_evidence_authenticated(raw, sha256, &TestOnlyAcceptAllVerifier)?;
+/// let auth = verify_evidence_authenticated(raw, &TestOnlyAcceptAllVerifier)?;
 /// let (ev, sig) = inspect_auth(&auth);
 /// assert_eq!(ev.record_id(), "rec-doc-2");
 /// assert_eq!(sig.signer, "agent-01");
@@ -928,26 +929,19 @@ pub const fn status_from_status_id(status_id: i64) -> Option<&'static str> {
 /// [`verify_evidence_authenticated`] to authenticate signatures with a trusted verifier.
 ///
 /// Timestamps (`observation.collected_at`, `import_provenance.imported_at`, `appraised_at`) must
-/// follow the strict RFC 3339 §5.6 subset accepted by [`parse_rfc3339_epoch_millis`]: uppercase
-/// `T` date-time separator, uppercase `Z` or numeric offset `±HH:MM` (`00:00..=23:59`) resolving
-/// to a non-negative Unix instant (`>= 1970-01-01T00:00:00Z`), calendar years `1970..=9999`, up
-/// to 9 fractional second digits (truncated to milliseconds), and leap-second `60` excluded.
+/// follow the strict RFC 3339 §5.6 subset: uppercase `T` date-time separator, uppercase `Z` or
+/// numeric offset `±HH:MM` (`00:00..=23:59`) resolving to a non-negative Unix instant
+/// (`>= 1970-01-01T00:00:00Z`), calendar years `1970..=9999`, up to 9 fractional second digits
+/// (truncated to milliseconds), and leap-second `60` excluded.
 ///
 /// Deterministic legacy record identifiers (`legacy-sha256:<hex>`) hash
 /// [`LEGACY_RECORD_ID_DOMAIN`] concatenated with the MCJ-1 canonical JSON of the unsigned legacy
-/// content (`"signature"` removed), without semantic timestamp normalization: admitted
+/// content (`"signature"` removed) using the built-in FIPS 180-4 SHA-256 implementation
+/// (`munio_crypto::digest::sha256`), without semantic timestamp normalization: admitted
 /// representations of the same signed legacy content share a stable logical identifier regardless
 /// of signature metadata representation, while distinct valid textual encodings of the same
 /// instant (such as different numeric offsets or fractional-second precision) retain distinct
 /// legacy identifiers and raw input bytes remain tracked separately via `raw_sha256`.
-///
-/// # Security requirements
-///
-/// `sha256` **must** implement cryptographic FIPS 180-4 SHA-256 (for example,
-/// `munio_crypto::digest::sha256`). Because `munio-evidence` is `no_std` and depends only on
-/// `munio-contracts`, the hash function is injected by the caller; supplying a constant or
-/// non-cryptographic hash undermines `legacy_source.original_sha256` verification, inline
-/// `signature.digest` binding, and collision-resistant legacy record identifiers.
 ///
 /// # Errors
 ///
@@ -955,7 +949,6 @@ pub const fn status_from_status_id(status_id: i64) -> Option<&'static str> {
 /// unknown critical extension, or semantic rule failure (`EC-01`..`EC-08`).
 pub fn validate_evidence_schema_bytes(
     raw: &[u8],
-    sha256: impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<SchemaValidatedEvidence, EvidenceError> {
     let text = core::str::from_utf8(raw).map_err(|_| EvidenceError::InvalidUtf8)?;
     let value = mcj1::parse(text).map_err(EvidenceError::InvalidJson)?;
@@ -967,7 +960,7 @@ pub fn validate_evidence_schema_bytes(
     if let Some(ver_val) = obj.get("schema_version") {
         match ver_val {
             JsonValue::String(s) if s == EVIDENCE_SCHEMA_VERSION => {
-                return verify_v02(obj, &value, &sha256);
+                return verify_v02(obj, &value);
             }
             JsonValue::String(other) => {
                 return Err(EvidenceError::UnsupportedVersion {
@@ -981,7 +974,7 @@ pub fn validate_evidence_schema_bytes(
     }
 
     // Absent schema_version: admit read-only 0.1 branch through unified admission helper.
-    verify_legacy_01(raw, obj, &value, &sha256)
+    verify_legacy_01(raw, obj, &value)
 }
 
 /// Schema-validate AND cryptographically authenticate raw evidence JSON bytes.
@@ -992,15 +985,17 @@ pub fn validate_evidence_schema_bytes(
 /// canonical MCJ-1 JSON (excluding `"signature"`). When an imported `0.2` record carries
 /// `legacy_source` and claims `import_provenance.original_signature_check == "verified"`, this
 /// function also decodes the embedded legacy `0.1` record and requires `verifier` to authenticate
-/// `original_signature` over the decoded original canonical payload (failing closed with
+/// `original_signature` over the decoded original canonical payload under
+/// [`SignatureContext::EmbeddedLegacyOriginal`] (failing closed with
 /// [`EvidenceError::SignatureVerificationFailed`] if verification fails). An `"unverifiable"`
 /// claim is preserved explicitly and never promoted to verified.
 ///
+/// Integrity checks (`legacy_source.original_sha256`, inline `signature.digest` binding, and
+/// deterministic `legacy-sha256:<hex>` identifiers) always use the built-in FIPS 180-4 SHA-256
+/// implementation (`munio_crypto::digest::sha256`).
+///
 /// # Security requirements
 ///
-/// - `sha256` **must** implement cryptographic FIPS 180-4 SHA-256 (for example,
-///   `munio_crypto::digest::sha256`); passing a non-cryptographic digest breaks inline signature
-///   digest binding and embedded `legacy_source.original_sha256` verification.
 /// - `verifier` **must** satisfy all [`EvidenceSignatureVerifier`] security requirements, including
 ///   per-signer algorithm pinning and strict key isolation between `0.2` and legacy `0.1` contexts.
 ///
@@ -1010,10 +1005,9 @@ pub fn validate_evidence_schema_bytes(
 /// legacy original signature verification.
 pub fn verify_evidence_authenticated(
     raw: &[u8],
-    sha256: impl Fn(&[u8]) -> Sha256Digest,
     verifier: &dyn EvidenceSignatureVerifier,
 ) -> Result<AuthenticatedEvidence, EvidenceError> {
-    let mut validated = validate_evidence_schema_bytes(raw, &sha256)?;
+    let mut validated = validate_evidence_schema_bytes(raw)?;
     let JsonValue::Object(ref obj) = validated.record else {
         return Err(EvidenceError::NotAnObject);
     };
@@ -1026,7 +1020,6 @@ pub fn verify_evidence_authenticated(
         "signature.algorithm",
         "signature.digest",
         "signature.value",
-        &sha256,
     )?;
     let (outer_context, outer_payload) = match validated.branch {
         DispatchBranch::Current02 => (
@@ -1085,7 +1078,6 @@ pub fn verify_evidence_authenticated(
                     "legacy_source.original_signature.algorithm",
                     "legacy_source.original_signature.digest",
                     "legacy_source.original_signature.value",
-                    &sha256,
                 )?;
                 let orig_payload = legacy_signing_payload(&orig_val)?;
                 verifier
@@ -1195,8 +1187,9 @@ pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), Eviden
 /// Original-signature provenance (`import_provenance.original_signature_check`) is derived
 /// internally and cannot be asserted without cryptographic verification:
 /// - Passing `Some(verifier)` verifies the legacy `0.1` signature over [`legacy_signing_payload`]
-///   in [`SignatureContext::LegacyOuterRecord`] and records `"verified"` on success (failing
-///   closed with [`EvidenceError::SignatureVerificationFailed`] if verification fails).
+///   in [`SignatureContext::EmbeddedLegacyOriginal`] (matching [`verify_evidence_authenticated`]
+///   when authenticating the resulting imported `0.2` record) and records `"verified"` on success,
+///   failing closed with [`EvidenceError::SignatureVerificationFailed`] if verification fails.
 /// - Passing `None` records `"unverifiable"` without promoting the original signature to verified.
 ///
 /// # Import signing sequence
@@ -1213,10 +1206,9 @@ pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), Eviden
 ///
 /// # Security requirements
 ///
-/// - `sha256` **must** implement cryptographic FIPS 180-4 SHA-256 (for example,
-///   `munio_crypto::digest::sha256`) so `legacy_source.original_sha256`, inline `signature.digest`
-///   verification, and deterministic `legacy-sha256:<hex>` identifiers remain cryptographically
-///   sound.
+/// - Integrity digests (`legacy_source.original_sha256`, inline `signature.digest` binding, and
+///   deterministic `legacy-sha256:<hex>` identifiers) always use the built-in FIPS 180-4 SHA-256
+///   implementation (`munio_crypto::digest::sha256`).
 /// - When `original_verifier` is `Some(_)`, it **must** enforce all [`EvidenceSignatureVerifier`]
 ///   security requirements, including dedicated historical `0.1` key isolation.
 ///
@@ -1230,7 +1222,6 @@ pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), Eviden
 pub fn adapt_legacy_01_to_02(
     raw: &[u8],
     ctx: &LegacyImportContext,
-    sha256: impl Fn(&[u8]) -> Sha256Digest,
     original_verifier: Option<&dyn EvidenceSignatureVerifier>,
 ) -> Result<JsonValue, EvidenceError> {
     if ctx.import_ref.is_empty() {
@@ -1246,12 +1237,7 @@ pub fn adapt_legacy_01_to_02(
     validate_prefixed_digest(&ctx.import_digest, "signature.digest")?;
     if let Some(ref sig_val) = ctx.import_signature_value {
         let decoded = validate_signature_value(sig_val, "signature.value")?;
-        validate_inline_signature_digest(
-            &ctx.import_digest,
-            &decoded,
-            "signature.digest",
-            &sha256,
-        )?;
+        validate_inline_signature_digest(&ctx.import_digest, &decoded, "signature.digest")?;
     }
 
     let text = core::str::from_utf8(raw).map_err(|_| EvidenceError::InvalidUtf8)?;
@@ -1259,7 +1245,7 @@ pub fn adapt_legacy_01_to_02(
     let JsonValue::Object(ref orig) = value else {
         return Err(EvidenceError::NotAnObject);
     };
-    let verified_01 = verify_legacy_01(raw, orig, &value, &sha256)?;
+    let verified_01 = verify_legacy_01(raw, orig, &value)?;
 
     let original_signature_check = if let Some(verifier) = original_verifier {
         let orig_sig = extract_signature_envelope(
@@ -1270,17 +1256,16 @@ pub fn adapt_legacy_01_to_02(
             "signature.algorithm",
             "signature.digest",
             "signature.value",
-            &sha256,
         )?;
         let orig_payload = canonical_legacy_signing_payload(orig)?;
         verifier
             .verify_signature(
-                SignatureContext::LegacyOuterRecord,
+                SignatureContext::EmbeddedLegacyOriginal,
                 &orig_payload,
                 &orig_sig,
             )
             .map_err(|_| EvidenceError::SignatureVerificationFailed {
-                context: SignatureContext::LegacyOuterRecord,
+                context: SignatureContext::EmbeddedLegacyOriginal,
             })?;
         OriginalSignatureCheck::Verified
     } else {
@@ -1561,10 +1546,6 @@ fn canonical_v02_outer_signing_payload(
     Ok(payload)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit static diagnostic paths avoid dynamic formatting allocations"
-)]
 fn extract_signature_envelope(
     parent: &BTreeMap<String, JsonValue>,
     key: &'static str,
@@ -1573,7 +1554,6 @@ fn extract_signature_envelope(
     alg_path: &'static str,
     digest_path: &'static str,
     value_path: &'static str,
-    sha256: &impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<SignatureEnvelope, EvidenceError> {
     let sig = require_obj(parent, key)?;
     validate_signature_obj(
@@ -1583,7 +1563,6 @@ fn extract_signature_envelope(
         alg_path,
         digest_path,
         value_path,
-        sha256,
     )?;
     let signer = require_token(sig, signer_path, "signer")?.to_string();
     let algorithm = require_token(sig, alg_path, "algorithm")?.to_string();
@@ -1689,7 +1668,6 @@ fn validate_inline_signature_digest(
     digest: &str,
     decoded_value: &[u8],
     digest_path: &'static str,
-    sha256: &impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<(), EvidenceError> {
     let Some(expected_hex) = digest.strip_prefix("sha256:") else {
         return Err(EvidenceError::SchemaViolation {
@@ -1925,7 +1903,6 @@ fn validate_signature_obj(
     alg_path: &'static str,
     digest_path: &'static str,
     value_path: &'static str,
-    sha256: &impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<(), EvidenceError> {
     for key in sig.keys() {
         if !ALLOWED_SIGNATURE_KEYS.contains(&key.as_str()) {
@@ -1946,7 +1923,7 @@ fn validate_signature_obj(
             });
         };
         let decoded = validate_signature_value(s, value_path)?;
-        validate_inline_signature_digest(digest, &decoded, digest_path, sha256)?;
+        validate_inline_signature_digest(digest, &decoded, digest_path)?;
     }
     Ok(())
 }
@@ -1978,7 +1955,6 @@ fn verify_legacy_01(
     raw: &[u8],
     obj: &BTreeMap<String, JsonValue>,
     full_value: &JsonValue,
-    sha256: &impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<SchemaValidatedEvidence, EvidenceError> {
     admit_legacy_01_object(obj)?;
 
@@ -2043,7 +2019,6 @@ fn verify_legacy_01(
         "signature.algorithm",
         "signature.digest",
         "signature.value",
-        sha256,
     )?;
 
     let unmapped_legacy_fields: Vec<String> = obj
@@ -2082,7 +2057,6 @@ fn verify_legacy_01(
 fn verify_v02(
     obj: &BTreeMap<String, JsonValue>,
     full_value: &JsonValue,
-    sha256: &impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<SchemaValidatedEvidence, EvidenceError> {
     let record_id = require_token(obj, "record_id", "record_id")?;
     let has_legacy_source = obj.contains_key("legacy_source");
@@ -2146,7 +2120,6 @@ fn verify_v02(
         "signature.algorithm",
         "signature.digest",
         "signature.value",
-        sha256,
     )?;
     let subject = require_obj(obj, "subject")?;
     let _ = require_token(subject, "subject.kind", "kind")?;
@@ -2323,7 +2296,7 @@ fn verify_v02(
             });
         };
         let (verified_legacy_id, unmapped, orig_raw_sha) =
-            verify_legacy_source(obj, subject, result, legacy, sha256)?;
+            verify_legacy_source(obj, subject, result, legacy)?;
         if record_id != verified_legacy_id {
             return Err(EvidenceError::LegacyFieldMismatch { field: "record_id" });
         }
@@ -2354,7 +2327,6 @@ fn verify_legacy_source(
     subject: &BTreeMap<String, JsonValue>,
     outer_result: &BTreeMap<String, JsonValue>,
     legacy: &BTreeMap<String, JsonValue>,
-    sha256: &impl Fn(&[u8]) -> Sha256Digest,
 ) -> Result<(String, Vec<String>, String), EvidenceError> {
     // EC-05: reject reserved members fabricating authority or observation.
     for reserved in RESERVED_LEGACY_SOURCE_MEMBERS {
@@ -2426,7 +2398,6 @@ fn verify_legacy_source(
         "legacy_source.original_signature.algorithm",
         "legacy_source.original_signature.digest",
         "legacy_source.original_signature.value",
-        sha256,
     )?;
 
     // EC-04: decode base64, verify SHA-256, and re-validate original bytes under exact 0.1 admission.
@@ -2453,7 +2424,7 @@ fn verify_legacy_source(
             detail: "decoded original bytes root must be a JSON object",
         });
     };
-    let orig_verified = verify_legacy_01(&decoded_bytes, orig_obj, &orig_val, sha256)?;
+    let orig_verified = verify_legacy_01(&decoded_bytes, orig_obj, &orig_val)?;
 
     // EC-05: verify field-map equality against original 0.1 bytes.
     if outer.get("tenant_id") != orig_obj.get("tenant_id") {

@@ -10,8 +10,6 @@ publish.workspace = true
 
 [dependencies]
 munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
-
-[dev-dependencies]
 munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
 
 [lints]

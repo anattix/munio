@@ -47,11 +47,16 @@ munio self evidence verify [--schema-only] [--ocsf] [--] <path|->
   `"signature"` retains only `{"algorithm": ..., "signer": ...}` (excluding `"digest"` and
   `"value"`).
 - `SignatureContext::LegacyOuterRecord` (`"legacy_outer_record"`): Outer signature on a direct
-  legacy 0.1 record. Payload is untagged canonical MCJ-1 JSON of the legacy 0.1 record with the
-  entire `"signature"` member removed.
-- `SignatureContext::EmbeddedLegacyOriginal` (`"embedded_legacy_original"`): Embedded legacy 0.1
-  `legacy_source.original_signature` inside an imported 0.2 record. Payload is untagged canonical
-  MCJ-1 JSON of the decoded original legacy 0.1 record with `"signature"` removed.
+  unadapted legacy 0.1 record verified via `verify_evidence_authenticated`. Payload is untagged
+  canonical MCJ-1 JSON of the legacy 0.1 record with the entire `"signature"` member removed.
+- `SignatureContext::EmbeddedLegacyOriginal` (`"embedded_legacy_original"`): Original legacy 0.1
+  signature verified consistently both during legacy 0.1 -> 0.2 import adaptation
+  (`adapt_legacy_01_to_02` when an original verifier is provided) and when authenticating
+  `legacy_source.original_signature` inside an imported 0.2 record (`verify_evidence_authenticated`).
+  Payload is untagged canonical MCJ-1 JSON of the decoded original legacy 0.1 record with
+  `"signature"` removed. Using the same context at import and authentication guarantees that a
+  policy distinguishing direct legacy records from imported historical archives behaves identically
+  across import adaptation and verification.
 
 Verifiers can therefore enforce distinct trust policies for current domain-separated 0.2 records
 versus historical untagged 0.1 records based solely on `SignatureContext`.

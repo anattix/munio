@@ -1,8 +1,10 @@
 //! Evidence 0.2 five-profile verifier, lossless legacy 0.1 adapter, and pinned OCSF 1.10.0 projections.
 //!
 //! `munio-evidence` is `#![no_std]` (with `alloc`), forbids `unsafe` code, and depends only on
-//! `munio-contracts`. Cryptographic SHA-256 hashing is injected by callers so this crate remains
-//! portable across native and `wasm32-unknown-unknown` targets.
+//! `munio-contracts` and `munio-crypto`. Integrity checks and deterministic legacy record
+//! identifiers use the built-in pure-Rust FIPS 180-4 SHA-256 implementation
+//! (`munio_crypto::digest::sha256`), keeping this crate portable across native and
+//! `wasm32-unknown-unknown` targets without caller-injected hash callbacks.
 
 #![no_std]
 #![forbid(unsafe_code)]

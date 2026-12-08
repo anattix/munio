@@ -51,6 +51,12 @@ jobs:
         run: |
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+      - name: Rustdoc warnings check
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --workspace --no-deps --locked
+          cargo doc --workspace --no-deps --all-features --locked
       - name: Policy and hygiene gates
         run: |
           cargo xtask policy-check

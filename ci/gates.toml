@@ -131,6 +131,17 @@ required_at = ["every-change", "release"]
 expected_exit = 0
 allowed_crates = []
 
+[gates.rustdoc]
+commands = [
+    ["cargo", "doc", "--workspace", "--no-deps", "--locked"],
+    ["cargo", "doc", "--workspace", "--no-deps", "--all-features", "--locked"],
+]
+rustdocflags = "-D warnings"
+network = "none"
+provisioning_network = "declared-mirror"
+required_at = ["every-change", "release"]
+expected_exit = 0
+
 [gates.kani_proofs]
 command = ["cargo", "xtask", "verify-kani"]
 network = "none"

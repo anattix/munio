@@ -17,7 +17,7 @@ use munio_contracts::digest::{
 use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
-use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, sha256};
+use munio_crypto::digest::{digest_cas_object, digest_plan_canonical};
 use munio_evidence::ocsf::{JsonBudgetUsage, measure_object_budget, project_to_ocsf};
 use munio_evidence::verifier::validate_evidence_schema_bytes;
 use munio_kernel::planner::validate_plan_bytes;
@@ -752,7 +752,7 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         Err(code) => return code,
     };
 
-    let verified = match validate_evidence_schema_bytes(&raw, sha256) {
+    let verified = match validate_evidence_schema_bytes(&raw) {
         Ok(v) => v,
         Err(err) => {
             let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
@@ -1342,7 +1342,7 @@ mod tests {
     fn attach_ocsf_projection_syncs_top_level_class_uid_on_native_only_degradation()
     -> Result<(), Box<dyn std::error::Error>> {
         let raw = br#"{"schema_version":"0.2","record_id":"rec-degrade-1","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","check":{"check_id":"c1","pack_id":"p1","pack_version":"1.0"},"mappings":[],"result":{"status":"pass","status_id":1}}"#;
-        let verified = validate_evidence_schema_bytes(raw, sha256)?;
+        let verified = validate_evidence_schema_bytes(raw)?;
         assert_eq!(verified.ocsf_class_uid(), Some(2003));
 
         // 1. Generous budget retains `ocsf_class_uid == 2003` matching `ocsf_projection.class_uid`.

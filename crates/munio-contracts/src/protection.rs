@@ -364,7 +364,7 @@ impl Unprotected for bool {}
 ///
 /// # Boundary Semantics
 ///
-/// Enabling the Cargo feature `custody-seal-gate` exposes [`AssertedCustodySeal::ASSERTED_SEAL`]
+/// Enabling the Cargo feature `custody-seal-gate` exposes `AssertedCustodySeal::ASSERTED_SEAL`
 /// publicly across the unified Cargo feature graph. Because Cargo unifies crate features across a
 /// build, this token is a build-time API-surface caller assertion rather than a Rust-compiler
 /// crate-identity authorization barrier; cryptographic sealing authority belongs to the custody

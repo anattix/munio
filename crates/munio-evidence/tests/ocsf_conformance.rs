@@ -451,7 +451,7 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
     let compliance_json = format!(
         r#"{{"schema_version":"0.2","record_id":"rec-comp-1","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56.789Z"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"CIS-1.1.1","pack_id":"cis-linux","pack_version":"1.0.0"}},"mappings":[{{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0","indicative":true}},{{"framework":"ANSSI","framework_version":"2.0","control_id":"R1","mapping_version":"1.0"}}],"result":{{"status":"fail","status_id":3}}}}"#
     );
-    let comp_ev = validate_evidence_schema_bytes(compliance_json.as_bytes(), sha256)?;
+    let comp_ev = validate_evidence_schema_bytes(compliance_json.as_bytes())?;
     let comp_proj = project_to_ocsf(&comp_ev);
     assert_eq!(comp_ev.ocsf_class_uid(), comp_proj.manifest.class_uid);
     assert_eq!(comp_proj.manifest.class_uid, Some(2003));
@@ -491,8 +491,7 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
 
     // Authenticated compliance projection marks unmapped.munio_verification_state == "authenticated"
     // and produces identical output whether called via `project_authenticated_to_ocsf` or `project_to_ocsf`.
-    let comp_auth =
-        verify_evidence_authenticated(compliance_json.as_bytes(), sha256, &AcceptAllVerifier)?;
+    let comp_auth = verify_evidence_authenticated(compliance_json.as_bytes(), &AcceptAllVerifier)?;
     let comp_auth_proj = project_authenticated_to_ocsf(&comp_auth);
     assert_eq!(comp_auth_proj, project_to_ocsf(comp_auth.evidence()));
     let comp_auth_event = comp_auth_proj
@@ -508,7 +507,7 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
     let inventory_json = format!(
         r#"{{"schema_version":"0.2","record_id":"rec-inv-1","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_C}"}},"subject":{{"kind":"device","id":"dev-01","name":"ward-ws-01","hostname":"ward-ws-01.hosp.local"}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56+01:00"}},"inventory_schema_version":"0.2","snapshot_digest":"{DIG_B}","result":{{"status":"collected"}}}}"#
     );
-    let inv_ev = validate_evidence_schema_bytes(inventory_json.as_bytes(), sha256)?;
+    let inv_ev = validate_evidence_schema_bytes(inventory_json.as_bytes())?;
     let inv_proj = project_to_ocsf(&inv_ev);
     assert_eq!(inv_ev.ocsf_class_uid(), inv_proj.manifest.class_uid);
     assert_eq!(inv_proj.manifest.class_uid, Some(5001));
@@ -523,7 +522,7 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
     let vuln_json = format!(
         r#"{{"schema_version":"0.2","record_id":"rec-vul-1","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_D}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"vulnerability-finding","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"vulnerability_aliases":["CVE-2026-12345","CWE-787","GHSA-abcd-efgh-ijkl"],"advisory_source":{{"format":"csaf","document_id":"CSAF-2026-01","revision":"2"}},"result":{{"status":"affected"}}}}"#
     );
-    let vuln_ev = validate_evidence_schema_bytes(vuln_json.as_bytes(), sha256)?;
+    let vuln_ev = validate_evidence_schema_bytes(vuln_json.as_bytes())?;
     let vuln_proj = project_to_ocsf_with_product(
         &vuln_ev,
         &OcsfProductMetadata {
@@ -546,7 +545,7 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
     let vuln_adv_only = format!(
         r#"{{"schema_version":"0.2","record_id":"rec-vul-2","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_E}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"vulnerability-finding","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"vulnerability_aliases":[],"advisory_source":{{"format":"csaf","document_id":"CSAF-2026-99","revision":"1"}},"result":{{"status":"affected"}}}}"#
     );
-    let vuln_adv_ev = validate_evidence_schema_bytes(vuln_adv_only.as_bytes(), sha256)?;
+    let vuln_adv_ev = validate_evidence_schema_bytes(vuln_adv_only.as_bytes())?;
     let vuln_adv_proj = project_to_ocsf(&vuln_adv_ev);
     assert_eq!(
         vuln_adv_ev.ocsf_class_uid(),
@@ -564,7 +563,7 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
     let service_inv = format!(
         r#"{{"schema_version":"0.2","record_id":"rec-inv-svc","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"service","id":"svc-postgres"}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{DIG_C}","result":{{"status":"collected"}}}}"#
     );
-    let svc_ev = validate_evidence_schema_bytes(service_inv.as_bytes(), sha256)?;
+    let svc_ev = validate_evidence_schema_bytes(service_inv.as_bytes())?;
     let svc_proj = project_to_ocsf(&svc_ev);
     assert_eq!(svc_ev.ocsf_class_uid(), None);
     assert_eq!(svc_proj.manifest.class_uid, None);
@@ -578,7 +577,7 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
     let legacy_01 = format!(
         r#"{{"tenant_id":"t1","asset":{{"asset_id":"a1","aliases":[]}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"c1","pack_id":"pk","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{DIG_A}"}}}}"#
     );
-    let leg_ev = validate_evidence_schema_bytes(legacy_01.as_bytes(), sha256)?;
+    let leg_ev = validate_evidence_schema_bytes(legacy_01.as_bytes())?;
     let leg_proj = project_to_ocsf(&leg_ev);
     assert_eq!(leg_ev.ocsf_class_uid(), Some(2003));
     assert_eq!(leg_proj.manifest.class_uid, Some(2003));
@@ -610,12 +609,10 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
         let adapted = munio_evidence::verifier::adapt_legacy_01_to_02(
             legacy_01.as_bytes(),
             &import_ctx,
-            sha256,
             orig_verifier,
         )?;
         let encoded = adapted.to_canonical_string()?;
-        let auth_imp =
-            verify_evidence_authenticated(encoded.as_bytes(), sha256, &AcceptAllVerifier)?;
+        let auth_imp = verify_evidence_authenticated(encoded.as_bytes(), &AcceptAllVerifier)?;
         let proj_auth = project_authenticated_to_ocsf(&auth_imp);
         let proj_plain = project_to_ocsf(auth_imp.evidence());
         assert_eq!(proj_auth, proj_plain);
@@ -641,7 +638,7 @@ fn ocsf_conformance_validator_rejects_illegal_keys_missing_required_type_mismatc
     let valid_vuln = format!(
         r#"{{"schema_version":"0.2","record_id":"rec-neg","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-1"}},"profile":"vulnerability-finding","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"vulnerability_aliases":["CVE-2026-0001"],"advisory_source":{{"format":"csaf","document_id":"doc-1","revision":"1"}},"result":{{"status":"affected"}}}}"#
     );
-    let ev = validate_evidence_schema_bytes(valid_vuln.as_bytes(), sha256)?;
+    let ev = validate_evidence_schema_bytes(valid_vuln.as_bytes())?;
     let base_event = project_to_ocsf(&ev).event.ok_or("missing base event")?;
 
     // 1. Illegal top-level attribute must be rejected.
@@ -677,7 +674,7 @@ fn ocsf_conformance_validator_rejects_illegal_keys_missing_required_type_mismatc
     let valid_comp = format!(
         r#"{{"schema_version":"0.2","record_id":"rec-comp-neg","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-1"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"CIS-1","pack_id":"cis","pack_version":"1.0"}},"mappings":[],"result":{{"status":"pass","status_id":1}}}}"#
     );
-    let comp_ev = validate_evidence_schema_bytes(valid_comp.as_bytes(), sha256)?;
+    let comp_ev = validate_evidence_schema_bytes(valid_comp.as_bytes())?;
     let comp_base = project_to_ocsf(&comp_ev)
         .event
         .ok_or("missing base compliance event")?;
@@ -741,7 +738,7 @@ fn ocsf_compliance_status_captions_conform_for_all_supported_status_ids()
         let json = format!(
             r#"{{"schema_version":"0.2","record_id":"rec-cap-{status_id}","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56Z"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"CIS-1.1.1","pack_id":"cis-linux","pack_version":"1.0.0"}},"mappings":[],"result":{{"status":"{native_status}","status_id":{status_id}}}}}"#
         );
-        let ev = validate_evidence_schema_bytes(json.as_bytes(), sha256)?;
+        let ev = validate_evidence_schema_bytes(json.as_bytes())?;
         let proj = project_to_ocsf(&ev);
         let event = proj.event.as_ref().ok_or("missing compliance event")?;
         validate_ocsf_event(event, "compliance_finding", 2003, 2)?;
