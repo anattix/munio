@@ -2042,6 +2042,7 @@ struct MetadataDependency<'a> {
 
 struct MetadataPackage<'a> {
     name: &'a str,
+    manifest_path: Option<&'a str>,
     features: BTreeMap<&'a str, Vec<&'a str>>,
     dependencies: Vec<MetadataDependency<'a>>,
 }
@@ -2082,6 +2083,11 @@ fn parse_cargo_metadata_packages(
         if name.is_empty() {
             return Err("invalid-cargo-metadata-json".to_owned());
         }
+        let manifest_path = match pkg_obj.get("manifest_path") {
+            None => None,
+            Some(JsonValue::String(path)) if !path.is_empty() => Some(path.as_str()),
+            _ => return Err("invalid-cargo-metadata-json".to_owned()),
+        };
         let Some(JsonValue::Object(raw_features)) = pkg_obj.get("features") else {
             return Err("invalid-cargo-metadata-json".to_owned());
         };
@@ -2128,6 +2134,7 @@ fn parse_cargo_metadata_packages(
         }
         packages.push(MetadataPackage {
             name: name.as_str(),
+            manifest_path,
             features,
             dependencies,
         });
@@ -2238,6 +2245,201 @@ pub(crate) fn validate_custody_seal_gate_allowlist(
     Ok(())
 }
 
+fn is_rust_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+fn strip_rust_block_comment(rest: &str) -> Option<&str> {
+    let mut tail = rest.strip_prefix("/*")?;
+    let mut depth: usize = 1;
+    while depth > 0 {
+        if let Some(after_open) = tail.strip_prefix("/*") {
+            depth = depth.saturating_add(1);
+            tail = after_open;
+        } else if let Some(after_close) = tail.strip_prefix("*/") {
+            depth -= 1;
+            tail = after_close;
+        } else {
+            let mut chars = tail.chars();
+            if chars.next().is_none() {
+                return Some("");
+            }
+            tail = chars.as_str();
+        }
+    }
+    Some(tail)
+}
+
+fn strip_rust_raw_string(rest: &str) -> Option<&str> {
+    let after_prefix = rest
+        .strip_prefix("br")
+        .or_else(|| rest.strip_prefix("cr"))
+        .or_else(|| rest.strip_prefix('r'))?;
+    let hashes = after_prefix.bytes().take_while(|&b| b == b'#').count();
+    let after_open = after_prefix[hashes..].strip_prefix('"')?;
+    let mut closing = String::with_capacity(hashes + 1);
+    closing.push('"');
+    for _ in 0..hashes {
+        closing.push('#');
+    }
+    Some(after_open.split_once(&closing).map_or("", |(_, tail)| tail))
+}
+
+fn strip_rust_quoted_string(rest: &str) -> Option<&str> {
+    let mut tail = rest
+        .strip_prefix("b\"")
+        .or_else(|| rest.strip_prefix("c\""))
+        .or_else(|| rest.strip_prefix('"'))?;
+    loop {
+        let Some(pos) = tail.find(['\\', '"']) else {
+            return Some("");
+        };
+        let from = &tail[pos..];
+        if let Some(after_quote) = from.strip_prefix('"') {
+            return Some(after_quote);
+        }
+        let mut chars = from[1..].chars();
+        let _ = chars.next();
+        tail = chars.as_str();
+    }
+}
+
+fn strip_rust_char_literal(rest: &str) -> Option<&str> {
+    let after_quote = rest
+        .strip_prefix("b'")
+        .or_else(|| rest.strip_prefix('\''))?;
+    if let Some(after_slash) = after_quote.strip_prefix('\\') {
+        let mut chars = after_slash.chars();
+        let _ = chars.next()?;
+        let (_, tail) = chars.as_str().split_once('\'')?;
+        return Some(tail);
+    }
+    let mut chars = after_quote.chars();
+    let _ = chars.next()?;
+    chars.as_str().strip_prefix('\'')
+}
+
+/// Returns `true` if Rust source code contains an unquoted, uncommented identifier reference to
+/// `ASSERTED_SEAL` or `seal_with_assertion` (including `r#` raw identifiers).
+pub(crate) fn rust_source_uses_custody_seal_construction(source: &str) -> bool {
+    let mut rest = source;
+    while !rest.is_empty() {
+        if let Some(after_slashes) = rest.strip_prefix("//") {
+            rest = after_slashes.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        if let Some(after_comment) = strip_rust_block_comment(rest) {
+            rest = after_comment;
+            continue;
+        }
+        if let Some(after_raw) = strip_rust_raw_string(rest) {
+            rest = after_raw;
+            continue;
+        }
+        if let Some(after_str) = strip_rust_quoted_string(rest) {
+            rest = after_str;
+            continue;
+        }
+        if let Some(after_char) = strip_rust_char_literal(rest) {
+            rest = after_char;
+            continue;
+        }
+        if let Some(after_raw_ident) = rest.strip_prefix("r#") {
+            let ident_len = after_raw_ident
+                .bytes()
+                .take_while(|&b| is_rust_ident_byte(b))
+                .count();
+            if matches!(
+                &after_raw_ident[..ident_len],
+                "ASSERTED_SEAL" | "seal_with_assertion"
+            ) {
+                return true;
+            }
+            rest = &after_raw_ident[ident_len..];
+            continue;
+        }
+        if rest
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| is_rust_ident_byte(b))
+        {
+            let ident_len = rest.bytes().take_while(|&b| is_rust_ident_byte(b)).count();
+            if matches!(&rest[..ident_len], "ASSERTED_SEAL" | "seal_with_assertion") {
+                return true;
+            }
+            rest = &rest[ident_len..];
+            continue;
+        }
+        let mut chars = rest.chars();
+        let _ = chars.next();
+        rest = chars.as_str();
+    }
+    false
+}
+
+fn scan_crate_dir_for_custody_seal_usage(dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            return Err("symlink-in-custody-seal-source-scan".to_owned());
+        }
+        if file_type.is_dir() {
+            if entry.file_name() == "target" {
+                continue;
+            }
+            scan_crate_dir_for_custody_seal_usage(&path)?;
+        } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+        {
+            let content = fs::read_to_string(&path)
+                .map_err(|_| "unreadable-custody-seal-source-file".to_owned())?;
+            if rust_source_uses_custody_seal_construction(&content) {
+                return Err("unauthorized-custody-seal-source-usage".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enforce workspace source-usage restriction for custody seal construction alongside
+/// [`validate_custody_seal_gate_allowlist`].
+///
+/// Because Cargo unifies enabled features across a workspace build, a non-allowlisted workspace
+/// crate could otherwise observe `AssertedCustodySeal::ASSERTED_SEAL` whenever an allowlisted
+/// crate activates `custody-seal-gate`. This check scans all Rust source files belonging to
+/// workspace crates outside `munio-contracts` and `[gates.custody_seal_gate].allowed_crates` and
+/// fails closed on any unquoted, uncommented reference to `ASSERTED_SEAL` or
+/// `seal_with_assertion`.
+pub(crate) fn validate_custody_seal_source_usage(
+    gates_toml: &str,
+    cargo_metadata_json: &str,
+) -> Result<(), String> {
+    let allowed_crates = parse_custody_seal_gate_allowlist(gates_toml)?;
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let packages = parse_cargo_metadata_packages(&parsed)?;
+    for pkg in &packages {
+        if pkg.name == CUSTODY_SEAL_GATE_CRATE || allowed_crates.contains(pkg.name) {
+            continue;
+        }
+        let Some(manifest_path) = pkg.manifest_path else {
+            return Err("missing-package-manifest-path".to_owned());
+        };
+        let Some(pkg_dir) = Path::new(manifest_path).parent() else {
+            return Err("invalid-package-manifest-path".to_owned());
+        };
+        if pkg_dir.as_os_str().is_empty() {
+            return Err("invalid-package-manifest-path".to_owned());
+        }
+        scan_crate_dir_for_custody_seal_usage(pkg_dir)?;
+    }
+    Ok(())
+}
+
 /// Execute all governance policy checks against `repo_root`.
 pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let deny_toml = read_text(repo_root, "deny.toml")?;
@@ -2273,6 +2475,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_gate_network_declarations(&gates_toml)?;
     let cargo_metadata_json = crate::quality::read_workspace_cargo_metadata(repo_root)?;
     validate_custody_seal_gate_allowlist(&gates_toml, &cargo_metadata_json)?;
+    validate_custody_seal_source_usage(&gates_toml, &cargo_metadata_json)?;
     validate_governance_exceptions(
         repo_root,
         &exceptions_toml,
@@ -4820,5 +5023,221 @@ jobs:
             validate_custody_seal_gate_allowlist(allow_custody, optional_dep_benign_safe),
             Ok(())
         );
+    }
+
+    #[test]
+    fn custody_seal_source_usage_blocks_non_allowlisted_consumer_under_unified_feature_graph()
+    -> Result<(), String> {
+        let base_root = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let root = base_root.join(format!(
+            "munio-policy-custody-source-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let contracts_dir = root.join("crates/munio-contracts");
+        let custody_dir = root.join("crates/munio-custody");
+        let consumer_dir = root.join("crates/munio-consumer");
+        fs::create_dir_all(contracts_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(custody_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(consumer_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(consumer_dir.join("target")).map_err(|e| e.to_string())?;
+
+        // Allowlisted custody crate legitimately activates custody-seal-gate and uses both symbols.
+        fs::write(
+            custody_dir.join("src/lib.rs"),
+            "pub fn seal() { let _ = AssertedCustodySeal::ASSERTED_SEAL; Sealed::seal_with_assertion(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        // Build artifacts under target/ are ignored.
+        fs::write(
+            consumer_dir.join("target/generated.rs"),
+            "let _ = AssertedCustodySeal::ASSERTED_SEAL;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        // Non-allowlisted consumer mentions the names only in comments, strings, raw strings, and
+        // unrelated compound identifiers.
+        let benign_consumer = r###"
+// Mention ASSERTED_SEAL and seal_with_assertion in a line comment.
+/* Outer /* nested ASSERTED_SEAL and seal_with_assertion */ comment */
+pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, char, u8) {
+    let _a = "ASSERTED_SEAL \"escaped\" seal_with_assertion";
+    let _b = b"ASSERTED_SEAL";
+    let _c = c"seal_with_assertion";
+    let _d = r#"ASSERTED_SEAL and "quotes" and seal_with_assertion"#;
+    let _e = br##"ASSERTED_SEAL"# still inside"##;
+    let _f = cr#"seal_with_assertion"#;
+    let _g = MY_ASSERTED_SEAL;
+    let _h = my_seal_with_assertion_helper();
+    ("ok", b"ok", r"raw", '\'', b'x')
+}
+"###;
+        fs::write(consumer_dir.join("src/lib.rs"), benign_consumer).map_err(|e| e.to_string())?;
+
+        let allow_custody = "[gates.custody_seal_gate]\nallowed_crates = [\"munio-custody\"]\n";
+        let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+        let unified_graph_meta = format!(
+            r#"{{
+                "packages": [
+                    {{"name":"munio-contracts","manifest_path":"{}","features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[]}},
+                    {{"name":"munio-custody","manifest_path":"{}","features":{{}},"dependencies":[{{"name":"munio-contracts","features":["custody-seal-gate"]}}]}},
+                    {{"name":"munio-consumer","manifest_path":"{}","features":{{}},"dependencies":[{{"name":"munio-contracts","features":[]}}]}}
+                ]
+            }}"#,
+            esc(&contracts_dir.join("Cargo.toml")),
+            esc(&custody_dir.join("Cargo.toml")),
+            esc(&consumer_dir.join("Cargo.toml")),
+        );
+
+        // Feature-activation gate passes because only allowlisted munio-custody activates the
+        // feature, and source-usage gate passes while consumer only mentions the names in literals.
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, &unified_graph_meta),
+            Ok(())
+        );
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, &unified_graph_meta),
+            Ok(())
+        );
+
+        // Even though feature-activation still passes under the shared workspace feature graph
+        // (Cargo unifies munio-custody's feature onto munio-contracts), every attempt by
+        // non-allowlisted munio-consumer to construct or invoke the seal is rejected fail-closed.
+        for forbidden_consumer in [
+            "pub fn f() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = AssertedCustodySeal::r#ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = Sealed::seal_with_assertion(env, tok); }\n",
+            "pub fn f() { let _ = Sealed::r#seal_with_assertion(env, tok); }\n",
+            "pub fn f() { let _q = '\"'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _q = b'\"'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _q = '\\\"'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _q = '\\''; let _ = Sealed::seal_with_assertion(env, tok); }\n",
+            "pub fn f() { let _q = '\\x22'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _q = 'é'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f<'a>(_x: &'a str) { let _s = \"/*\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "// \"\npub fn f() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "/* /* */ */ pub fn f() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = r\"ok\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = r#\"ok\"#; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = br##\"ok\"##; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = cr#\"ok\"#; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = \"a\\\"b\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = b\"ok\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = c\"ok\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+        ] {
+            fs::write(consumer_dir.join("src/lib.rs"), forbidden_consumer)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                validate_custody_seal_gate_allowlist(allow_custody, &unified_graph_meta),
+                Ok(()),
+                "feature allowlist alone passes when only allowlisted crate enables feature"
+            );
+            assert_eq!(
+                validate_custody_seal_source_usage(allow_custody, &unified_graph_meta),
+                Err("unauthorized-custody-seal-source-usage".to_owned()),
+                "source usage gate must reject {forbidden_consumer:?}"
+            );
+        }
+
+        // Direct scanner edge-case controls (nested comments, raw/escaped strings, lifetimes,
+        // unterminated literals, non-ASCII identifiers, target/ exclusion).
+        assert!(!rust_source_uses_custody_seal_construction(
+            "/* outer /* inner ASSERTED_SEAL */ still comment ASSERTED_SEAL */"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "/* unterminated ASSERTED_SEAL"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "let _ = \"unterminated ASSERTED_SEAL"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "let _ = r#\"unterminated ASSERTED_SEAL"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "let _ = r##\"a\"# ASSERTED_SEAL \"##; let _ = b\"ASSERTED_SEAL\"; let _ = c\"seal_with_assertion\";"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "let _ = 'a'; let _ = '\\''; let _ = '\\x22'; let _ = r#type; let _ = éASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = '\\\n'; let _ = ASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = '\\x\n'; let _ = ASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = '\n'; let _ = ASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = ''; let _ = ASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = r#\"ok\"#; let _ = r#type; let _ = ASSERTED_SEAL;"
+        ));
+
+        // Non-Rust files and files inside `target/` are ignored, while nested `src/` files are scanned.
+        fs::write(consumer_dir.join("src/lib.rs"), benign_consumer).map_err(|e| e.to_string())?;
+        fs::write(
+            consumer_dir.join("README.md"),
+            "Documentation referencing ASSERTED_SEAL.\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::create_dir_all(consumer_dir.join("target/generated")).map_err(|e| e.to_string())?;
+        fs::write(
+            consumer_dir.join("target/generated/out.rs"),
+            "pub fn generated() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, &unified_graph_meta),
+            Ok(())
+        );
+        fs::create_dir_all(consumer_dir.join("src/nested")).map_err(|e| e.to_string())?;
+        fs::write(
+            consumer_dir.join("src/nested/evil.rs"),
+            "pub fn evil() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, &unified_graph_meta),
+            Err("unauthorized-custody-seal-source-usage".to_owned())
+        );
+        fs::remove_file(consumer_dir.join("src/nested/evil.rs")).map_err(|e| e.to_string())?;
+
+        // Empty manifest_path, missing manifest_path, and bare manifest_path all fail closed.
+        let empty_manifest = r#"{
+            "packages": [
+                {"name":"munio-contracts","manifest_path":"","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, empty_manifest),
+            Err("invalid-cargo-metadata-json".to_owned())
+        );
+        let missing_manifest = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-consumer","features":{},"dependencies":[]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, missing_manifest),
+            Err("missing-package-manifest-path".to_owned())
+        );
+        let bare_manifest = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-consumer","manifest_path":"Cargo.toml","features":{},"dependencies":[]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, bare_manifest),
+            Err("invalid-package-manifest-path".to_owned())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }

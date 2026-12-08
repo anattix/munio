@@ -298,6 +298,13 @@ pub fn commit_advance(pending: &PendingAdvance, ack: &AnchorAckState) -> Advance
 /// possible after reconciliation without prematurely exhausting the epoch space.
 pub const MAX_RECONCILABLE_FLOOR: u64 = u64::MAX - 2;
 
+/// Maximum caller-supplied `max_receipt_advance` permitted by [`reconcile`].
+///
+/// Bounding `max_receipt_advance` prevents misconfigured callers (for example passing `u64::MAX`)
+/// from collapsing the anchor-advance fence (`anchor.saturating_add(max_receipt_advance)`) into a
+/// vacuous no-op that allows arbitrary jumps toward [`MAX_RECONCILABLE_FLOOR`].
+pub const MAX_RECONCILE_ADVANCE: u64 = 1_000_000;
+
 /// Four-component monotonic floor vector reconciled across restored state, anchor, and receipts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloorVector {
@@ -407,6 +414,10 @@ fn reconcile_iter<I>(
 where
     I: IntoIterator<Item = CheckedFloorInput>,
 {
+    if max_receipt_advance > MAX_RECONCILE_ADVANCE {
+        return ReconcileOutcome::RecoveryRequired;
+    }
+
     let Some((true, true, anchor_floors)) = anchor else {
         return ReconcileOutcome::RecoveryRequired;
     };
@@ -464,6 +475,8 @@ where
 /// Reconcile tenant-bound, verified `restored` floors with `anchor` and endpoint `receipts`.
 ///
 /// Returns [`ReconcileOutcome::RecoveryRequired`] whenever:
+/// - `max_receipt_advance` exceeds [`MAX_RECONCILE_ADVANCE`] (preventing vacuous advance bounds
+///   such as `u64::MAX`);
 /// - `anchor` is missing, stale, unverifiable, or bound to a different tenant than
 ///   `expected_tenant`;
 /// - `restored` or any entry in `receipts` is `Unverified` or bound to a `tenant_id` different
@@ -864,7 +877,8 @@ mod kani_proofs {
             max_receipt_advance,
         );
 
-        if !anchor_present
+        if max_receipt_advance > MAX_RECONCILE_ADVANCE
+            || !anchor_present
             || !nonce_matches
             || !anchor_same_tenant
             || !restored.verified
@@ -873,6 +887,7 @@ mod kani_proofs {
             assert_eq!(res, ReconcileOutcome::RecoveryRequired);
         } else if let ReconcileOutcome::Reconciled(out) = res {
             // Independent safety invariants on every reconciled output.
+            assert!(max_receipt_advance <= MAX_RECONCILE_ADVANCE);
             assert!(out.trust_floor <= MAX_RECONCILABLE_FLOOR);
             assert!(out.revocation_epoch <= MAX_RECONCILABLE_FLOOR);
             assert!(out.profile_epoch <= MAX_RECONCILABLE_FLOOR);
@@ -1323,6 +1338,35 @@ mod tests {
             reconcile(&t1, &restored, &anchor, core::slice::from_ref(&receipt), 3),
             ReconcileOutcome::RecoveryRequired
         );
+        // Caller-supplied max_receipt_advance is bounded by MAX_RECONCILE_ADVANCE so vacuous
+        // bounds such as u64::MAX fail closed.
+        assert_eq!(
+            reconcile(
+                &t1,
+                &restored,
+                &anchor,
+                core::slice::from_ref(&receipt),
+                MAX_RECONCILE_ADVANCE,
+            ),
+            ReconcileOutcome::Reconciled(FloorVector {
+                trust_floor: 7,
+                revocation_epoch: 12,
+                profile_epoch: 4,
+                recovery_generation: 10,
+            })
+        );
+        for over_advance in [MAX_RECONCILE_ADVANCE + 1, u64::MAX] {
+            assert_eq!(
+                reconcile(
+                    &t1,
+                    &restored,
+                    &anchor,
+                    core::slice::from_ref(&receipt),
+                    over_advance,
+                ),
+                ReconcileOutcome::RecoveryRequired
+            );
+        }
         // Each individual component exceeding anchor + max_receipt_advance is rejected on restored
         // and on receipts.
         for over_vec in [

@@ -194,23 +194,56 @@ fn is_windows_reserved_device_stem_trimmed(trimmed: &[u8]) -> bool {
     }
 }
 
-/// Returns `true` if `trimmed` (the segment stem before its first `'.'`, already stripped of
-/// trailing ASCII spaces) ends with a Windows 8.3 short-name tilde-digit suffix (`~` followed by
-/// one or more ASCII digits, such as `PROGRA~1` or `FILE~12`).
-fn is_windows_short_name_tilde_stem(trimmed: &[u8]) -> bool {
-    let Some(last_non_digit) = trimmed.iter().rposition(|b| !b.is_ascii_digit()) else {
-        return false;
-    };
-    last_non_digit + 1 < trimmed.len() && trimmed[last_non_digit] == b'~'
+/// Four-state DFA tracking whether the current segment stem (ignoring trailing ASCII spaces before
+/// the first `'.'`) ends with a Windows 8.3 short-name tilde-digit suffix (`~` followed by one or
+/// more ASCII digits, such as `PROGRA~1` or `FILE~12`).
+///
+/// Computing this in-pass avoids secondary slice scans and keeps symbolic model-checking linear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TildeStemState {
+    None,
+    SawTilde,
+    SawTildeDigits,
+    SawTildeDigitsThenSpace,
 }
 
-fn validate_segment(seg: &[u8], stem_trimmed_len: usize) -> Result<(), Mnb1HeaderError> {
+impl TildeStemState {
+    const fn step(self, b: u8) -> Self {
+        match b {
+            b'~' => Self::SawTilde,
+            b'0'..=b'9' => match self {
+                Self::SawTilde | Self::SawTildeDigits => Self::SawTildeDigits,
+                Self::None | Self::SawTildeDigitsThenSpace => Self::None,
+            },
+            b' ' => match self {
+                Self::SawTildeDigits | Self::SawTildeDigitsThenSpace => {
+                    Self::SawTildeDigitsThenSpace
+                }
+                Self::None | Self::SawTilde => Self::None,
+            },
+            _ => Self::None,
+        }
+    }
+
+    const fn is_short_name(self) -> bool {
+        matches!(self, Self::SawTildeDigits | Self::SawTildeDigitsThenSpace)
+    }
+}
+
+fn validate_segment(
+    seg: &[u8],
+    stem_trimmed_len: usize,
+    is_tilde_short: bool,
+) -> Result<(), Mnb1HeaderError> {
     // Rejects empty segments (`//`), `.`, `..`, and any segment ending in `.` or space.
-    if seg.is_empty() || seg.ends_with(b".") || seg.ends_with(b" ") {
+    let Some(&last) = seg.last() else {
+        return Err(Mnb1HeaderError::InvalidPath);
+    };
+    if last == b'.' || last == b' ' {
         return Err(Mnb1HeaderError::InvalidPath);
     }
     let stem = &seg[..stem_trimmed_len];
-    if is_windows_reserved_device_stem_trimmed(stem) || is_windows_short_name_tilde_stem(stem) {
+    if is_tilde_short || is_windows_reserved_device_stem_trimmed(stem) {
         return Err(Mnb1HeaderError::InvalidPath);
     }
     Ok(())
@@ -236,8 +269,10 @@ fn validate_confined_path_bytes(bytes: &[u8]) -> Result<(), Mnb1HeaderError> {
     }
     let mut seg_start: usize = 0;
     let mut stem_trimmed_len: usize = 0;
+    let mut tilde_state = TildeStemState::None;
     let mut saw_dot = false;
-    for (idx, &b) in bytes.iter().enumerate() {
+    for idx in 0..bytes.len() {
+        let b = bytes[idx];
         if !(0x20..=0x7E).contains(&b)
             || matches!(
                 b,
@@ -248,20 +283,24 @@ fn validate_confined_path_bytes(bytes: &[u8]) -> Result<(), Mnb1HeaderError> {
         }
         if b == b'/' {
             let seg = &bytes[seg_start..idx];
-            validate_segment(seg, stem_trimmed_len)?;
+            validate_segment(seg, stem_trimmed_len, tilde_state.is_short_name())?;
             seg_start = idx + 1;
             stem_trimmed_len = 0;
+            tilde_state = TildeStemState::None;
             saw_dot = false;
         } else if !saw_dot {
             if b == b'.' {
                 saw_dot = true;
-            } else if b != b' ' {
-                stem_trimmed_len = (idx - seg_start) + 1;
+            } else {
+                tilde_state = tilde_state.step(b);
+                if b != b' ' {
+                    stem_trimmed_len = (idx - seg_start) + 1;
+                }
             }
         }
     }
     let seg = &bytes[seg_start..];
-    validate_segment(seg, stem_trimmed_len)
+    validate_segment(seg, stem_trimmed_len, tilde_state.is_short_name())
 }
 
 /// Validate entry count, mode, typeflag, and size bounds for an `MNB-1` archive entry.
@@ -779,6 +818,7 @@ mod kani_proofs {
             kani::assume(seg_end == slice.len() || slice[seg_end] == b'/');
             let mut k = seg_start;
             let mut trimmed_len: usize = 0;
+            let mut tilde_state = TildeStemState::None;
             let mut saw_dot = false;
             while k < seg_end {
                 let c = slice[k];
@@ -786,20 +826,24 @@ mod kani_proofs {
                 if !saw_dot {
                     if c == b'.' {
                         saw_dot = true;
-                    } else if c != b' ' {
-                        trimmed_len = (k - seg_start) + 1;
+                    } else {
+                        tilde_state = tilde_state.step(c);
+                        if c != b' ' {
+                            trimmed_len = (k - seg_start) + 1;
+                        }
                     }
                 }
                 k += 1;
             }
             let seg = &slice[seg_start..seg_end];
             assert!(!seg.is_empty());
-            assert!(seg != b".");
-            assert!(seg != b"..");
+            assert!(!(seg.len() == 1 && seg[0] == b'.'));
+            assert!(!(seg.len() == 2 && seg[0] == b'.' && seg[1] == b'.'));
             let last = seg[seg.len() - 1];
             assert_ne!(last, b'.');
             assert_ne!(last, b' ');
-            assert!(validate_segment(seg, trimmed_len).is_ok());
+            assert!(!tilde_state.is_short_name());
+            assert!(validate_segment(seg, trimmed_len, tilde_state.is_short_name()).is_ok());
         }
     }
 
@@ -859,7 +903,16 @@ mod kani_proofs {
         let is_tilde_short =
             digit_start < stem.len() && digit_start > 0 && stem[digit_start - 1] == b'~';
 
-        let seg_res = validate_segment(seg, trimmed_end);
+        // Prove exact equivalence between the single-pass DFA and the backward-scan specification.
+        let mut dfa_tilde = TildeStemState::None;
+        let mut p = 0;
+        while p < dot {
+            dfa_tilde = dfa_tilde.step(seg[p]);
+            p += 1;
+        }
+        assert_eq!(dfa_tilde.is_short_name(), is_tilde_short);
+
+        let seg_res = validate_segment(seg, trimmed_end, dfa_tilde.is_short_name());
         let path_res = validate_confined_path_bytes(seg);
 
         if is_reserved || is_tilde_short {
@@ -868,8 +921,8 @@ mod kani_proofs {
         }
         if seg_res.is_ok() {
             assert!(!seg.is_empty());
-            assert!(seg != b".");
-            assert!(seg != b"..");
+            assert!(!(seg.len() == 1 && seg[0] == b'.'));
+            assert!(!(seg.len() == 2 && seg[0] == b'.' && seg[1] == b'.'));
             assert_ne!(seg[seg.len() - 1], b'.');
             assert_ne!(seg[seg.len() - 1], b' ');
             assert!(!is_reserved);
@@ -1163,8 +1216,11 @@ mod tests {
             "PROGRA~1",
             "progra~1.txt",
             "PROGRA~1 .txt",
+            "PROGRA~1  .txt",
             "dir/FILE~12/manifest.json",
             "~1",
+            "~~1",
+            "foo~1~2.txt",
             "a~0.bin",
         ] {
             let hdr = make_valid_header(bad_name, "", 0, b'0');
@@ -1181,6 +1237,10 @@ mod tests {
             "cone .txt",
             "dir/sub file.v2.tar",
             "backup~",
+            "foo~1~",
+            "foo~ .txt",
+            "foo~ 1.txt",
+            "foo~1 2.txt",
             "~home/config.toml",
             "a~1b.txt",
             "1234",
