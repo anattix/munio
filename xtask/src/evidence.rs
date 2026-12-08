@@ -449,7 +449,7 @@ pub(crate) fn verify_kani_log_output(
     let mut pending_check: Option<PendingKaniCheck> = None;
     let mut satisfied_covers: usize = 0;
     let mut summary_cover: Option<(usize, usize)> = None;
-    let mut verification_successful = false;
+    let mut verification_verdicts: usize = 0;
 
     for raw_line in log_text.lines() {
         let trimmed = raw_line.trim();
@@ -458,6 +458,11 @@ pub(crate) fn verify_kani_log_output(
                 flush_pending_kani_check(harness, pending_check.take(), "SUMMARY")?;
                 in_summary = true;
                 continue;
+            }
+            if trimmed.starts_with("VERIFICATION:-") {
+                return Err(format!(
+                    "kani harness `{harness}` reported unexpected verdict before `SUMMARY:`"
+                ));
             }
             if let Some(rest) = trimmed.strip_prefix("Check ")
                 && let Some((_, prop)) = rest.split_once(": ")
@@ -526,8 +531,14 @@ pub(crate) fn verify_kani_log_output(
             continue;
         }
 
-        if trimmed == "VERIFICATION:- SUCCESSFUL" {
-            verification_successful = true;
+        if let Some(verdict_raw) = trimmed.strip_prefix("VERIFICATION:-") {
+            let verdict = verdict_raw.trim();
+            if verdict != "SUCCESSFUL" {
+                return Err(format!(
+                    "kani harness `{harness}` reported non-successful verdict `VERIFICATION:- {verdict}`"
+                ));
+            }
+            verification_verdicts = verification_verdicts.saturating_add(1);
         } else if let Some(parsed) = parse_kani_cover_summary_line(trimmed) {
             let (satisfied, total) = parsed?;
             if satisfied != total {
@@ -539,9 +550,9 @@ pub(crate) fn verify_kani_log_output(
         }
     }
 
-    if !verification_successful {
+    if verification_verdicts != 1 {
         return Err(format!(
-            "kani harness `{harness}` log did not confirm `VERIFICATION:- SUCCESSFUL`"
+            "kani harness `{harness}` log did not confirm a single `VERIFICATION:- SUCCESSFUL` verdict"
         ));
     }
     if require_cover && satisfied_covers == 0 {
@@ -4074,6 +4085,17 @@ VERIFICATION:- SUCCESSFUL
             "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: attempt to add with overflow\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
             // Non-SUCCESS non-UNREACHABLE harness assertion status
             "Check 1: foo::bar.assertion.1\n\t - Status: FAILURE\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+            // Explicit VERIFICATION:- FAILED
+            "SUMMARY:\n ** 1 of 1 failed\nVERIFICATION:- FAILED\n",
+            // Conflicting VERIFICATION:- FAILED alongside VERIFICATION:- SUCCESSFUL
+            "SUMMARY:\nVERIFICATION:- FAILED\nVERIFICATION:- SUCCESSFUL\n",
+            "SUMMARY:\nVERIFICATION:- SUCCESSFUL\nVERIFICATION:- FAILED\n",
+            // Duplicate VERIFICATION:- SUCCESSFUL lines
+            "SUMMARY:\nVERIFICATION:- SUCCESSFUL\nVERIFICATION:- SUCCESSFUL\n",
+            // Unknown VERIFICATION:- verdict
+            "SUMMARY:\nVERIFICATION:- UNKNOWN\n",
+            // Unexpected verdict before SUMMARY
+            "VERIFICATION:- FAILED\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
         ] {
             assert!(
                 verify_kani_log_output("foo::bar", false, bad).is_err(),

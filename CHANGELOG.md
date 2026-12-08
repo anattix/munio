@@ -37,15 +37,17 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `FloorJournalCompaction`,
   `FloorJournalRepair`, `FloorJournalStatus`, `FloorDirQuarantine`, `PendingIntentWithdrawal`) with
   write-ahead commit recovery (`commit.wal`) and corrupt-WAL quarantine repair
-  (`LocalFloorStore::repair_corrupt_wal`), fail-closed `floors/` subdirectory confinement with pinned
-  directory identity across open, read, write, repair, and orphan-temp reclamation paths,
-  shared-lock verified reads with bounded rolling chunk
-  verification, floor-vs-journal consistency cross-checking, proactive compaction status, threshold
-  compaction, and automatic compaction fallback when `floors.journal` reaches capacity with
-  reclaimable history (`LocalFloorStore::journal_status`, `LocalFloorStore::compact_if_needed`,
+  (`LocalFloorStore::repair_corrupt_wal`, `LocalFloorStore::repair_corrupt_wal_with_limits`),
+  fail-closed `floors/` subdirectory confinement with pinned directory identity across open, read,
+  write, repair, and orphan-temp reclamation paths, shared-lock verified reads with bounded rolling
+  chunk verification, floor-vs-journal consistency cross-checking, proactive compaction status,
+  threshold compaction, and automatic compaction fallback when `floors.journal` reaches capacity
+  with reclaimable history (`LocalFloorStore::journal_status`, `LocalFloorStore::compact_if_needed`,
   `LocalFloorStore::compact_floor_journal`, `DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT`), explicit
-  unrelated dot-prefixed file quarantine recovery
-  (`LocalFloorStore::quarantine_unrelated_floor_entries`), anchor-first fail-closed advance
+  capacity-aware torn-tail and unrelated dot-prefixed file quarantine recovery
+  (`LocalFloorStore::repair_torn_journal_tail`, `LocalFloorStore::repair_torn_journal_tail_with_limits`,
+  `LocalFloorStore::quarantine_unrelated_floor_entries`,
+  `LocalFloorStore::quarantine_unrelated_floor_entries_with_limits`), anchor-first fail-closed advance
   enforcement with explicit post-commit cache-refresh error propagation, and non-oversubscribed
   per-tenant pending-intent quotas and generation-archiving withdrawal
   (`LocalFloorStore::open_with_limits`, `LocalFloorStore::open_with_tenant_limits`,
@@ -54,25 +56,30 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `LocalFloorStore::withdraw_pending_intent`).
 - Durable receipt journal adapter (`munio-store-local`: `DurableReceiptJournal`,
   `ReceiptJournalRotation`) with bounded-I/O rolling chunk prefix-verified tail synchronization
-  across both `receipts.journal` and `receipts.sealed.index`, fail-closed detection of missing or
-  truncated sealed-index files against rotated receipt history, shared-lock verified reads,
-  cross-platform content-fingerprint durability retention across unchanged files,
-  transactional write-ahead (`rotation.wal`) generation-archiving receipt rotation with automatic
-  crash recovery across open, read, append, rotate, and torn-tail repair entry points
-  (`DurableReceiptJournal::rotate_journal`), configurable
+  across both `receipts.journal` and `receipts.sealed.index`, monotonic live-handle retention and
+  exact archive-union completeness enforcement against `receipts.journal.gen.*` with explicit
+  rebuild recovery (`DurableReceiptJournal::rebuild_sealed_index_from_archives`,
+  `DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds`), shared-lock verified
+  reads, cross-platform content-fingerprint durability retention across unchanged files,
+  transactional write-ahead (`rotation.wal`) generation-archiving receipt rotation committed with
+  domain-separated SHA-256 digests and automatic crash recovery across open, read, append, rotate,
+  and torn-tail repair entry points (`DurableReceiptJournal::rotate_journal`), explicit corrupt
+  rotation-WAL quarantine recovery (`DurableReceiptJournal::repair_corrupt_rotation_wal`,
+  `DurableReceiptJournal::repair_corrupt_rotation_wal_with_bounds`), configurable
   active, sealed-index, tenant-count, and per-tenant non-oversubscribed receipt capacity bounds
   (`DurableReceiptJournal::open_with_bounds`, `DurableReceiptJournal::open_with_limits`,
   `DurableReceiptJournal::open_with_tenant_limits`, `DurableReceiptJournal::max_tenants`,
   `DEFAULT_MAX_SEALED_INDEX_BYTES`, `DEFAULT_MAX_RECEIPTS_PER_TENANT`, `MAX_RECEIPT_RECORD_BYTES`,
   `LocalStoreError::CapacityExceeded`), cross-handle fresh-inode durability recovery preserving raw
-  evidence bytes verbatim, partial-append rollback to prior length on short write, and explicit
-  torn-tail quarantine repair.
+  evidence bytes verbatim, composite-diagnostic partial-append rollback to prior length on short
+  write, and explicit torn-tail quarantine repair.
 - Local staging and platform durability foundation (`munio-store-local`: `LocalStagingStore`,
   `ExclusiveDirLock`, `SharedDirLock`, `LocalStoreError::StoreNotFound`) with OS-backed shared
-  (`File::try_lock_shared`) and exclusive (`File::try_lock`) advisory locking, store-kind and
-  empty-directory initialization guards with escaped untrusted marker display, open-handle pinned
-  directory identity (`(dev, ino)` with an open directory descriptor on Unix to prevent inode-reuse
-  aliasing) and `.munio-store-kind` re-validation before locking,
+  (`File::try_lock_shared`) and exclusive (`File::try_lock`) advisory locking, pre-lock foreign
+  directory / store-kind preflight preventing stray `.munio.lock` residue on rejected opens,
+  store-kind and empty-directory initialization guards with escaped untrusted marker display,
+  early-pinned open-handle directory identity (`(dev, ino)` with an open directory descriptor on
+  Unix to prevent inode-reuse aliasing) re-verified across locking and store-kind initialization,
   fail-closed existing-store verification on explicit repair entry points, strict Munio orphan
   temp-file and pre-initialization probe/store-kind residue reclamation, atomic staged
   generation-archive publication with canonical suffix validation and checked sequence progression,

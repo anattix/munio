@@ -10,6 +10,7 @@ description = "Local filesystem repository, monotonic trust-floor store, and dur
 
 [dependencies]
 munio-contracts = { path = "../munio-contracts", version = "=0.1.0" }
+munio-crypto = { path = "../munio-crypto", version = "=0.1.0" }
 munio-kernel = { path = "../munio-kernel", version = "=0.1.0" }
 
 [lints]

@@ -27,13 +27,12 @@ use crate::staging::FileStamp;
 use crate::staging::{
     ChunkedPrefixDigest, DirIdentity, ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES,
     SharedDirLock, append_line_and_sync_bounded, atomic_write_in_verified_dir,
-    atomic_write_raw_unchecked, capture_dir_identity, check_plain_regular_file,
-    ensure_confined_subdir_durable, ensure_dir_durable, ensure_store_kind,
-    ensure_store_root_not_symlink, find_ascii_byte, hash_file_prefix, is_munio_orphan_temp_name,
-    lock_existing_store_exclusive, lock_existing_store_shared, open_regular_file_read,
+    atomic_write_raw_unchecked, check_plain_regular_file, ensure_confined_subdir_durable,
+    find_ascii_byte, hash_file_prefix, is_munio_orphan_temp_name, lock_existing_store_exclusive,
+    lock_existing_store_shared, open_and_initialize_store_root, open_regular_file_read,
     parse_canonical_u64, preflight_append_target, prepare_existing_store_for_repair,
-    prepare_locked_store_root, quarantine_corrupt_wal_bytes, quarantine_torn_tail_bytes,
-    quarantine_unrelated_floor_bytes, read_bounded_from_file, read_regular_file_bounded,
+    quarantine_corrupt_wal_bytes_bounded, quarantine_torn_tail_bytes_bounded,
+    quarantine_unrelated_floor_bytes_bounded, read_bounded_from_file, read_regular_file_bounded,
     read_regular_utf8_bounded, read_regular_utf8_in_verified_dir,
     reclaim_orphan_temp_files_verified, split_lf_lines, sync_dir, sync_dir_identity,
     validate_lf_framing_bytes, verify_existing_plain_dir_with_identity,
@@ -570,10 +569,11 @@ fn verify_floors_and_journal_consistent(
 fn repair_single_journal_tail<T>(
     root: &Path,
     file_name: &str,
+    max_bytes: u64,
     parse_fn: impl FnOnce(&str) -> Result<Vec<T>, LocalStoreError>,
 ) -> Result<Option<Vec<u8>>, LocalStoreError> {
     let path = root.join(file_name);
-    let Some(bytes) = read_regular_file_bounded(&path, MAX_STAGED_FILE_BYTES)? else {
+    let Some(bytes) = read_regular_file_bounded(&path, max_bytes)? else {
         return Ok(None);
     };
     if bytes.is_empty() || bytes.ends_with(b"\n") {
@@ -590,8 +590,40 @@ fn repair_single_journal_tail<T>(
     let prefix_text = std::str::from_utf8(prefix)
         .map_err(|_| LocalStoreError::CorruptedRecord("journal prefix is not valid utf-8"))?;
     let _ = parse_fn(prefix_text)?;
-    let quarantined = quarantine_torn_tail_bytes(root, file_name, prefix, tail)?;
+    let quarantined = quarantine_torn_tail_bytes_bounded(root, file_name, prefix, tail, max_bytes)?;
     Ok(Some(quarantined))
+}
+
+fn validate_floor_tenant_limits(
+    max_bytes: u64,
+    max_pending_intents_per_tenant: usize,
+    max_tenants: usize,
+) -> Result<(), LocalStoreError> {
+    if max_bytes == 0 || max_pending_intents_per_tenant == 0 || max_tenants == 0 {
+        return Err(LocalStoreError::InvalidInput(
+            "floor store capacity bounds must be non-zero",
+        ));
+    }
+    let required_pending = u64::try_from(max_tenants)
+        .ok()
+        .and_then(|t| {
+            u64::try_from(max_pending_intents_per_tenant)
+                .ok()
+                .and_then(|p| t.checked_mul(p))
+        })
+        .and_then(|n| n.checked_mul(MAX_PENDING_RECORD_BYTES))
+        .ok_or(LocalStoreError::InvalidInput(
+            "tenant pending reservation overflows u64",
+        ))?;
+    // Because `MAX_PENDING_RECORD_BYTES >= MAX_FLOOR_RECORD_BYTES` and
+    // `max_pending_intents_per_tenant >= 1`, `required_pending <= max_bytes` mathematically
+    // guarantees `max_tenants * MAX_FLOOR_RECORD_BYTES <= max_bytes` as well.
+    if required_pending > max_bytes {
+        return Err(LocalStoreError::InvalidInput(
+            "configured tenant limits exceed reserved floor or pending byte capacity",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -685,9 +717,11 @@ fn derive_max_floor_tenants(max_bytes: u64, max_pending_intents_per_tenant: usiz
 /// by `(dev, ino, mtime, ctime, len)` and verifies one rolling `<= 4 KiB` chunk per unchanged read
 /// (`O(1)` I/O regardless of journal size, scrubbing all chunks within `ceil(len / 4096)` reads).
 /// Whenever `commit.wal` is present, reads drop the shared lock and upgrade to
-/// [`ExclusiveDirLock`] before replaying recovery so shared locks never mutate files. Callers must
-/// treat [`LocalStoreError::LockContended`] as retryable and must never interpret lock contention
-/// as absence of a persisted floor checkpoint.
+/// [`crate::ExclusiveDirLock`] before replaying recovery so shared locks never mutate files.
+/// Callers must treat [`LocalStoreError::LockContended`] as retryable and must never interpret
+/// lock contention as absence of a persisted floor checkpoint.
+///
+/// The store's parent directory must not be writable by untrusted principals.
 #[derive(Debug)]
 pub struct LocalFloorStore {
     root: PathBuf,
@@ -722,16 +756,11 @@ impl LocalFloorStore {
         max_pending_intents_per_tenant: usize,
         max_tenants: usize,
     ) -> Result<Self, LocalStoreError> {
-        ensure_store_root_not_symlink(&root)?;
-        ensure_dir_durable(&root)?;
-        let _lock = ExclusiveDirLock::acquire(&root)?;
-        prepare_locked_store_root(&root)?;
-        ensure_store_kind(
+        let (root_id, _lock) = open_and_initialize_store_root(
             &root,
             FLOOR_STORE_KIND,
             &["receipts.journal", "receipts.sealed.index", "rotation.wal"],
         )?;
-        let root_id = capture_dir_identity(&root)?;
         let floors_dir = root.join("floors");
         let floors_id = ensure_confined_subdir_durable(&root, "floors")?;
         let _ = reclaim_orphan_temp_files_verified(&root, &root_id)?;
@@ -775,30 +804,7 @@ impl LocalFloorStore {
         max_pending_intents_per_tenant: usize,
         max_tenants: usize,
     ) -> Result<Self, LocalStoreError> {
-        if max_bytes == 0 || max_pending_intents_per_tenant == 0 || max_tenants == 0 {
-            return Err(LocalStoreError::InvalidInput(
-                "floor store capacity bounds must be non-zero",
-            ));
-        }
-        let required_pending = u64::try_from(max_tenants)
-            .ok()
-            .and_then(|t| {
-                u64::try_from(max_pending_intents_per_tenant)
-                    .ok()
-                    .and_then(|p| t.checked_mul(p))
-            })
-            .and_then(|n| n.checked_mul(MAX_PENDING_RECORD_BYTES))
-            .ok_or(LocalStoreError::InvalidInput(
-                "tenant pending reservation overflows u64",
-            ))?;
-        // Because `MAX_PENDING_RECORD_BYTES >= MAX_FLOOR_RECORD_BYTES` and
-        // `max_pending_intents_per_tenant >= 1`, `required_pending <= max_bytes` mathematically
-        // guarantees `max_tenants * MAX_FLOOR_RECORD_BYTES <= max_bytes` as well.
-        if required_pending > max_bytes {
-            return Err(LocalStoreError::InvalidInput(
-                "configured tenant limits exceed reserved floor or pending byte capacity",
-            ));
-        }
+        validate_floor_tenant_limits(max_bytes, max_pending_intents_per_tenant, max_tenants)?;
         Self::open_internal(
             root.into(),
             max_bytes,
@@ -1454,24 +1460,44 @@ impl LocalFloorStore {
     /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::Kernel`],
     /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
     /// [`LocalStoreError::Io`].
-    pub fn repair_torn_journal_tail(
+    /// Explicitly repair torn trailing lines on `floors.journal` and `pending.journal` using
+    /// explicit capacity bounds matching [`Self::open_with_tenant_limits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::CapacityExceeded`],
+    /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
+    /// [`LocalStoreError::Io`].
+    pub fn repair_torn_journal_tail_with_limits(
         root: impl AsRef<Path>,
+        max_bytes: u64,
+        max_pending_intents_per_tenant: usize,
+        max_tenants: usize,
     ) -> Result<FloorJournalRepair, LocalStoreError> {
+        validate_floor_tenant_limits(max_bytes, max_pending_intents_per_tenant, max_tenants)?;
         let root = root.as_ref().to_path_buf();
-        let _lock = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
+        let (root_id, _lock) = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
         let floors_dir = root.join("floors");
         let existing_floors_id = verify_optional_plain_subdir(&floors_dir)?;
-        let floors_torn_bytes =
-            repair_single_journal_tail(&root, FLOORS_JOURNAL_FILE, parse_floor_journal_lines)?;
-        let pending_torn_bytes =
-            repair_single_journal_tail(&root, PENDING_JOURNAL_FILE, parse_pending_journal_lines)?;
+        let floors_torn_bytes = repair_single_journal_tail(
+            &root,
+            FLOORS_JOURNAL_FILE,
+            max_bytes,
+            parse_floor_journal_lines,
+        )?;
+        let pending_torn_bytes = repair_single_journal_tail(
+            &root,
+            PENDING_JOURNAL_FILE,
+            max_bytes,
+            parse_pending_journal_lines,
+        )?;
         let wal_exists = match fs::symlink_metadata(root.join(COMMIT_WAL_FILE)) {
             Ok(_) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => return Err(LocalStoreError::Io(err)),
         };
         if wal_exists {
-            let root_id = capture_dir_identity(&root)?;
             let floors_id = match existing_floors_id {
                 Some(id) => id,
                 None => ensure_confined_subdir_durable(&root, "floors")?,
@@ -1480,12 +1506,9 @@ impl LocalFloorStore {
                 root,
                 root_id,
                 floors_id,
-                max_bytes: MAX_STAGED_FILE_BYTES,
-                max_pending_intents_per_tenant: DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-                max_tenants: derive_max_floor_tenants(
-                    MAX_STAGED_FILE_BYTES,
-                    DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-                ),
+                max_bytes,
+                max_pending_intents_per_tenant,
+                max_tenants,
                 pending_durability: Mutex::new(PendingDurability::default()),
                 floor_cache: Mutex::new(FloorJournalCache::default()),
             };
@@ -1495,6 +1518,92 @@ impl LocalFloorStore {
             floors_torn_bytes,
             pending_torn_bytes,
         })
+    }
+
+    /// Explicitly repair torn trailing lines on `floors.journal` and `pending.journal` using
+    /// default capacity bounds ([`MAX_STAGED_FILE_BYTES`] and
+    /// [`DEFAULT_MAX_PENDING_INTENTS_PER_TENANT`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`],
+    /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
+    pub fn repair_torn_journal_tail(
+        root: impl AsRef<Path>,
+    ) -> Result<FloorJournalRepair, LocalStoreError> {
+        Self::repair_torn_journal_tail_with_limits(
+            root,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+            derive_max_floor_tenants(
+                MAX_STAGED_FILE_BYTES,
+                DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+            ),
+        )
+    }
+
+    /// Explicitly quarantine an undecodable `commit.wal` file using explicit capacity bounds
+    /// matching [`Self::open_with_tenant_limits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::InvalidInput`], [`LocalStoreError::TornJournalTail`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`], or
+    /// [`LocalStoreError::Io`].
+    pub fn repair_corrupt_wal_with_limits(
+        root: impl AsRef<Path>,
+        max_bytes: u64,
+        max_pending_intents_per_tenant: usize,
+        max_tenants: usize,
+    ) -> Result<Option<Vec<u8>>, LocalStoreError> {
+        validate_floor_tenant_limits(max_bytes, max_pending_intents_per_tenant, max_tenants)?;
+        let root = root.as_ref().to_path_buf();
+        let (root_id, _lock) = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
+        let wal_path = root.join(COMMIT_WAL_FILE);
+        let Some(raw_bytes) = read_regular_file_bounded(&wal_path, max_bytes)? else {
+            return Ok(None);
+        };
+        if let Ok(text) = std::str::from_utf8(&raw_bytes)
+            && decode_wal(text).is_ok()
+        {
+            return Err(LocalStoreError::InvalidInput(
+                "commit.wal is decodable; recover via open instead of corrupt-WAL quarantine",
+            ));
+        }
+
+        let floors_id = verify_optional_plain_subdir(&root.join("floors"))?;
+        let journal = match read_regular_utf8_bounded(&root.join(FLOORS_JOURNAL_FILE), max_bytes)? {
+            Some(raw) => parse_floor_journal_lines(&raw)?,
+            None => Vec::new(),
+        };
+        let _ = match read_regular_utf8_bounded(&root.join(PENDING_JOURNAL_FILE), max_bytes)? {
+            Some(raw) => parse_pending_journal_lines(&raw)?,
+            None => Vec::new(),
+        };
+        let active_floors = if let Some(floors_id) = floors_id {
+            let store = Self {
+                root: root.clone(),
+                root_id,
+                floors_id,
+                max_bytes,
+                max_pending_intents_per_tenant,
+                max_tenants,
+                pending_durability: Mutex::new(PendingDurability::default()),
+                floor_cache: Mutex::new(FloorJournalCache::default()),
+            };
+            store.read_all_active_floors_unlocked()?
+        } else {
+            BTreeMap::new()
+        };
+        verify_floors_and_journal_consistent(&active_floors, &journal)?;
+
+        let _ =
+            quarantine_corrupt_wal_bytes_bounded(&root, COMMIT_WAL_FILE, &raw_bytes, max_bytes)?;
+        fs::remove_file(&wal_path)?;
+        sync_dir(&root)?;
+        Ok(Some(raw_bytes))
     }
 
     /// Explicitly quarantine an undecodable `commit.wal` file after verifying that `floors/`,
@@ -1515,85 +1624,34 @@ impl LocalFloorStore {
     /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`], or
     /// [`LocalStoreError::Io`].
     pub fn repair_corrupt_wal(root: impl AsRef<Path>) -> Result<Option<Vec<u8>>, LocalStoreError> {
-        let root = root.as_ref().to_path_buf();
-        let _lock = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
-        let wal_path = root.join(COMMIT_WAL_FILE);
-        let Some(raw_bytes) = read_regular_file_bounded(&wal_path, MAX_STAGED_FILE_BYTES)? else {
-            return Ok(None);
-        };
-        if let Ok(text) = std::str::from_utf8(&raw_bytes)
-            && decode_wal(text).is_ok()
-        {
-            return Err(LocalStoreError::InvalidInput(
-                "commit.wal is decodable; recover via open instead of corrupt-WAL quarantine",
-            ));
-        }
-
-        let floors_id = verify_optional_plain_subdir(&root.join("floors"))?;
-        let journal = match read_regular_utf8_bounded(
-            &root.join(FLOORS_JOURNAL_FILE),
+        Self::repair_corrupt_wal_with_limits(
+            root,
             MAX_STAGED_FILE_BYTES,
-        )? {
-            Some(raw) => parse_floor_journal_lines(&raw)?,
-            None => Vec::new(),
-        };
-        let _ = match read_regular_utf8_bounded(
-            &root.join(PENDING_JOURNAL_FILE),
-            MAX_STAGED_FILE_BYTES,
-        )? {
-            Some(raw) => parse_pending_journal_lines(&raw)?,
-            None => Vec::new(),
-        };
-        let active_floors = if let Some(floors_id) = floors_id {
-            let root_id = capture_dir_identity(&root)?;
-            let store = Self {
-                root: root.clone(),
-                root_id,
-                floors_id,
-                max_bytes: MAX_STAGED_FILE_BYTES,
-                max_pending_intents_per_tenant: DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-                max_tenants: derive_max_floor_tenants(
-                    MAX_STAGED_FILE_BYTES,
-                    DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-                ),
-                pending_durability: Mutex::new(PendingDurability::default()),
-                floor_cache: Mutex::new(FloorJournalCache::default()),
-            };
-            store.read_all_active_floors_unlocked()?
-        } else {
-            BTreeMap::new()
-        };
-        verify_floors_and_journal_consistent(&active_floors, &journal)?;
-
-        let _ = quarantine_corrupt_wal_bytes(&root, COMMIT_WAL_FILE, &raw_bytes)?;
-        fs::remove_file(&wal_path)?;
-        sync_dir(&root)?;
-        Ok(Some(raw_bytes))
+            DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+            derive_max_floor_tenants(
+                MAX_STAGED_FILE_BYTES,
+                DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+            ),
+        )
     }
 
-    /// Explicitly quarantine unrelated dot-prefixed regular files (for example, OS metadata files
-    /// such as `.DS_Store`) found inside `floors/` into durable root-level quarantine files
-    /// (`floors.unrelated.quarantine.<pid>.<seq>`) so normal store operations can resume safely.
-    ///
-    /// Normal store operations intentionally fail closed on **every** unexpected entry in
-    /// `floors/`. This recovery routine validates every entry in `floors/` before mutating
-    /// anything:
-    /// - Canonical `<tenant_id>.floor` files and valid Munio orphan `.tmp.*` files are preserved.
-    /// - Only plain regular dot-prefixed files that are not floor-like (`*.floor`), not staging
-    ///   temps (`.tmp.*`), and not reserved Munio metadata (`.munio*`) are eligible for quarantine.
-    /// - Any floor-like, ambiguous, non-dot, non-UTF-8, symlink, FIFO, or directory entry fails
-    ///   closed with [`LocalStoreError::CorruptedRecord`] without modifying `floors/`.
+    /// Explicitly quarantine unrelated dot-prefixed regular files inside `floors/` using explicit
+    /// capacity bounds matching [`Self::open_with_tenant_limits`].
     ///
     /// # Errors
     ///
     /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
     /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`],
     /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
-    pub fn quarantine_unrelated_floor_entries(
+    pub fn quarantine_unrelated_floor_entries_with_limits(
         root: impl AsRef<Path>,
+        max_bytes: u64,
+        max_pending_intents_per_tenant: usize,
+        max_tenants: usize,
     ) -> Result<FloorDirQuarantine, LocalStoreError> {
+        validate_floor_tenant_limits(max_bytes, max_pending_intents_per_tenant, max_tenants)?;
         let root = root.as_ref().to_path_buf();
-        let _lock = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
+        let (_root_id, _lock) = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
         let floors_dir = root.join("floors");
         let Some(floors_id) = verify_optional_plain_subdir(&floors_dir)? else {
             return Ok(FloorDirQuarantine {
@@ -1644,10 +1702,10 @@ impl LocalFloorStore {
         let mut quarantined_names = Vec::with_capacity(candidates.len());
         for (name, path) in candidates {
             let _ = verify_existing_plain_dir_with_identity(&floors_dir, Some(&floors_id))?;
-            let Some(bytes) = read_regular_file_bounded(&path, MAX_STAGED_FILE_BYTES)? else {
+            let Some(bytes) = read_regular_file_bounded(&path, max_bytes)? else {
                 continue;
             };
-            let _ = quarantine_unrelated_floor_bytes(&root, &bytes)?;
+            let _ = quarantine_unrelated_floor_bytes_bounded(&root, &bytes, max_bytes)?;
             let _ = verify_existing_plain_dir_with_identity(&floors_dir, Some(&floors_id))?;
             fs::remove_file(&path)?;
             quarantined_names.push(name);
@@ -1655,6 +1713,38 @@ impl LocalFloorStore {
         sync_dir_identity(&floors_dir, &floors_id)?;
         sync_dir(&root)?;
         Ok(FloorDirQuarantine { quarantined_names })
+    }
+
+    /// Explicitly quarantine unrelated dot-prefixed regular files (for example, OS metadata files
+    /// such as `.DS_Store`) found inside `floors/` into durable root-level quarantine files
+    /// (`floors.unrelated.quarantine.<pid>.<seq>`) so normal store operations can resume safely.
+    ///
+    /// Normal store operations intentionally fail closed on **every** unexpected entry in
+    /// `floors/`. This recovery routine validates every entry in `floors/` before mutating
+    /// anything:
+    /// - Canonical `<tenant_id>.floor` files and valid Munio orphan `.tmp.*` files are preserved.
+    /// - Only plain regular dot-prefixed files that are not floor-like (`*.floor`), not staging
+    ///   temps (`.tmp.*`), and not reserved Munio metadata (`.munio*`) are eligible for quarantine.
+    /// - Any floor-like, ambiguous, non-dot, non-UTF-8, symlink, FIFO, or directory entry fails
+    ///   closed with [`LocalStoreError::CorruptedRecord`] without modifying `floors/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`],
+    /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
+    pub fn quarantine_unrelated_floor_entries(
+        root: impl AsRef<Path>,
+    ) -> Result<FloorDirQuarantine, LocalStoreError> {
+        Self::quarantine_unrelated_floor_entries_with_limits(
+            root,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+            derive_max_floor_tenants(
+                MAX_STAGED_FILE_BYTES,
+                DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+            ),
+        )
     }
 
     fn compute_journal_status_locked(&self) -> Result<FloorJournalStatus, LocalStoreError> {
@@ -5696,6 +5786,148 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&external);
+        Ok(())
+    }
+
+    #[test]
+    fn floor_repair_with_limits_recovers_oversized_journals_and_rejects_invalid_bounds()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("floor-repair-with-limits");
+        let t = sample_tenant("d2")?;
+
+        // Invalid bounds are rejected across all three `*_with_limits` repair entry points.
+        assert!(matches!(
+            LocalFloorStore::repair_torn_journal_tail_with_limits(&dir, 0, 1, 1),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::repair_corrupt_wal_with_limits(&dir, 1024, 10, 10),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::quarantine_unrelated_floor_entries_with_limits(&dir, 1024, 0, 1),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+
+        // Failed open on a populated foreign directory leaves NO `.munio.lock` behind.
+        let foreign = temp_dir("floor-foreign-no-lock");
+        fs::create_dir_all(&foreign)?;
+        fs::write(foreign.join("existing.txt"), b"hello")?;
+        assert!(matches!(
+            LocalFloorStore::open(&foreign),
+            Err(LocalStoreError::InvalidInput(
+                "cannot initialize store in a non-empty directory"
+            ))
+        ));
+        assert!(!foreign.join(".munio.lock").exists());
+        let _ = fs::remove_dir_all(&foreign);
+
+        // Configure a store whose `max_bytes` exceeds `MAX_STAGED_FILE_BYTES` (16 MiB + 1 MiB)
+        // and construct a >16 MiB `pending.journal` with a torn trailing line plus a pending WAL.
+        let large_max_bytes = MAX_STAGED_FILE_BYTES + (1024 * 1024);
+        let max_pending = 200;
+        let max_tenants = 4;
+        let mut store = LocalFloorStore::open_with_tenant_limits(
+            &dir,
+            large_max_bytes,
+            max_pending,
+            max_tenants,
+        )?;
+        let (pending_1, ack_1, cp_1) = make_pending_and_ack(&t, 1, 0x31);
+        store.record_pending_intent(&pending_1)?;
+        store.commit_anchored_advance(&pending_1, &ack_1, cp_1.clone(), Some(&cp_1))?;
+        drop(store);
+
+        // Fill `pending.journal` just past `MAX_STAGED_FILE_BYTES` with valid duplicate pending
+        // lines for sequence 2, plus a torn trailing fragment.
+        let (pending_2, _ack_2, cp_2) = make_pending_and_ack(&t, 2, 0x32);
+        let pending_line = encode_pending(&pending_2);
+        let repeat_count =
+            (usize::try_from(MAX_STAGED_FILE_BYTES).unwrap_or(0) / pending_line.len()) + 2;
+        let mut oversized_pending = String::with_capacity(pending_line.len() * repeat_count + 32);
+        for _ in 0..repeat_count {
+            oversized_pending.push_str(&pending_line);
+        }
+        let torn_fragment = b"pending-v1|torn-tail";
+        let mut raw_pending = oversized_pending.into_bytes();
+        raw_pending.extend_from_slice(torn_fragment);
+        assert!((raw_pending.len() as u64) > MAX_STAGED_FILE_BYTES);
+        assert!((raw_pending.len() as u64) < large_max_bytes);
+        fs::write(dir.join(PENDING_JOURNAL_FILE), &raw_pending)?;
+
+        // Also stage a valid `commit.wal` for sequence 2 so WAL replay runs during repair under
+        // the configured oversized limits.
+        let wal = CommitWalEntry {
+            pending: pending_2,
+            anchor: Some(cp_2.clone()),
+        };
+        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&wal))?;
+
+        // Default `repair_torn_journal_tail` (16 MiB cap) rejects the >16 MiB journal cleanly.
+        assert!(matches!(
+            LocalFloorStore::repair_torn_journal_tail(&dir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+
+        // `repair_torn_journal_tail_with_limits` with the configured bounds repairs the torn tail
+        // AND replays `commit.wal` cleanly!
+        let repaired = LocalFloorStore::repair_torn_journal_tail_with_limits(
+            &dir,
+            large_max_bytes,
+            max_pending,
+            max_tenants,
+        )?;
+        assert_eq!(repaired.floors_torn_bytes, None);
+        assert_eq!(repaired.pending_torn_bytes, Some(torn_fragment.to_vec()));
+        assert!(!dir.join(COMMIT_WAL_FILE).exists());
+
+        // `repair_corrupt_wal_with_limits` also handles stores with >16 MiB `pending.journal`.
+        fs::write(
+            dir.join(PENDING_JOURNAL_FILE),
+            &raw_pending[..raw_pending.len() - torn_fragment.len()],
+        )?;
+        fs::write(dir.join(COMMIT_WAL_FILE), b"not-a-valid-wal\n")?;
+        assert!(matches!(
+            LocalFloorStore::repair_corrupt_wal(&dir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        let quarantined_wal = LocalFloorStore::repair_corrupt_wal_with_limits(
+            &dir,
+            large_max_bytes,
+            max_pending,
+            max_tenants,
+        )?;
+        assert_eq!(
+            quarantined_wal.as_deref(),
+            Some(b"not-a-valid-wal\n".as_slice())
+        );
+        assert!(!dir.join(COMMIT_WAL_FILE).exists());
+
+        // `quarantine_unrelated_floor_entries_with_limits` respects explicit `max_bytes`.
+        let small_clutter = vec![b'x'; 2048];
+        fs::write(dir.join("floors").join(".DS_Store"), &small_clutter)?;
+        assert!(matches!(
+            LocalFloorStore::quarantine_unrelated_floor_entries_with_limits(&dir, 1024, 1, 1),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        let q = LocalFloorStore::quarantine_unrelated_floor_entries_with_limits(
+            &dir,
+            large_max_bytes,
+            max_pending,
+            max_tenants,
+        )?;
+        assert_eq!(q.quarantined_names, vec![String::from(".DS_Store")]);
+
+        // Reopen with configured limits and verify epoch 2 was durably committed.
+        let reopened = LocalFloorStore::open_with_tenant_limits(
+            &dir,
+            large_max_bytes,
+            max_pending,
+            max_tenants,
+        )?;
+        assert_eq!(reopened.current_floor(&t)?, Some(cp_2));
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

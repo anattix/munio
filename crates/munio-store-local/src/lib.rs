@@ -6,18 +6,20 @@
 //!   store implementing [`munio_contracts::ports::MonotonicFloorStore`] with strict anchor-first
 //!   two-phase commit enforcement, durable pending-intent tracking, proactive compaction status
 //!   plus automatic compaction fallback when `floors.journal` reaches capacity with reclaimable
-//!   history, shared-lock verified reads, open-handle root identity and store-kind re-validation,
-//!   explicit quarantine recovery for unrelated dot-prefixed clutter, and evidence-preserving
-//!   torn-journal-tail repair.
+//!   history, shared-lock verified reads, pinned root and `floors/` directory identity and
+//!   store-kind re-validation, explicit quarantine recovery for unrelated dot-prefixed clutter,
+//!   and capacity-bounded torn-journal-tail and corrupt-WAL repair.
 //! - [`receipt_journal::DurableReceiptJournal`]: tenant-scoped, append-only, fsynced receipt
 //!   journal implementing [`munio_contracts::ports::DurableReceiptStore`] with bounded-I/O
 //!   chunked prefix verification across both `receipts.journal` and `receipts.sealed.index`,
-//!   fail-closed missing/empty sealed-index detection against rotated history, shared-lock
-//!   verified reads, open-handle root identity and store-kind re-validation, per-tenant
-//!   non-oversubscribed capacity reservation, idempotent replay deduplication, conflict detection,
-//!   and torn-tail repair.
+//!   transactional `rotation.wal` recovery committed with domain-separated SHA-256 digests,
+//!   fail-closed sealed-index completeness enforcement against live handles and retained
+//!   generation archives, shared-lock verified reads, pinned root directory identity and
+//!   store-kind re-validation, per-tenant non-oversubscribed capacity reservation, idempotent
+//!   replay deduplication, conflict detection, and explicit torn-tail, corrupt-rotation-WAL, and
+//!   sealed-index rebuild repair APIs.
 //! - [`staging::LocalStagingStore`]: confined atomic staged file store (`write -> sync_all ->
-//!   rename -> sync_dir`) with open-handle root identity and store-kind re-validation and
+//!   rename -> sync_dir`) with pinned root directory identity and store-kind re-validation and
 //!   OS-backed shared (`File::try_lock_shared`) and exclusive (`File::try_lock`) directory locks
 //!   that automatically release on abrupt process termination.
 //!
@@ -47,14 +49,20 @@
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
 //!
-//! # Deployment Prerequisites
+//! # Deployment Prerequisites and Trust Boundary
 //!
-//! Because Unix store initialization (`LocalFloorStore::open`, `DurableReceiptJournal::open`,
-//! `LocalStagingStore::open`) canonicalizes the store root and flushes every same-filesystem
-//! ancestor directory bottom-up to preserve crash-recovery durability across process restarts,
-//! the process must hold directory read/open permission on ancestor directories up to the store's
-//! filesystem mount point (or mount the store directory on a dedicated filesystem whose mount
-//! root the process can open).
+//! - Because Unix store initialization (`LocalFloorStore::open`, `DurableReceiptJournal::open`,
+//!   `LocalStagingStore::open`) canonicalizes the store root and flushes every same-filesystem
+//!   ancestor directory bottom-up to preserve crash-recovery durability across process restarts,
+//!   the process must hold directory read/open permission on ancestor directories up to the store's
+//!   filesystem mount point (or mount the store directory on a dedicated filesystem whose mount
+//!   root the process can open).
+//! - Store directories and their parent directories must **not** be writable by untrusted
+//!   principals. Open handles pin the store root's directory identity immediately after creation
+//!   and re-verify it across locking and initialization, and `rotation.wal` state transitions use
+//!   domain-separated SHA-256 commitments (`munio-crypto`); however, rolling chunk digests on
+//!   cached journal files use a fast non-cryptographic checksum for accidental-change detection
+//!   only and are not a substitute for OS filesystem access controls.
 //!
 //! # CI Platform Verification Scope
 //!

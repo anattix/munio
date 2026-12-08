@@ -46,21 +46,23 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use munio_contracts::digest::Sha512Digest;
+use munio_contracts::digest::{Sha256Digest, Sha512Digest};
 use munio_contracts::ids::TenantId;
 use munio_contracts::ports::{DurableReceiptStore, ReceiptRecord, is_valid_receipt_id};
+use munio_crypto::digest::sha256;
 
 use crate::LocalStoreError;
 #[cfg(unix)]
 use crate::staging::FileStamp;
+#[cfg(any(not(unix), test))]
+use crate::staging::PrefixHash;
 use crate::staging::{
-    ChunkedPrefixDigest, DirIdentity, ExclusiveDirLock, MAX_STAGED_FILE_BYTES, PrefixHash,
-    RECEIPT_STORE_KIND, append_line_and_sync_bounded, atomic_write_raw_unchecked,
-    capture_dir_identity, ensure_dir_durable, ensure_store_kind, ensure_store_root_not_symlink,
-    has_generation_archives, hash_file_prefix, lock_existing_store_exclusive,
-    lock_existing_store_shared, next_generation_file_name, open_regular_file_read,
-    parse_canonical_u64, parse_generation_suffix, preflight_append_target,
-    prepare_existing_store_for_repair, prepare_locked_store_root,
+    ChunkedPrefixDigest, DirIdentity, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND,
+    append_line_and_sync_bounded, atomic_write_raw_unchecked, has_generation_archives,
+    hash_file_prefix, list_generation_files, lock_existing_store_exclusive,
+    lock_existing_store_shared, next_generation_file_name, open_and_initialize_store_root,
+    open_regular_file_read, parse_canonical_u64, parse_generation_suffix, preflight_append_target,
+    prepare_existing_store_for_repair, quarantine_corrupt_wal_bytes_bounded,
     quarantine_torn_tail_bytes_bounded, read_bounded_from_file, read_regular_file_bounded,
     read_regular_utf8_bounded, reclaim_orphan_temp_files_verified, split_lf_lines, sync_dir,
 };
@@ -106,44 +108,43 @@ const RECEIPTS_SEALED_INDEX_FILE: &str = "receipts.sealed.index";
 const ROTATION_WAL_FILE: &str = "rotation.wal";
 const ROTATION_WAL_VERSION: &str = "rot-v1";
 const MAX_ROTATION_WAL_BYTES: u64 = 4096;
+const ROTATION_WAL_DOMAIN_ACTIVE: &[u8] = b"munio/rotation-wal/v1/active\0";
+const ROTATION_WAL_DOMAIN_SEALED_PREV: &[u8] = b"munio/rotation-wal/v1/sealed-prev\0";
+const ROTATION_WAL_DOMAIN_SEALED_NEXT: &[u8] = b"munio/rotation-wal/v1/sealed-next\0";
+
+fn rotation_wal_digest(domain: &[u8], bytes: &[u8]) -> Sha256Digest {
+    let mut prefixed = Vec::with_capacity(domain.len().saturating_add(bytes.len()));
+    prefixed.extend_from_slice(domain);
+    prefixed.extend_from_slice(bytes);
+    sha256(&prefixed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RotationWalEntry {
     generation: String,
     active_len: u64,
-    active_hash: PrefixHash,
+    active_digest: Sha256Digest,
     sealed_prev_len: u64,
-    sealed_prev_hash: PrefixHash,
+    sealed_prev_digest: Sha256Digest,
     sealed_next_len: u64,
-    sealed_next_hash: PrefixHash,
+    sealed_next_digest: Sha256Digest,
     rotated_records: usize,
     total_sealed_records: usize,
 }
 
 fn encode_rotation_wal(entry: &RotationWalEntry) -> String {
-    let (ah1, ah2) = entry.active_hash.parts();
-    let (ph1, ph2) = entry.sealed_prev_hash.parts();
-    let (nh1, nh2) = entry.sealed_next_hash.parts();
     format!(
-        "{ROTATION_WAL_VERSION}|{}|{}|{ah1:016x}|{ah2:016x}|{}|{ph1:016x}|{ph2:016x}|{}|{nh1:016x}|{nh2:016x}|{}|{}\n",
+        "{ROTATION_WAL_VERSION}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
         entry.generation,
         entry.active_len,
+        entry.active_digest.to_hex(),
         entry.sealed_prev_len,
+        entry.sealed_prev_digest.to_hex(),
         entry.sealed_next_len,
+        entry.sealed_next_digest.to_hex(),
         entry.rotated_records,
         entry.total_sealed_records,
     )
-}
-
-fn parse_hex_u64(raw: &str, msg: &'static str) -> Result<u64, LocalStoreError> {
-    if raw.len() != 16
-        || !raw
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(LocalStoreError::CorruptedRecord(msg));
-    }
-    u64::from_str_radix(raw, 16).map_err(|_| LocalStoreError::CorruptedRecord(msg))
 }
 
 fn parse_canonical_usize(raw: &str, msg: &'static str) -> Result<usize, LocalStoreError> {
@@ -197,36 +198,22 @@ fn decode_rotation_wal(raw: &str) -> Result<RotationWalEntry, LocalStoreError> {
             "rotation WAL active length must be non-zero",
         ));
     }
-    let ah1 = parse_hex_u64(
-        parts.next().ok_or(LocalStoreError::CorruptedRecord(
-            "missing active hash part 1 in rotation WAL",
-        ))?,
-        "invalid active hash in rotation WAL",
-    )?;
-    let ah2 = parse_hex_u64(
-        parts.next().ok_or(LocalStoreError::CorruptedRecord(
-            "missing active hash part 2 in rotation WAL",
-        ))?,
-        "invalid active hash in rotation WAL",
-    )?;
+    let active_digest = Sha256Digest::from_hex(parts.next().ok_or(
+        LocalStoreError::CorruptedRecord("missing active digest in rotation WAL"),
+    )?)
+    .map_err(|_| LocalStoreError::CorruptedRecord("invalid active digest in rotation WAL"))?;
     let sealed_prev_len = parse_canonical_u64(
         parts.next().ok_or(LocalStoreError::CorruptedRecord(
             "missing previous sealed length in rotation WAL",
         ))?,
         "invalid previous sealed length in rotation WAL",
     )?;
-    let ph1 = parse_hex_u64(
-        parts.next().ok_or(LocalStoreError::CorruptedRecord(
-            "missing previous sealed hash part 1 in rotation WAL",
-        ))?,
-        "invalid previous sealed hash in rotation WAL",
-    )?;
-    let ph2 = parse_hex_u64(
-        parts.next().ok_or(LocalStoreError::CorruptedRecord(
-            "missing previous sealed hash part 2 in rotation WAL",
-        ))?,
-        "invalid previous sealed hash in rotation WAL",
-    )?;
+    let sealed_prev_digest = Sha256Digest::from_hex(parts.next().ok_or(
+        LocalStoreError::CorruptedRecord("missing previous sealed digest in rotation WAL"),
+    )?)
+    .map_err(|_| {
+        LocalStoreError::CorruptedRecord("invalid previous sealed digest in rotation WAL")
+    })?;
     let sealed_next_len = parse_canonical_u64(
         parts.next().ok_or(LocalStoreError::CorruptedRecord(
             "missing next sealed length in rotation WAL",
@@ -238,18 +225,10 @@ fn decode_rotation_wal(raw: &str) -> Result<RotationWalEntry, LocalStoreError> {
             "rotation WAL next sealed length must be non-zero",
         ));
     }
-    let nh1 = parse_hex_u64(
-        parts.next().ok_or(LocalStoreError::CorruptedRecord(
-            "missing next sealed hash part 1 in rotation WAL",
-        ))?,
-        "invalid next sealed hash in rotation WAL",
-    )?;
-    let nh2 = parse_hex_u64(
-        parts.next().ok_or(LocalStoreError::CorruptedRecord(
-            "missing next sealed hash part 2 in rotation WAL",
-        ))?,
-        "invalid next sealed hash in rotation WAL",
-    )?;
+    let sealed_next_digest = Sha256Digest::from_hex(parts.next().ok_or(
+        LocalStoreError::CorruptedRecord("missing next sealed digest in rotation WAL"),
+    )?)
+    .map_err(|_| LocalStoreError::CorruptedRecord("invalid next sealed digest in rotation WAL"))?;
     let rotated_records = parse_canonical_usize(
         parts.next().ok_or(LocalStoreError::CorruptedRecord(
             "missing rotated record count in rotation WAL",
@@ -275,11 +254,11 @@ fn decode_rotation_wal(raw: &str) -> Result<RotationWalEntry, LocalStoreError> {
     Ok(RotationWalEntry {
         generation: String::from(generation),
         active_len,
-        active_hash: PrefixHash { h1: ah1, h2: ah2 },
+        active_digest,
         sealed_prev_len,
-        sealed_prev_hash: PrefixHash { h1: ph1, h2: ph2 },
+        sealed_prev_digest,
         sealed_next_len,
-        sealed_next_hash: PrefixHash { h1: nh1, h2: nh2 },
+        sealed_next_digest,
         rotated_records,
         total_sealed_records,
     })
@@ -344,7 +323,7 @@ fn apply_rotation_wal_locked(
 
     if let Some(ref bytes) = gen_bytes
         && ((bytes.len() as u64) != wal.active_len
-            || PrefixHash::from_bytes(bytes) != wal.active_hash)
+            || rotation_wal_digest(ROTATION_WAL_DOMAIN_ACTIVE, bytes) != wal.active_digest)
     {
         return Err(LocalStoreError::CorruptedRecord(
             "archived generation does not match rotation WAL",
@@ -353,7 +332,7 @@ fn apply_rotation_wal_locked(
     if let Some(ref bytes) = active_bytes
         && !bytes.is_empty()
         && ((bytes.len() as u64) != wal.active_len
-            || PrefixHash::from_bytes(bytes) != wal.active_hash)
+            || rotation_wal_digest(ROTATION_WAL_DOMAIN_ACTIVE, bytes) != wal.active_digest)
     {
         return Err(LocalStoreError::CorruptedRecord(
             "active receipt journal does not match rotation WAL",
@@ -377,14 +356,14 @@ fn apply_rotation_wal_locked(
         max_sealed_bytes,
         "sealed receipt index exceeds configured capacity bound",
     )?;
-    let cur_sealed_len = cur_sealed.as_ref().map_or(0, |b| b.len() as u64);
-    let cur_sealed_hash = cur_sealed
-        .as_deref()
-        .map_or_else(PrefixHash::default, PrefixHash::from_bytes);
-    let matches_prev =
-        cur_sealed_len == wal.sealed_prev_len && cur_sealed_hash == wal.sealed_prev_hash;
-    let matches_next =
-        cur_sealed_len == wal.sealed_next_len && cur_sealed_hash == wal.sealed_next_hash;
+    let cur_sealed_bytes = cur_sealed.as_deref().unwrap_or(&[]);
+    let cur_sealed_len = cur_sealed_bytes.len() as u64;
+    let matches_prev = cur_sealed_len == wal.sealed_prev_len
+        && rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_PREV, cur_sealed_bytes)
+            == wal.sealed_prev_digest;
+    let matches_next = cur_sealed_len == wal.sealed_next_len
+        && rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_NEXT, cur_sealed_bytes)
+            == wal.sealed_next_digest;
 
     let empty_entries: &[ReceiptRecord] = &[];
     let empty_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
@@ -426,7 +405,8 @@ fn apply_rotation_wal_locked(
         let encoded = encode_receipt_list(&combined);
         let bytes = encoded.into_bytes();
         if (bytes.len() as u64) != wal.sealed_next_len
-            || PrefixHash::from_bytes(&bytes) != wal.sealed_next_hash
+            || rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_NEXT, &bytes)
+                != wal.sealed_next_digest
         {
             return Err(LocalStoreError::CorruptedRecord(
                 "reconstructed sealed receipt index does not match rotation WAL",
@@ -495,6 +475,44 @@ fn apply_rotation_wal_locked(
         sealed_records: combined_sealed,
         sealed_bytes: sealed_next_bytes,
     })
+}
+
+type IndexedReceipts = (Vec<ReceiptRecord>, BTreeMap<(TenantId, String), usize>);
+
+fn load_archived_generation_records(
+    root: &Path,
+    max_archive_bytes: u64,
+) -> Result<Option<IndexedReceipts>, LocalStoreError> {
+    let generations = list_generation_files(root, RECEIPTS_JOURNAL_FILE)?;
+    if generations.is_empty() {
+        return Ok(None);
+    }
+    let empty_entries: &[ReceiptRecord] = &[];
+    let empty_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+    let mut entries: Vec<ReceiptRecord> = Vec::new();
+    let mut index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+    for gen_name in generations {
+        let gen_path = root.join(&gen_name);
+        let bytes = read_bounded_or_capacity(
+            &gen_path,
+            max_archive_bytes,
+            "archived receipt generation exceeds configured capacity bound",
+        )?
+        .ok_or(LocalStoreError::CorruptedRecord(
+            "archived receipt generation disappeared during verification",
+        ))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
+        let staged =
+            parse_receipt_chunk_into(&text, &(&entries, &index), &(empty_entries, &empty_index))?;
+        for record in staged {
+            let key = (record.tenant_id.clone(), record.receipt_id.clone());
+            let idx = entries.len();
+            index.insert(key, idx);
+            entries.push(record);
+        }
+    }
+    Ok(Some((entries, index)))
 }
 
 fn recover_rotation_wal_locked(
@@ -946,6 +964,7 @@ impl JournalState {
     fn sync_sealed_from_root(
         &mut self,
         root: &Path,
+        max_active_bytes: u64,
         max_sealed_bytes: u64,
     ) -> Result<bool, LocalStoreError> {
         let path = root.join(RECEIPTS_SEALED_INDEX_FILE);
@@ -1028,6 +1047,42 @@ impl JournalState {
             rebuilt_index.insert(key, idx);
             rebuilt_entries.push(record);
         }
+        // Fail closed before mutating cached state if a live handle's previously observed sealed
+        // receipts were truncated or replaced on disk.
+        for prior in &self.sealed_entries {
+            let key = (prior.tenant_id.clone(), prior.receipt_id.clone());
+            match rebuilt_index.get(&key) {
+                Some(&idx) if rebuilt_entries[idx] == *prior => {}
+                _ => {
+                    return Err(LocalStoreError::CorruptedRecord(
+                        "sealed receipt index dropped or modified previously committed receipts",
+                    ));
+                }
+            }
+        }
+        // On open and on every full sealed reload, cross-check `receipts.sealed.index` against the
+        // exact union of retained `receipts.journal.gen.*` archives so valid-prefix truncation or
+        // valid-record replacement cannot silently erase committed history across reopens.
+        if let Some((archive_entries, _archive_index)) =
+            load_archived_generation_records(root, max_active_bytes.max(max_sealed_bytes))?
+        {
+            if rebuilt_entries.len() != archive_entries.len() {
+                return Err(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index does not match archived receipt generations",
+                ));
+            }
+            for archived in &archive_entries {
+                let key = (archived.tenant_id.clone(), archived.receipt_id.clone());
+                match rebuilt_index.get(&key) {
+                    Some(&idx) if rebuilt_entries[idx] == *archived => {}
+                    _ => {
+                        return Err(LocalStoreError::CorruptedRecord(
+                            "sealed receipt index does not match archived receipt generations",
+                        ));
+                    }
+                }
+            }
+        }
         self.sealed_entries = rebuilt_entries;
         self.sealed_index = rebuilt_index;
         self.sealed_tenant_counts = rebuilt_tenant_counts;
@@ -1055,7 +1110,7 @@ impl JournalState {
         {
             self.last_sync_bytes_read = 0;
         }
-        let sealed_changed = self.sync_sealed_from_root(root, max_sealed_bytes)?;
+        let sealed_changed = self.sync_sealed_from_root(root, max_bytes, max_sealed_bytes)?;
         if sealed_changed {
             // Re-validate active entries against the updated sealed index.
             #[cfg(unix)]
@@ -1248,20 +1303,30 @@ impl JournalState {
 /// - **External appends** on the same inode verify the full prior 128-bit prefix hash before
 ///   parsing only newly appended bytes.
 /// - **Any stamp change, truncation, replacement, or chunk/prefix mismatch** triggers a full
-///   fail-closed reload. Missing or emptied `receipts.sealed.index` whenever rotated history
-///   exists fails closed with [`LocalStoreError::CorruptedRecord`].
+///   fail-closed reload. Every full sealed reload verifies monotonic superset retention against
+///   the live handle's previously observed sealed receipts and exact archive-union completeness
+///   against retained `receipts.journal.gen.*` generations before mutating cached state; missing,
+///   emptied, truncated, or replaced `receipts.sealed.index` files fail closed with
+///   [`LocalStoreError::CorruptedRecord`] and are restored only via
+///   [`DurableReceiptJournal::rebuild_sealed_index_from_archives`].
+/// - **Non-cryptographic cache aid vs cryptographic WAL**: the rolling 128-bit prefix/chunk
+///   digests detect accidental in-place changes and cache staleness, whereas `rotation.wal`
+///   commits active and sealed payloads with domain-separated SHA-256 digests. Adversaries with
+///   direct write permissions on the store root or its parent directory are outside the local
+///   filesystem trust boundary.
 /// - **Durability re-establishment** (when an external writer or reopen left unverified bytes on
-///   disk) drops the shared lock and upgrades to [`ExclusiveDirLock`] before performing any
+///   disk) drops the shared lock and upgrades to [`crate::ExclusiveDirLock`] before performing any
 ///   fresh-inode rewrite, so read locks never mutate files.
 ///
 /// # Concurrency and Lock Contention
 ///
 /// Verified read queries acquire [`crate::SharedDirLock`]; writes, rotations, and durability
-/// repairs acquire [`ExclusiveDirLock`]. Every post-open operation re-verifies root directory
-/// identity and `.munio-store-kind` without recreating a deleted store root. Both lock modes
-/// surface [`LocalStoreError::LockContended`] under exclusive contention; callers must treat
-/// [`LocalStoreError::LockContended`] as retryable and must never interpret lock contention as
-/// absence of a receipt.
+/// repairs acquire [`crate::ExclusiveDirLock`]. Root directory identity is captured immediately
+/// after store-root creation/open and re-verified under lock and on every subsequent operation
+/// without recreating a deleted store root (assuming a trusted non-hostile parent directory path
+/// at open time). Both lock modes surface [`LocalStoreError::LockContended`] under exclusive
+/// contention; callers must treat [`LocalStoreError::LockContended`] as retryable and must never
+/// interpret lock contention as absence of a receipt.
 #[derive(Debug)]
 pub struct DurableReceiptJournal {
     root: PathBuf,
@@ -1303,16 +1368,11 @@ impl DurableReceiptJournal {
         max_receipts_per_tenant: usize,
         max_tenants: usize,
     ) -> Result<Self, LocalStoreError> {
-        ensure_store_root_not_symlink(&root)?;
-        ensure_dir_durable(&root)?;
-        let _lock = ExclusiveDirLock::acquire(&root)?;
-        prepare_locked_store_root(&root)?;
-        ensure_store_kind(
+        let (root_id, _lock) = open_and_initialize_store_root(
             &root,
             RECEIPT_STORE_KIND,
             &["floors", "floors.journal", "pending.journal", "commit.wal"],
         )?;
-        let root_id = capture_dir_identity(&root)?;
         let _ = reclaim_orphan_temp_files_verified(&root, &root_id)?;
         let _ = recover_rotation_wal_locked(&root, max_active_bytes, max_sealed_bytes)?;
         let mut state = JournalState::default();
@@ -1670,19 +1730,22 @@ impl DurableReceiptJournal {
             &self.root.join(RECEIPTS_SEALED_INDEX_FILE),
             self.max_sealed_bytes,
         )?;
-        let sealed_prev_len = sealed_prev.as_ref().map_or(0, |b| b.len() as u64);
-        let sealed_prev_hash = sealed_prev
-            .as_deref()
-            .map_or_else(PrefixHash::default, PrefixHash::from_bytes);
+        let sealed_prev_bytes = sealed_prev.as_deref().unwrap_or(&[]);
+        let sealed_prev_len = sealed_prev_bytes.len() as u64;
+        let sealed_prev_digest =
+            rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_PREV, sealed_prev_bytes);
         let generation = next_generation_file_name(&self.root, RECEIPTS_JOURNAL_FILE)?;
         let wal = RotationWalEntry {
             generation,
             active_len: raw_active.len() as u64,
-            active_hash: PrefixHash::from_bytes(&raw_active),
+            active_digest: rotation_wal_digest(ROTATION_WAL_DOMAIN_ACTIVE, &raw_active),
             sealed_prev_len,
-            sealed_prev_hash,
+            sealed_prev_digest,
             sealed_next_len: sealed_body.len() as u64,
-            sealed_next_hash: PrefixHash::from_bytes(sealed_body.as_bytes()),
+            sealed_next_digest: rotation_wal_digest(
+                ROTATION_WAL_DOMAIN_SEALED_NEXT,
+                sealed_body.as_bytes(),
+            ),
             rotated_records,
             total_sealed_records: combined_sealed.len(),
         };
@@ -1724,10 +1787,10 @@ impl DurableReceiptJournal {
             ));
         }
         let root = root.as_ref().to_path_buf();
-        let _lock = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
+        let (_root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
         let _ = recover_rotation_wal_locked(&root, max_active_bytes, max_sealed_bytes)?;
         let mut probe = JournalState::default();
-        let _ = probe.sync_sealed_from_root(&root, max_sealed_bytes)?;
+        let _ = probe.sync_sealed_from_root(&root, max_active_bytes, max_sealed_bytes)?;
 
         let path = root.join(RECEIPTS_JOURNAL_FILE);
         let Some(bytes) = read_regular_file_bounded(&path, max_active_bytes)? else {
@@ -1773,6 +1836,194 @@ impl DurableReceiptJournal {
         root: impl AsRef<Path>,
     ) -> Result<Option<Vec<u8>>, LocalStoreError> {
         Self::repair_torn_journal_tail_with_bounds(
+            root,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_SEALED_INDEX_BYTES,
+        )
+    }
+
+    /// Explicitly quarantine an undecodable `rotation.wal` using explicit active and sealed-index
+    /// byte bounds after verifying mutual consistency of `receipts.sealed.index`,
+    /// `receipts.journal`, and retained `receipts.journal.gen.*` archives.
+    ///
+    /// Returns `Ok(None)` when no `rotation.wal` exists. Fails closed with
+    /// [`LocalStoreError::InvalidInput`] if `rotation.wal` is decodable (callers must recover
+    /// valid WALs via [`Self::open`] or [`Self::rotate_journal`]) or if any bound is zero, and
+    /// fails closed with [`LocalStoreError::CorruptedRecord`] / [`LocalStoreError::TornJournalTail`]
+    /// / [`LocalStoreError::ConflictingReceipt`] without deleting `rotation.wal` if the
+    /// remaining store files are inconsistent. When valid for quarantine, writes the raw corrupt
+    /// bytes to a unique `rotation.wal.corrupt.<pid>.<seq>` evidence file, removes `rotation.wal`,
+    /// syncs the root directory, and returns the quarantined bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::TornJournalTail`],
+    /// [`LocalStoreError::ConflictingReceipt`], [`LocalStoreError::CapacityExceeded`],
+    /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
+    /// [`LocalStoreError::Io`].
+    pub fn repair_corrupt_rotation_wal_with_bounds(
+        root: impl AsRef<Path>,
+        max_active_bytes: u64,
+        max_sealed_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, LocalStoreError> {
+        if max_active_bytes == 0 || max_sealed_bytes == 0 {
+            return Err(LocalStoreError::InvalidInput(
+                "journal byte bounds must be non-zero",
+            ));
+        }
+        let root = root.as_ref().to_path_buf();
+        let (_root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
+        let wal_path = root.join(ROTATION_WAL_FILE);
+        let max_wal_read = max_active_bytes.max(MAX_ROTATION_WAL_BYTES);
+        let Some(raw) = read_bounded_or_capacity(
+            &wal_path,
+            max_wal_read,
+            "rotation WAL exceeds configured capacity bound",
+        )?
+        else {
+            return Ok(None);
+        };
+        if (raw.len() as u64) <= MAX_ROTATION_WAL_BYTES
+            && let Ok(text) = std::str::from_utf8(&raw)
+            && decode_rotation_wal(text).is_ok()
+        {
+            return Err(LocalStoreError::InvalidInput(
+                "rotation WAL is decodable; reopen or rotate_journal to recover it",
+            ));
+        }
+        let mut probe = JournalState::default();
+        probe.sync_from_root(&root, max_active_bytes, max_sealed_bytes)?;
+
+        let _quarantined_path =
+            quarantine_corrupt_wal_bytes_bounded(&root, ROTATION_WAL_FILE, &raw, max_wal_read)?;
+        fs::remove_file(&wal_path)?;
+        sync_dir(&root)?;
+        Ok(Some(raw))
+    }
+
+    /// Explicitly quarantine an undecodable `rotation.wal` using default capacity bounds
+    /// ([`MAX_STAGED_FILE_BYTES`] active, [`DEFAULT_MAX_SEALED_INDEX_BYTES`] sealed index).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::TornJournalTail`],
+    /// [`LocalStoreError::ConflictingReceipt`], [`LocalStoreError::CapacityExceeded`],
+    /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
+    /// [`LocalStoreError::Io`].
+    pub fn repair_corrupt_rotation_wal(
+        root: impl AsRef<Path>,
+    ) -> Result<Option<Vec<u8>>, LocalStoreError> {
+        Self::repair_corrupt_rotation_wal_with_bounds(
+            root,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_SEALED_INDEX_BYTES,
+        )
+    }
+
+    /// Explicitly rebuild a missing, truncated, or damaged `receipts.sealed.index` from the
+    /// retained immutable `receipts.journal.gen.*` archive generations using explicit active and
+    /// sealed-index byte bounds.
+    ///
+    /// Fails closed if any bound is zero, if a pending `rotation.wal` exists, if no archived
+    /// generations exist, if any archive generation or active `receipts.journal` is corrupted or
+    /// conflicting, or if the rebuilt sealed index exceeds `max_sealed_bytes`. Any existing
+    /// differing `receipts.sealed.index` is quarantined to `receipts.sealed.index.corrupt.<pid>.<seq>`
+    /// before atomically installing the verified rebuilt index. Returns the total number of unique
+    /// sealed receipts restored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::TornJournalTail`],
+    /// [`LocalStoreError::ConflictingReceipt`], [`LocalStoreError::CapacityExceeded`],
+    /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
+    /// [`LocalStoreError::Io`].
+    pub fn rebuild_sealed_index_from_archives_with_bounds(
+        root: impl AsRef<Path>,
+        max_active_bytes: u64,
+        max_sealed_bytes: u64,
+    ) -> Result<usize, LocalStoreError> {
+        if max_active_bytes == 0 || max_sealed_bytes == 0 {
+            return Err(LocalStoreError::InvalidInput(
+                "journal byte bounds must be non-zero",
+            ));
+        }
+        let root = root.as_ref().to_path_buf();
+        let (_root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
+        if has_pending_rotation_wal(&root)? {
+            return Err(LocalStoreError::CorruptedRecord(
+                "cannot rebuild sealed receipt index while rotation WAL is present",
+            ));
+        }
+        let Some((archive_entries, archive_index)) =
+            load_archived_generation_records(&root, max_active_bytes.max(max_sealed_bytes))?
+        else {
+            return Err(LocalStoreError::InvalidInput(
+                "no archived receipt generations exist to rebuild sealed index",
+            ));
+        };
+        let encoded = encode_receipt_list(&archive_entries);
+        if (encoded.len() as u64) > max_sealed_bytes {
+            return Err(LocalStoreError::CapacityExceeded(
+                "rebuilt sealed receipt index exceeds configured capacity bound",
+            ));
+        }
+        let active_path = root.join(RECEIPTS_JOURNAL_FILE);
+        if let Some(active_bytes) = read_bounded_or_capacity(
+            &active_path,
+            max_active_bytes,
+            "active receipt journal exceeds configured capacity bound",
+        )? {
+            let active_text = std::str::from_utf8(&active_bytes)
+                .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
+            let empty_entries: &[ReceiptRecord] = &[];
+            let empty_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+            let _ = parse_receipt_chunk_into(
+                active_text,
+                &(&archive_entries, &archive_index),
+                &(empty_entries, &empty_index),
+            )?;
+        }
+        let sealed_path = root.join(RECEIPTS_SEALED_INDEX_FILE);
+        if let Some(existing_bytes) = read_bounded_or_capacity(
+            &sealed_path,
+            max_sealed_bytes,
+            "sealed receipt index exceeds configured capacity bound",
+        )? && existing_bytes != encoded.as_bytes()
+        {
+            let _ = quarantine_corrupt_wal_bytes_bounded(
+                &root,
+                RECEIPTS_SEALED_INDEX_FILE,
+                &existing_bytes,
+                max_sealed_bytes,
+            )?;
+        }
+        let _ = atomic_write_raw_unchecked(
+            &root,
+            RECEIPTS_SEALED_INDEX_FILE,
+            encoded.as_bytes(),
+            max_sealed_bytes,
+        )?;
+        Ok(archive_entries.len())
+    }
+
+    /// Explicitly rebuild a missing, truncated, or damaged `receipts.sealed.index` from the
+    /// retained immutable `receipts.journal.gen.*` archives using default capacity bounds
+    /// ([`MAX_STAGED_FILE_BYTES`] active, [`DEFAULT_MAX_SEALED_INDEX_BYTES`] sealed index).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::TornJournalTail`],
+    /// [`LocalStoreError::ConflictingReceipt`], [`LocalStoreError::CapacityExceeded`],
+    /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
+    /// [`LocalStoreError::Io`].
+    pub fn rebuild_sealed_index_from_archives(
+        root: impl AsRef<Path>,
+    ) -> Result<usize, LocalStoreError> {
+        Self::rebuild_sealed_index_from_archives_with_bounds(
             root,
             MAX_STAGED_FILE_BYTES,
             DEFAULT_MAX_SEALED_INDEX_BYTES,
@@ -1999,7 +2250,7 @@ mod tests {
 
     use super::*;
     use crate::staging::fault_injection;
-    use crate::{LocalFloorStore, LocalStagingStore, SharedDirLock};
+    use crate::{ExclusiveDirLock, LocalFloorStore, LocalStagingStore, SharedDirLock};
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -4928,16 +5179,23 @@ mod tests {
             vec![r1.clone(), r2.clone()]
         );
 
-        // 3. When rollback itself fails, the journal fails closed with TornJournalTail and
-        //    recovers cleanly via explicit `repair_torn_journal_tail`.
+        // 3. When rollback itself fails, the journal surfaces both the append error and the
+        //    rollback failure, fails closed with TornJournalTail, and recovers cleanly via
+        //    explicit `repair_torn_journal_tail`.
         let r3 = sample_receipt_for(&t, "rcpt-fresh-3", 3, 0x33);
         fault_injection::reset_counts();
         fault_injection::fail_next_append_after_partial_write(17);
         fault_injection::fail_next_append_rollback();
-        assert!(matches!(
-            fresh_journal.append_idempotent(r3.clone()),
-            Err(LocalStoreError::Io(_))
-        ));
+        let rollback_err = fresh_journal
+            .append_idempotent(r3.clone())
+            .err()
+            .ok_or(LocalStoreError::InvalidInput("expected rollback io error"))?;
+        assert!(matches!(rollback_err, LocalStoreError::Io(_)));
+        let rollback_msg = rollback_err.to_string();
+        assert!(
+            rollback_msg.contains("rollback also failed"),
+            "composite rollback error must report rollback failure: {rollback_msg}"
+        );
         assert_eq!(fault_injection::file_sync_successes(), 0);
         assert!(matches!(
             fresh_journal.list_receipts(&t),
@@ -5888,60 +6146,39 @@ mod tests {
         let r3 = sample_receipt_for(&t, "rcpt-wal-err-3", 3, 0x33);
 
         // 1. Canonical decode/encode roundtrip and malformed WAL frame rejection.
+        let active_digest = rotation_wal_digest(ROTATION_WAL_DOMAIN_ACTIVE, b"active");
+        let sealed_prev_digest = rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_PREV, b"");
+        let sealed_next_digest = rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_NEXT, b"active");
         let valid_wal = RotationWalEntry {
             generation: String::from("receipts.journal.gen.00000001"),
             active_len: 120,
-            active_hash: PrefixHash::from_bytes(b"active"),
+            active_digest,
             sealed_prev_len: 0,
-            sealed_prev_hash: PrefixHash::default(),
+            sealed_prev_digest,
             sealed_next_len: 120,
-            sealed_next_hash: PrefixHash::from_bytes(b"active"),
+            sealed_next_digest,
             rotated_records: 1,
             total_sealed_records: 1,
         };
         let encoded = encode_rotation_wal(&valid_wal);
         assert_eq!(decode_rotation_wal(&encoded)?, valid_wal);
 
-        let h0 = "cbf29ce484222325";
-        let h1 = "9e3779b97f4a7c15";
+        let d0 = active_digest.to_hex();
+        let d0_upper = d0.to_ascii_uppercase();
         let bad_frames = [
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|10|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1\r\n"
-            ),
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|10|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1"
-            ),
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|10|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1\nextra\n"
-            ),
-            format!(
-                "rot-v2|receipts.journal.gen.00000001|10|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1\n"
-            ),
-            format!("rot-v1|wrong.gen.00000001|10|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1\n"),
-            format!(
-                "rot-v1|receipts.journal.gen.00000000|10|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1\n"
-            ),
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|0|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1\n"
-            ),
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|10|CBF29CE484222325|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1\n"
-            ),
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|10|abc|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1\n"
-            ),
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|10|{h0}|{h1}|0|{h0}|{h1}|0|{h0}|{h1}|1|1\n"
-            ),
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|10|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|0|0\n"
-            ),
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|10|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|2|1\n"
-            ),
-            format!(
-                "rot-v1|receipts.journal.gen.00000001|10|{h0}|{h1}|0|{h0}|{h1}|10|{h0}|{h1}|1|1|extra\n"
-            ),
+            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\r\n"),
+            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1"),
+            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\nextra\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v1|wrong.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v1|receipts.journal.gen.00000000|10|{d0}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v1|receipts.journal.gen.00000001|0|{d0}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v1|receipts.journal.gen.00000001|10|{d0_upper}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v1|receipts.journal.gen.00000001|10|abc|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|0|{d0}|1|1\n"),
+            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|0|0\n"),
+            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|2|1\n"),
+            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1|extra\n"),
             String::from("rot-v1|receipts.journal.gen.00000001\n"),
         ];
         for bad in &bad_frames {
@@ -6025,11 +6262,12 @@ mod tests {
         ));
         fs::remove_file(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
 
-        // Tampering only `sealed_prev_hash` (while `sealed_prev_len` still matches) fails closed.
+        // Tampering only `sealed_prev_digest` (while `sealed_prev_len` still matches) fails closed.
         let saved_wal_str = std::str::from_utf8(&saved_wal)
             .map_err(|_| LocalStoreError::CorruptedRecord("saved wal utf8"))?;
         let mut bad_prev_hash_wal = decode_rotation_wal(saved_wal_str)?;
-        bad_prev_hash_wal.sealed_prev_hash = PrefixHash::from_bytes(b"tampered-prev-hash");
+        bad_prev_hash_wal.sealed_prev_digest =
+            rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_PREV, b"tampered-prev-hash");
         fs::write(
             dir.join(ROTATION_WAL_FILE),
             encode_rotation_wal(&bad_prev_hash_wal),
@@ -6041,9 +6279,10 @@ mod tests {
             ))
         ));
 
-        // Tampering only `sealed_next_hash` (while `sealed_next_len` still matches) fails closed.
+        // Tampering only `sealed_next_digest` (while `sealed_next_len` still matches) fails closed.
         let mut bad_next_hash_wal = decode_rotation_wal(saved_wal_str)?;
-        bad_next_hash_wal.sealed_next_hash = PrefixHash::from_bytes(b"tampered-next-hash");
+        bad_next_hash_wal.sealed_next_digest =
+            rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_NEXT, b"tampered-next-hash");
         fs::write(
             dir.join(ROTATION_WAL_FILE),
             encode_rotation_wal(&bad_next_hash_wal),
@@ -6101,6 +6340,297 @@ mod tests {
             }
         );
         assert!(recovered.contains(&t, "rcpt-wal-err-1")?);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_index_truncation_and_replacement_fail_closed_and_rebuild_from_archives_recovers()
+    -> Result<(), LocalStoreError> {
+        let t = tenant("83")?;
+        let r1 = sample_receipt_for(&t, "rcpt-seal-comp-1", 1, 0x11);
+        let r2 = sample_receipt_for(&t, "rcpt-seal-comp-2", 2, 0x22);
+        let r3 = sample_receipt_for(&t, "rcpt-seal-comp-3", 3, 0x33);
+        let r_forged = sample_receipt_for(&t, "rcpt-seal-forged", 9, 0x99);
+        let r2_modified = sample_receipt_for(&t, "rcpt-seal-comp-2", 2, 0xEE);
+
+        let dir = temp_dir("sealed-completeness-and-rebuild");
+        let mut journal = DurableReceiptJournal::open(&dir)?;
+        assert!(journal.append_idempotent(r1.clone())?);
+        assert!(journal.append_idempotent(r2.clone())?);
+        let rot1 = journal.rotate_journal()?;
+        assert_eq!(rot1.total_sealed_records, 2);
+        assert!(journal.append_idempotent(r3.clone())?);
+
+        let sealed_path = dir.join(RECEIPTS_SEALED_INDEX_FILE);
+        let original_sealed = fs::read(&sealed_path)?;
+
+        // 1. Valid-prefix truncation (retaining only `r1`, dropping `r2`) fails closed on BOTH the
+        //    live handle (without mutating its cached sealed state) and reopened handles across
+        //    `contains`, `list_receipts`, `append_idempotent`, and `rotate_journal`.
+        let truncated_sealed = encode_receipt(&r1);
+        fs::write(&sealed_path, truncated_sealed.as_bytes())?;
+        for attempt in 0..2 {
+            assert!(
+                matches!(
+                    journal.contains(&t, "rcpt-seal-comp-2"),
+                    Err(LocalStoreError::CorruptedRecord(
+                        "sealed receipt index dropped or modified previously committed receipts"
+                    ))
+                ),
+                "live contains must fail closed on attempt {attempt}"
+            );
+            assert!(matches!(
+                journal.list_receipts(&t),
+                Err(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index dropped or modified previously committed receipts"
+                ))
+            ));
+            assert!(matches!(
+                journal.append_idempotent(r2.clone()),
+                Err(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index dropped or modified previously committed receipts"
+                ))
+            ));
+            assert!(matches!(
+                journal.rotate_journal(),
+                Err(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index dropped or modified previously committed receipts"
+                ))
+            ));
+        }
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "sealed receipt index does not match archived receipt generations"
+            ))
+        ));
+
+        // 2. Valid-record replacement (same record count: `{r1, r_forged}` and `{r1, r2_modified}`)
+        //    fails closed on both live and reopened handles.
+        for replaced in [
+            format!("{}{}", encode_receipt(&r1), encode_receipt(&r_forged)),
+            format!("{}{}", encode_receipt(&r1), encode_receipt(&r2_modified)),
+        ] {
+            fs::write(&sealed_path, replaced.as_bytes())?;
+            assert!(matches!(
+                journal.contains(&t, "rcpt-seal-comp-1"),
+                Err(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index dropped or modified previously committed receipts"
+                ))
+            ));
+            assert!(matches!(
+                journal.list_receipts(&t),
+                Err(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index dropped or modified previously committed receipts"
+                ))
+            ));
+            assert!(matches!(
+                journal.append_idempotent(r2.clone()),
+                Err(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index dropped or modified previously committed receipts"
+                ))
+            ));
+            assert!(matches!(
+                journal.rotate_journal(),
+                Err(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index dropped or modified previously committed receipts"
+                ))
+            ));
+            assert!(matches!(
+                DurableReceiptJournal::open(&dir),
+                Err(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index does not match archived receipt generations"
+                ))
+            ));
+        }
+
+        // 3. Explicit rebuild from retained archives rejects zero bounds, pending rotation WAL,
+        //    tight sealed capacity, and missing archives; succeeds on damaged or missing sealed
+        //    index while quarantining the damaged index bytes.
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds(&dir, 0, 1024),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds(&dir, 1024, 0),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds(&dir, 4096, 16),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        fs::write(dir.join(ROTATION_WAL_FILE), b"corrupt-wal\n")?;
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "cannot rebuild sealed receipt index while rotation WAL is present"
+            ))
+        ));
+        fs::remove_file(dir.join(ROTATION_WAL_FILE))?;
+
+        let rebuilt_count = DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir)?;
+        assert_eq!(rebuilt_count, 2);
+        assert_eq!(fs::read(&sealed_path)?, original_sealed);
+        let corrupt_sealed_files: Vec<_> = fs::read_dir(&dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("receipts.sealed.index.corrupt."))
+            .collect();
+        assert_eq!(corrupt_sealed_files.len(), 1);
+
+        // Live handle and reopened handle both recover cleanly after explicit rebuild.
+        assert!(journal.contains(&t, "rcpt-seal-comp-1")?);
+        assert!(journal.contains(&t, "rcpt-seal-comp-2")?);
+        assert!(journal.contains(&t, "rcpt-seal-comp-3")?);
+        assert!(!journal.append_idempotent(r2.clone())?);
+        assert!(matches!(
+            journal.append_idempotent(r2_modified),
+            Err(LocalStoreError::ConflictingReceipt)
+        ));
+        let reopened = DurableReceiptJournal::open(&dir)?;
+        assert_eq!(
+            reopened.list_receipts(&t)?,
+            vec![r1.clone(), r2.clone(), r3.clone()]
+        );
+
+        // Rebuilding when `receipts.sealed.index` is completely missing also restores it, and
+        // enforces the exact `max_sealed_bytes` boundary (`len - 1` fails, `len` succeeds).
+        fs::remove_file(&sealed_path)?;
+        assert_eq!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir)?,
+            2
+        );
+        let exact_sealed_len = fs::metadata(&sealed_path)?.len();
+        fs::remove_file(&sealed_path)?;
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds(
+                &dir,
+                MAX_STAGED_FILE_BYTES,
+                exact_sealed_len.saturating_sub(1),
+            ),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        assert_eq!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds(
+                &dir,
+                MAX_STAGED_FILE_BYTES,
+                exact_sealed_len,
+            )?,
+            2
+        );
+        assert_eq!(reopened.list_receipts(&t)?, vec![r1, r2, r3]);
+
+        // Rebuilding on a fresh store with no archived generations fails closed with InvalidInput.
+        let fresh_dir = temp_dir("sealed-rebuild-no-archives");
+        let _fresh = DurableReceiptJournal::open(&fresh_dir)?;
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives(&fresh_dir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+
+        // Opening on a populated foreign directory or wrong-kind store leaves no `.munio.lock` behind.
+        let foreign_dir = temp_dir("receipt-foreign-no-lock");
+        fs::create_dir_all(&foreign_dir)?;
+        fs::write(foreign_dir.join("notes.txt"), b"foreign")?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&foreign_dir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(!foreign_dir.join(".munio.lock").exists());
+
+        let wrong_kind_dir = temp_dir("receipt-wrong-kind-no-lock");
+        fs::create_dir_all(&wrong_kind_dir)?;
+        fs::write(wrong_kind_dir.join(".munio-store-kind"), b"floor-store\n")?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&wrong_kind_dir),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(!wrong_kind_dir.join(".munio.lock").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&fresh_dir);
+        let _ = fs::remove_dir_all(&foreign_dir);
+        let _ = fs::remove_dir_all(&wrong_kind_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn repair_corrupt_rotation_wal_quarantines_only_undecodable_wal_on_consistent_store()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let t = tenant("84")?;
+        let r1 = sample_receipt_for(&t, "rcpt-rwal-repair-1", 1, 0x41);
+        let r2 = sample_receipt_for(&t, "rcpt-rwal-repair-2", 2, 0x42);
+
+        let dir = temp_dir("repair-corrupt-rwal");
+        let mut journal = DurableReceiptJournal::open(&dir)?;
+        assert!(journal.append_idempotent(r1.clone())?);
+        let _ = journal.rotate_journal()?;
+        assert!(journal.append_idempotent(r2.clone())?);
+
+        // Zero bounds fail closed.
+        assert!(matches!(
+            DurableReceiptJournal::repair_corrupt_rotation_wal_with_bounds(&dir, 0, 1024),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            DurableReceiptJournal::repair_corrupt_rotation_wal_with_bounds(&dir, 1024, 0),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+
+        // Absent WAL returns Ok(None).
+        assert_eq!(
+            DurableReceiptJournal::repair_corrupt_rotation_wal(&dir)?,
+            None
+        );
+
+        // Decodable WAL must NOT be quarantined (callers must replay it via open/rotate_journal).
+        fault_injection::fail_file_sync_after(1);
+        assert!(matches!(
+            journal.rotate_journal(),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(dir.join(ROTATION_WAL_FILE).exists());
+        assert!(matches!(
+            DurableReceiptJournal::repair_corrupt_rotation_wal(&dir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(dir.join(ROTATION_WAL_FILE).exists());
+        // Replay valid WAL cleanly.
+        let _ = DurableReceiptJournal::open(&dir)?;
+        assert!(!dir.join(ROTATION_WAL_FILE).exists());
+
+        // Undecodable WAL with inconsistent sealed index fails closed WITHOUT deleting WAL.
+        let sealed_path = dir.join(RECEIPTS_SEALED_INDEX_FILE);
+        let saved_sealed = fs::read(&sealed_path)?;
+        fs::write(&sealed_path, encode_receipt(&r1).as_bytes())?;
+        let corrupt_wal_bytes = b"rot-v1|corrupt-truncated-wal";
+        fs::write(dir.join(ROTATION_WAL_FILE), corrupt_wal_bytes)?;
+        assert!(matches!(
+            DurableReceiptJournal::repair_corrupt_rotation_wal(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "sealed receipt index does not match archived receipt generations"
+            ))
+        ));
+        assert!(dir.join(ROTATION_WAL_FILE).exists());
+
+        // Restore consistent sealed index; repair now quarantines the corrupt WAL and allows open.
+        fs::write(&sealed_path, &saved_sealed)?;
+        let quarantined = DurableReceiptJournal::repair_corrupt_rotation_wal(&dir)?;
+        assert_eq!(quarantined.as_deref(), Some(corrupt_wal_bytes.as_slice()));
+        assert!(!dir.join(ROTATION_WAL_FILE).exists());
+        let corrupt_wal_files: Vec<_> = fs::read_dir(&dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("rotation.wal.corrupt."))
+            .collect();
+        assert_eq!(corrupt_wal_files.len(), 1);
+
+        let reopened = DurableReceiptJournal::open(&dir)?;
+        assert_eq!(reopened.list_receipts(&t)?, vec![r1, r2]);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -500,6 +500,8 @@ fn is_reserved_internal_name(name: &str) -> bool {
         || lower.starts_with("pending.journal.gen.")
         || lower.starts_with("receipts.journal.gen.")
         || lower.starts_with("commit.wal.corrupt.")
+        || lower.starts_with("rotation.wal.corrupt.")
+        || lower.starts_with("receipts.sealed.index.corrupt.")
         || lower.starts_with("floors.unrelated.quarantine.")
 }
 
@@ -1118,14 +1120,18 @@ fn write_append_payload(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
-fn rollback_partial_append(file: &File, previous_len: u64) {
+fn rollback_partial_append(file: &File, previous_len: u64) -> Result<(), std::io::Error> {
     #[cfg(test)]
     if fault_injection::maybe_fail_append_rollback() {
-        return;
+        return Err(std::io::Error::other(
+            "injected partial append rollback failure",
+        ));
     }
-    if let Ok(()) = file.set_len(previous_len) {
-        let _ = sync_file(file);
-    }
+    file.set_len(previous_len)?;
+    sync_file(file).map_err(|err| match err {
+        LocalStoreError::Io(io_err) => io_err,
+        other => std::io::Error::other(other.to_string()),
+    })
 }
 
 pub(crate) fn append_line_and_sync_bounded(
@@ -1157,7 +1163,12 @@ pub(crate) fn append_line_and_sync_bounded(
         (file, 0)
     };
     if let Err(err) = write_append_payload(&mut file, line.as_bytes()) {
-        rollback_partial_append(&file, previous_len);
+        if let Err(rollback_err) = rollback_partial_append(&file, previous_len) {
+            return Err(LocalStoreError::Io(std::io::Error::new(
+                err.kind(),
+                format!("{err}; partial-append rollback also failed: {rollback_err}"),
+            )));
+        }
         return Err(LocalStoreError::Io(err));
     }
     sync_file(&file)?;
@@ -1443,18 +1454,88 @@ pub(crate) fn lock_existing_store_shared(
     Ok(lock)
 }
 
+fn preflight_uninitialized_dir_before_lock(
+    dir: &Path,
+    expected_kind: &'static str,
+    forbidden_existing_entries: &[&str],
+) -> Result<(), LocalStoreError> {
+    let marker_path = dir.join(STORE_KIND_FILE);
+    match fs::symlink_metadata(&marker_path) {
+        Ok(_) => {
+            if let Some(raw) = read_regular_utf8_bounded(&marker_path, 128)? {
+                return validate_store_kind_marker(raw, expected_kind);
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(LocalStoreError::Io(err)),
+    }
+
+    for &entry in forbidden_existing_entries {
+        let candidate = dir.join(entry);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                return Err(LocalStoreError::StoreKindMismatch {
+                    expected: expected_kind,
+                    found: format!("conflicting layout entry `{entry}`"),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        }
+    }
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.as_os_str() != ".munio.lock"
+            && classify_orphan_init_artifact_bytes(name.as_encoded_bytes()).is_none()
+        {
+            return Err(LocalStoreError::InvalidInput(
+                "cannot initialize store in a non-empty directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Ensure `dir` exists as a durable non-symlink directory, immediately pin its directory identity
+/// via a no-follow handle, preflight emptiness/store-kind before creating `.munio.lock`, acquire
+/// the exclusive OS lock, and re-verify the pinned identity across locking and store-kind
+/// initialization.
+pub(crate) fn open_and_initialize_store_root(
+    dir: &Path,
+    expected_kind: &'static str,
+    forbidden_existing_entries: &[&str],
+) -> Result<(DirIdentity, ExclusiveDirLock), LocalStoreError> {
+    ensure_store_root_not_symlink(dir)?;
+    ensure_dir_durable(dir)?;
+    let root_id = capture_dir_identity(dir)?;
+    preflight_uninitialized_dir_before_lock(dir, expected_kind, forbidden_existing_entries)?;
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
+    let lock = ExclusiveDirLock::acquire_in_existing_dir(dir)?;
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
+    prepare_locked_store_root(dir)?;
+    ensure_store_kind(dir, expected_kind, forbidden_existing_entries)?;
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
+    Ok((root_id, lock))
+}
+
 /// Lock and validate an already-initialized local store directory for explicit repair without
 /// creating missing directories, creating `.munio.lock` in an uninitialized directory, or
-/// initializing a new `.munio-store-kind` marker.
+/// initializing a new `.munio-store-kind` marker, pinning the root directory identity immediately
+/// and re-verifying it under the lock.
 pub(crate) fn prepare_existing_store_for_repair(
     dir: &Path,
     expected_kind: &'static str,
-) -> Result<ExclusiveDirLock, LocalStoreError> {
+) -> Result<(DirIdentity, ExclusiveDirLock), LocalStoreError> {
     preflight_existing_store_root(dir, None)?;
+    let root_id = capture_dir_identity(dir)?;
     let lock = ExclusiveDirLock::acquire_in_existing_dir(dir)?;
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
     prepare_locked_store_root(dir)?;
-    verify_locked_store_root(dir, expected_kind, None)?;
-    Ok(lock)
+    verify_locked_store_root(dir, expected_kind, Some(&root_id))?;
+    Ok((root_id, lock))
 }
 
 /// Verify or initialize the `.munio-store-kind` marker for `dir` while holding
@@ -1596,6 +1677,30 @@ pub(crate) fn generation_suffix_from_encoded_name<'a>(
     )
 }
 
+/// Return all canonical `<base_name>.gen.<08u>` archive file names in `dir` sorted in ascending
+/// numerical generation order, failing closed with [`LocalStoreError::CorruptedRecord`] if any
+/// `<base_name>.gen.*` entry has a malformed or non-UTF-8 generation suffix.
+pub(crate) fn list_generation_files(
+    dir: &Path,
+    base_name: &str,
+) -> Result<Vec<String>, LocalStoreError> {
+    let prefix = format!("{base_name}.gen.");
+    let mut gens: Vec<(u64, String)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(suffix_res) =
+            generation_suffix_from_encoded_name(name.as_encoded_bytes(), prefix.as_bytes())
+        {
+            let suffix = suffix_res?;
+            let num = parse_generation_suffix(suffix)?;
+            gens.push((num, format!("{prefix}{suffix}")));
+        }
+    }
+    gens.sort_by_key(|(num, _)| *num);
+    Ok(gens.into_iter().map(|(_, name)| name).collect())
+}
+
 /// Return `true` if `dir` contains any canonical `<base_name>.gen.<08u>` archive file, failing
 /// closed with [`LocalStoreError::CorruptedRecord`] if any `<base_name>.gen.*` entry has a
 /// malformed or non-UTF-8 generation suffix.
@@ -1603,19 +1708,7 @@ pub(crate) fn has_generation_archives(
     dir: &Path,
     base_name: &str,
 ) -> Result<bool, LocalStoreError> {
-    let prefix = format!("{base_name}.gen.");
-    let mut found = false;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if let Some(suffix_res) =
-            generation_suffix_from_encoded_name(name.as_encoded_bytes(), prefix.as_bytes())
-        {
-            let _ = parse_generation_suffix(suffix_res?)?;
-            found = true;
-        }
-    }
-    Ok(found)
+    Ok(!list_generation_files(dir, base_name)?.is_empty())
 }
 
 /// Compute the next sequential generation archive file name `<base_name>.gen.<08u>` in `dir`,
@@ -1708,47 +1801,34 @@ pub(crate) fn quarantine_torn_tail_bytes_bounded(
     )
 }
 
-pub(crate) fn quarantine_torn_tail_bytes(
-    dir: &Path,
-    journal_file_name: &str,
-    valid_prefix: &[u8],
-    torn_tail: &[u8],
-) -> Result<Vec<u8>, LocalStoreError> {
-    quarantine_torn_tail_bytes_bounded(
-        dir,
-        journal_file_name,
-        valid_prefix,
-        torn_tail,
-        MAX_STAGED_FILE_BYTES,
-    )
-}
-
-pub(crate) fn quarantine_corrupt_wal_bytes(
+pub(crate) fn quarantine_corrupt_wal_bytes_bounded(
     dir: &Path,
     wal_file_name: &str,
     corrupt_bytes: &[u8],
+    max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
     write_unique_tagged_file_with_seq(
         dir,
         wal_file_name,
         "corrupt",
         corrupt_bytes,
-        MAX_STAGED_FILE_BYTES,
+        max_bytes,
         &WAL_QUARANTINE_SEQ,
         MAX_QUARANTINE_ATTEMPTS,
     )
 }
 
-pub(crate) fn quarantine_unrelated_floor_bytes(
+pub(crate) fn quarantine_unrelated_floor_bytes_bounded(
     dir: &Path,
     bytes: &[u8],
+    max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
     write_unique_tagged_file_with_seq(
         dir,
         "floors.unrelated",
         "quarantine",
         bytes,
-        MAX_STAGED_FILE_BYTES,
+        max_bytes,
         &FLOOR_UNRELATED_QUARANTINE_SEQ,
         MAX_QUARANTINE_ATTEMPTS,
     )
@@ -1773,16 +1853,6 @@ impl Default for PrefixHash {
 }
 
 impl PrefixHash {
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
-        let mut hash = Self::default();
-        hash.update(bytes);
-        hash
-    }
-
-    pub(crate) fn parts(self) -> (u64, u64) {
-        (self.h1, self.h2)
-    }
-
     pub(crate) fn update(&mut self, bytes: &[u8]) {
         for &b in bytes {
             let v = u64::from(b);
@@ -2041,6 +2111,8 @@ impl Drop for SharedDirLock {
 /// Write and open operations acquire a non-blocking [`ExclusiveDirLock`] and surface
 /// [`LocalStoreError::LockContended`] under contention; callers must retry with backoff or
 /// serialize access rather than treating lock contention as missing data.
+///
+/// The store's parent directory must not be writable by untrusted principals.
 #[derive(Debug, Clone)]
 pub struct LocalStagingStore {
     root: PathBuf,
@@ -2050,21 +2122,20 @@ pub struct LocalStagingStore {
 impl LocalStagingStore {
     /// Open or initialize a staged file store at `root`.
     ///
-    /// Verifies store-kind isolation (`.munio-store-kind`) and reclaims any orphaned `.tmp.*`
-    /// staging files left behind by interrupted writes under an exclusive OS lock.
+    /// Pins the root directory identity immediately after durable directory creation, verifies
+    /// store-kind isolation (`.munio-store-kind`) before creating `.munio.lock` in foreign
+    /// directories, and reclaims any orphaned `.tmp.*` staging files left behind by interrupted
+    /// writes under an exclusive OS lock.
     ///
     /// # Errors
     ///
     /// Returns [`LocalStoreError::StoreKindMismatch`] if `root` belongs to another store type,
+    /// [`LocalStoreError::InvalidInput`] if `root` is a non-empty foreign directory or symlink,
     /// [`LocalStoreError::LockContended`] if another writer holds the lock, or
     /// [`LocalStoreError::Io`] if `root` cannot be initialized.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, LocalStoreError> {
         let root = root.into();
-        ensure_store_root_not_symlink(&root)?;
-        ensure_dir_durable(&root)?;
-        let _lock = ExclusiveDirLock::acquire(&root)?;
-        prepare_locked_store_root(&root)?;
-        ensure_store_kind(
+        let (root_id, _lock) = open_and_initialize_store_root(
             &root,
             STAGING_STORE_KIND,
             &[
@@ -2077,7 +2148,6 @@ impl LocalStagingStore {
                 "rotation.wal",
             ],
         )?;
-        let root_id = capture_dir_identity(&root)?;
         let _ = reclaim_orphan_temp_files_verified(&root, &root_id)?;
         Ok(Self { root, root_id })
     }
@@ -2628,6 +2698,137 @@ mod tests {
                 Err(LocalStoreError::InvalidInput(_))
             ));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_open_on_foreign_dir_leaves_no_lock_and_rollback_surfaces_errors()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = base.join(format!(
+            "munio-preflight-rollback-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+
+        // 1. Populated foreign directory fails open WITHOUT creating `.munio.lock`.
+        let foreign = dir.join("foreign");
+        fs::create_dir(&foreign)?;
+        fs::write(foreign.join("notes.txt"), b"user data")?;
+        assert!(matches!(
+            LocalStagingStore::open(&foreign),
+            Err(LocalStoreError::InvalidInput(
+                "cannot initialize store in a non-empty directory"
+            ))
+        ));
+        assert!(
+            !foreign.join(".munio.lock").exists(),
+            "failed open on foreign directory must not leave .munio.lock behind"
+        );
+
+        // 2. Conflicting layout entry fails with StoreKindMismatch WITHOUT creating `.munio.lock`.
+        let conflicting = dir.join("conflicting");
+        fs::create_dir(&conflicting)?;
+        fs::write(conflicting.join("floors.journal"), b"")?;
+        assert!(matches!(
+            LocalStagingStore::open(&conflicting),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(!conflicting.join(".munio.lock").exists());
+
+        // 3. Existing wrong `.munio-store-kind` fails with StoreKindMismatch WITHOUT creating `.munio.lock`.
+        let wrong_kind = dir.join("wrong-kind");
+        fs::create_dir(&wrong_kind)?;
+        fs::write(wrong_kind.join(STORE_KIND_FILE), b"floor-store-v1\n")?;
+        assert!(matches!(
+            LocalStagingStore::open(&wrong_kind),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(!wrong_kind.join(".munio.lock").exists());
+
+        // 4. Orphan init artifact alone in an otherwise empty directory is allowed through preflight
+        //    and reclaimed under the lock.
+        let orphan_init = dir.join("orphan-init");
+        fs::create_dir(&orphan_init)?;
+        fs::write(orphan_init.join(".tmp..munio-store-kind.42.7"), b"stale")?;
+        let staging = LocalStagingStore::open(&orphan_init)?;
+        assert!(!orphan_init.join(".tmp..munio-store-kind.42.7").exists());
+
+        // 5. Reserved quarantine names are rejected by LocalStagingStore.
+        for reserved in [
+            "rotation.wal",
+            "rotation.wal.corrupt.1.0",
+            "receipts.sealed.index.corrupt.1.0",
+        ] {
+            assert!(matches!(
+                staging.write_atomic(reserved, b"x"),
+                Err(LocalStoreError::InvalidInput(
+                    "file name collides with reserved internal store name"
+                ))
+            ));
+        }
+
+        // 6. `list_generation_files` sorts canonically by numeric generation and rejects bad suffixes.
+        let gen_dir = dir.join("gens");
+        fs::create_dir(&gen_dir)?;
+        fs::write(gen_dir.join("receipts.journal.gen.00000010"), b"g10\n")?;
+        fs::write(gen_dir.join("receipts.journal.gen.00000002"), b"g2\n")?;
+        fs::write(gen_dir.join("receipts.journal.gen.00000001"), b"g1\n")?;
+        fs::write(gen_dir.join("unrelated.txt"), b"ok\n")?;
+        assert_eq!(
+            list_generation_files(&gen_dir, "receipts.journal")?,
+            vec![
+                String::from("receipts.journal.gen.00000001"),
+                String::from("receipts.journal.gen.00000002"),
+                String::from("receipts.journal.gen.00000010"),
+            ]
+        );
+        fs::write(gen_dir.join("receipts.journal.gen.bad"), b"x")?;
+        assert!(matches!(
+            list_generation_files(&gen_dir, "receipts.journal"),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+
+        // 7. Partial-append rollback failure (both injected rollback error and sync_file error inside
+        //    rollback) surfaces a composite `Io` error carrying both causes.
+        let append_file = dir.join("append.log");
+        fs::write(&append_file, b"ok\n")?;
+        fault_injection::fail_next_append_after_partial_write(3);
+        fault_injection::fail_next_append_rollback();
+        let err = append_line_and_sync_bounded(&append_file, "second\n", MAX_STAGED_FILE_BYTES)
+            .err()
+            .ok_or(LocalStoreError::InvalidInput(
+                "partial append with failed rollback must error",
+            ))?;
+        let msg = err.to_string();
+        assert!(
+            msg.contains("injected partial append failure")
+                && msg.contains("partial-append rollback also failed"),
+            "expected composite rollback diagnostic, got: {msg}"
+        );
+
+        fs::write(&append_file, b"ok\n")?;
+        fault_injection::fail_next_append_after_partial_write(3);
+        fault_injection::fail_next_file_syncs(1);
+        let sync_err =
+            append_line_and_sync_bounded(&append_file, "second\n", MAX_STAGED_FILE_BYTES)
+                .err()
+                .ok_or(LocalStoreError::InvalidInput(
+                    "partial append with failed rollback sync must error",
+                ))?;
+        let sync_msg = sync_err.to_string();
+        assert!(
+            sync_msg.contains("injected partial append failure")
+                && sync_msg.contains("partial-append rollback also failed")
+                && sync_msg.contains("injected file sync EIO"),
+            "expected composite sync rollback diagnostic, got: {sync_msg}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
