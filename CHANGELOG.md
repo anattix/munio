@@ -43,10 +43,14 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   pending-intent compaction (`LocalFloorStore::repair_corrupt_wal`,
   `LocalFloorStore::repair_corrupt_wal_with_limits`), fail-closed `floors/` subdirectory confinement
   with pinned directory identity across open, read, write, repair, and orphan-temp reclamation
-  paths, shared-lock verified reads with bounded rolling chunk verification, floor-vs-journal
-  consistency cross-checking, proactive compaction status, threshold compaction, idempotent no-op
-  compaction when already canonical, bounded generation archive retention with explicit pruning
+  paths, shared-lock verified reads with bounded rolling chunk verification and fail-closed cache
+  invalidation on mismatch, floor-vs-journal consistency cross-checking, proactive compaction
+  status with archive headroom reporting, threshold compaction, idempotent no-op compaction when
+  already canonical, configurable generation archive retention with explicit pruning and automatic
+  oldest-archive rotation at cap during automatic compaction and pending withdrawal
   (`DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES`, `DEFAULT_MAX_PENDING_GENERATION_ARCHIVES`,
+  `LocalFloorStore::with_archive_limits`, `LocalFloorStore::max_floor_generation_archives`,
+  `LocalFloorStore::max_pending_generation_archives`,
   `LocalFloorStore::prune_floor_generation_archives`,
   `LocalFloorStore::prune_pending_generation_archives`), and automatic compaction fallback when
   `floors.journal` reaches capacity with reclaimable history (`LocalFloorStore::journal_status`,
@@ -63,25 +67,29 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `MAX_FLOOR_RECORD_BYTES`, `MAX_PENDING_RECORD_BYTES`,
   `LocalFloorStore::withdraw_pending_intent`).
 - Durable receipt journal adapter (`munio-store-local`: `DurableReceiptJournal`,
-  `ReceiptJournalRotation`) with bounded-I/O rolling chunk prefix-verified tail synchronization
-  across both `receipts.journal` and `receipts.sealed.index`, in-process handle-scoped
+  `ReceiptJournalRotation`, `SealedIndexRebuildPolicy`) with bounded-I/O rolling chunk
+  prefix-verified tail synchronization and fail-closed cache invalidation on mismatch across both
+  `receipts.journal` and `receipts.sealed.index`, in-process handle-scoped
   content-bound durability witnesses keyed by directory identity with automatic drop eviction to
   prevent inode churn and unbounded registry growth across peer handles, monotonic live-handle
   retention verifying acknowledged active-journal records are preserved across reloads and exact
-  archive-union completeness enforcement against
-  `receipts.journal.gen.*` with explicit rebuild recovery
+  contiguous archive-union completeness enforcement against
+  `receipts.journal.gen.*` with policy-controlled explicit rebuild recovery
   (`DurableReceiptJournal::rebuild_sealed_index_from_archives`,
-  `DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds`), shared-lock verified
+  `DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds`,
+  `DurableReceiptJournal::rebuild_sealed_index_from_archives_with_policy`), shared-lock verified
   reads, cross-platform content-fingerprint durability retention across unchanged files,
   transactional write-ahead (`rotation.wal`, `rot-v2`) generation-archiving receipt rotation
   committed with centralized domain-separated SHA-256 digests and automatic crash recovery across
   open, read, append, rotate,
-  and torn-tail repair entry points (`DurableReceiptJournal::rotate_journal`), explicit corrupt
-  rotation-WAL quarantine recovery (`DurableReceiptJournal::repair_corrupt_rotation_wal`,
+  and torn-tail repair entry points (`DurableReceiptJournal::rotate_journal`), explicit corrupt or
+  unreplayable rotation-WAL quarantine recovery
+  (`DurableReceiptJournal::repair_corrupt_rotation_wal`,
   `DurableReceiptJournal::repair_corrupt_rotation_wal_with_bounds`) and combined corrupt-WAL plus
   sealed-index rebuild recovery
   (`DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index`,
-  `DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index_with_bounds`),
+  `DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index_with_bounds`,
+  `DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index_with_policy`),
   configurable fail-closed active, sealed-index, tenant-count, and per-tenant non-oversubscribed
   receipt capacity bounds (`DurableReceiptJournal::open_with_bounds`,
   `DurableReceiptJournal::open_with_limits`, `DurableReceiptJournal::open_with_tenant_limits`,

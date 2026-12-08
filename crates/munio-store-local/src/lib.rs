@@ -6,20 +6,22 @@
 //!   store implementing [`munio_contracts::ports::MonotonicFloorStore`] with strict anchor-first
 //!   two-phase commit enforcement, durable pending-intent tracking, proactive compaction status
 //!   plus automatic compaction fallback when `floors.journal` reaches capacity with reclaimable
-//!   history, bounded generation archive retention with explicit pruning, shared-lock verified
-//!   reads, pinned root and `floors/` directory identity and store-kind re-validation, explicit
-//!   quarantine recovery for unrelated dot-prefixed clutter, and capacity-bounded torn-journal-tail
-//!   and corrupt-WAL repair.
+//!   history, configurable generation archive retention with explicit pruning and automatic
+//!   rotation at cap during automatic compaction and pending withdrawal, shared-lock verified
+//!   reads, pinned root and `floors/` directory identity and store-kind re-validation across every
+//!   mutation, explicit quarantine recovery for unrelated dot-prefixed clutter, and
+//!   capacity-bounded torn-journal-tail and corrupt-WAL repair.
 //! - [`receipt_journal::DurableReceiptJournal`]: tenant-scoped, append-only, fsynced receipt
 //!   journal implementing [`munio_contracts::ports::DurableReceiptStore`] with bounded-I/O
 //!   chunked prefix verification across both `receipts.journal` and `receipts.sealed.index`,
 //!   transactional `rotation.wal` recovery committed with domain-separated SHA-256 digests,
 //!   in-process shared durability witnesses across peer handles, fail-closed sealed-index
-//!   completeness enforcement against live handles and retained generation archives, shared-lock
-//!   verified reads, pinned root directory identity and store-kind re-validation, per-tenant
-//!   non-oversubscribed capacity reservation, idempotent replay deduplication, conflict detection,
-//!   and explicit torn-tail, corrupt-rotation-WAL, combined corrupt-WAL-plus-rebuild, and
-//!   sealed-index rebuild repair APIs.
+//!   completeness enforcement against live handles and contiguous retained generation archives,
+//!   shared-lock verified reads, pinned root directory identity and store-kind re-validation
+//!   across every mutation, per-tenant non-oversubscribed capacity reservation, idempotent replay
+//!   deduplication, conflict detection, and explicit torn-tail, corrupt/unreplayable rotation-WAL,
+//!   combined corrupt-WAL-plus-rebuild, and policy-controlled sealed-index rebuild repair APIs
+//!   ([`receipt_journal::SealedIndexRebuildPolicy`]).
 //! - [`staging::LocalStagingStore`]: confined atomic staged file store (`write -> sync_all ->
 //!   rename -> sync_dir`) with pinned root directory identity and store-kind re-validation and
 //!   OS-backed shared (`File::try_lock_shared`) and exclusive (`File::try_lock`) directory locks
@@ -102,6 +104,6 @@ pub use floor_store::{
 };
 pub use receipt_journal::{
     DEFAULT_MAX_RECEIPTS_PER_TENANT, DEFAULT_MAX_SEALED_INDEX_BYTES, DurableReceiptJournal,
-    MAX_RECEIPT_RECORD_BYTES, ReceiptJournalRotation,
+    MAX_RECEIPT_RECORD_BYTES, ReceiptJournalRotation, SealedIndexRebuildPolicy,
 };
 pub use staging::{ExclusiveDirLock, LocalStagingStore, SharedDirLock};

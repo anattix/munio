@@ -464,6 +464,7 @@ pub(crate) fn sync_file(file: &File) -> Result<(), LocalStoreError> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn parent_dir_for_sync(path: &Path) -> Option<&Path> {
     path.parent().map(|parent| {
         if parent.as_os_str().is_empty() {
@@ -1045,6 +1046,16 @@ pub(crate) fn atomic_write_raw_unchecked(
     atomic_write_raw_in_dir(dir, None, file_name, bytes, max_bytes)
 }
 
+pub(crate) fn atomic_write_raw_in_verified_dir(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+    file_name: &str,
+    bytes: &[u8],
+    max_bytes: u64,
+) -> Result<PathBuf, LocalStoreError> {
+    atomic_write_raw_in_dir(dir, Some(expected_dir_id), file_name, bytes, max_bytes)
+}
+
 pub(crate) fn atomic_write_in_verified_dir(
     dir: &Path,
     expected_dir_id: &DirIdentity,
@@ -1138,21 +1149,26 @@ fn rollback_partial_append(file: &File, previous_len: u64) -> Result<(), std::io
     })
 }
 
-pub(crate) fn append_line_and_sync_bounded(
-    path: &Path,
+fn append_line_and_sync_in_dir(
+    dir: &Path,
+    expected_dir_id: Option<&DirIdentity>,
+    file_name: &str,
     line: &str,
     max_bytes: u64,
 ) -> Result<(), LocalStoreError> {
     let add_bytes = line.len() as u64;
-    let existing_lmeta = preflight_append_target(path, add_bytes, max_bytes)?;
-    if let Some(parent) = parent_dir_for_sync(path) {
-        create_dir_all_synced(parent)?;
+    if let Some(dir_id) = expected_dir_id {
+        let _ = verify_existing_plain_dir_with_identity(dir, Some(dir_id))?;
+    } else {
+        create_dir_all_synced(dir)?;
     }
+    let path = dir.join(file_name);
+    let existing_lmeta = preflight_append_target(&path, add_bytes, max_bytes)?;
     let (mut file, previous_len) = if let Some(lmeta) = existing_lmeta {
         let mut opts = OpenOptions::new();
         opts.append(true);
         let file = apply_safe_open_flags(&mut opts)
-            .open(path)
+            .open(&path)
             .map_err(map_open_error)?;
         let fmeta = file.metadata()?;
         verify_same_regular_file(&lmeta, &fmeta)?;
@@ -1162,7 +1178,7 @@ pub(crate) fn append_line_and_sync_bounded(
         let mut opts = OpenOptions::new();
         opts.create_new(true).append(true);
         let file = apply_safe_open_flags(&mut opts)
-            .open(path)
+            .open(&path)
             .map_err(map_open_error)?;
         (file, 0)
     };
@@ -1176,10 +1192,36 @@ pub(crate) fn append_line_and_sync_bounded(
         return Err(LocalStoreError::Io(err));
     }
     sync_file(&file)?;
-    if let Some(parent) = parent_dir_for_sync(path) {
-        sync_dir(parent)?;
+    if let Some(dir_id) = expected_dir_id {
+        sync_dir_identity(dir, dir_id)?;
+    } else {
+        sync_dir(dir)?;
     }
     Ok(())
+}
+
+pub(crate) fn append_line_and_sync_in_verified_dir(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+    file_name: &str,
+    line: &str,
+    max_bytes: u64,
+) -> Result<(), LocalStoreError> {
+    append_line_and_sync_in_dir(dir, Some(expected_dir_id), file_name, line, max_bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn append_line_and_sync_bounded(
+    path: &Path,
+    line: &str,
+    max_bytes: u64,
+) -> Result<(), LocalStoreError> {
+    let dir = parent_dir_for_sync(path).unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(LocalStoreError::InvalidInput("invalid append target path"))?;
+    append_line_and_sync_in_dir(dir, None, file_name, line, max_bytes)
 }
 
 /// Append `line` to regular file `path` with `O_APPEND`, enforcing [`MAX_STAGED_FILE_BYTES`],
@@ -1625,8 +1667,8 @@ fn write_and_sync_new_file(
     Ok(())
 }
 
-pub(crate) fn write_unique_tagged_file_with_seq(
-    dir: &Path,
+fn write_unique_tagged_file_in_dir_with_seq(
+    dir_target: (&Path, Option<&DirIdentity>),
     base_name: &str,
     tag: &str,
     bytes: &[u8],
@@ -1634,12 +1676,17 @@ pub(crate) fn write_unique_tagged_file_with_seq(
     seq_counter: &AtomicU64,
     max_attempts: u32,
 ) -> Result<PathBuf, LocalStoreError> {
+    let (dir, expected_dir_id) = dir_target;
     if (bytes.len() as u64) > max_bytes {
         return Err(LocalStoreError::InvalidInput(
             "staged payload exceeds maximum permitted size",
         ));
     }
-    create_dir_all_synced(dir)?;
+    if let Some(dir_id) = expected_dir_id {
+        let _ = verify_existing_plain_dir_with_identity(dir, Some(dir_id))?;
+    } else {
+        create_dir_all_synced(dir)?;
+    }
     let pid = std::process::id();
     let mut opened = None;
     for _ in 0..max_attempts {
@@ -1665,8 +1712,33 @@ pub(crate) fn write_unique_tagged_file_with_seq(
         )));
     };
     write_and_sync_new_file(&out_path, out_file, bytes)?;
-    sync_dir(dir)?;
+    if let Some(dir_id) = expected_dir_id {
+        sync_dir_identity(dir, dir_id)?;
+    } else {
+        sync_dir(dir)?;
+    }
     Ok(out_path)
+}
+
+#[cfg(test)]
+pub(crate) fn write_unique_tagged_file_with_seq(
+    dir: &Path,
+    base_name: &str,
+    tag: &str,
+    bytes: &[u8],
+    max_bytes: u64,
+    seq_counter: &AtomicU64,
+    max_attempts: u32,
+) -> Result<PathBuf, LocalStoreError> {
+    write_unique_tagged_file_in_dir_with_seq(
+        (dir, None),
+        base_name,
+        tag,
+        bytes,
+        max_bytes,
+        seq_counter,
+        max_attempts,
+    )
 }
 
 /// Parse a canonical generation archive suffix (`format!("{num:08}")` for `num >= 1`).
@@ -1704,13 +1776,10 @@ pub(crate) fn generation_suffix_from_encoded_name<'a>(
     )
 }
 
-/// Return all canonical `<base_name>.gen.<08u>` archive file names in `dir` sorted in ascending
-/// numerical generation order, failing closed with [`LocalStoreError::CorruptedRecord`] if any
-/// `<base_name>.gen.*` entry has a malformed or non-UTF-8 generation suffix.
-pub(crate) fn list_generation_files(
+fn list_generation_entries(
     dir: &Path,
     base_name: &str,
-) -> Result<Vec<String>, LocalStoreError> {
+) -> Result<Vec<(u64, String)>, LocalStoreError> {
     let prefix = format!("{base_name}.gen.");
     let mut gens: Vec<(u64, String)> = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -1725,6 +1794,38 @@ pub(crate) fn list_generation_files(
         }
     }
     gens.sort_by_key(|(num, _)| *num);
+    Ok(gens)
+}
+
+/// Return all canonical `<base_name>.gen.<08u>` archive file names in `dir` sorted in ascending
+/// numerical generation order, failing closed with [`LocalStoreError::CorruptedRecord`] if any
+/// `<base_name>.gen.*` entry has a malformed or non-UTF-8 generation suffix.
+pub(crate) fn list_generation_files(
+    dir: &Path,
+    base_name: &str,
+) -> Result<Vec<String>, LocalStoreError> {
+    Ok(list_generation_entries(dir, base_name)?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect())
+}
+
+/// Return all canonical `<base_name>.gen.<08u>` archive file names in `dir` sorted in ascending
+/// numerical order and strictly contiguous from `1..=N`, failing closed with
+/// [`LocalStoreError::CorruptedRecord`] if any generation number is missing or malformed.
+pub(crate) fn list_contiguous_generation_files(
+    dir: &Path,
+    base_name: &str,
+) -> Result<Vec<String>, LocalStoreError> {
+    let gens = list_generation_entries(dir, base_name)?;
+    for (idx, (num, _)) in gens.iter().enumerate() {
+        let expected = (idx as u64) + 1;
+        if *num != expected {
+            return Err(LocalStoreError::CorruptedRecord(
+                "missing archived generation in contiguous sequence",
+            ));
+        }
+    }
     Ok(gens.into_iter().map(|(_, name)| name).collect())
 }
 
@@ -1765,9 +1866,28 @@ pub(crate) fn next_generation_file_name(
 }
 
 /// Write a durable sequential generation archive `<base_name>.gen.<08u>` atomically via a
-/// staged `.tmp.<gen_name>.<pid>.<seq>` file (`create_new -> write_all -> sync_file -> rename ->
-/// sync_dir`) under the store's [`ExclusiveDirLock`], ensuring abrupt termination never leaves a
-/// truncated `.gen.<08u>` archive on disk.
+/// staged `.tmp.<gen_name>.<pid>.<seq>` file inside a verified store directory under the store's
+/// [`ExclusiveDirLock`], ensuring abrupt termination never leaves a truncated `.gen.<08u>` archive
+/// on disk and preventing writes if the directory identity has changed.
+pub(crate) fn write_next_generation_file_in_verified_dir(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+    base_name: &str,
+    bytes: &[u8],
+    max_bytes: u64,
+) -> Result<String, LocalStoreError> {
+    if (bytes.len() as u64) > max_bytes {
+        return Err(LocalStoreError::InvalidInput(
+            "staged payload exceeds maximum permitted size",
+        ));
+    }
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
+    let gen_name = next_generation_file_name(dir, base_name)?;
+    let _ = atomic_write_raw_in_verified_dir(dir, expected_dir_id, &gen_name, bytes, max_bytes)?;
+    Ok(gen_name)
+}
+
+#[cfg(test)]
 pub(crate) fn write_next_generation_file(
     dir: &Path,
     base_name: &str,
@@ -1788,6 +1908,7 @@ pub(crate) fn write_next_generation_file(
 /// Quarantine a torn journal tail into a newly created sibling file (`create_new`, never
 /// overwriting existing quarantine artifacts even across PID/sequence reuse), returning the
 /// quarantined bytes after atomically rewriting `journal_file_name` to `valid_prefix`.
+#[cfg(test)]
 pub(crate) fn quarantine_torn_tail_bytes_with_seq(
     dir: &Path,
     journal_file_name: &str,
@@ -1810,32 +1931,42 @@ pub(crate) fn quarantine_torn_tail_bytes_with_seq(
     Ok(torn_tail.to_vec())
 }
 
-pub(crate) fn quarantine_torn_tail_bytes_bounded(
+pub(crate) fn quarantine_torn_tail_bytes_in_verified_dir(
     dir: &Path,
+    expected_dir_id: &DirIdentity,
     journal_file_name: &str,
     valid_prefix: &[u8],
     torn_tail: &[u8],
     max_bytes: u64,
 ) -> Result<Vec<u8>, LocalStoreError> {
-    quarantine_torn_tail_bytes_with_seq(
-        dir,
+    let _ = write_unique_tagged_file_in_dir_with_seq(
+        (dir, Some(expected_dir_id)),
         journal_file_name,
-        valid_prefix,
+        "torn",
         torn_tail,
         max_bytes,
         &TORN_QUARANTINE_SEQ,
         MAX_QUARANTINE_ATTEMPTS,
-    )
+    )?;
+    let _ = atomic_write_raw_in_verified_dir(
+        dir,
+        expected_dir_id,
+        journal_file_name,
+        valid_prefix,
+        max_bytes,
+    )?;
+    Ok(torn_tail.to_vec())
 }
 
-pub(crate) fn quarantine_corrupt_wal_bytes_bounded(
+pub(crate) fn quarantine_corrupt_wal_bytes_in_verified_dir(
     dir: &Path,
+    expected_dir_id: &DirIdentity,
     wal_file_name: &str,
     corrupt_bytes: &[u8],
     max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
-    write_unique_tagged_file_with_seq(
-        dir,
+    write_unique_tagged_file_in_dir_with_seq(
+        (dir, Some(expected_dir_id)),
         wal_file_name,
         "corrupt",
         corrupt_bytes,
@@ -1845,13 +1976,14 @@ pub(crate) fn quarantine_corrupt_wal_bytes_bounded(
     )
 }
 
-pub(crate) fn quarantine_unrelated_floor_bytes_bounded(
+pub(crate) fn quarantine_unrelated_floor_bytes_in_verified_dir(
     dir: &Path,
+    expected_dir_id: &DirIdentity,
     bytes: &[u8],
     max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
-    write_unique_tagged_file_with_seq(
-        dir,
+    write_unique_tagged_file_in_dir_with_seq(
+        (dir, Some(expected_dir_id)),
         "floors.unrelated",
         "quarantine",
         bytes,
@@ -2859,6 +2991,116 @@ mod tests {
                 && sync_msg.contains("injected file sync EIO"),
             "expected composite sync rollback diagnostic, got: {sync_msg}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn list_contiguous_generation_files_and_verified_dir_helpers_enforce_invariants()
+    -> Result<(), LocalStoreError> {
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = base.join(format!(
+            "munio-staging-contiguous-verified-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+
+        // Empty directory yields empty contiguous list.
+        assert!(list_contiguous_generation_files(&dir, "receipts.journal")?.is_empty());
+
+        // Starting at generation 2 (missing 1) fails closed.
+        fs::write(dir.join("receipts.journal.gen.00000002"), b"g2\n")?;
+        assert!(matches!(
+            list_contiguous_generation_files(&dir, "receipts.journal"),
+            Err(LocalStoreError::CorruptedRecord(
+                "missing archived generation in contiguous sequence"
+            ))
+        ));
+
+        // Adding 1 makes `1..=2` contiguous.
+        fs::write(dir.join("receipts.journal.gen.00000001"), b"g1\n")?;
+        assert_eq!(
+            list_contiguous_generation_files(&dir, "receipts.journal")?,
+            vec![
+                String::from("receipts.journal.gen.00000001"),
+                String::from("receipts.journal.gen.00000002"),
+            ]
+        );
+
+        // Adding 4 creates a gap at 3 and fails closed.
+        fs::write(dir.join("receipts.journal.gen.00000004"), b"g4\n")?;
+        assert!(matches!(
+            list_contiguous_generation_files(&dir, "receipts.journal"),
+            Err(LocalStoreError::CorruptedRecord(
+                "missing archived generation in contiguous sequence"
+            ))
+        ));
+
+        // On Unix, verified-directory write/append/generation/quarantine helpers reject a
+        // swapped directory identity before mutating anything.
+        #[cfg(unix)]
+        {
+            let target = dir.join("verified-target");
+            fs::create_dir(&target)?;
+            let pinned = capture_dir_identity(&target)?;
+            let decoy = dir.join("decoy-target");
+            fs::create_dir(&decoy)?;
+
+            assert!(matches!(
+                atomic_write_raw_in_verified_dir(&decoy, &pinned, "floors.journal", b"x", 1024),
+                Err(LocalStoreError::StoreNotFound)
+            ));
+            assert!(matches!(
+                append_line_and_sync_in_verified_dir(
+                    &decoy,
+                    &pinned,
+                    "floors.journal",
+                    "line\n",
+                    1024
+                ),
+                Err(LocalStoreError::StoreNotFound)
+            ));
+            assert!(matches!(
+                write_next_generation_file_in_verified_dir(
+                    &decoy,
+                    &pinned,
+                    "floors.journal",
+                    b"g",
+                    1024
+                ),
+                Err(LocalStoreError::StoreNotFound)
+            ));
+            assert!(matches!(
+                quarantine_torn_tail_bytes_in_verified_dir(
+                    &decoy,
+                    &pinned,
+                    "floors.journal",
+                    b"",
+                    b"tail",
+                    1024
+                ),
+                Err(LocalStoreError::StoreNotFound)
+            ));
+            assert!(matches!(
+                quarantine_corrupt_wal_bytes_in_verified_dir(
+                    &decoy,
+                    &pinned,
+                    "commit.wal",
+                    b"bad",
+                    1024
+                ),
+                Err(LocalStoreError::StoreNotFound)
+            ));
+            assert!(matches!(
+                quarantine_unrelated_floor_bytes_in_verified_dir(&decoy, &pinned, b"junk", 1024),
+                Err(LocalStoreError::StoreNotFound)
+            ));
+            assert_eq!(fs::read_dir(&decoy)?.count(), 0);
+        }
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
