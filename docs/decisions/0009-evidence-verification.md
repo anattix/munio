@@ -56,6 +56,17 @@ munio self evidence verify [--schema-only] [--ocsf] [--] <path|->
 Verifiers can therefore enforce distinct trust policies for current domain-separated 0.2 records
 versus historical untagged 0.1 records based solely on `SignatureContext`.
 
+**Legacy 0.1 key isolation and compatibility review:**
+- Because historical 0.1 payloads are untagged canonical JSON for wire compatibility, deployments
+  that still accept `SignatureContext::LegacyOuterRecord` or
+  `SignatureContext::EmbeddedLegacyOriginal` **must** isolate dedicated historical 0.1 signing keys
+  from 0.2 signing keys. Verifiers must reject historical 0.1 keys under
+  `SignatureContext::OuterRecord` and reject 0.2 keys under legacy 0.1 contexts so an untagged 0.1
+  signature can never be replayed across protocol versions.
+- **Compatibility risk review date:** `2027-06-01` — re-evaluate retiring untagged legacy 0.1
+  signature acceptance once historical 0.1 evidence archives have been migrated to signed 0.2
+  envelopes.
+
 ### 3. `legacy_source` Member Policy and `unmapped_fields` Consistency
 
 Inside `legacy_source`, validation enforces:

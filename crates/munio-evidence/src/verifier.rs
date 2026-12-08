@@ -298,7 +298,11 @@ pub struct SignatureEnvelope {
 ///   `signature.algorithm` inside the canonical MCJ-1 object (excluding `"digest"` and `"value"`).
 /// - For legacy `0.1` records ([`SignatureContext::LegacyOuterRecord`] and
 ///   [`SignatureContext::EmbeddedLegacyOriginal`]), `signing_payload` is the untagged canonical
-///   MCJ-1 JSON with `"signature"` removed for historical `0.1` wire compatibility.
+///   MCJ-1 JSON with `"signature"` removed for historical `0.1` wire compatibility. Because these
+///   payloads are untagged, implementations **must** enforce strict key isolation: accept only
+///   dedicated historical `0.1` signing keys in legacy contexts and **never** accept those keys
+///   for [`SignatureContext::OuterRecord`] (or accept `0.2` signing keys in legacy contexts),
+///   preventing cross-protocol signature reuse.
 pub trait EvidenceSignatureVerifier {
     /// Verify `signature` over the canonical `signing_payload` bytes in `context`.
     ///
@@ -350,8 +354,8 @@ pub struct LegacyImportContext {
 /// inspected through immutable accessors:
 ///
 /// ```
-/// use munio_contracts::digest::Sha256Digest;
 /// use munio_contracts::mcj1::JsonValue;
+/// use munio_crypto::digest::sha256;
 /// use munio_evidence::verifier::{
 ///     AuthorityOrigin, DispatchBranch, EvidenceError, EvidenceProfile, SchemaValidatedEvidence,
 ///     SignatureVerificationState, validate_evidence_schema_bytes,
@@ -359,8 +363,7 @@ pub struct LegacyImportContext {
 ///
 /// # fn main() -> Result<(), EvidenceError> {
 /// let raw = br#"{"schema_version":"0.2","record_id":"rec-doc-1","tenant_id":"tenant-1","authority":{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null},"critical_extensions":[],"signature":{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"agent","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","check":{"check_id":"CIS-1.1","pack_id":"cis","pack_version":"1.0.0"},"mappings":[{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0"}],"result":{"status":"pass","status_id":1}}"#;
-/// let ev: SchemaValidatedEvidence =
-///     validate_evidence_schema_bytes(raw, |_| Sha256Digest::from_bytes([0u8; 32]))?;
+/// let ev: SchemaValidatedEvidence = validate_evidence_schema_bytes(raw, sha256)?;
 /// assert_eq!(ev.branch(), DispatchBranch::Current02);
 /// assert_eq!(ev.profile(), EvidenceProfile::ComplianceAssessment);
 /// assert_eq!(ev.origin(), AuthorityOrigin::Native);
@@ -566,14 +569,16 @@ impl SchemaValidatedEvidence {
 /// Valid authenticated records are obtained exclusively via [`verify_evidence_authenticated`]:
 ///
 /// ```
-/// use munio_contracts::digest::Sha256Digest;
+/// use munio_crypto::digest::sha256;
 /// use munio_evidence::verifier::{
 ///     AuthenticatedEvidence, EvidenceError, EvidenceSignatureVerifier, SchemaValidatedEvidence,
 ///     SignatureContext, SignatureEnvelope, verify_evidence_authenticated,
 /// };
 ///
-/// struct StubVerifier;
-/// impl EvidenceSignatureVerifier for StubVerifier {
+/// // Non-production test double; production callers MUST verify cryptographic signatures,
+/// // pin allowed algorithms per signer, and isolate legacy 0.1 keys from 0.2 keys.
+/// struct TestOnlyAcceptAllVerifier;
+/// impl EvidenceSignatureVerifier for TestOnlyAcceptAllVerifier {
 ///     fn verify_signature(
 ///         &self,
 ///         _context: SignatureContext,
@@ -590,11 +595,7 @@ impl SchemaValidatedEvidence {
 ///
 /// # fn main() -> Result<(), EvidenceError> {
 /// let raw = br#"{"schema_version":"0.2","record_id":"rec-doc-2","tenant_id":"tenant-1","authority":{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null},"critical_extensions":[],"signature":{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"agent","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","check":{"check_id":"CIS-1.1","pack_id":"cis","pack_version":"1.0.0"},"mappings":[{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0"}],"result":{"status":"pass","status_id":1}}"#;
-/// let auth = verify_evidence_authenticated(
-///     raw,
-///     |_| Sha256Digest::from_bytes([0u8; 32]),
-///     &StubVerifier,
-/// )?;
+/// let auth = verify_evidence_authenticated(raw, sha256, &TestOnlyAcceptAllVerifier)?;
 /// let (ev, sig) = inspect_auth(&auth);
 /// assert_eq!(ev.record_id(), "rec-doc-2");
 /// assert_eq!(sig.signer, "agent-01");
@@ -942,6 +943,14 @@ pub const fn status_from_status_id(status_id: i64) -> Option<&'static str> {
 /// instant (such as different numeric offsets or fractional-second precision) retain distinct
 /// legacy identifiers and raw input bytes remain tracked separately via `raw_sha256`.
 ///
+/// # Security requirements
+///
+/// `sha256` **must** implement cryptographic FIPS 180-4 SHA-256 (for example,
+/// `munio_crypto::digest::sha256`). Because `munio-evidence` is `no_std` and depends only on
+/// `munio-contracts`, the hash function is injected by the caller; supplying a constant or
+/// non-cryptographic hash undermines `legacy_source.original_sha256` verification, inline
+/// `signature.digest` binding, and collision-resistant legacy record identifiers.
+///
 /// # Errors
 ///
 /// Returns [`EvidenceError`] on invalid UTF-8/JSON, unsupported version, schema violation,
@@ -988,6 +997,14 @@ pub fn validate_evidence_schema_bytes(
 /// `original_signature` over the decoded original canonical payload (failing closed with
 /// [`EvidenceError::SignatureVerificationFailed`] if verification fails). An `"unverifiable"`
 /// claim is preserved explicitly and never promoted to verified.
+///
+/// # Security requirements
+///
+/// - `sha256` **must** implement cryptographic FIPS 180-4 SHA-256 (for example,
+///   `munio_crypto::digest::sha256`); passing a non-cryptographic digest breaks inline signature
+///   digest binding and embedded `legacy_source.original_sha256` verification.
+/// - `verifier` **must** satisfy all [`EvidenceSignatureVerifier`] security requirements, including
+///   per-signer algorithm pinning and strict key isolation between `0.2` and legacy `0.1` contexts.
 ///
 /// # Errors
 ///
@@ -1176,6 +1193,12 @@ pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), Eviden
 }
 
 /// Losslessly adapt verified legacy 0.1 compliance record bytes into a 0.2 `compliance-assessment` record.
+///
+/// # Security requirements
+///
+/// `sha256` **must** implement cryptographic FIPS 180-4 SHA-256 (for example,
+/// `munio_crypto::digest::sha256`) so `legacy_source.original_sha256`, inline `signature.digest`
+/// verification, and deterministic `legacy-sha256:<hex>` identifiers remain cryptographically sound.
 ///
 /// # Errors
 ///

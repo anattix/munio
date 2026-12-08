@@ -1264,7 +1264,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         server: CellState::Partial,
         remote: CellState::Partial,
         self_mode: CellState::NotSupported,
-        server_limit: Some("LIM-R-P-LEGACY"),
+        server_limit: Some("LIM-MODE-PARTIAL"),
         remote_limit: Some("LIM-R-P-LEGACY"),
         self_limit: Some("LIM-L-N-REACH"),
         os_cells: [
@@ -5466,6 +5466,8 @@ mod tests {
         "LIM-L-P-MDMCONN",
         "LIM-L-P-PORTAL",
         "LIM-L-P-TENANT",
+        // Mode fallback limit (`LIM-MODE-*`)
+        "LIM-MODE-PARTIAL",
         // Remote-mode limits (`LIM-R-*`)
         "LIM-R-I-AUTHORITY",
         "LIM-R-N-AGENT",
@@ -5531,6 +5533,21 @@ mod tests {
                     assert!(
                         allowlist.contains(limit_id),
                         "{} ({mode_name}) references unregistered limit ID `{limit_id}`",
+                        entry.id
+                    );
+                    let valid_prefix = match mode_name {
+                        "server" => {
+                            limit_id.starts_with("LIM-S-") || limit_id == "LIM-MODE-PARTIAL"
+                        }
+                        "remote" => {
+                            limit_id.starts_with("LIM-R-") || limit_id == "LIM-MODE-PARTIAL"
+                        }
+                        "self" => limit_id.starts_with("LIM-L-") || limit_id == "LIM-MODE-PARTIAL",
+                        _ => false,
+                    };
+                    assert!(
+                        valid_prefix,
+                        "{} ({mode_name}) limit ID `{limit_id}` does not match mode prefix",
                         entry.id
                     );
                 }

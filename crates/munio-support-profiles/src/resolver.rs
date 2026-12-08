@@ -336,6 +336,37 @@ mod tests {
     }
 
     #[test]
+    fn agt017_resolves_mode_specific_partial_limits_without_cross_mode_bleed()
+    -> Result<(), TargetError> {
+        let ctx = IntegrationContext::default();
+        let server = resolve_capability("AGT-017", OperatingMode::Server, "SP-WIN-CL-X64", ctx)?;
+        assert_eq!(
+            server,
+            ResolutionOutcome::Partial {
+                limit_id: "LIM-MODE-PARTIAL",
+            }
+        );
+
+        let remote = resolve_capability("AGT-017", OperatingMode::Remote, "SP-WIN-CL-X64", ctx)?;
+        assert_eq!(
+            remote,
+            ResolutionOutcome::Partial {
+                limit_id: "LIM-R-P-LEGACY",
+            }
+        );
+
+        let self_mode =
+            resolve_capability("AGT-017", OperatingMode::SelfMode, "SP-WIN-CL-X64", ctx)?;
+        assert_eq!(
+            self_mode,
+            ResolutionOutcome::NotSupported {
+                limit_id: Some("LIM-L-N-REACH"),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
     fn external_mdm_four_state_table_is_identical_for_discovery_and_dependents()
     -> Result<(), TargetError> {
         let int007 = find_capability("INT-007");

@@ -836,21 +836,42 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         return MunioExitCode::ValidationError;
     }
 
-    if let Some(mut proj) = ocsf_proj {
-        let base_usage = measure_object_budget(&obj);
-        let rem_nodes = MCJ1_MAX_NODES.saturating_sub(base_usage.nodes);
-        let rem_str = MCJ1_MAX_STRING_BYTES.saturating_sub(
-            base_usage
-                .string_bytes
-                .saturating_add("ocsf_projection".len()),
-        );
-        if let Err(err) = proj.fit_within_budget(rem_nodes, rem_str) {
-            let _ = writeln!(io.stderr, "error: {err}");
-            return MunioExitCode::ValidationError;
-        }
-        obj.insert("ocsf_projection".to_owned(), proj.to_json_object());
+    if let Some(proj) = ocsf_proj
+        && let Err(err) =
+            attach_ocsf_projection(&mut obj, proj, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES)
+    {
+        let _ = writeln!(io.stderr, "error: {err}");
+        return MunioExitCode::ValidationError;
     }
     write_json_line(io, &JsonValue::Object(obj))
+}
+
+fn attach_ocsf_projection(
+    obj: &mut BTreeMap<String, JsonValue>,
+    mut proj: munio_evidence::ocsf::OcsfProjection,
+    max_nodes: usize,
+    max_string_bytes: usize,
+) -> Result<(), munio_evidence::ocsf::OcsfBudgetError> {
+    let base_usage = measure_object_budget(obj);
+    let rem_nodes = max_nodes.saturating_sub(base_usage.nodes);
+    let rem_str = max_string_bytes.saturating_sub(
+        base_usage
+            .string_bytes
+            .saturating_add("ocsf_projection".len()),
+    );
+    proj.fit_within_budget(rem_nodes, rem_str)?;
+    // Re-sync top-level `ocsf_class_uid` with the fitted manifest so native-only budget
+    // degradation sets both `ocsf_class_uid` and `ocsf_projection.class_uid` to `null`.
+    // Replacing `Int` with `Null` (or vice versa) preserves node and string-byte budget identically.
+    obj.insert(
+        "ocsf_class_uid".to_owned(),
+        match proj.manifest.class_uid {
+            Some(uid) => JsonValue::Int(i64::from(uid)),
+            None => JsonValue::Null,
+        },
+    );
+    obj.insert("ocsf_projection".to_owned(), proj.to_json_object());
+    Ok(())
 }
 
 fn insert_bounded_unmapped_legacy_fields(
@@ -1315,5 +1336,67 @@ mod tests {
                 "variant {err:?} must map to PolicyRefused (exit 7)"
             );
         }
+    }
+
+    #[test]
+    fn attach_ocsf_projection_syncs_top_level_class_uid_on_native_only_degradation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw = br#"{"schema_version":"0.2","record_id":"rec-degrade-1","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","check":{"check_id":"c1","pack_id":"p1","pack_version":"1.0"},"mappings":[],"result":{"status":"pass","status_id":1}}"#;
+        let verified = validate_evidence_schema_bytes(raw, sha256)?;
+        assert_eq!(verified.ocsf_class_uid(), Some(2003));
+
+        // 1. Generous budget retains `ocsf_class_uid == 2003` matching `ocsf_projection.class_uid`.
+        let mut generous = BTreeMap::new();
+        generous.insert("ocsf_class_uid".to_owned(), JsonValue::Int(2003));
+        attach_ocsf_projection(
+            &mut generous,
+            project_to_ocsf(&verified),
+            MCJ1_MAX_NODES,
+            MCJ1_MAX_STRING_BYTES,
+        )?;
+        assert_eq!(generous.get("ocsf_class_uid"), Some(&JsonValue::Int(2003)));
+        let Some(JsonValue::Object(proj_obj)) = generous.get("ocsf_projection") else {
+            return Err("missing ocsf_projection object".into());
+        };
+        assert_eq!(proj_obj.get("class_uid"), Some(&JsonValue::Int(2003)));
+        assert!(matches!(proj_obj.get("event"), Some(JsonValue::Object(_))));
+
+        // 2. Tight budget forcing native-only degradation clears top-level `ocsf_class_uid` to `null`
+        //    so it matches `ocsf_projection.class_uid == null` and still fits total budget.
+        let proj = project_to_ocsf(&verified);
+        let min = proj.minimal_native_only_budget();
+        let mut tight = BTreeMap::new();
+        tight.insert("ocsf_class_uid".to_owned(), JsonValue::Int(2003));
+        let base = measure_object_budget(&tight);
+        let max_nodes = base.nodes + min.nodes;
+        let max_bytes = base.string_bytes + "ocsf_projection".len() + min.string_bytes;
+        attach_ocsf_projection(&mut tight, proj, max_nodes, max_bytes)?;
+        assert_eq!(tight.get("ocsf_class_uid"), Some(&JsonValue::Null));
+        let Some(JsonValue::Object(degraded_obj)) = tight.get("ocsf_projection") else {
+            return Err("missing degraded ocsf_projection object".into());
+        };
+        assert_eq!(degraded_obj.get("class_uid"), Some(&JsonValue::Null));
+        assert_eq!(degraded_obj.get("event"), Some(&JsonValue::Null));
+        assert!(matches!(
+            degraded_obj.get("native_only_reason"),
+            Some(JsonValue::String(_))
+        ));
+        let final_usage = measure_object_budget(&tight);
+        assert!(final_usage.fits(max_nodes, max_bytes));
+
+        // 3. Budget below minimal fails closed and leaves `ocsf_projection` absent.
+        let mut too_small = BTreeMap::new();
+        too_small.insert("ocsf_class_uid".to_owned(), JsonValue::Int(2003));
+        assert!(
+            attach_ocsf_projection(
+                &mut too_small,
+                project_to_ocsf(&verified),
+                max_nodes,
+                max_bytes - 1,
+            )
+            .is_err()
+        );
+        assert!(!too_small.contains_key("ocsf_projection"));
+        Ok(())
     }
 }

@@ -346,9 +346,11 @@ impl OcsfProjection {
     /// sentinel (largest savings first, deterministic key tie-break) and recorded in
     /// `manifest.truncated_unmapped_fields`, without ever dropping `munio_verification_state` or
     /// `munio_original_signature_status`. If the projection still exceeds the budget after all
-    /// optional `unmapped` entries are truncated, it degrades cleanly to a bounded `native_only`
-    /// projection with an explicit `native_only_reason`. If `unprojected_native_fields` still
-    /// exceeds the budget, tail field names are omitted while recording
+    /// optional `unmapped` entries are truncated, tail entries of `unprojected_native_fields` are
+    /// first omitted (linearly, preserving the projected event whenever doing so fits the budget).
+    /// Only if the event still exceeds the budget does the projection degrade cleanly to a bounded
+    /// `native_only` projection with an explicit `native_only_reason`, again omitting tail
+    /// `unprojected_native_fields` entries linearly while recording
     /// `unprojected_native_fields_omitted` (serialized with `unprojected_native_fields_truncated: true`).
     ///
     /// # Errors
@@ -385,31 +387,85 @@ impl OcsfProjection {
                 continue;
             }
 
+            // Before discarding the projected event, check whether omitting tail entries from
+            // `unprojected_native_fields` alone satisfies the budget.
+            if self
+                .trim_unprojected_fields_linear(usage, max_nodes, max_string_bytes, false)
+                .is_ok()
+            {
+                return Ok(());
+            }
+
             self.degrade_to_native_only(BUDGET_DEGRADED_NATIVE_ONLY_REASON);
             break;
         }
 
-        let mut usage = measure_json_budget(&self.to_json_object());
+        let usage = measure_json_budget(&self.to_json_object());
+        self.trim_unprojected_fields_linear(usage, max_nodes, max_string_bytes, true)
+            .map_err(|required| OcsfBudgetError {
+                required,
+                max_nodes,
+                max_string_bytes,
+            })
+    }
+
+    fn trim_unprojected_fields_linear(
+        &mut self,
+        usage: JsonBudgetUsage,
+        max_nodes: usize,
+        max_string_bytes: usize,
+        commit_on_fail: bool,
+    ) -> Result<(), JsonBudgetUsage> {
         if usage.fits(max_nodes, max_string_bytes) {
             return Ok(());
         }
+        let initial_len = self.manifest.unprojected_native_fields.len();
+        if initial_len == 0 {
+            return Err(usage);
+        }
 
-        while self.manifest.unprojected_native_fields.pop().is_some() {
-            self.manifest.unprojected_native_fields_omitted = self
-                .manifest
-                .unprojected_native_fields_omitted
-                .saturating_add(1);
-            usage = measure_json_budget(&self.to_json_object());
-            if usage.fits(max_nodes, max_string_bytes) {
+        let mut cand = usage;
+        if self.manifest.unprojected_native_fields_omitted == 0 {
+            // Transitioning from 0 -> >0 omitted entries adds two outer manifest keys:
+            // `"unprojected_native_fields_truncated": true` and
+            // `"unprojected_native_fields_omitted": <int>`.
+            cand.nodes = cand.nodes.saturating_add(2);
+            cand.string_bytes = cand
+                .string_bytes
+                .saturating_add("unprojected_native_fields_truncated".len())
+                .saturating_add("unprojected_native_fields_omitted".len());
+        }
+
+        for (dropped_idx, field) in self
+            .manifest
+            .unprojected_native_fields
+            .iter()
+            .rev()
+            .enumerate()
+        {
+            let drop_count = dropped_idx + 1;
+            cand.nodes = cand.nodes.saturating_sub(1);
+            cand.string_bytes = cand.string_bytes.saturating_sub(field.len());
+            if cand.fits(max_nodes, max_string_bytes) {
+                self.manifest
+                    .unprojected_native_fields
+                    .truncate(initial_len - drop_count);
+                self.manifest.unprojected_native_fields_omitted = self
+                    .manifest
+                    .unprojected_native_fields_omitted
+                    .saturating_add(drop_count);
                 return Ok(());
             }
         }
 
-        Err(OcsfBudgetError {
-            required: usage,
-            max_nodes,
-            max_string_bytes,
-        })
+        if commit_on_fail {
+            self.manifest.unprojected_native_fields.clear();
+            self.manifest.unprojected_native_fields_omitted = self
+                .manifest
+                .unprojected_native_fields_omitted
+                .saturating_add(initial_len);
+        }
+        Err(cand)
     }
 
     fn select_largest_unmapped_candidate(
@@ -473,16 +529,17 @@ impl OcsfProjection {
         self.manifest.unmapped_preserved_fields.clear();
         self.manifest.truncated_unmapped_fields.clear();
         self.manifest.unprojected_native_fields = all_native.into_iter().collect();
-        self.manifest.unprojected_native_fields_omitted = 0;
         self.manifest.native_only_reason = Some(reason);
     }
 }
 
-/// Determine the record-level eligible OCSF 1.10.0 class UID for a parsed evidence record.
+/// Determine the record-level initial OCSF 1.10.0 class UID eligibility for a parsed evidence record.
 ///
 /// This is the single source of truth shared between [`crate::verifier`] metadata and
-/// [`project_to_ocsf`], ensuring `SchemaValidatedEvidence::ocsf_class_uid` always matches
-/// `OcsfCoverageManifest::class_uid`.
+/// [`project_to_ocsf`], ensuring `SchemaValidatedEvidence::ocsf_class_uid` matches the initial
+/// `OcsfCoverageManifest::class_uid` prior to any response-budget degradation via
+/// [`OcsfProjection::fit_within_budget`] (which clears `manifest.class_uid` to `None` when
+/// degrading to `native_only`).
 #[must_use]
 pub fn eligible_ocsf_class_uid(profile: EvidenceProfile, record: &JsonValue) -> Option<u16> {
     let JsonValue::Object(map) = record else {
@@ -2517,5 +2574,168 @@ mod tests {
                 "minimal native-only budget {min:?} for {profile:?} must fit global MCJ-1 limits"
             );
         }
+    }
+
+    #[test]
+    fn fit_within_budget_trims_unprojected_fields_before_degrading_event() {
+        let mut rec = BTreeMap::new();
+        rec.insert("observation".to_string(), valid_obs());
+        for i in 0..80usize {
+            rec.insert(
+                alloc::format!("x_extra_field_{i:04}"),
+                JsonValue::String("v".to_string()),
+            );
+        }
+        let ev = make_validated(
+            EvidenceProfile::ComplianceAssessment,
+            JsonValue::Object(rec),
+        );
+        let mut proj = project_to_ocsf(&ev);
+        assert_eq!(proj.manifest.class_uid, Some(2003));
+        assert!(proj.event.is_some());
+        assert_eq!(proj.manifest.unprojected_native_fields.len(), 80);
+
+        let full_usage = measure_json_budget(&proj.to_json_object());
+        // Tight enough that keeping all 80 unprojected field names fails even after any unmapped
+        // truncation, yet generous enough to retain the projected OCSF event once tail field names
+        // are omitted.
+        let target_nodes = full_usage.nodes - 30;
+        let target_bytes = full_usage.string_bytes;
+        assert_eq!(proj.fit_within_budget(target_nodes, target_bytes), Ok(()));
+        assert!(
+            proj.event.is_some(),
+            "projected OCSF event must be preserved when trimming unprojected_native_fields suffices"
+        );
+        assert_eq!(proj.manifest.class_uid, Some(2003));
+        assert!(proj.manifest.native_only_reason.is_none());
+        assert!(proj.manifest.unprojected_native_fields_omitted > 0);
+        assert_eq!(
+            proj.manifest.unprojected_native_fields.len()
+                + proj.manifest.unprojected_native_fields_omitted,
+            80
+        );
+        let fitted_usage = measure_json_budget(&proj.to_json_object());
+        assert!(fitted_usage.fits(target_nodes, target_bytes));
+
+        // Second tighter pass where `unprojected_native_fields_omitted` is already > 0 and still
+        // retains the event (verifies incremental accounting without double-counting the 2 metadata keys).
+        let tighter_nodes = fitted_usage.nodes - 10;
+        assert_eq!(proj.fit_within_budget(tighter_nodes, target_bytes), Ok(()));
+        assert!(proj.event.is_some());
+        assert_eq!(
+            proj.manifest.unprojected_native_fields.len()
+                + proj.manifest.unprojected_native_fields_omitted,
+            80
+        );
+        let second_usage = measure_json_budget(&proj.to_json_object());
+        assert!(second_usage.fits(tighter_nodes, target_bytes));
+        assert_eq!(second_usage.nodes, tighter_nodes);
+
+        // Third pass tighter than the event itself forces native-only degradation while preserving
+        // previously omitted field counts accurately.
+        let min_budget = proj.minimal_native_only_budget();
+        assert_eq!(
+            proj.fit_within_budget(min_budget.nodes, min_budget.string_bytes),
+            Ok(())
+        );
+        assert!(proj.event.is_none());
+        assert_eq!(proj.manifest.class_uid, None);
+        assert_eq!(
+            proj.manifest.native_only_reason,
+            Some(BUDGET_DEGRADED_NATIVE_ONLY_REASON)
+        );
+        assert!(proj.manifest.unprojected_native_fields.is_empty());
+        assert_eq!(proj.manifest.unprojected_native_fields_omitted, 81);
+        assert_eq!(measure_json_budget(&proj.to_json_object()), min_budget);
+    }
+
+    #[test]
+    fn fit_within_budget_linear_trimming_handles_large_unprojected_field_sets() {
+        let mut rec = BTreeMap::new();
+        rec.insert("observation".to_string(), valid_obs());
+        for i in 0..4_000usize {
+            rec.insert(
+                alloc::format!("x_bulk_field_{i:05}"),
+                JsonValue::String("x".to_string()),
+            );
+        }
+        let ev = make_validated(EvidenceProfile::ExecutionReceipt, JsonValue::Object(rec));
+        let mut proj = project_to_ocsf(&ev);
+        assert!(proj.event.is_none());
+        assert_eq!(proj.manifest.unprojected_native_fields.len(), 4_001);
+
+        let min_budget = proj.minimal_native_only_budget();
+        // Allow keeping roughly 500 field names under node cap and verify exact budget parity.
+        let node_cap = min_budget.nodes + 500;
+        let byte_cap = min_budget.string_bytes + 1_000_000;
+        assert_eq!(proj.fit_within_budget(node_cap, byte_cap), Ok(()));
+        assert_eq!(proj.manifest.unprojected_native_fields.len(), 500);
+        assert_eq!(proj.manifest.unprojected_native_fields_omitted, 3_501);
+        let actual = measure_json_budget(&proj.to_json_object());
+        assert_eq!(actual.nodes, node_cap);
+        assert!(actual.fits(node_cap, byte_cap));
+
+        // Now enforce a byte cap tighter than current usage and verify exact byte-driven trimming.
+        let tight_bytes = actual.string_bytes - 1_800;
+        assert_eq!(proj.fit_within_budget(node_cap, tight_bytes), Ok(()));
+        let after_bytes = measure_json_budget(&proj.to_json_object());
+        assert!(after_bytes.fits(node_cap, tight_bytes));
+        assert_eq!(
+            proj.manifest.unprojected_native_fields.len()
+                + proj.manifest.unprojected_native_fields_omitted,
+            4_001
+        );
+
+        // Budget one byte below minimal fails closed and reports exact `required` matching serialized object.
+        assert_eq!(
+            proj.fit_within_budget(min_budget.nodes, min_budget.string_bytes - 1),
+            Err(OcsfBudgetError {
+                required: min_budget,
+                max_nodes: min_budget.nodes,
+                max_string_bytes: min_budget.string_bytes - 1,
+            })
+        );
+        assert_eq!(measure_json_budget(&proj.to_json_object()), min_budget);
+    }
+
+    #[test]
+    fn fit_within_budget_unprojected_trim_failure_preserves_full_native_list_on_degrade() {
+        let mut rec = BTreeMap::new();
+        rec.insert("observation".to_string(), valid_obs());
+        rec.insert("x_keep_a".to_string(), JsonValue::String("a".to_string()));
+        rec.insert("x_keep_b".to_string(), JsonValue::String("b".to_string()));
+        let ev = make_validated(
+            EvidenceProfile::ComplianceAssessment,
+            JsonValue::Object(rec),
+        );
+        let mut proj = project_to_ocsf(&ev);
+
+        // Compute the exact budget needed by the degraded native-only projection WITH all native
+        // field names retained (no field names omitted).
+        let mut degraded_probe = proj.clone();
+        degraded_probe.degrade_to_native_only(BUDGET_DEGRADED_NATIVE_ONLY_REASON);
+        let degraded_full = measure_json_budget(&degraded_probe.to_json_object());
+
+        // Fitting to `degraded_full` cannot fit the OCSF event even if all unprojected fields are
+        // trimmed, so it must degrade to native-only WITHOUT having prematurely dropped `x_keep_*`.
+        assert_eq!(
+            proj.fit_within_budget(degraded_full.nodes, degraded_full.string_bytes),
+            Ok(())
+        );
+        assert!(proj.event.is_none());
+        assert_eq!(proj.manifest.class_uid, None);
+        assert_eq!(proj.manifest.unprojected_native_fields_omitted, 0);
+        assert!(
+            proj.manifest
+                .unprojected_native_fields
+                .iter()
+                .any(|f| f == "x_keep_a")
+        );
+        assert!(
+            proj.manifest
+                .unprojected_native_fields
+                .iter()
+                .any(|f| f == "x_keep_b")
+        );
     }
 }

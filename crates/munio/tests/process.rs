@@ -258,6 +258,17 @@ fn binary_evidence_verify_fails_closed_without_schema_only_opt_in()
     use std::io::Write;
     use std::process::Stdio;
 
+    fn write_stdin_allow_broken_pipe(
+        stdin: &mut std::process::ChildStdin,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        match stdin.write_all(data) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     let sample = concat!(
         r#"{"schema_version":"0.2","record_id":"rec-proc-1","tenant_id":"tenant-1","#,
         r#""authority":{"source":"self","executed_via":"self-local","origin":"native"},"#,
@@ -271,6 +282,7 @@ fn binary_evidence_verify_fails_closed_without_schema_only_opt_in()
     );
 
     // Without --schema-only, `munio self evidence verify` MUST fail closed with exit 7 and empty stdout.
+    // The child may exit immediately before reading stdin, so `BrokenPipe` on the parent write is expected.
     let mut refused_child = Command::new(env!("CARGO_BIN_EXE_munio"))
         .args(["self", "evidence", "verify", "-"])
         .stdin(Stdio::piped())
@@ -278,7 +290,7 @@ fn binary_evidence_verify_fails_closed_without_schema_only_opt_in()
         .stderr(Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = refused_child.stdin.take() {
-        stdin.write_all(sample.as_bytes())?;
+        write_stdin_allow_broken_pipe(&mut stdin, sample.as_bytes())?;
     }
     let refused = refused_child.wait_with_output()?;
     assert_eq!(refused.status.code(), Some(7));
