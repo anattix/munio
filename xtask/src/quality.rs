@@ -1,4 +1,7 @@
 //! Thin process-spawning quality gate runner (`ADR-0006`: glue only, no decision logic).
+//!
+//! All supervisor protocol, flag-selection, process-state parsing, and completion-outcome
+//! decisions live in `crate::supervisor`.
 
 use std::ffi::OsString;
 use std::fs;
@@ -10,22 +13,26 @@ use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{resolve_input_path, validate_mutant_shard};
-#[cfg(unix)]
-use crate::evidence::ProcessState;
-#[cfg(target_os = "linux")]
-use crate::evidence::parse_linux_proc_stat_state;
 use crate::evidence::{
     mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
     verify_llvm_cov_json,
 };
-#[cfg(all(unix, not(target_os = "linux")))]
-use crate::evidence::{parse_unix_ps_pgid_has_live_members, parse_unix_ps_state};
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
     GitRunner, build_cargo_mutants_args, parse_and_verify_worker_plan, plan_mutations,
     render_mutation_plan_json,
 };
 use crate::policy::run_policy_check;
+#[cfg(target_os = "linux")]
+use crate::supervisor::parse_linux_proc_stat_state;
+use crate::supervisor::resolve_temp_base_dir;
+#[cfg(unix)]
+use crate::supervisor::{
+    PgidKillErrorAction, ProcessState, build_supervisor_shell_args, classify_pgid_kill_error,
+    evaluate_completed_step_outcome, read_completed_exit_code,
+};
+#[cfg(all(unix, not(target_os = "linux")))]
+use crate::supervisor::{parse_unix_ps_pgid_has_live_members, parse_unix_ps_state};
 
 fn cargo_bin() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
@@ -111,16 +118,21 @@ fn process_group_has_live_members(pgid: u32) -> Result<bool, String> {
 
 #[cfg(unix)]
 fn is_benign_pgid_kill_error(pgid: u32, stderr: &str) -> Result<bool, String> {
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("no such process") {
-        return Ok(true);
+    match classify_pgid_kill_error(cfg!(target_os = "linux"), stderr) {
+        PgidKillErrorAction::BenignAbsent => Ok(true),
+        PgidKillErrorAction::CheckLiveMembers => {
+            #[cfg(not(target_os = "linux"))]
+            {
+                Ok(!process_group_has_live_members(pgid)?)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = pgid;
+                Ok(false)
+            }
+        }
+        PgidKillErrorAction::Fatal => Ok(false),
     }
-    #[cfg(not(target_os = "linux"))]
-    if lower.contains("operation not permitted") {
-        return Ok(!process_group_has_live_members(pgid)?);
-    }
-    let _ = pgid;
-    Ok(false)
 }
 
 #[cfg(unix)]
@@ -163,149 +175,14 @@ fn terminate_process_group(pgid: u32) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 struct TempDirCleanup(PathBuf);
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 impl Drop for TempDirCleanup {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-#[cfg(any(unix, test))]
-const MAX_STATUS_FILE_BYTES: usize = 64;
-
-/// Target-specific POSIX `O_NONBLOCK | O_NOFOLLOW` flags used to open the supervisor exit-status
-/// file without blocking on FIFOs/special devices or following symlinks.
-#[cfg(all(
-    unix,
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    )
-))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0x0104; // O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100)
-
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "mips", target_arch = "mips64")
-))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0x2_0080; // O_NONBLOCK (0x0080) | O_NOFOLLOW (0o400000)
-
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "sparc", target_arch = "sparc64")
-))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0x2_4000; // O_NONBLOCK (0x4000) | O_NOFOLLOW (0o400000)
-
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-    )
-))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0o104_000; // O_NONBLOCK (0o004000) | O_NOFOLLOW (0o100000)
-
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_arch = "sparc",
-        target_arch = "sparc64",
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-    ))
-))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0o404_000; // O_NONBLOCK (0o004000) | O_NOFOLLOW (0o400000)
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android",
-    ))
-))]
-compile_error!("unsupported Unix target for O_NONBLOCK | O_NOFOLLOW constants");
-
-#[cfg(any(unix, test))]
-fn read_completed_exit_code(status_file: &Path) -> Result<Option<i32>, String> {
-    use std::io::Read;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut open_opts = fs::OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(unix)]
-    open_opts.custom_flags(UNIX_STATUS_OPEN_FLAGS);
-
-    let file = match open_opts.open(status_file) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(format!(
-                "failed to open supervisor exit status `{}`: {err}",
-                status_file.display()
-            ));
-        }
-    };
-
-    let metadata = file.metadata().map_err(|err| {
-        format!(
-            "failed to inspect supervisor exit status `{}`: {err}",
-            status_file.display()
-        )
-    })?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "supervisor exit status `{}` is not a regular file",
-            status_file.display()
-        ));
-    }
-
-    let mut buf = Vec::with_capacity(MAX_STATUS_FILE_BYTES + 1);
-    let read_limit = (MAX_STATUS_FILE_BYTES + 1) as u64;
-    file.take(read_limit).read_to_end(&mut buf).map_err(|err| {
-        format!(
-            "failed to read supervisor exit status `{}`: {err}",
-            status_file.display()
-        )
-    })?;
-    if buf.len() > MAX_STATUS_FILE_BYTES {
-        return Err(format!(
-            "supervisor exit status `{}` exceeds {MAX_STATUS_FILE_BYTES}-byte limit",
-            status_file.display()
-        ));
-    }
-    let raw = String::from_utf8(buf).map_err(|err| {
-        format!(
-            "non-utf8 supervisor exit status `{}`: {err}",
-            status_file.display()
-        )
-    })?;
-    if !raw.ends_with('\n') {
-        return Ok(None);
-    }
-    raw.trim()
-        .parse::<i32>()
-        .map(Some)
-        .map_err(|err| format!("malformed supervisor exit status `{}`: {err}", raw.trim()))
 }
 
 /// Build a `/bin/sh` supervisor command that executes `program` in a dedicated process group
@@ -314,7 +191,7 @@ fn read_completed_exit_code(status_file: &Path) -> Result<Option<i32>, String> {
 ///
 /// # Child stdin contract
 ///
-/// The workload's stdin is unconditionally redirected from `/dev/null` (`</dev/null>`), so bounded
+/// The workload's stdin is unconditionally redirected from `/dev/null` (`< /dev/null`), so bounded
 /// quality-gate commands immediately observe EOF on stdin rather than inheriting interactive input.
 /// The supervisor's own piped stdin is reserved strictly for parent-to-supervisor teardown
 /// synchronization so the process-group leader remains unreaped until the parent finishes
@@ -327,95 +204,15 @@ fn build_bounded_command(
     memory_limit_bytes: Option<u64>,
     status_file: &Path,
 ) -> Result<Command, String> {
-    if !status_file.is_absolute() {
-        return Err(format!(
-            "blocked: supervisor status file path `{}` must be absolute",
-            status_file.display()
-        ));
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    if memory_limit_bytes.is_some_and(|v| v > 0) {
-        return Err("blocked: memory ceiling enforcement requires Linux (ulimit -v)".to_owned());
-    }
-
-    let status_file_str = status_file
-        .to_str()
-        .ok_or_else(|| "blocked: non-utf8 supervisor status file path".to_owned())?;
-
-    // Run `program` inside a subshell owned by an unreaped `/bin/sh` process-group leader.
-    // `trap ':' TERM` keeps the supervisor alive on timeout SIGTERM while `exec` automatically
-    // resets SIGTERM to SIG_DFL for `program` and its descendants. Once `program` finishes,
-    // `trap '' TERM` keeps the supervisor blocked on stdin EOF during parent SIGTERM teardown so
-    // the leader PID/PGID stays live and unrecyclable until SIGKILL + explicit `child.wait()`.
-    #[cfg(target_os = "linux")]
-    let mut cmd = if let Some(limit_bytes) = memory_limit_bytes.filter(|&v| v > 0) {
-        let limit_kib = limit_bytes.div_ceil(1024).to_string();
-        let mut sh = Command::new("/bin/sh");
-        sh.args([
-            "-c",
-            concat!(
-                "trap ':' TERM; ",
-                "status_file=\"$1\"; limit_kib=\"$2\"; shift 2; ",
-                "(ulimit -v \"$limit_kib\" && exec \"$@\") </dev/null; ",
-                "rc=$?; ",
-                "trap '' TERM; ",
-                "printf '%d\\n' \"$rc\" > \"$status_file\" || exit 125; ",
-                "IFS= read -r _ || true; ",
-                "exit \"$rc\"",
-            ),
-            "_",
-            status_file_str,
-            &limit_kib,
-            program,
-        ]);
-        sh.args(args);
-        sh
-    } else {
-        let mut sh = Command::new("/bin/sh");
-        sh.args([
-            "-c",
-            concat!(
-                "trap ':' TERM; ",
-                "status_file=\"$1\"; shift; ",
-                "(exec \"$@\") </dev/null; ",
-                "rc=$?; ",
-                "trap '' TERM; ",
-                "printf '%d\\n' \"$rc\" > \"$status_file\" || exit 125; ",
-                "IFS= read -r _ || true; ",
-                "exit \"$rc\"",
-            ),
-            "_",
-            status_file_str,
-            program,
-        ]);
-        sh.args(args);
-        sh
-    };
-
-    #[cfg(not(target_os = "linux"))]
-    let mut cmd = {
-        let mut sh = Command::new("/bin/sh");
-        sh.args([
-            "-c",
-            concat!(
-                "trap ':' TERM; ",
-                "status_file=\"$1\"; shift; ",
-                "(exec \"$@\") </dev/null; ",
-                "rc=$?; ",
-                "trap '' TERM; ",
-                "printf '%d\\n' \"$rc\" > \"$status_file\" || exit 125; ",
-                "IFS= read -r _ || true; ",
-                "exit \"$rc\"",
-            ),
-            "_",
-            status_file_str,
-            program,
-        ]);
-        sh.args(args);
-        sh
-    };
-
+    let sh_args = build_supervisor_shell_args(
+        cfg!(target_os = "linux"),
+        program,
+        args,
+        memory_limit_bytes,
+        status_file,
+    )?;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(sh_args);
     cmd.stdin(Stdio::piped());
     cmd.current_dir(repo_root);
     {
@@ -423,51 +220,6 @@ fn build_bounded_command(
         cmd.process_group(0);
     }
     Ok(cmd)
-}
-
-#[cfg(any(unix, test))]
-fn evaluate_completed_step_outcome(
-    program: &str,
-    args: &[&str],
-    wait_res: Result<(Option<i32>, String), String>,
-    file_code: Result<Option<i32>, String>,
-    cleanup: Result<(), String>,
-) -> Result<(), String> {
-    let mut err_msg = match wait_res {
-        Err(wait_err) => Some(format!(
-            "blocked: failed waiting for supervisor of `{program} {}`: {wait_err}",
-            args.join(" ")
-        )),
-        Ok((None, status_desc)) => Some(format!(
-            "blocked: command `{program} {}` terminated without exit code ({status_desc})",
-            args.join(" ")
-        )),
-        Ok((Some(0), _)) => match file_code {
-            Ok(Some(0)) => None,
-            Ok(Some(recorded)) => Some(format!(
-                "blocked: command `{program} {}` status-file mismatch (os exit code 0, recorded exit code {recorded})",
-                args.join(" ")
-            )),
-            Ok(None) => Some(format!(
-                "blocked: command `{program} {}` missing recorded supervisor exit status",
-                args.join(" ")
-            )),
-            Err(file_err) => Some(format!("blocked: {file_err}")),
-        },
-        Ok((Some(code), _)) => Some(format!(
-            "blocked: command `{program} {}` failed with exit code {code}",
-            args.join(" ")
-        )),
-    };
-
-    if let Some(ref mut msg) = err_msg {
-        if let Err(cleanup_err) = cleanup {
-            msg.push_str(&format!(" (process-group cleanup error: {cleanup_err})"));
-        }
-        return Err(std::mem::take(msg));
-    }
-
-    cleanup.map_err(|e| format!("blocked: {e}"))
 }
 
 #[cfg(unix)]
@@ -720,25 +472,6 @@ fn run_step_with_timeout_options(
     _stderr_cfg: Option<Stdio>,
 ) -> Result<(), String> {
     Err("blocked: process-group timeout enforcement is unsupported on non-Unix hosts".to_owned())
-}
-
-/// Resolve the base directory used for bounded-step supervisor status directories.
-///
-/// Defaults in production to [`std::env::temp_dir`] (accepting an explicit test-only
-/// `override_dir` when non-empty) and normalizes the result to an absolute path via
-/// [`std::path::absolute`] so parent and child processes with distinct working directories
-/// always agree on the status-file location.
-fn resolve_temp_base_dir(override_dir: Option<OsString>) -> Result<PathBuf, String> {
-    let raw = override_dir
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    std::path::absolute(&raw).map_err(|err| {
-        format!(
-            "failed to resolve absolute temp base dir `{}`: {err}",
-            raw.display()
-        )
-    })
 }
 
 fn create_exclusive_temp_dir_with_override(
@@ -1073,6 +806,7 @@ pub(crate) fn run_ci(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn test_temp_dir_override() -> Option<OsString> {
         std::env::var_os("MUNIO_TEST_TMPDIR")
     }
@@ -1144,110 +878,6 @@ mod tests {
         assert!(
             matches!(res, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("non-Unix")),
             "expected fail-closed non-Unix error, got {res:?}"
-        );
-    }
-
-    #[test]
-    fn evaluate_completed_step_outcome_requires_zero_os_exit_and_matching_status_file() {
-        assert_eq!(
-            evaluate_completed_step_outcome(
-                "cargo",
-                &["kani"],
-                Ok((Some(0), "exit status: 0".to_owned())),
-                Ok(Some(0)),
-                Ok(()),
-            ),
-            Ok(())
-        );
-
-        let mismatch = evaluate_completed_step_outcome(
-            "cargo",
-            &["kani"],
-            Ok((Some(0), "exit status: 0".to_owned())),
-            Ok(Some(1)),
-            Ok(()),
-        );
-        assert!(
-            matches!(mismatch, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("status-file mismatch")),
-            "expected mismatch failure, got {mismatch:?}"
-        );
-
-        let missing = evaluate_completed_step_outcome(
-            "cargo",
-            &["kani"],
-            Ok((Some(0), "exit status: 0".to_owned())),
-            Ok(None),
-            Ok(()),
-        );
-        assert!(
-            matches!(missing, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("missing recorded")),
-            "expected missing-file failure, got {missing:?}"
-        );
-
-        let file_err = evaluate_completed_step_outcome(
-            "cargo",
-            &["kani"],
-            Ok((Some(0), "exit status: 0".to_owned())),
-            Err("malformed supervisor exit status".to_owned()),
-            Ok(()),
-        );
-        assert!(
-            matches!(file_err, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("malformed")),
-            "expected malformed-file failure, got {file_err:?}"
-        );
-
-        let cleanup_err = evaluate_completed_step_outcome(
-            "cargo",
-            &["kani"],
-            Ok((Some(0), "exit status: 0".to_owned())),
-            Ok(Some(0)),
-            Err("kill failed".to_owned()),
-        );
-        assert!(
-            matches!(cleanup_err, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("kill failed")),
-            "expected cleanup failure, got {cleanup_err:?}"
-        );
-
-        let nonzero_os = evaluate_completed_step_outcome(
-            "cargo",
-            &["kani"],
-            Ok((Some(7), "exit status: 7".to_owned())),
-            Ok(Some(0)),
-            Ok(()),
-        );
-        assert!(
-            matches!(nonzero_os, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("exit code 7")),
-            "expected non-zero OS exit failure, got {nonzero_os:?}"
-        );
-
-        let signaled = evaluate_completed_step_outcome(
-            "cargo",
-            &["kani"],
-            Ok((None, "signal: 9".to_owned())),
-            Ok(Some(0)),
-            Err("cleanup err".to_owned()),
-        );
-        assert!(
-            matches!(
-                signaled,
-                Err(ref msg)
-                    if msg.starts_with("blocked:")
-                        && msg.contains("terminated without exit code")
-                        && msg.contains("cleanup err")
-            ),
-            "expected signal failure with cleanup context, got {signaled:?}"
-        );
-
-        let wait_err = evaluate_completed_step_outcome(
-            "cargo",
-            &["kani"],
-            Err("ECHILD".to_owned()),
-            Ok(Some(0)),
-            Ok(()),
-        );
-        assert!(
-            matches!(wait_err, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("ECHILD")),
-            "expected wait error failure, got {wait_err:?}"
         );
     }
 
@@ -1362,116 +992,6 @@ mod tests {
                     "post-reap probe failed for pid {zombie_pid}: {err}"
                 ));
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_temp_base_dir_and_completed_exit_code_handle_edge_cases() -> Result<(), String> {
-        let default_dir = std::path::absolute(std::env::temp_dir())
-            .map_err(|e| format!("absolute temp_dir: {e}"))?;
-        assert_eq!(resolve_temp_base_dir(None)?, default_dir);
-        assert_eq!(resolve_temp_base_dir(Some(OsString::new()))?, default_dir);
-        let expected_custom = std::path::absolute(Path::new("munio-custom-tmp"))
-            .map_err(|e| format!("absolute custom: {e}"))?;
-        let resolved_custom = resolve_temp_base_dir(Some(OsString::from("munio-custom-tmp")))?;
-        assert!(resolved_custom.is_absolute());
-        assert_eq!(resolved_custom, expected_custom);
-
-        let dir = create_exclusive_temp_dir_with_override(
-            "munio-xtask-status-test",
-            test_temp_dir_override(),
-        )?;
-        let _guard = TempDirCleanup(dir.clone());
-        let missing = dir.join("missing");
-        assert_eq!(read_completed_exit_code(&missing), Ok(None));
-
-        let partial = dir.join("partial");
-        fs::write(&partial, "0").map_err(|e| format!("write partial: {e}"))?;
-        assert_eq!(read_completed_exit_code(&partial), Ok(None));
-
-        let malformed = dir.join("malformed");
-        fs::write(&malformed, "not-an-int\n").map_err(|e| format!("write malformed: {e}"))?;
-        assert!(read_completed_exit_code(&malformed).is_err());
-
-        let ok_file = dir.join("ok");
-        fs::write(&ok_file, "42\n").map_err(|e| format!("write ok: {e}"))?;
-        assert_eq!(read_completed_exit_code(&ok_file), Ok(Some(42)));
-
-        let exact_limit = dir.join("exact-limit");
-        let mut padded_64 = " ".repeat(MAX_STATUS_FILE_BYTES - 2);
-        padded_64.push_str("0\n");
-        assert_eq!(padded_64.len(), MAX_STATUS_FILE_BYTES);
-        fs::write(&exact_limit, &padded_64).map_err(|e| format!("write exact-limit: {e}"))?;
-        assert_eq!(read_completed_exit_code(&exact_limit), Ok(Some(0)));
-
-        let over_limit = dir.join("over-limit");
-        fs::write(&over_limit, " ".repeat(MAX_STATUS_FILE_BYTES + 1))
-            .map_err(|e| format!("write over-limit: {e}"))?;
-        let over_res = read_completed_exit_code(&over_limit);
-        assert!(
-            matches!(over_res, Err(ref msg) if msg.contains("exceeds")),
-            "expected size-limit error, got {over_res:?}"
-        );
-
-        let non_utf8 = dir.join("non-utf8");
-        fs::write(&non_utf8, [0xFF_u8, b'\n']).map_err(|e| format!("write non-utf8: {e}"))?;
-        let utf8_res = read_completed_exit_code(&non_utf8);
-        assert!(
-            matches!(utf8_res, Err(ref msg) if msg.contains("non-utf8")),
-            "expected non-utf8 error, got {utf8_res:?}"
-        );
-
-        let subdir = dir.join("subdir");
-        fs::create_dir(&subdir).map_err(|e| format!("create subdir: {e}"))?;
-        assert!(
-            read_completed_exit_code(&subdir).is_err(),
-            "directory status path must fail closed"
-        );
-
-        #[cfg(unix)]
-        {
-            let fifo = dir.join("status.fifo");
-            let mkfifo_status = Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .map_err(|e| format!("spawn mkfifo: {e}"))?;
-            assert!(mkfifo_status.success(), "mkfifo failed: {mkfifo_status}");
-            let fifo_start = Instant::now();
-            let fifo_res = read_completed_exit_code(&fifo);
-            assert!(
-                fifo_start.elapsed() < Duration::from_secs(1),
-                "FIFO status-file open must be nonblocking"
-            );
-            assert!(
-                matches!(fifo_res, Err(ref msg) if msg.contains("not a regular file")),
-                "FIFO status path must fail closed, got {fifo_res:?}"
-            );
-
-            let symlink_dev_zero = dir.join("status-dev-zero.link");
-            std::os::unix::fs::symlink("/dev/zero", &symlink_dev_zero)
-                .map_err(|e| format!("symlink /dev/zero: {e}"))?;
-            let link_start = Instant::now();
-            let link_res = read_completed_exit_code(&symlink_dev_zero);
-            assert!(
-                link_start.elapsed() < Duration::from_secs(1),
-                "symlink status-file open must not follow /dev/zero"
-            );
-            assert!(
-                matches!(link_res, Err(ref msg) if msg.contains("failed to open")),
-                "symlink status path must fail closed via O_NOFOLLOW, got {link_res:?}"
-            );
-
-            let symlink_regular = dir.join("status-regular.link");
-            std::os::unix::fs::symlink(&ok_file, &symlink_regular)
-                .map_err(|e| format!("symlink regular: {e}"))?;
-            assert!(
-                matches!(
-                    read_completed_exit_code(&symlink_regular),
-                    Err(ref msg) if msg.contains("failed to open")
-                ),
-                "symlink to regular file must also fail closed via O_NOFOLLOW"
-            );
         }
         Ok(())
     }
@@ -1826,54 +1346,5 @@ mod tests {
         let _ = reader_handle.join();
 
         Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_status_open_flags_match_platform_nonblock_and_nofollow_bits() {
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly",
-        ))]
-        let (o_nonblock, o_nofollow) = (0x0004_i32, 0x0100_i32);
-
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let (o_nonblock, o_nofollow) = {
-            #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
-            let nonblock = 0x0080_i32;
-            #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
-            let nonblock = 0x4000_i32;
-            #[cfg(not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64",
-            )))]
-            let nonblock = 0o4000_i32;
-
-            #[cfg(any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-            ))]
-            let nofollow = 0o100_000_i32;
-            #[cfg(not(any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-            )))]
-            let nofollow = 0o400_000_i32;
-
-            (nonblock, nofollow)
-        };
-
-        assert_eq!(o_nonblock & o_nofollow, 0);
-        assert_eq!(UNIX_STATUS_OPEN_FLAGS, o_nonblock | o_nofollow);
     }
 }

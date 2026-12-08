@@ -2,7 +2,7 @@
 //!
 //! This crate root is thin dispatch glue (`ADR-0006`); all CLI parsing and validation decisions
 //! live in the mutation- and coverage-gated decision modules
-//! (`cli`, `policy`, `hygiene`, `evidence`, `mutants`).
+//! (`cli`, `policy`, `hygiene`, `evidence`, `mutants`, `supervisor`).
 //!
 //! # Example
 //!
@@ -29,6 +29,7 @@ pub(crate) mod hygiene;
 pub(crate) mod mutants;
 pub(crate) mod policy;
 pub(crate) mod quality;
+pub(crate) mod supervisor;
 
 /// Typed error returned by [`run`].
 #[derive(Debug, Clone, PartialEq, Eq)]

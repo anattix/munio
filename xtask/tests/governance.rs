@@ -577,6 +577,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/hygiene.rs",
         "xtask/src/evidence.rs",
         "xtask/src/mutants.rs",
+        "xtask/src/supervisor.rs",
         "crates/munio-contracts/src/ids.rs",
         "crates/munio-contracts/src/mcj1.rs",
         "crates/munio-contracts/src/plan.rs",

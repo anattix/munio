@@ -9,6 +9,7 @@ paths = [
     "xtask/src/hygiene.rs",
     "xtask/src/evidence.rs",
     "xtask/src/mutants.rs",
+    "xtask/src/supervisor.rs",
 ]
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0
