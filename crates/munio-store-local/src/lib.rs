@@ -4,17 +4,22 @@
 //! zero external database dependencies:
 //! - [`floor_store::LocalFloorStore`]: write-ahead-logged, crash-recoverable monotonic trust-floor
 //!   store implementing [`munio_contracts::ports::MonotonicFloorStore`] with strict anchor-first
-//!   two-phase commit enforcement, durable pending-intent tracking, proactive compaction status,
-//!   shared-lock verified reads, explicit quarantine recovery for unrelated dot-prefixed clutter,
-//!   and evidence-preserving torn-journal-tail repair.
+//!   two-phase commit enforcement, durable pending-intent tracking, proactive compaction status
+//!   plus automatic compaction fallback when `floors.journal` reaches capacity with reclaimable
+//!   history, shared-lock verified reads, open-handle root identity and store-kind re-validation,
+//!   explicit quarantine recovery for unrelated dot-prefixed clutter, and evidence-preserving
+//!   torn-journal-tail repair.
 //! - [`receipt_journal::DurableReceiptJournal`]: tenant-scoped, append-only, fsynced receipt
 //!   journal implementing [`munio_contracts::ports::DurableReceiptStore`] with bounded-I/O
-//!   chunked prefix verification, shared-lock verified reads, per-tenant non-oversubscribed
-//!   capacity reservation, idempotent replay deduplication, conflict detection, and torn-tail
-//!   repair.
+//!   chunked prefix verification across both `receipts.journal` and `receipts.sealed.index`,
+//!   fail-closed missing/empty sealed-index detection against rotated history, shared-lock
+//!   verified reads, open-handle root identity and store-kind re-validation, per-tenant
+//!   non-oversubscribed capacity reservation, idempotent replay deduplication, conflict detection,
+//!   and torn-tail repair.
 //! - [`staging::LocalStagingStore`]: confined atomic staged file store (`write -> sync_all ->
-//!   rename -> sync_dir`) with OS-backed shared (`File::try_lock_shared`) and exclusive
-//!   (`File::try_lock`) directory locks that automatically release on abrupt process termination.
+//!   rename -> sync_dir`) with open-handle root identity and store-kind re-validation and
+//!   OS-backed shared (`File::try_lock_shared`) and exclusive (`File::try_lock`) directory locks
+//!   that automatically release on abrupt process termination.
 //!
 //! # Platform Durability and Identity Guarantees
 //!

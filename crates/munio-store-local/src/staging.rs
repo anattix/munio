@@ -62,6 +62,7 @@ pub(crate) mod fault_injection {
     struct State {
         fail_file_syncs_remaining: usize,
         fail_dir_syncs_remaining: usize,
+        fail_floor_cache_refreshes_remaining: usize,
         partial_append_bytes: Option<usize>,
         fail_append_rollback: bool,
         file_sync_successes: usize,
@@ -99,6 +100,12 @@ pub(crate) mod fault_injection {
     pub(crate) fn fail_next_dir_syncs(count: usize) {
         STATE.with(|cell| {
             cell.borrow_mut().fail_dir_syncs_remaining = count;
+        });
+    }
+
+    pub(crate) fn fail_next_floor_cache_refreshes(count: usize) {
+        STATE.with(|cell| {
+            cell.borrow_mut().fail_floor_cache_refreshes_remaining = count;
         });
     }
 
@@ -186,6 +193,19 @@ pub(crate) mod fault_injection {
             st.dir_sync_successes += 1;
             st.synced_dirs.push(dir.to_path_buf());
         });
+    }
+
+    pub(crate) fn maybe_fail_floor_cache_refresh() -> Result<(), LocalStoreError> {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.fail_floor_cache_refreshes_remaining > 0 {
+                st.fail_floor_cache_refreshes_remaining -= 1;
+                return Err(LocalStoreError::Io(std::io::Error::other(
+                    "injected floor cache refresh EIO",
+                )));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1111,7 +1131,18 @@ fn validate_store_kind_marker(
     Ok(())
 }
 
-fn verify_existing_plain_dir(dir: &Path) -> Result<(), LocalStoreError> {
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirIdentity;
+
+fn verify_existing_plain_dir(dir: &Path) -> Result<Metadata, LocalStoreError> {
     let meta = match fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1134,7 +1165,98 @@ fn verify_existing_plain_dir(dir: &Path) -> Result<(), LocalStoreError> {
             ));
         }
     }
+    Ok(meta)
+}
+
+pub(crate) fn capture_dir_identity(dir: &Path) -> Result<DirIdentity, LocalStoreError> {
+    let meta = verify_existing_plain_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(DirIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Ok(DirIdentity)
+    }
+}
+
+fn verify_root_identity(
+    meta: &Metadata,
+    expected: Option<DirIdentity>,
+) -> Result<(), LocalStoreError> {
+    #[cfg(unix)]
+    if let Some(expected_id) = expected {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (expected_id.dev, expected_id.ino) {
+            return Err(LocalStoreError::StoreNotFound);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (meta, expected);
     Ok(())
+}
+
+fn preflight_existing_store_root(
+    dir: &Path,
+    expected_root_id: Option<DirIdentity>,
+) -> Result<(), LocalStoreError> {
+    let meta = verify_existing_plain_dir(dir)?;
+    verify_root_identity(&meta, expected_root_id)?;
+    let marker_path = dir.join(STORE_KIND_FILE);
+    match fs::symlink_metadata(&marker_path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(LocalStoreError::StoreNotFound)
+        }
+        Err(err) => Err(LocalStoreError::Io(err)),
+    }
+}
+
+fn verify_locked_store_root(
+    dir: &Path,
+    expected_kind: &'static str,
+    expected_root_id: Option<DirIdentity>,
+) -> Result<(), LocalStoreError> {
+    let meta = verify_existing_plain_dir(dir)?;
+    verify_root_identity(&meta, expected_root_id)?;
+    let marker_path = dir.join(STORE_KIND_FILE);
+    let Some(raw) = read_regular_utf8_bounded(&marker_path, 128)? else {
+        return Err(LocalStoreError::StoreNotFound);
+    };
+    validate_store_kind_marker(raw, expected_kind)
+}
+
+/// Acquire an exclusive lock on an already-opened store directory without recreating a deleted
+/// root or polluting an uninitialized replacement directory with `.munio.lock`, re-verifying root
+/// identity (Unix `(dev, ino)`) and `.munio-store-kind` under the lock.
+pub(crate) fn lock_existing_store_exclusive(
+    dir: &Path,
+    expected_kind: &'static str,
+    expected_root_id: DirIdentity,
+) -> Result<ExclusiveDirLock, LocalStoreError> {
+    preflight_existing_store_root(dir, Some(expected_root_id))?;
+    let lock = ExclusiveDirLock::acquire_in_existing_dir(dir)?;
+    verify_locked_store_root(dir, expected_kind, Some(expected_root_id))?;
+    Ok(lock)
+}
+
+/// Acquire a shared reader lock on an already-opened store directory without recreating a deleted
+/// root or polluting an uninitialized replacement directory with `.munio.lock`, re-verifying root
+/// identity (Unix `(dev, ino)`) and `.munio-store-kind` under the lock.
+pub(crate) fn lock_existing_store_shared(
+    dir: &Path,
+    expected_kind: &'static str,
+    expected_root_id: DirIdentity,
+) -> Result<SharedDirLock, LocalStoreError> {
+    preflight_existing_store_root(dir, Some(expected_root_id))?;
+    let lock = SharedDirLock::acquire_in_existing_dir(dir)?;
+    verify_locked_store_root(dir, expected_kind, Some(expected_root_id))?;
+    Ok(lock)
 }
 
 /// Lock and validate an already-initialized local store directory for explicit repair without
@@ -1144,21 +1266,10 @@ pub(crate) fn prepare_existing_store_for_repair(
     dir: &Path,
     expected_kind: &'static str,
 ) -> Result<ExclusiveDirLock, LocalStoreError> {
-    verify_existing_plain_dir(dir)?;
-    let marker_path = dir.join(STORE_KIND_FILE);
-    match fs::symlink_metadata(&marker_path) {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(LocalStoreError::StoreNotFound);
-        }
-        Err(err) => return Err(LocalStoreError::Io(err)),
-    }
+    preflight_existing_store_root(dir, None)?;
     let lock = ExclusiveDirLock::acquire_in_existing_dir(dir)?;
     prepare_locked_store_root(dir)?;
-    let Some(raw) = read_regular_utf8_bounded(&marker_path, 128)? else {
-        return Err(LocalStoreError::StoreNotFound);
-    };
-    validate_store_kind_marker(raw, expected_kind)?;
+    verify_locked_store_root(dir, expected_kind, None)?;
     Ok(lock)
 }
 
@@ -1299,6 +1410,28 @@ pub(crate) fn generation_suffix_from_encoded_name<'a>(
         std::str::from_utf8(suffix_bytes)
             .map_err(|_| LocalStoreError::CorruptedRecord("non-utf8 generation archive file name")),
     )
+}
+
+/// Return `true` if `dir` contains any canonical `<base_name>.gen.<08u>` archive file, failing
+/// closed with [`LocalStoreError::CorruptedRecord`] if any `<base_name>.gen.*` entry has a
+/// malformed or non-UTF-8 generation suffix.
+pub(crate) fn has_generation_archives(
+    dir: &Path,
+    base_name: &str,
+) -> Result<bool, LocalStoreError> {
+    let prefix = format!("{base_name}.gen.");
+    let mut found = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(suffix_res) =
+            generation_suffix_from_encoded_name(name.as_encoded_bytes(), prefix.as_bytes())
+        {
+            let _ = parse_generation_suffix(suffix_res?)?;
+            found = true;
+        }
+    }
+    Ok(found)
 }
 
 /// Write a durable sequential generation archive `<base_name>.gen.<08u>` atomically via a
@@ -1681,6 +1814,10 @@ impl SharedDirLock {
     /// [`LocalStoreError::Io`] on other filesystem failures.
     pub fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
         create_dir_all_synced(dir)?;
+        Self::acquire_in_existing_dir(dir)
+    }
+
+    pub(crate) fn acquire_in_existing_dir(dir: &Path) -> Result<Self, LocalStoreError> {
         let file = open_or_create_lock_file(dir)?;
         match file.try_lock_shared() {
             Ok(()) => Ok(Self { file }),
@@ -1704,6 +1841,7 @@ impl Drop for SharedDirLock {
 #[derive(Debug, Clone)]
 pub struct LocalStagingStore {
     root: PathBuf,
+    root_id: DirIdentity,
 }
 
 impl LocalStagingStore {
@@ -1735,7 +1873,8 @@ impl LocalStagingStore {
             ],
         )?;
         let _ = reclaim_orphan_temp_files(&root)?;
-        Ok(Self { root })
+        let root_id = capture_dir_identity(&root)?;
+        Ok(Self { root, root_id })
     }
 
     fn validate_staging_name(name: &str) -> Result<(), LocalStoreError> {
@@ -1750,29 +1889,38 @@ impl LocalStagingStore {
 
     /// Atomically write and fsync a confined artifact file under the store root.
     ///
+    /// Re-verifies root directory identity and `.munio-store-kind` under the exclusive OS lock
+    /// without recreating a deleted store root.
+    ///
     /// # Errors
     ///
     /// Returns [`LocalStoreError::InvalidInput`] if `name` is not confined, uses a reserved
     /// internal store name, or `bytes` exceeds [`MAX_STAGED_FILE_BYTES`],
-    /// [`LocalStoreError::LockContended`] if the store is locked, or [`LocalStoreError::Io`].
+    /// [`LocalStoreError::StoreNotFound`] or [`LocalStoreError::StoreKindMismatch`] if the store
+    /// root was removed, replaced, or repurposed, [`LocalStoreError::LockContended`] if the store
+    /// is locked, or [`LocalStoreError::Io`].
     pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, LocalStoreError> {
         Self::validate_staging_name(name)?;
-        let _lock = ExclusiveDirLock::acquire(&self.root)?;
+        let _lock = lock_existing_store_exclusive(&self.root, STAGING_STORE_KIND, self.root_id)?;
         atomic_write_and_sync(&self.root, name, bytes)
     }
 
     /// Read a confined regular artifact file from the store root, returning `Ok(None)` if absent.
     ///
-    /// Rejects reserved internal names, symlinks, non-regular entries, and files exceeding
-    /// [`MAX_STAGED_FILE_BYTES`].
+    /// Acquires a non-blocking [`SharedDirLock`] and re-verifies root directory identity and
+    /// `.munio-store-kind` without recreating a deleted store root. Rejects reserved internal
+    /// names, symlinks, non-regular entries, and files exceeding [`MAX_STAGED_FILE_BYTES`].
     ///
     /// # Errors
     ///
     /// Returns [`LocalStoreError::InvalidInput`] if `name` is not confined, uses a reserved
     /// internal store name, points to a non-regular file, or exceeds [`MAX_STAGED_FILE_BYTES`],
-    /// or [`LocalStoreError::Io`] on read failure.
+    /// [`LocalStoreError::StoreNotFound`] or [`LocalStoreError::StoreKindMismatch`] if the store
+    /// root was removed, replaced, or repurposed, [`LocalStoreError::LockContended`] if an
+    /// exclusive writer holds the lock, or [`LocalStoreError::Io`] on read failure.
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, LocalStoreError> {
         Self::validate_staging_name(name)?;
+        let _shared = lock_existing_store_shared(&self.root, STAGING_STORE_KIND, self.root_id)?;
         let path = self.root.join(name);
         read_regular_file_bounded(&path, MAX_STAGED_FILE_BYTES)
     }
