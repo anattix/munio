@@ -46,9 +46,9 @@ impl fmt::Display for LocalStoreError {
 impl std::error::Error for LocalStoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Kernel(err) => Some(err),
             Self::Io(err) => Some(err),
-            Self::Kernel(_)
-            | Self::AnchorNotCommitted(_)
+            Self::AnchorNotCommitted(_)
             | Self::InvalidInput(_)
             | Self::CorruptedRecord(_)
             | Self::ConflictingReceipt

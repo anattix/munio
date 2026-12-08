@@ -620,11 +620,11 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-kernel/src/planner.rs",
         "crates/munio-kernel/src/protection.rs",
         "crates/munio-kernel/src/quorum.rs",
+        "crates/munio-kernel/src/trust.rs",
         "crates/munio-store-local/src/error.rs",
         "crates/munio-store-local/src/floor_store.rs",
         "crates/munio-store-local/src/receipt_journal.rs",
         "crates/munio-store-local/src/staging.rs",
-        "crates/munio-kernel/src/trust.rs",
         "crates/munio-support-profiles/src/register.rs",
         "crates/munio-support-profiles/src/resolver.rs",
     ];

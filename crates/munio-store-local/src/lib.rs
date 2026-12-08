@@ -10,6 +10,8 @@
 //! - [`staging::LocalStagingStore`]: atomic staged file writer (`write -> sync_all -> rename ->
 //!   sync_dir`) and exclusive directory lock without any `unsafe` code or SQLite dependency.
 
+#![forbid(unsafe_code)]
+
 pub mod error;
 pub mod floor_store;
 pub mod receipt_journal;

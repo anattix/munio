@@ -32,6 +32,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - Support-profile register and total capability resolver (`munio-support-profiles`) covering all
   257 catalog capabilities, 13 named support profiles, fail-closed MDM prerequisite evaluation, and
   the `munio self capability resolve` CLI command (`ADR-0008`).
+- Durable receipt port (`munio-contracts::ports::DurableReceiptStore`, `ReceiptRecord`) and local
+  filesystem persistence adapter (`munio-store-local`: `LocalFloorStore`, `DurableReceiptJournal`,
+  `LocalStagingStore`, and `ExclusiveDirLock`) with crash-safe atomic staging, TOCTOU-resistant
+  regular-file checks, cross-platform reserved-name confinement, and zero third-party dependencies.
 
 ### Changed
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper

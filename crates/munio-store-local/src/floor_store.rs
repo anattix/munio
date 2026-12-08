@@ -18,7 +18,7 @@ use munio_kernel::trust::{
 use crate::LocalStoreError;
 use crate::staging::{
     ExclusiveDirLock, MAX_STAGED_FILE_BYTES, append_line_and_sync, atomic_write_and_sync,
-    read_regular_utf8_bounded,
+    preflight_append_target, read_regular_utf8_bounded,
 };
 
 const FLOOR_RECORD_VERSION: &str = "v1";
@@ -131,6 +131,11 @@ impl LocalFloorStore {
         let Some(raw) = read_regular_utf8_bounded(&path, MAX_STAGED_FILE_BYTES)? else {
             return Ok(None);
         };
+        if !raw.ends_with('\n') {
+            return Err(LocalStoreError::CorruptedRecord(
+                "unterminated floor record",
+            ));
+        }
         let checkpoint = decode_checkpoint(&raw)?;
         if checkpoint.tenant_id != *tenant_id {
             return Err(LocalStoreError::CorruptedRecord(
@@ -192,6 +197,11 @@ impl LocalFloorStore {
         let current = self.read_floor_unlocked(&next.tenant_id)?;
         let _ = evaluate_trust_floor(current.as_ref(), anchor, &next)?;
         let encoded = encode_checkpoint(&next);
+        let _ = preflight_append_target(
+            &self.journal_path(),
+            encoded.len() as u64,
+            MAX_STAGED_FILE_BYTES,
+        )?;
         let file_name = floor_file_name(&next.tenant_id);
         let _ = atomic_write_and_sync(&self.floors_dir(), &file_name, encoded.as_bytes())?;
         append_line_and_sync(&self.journal_path(), &encoded)?;
@@ -240,6 +250,11 @@ impl MonotonicFloorStore for LocalFloorStore {
         let current = self.read_floor_unlocked(&next.tenant_id)?;
         let _ = evaluate_trust_floor(current.as_ref(), None, &next)?;
         let encoded = encode_checkpoint(&next);
+        let _ = preflight_append_target(
+            &self.journal_path(),
+            encoded.len() as u64,
+            MAX_STAGED_FILE_BYTES,
+        )?;
         let file_name = floor_file_name(&next.tenant_id);
         let _ = atomic_write_and_sync(&self.floors_dir(), &file_name, encoded.as_bytes())?;
         append_line_and_sync(&self.journal_path(), &encoded)?;
@@ -381,15 +396,58 @@ mod tests {
         ));
         assert_eq!(store.current_floor(&tenant)?, None);
 
-        // Verified matching ack commits atomically, while any mismatch between candidate
+        // Asserted-verified ack with conflicting digest or mismatched coordinates leaves the
+        // floor untouched.
+        let conflict_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
+            tenant_id: tenant.clone(),
+            trust_root_id: 1,
+            role_id: 1,
+            sequence: 1,
+            checkpoint_digest: digest(0xBB),
+        });
+        assert!(matches!(
+            store.commit_anchored_advance(&pending, &conflict_ack, cp1.clone(), None),
+            Err(LocalStoreError::AnchorNotCommitted(
+                AdvanceOutcome::Conflict
+            ))
+        ));
+        let mismatch_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
+            tenant_id: tenant.clone(),
+            trust_root_id: 1,
+            role_id: 2,
+            sequence: 1,
+            checkpoint_digest: digest(0xAA),
+        });
+        assert!(matches!(
+            store.commit_anchored_advance(&pending, &mismatch_ack, cp1.clone(), None),
+            Err(LocalStoreError::AnchorNotCommitted(
+                AdvanceOutcome::Mismatch
+            ))
+        ));
+        assert_eq!(store.current_floor(&tenant)?, None);
+
+        // Asserted-verified matching ack commits atomically, while any mismatch between candidate
         // checkpoint and pending advance is rejected fail-closed.
-        let ack = AnchorAckState::Verified(AnchorAckRecord {
+        let ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
             tenant_id: tenant.clone(),
             trust_root_id: 1,
             role_id: 1,
             sequence: 1,
             checkpoint_digest: digest(0xAA),
         });
+        let ahead_anchor = FloorCheckpoint {
+            tenant_id: tenant.clone(),
+            epoch: 2,
+            state_digest: digest(0xCC),
+        };
+        assert!(matches!(
+            store.commit_anchored_advance(&pending, &ack, cp1.clone(), Some(&ahead_anchor)),
+            Err(LocalStoreError::Kernel(KernelError::AnchorEpochAhead {
+                anchor: 2,
+                candidate: 1
+            }))
+        ));
+        assert_eq!(store.current_floor(&tenant)?, None);
         let other_tenant = sample_tenant("99")?;
         for mismatched in [
             FloorCheckpoint {
@@ -473,6 +531,63 @@ mod tests {
         // Empty journal file returns an empty history cleanly.
         fs::write(dir.join("floors.journal"), "")?;
         assert!(store.read_journal()?.is_empty());
+
+        // Unterminated floor file is rejected fail-closed.
+        let valid_owner = FloorCheckpoint {
+            tenant_id: tenant_a.clone(),
+            epoch: 1,
+            state_digest: digest(0x44),
+        };
+        let encoded_a = encode_checkpoint(&valid_owner);
+        fs::write(&path_a, encoded_a.strip_suffix('\n').unwrap_or(&encoded_a))?;
+        assert!(matches!(
+            store.current_floor(&tenant_a),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+        fs::remove_file(&path_a)?;
+
+        // Non-regular journal target fails preflight before mutating the active floor file.
+        let journal_dir = dir.join("floors.journal");
+        let _ = fs::remove_file(&journal_dir);
+        fs::create_dir_all(&journal_dir)?;
+        assert!(matches!(
+            store.compare_and_advance(FloorCheckpoint {
+                tenant_id: tenant_a.clone(),
+                epoch: 1,
+                state_digest: digest(0x66),
+            }),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(store.current_floor(&tenant_a)?, None);
+        let pending_a = PendingAdvance {
+            tenant_id: tenant_a.clone(),
+            trust_root_id: 1,
+            role_id: 1,
+            sequence: 1,
+            checkpoint_digest: digest(0x66),
+        };
+        let ack_a = AnchorAckState::AssertedVerified(AnchorAckRecord {
+            tenant_id: tenant_a.clone(),
+            trust_root_id: 1,
+            role_id: 1,
+            sequence: 1,
+            checkpoint_digest: digest(0x66),
+        });
+        assert!(matches!(
+            store.commit_anchored_advance(
+                &pending_a,
+                &ack_a,
+                FloorCheckpoint {
+                    tenant_id: tenant_a.clone(),
+                    epoch: 1,
+                    state_digest: digest(0x66),
+                },
+                None
+            ),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(store.current_floor(&tenant_a)?, None);
+        fs::remove_dir(&journal_dir)?;
 
         // Lock contention is surfaced cleanly.
         let _held = ExclusiveDirLock::acquire(&dir)?;

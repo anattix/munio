@@ -158,13 +158,18 @@ impl DurableReceiptJournal {
         &self.root
     }
 
-    /// Return the number of unique durably recorded receipts.
+    /// Return the number of unique receipts observed during the last `open` or
+    /// `append_idempotent` synchronization.
+    ///
+    /// Use [`DurableReceiptStore::list_receipts`] when an up-to-date disk read across multiple
+    /// handles is required.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Return `true` when no receipts have been recorded yet.
+    /// Return `true` when no receipts were observed during the last `open` or
+    /// `append_idempotent` synchronization.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -199,11 +204,13 @@ impl DurableReceiptStore for DurableReceiptJournal {
     }
 
     fn contains(&self, receipt_id: &str) -> Result<bool, Self::Error> {
-        Ok(self.index.contains_key(receipt_id))
+        let (_, index) = Self::load_from_disk(&self.journal_path())?;
+        Ok(index.contains_key(receipt_id))
     }
 
     fn list_receipts(&self) -> Result<Vec<ReceiptRecord>, Self::Error> {
-        Ok(self.entries.clone())
+        let (entries, _) = Self::load_from_disk(&self.journal_path())?;
+        Ok(entries)
     }
 }
 
@@ -288,7 +295,10 @@ mod tests {
         );
         let r_ext = sample_receipt("rcpt-external", 3, 0x44)?;
         assert!(second_handle.append_idempotent(r_ext.clone())?);
-        // Stale first handle must see r_ext after synchronizing under ExclusiveDirLock.
+        // First handle's read methods reload from disk and observe r_ext immediately.
+        assert!(journal.contains("rcpt-external")?);
+        assert_eq!(journal.list_receipts()?, vec![r1, r_max, r_ext.clone()]);
+        // First handle also detects exact replay and conflict under ExclusiveDirLock.
         assert!(!journal.append_idempotent(r_ext)?);
         let r_ext_conflict = sample_receipt("rcpt-external", 3, 0x55)?;
         assert!(matches!(
@@ -386,6 +396,21 @@ mod tests {
             "..",
             ".munio.lock",
             ".tmp.secret",
+            "trailing.",
+            "a.b.",
+            "CON",
+            "con.txt",
+            "PRN",
+            "prn.log",
+            "AUX",
+            "NUL",
+            "nul.bin",
+            "COM0",
+            "COM1",
+            "com9.bin",
+            "LPT0",
+            "LPT1",
+            "lpt9.log",
             "a/b",
             "a\\b",
             "a b",
@@ -400,18 +425,74 @@ mod tests {
                 Err(LocalStoreError::InvalidInput(_))
             ));
         }
+        // Non-reserved stems that merely share prefixes remain valid.
+        for ok_name in ["CON1.txt", "COM10.txt", "LPTX.txt", "AUXILIARY"] {
+            let path = store.write_atomic(ok_name, b"ok")?;
+            assert_eq!(path, dir.join(ok_name));
+            assert_eq!(store.read(ok_name)?, Some(b"ok".to_vec()));
+        }
 
-        // Bounded regular-file reader rejects directories, symlinks, and oversize files.
+        // Bounded atomic staging and append helpers enforce exact byte ceilings and regular files.
+        assert!(matches!(
+            crate::staging::atomic_write_and_sync_bounded(&dir, "bounded.bin", b"12345", 4),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(
+            crate::staging::atomic_write_and_sync_bounded(&dir, "bounded.bin", b"1234", 4)?,
+            dir.join("bounded.bin")
+        );
+        let bounded_log = dir.join("bounded.log");
+        assert!(matches!(
+            crate::staging::append_line_and_sync_bounded(&bounded_log, "12345\n", 5),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        let exact_log = dir.join("exact.log");
+        crate::staging::append_line_and_sync_bounded(&exact_log, "1234\n", 5)?;
+        assert_eq!(fs::read_to_string(&exact_log)?, "1234\n");
+        crate::staging::append_line_and_sync_bounded(&bounded_log, "1234\n", 8)?;
+        assert!(matches!(
+            crate::staging::append_line_and_sync_bounded(&bounded_log, "5678\n", 8),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        crate::staging::append_line_and_sync_bounded(&bounded_log, "56\n", 8)?;
+        assert_eq!(fs::read_to_string(&bounded_log)?, "1234\n56\n");
+
+        // Bounded regular-file reader and append helper reject directories, symlinks, and
+        // oversize files.
         fs::create_dir_all(dir.join("subdir"))?;
         assert!(matches!(
             store.read("subdir"),
             Err(LocalStoreError::InvalidInput(_))
         ));
+        assert!(matches!(
+            crate::staging::append_line_and_sync(&dir.join("subdir"), "x\n"),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        // Direct TOCTOU identity helper checks non-regular fmeta and distinct-inode mismatch.
+        let m_snap = fs::symlink_metadata(dir.join("snapshot_01.bin"))?;
+        let m_bounded = fs::symlink_metadata(&bounded_log)?;
+        let m_subdir = fs::symlink_metadata(dir.join("subdir"))?;
+        crate::staging::verify_same_regular_file(&m_snap, &m_snap)?;
+        assert!(matches!(
+            crate::staging::verify_same_regular_file(&m_snap, &m_subdir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        #[cfg(unix)]
+        assert!(matches!(
+            crate::staging::verify_same_regular_file(&m_snap, &m_bounded),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        #[cfg(not(unix))]
+        let _ = m_bounded;
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.join("snapshot_01.bin"), dir.join("link.bin"))?;
             assert!(matches!(
                 store.read("link.bin"),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                crate::staging::append_line_and_sync(&dir.join("link.bin"), "x\n"),
                 Err(LocalStoreError::InvalidInput(_))
             ));
         }
@@ -432,20 +513,29 @@ mod tests {
             crate::staging::read_regular_file_bounded(&dir.join("snapshot_01.bin"), 4),
             Err(LocalStoreError::InvalidInput(_))
         ));
-        // Failed atomic rename (target is a directory) cleans up `.tmp.<name>`.
+        // Failed atomic rename (target is a directory) cleans up its unique `.tmp.*` staging file.
         assert!(matches!(
             store.write_atomic("subdir", b"fail"),
             Err(LocalStoreError::Io(_))
         ));
-        assert!(!dir.join(".tmp.subdir").exists());
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".tmp."),
+                "leaked staging file: {name:?}"
+            );
+        }
 
         // Error Display and Error::source coverage.
         let io_err = LocalStoreError::from(std::io::Error::other("disk"));
         assert!(io_err.source().is_some());
         assert!(!format!("{io_err}").is_empty());
 
+        let kernel_err = LocalStoreError::from(KernelError::TenantMismatch);
+        assert!(kernel_err.source().is_some());
+        assert!(!format!("{kernel_err}").is_empty());
+
         for err in [
-            LocalStoreError::from(KernelError::TenantMismatch),
             LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending),
             LocalStoreError::InvalidInput("bad"),
             LocalStoreError::CorruptedRecord("corrupt"),
