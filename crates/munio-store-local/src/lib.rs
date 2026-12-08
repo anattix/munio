@@ -31,6 +31,15 @@
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
 //!
+//! # Deployment Prerequisites
+//!
+//! Because Unix store initialization (`LocalFloorStore::open`, `DurableReceiptJournal::open`,
+//! `LocalStagingStore::open`) canonicalizes the store root and flushes every same-filesystem
+//! ancestor directory bottom-up to preserve crash-recovery durability across process restarts,
+//! the process must hold directory read/open permission on ancestor directories up to the store's
+//! filesystem mount point (or mount the store directory on a dedicated filesystem whose mount
+//! root the process can open).
+//!
 //! # CI Platform Verification Scope
 //!
 //! - `x86_64-unknown-linux-gnu`: executes the full runtime test suite (including `O_NOFOLLOW |
@@ -49,7 +58,10 @@ pub mod receipt_journal;
 pub mod staging;
 
 pub use error::LocalStoreError;
-pub use floor_store::{FloorJournalCompaction, FloorJournalRepair, LocalFloorStore};
+pub use floor_store::{
+    DEFAULT_MAX_PENDING_INTENTS_PER_TENANT, FloorJournalCompaction, FloorJournalRepair,
+    LocalFloorStore, PendingIntentWithdrawal,
+};
 pub use receipt_journal::{
     DEFAULT_MAX_SEALED_INDEX_BYTES, DurableReceiptJournal, ReceiptJournalRotation,
 };

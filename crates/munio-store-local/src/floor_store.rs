@@ -7,7 +7,7 @@
 //! write-ahead log (`commit.wal`) under an OS-backed exclusive directory lock so crashes between
 //! active-floor publication and `floors.journal` append recover idempotently on reopen.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -29,6 +29,13 @@ use crate::staging::{
     read_regular_file_bounded, read_regular_utf8_bounded, reclaim_orphan_temp_files,
     split_lf_lines, sync_dir, sync_file, write_next_generation_file,
 };
+
+/// Default maximum number of concurrent distinct pending advance sequences permitted per tenant
+/// in `pending.journal`.
+///
+/// Bounds single-tenant accumulation in the shared `pending.journal` so abandoned intents from
+/// one tenant cannot exhaust capacity for other tenants.
+pub const DEFAULT_MAX_PENDING_INTENTS_PER_TENANT: usize = 64;
 
 const FLOOR_RECORD_VERSION: &str = "v1";
 const PENDING_RECORD_VERSION: &str = "pending-v1";
@@ -292,6 +299,18 @@ pub struct FloorJournalCompaction {
     pub retained_entries: usize,
 }
 
+/// Summary of an explicit lock-guarded [`LocalFloorStore::withdraw_pending_intent`] operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingIntentWithdrawal {
+    /// Name of the immutable archived generation file (for example,
+    /// `pending.journal.gen.00000001`), or `None` when no matching pending intent existed.
+    pub archived_generation: Option<String>,
+    /// Number of matching pending intent entries removed from `pending.journal`.
+    pub removed_entries: usize,
+    /// Number of unresolved pending intent entries remaining in `pending.journal`.
+    pub remaining_entries: usize,
+}
+
 fn latest_journal_entry_for_tenant(
     journal: &[FloorCheckpoint],
     tenant_id: &TenantId,
@@ -452,6 +471,7 @@ struct PendingDurability {
 pub struct LocalFloorStore {
     root: PathBuf,
     max_bytes: u64,
+    max_pending_intents_per_tenant: usize,
     pending_durability: Mutex<PendingDurability>,
 }
 
@@ -460,16 +480,32 @@ impl Clone for LocalFloorStore {
         Self {
             root: self.root.clone(),
             max_bytes: self.max_bytes,
+            max_pending_intents_per_tenant: self.max_pending_intents_per_tenant,
             pending_durability: Mutex::new(PendingDurability::default()),
         }
     }
 }
 
 impl LocalFloorStore {
-    fn open_with_max_bytes(
+    /// Open or initialize a local floor store rooted at `root` with explicit file byte and
+    /// per-tenant pending-intent capacity bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::InvalidInput`] if either bound is zero, or
+    /// [`LocalStoreError::StoreKindMismatch`], [`LocalStoreError::TornJournalTail`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`], or
+    /// [`LocalStoreError::Io`].
+    pub fn open_with_limits(
         root: impl Into<PathBuf>,
         max_bytes: u64,
+        max_pending_intents_per_tenant: usize,
     ) -> Result<Self, LocalStoreError> {
+        if max_bytes == 0 || max_pending_intents_per_tenant == 0 {
+            return Err(LocalStoreError::InvalidInput(
+                "floor store capacity bounds must be non-zero",
+            ));
+        }
         let root = root.into();
         ensure_dir_durable(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
@@ -485,6 +521,7 @@ impl LocalFloorStore {
         let store = Self {
             root,
             max_bytes,
+            max_pending_intents_per_tenant,
             pending_durability: Mutex::new(PendingDurability::default()),
         };
         store.recover_wal_locked()?;
@@ -493,6 +530,14 @@ impl LocalFloorStore {
         verify_floors_and_journal_consistent(&active_floors, &journal)?;
         let _ = store.read_pending_unlocked()?;
         Ok(store)
+    }
+
+    #[cfg(test)]
+    fn open_with_max_bytes(
+        root: impl Into<PathBuf>,
+        max_bytes: u64,
+    ) -> Result<Self, LocalStoreError> {
+        Self::open_with_limits(root, max_bytes, DEFAULT_MAX_PENDING_INTENTS_PER_TENANT)
     }
 
     /// Open or initialize a local floor store rooted at `root`.
@@ -508,7 +553,11 @@ impl LocalFloorStore {
     /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`], or
     /// [`LocalStoreError::Io`].
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, LocalStoreError> {
-        Self::open_with_max_bytes(root, MAX_STAGED_FILE_BYTES)
+        Self::open_with_limits(
+            root,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+        )
     }
 
     /// Return the root directory of this floor store.
@@ -874,6 +923,7 @@ impl LocalFloorStore {
         let store = Self {
             root,
             max_bytes: MAX_STAGED_FILE_BYTES,
+            max_pending_intents_per_tenant: DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
             pending_durability: Mutex::new(PendingDurability::default()),
         };
         store.recover_wal_locked()?;
@@ -922,6 +972,7 @@ impl LocalFloorStore {
         let store = Self {
             root: root.clone(),
             max_bytes: MAX_STAGED_FILE_BYTES,
+            max_pending_intents_per_tenant: DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
             pending_durability: Mutex::new(PendingDurability::default()),
         };
         let journal = store.read_journal_unlocked()?;
@@ -987,13 +1038,17 @@ impl LocalFloorStore {
     /// Replays any in-flight WAL first, enforces tenant-wide monotonic sequence numbering
     /// (rejecting `pending.sequence <= current_floor.epoch` with
     /// [`KernelError::TrustFloorDowngrade`]), deduplicates identical pending intents idempotently
-    /// (re-establishing fresh-inode file and directory durability whenever prior durability is
-    /// unverified), and rejects conflicting intents for the same `(tenant_id, sequence)`.
+    /// (re-establishing file and directory durability whenever prior durability is unverified),
+    /// rejects conflicting intents for the same `(tenant_id, sequence)`, and enforces the
+    /// per-tenant outstanding-intent quota (`max_pending_intents_per_tenant`, defaulting to
+    /// [`DEFAULT_MAX_PENDING_INTENTS_PER_TENANT`]) so one tenant cannot exhaust shared
+    /// `pending.journal` capacity for other tenants.
     ///
     /// # Errors
     ///
     /// Returns [`LocalStoreError::Kernel`] on stale sequence (`sequence <= current_floor.epoch`),
-    /// [`LocalStoreError::InvalidInput`] on conflicting pending intent or capacity exhaustion,
+    /// [`LocalStoreError::CapacityExceeded`] when the tenant reaches its outstanding-intent quota,
+    /// [`LocalStoreError::InvalidInput`] on conflicting pending intent or journal byte exhaustion,
     /// [`LocalStoreError::TornJournalTail`], [`LocalStoreError::CorruptedRecord`],
     /// [`LocalStoreError::LockContended`], or [`LocalStoreError::Io`].
     pub fn record_pending_intent(
@@ -1012,7 +1067,11 @@ impl LocalFloorStore {
         }
         let existing = self.read_pending_unlocked()?;
         let mut exact_match = false;
+        let mut tenant_distinct_sequences = BTreeSet::new();
         for item in &existing {
+            if item.tenant_id == pending.tenant_id {
+                let _ = tenant_distinct_sequences.insert(item.sequence);
+            }
             if item == pending {
                 exact_match = true;
                 continue;
@@ -1027,11 +1086,92 @@ impl LocalFloorStore {
             self.ensure_pending_durable_locked(&existing)?;
             return Ok(());
         }
-        self.invalidate_pending_durability(true);
+        if tenant_distinct_sequences.len() >= self.max_pending_intents_per_tenant {
+            return Err(LocalStoreError::CapacityExceeded(
+                "tenant exceeded maximum outstanding pending advance intents",
+            ));
+        }
+        let needs_fresh_inode = self.lock_pending_durability().needs_fresh_inode;
         let line = encode_pending(pending);
-        append_line_and_sync_bounded(&self.pending_journal_path(), &line, self.max_bytes)?;
+        self.invalidate_pending_durability(true);
+        if needs_fresh_inode {
+            let mut combined =
+                read_regular_file_bounded(&self.pending_journal_path(), self.max_bytes)?
+                    .unwrap_or_default();
+            combined.extend_from_slice(line.as_bytes());
+            let _ = atomic_write_raw_unchecked(
+                &self.root,
+                PENDING_JOURNAL_FILE,
+                &combined,
+                self.max_bytes,
+            )?;
+        } else {
+            append_line_and_sync_bounded(&self.pending_journal_path(), &line, self.max_bytes)?;
+        }
         self.mark_pending_durable()?;
         Ok(())
+    }
+
+    /// Explicitly withdraw an abandoned unacknowledged pending advance intent for
+    /// `(tenant_id, sequence)` while archiving the pre-withdrawal `pending.journal` verbatim into
+    /// an immutable sibling generation file (`pending.journal.gen.<08u>`).
+    ///
+    /// Replays any in-flight `commit.wal` first so committed transitions are never undermined,
+    /// leaves active floor checkpoints and `floors.journal` untouched, and atomically replaces
+    /// `pending.journal` with the remaining unresolved intents on a fresh durable inode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::TornJournalTail`], [`LocalStoreError::CorruptedRecord`],
+    /// [`LocalStoreError::Kernel`], [`LocalStoreError::LockContended`],
+    /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
+    pub fn withdraw_pending_intent(
+        &mut self,
+        tenant_id: &TenantId,
+        sequence: u64,
+    ) -> Result<PendingIntentWithdrawal, LocalStoreError> {
+        let _lock = ExclusiveDirLock::acquire(&self.root)?;
+        self.recover_wal_locked()?;
+        let Some(existing_raw) =
+            read_regular_utf8_bounded(&self.pending_journal_path(), self.max_bytes)?
+        else {
+            return Ok(PendingIntentWithdrawal {
+                archived_generation: None,
+                removed_entries: 0,
+                remaining_entries: 0,
+            });
+        };
+        let existing = parse_pending_journal_lines(&existing_raw)?;
+        let mut remaining = Vec::with_capacity(existing.len());
+        let mut removed_entries = 0usize;
+        for item in existing {
+            if item.tenant_id == *tenant_id && item.sequence == sequence {
+                removed_entries += 1;
+            } else {
+                remaining.push(item);
+            }
+        }
+        if removed_entries == 0 {
+            return Ok(PendingIntentWithdrawal {
+                archived_generation: None,
+                removed_entries: 0,
+                remaining_entries: remaining.len(),
+            });
+        }
+        let archived_generation = Some(write_next_generation_file(
+            &self.root,
+            PENDING_JOURNAL_FILE,
+            existing_raw.as_bytes(),
+            self.max_bytes,
+        )?);
+        self.invalidate_pending_durability(true);
+        self.write_pending_compacted_locked(&remaining)?;
+        self.mark_pending_durable()?;
+        Ok(PendingIntentWithdrawal {
+            archived_generation,
+            removed_entries,
+            remaining_entries: remaining.len(),
+        })
     }
 
     /// Reconcile any interrupted `commit.wal` transition, verify durability of any non-empty
@@ -3000,6 +3140,203 @@ mod tests {
             LocalFloorStore::open(&dir),
             Err(LocalStoreError::CorruptedRecord(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_pending_append_recovery_survives_intervening_successful_append_and_preserves_raw_bytes()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let dir = temp_dir("pending-sticky-fresh-inode");
+        let tenant = sample_tenant("e8")?;
+        let (p0, _, _) = make_pending_and_ack(&tenant, 1, 0x10);
+        let (p_a, _, _) = make_pending_and_ack(&tenant, 2, 0x20);
+        let (p_b, _, _) = make_pending_and_ack(&tenant, 3, 0x30);
+        let (p_c, _, _) = make_pending_and_ack(&tenant, 4, 0x40);
+        let (p_d, _, _) = make_pending_and_ack(&tenant, 5, 0x50);
+        let (p_e, _, _) = make_pending_and_ack(&tenant, 6, 0x60);
+
+        let mut store = LocalFloorStore::open(&dir)?;
+        let pending_path = dir.join(PENDING_JOURNAL_FILE);
+        let seed_raw = format!("{}{}", encode_pending(&p0), encode_pending(&p0));
+        fs::write(&pending_path, seed_raw.as_bytes())?;
+
+        #[cfg(unix)]
+        let inode_before_a = {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&pending_path)?;
+            (m.dev(), m.ino())
+        };
+
+        // 1. Pending append A writes bytes to the existing inode and fails at `sync_file`.
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            store.record_pending_intent(&p_a),
+            Err(LocalStoreError::Io(_))
+        ));
+
+        // 2. Intervening successful append B MUST rewrite the validated raw prefix (including
+        //    redundant `p0` lines and `p_a`) plus `p_b` onto a fresh inode BEFORE acknowledging B.
+        fault_injection::reset_counts();
+        store.record_pending_intent(&p_b)?;
+        assert!(fault_injection::file_sync_successes() >= 1);
+        assert!(fault_injection::dir_sync_successes() >= 1);
+        let expected_after_b =
+            format!("{seed_raw}{}{}", encode_pending(&p_a), encode_pending(&p_b));
+        assert_eq!(fs::read(&pending_path)?, expected_after_b.as_bytes());
+        #[cfg(unix)]
+        let inode_after_b = {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&pending_path)?;
+            let id = (m.dev(), m.ino());
+            assert_ne!(id, inode_before_a);
+            id
+        };
+
+        // Retrying A now observes the already-recovered fresh durable inode.
+        store.record_pending_intent(&p_a)?;
+        assert_eq!(fs::read(&pending_path)?, expected_after_b.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&pending_path)?;
+            assert_eq!((m.dev(), m.ino()), inode_after_b);
+        }
+
+        // 3. Subsequent normal append C after recovery appends in place on the healthy fresh inode.
+        store.record_pending_intent(&p_c)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&pending_path)?;
+            assert_eq!((m.dev(), m.ino()), inode_after_b);
+        }
+
+        // 4. Failed D followed by failed E keeps the fresh-inode requirement sticky so retrying D
+        //    replaces the inode.
+        fault_injection::fail_next_file_syncs(2);
+        assert!(matches!(
+            store.record_pending_intent(&p_d),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(matches!(
+            store.record_pending_intent(&p_e),
+            Err(LocalStoreError::Io(_))
+        ));
+        store.record_pending_intent(&p_d)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&pending_path)?;
+            assert_ne!((m.dev(), m.ino()), inode_after_b);
+        }
+        let recovered = store.recover_pending()?;
+        assert!(recovered.contains(&p_d));
+        assert!(!recovered.contains(&p_e));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_intent_per_tenant_quota_isolates_tenants_and_withdraw_archives_evidence()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("pending-quota-withdraw");
+        // Zero capacity bounds fail closed.
+        assert!(matches!(
+            LocalFloorStore::open_with_limits(&dir, 0, 2),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::open_with_limits(&dir, MAX_STAGED_FILE_BYTES, 0),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+
+        let mut store = LocalFloorStore::open_with_limits(&dir, MAX_STAGED_FILE_BYTES, 2)?;
+        let tenant_a = sample_tenant("a1")?;
+        let tenant_b = sample_tenant("b1")?;
+
+        // Withdrawing when `pending.journal` does not yet exist is a clean no-op.
+        assert_eq!(
+            store.withdraw_pending_intent(&tenant_a, 1)?,
+            PendingIntentWithdrawal {
+                archived_generation: None,
+                removed_entries: 0,
+                remaining_entries: 0,
+            }
+        );
+
+        let (a1, a1_ack, a1_cp) = make_pending_and_ack(&tenant_a, 1, 0xA1);
+        let (a2, _, _) = make_pending_and_ack(&tenant_a, 2, 0xA2);
+        let (a3, _, _) = make_pending_and_ack(&tenant_a, 3, 0xA3);
+        let (b1, _, _) = make_pending_and_ack(&tenant_b, 1, 0xB1);
+
+        // Seed a redundant duplicate line for `a1` so we verify both distinct-sequence counting
+        // and verbatim archive preservation on withdrawal.
+        store.record_pending_intent(&a1)?;
+        let pending_path = dir.join(PENDING_JOURNAL_FILE);
+        let dup_raw = format!("{}{}", encode_pending(&a1), encode_pending(&a1));
+        fs::write(&pending_path, dup_raw.as_bytes())?;
+
+        // Tenant A fills its 2-intent quota (`a1`, `a2`); exact retry still succeeds, 3rd distinct
+        // sequence fails closed with `CapacityExceeded`, while Tenant B remains completely
+        // unaffected.
+        store.record_pending_intent(&a2)?;
+        store.record_pending_intent(&a1)?;
+        assert!(matches!(
+            store.record_pending_intent(&a3),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        store.record_pending_intent(&b1)?;
+
+        // Withdrawing a non-matching `(tenant_a, 99)` or `(tenant_b, 2)` leaves state untouched
+        // and creates no archive.
+        assert_eq!(
+            store.withdraw_pending_intent(&tenant_a, 99)?,
+            PendingIntentWithdrawal {
+                archived_generation: None,
+                removed_entries: 0,
+                remaining_entries: 4,
+            }
+        );
+        assert_eq!(
+            store.withdraw_pending_intent(&tenant_b, 2)?,
+            PendingIntentWithdrawal {
+                archived_generation: None,
+                removed_entries: 0,
+                remaining_entries: 4,
+            }
+        );
+
+        let pre_withdraw_raw = fs::read(&pending_path)?;
+        // Withdraw abandoned `(tenant_a, 1)` (removing both redundant lines while preserving
+        // `(tenant_a, 2)` and `(tenant_b, 1)`).
+        let withdrawal = store.withdraw_pending_intent(&tenant_a, 1)?;
+        assert_eq!(
+            withdrawal,
+            PendingIntentWithdrawal {
+                archived_generation: Some(String::from("pending.journal.gen.00000001")),
+                removed_entries: 2,
+                remaining_entries: 2,
+            }
+        );
+        assert_eq!(
+            fs::read(dir.join("pending.journal.gen.00000001"))?,
+            pre_withdraw_raw
+        );
+        let remaining = store.recover_pending()?;
+        assert_eq!(remaining, vec![a2.clone(), b1.clone()]);
+
+        // Withdrawn intent cannot be committed without re-recording it, and freeing the slot
+        // allows tenant A to record `a3`.
+        assert!(matches!(
+            store.commit_anchored_advance(&a1, &a1_ack, a1_cp, None),
+            Err(LocalStoreError::PendingIntentRequired)
+        ));
+        store.record_pending_intent(&a3)?;
+        assert!(store.recover_pending()?.contains(&a3));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

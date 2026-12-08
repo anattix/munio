@@ -1013,11 +1013,24 @@ impl DurableReceiptStore for DurableReceiptJournal {
             return Ok(false);
         }
 
+        let needs_fresh_inode = state.active_needs_fresh_inode;
         state.invalidate_active_durability();
         let line = encode_receipt(&receipt);
         let _ = preflight_append_target(&path, line.len() as u64, self.max_bytes)?;
         state.active_needs_fresh_inode = true;
-        append_line_and_sync_bounded(&path, &line, self.max_bytes)?;
+        if needs_fresh_inode {
+            let mut combined =
+                read_regular_file_bounded(&path, self.max_bytes)?.unwrap_or_default();
+            combined.extend_from_slice(line.as_bytes());
+            let _ = atomic_write_raw_unchecked(
+                &self.root,
+                RECEIPTS_JOURNAL_FILE,
+                &combined,
+                self.max_bytes,
+            )?;
+        } else {
+            append_line_and_sync_bounded(&path, &line, self.max_bytes)?;
+        }
         state.active_needs_fresh_inode = false;
 
         let meta = fs::symlink_metadata(&path)?;
@@ -2911,6 +2924,104 @@ mod tests {
             DurableReceiptJournal::open(&dir),
             Err(LocalStoreError::StoreKindMismatch { .. })
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_append_recovery_survives_intervening_successful_append_and_preserves_raw_bytes()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let dir = temp_dir("receipt-sticky-fresh-inode");
+        let t = tenant("e8")?;
+        let r0 = sample_receipt_for(&t, "rcpt-seed", 1, 0x10);
+        let r_a = sample_receipt_for(&t, "rcpt-a", 2, 0x20);
+        let r_b = sample_receipt_for(&t, "rcpt-b", 3, 0x30);
+        let r_c = sample_receipt_for(&t, "rcpt-c", 4, 0x40);
+        let r_d = sample_receipt_for(&t, "rcpt-d", 5, 0x50);
+        let r_e = sample_receipt_for(&t, "rcpt-e", 6, 0x60);
+
+        // Seed the active journal with a redundant duplicate line so we prove recovery preserves
+        // raw evidence bytes verbatim across intervening appends.
+        let mut journal = DurableReceiptJournal::open(&dir)?;
+        let active_path = dir.join(RECEIPTS_JOURNAL_FILE);
+        let seed_raw = format!("{}{}", encode_receipt(&r0), encode_receipt(&r0));
+        fs::write(&active_path, seed_raw.as_bytes())?;
+
+        #[cfg(unix)]
+        let inode_before_a = {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&active_path)?;
+            (m.dev(), m.ino())
+        };
+
+        // 1. Append A writes bytes to the existing inode, then fails at `sync_file`.
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            journal.append_idempotent(r_a.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+
+        // 2. Intervening successful append B MUST rewrite the validated raw prefix (including
+        //    redundant `r0` lines and `r_a`) plus `r_b` onto a fresh inode BEFORE acknowledging B.
+        fault_injection::reset_counts();
+        assert!(journal.append_idempotent(r_b.clone())?);
+        assert!(fault_injection::file_sync_successes() >= 1);
+        assert!(fault_injection::dir_sync_successes() >= 1);
+        let expected_after_b =
+            format!("{seed_raw}{}{}", encode_receipt(&r_a), encode_receipt(&r_b));
+        assert_eq!(fs::read(&active_path)?, expected_after_b.as_bytes());
+        #[cfg(unix)]
+        let inode_after_b = {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&active_path)?;
+            let id = (m.dev(), m.ino());
+            assert_ne!(id, inode_before_a);
+            id
+        };
+
+        // Retrying A now observes the already-recovered fresh durable inode without needing a
+        // redundant rewrite.
+        assert!(!journal.append_idempotent(r_a.clone())?);
+        assert_eq!(fs::read(&active_path)?, expected_after_b.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&active_path)?;
+            assert_eq!((m.dev(), m.ino()), inode_after_b);
+        }
+
+        // 3. Subsequent normal append C after recovery appends in place on the healthy fresh inode
+        //    rather than unnecessarily replacing the inode again.
+        assert!(journal.append_idempotent(r_c.clone())?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&active_path)?;
+            assert_eq!((m.dev(), m.ino()), inode_after_b);
+        }
+
+        // 4. Failed D followed by a second failed E keeps the fresh-inode requirement sticky so
+        //    retrying D still replaces the inode.
+        fault_injection::fail_next_file_syncs(2);
+        assert!(matches!(
+            journal.append_idempotent(r_d.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(matches!(
+            journal.append_idempotent(r_e.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(!journal.append_idempotent(r_d.clone())?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&active_path)?;
+            assert_ne!((m.dev(), m.ino()), inode_after_b);
+        }
+        assert!(journal.contains(&t, "rcpt-d")?);
+        assert!(!journal.contains(&t, "rcpt-e")?);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
