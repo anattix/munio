@@ -4,7 +4,9 @@ members = [
     "crates/munio-cli",
     "crates/munio-contracts",
     "crates/munio-crypto",
+    "crates/munio-evidence",
     "crates/munio-kernel",
+    "crates/munio-support-profiles",
     "xtask",
 ]
 resolver = "3"
@@ -48,6 +50,7 @@ expect_used = "deny"
 panic = "deny"
 todo = "deny"
 unimplemented = "deny"
+unreachable = "deny"
 dbg_macro = "deny"
 exit = "deny"
 await_holding_lock = "deny"

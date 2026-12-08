@@ -9,3 +9,21 @@ Third-Party Dependency Notices
 Resolved third-party Cargo crates in this bootstrap commit: none (0).
 This section is deterministically regenerated and verified against Cargo.lock
 and governance/legal-register.toml as dependencies are admitted.
+
+Third-Party Schema and Test-Fixture Notices
+-------------------------------------------
+Open Cybersecurity Schema Framework (OCSF) Schema v1.10.0
+Source: https://github.com/ocsf/ocsf-schema (tag v1.10.0, commit 9695d9beb6565e2a1df49ded27d9bcbe55a38a43)
+Files: crates/munio-evidence/tests/fixtures/ocsf-1.10.0-schema.json
+License: Apache-2.0
+
+Upstream NOTICE:
+  Open Cybersecurity Schema Framework
+
+  Copyright © OCSF a Series of LF Projects, LLC
+  For web site terms of use, trademark policy and other project policies please see https://lfprojects.org.
+
+  This project includes the ICD Schema developed by Symantec, a division of Broadcom.
+
+  Licensed under the Apache 2 license.
+  Refer to the Apache 2 license in the file LICENSE.

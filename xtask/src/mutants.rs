@@ -534,9 +534,15 @@ pub(crate) fn parse_and_verify_worker_plan(
         return Err("mutation-plan-digest-mismatch".to_owned());
     }
 
-    if mode == MutationMode::Skip {
-        return Err("skip-plan-cannot-run-worker".to_owned());
+    enum ExecutableMutationMode {
+        Full,
+        Scoped,
     }
+    let exec_mode = match mode {
+        MutationMode::Full => ExecutableMutationMode::Full,
+        MutationMode::Scoped => ExecutableMutationMode::Scoped,
+        MutationMode::Skip => return Err("skip-plan-cannot-run-worker".to_owned()),
+    };
 
     let shard_count =
         u32::try_from(shards.len()).map_err(|_| "invalid-mutation-plan-shards".to_owned())?;
@@ -549,13 +555,13 @@ pub(crate) fn parse_and_verify_worker_plan(
         return Err("unscheduled-mutation-shard".to_owned());
     }
 
-    match mode {
-        MutationMode::Full => {
+    match exec_mode {
+        ExecutableMutationMode::Full => {
             if targets != declared_targets {
                 return Err("mutation-plan-targets-mismatch".to_owned());
             }
         }
-        MutationMode::Scoped => {
+        ExecutableMutationMode::Scoped => {
             let expected_scoped: Vec<&String> = declared_targets
                 .iter()
                 .filter(|target| {
@@ -573,7 +579,6 @@ pub(crate) fn parse_and_verify_worker_plan(
                 return Err("mutation-plan-targets-mismatch".to_owned());
             }
         }
-        MutationMode::Skip => unreachable!("Skip mode rejected before target verification"),
     }
 
     match git_is_working_tree_clean(git) {

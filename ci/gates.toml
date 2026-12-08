@@ -89,11 +89,16 @@ paths = [
     "crates/munio-crypto/src/sha256.rs",
     "crates/munio-crypto/src/sha512.rs",
     "crates/munio-crypto/src/sha3.rs",
+    "crates/munio-evidence/src/base64.rs",
+    "crates/munio-evidence/src/ocsf.rs",
+    "crates/munio-evidence/src/verifier.rs",
     "crates/munio-kernel/src/authz_gate.rs",
     "crates/munio-kernel/src/planner.rs",
     "crates/munio-kernel/src/protection.rs",
     "crates/munio-kernel/src/quorum.rs",
     "crates/munio-kernel/src/trust.rs",
+    "crates/munio-support-profiles/src/register.rs",
+    "crates/munio-support-profiles/src/resolver.rs",
 ]
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0
@@ -125,6 +130,17 @@ provisioning_network = "declared-mirror"
 required_at = ["every-change", "release"]
 expected_exit = 0
 allowed_crates = []
+
+[gates.rustdoc]
+commands = [
+    ["cargo", "doc", "--workspace", "--no-deps", "--locked"],
+    ["cargo", "doc", "--workspace", "--no-deps", "--all-features", "--locked"],
+]
+rustdocflags = "-D warnings"
+network = "none"
+provisioning_network = "declared-mirror"
+required_at = ["every-change", "release"]
+expected_exit = 0
 
 [gates.kani_proofs]
 command = ["cargo", "xtask", "verify-kani"]
@@ -158,6 +174,12 @@ harnesses = [
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_confined",
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_full_length_bounds",
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_segment_reserved_names",
+    "munio_evidence::base64::kani_proofs::kani_base64_decode_no_panic_and_canonical",
+    "munio_evidence::base64::kani_proofs::kani_base64_encode_decode_roundtrip",
+    "munio_evidence::verifier::kani_proofs::kani_days_from_unix_epoch_matches_gregorian_reference",
+    "munio_evidence::verifier::kani_proofs::kani_rfc3339_arbitrary_ascii_no_panic",
+    "munio_evidence::verifier::kani_proofs::kani_rfc3339_calendar_validity_and_bounds",
+    "munio_evidence::verifier::kani_proofs::kani_rfc3339_fractional_seconds_and_truncation",
     "munio_kernel::authz_gate::kani_proofs::kani_authz_cross_tenant_deny",
     "munio_kernel::authz_gate::kani_proofs::kani_authz_truth_table",
     "munio_kernel::protection::kani_proofs::kani_protected_class_requires_sealed",

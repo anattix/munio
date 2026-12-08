@@ -691,3 +691,1110 @@ fn fifo_input_is_rejected_without_blocking() -> Result<(), Box<dyn std::error::E
     );
     Ok(())
 }
+
+#[test]
+fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
+    let dig1 = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dig2 = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    let v02_compliance = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-cli-1","tenant_id":"tenant-1","authority":{{"source":"self","executed_via":"self-local","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}},"subject":{{"kind":"asset","id":"asset-1"}},"profile":"compliance-assessment","observation":{{"method":"local","collected_at":"2026-12-01T00:00:00Z"}},"policy_revision_digest":"{dig2}","check":{{"check_id":"c1","pack_id":"p1","pack_version":"1.0"}},"mappings":[],"result":{{"status":"pass","status_id":1}}}}"#
+    );
+    // Default `self evidence verify` without `--schema-only` MUST fail closed with PolicyRefused
+    // and empty stdout so callers never confuse structural validation with authentication.
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "-"],
+        v02_compliance.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused, "stderr: {err}");
+    assert!(out.is_empty(), "expected empty stdout, got: {out}");
+    assert!(
+        err.contains("signature_verification_unavailable"),
+        "stderr: {err}"
+    );
+    assert!(err.contains("--schema-only"), "stderr: {err}");
+
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "-"],
+        v02_compliance.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused, "stderr: {err}");
+    assert!(out.is_empty(), "expected empty stdout, got: {out}");
+    assert!(
+        err.contains("signature_verification_unavailable"),
+        "stderr: {err}"
+    );
+
+    // Passing `--schema-only` after `--` treats it as a filename operand, not the opt-in flag.
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--", "--schema-only"],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused, "stderr: {err}");
+    assert!(out.is_empty(), "expected empty stdout, got: {out}");
+
+    // Explicit `--schema-only` enables unauthenticated structural validation + optional OCSF projection.
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
+        v02_compliance.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"status\":\"schema_valid_unauthenticated\""));
+    assert!(out.contains("\"authenticated\":false"));
+    assert!(out.contains("\"signature_verification\":\"unverified_schema_only\""));
+    assert!(out.contains("\"branch\":\"0.2\""));
+    assert!(out.contains("\"profile\":\"compliance-assessment\""));
+    assert!(out.contains("\"ocsf_version\":\"1.10.0\""));
+    assert!(out.contains("\"class_uid\":2003"));
+    assert!(out.contains("\"unmapped_preserved_fields\":["));
+    assert!(out.contains("\"munio_verification_state\":\"unverified_schema_only\""));
+
+    // Non-device inventory emits consistent null ocsf_class_uid both top-level and under --ocsf.
+    let v02_inv_service = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-cli-svc","tenant_id":"tenant-1","authority":{{"source":"self","executed_via":"self-local","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}},"subject":{{"kind":"service","id":"svc-1"}},"profile":"inventory-observation","observation":{{"method":"local","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{dig2}","result":{{"status":"collected"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
+        v02_inv_service.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"ocsf_class_uid\":null"));
+    assert!(out.contains("\"class_uid\":null"));
+    assert!(out.contains("\"native_only_reason\""));
+
+    let v02_exec = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-cli-2","tenant_id":"tenant-1","authority":{{"source":"self","executed_via":"self-local","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}},"subject":{{"kind":"asset","id":"asset-1"}},"profile":"execution-receipt","observation":{{"method":"local","collected_at":"2026-12-01T00:00:00Z"}},"plan_digest":"{dig2}","step_id":"s-1","recovery_class":"tested_reversal","outcome":"succeeded","result":{{"status":"succeeded"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "evidence",
+            "verify",
+            "--schema-only",
+            "--ocsf",
+            "--",
+            "-",
+        ],
+        v02_exec.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"ocsf_class_uid\":null"));
+    assert!(out.contains("\"native_only_reason\""));
+
+    let legacy_01 = format!(
+        r#"{{"tenant_id":"t1","asset":{{"asset_id":"a1","aliases":[]}},"policy_revision_digest":"{dig2}","check":{{"check_id":"c1","pack_id":"pk","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "-"],
+        legacy_01.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"branch\":\"0.1\""));
+    assert!(out.contains("\"raw_sha256\":\""));
+
+    let unsupported = r#"{"schema_version":"0.3","record_id":"r"}"#;
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "-"],
+        unsupported.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::ValidationError);
+    assert!(err.contains("unsupported_version"), "stderr: {err}");
+
+    // Evidence input diagnostics accurately label evidence files/stdin (never "plan").
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "evidence",
+            "verify",
+            "--schema-only",
+            "/nonexistent/munio-ev.json",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound);
+    assert!(err.contains("evidence file not found"), "stderr: {err}");
+    assert!(!err.contains("plan file"), "stderr: {err}");
+
+    let tmp_dir = std::env::var_os("MUNIO_TEST_TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir_arg = tmp_dir.to_string_lossy().into_owned();
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", &dir_arg],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::ValidationError);
+    assert!(err.contains("evidence input"), "stderr: {err}");
+    assert!(err.contains("regular file"), "stderr: {err}");
+    assert!(!err.contains("plan input"), "stderr: {err}");
+
+    let oversize_len = usize::try_from(MAX_PLAN_INPUT_BYTES + 1).unwrap_or(16 * 1024 * 1024 + 1);
+    let oversize = vec![b' '; oversize_len];
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "-"],
+        &oversize,
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::ValidationError);
+    assert!(
+        err.contains("evidence input from stdin exceeds maximum size"),
+        "stderr: {err}"
+    );
+    assert!(!err.contains("plan input"), "stderr: {err}");
+
+    let (code, _out, _err) = invoke(&["self", "evidence"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    let (code, _out, _err) = invoke(&["self", "evidence", "bogus"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    let (code, _out, _err) = invoke(&["self", "evidence", "verify"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "evidence",
+            "verify",
+            "--schema-only",
+            "--schema-only",
+            "-",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::UsageError);
+    assert!(err.contains("duplicate --schema-only"), "stderr: {err}");
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "--ocsf", "--ocsf", "-"],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::UsageError);
+    assert!(err.contains("duplicate --ocsf"), "stderr: {err}");
+    let (code, _out, _err) = invoke(&["self", "evidence", "verify", "--bogus", "-"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    let (code, _out, _err) = invoke(&["self", "evidence", "verify", "-", "extra"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+
+    // Depth-boundary evidence record at exact MCJ1_MAX_DEPTH succeeds with `--schema-only --ocsf` via headroom truncation.
+    let mut deep_json = String::from("\"leaf\"");
+    for _ in 0..62 {
+        deep_json = format!("{{\"k\":{deep_json}}}");
+    }
+    let deep_evidence = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-deep-cli","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}},"subject":{{"kind":"device","id":"dev-deep","extra":{deep_json}}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","result":{{"status":"collected"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
+        deep_evidence.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(
+        out.contains("\"truncated_unmapped_fields\":[\"subject\"]"),
+        "stdout: {out}"
+    );
+    assert!(
+        out.contains("\"projected_and_preserved_fields\":[\"observation\",\"subject\"]"),
+        "stdout: {out}"
+    );
+    assert!(out.contains("\"_munio_truncated\":true"), "stdout: {out}");
+}
+
+#[test]
+fn self_capability_resolve_handles_profiles_targets_and_errors() {
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"outcome\":\"supported\""));
+
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "TEN-001",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "pkg",
+            "--arch",
+            "x86_64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"outcome\":\"partial\""));
+    assert!(out.contains("\"limit_id\":\"LIM-L-P-TENANT\""));
+    assert!(
+        out.contains("\"profile\":\"SP-LNX-PKG-X64\""),
+        "stdout: {out}"
+    );
+
+    // `--flag=value` syntax works identically across all flags.
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability=MOD-011",
+            "--mode=self",
+            "--profile=SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"outcome\":\"supported\""));
+    assert!(out.contains("\"profile\":\"SP-LNX-PKG-X64\""));
+
+    // Unknown --profile now fails through typed TargetError::UnknownProfile on stderr (empty stdout).
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-IOS-ARM64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound);
+    assert!(
+        out.is_empty(),
+        "expected empty stdout on TargetError, got: {out}"
+    );
+    assert!(err.contains("unknown-profile"), "stderr: {err}");
+
+    // Unknown --capability also returns NotFound (matching ADR-0008 lookup semantics).
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "NOPE-999",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound);
+    assert!(out.is_empty());
+    assert!(err.contains("unknown-capability"), "stderr: {err}");
+
+    // Unsupported target descriptors (family/release/edition/arch) return PolicyRefused.
+    for (desc_args, expected_err) in [
+        (
+            [
+                "--os-family",
+                "ios",
+                "--release",
+                "ios-18",
+                "--edition",
+                "mobile",
+                "--arch",
+                "aarch64",
+            ],
+            "unknown-os-family",
+        ),
+        (
+            [
+                "--os-family",
+                "linux",
+                "--release",
+                "sles-15",
+                "--edition",
+                "pkg",
+                "--arch",
+                "x86_64",
+            ],
+            "unknown-os-release",
+        ),
+        (
+            [
+                "--os-family",
+                "linux",
+                "--release",
+                "ubuntu-24.04",
+                "--edition",
+                "appliance",
+                "--arch",
+                "x86_64",
+            ],
+            "unknown-edition",
+        ),
+        (
+            [
+                "--os-family",
+                "pre-uefi",
+                "--release",
+                "uefi-secure-boot",
+                "--edition",
+                "bare-metal",
+                "--arch",
+                "aarch64",
+            ],
+            "unknown-architecture",
+        ),
+        (
+            [
+                "--os-family",
+                "windows",
+                "--release",
+                "windows-11",
+                "--edition",
+                "client",
+                "--arch",
+                "i686",
+            ],
+            "unknown-architecture",
+        ),
+        (
+            [
+                "--os-family",
+                "windows",
+                "--release",
+                "windows-10-32bit",
+                "--edition",
+                "client",
+                "--arch",
+                "x86_64",
+            ],
+            "unknown-architecture",
+        ),
+        (
+            [
+                "--os-family",
+                "windows",
+                "--release",
+                "windows-10-32bit",
+                "--edition",
+                "client",
+                "--arch",
+                "aarch64",
+            ],
+            "unknown-architecture",
+        ),
+    ] {
+        let mut full = vec![
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "server",
+        ];
+        full.extend_from_slice(&desc_args);
+        let (c, o, e) = invoke(&full, b"", &[]);
+        assert_eq!(c, MunioExitCode::PolicyRefused, "stderr: {e}");
+        assert!(o.is_empty());
+        assert!(e.contains(expected_err), "stderr: {e}");
+    }
+
+    // Valid Windows client release/arch pairings resolve to their exact support profiles.
+    for (release, arch, expected_profile) in [
+        ("windows-11", "x86_64", "SP-WIN-CL-X64"),
+        ("windows-11", "aarch64", "SP-WIN-CL-ARM64"),
+        ("windows-10-32bit", "i686", "SP-WIN-AGENT-I686"),
+    ] {
+        let (c, o, e) = invoke(
+            &[
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "MOD-011",
+                "--mode",
+                "server",
+                "--os-family",
+                "windows",
+                "--release",
+                release,
+                "--edition",
+                "client",
+                "--arch",
+                arch,
+            ],
+            b"",
+            &[],
+        );
+        assert_eq!(c, MunioExitCode::Ok, "stderr: {e}");
+        assert!(
+            o.contains(&format!("\"profile\":\"{expected_profile}\"")),
+            "stdout: {o}"
+        );
+    }
+
+    // Trailing unknown flag reports `unexpected option`, not `missing value`.
+    let (code, _out, err) = invoke(&["self", "capability", "resolve", "--bogus"], b"", &[]);
+    assert_eq!(code, MunioExitCode::UsageError);
+    assert!(err.contains("unexpected option"), "stderr: {err}");
+
+    // Missing value followed by another `--flag` reports `missing value`, never misparsing the next flag.
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "--mode",
+            "server",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::UsageError);
+    assert!(
+        err.contains("missing value for `--capability`"),
+        "stderr: {err}"
+    );
+
+    // Omitting --mdm-state for INT-007 in self mode on SP-MAC-ARM64 fails closed.
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused);
+    assert!(err.contains("mdm-prerequisite-unknown"), "stderr: {err}");
+
+    // Explicitly supplying --mdm-state available succeeds.
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state",
+            "available",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains("\"outcome\":\"partial\""));
+
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state",
+            "push-certificate-expired",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused);
+    assert!(
+        err.contains("mdm-push-certificate-expired"),
+        "stderr: {err}"
+    );
+
+    // Unknown OS family emits unknown-os-family distinct from unknown-os-release.
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "freebsd",
+            "--release",
+            "freebsd-14",
+            "--edition",
+            "base",
+            "--arch",
+            "x86_64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused);
+    assert!(err.contains("unknown-os-family"), "stderr: {err}");
+
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "NOPE-999",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound);
+    assert!(err.contains("unknown-capability"), "stderr: {err}");
+
+    for bad_args in [
+        &["self", "capability"][..],
+        &["self", "capability", "bogus"][..],
+        &["self", "capability", "resolve", "--capability"][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "bad",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--mdm-state",
+            "bad",
+        ][..],
+        &["self", "capability", "resolve", "--unknown", "x"][..],
+        // Duplicate singleton flags rejected.
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--capability",
+            "TEN-001",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--mode",
+            "server",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+            "--profile",
+            "SP-MAC-ARM64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--os-family",
+            "macos",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "pkg",
+            "--arch",
+            "x86_64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+            "--release",
+            "debian-12",
+            "--edition",
+            "pkg",
+            "--arch",
+            "x86_64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "pkg",
+            "--edition",
+            "image",
+            "--arch",
+            "x86_64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "pkg",
+            "--arch",
+            "x86_64",
+            "--arch",
+            "aarch64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state",
+            "unknown",
+            "--mdm-state",
+            "available",
+        ][..],
+        // Mixing --profile with any target descriptor flag rejected.
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+            "--os-family",
+            "linux",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+            "--arch",
+            "x86_64",
+        ][..],
+        // Partial target descriptor flags rejected.
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family",
+            "linux",
+            "--release",
+            "ubuntu-24.04",
+        ][..],
+        // --mdm-state is only valid with --mode self (rejected in server and remote modes).
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "server",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state",
+            "available",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "remote",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state",
+            "unavailable",
+        ][..],
+        // Empty inline or separate option values must fail with UsageError (exit 2), never reach resolver.
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability=",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode=",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile=",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family=",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "server",
+            "--arch",
+            "x86_64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state=",
+        ][..],
+    ] {
+        let (c, out, err) = invoke(bad_args, b"", &[]);
+        assert_eq!(
+            c,
+            MunioExitCode::UsageError,
+            "args: {bad_args:?} err: {err}"
+        );
+        assert!(
+            out.is_empty(),
+            "expected empty stdout for args: {bad_args:?}"
+        );
+    }
+
+    // Usage output documents both `--schema-only` and `--mdm-state`.
+    let (help_code, help_out, _help_err) = invoke(&["--help"], b"", &[]);
+    assert_eq!(help_code, MunioExitCode::Ok);
+    assert!(help_out.contains("--schema-only"), "help: {help_out}");
+    assert!(help_out.contains("--mdm-state"), "help: {help_out}");
+}
+
+#[test]
+fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
+    let dig_a = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dig_b = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    // 1. Valid input right below the 1 MiB cumulative string-byte limit whose OCSF projection
+    //    (base CLI wrapper + OCSF event + unmapped copy) would exceed 1 MiB without budgeting.
+    let big_str = "x".repeat(1_047_800);
+    let near_str_limit = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-big-str","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{dig_a}"}},"subject":{{"kind":"device","id":"dev-01","blob":"{big_str}"}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{dig_b}","result":{{"status":"collected"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
+        near_str_limit.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    let parsed_str = munio_contracts::mcj1::parse(out.trim());
+    assert!(parsed_str.is_ok(), "output must be valid MCJ-1: {err}");
+    assert!(
+        out.contains(r#""truncated_unmapped_fields":["subject"]"#),
+        "expected subject truncation in manifest: {out}"
+    );
+    assert!(
+        out.contains(r#""munio_verification_state":"unverified_schema_only""#),
+        "expected verification state preserved: {out}"
+    );
+
+    // 2. Valid input right below the 65,536-node MCJ-1 limit whose unmapped copy + OCSF wrapper
+    //    would exceed 65,536 nodes without budgeting.
+    let mut nums = String::with_capacity(65_490 * 2);
+    for i in 0..65_490usize {
+        if i > 0 {
+            nums.push(',');
+        }
+        nums.push('1');
+    }
+    let near_node_limit = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-big-nodes","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{dig_a}"}},"subject":{{"kind":"device","id":"dev-02","items":[{nums}]}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{dig_b}","result":{{"status":"collected"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
+        near_node_limit.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    let parsed_nodes = munio_contracts::mcj1::parse(out.trim());
+    assert!(parsed_nodes.is_ok(), "output must be valid MCJ-1: {err}");
+    assert!(
+        out.contains(r#""truncated_unmapped_fields":["subject"]"#),
+        "expected subject truncation in manifest: {out}"
+    );
+
+    // 3. Valid vulnerability record whose standard `vulnerabilities` array itself expands past
+    //    65,536 nodes (each alias becomes 3 nodes in OCSF!) -> degrades cleanly to native_only.
+    let mut aliases = String::with_capacity(23_000 * 16);
+    for i in 0..23_000usize {
+        if i > 0 {
+            aliases.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(aliases, r#""CVE-2026-{i:05}""#);
+    }
+    let huge_vulns = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-big-vuln","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{dig_a}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"vulnerability-finding","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"vulnerability_aliases":[{aliases}],"advisory_source":{{"format":"csaf","document_id":"CSAF-1","revision":"1"}},"result":{{"status":"affected"}}}}"#
+    );
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
+        huge_vulns.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    let parsed_vuln = munio_contracts::mcj1::parse(out.trim());
+    assert!(parsed_vuln.is_ok(), "output must be valid MCJ-1: {err}");
+    assert!(
+        out.contains(r#""event":null"#),
+        "expected native_only fallback when event exceeds node budget: {out}"
+    );
+    assert!(
+        out.contains(r#""native_only_reason":"OCSF projection exceeded MCJ-1 response budget; native evidence remains authoritative""#),
+        "expected explicit budget degradation reason: {out}"
+    );
+
+    // 4. Legacy 0.1 record carrying unknown top-level keys whose total string bytes hit the
+    //    exact MCJ-1 1 MiB ceiling: both plain `verify` and `verify --ocsf` compact
+    //    `unmapped_legacy_fields` with explicit omission metadata and emit bounded MCJ-1 JSON.
+    let base_legacy_prefix = concat!(
+        r#"{"tenant_id":"a","asset":{"asset_id":"a","aliases":[]},"#,
+        r#""policy_revision_digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","#,
+        r#""check":{"check_id":"a","pack_id":"a","pack_version":"1"},"#,
+        r#""mappings":[],"observation":{"method":"a","collected_at":"2026-12-01T00:00:00Z","value":"a"},"#,
+        r#""result":{"ocsf_class_uid":2003,"status_id":1},"#,
+        r#""signature":{"signer":"a","algorithm":"a","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222"},"#,
+        r#""x_a":1,""#
+    );
+    let base_legacy_parsed = munio_contracts::mcj1::parse(&format!("{base_legacy_prefix}\":1}}"));
+    assert!(
+        base_legacy_parsed.is_ok(),
+        "base legacy template must parse"
+    );
+    let base_legacy_bytes = base_legacy_parsed
+        .map(|v| munio_evidence::ocsf::measure_json_budget(&v).string_bytes)
+        .unwrap_or(0);
+
+    // Exact MCJ1_MAX_STRING_BYTES (1_048_576 bytes): `x_a` fits, huge second key is omitted.
+    let huge_key_len = munio_contracts::mcj1::MCJ1_MAX_STRING_BYTES - base_legacy_bytes;
+    let huge_key = format!("x_{}", "k".repeat(huge_key_len - 2));
+    let exact_limit_legacy = format!("{base_legacy_prefix}{huge_key}\":1}}");
+
+    let (code_plain, out_plain, err_plain) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "-"],
+        exact_limit_legacy.as_bytes(),
+        &[],
+    );
+    assert_eq!(code_plain, MunioExitCode::Ok, "stderr: {err_plain}");
+    assert!(
+        munio_contracts::mcj1::parse(out_plain.trim()).is_ok(),
+        "plain verify output must remain valid MCJ-1"
+    );
+    assert!(
+        out_plain.contains(r#""unmapped_legacy_fields":["x_a"]"#),
+        "expected fitting prefix preserved: {out_plain}"
+    );
+    assert!(
+        out_plain.contains(r#""unmapped_legacy_fields_omitted":1"#),
+        "expected omission count in plain output: {out_plain}"
+    );
+
+    let (code_ocsf, out_ocsf, err_ocsf) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
+        exact_limit_legacy.as_bytes(),
+        &[],
+    );
+    assert_eq!(code_ocsf, MunioExitCode::Ok, "stderr: {err_ocsf}");
+    assert!(
+        munio_contracts::mcj1::parse(out_ocsf.trim()).is_ok(),
+        "verify --ocsf output must remain valid MCJ-1"
+    );
+    assert!(
+        out_ocsf.contains(r#""unmapped_legacy_fields":["x_a"]"#),
+        "expected fitting prefix preserved with --ocsf: {out_ocsf}"
+    );
+    assert!(
+        out_ocsf.contains(r#""unmapped_legacy_fields_omitted":1"#),
+        "expected omission count with --ocsf: {out_ocsf}"
+    );
+    assert!(
+        out_ocsf.contains(r#""unprojected_native_fields_truncated":true"#),
+        "expected OCSF manifest truncation marker: {out_ocsf}"
+    );
+    assert!(
+        out_ocsf.contains(r#""unprojected_native_fields_omitted":"#),
+        "expected OCSF manifest omission count: {out_ocsf}"
+    );
+
+    // Control case: 1,024 bytes below the MCJ-1 ceiling fits intact without omitting
+    // `unmapped_legacy_fields` in both plain and `--ocsf` modes.
+    let safe_key_len = huge_key_len - 1_024;
+    let safe_key = format!("x_{}", "s".repeat(safe_key_len - 2));
+    let safe_legacy = format!("{base_legacy_prefix}{safe_key}\":1}}");
+
+    for args in [
+        &["self", "evidence", "verify", "--schema-only", "-"][..],
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"][..],
+    ] {
+        let (code_safe, out_safe, err_safe) = invoke(args, safe_legacy.as_bytes(), &[]);
+        assert_eq!(
+            code_safe,
+            MunioExitCode::Ok,
+            "args={args:?}, stderr={err_safe}"
+        );
+        assert!(
+            munio_contracts::mcj1::parse(out_safe.trim()).is_ok(),
+            "control output must remain valid MCJ-1 for args={args:?}"
+        );
+        assert!(
+            !out_safe.contains("unmapped_legacy_fields_omitted"),
+            "control case must keep all unmapped_legacy_fields intact for args={args:?}"
+        );
+    }
+}

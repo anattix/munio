@@ -1,8 +1,8 @@
 //! Command-line composition root for Munio.
 //!
-//! `munio-cli` wires `munio-contracts`, `munio-kernel`, and `munio-crypto` behind a stable
-//! command tree and [`GatedCommandModule`] extension boundary so feature modules remain
-//! decoupled from the thin `munio` binary root.
+//! `munio-cli` wires `munio-contracts`, `munio-kernel`, `munio-crypto`, `munio-evidence`, and
+//! `munio-support-profiles` behind a stable command tree and [`GatedCommandModule`] extension
+//! boundary so feature modules remain decoupled from the thin `munio` binary root.
 
 #![forbid(unsafe_code)]
 
@@ -15,10 +15,18 @@ use munio_contracts::digest::{
     CAS_OBJECT_DIGEST_PROFILE, PLAN_CANONICAL_DIGEST_PROFILE, Sha512Digest,
 };
 use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
-use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
 use munio_crypto::digest::{digest_cas_object, digest_plan_canonical};
+use munio_evidence::ocsf::{JsonBudgetUsage, measure_object_budget, project_to_ocsf};
+use munio_evidence::verifier::validate_evidence_schema_bytes;
 use munio_kernel::planner::validate_plan_bytes;
+use munio_support_profiles::register::{
+    IntegrationContext, MdmPrerequisiteState, OperatingMode, TargetDescriptor, TargetError,
+};
+use munio_support_profiles::resolver::{
+    ResolutionOutcome, resolve_capability_for_target_with_profile, resolve_capability_with_profile,
+};
 
 /// Maximum plan input size accepted from a file or stdin (16 MiB).
 pub const MAX_PLAN_INPUT_BYTES: u64 = 16 * 1024 * 1024;
@@ -150,6 +158,14 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
         out,
         "  self plan validate [--expected-sha512 <hex>] [--] <path|->  Validate a plan (domain-separated {PLAN_CANONICAL_DIGEST_PROFILE} SHA-512)"
     )?;
+    writeln!(
+        out,
+        "  self evidence verify [--schema-only] [--ocsf] [--] <path|->  Verify evidence (fail-closed; --schema-only for unauthenticated validation)"
+    )?;
+    writeln!(
+        out,
+        "  self capability resolve --capability <id> --mode <m> (--profile <p> | --os-family <f> --release <r> --edition <e> --arch <a>) [--mdm-state <state>]  Resolve a capability"
+    )?;
     for module in modules {
         writeln!(out, "  {:<44} {}", module.name(), module.summary())?;
     }
@@ -251,30 +267,66 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let Some((sub, rest)) = args.split_first() else {
         let _ = writeln!(
             io.stderr,
-            "error: expected subcommand after `self` (e.g. `plan`)"
+            "error: expected subcommand after `self` (`plan`, `evidence`, or `capability`)"
         );
         return MunioExitCode::UsageError;
     };
-    if sub != "plan" {
-        let safe = format_escaped_bounded(sub, 128);
-        let _ = writeln!(io.stderr, "error: unknown `self` subcommand `{safe}`");
-        return MunioExitCode::UsageError;
-    }
-
-    let Some((action, action_args)) = rest.split_first() else {
-        let _ = writeln!(
-            io.stderr,
-            "error: expected `inspect` or `validate` after `self plan`"
-        );
-        return MunioExitCode::UsageError;
-    };
-
-    match action.as_str() {
-        "inspect" => handle_plan_inspect(action_args, io),
-        "validate" => handle_plan_validate(action_args, io),
+    match sub.as_str() {
+        "plan" => {
+            let Some((action, action_args)) = rest.split_first() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: expected `inspect` or `validate` after `self plan`"
+                );
+                return MunioExitCode::UsageError;
+            };
+            match action.as_str() {
+                "inspect" => handle_plan_inspect(action_args, io),
+                "validate" => handle_plan_validate(action_args, io),
+                other => {
+                    let safe = format_escaped_bounded(other, 128);
+                    let _ = writeln!(io.stderr, "error: unknown `self plan` action `{safe}`");
+                    MunioExitCode::UsageError
+                }
+            }
+        }
+        "evidence" => {
+            let Some((action, action_args)) = rest.split_first() else {
+                let _ = writeln!(io.stderr, "error: expected `verify` after `self evidence`");
+                return MunioExitCode::UsageError;
+            };
+            match action.as_str() {
+                "verify" => handle_evidence_verify(action_args, io),
+                other => {
+                    let safe = format_escaped_bounded(other, 128);
+                    let _ = writeln!(io.stderr, "error: unknown `self evidence` action `{safe}`");
+                    MunioExitCode::UsageError
+                }
+            }
+        }
+        "capability" => {
+            let Some((action, action_args)) = rest.split_first() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: expected `resolve` after `self capability`"
+                );
+                return MunioExitCode::UsageError;
+            };
+            match action.as_str() {
+                "resolve" => handle_capability_resolve(action_args, io),
+                other => {
+                    let safe = format_escaped_bounded(other, 128);
+                    let _ = writeln!(
+                        io.stderr,
+                        "error: unknown `self capability` action `{safe}`"
+                    );
+                    MunioExitCode::UsageError
+                }
+            }
+        }
         other => {
             let safe = format_escaped_bounded(other, 128);
-            let _ = writeln!(io.stderr, "error: unknown `self plan` action `{safe}`");
+            let _ = writeln!(io.stderr, "error: unknown `self` subcommand `{safe}`");
             MunioExitCode::UsageError
         }
     }
@@ -356,7 +408,11 @@ fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).open(path)
 }
 
-fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, MunioExitCode> {
+fn read_input_bytes(
+    path_arg: &str,
+    input_kind: &str,
+    io: &mut CliIo<'_>,
+) -> Result<Vec<u8>, MunioExitCode> {
     if path_arg == "-" {
         let mut buf = Vec::new();
         let mut limited = (&mut io.stdin).take(MAX_PLAN_INPUT_BYTES + 1);
@@ -367,7 +423,7 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
         if (buf.len() as u64) > MAX_PLAN_INPUT_BYTES {
             let _ = writeln!(
                 io.stderr,
-                "error: plan input from stdin exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+                "error: {input_kind} input from stdin exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
             );
             return Err(MunioExitCode::ValidationError);
         }
@@ -378,13 +434,16 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
     let file = match open_nonblocking_readonly(Path::new(path_arg)) {
         Ok(f) => f,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            let _ = writeln!(io.stderr, "error: plan file not found: `{safe_path}`");
+            let _ = writeln!(
+                io.stderr,
+                "error: {input_kind} file not found: `{safe_path}`"
+            );
             return Err(MunioExitCode::NotFound);
         }
         Err(err) if err.kind() == ErrorKind::InvalidInput => {
             let _ = writeln!(
                 io.stderr,
-                "error: plan input `{safe_path}` must be a regular file"
+                "error: {input_kind} input `{safe_path}` must be a regular file"
             );
             return Err(MunioExitCode::ValidationError);
         }
@@ -407,14 +466,14 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
     if !metadata.is_file() {
         let _ = writeln!(
             io.stderr,
-            "error: plan input `{safe_path}` must be a regular file"
+            "error: {input_kind} input `{safe_path}` must be a regular file"
         );
         return Err(MunioExitCode::ValidationError);
     }
     if metadata.len() > MAX_PLAN_INPUT_BYTES {
         let _ = writeln!(
             io.stderr,
-            "error: plan file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+            "error: {input_kind} file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
         );
         return Err(MunioExitCode::ValidationError);
     }
@@ -428,7 +487,7 @@ fn read_input_bytes(path_arg: &str, io: &mut CliIo<'_>) -> Result<Vec<u8>, Munio
     if (buf.len() as u64) > MAX_PLAN_INPUT_BYTES {
         let _ = writeln!(
             io.stderr,
-            "error: plan file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+            "error: {input_kind} file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
         );
         return Err(MunioExitCode::ValidationError);
     }
@@ -447,7 +506,7 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
             return MunioExitCode::UsageError;
         }
     };
-    let raw = match read_input_bytes(path_arg, io) {
+    let raw = match read_input_bytes(path_arg, "plan", io) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -588,7 +647,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         return MunioExitCode::UsageError;
     };
 
-    let raw = match read_input_bytes(path_arg, io) {
+    let raw = match read_input_bytes(path_arg, "plan", io) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -631,6 +690,495 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     write_json_line(io, &JsonValue::Object(obj))
 }
 
+fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    let mut schema_only = false;
+    let mut include_ocsf = false;
+    let mut path_arg: Option<&str> = None;
+    let mut end_of_options = false;
+    for arg in args {
+        if !end_of_options && arg == "--" {
+            end_of_options = true;
+            continue;
+        }
+        if !end_of_options && arg == "--schema-only" {
+            if schema_only {
+                let _ = writeln!(io.stderr, "error: duplicate --schema-only option");
+                return MunioExitCode::UsageError;
+            }
+            schema_only = true;
+            continue;
+        }
+        if !end_of_options && arg == "--ocsf" {
+            if include_ocsf {
+                let _ = writeln!(io.stderr, "error: duplicate --ocsf option");
+                return MunioExitCode::UsageError;
+            }
+            include_ocsf = true;
+            continue;
+        }
+        if !end_of_options && arg.starts_with('-') && arg != "-" {
+            let safe = format_escaped_bounded(arg, 128);
+            let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
+            return MunioExitCode::UsageError;
+        }
+        if path_arg.is_some() {
+            let _ = writeln!(
+                io.stderr,
+                "error: usage: munio self evidence verify [--schema-only] [--ocsf] [--] <path|->"
+            );
+            return MunioExitCode::UsageError;
+        }
+        path_arg = Some(arg.as_str());
+    }
+
+    let Some(path_arg) = path_arg else {
+        let _ = writeln!(
+            io.stderr,
+            "error: usage: munio self evidence verify [--schema-only] [--ocsf] [--] <path|->"
+        );
+        return MunioExitCode::UsageError;
+    };
+
+    if !schema_only {
+        let _ = writeln!(
+            io.stderr,
+            "error [signature_verification_unavailable]: cryptographic signature verification requires configured trust roots; pass --schema-only to perform unauthenticated structural validation"
+        );
+        return MunioExitCode::PolicyRefused;
+    }
+
+    let raw = match read_input_bytes(path_arg, "evidence", io) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+
+    let verified = match validate_evidence_schema_bytes(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
+            return MunioExitCode::ValidationError;
+        }
+    };
+
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "status".to_owned(),
+        JsonValue::String("schema_valid_unauthenticated".to_owned()),
+    );
+    obj.insert("authenticated".to_owned(), JsonValue::Bool(false));
+    obj.insert(
+        "signature_verification".to_owned(),
+        JsonValue::String(verified.signature_verification().as_str().to_owned()),
+    );
+    obj.insert(
+        "branch".to_owned(),
+        JsonValue::String(verified.branch().as_str().to_owned()),
+    );
+    obj.insert(
+        "schema_version".to_owned(),
+        JsonValue::String(verified.schema_version().to_owned()),
+    );
+    obj.insert(
+        "profile".to_owned(),
+        JsonValue::String(verified.profile().as_str().to_owned()),
+    );
+    obj.insert(
+        "record_id".to_owned(),
+        JsonValue::String(verified.record_id().to_owned()),
+    );
+    if let Some(raw_sha256) = verified.raw_sha256() {
+        obj.insert(
+            "raw_sha256".to_owned(),
+            JsonValue::String(raw_sha256.to_owned()),
+        );
+    }
+    obj.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(verified.tenant_id().to_owned()),
+    );
+    obj.insert(
+        "origin".to_owned(),
+        JsonValue::String(verified.origin().as_str().to_owned()),
+    );
+    obj.insert(
+        "ocsf_class_uid".to_owned(),
+        match verified.ocsf_class_uid() {
+            Some(uid) => JsonValue::Int(i64::from(uid)),
+            None => JsonValue::Null,
+        },
+    );
+    let ocsf_proj = include_ocsf.then(|| project_to_ocsf(&verified));
+    let reserved_ocsf = ocsf_proj.as_ref().map_or(
+        JsonBudgetUsage {
+            nodes: 0,
+            string_bytes: 0,
+        },
+        |proj| {
+            let min = proj.minimal_native_only_budget();
+            JsonBudgetUsage {
+                nodes: min.nodes,
+                string_bytes: min.string_bytes.saturating_add("ocsf_projection".len()),
+            }
+        },
+    );
+    let max_wrapper_nodes = MCJ1_MAX_NODES.saturating_sub(reserved_ocsf.nodes);
+    let max_wrapper_bytes = MCJ1_MAX_STRING_BYTES.saturating_sub(reserved_ocsf.string_bytes);
+    if !insert_bounded_unmapped_legacy_fields(
+        &mut obj,
+        verified.unmapped_legacy_fields(),
+        max_wrapper_nodes,
+        max_wrapper_bytes,
+    ) {
+        let _ = writeln!(
+            io.stderr,
+            "error: evidence verification response exceeds MCJ-1 budget"
+        );
+        return MunioExitCode::ValidationError;
+    }
+
+    if let Some(proj) = ocsf_proj
+        && let Err(err) =
+            attach_ocsf_projection(&mut obj, proj, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES)
+    {
+        let _ = writeln!(io.stderr, "error: {err}");
+        return MunioExitCode::ValidationError;
+    }
+    write_json_line(io, &JsonValue::Object(obj))
+}
+
+fn attach_ocsf_projection(
+    obj: &mut BTreeMap<String, JsonValue>,
+    mut proj: munio_evidence::ocsf::OcsfProjection,
+    max_nodes: usize,
+    max_string_bytes: usize,
+) -> Result<(), munio_evidence::ocsf::OcsfBudgetError> {
+    let base_usage = measure_object_budget(obj);
+    let rem_nodes = max_nodes.saturating_sub(base_usage.nodes);
+    let rem_str = max_string_bytes.saturating_sub(
+        base_usage
+            .string_bytes
+            .saturating_add("ocsf_projection".len()),
+    );
+    proj.fit_within_budget(rem_nodes, rem_str)?;
+    // Re-sync top-level `ocsf_class_uid` with the fitted manifest so native-only budget
+    // degradation sets both `ocsf_class_uid` and `ocsf_projection.class_uid` to `null`.
+    // Replacing `Int` with `Null` (or vice versa) preserves node and string-byte budget identically.
+    obj.insert(
+        "ocsf_class_uid".to_owned(),
+        match proj.manifest.class_uid {
+            Some(uid) => JsonValue::Int(i64::from(uid)),
+            None => JsonValue::Null,
+        },
+    );
+    obj.insert("ocsf_projection".to_owned(), proj.to_json_object());
+    Ok(())
+}
+
+fn insert_bounded_unmapped_legacy_fields(
+    obj: &mut BTreeMap<String, JsonValue>,
+    unmapped: &[String],
+    max_nodes: usize,
+    max_string_bytes: usize,
+) -> bool {
+    let base_usage = measure_object_budget(obj);
+    let full_nodes = base_usage
+        .nodes
+        .saturating_add(1)
+        .saturating_add(unmapped.len());
+    let full_items_bytes: usize = unmapped
+        .iter()
+        .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+    let full_bytes = base_usage
+        .string_bytes
+        .saturating_add("unmapped_legacy_fields".len())
+        .saturating_add(full_items_bytes);
+
+    if full_nodes <= max_nodes && full_bytes <= max_string_bytes {
+        obj.insert(
+            "unmapped_legacy_fields".to_owned(),
+            JsonValue::Array(unmapped.iter().cloned().map(JsonValue::String).collect()),
+        );
+        return true;
+    }
+
+    let overhead_nodes = base_usage.nodes.saturating_add(2);
+    let overhead_bytes = base_usage
+        .string_bytes
+        .saturating_add("unmapped_legacy_fields".len())
+        .saturating_add("unmapped_legacy_fields_omitted".len());
+    if overhead_nodes > max_nodes || overhead_bytes > max_string_bytes {
+        return false;
+    }
+
+    let mut used_nodes = overhead_nodes;
+    let mut used_bytes = overhead_bytes;
+    let mut kept = Vec::new();
+    for field in unmapped {
+        let next_nodes = used_nodes.saturating_add(1);
+        let next_bytes = used_bytes.saturating_add(field.len());
+        if next_nodes <= max_nodes && next_bytes <= max_string_bytes {
+            kept.push(JsonValue::String(field.clone()));
+            used_nodes = next_nodes;
+            used_bytes = next_bytes;
+        } else {
+            break;
+        }
+    }
+    let omitted = unmapped.len().saturating_sub(kept.len());
+    obj.insert("unmapped_legacy_fields".to_owned(), JsonValue::Array(kept));
+    obj.insert(
+        "unmapped_legacy_fields_omitted".to_owned(),
+        JsonValue::Int(i64::try_from(omitted).unwrap_or(i64::MAX)),
+    );
+    true
+}
+
+#[derive(Clone, Copy)]
+enum CapabilityResolveFlag {
+    Capability,
+    Mode,
+    Profile,
+    OsFamily,
+    Release,
+    Edition,
+    Arch,
+    MdmState,
+}
+
+impl CapabilityResolveFlag {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "--capability" => Some(Self::Capability),
+            "--mode" => Some(Self::Mode),
+            "--profile" => Some(Self::Profile),
+            "--os-family" => Some(Self::OsFamily),
+            "--release" => Some(Self::Release),
+            "--edition" => Some(Self::Edition),
+            "--arch" => Some(Self::Arch),
+            "--mdm-state" => Some(Self::MdmState),
+            _ => None,
+        }
+    }
+}
+
+fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    let mut capability: Option<&str> = None;
+    let mut mode: Option<OperatingMode> = None;
+    let mut profile: Option<&str> = None;
+    let mut os_family: Option<&str> = None;
+    let mut release: Option<&str> = None;
+    let mut edition: Option<&str> = None;
+    let mut arch: Option<&str> = None;
+    let mut mdm_state: Option<MdmPrerequisiteState> = None;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw_arg = args[idx].as_str();
+        let (flag, inline_val) = match raw_arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw_arg, None),
+        };
+        let Some(parsed_flag) = CapabilityResolveFlag::parse(flag) else {
+            let safe = format_escaped_bounded(raw_arg, 64);
+            let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
+            return MunioExitCode::UsageError;
+        };
+        let (val, step) = if let Some(v) = inline_val {
+            (v, 1usize)
+        } else {
+            let Some(v) = args.get(idx + 1).map(String::as_str) else {
+                let safe = format_escaped_bounded(flag, 64);
+                let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
+                return MunioExitCode::UsageError;
+            };
+            if v.starts_with("--") {
+                let safe = format_escaped_bounded(flag, 64);
+                let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
+                return MunioExitCode::UsageError;
+            }
+            (v, 2usize)
+        };
+        if val.is_empty() {
+            let safe = format_escaped_bounded(flag, 64);
+            let _ = writeln!(io.stderr, "error: empty value for `{safe}`");
+            return MunioExitCode::UsageError;
+        }
+        match parsed_flag {
+            CapabilityResolveFlag::Capability => {
+                if capability.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --capability option");
+                    return MunioExitCode::UsageError;
+                }
+                capability = Some(val);
+            }
+            CapabilityResolveFlag::Mode => {
+                if mode.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --mode option");
+                    return MunioExitCode::UsageError;
+                }
+                match OperatingMode::parse(val) {
+                    Some(parsed) => mode = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(
+                            io.stderr,
+                            "error: unsupported mode `{safe}` (expected `server`, `remote`, or `self`)"
+                        );
+                        return MunioExitCode::UsageError;
+                    }
+                }
+            }
+            CapabilityResolveFlag::Profile => {
+                if profile.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --profile option");
+                    return MunioExitCode::UsageError;
+                }
+                profile = Some(val);
+            }
+            CapabilityResolveFlag::OsFamily => {
+                if os_family.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --os-family option");
+                    return MunioExitCode::UsageError;
+                }
+                os_family = Some(val);
+            }
+            CapabilityResolveFlag::Release => {
+                if release.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --release option");
+                    return MunioExitCode::UsageError;
+                }
+                release = Some(val);
+            }
+            CapabilityResolveFlag::Edition => {
+                if edition.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --edition option");
+                    return MunioExitCode::UsageError;
+                }
+                edition = Some(val);
+            }
+            CapabilityResolveFlag::Arch => {
+                if arch.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --arch option");
+                    return MunioExitCode::UsageError;
+                }
+                arch = Some(val);
+            }
+            CapabilityResolveFlag::MdmState => {
+                if mdm_state.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --mdm-state option");
+                    return MunioExitCode::UsageError;
+                }
+                match MdmPrerequisiteState::parse(val) {
+                    Some(parsed) => mdm_state = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: unsupported --mdm-state `{safe}`");
+                        return MunioExitCode::UsageError;
+                    }
+                }
+            }
+        }
+        idx += step;
+    }
+
+    let (Some(cap_id), Some(op_mode)) = (capability, mode) else {
+        let _ = writeln!(
+            io.stderr,
+            "error: --capability and --mode are required for `self capability resolve`"
+        );
+        return MunioExitCode::UsageError;
+    };
+
+    let has_any_descriptor =
+        os_family.is_some() || release.is_some() || edition.is_some() || arch.is_some();
+    if profile.is_some() && has_any_descriptor {
+        let _ = writeln!(
+            io.stderr,
+            "error: --profile cannot be combined with --os-family, --release, --edition, or --arch"
+        );
+        return MunioExitCode::UsageError;
+    }
+
+    if mdm_state.is_some() && op_mode != OperatingMode::SelfMode {
+        let _ = writeln!(
+            io.stderr,
+            "error: --mdm-state is only valid with `--mode self`"
+        );
+        return MunioExitCode::UsageError;
+    }
+
+    let ctx = IntegrationContext {
+        mdm: mdm_state.unwrap_or(MdmPrerequisiteState::Unknown),
+    };
+    let res = if let Some(prof_id) = profile {
+        resolve_capability_with_profile(cap_id, op_mode, prof_id, ctx)
+    } else if let (Some(f), Some(r), Some(e), Some(a)) = (os_family, release, edition, arch) {
+        let target = TargetDescriptor {
+            os_family: f.to_owned(),
+            release: r.to_owned(),
+            edition: e.to_owned(),
+            arch: a.to_owned(),
+        };
+        resolve_capability_for_target_with_profile(cap_id, op_mode, &target, ctx)
+    } else {
+        let _ = writeln!(
+            io.stderr,
+            "error: supply either --profile <id> or all of --os-family, --release, --edition, and --arch"
+        );
+        return MunioExitCode::UsageError;
+    };
+
+    match res {
+        Ok((resolved_profile, outcome)) => {
+            let mut obj = match outcome.to_json() {
+                JsonValue::Object(map) => map,
+                _ => BTreeMap::new(),
+            };
+            obj.insert(
+                "capability".to_owned(),
+                JsonValue::String(cap_id.to_owned()),
+            );
+            obj.insert(
+                "mode".to_owned(),
+                JsonValue::String(op_mode.as_str().to_owned()),
+            );
+            obj.insert(
+                "profile".to_owned(),
+                JsonValue::String(resolved_profile.as_str().to_owned()),
+            );
+            let write_code = write_json_line(io, &JsonValue::Object(obj));
+            if write_code != MunioExitCode::Ok {
+                return write_code;
+            }
+            match outcome {
+                ResolutionOutcome::Supported | ResolutionOutcome::Partial { .. } => {
+                    MunioExitCode::Ok
+                }
+                ResolutionOutcome::NotSupported { .. } => MunioExitCode::PolicyRefused,
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
+            exit_code_for_target_error(&err)
+        }
+    }
+}
+
+fn exit_code_for_target_error(err: &TargetError) -> MunioExitCode {
+    match err {
+        TargetError::UnknownCapability { .. } | TargetError::UnknownProfile { .. } => {
+            MunioExitCode::NotFound
+        }
+        TargetError::UnknownOsFamily { .. }
+        | TargetError::UnknownOsRelease { .. }
+        | TargetError::UnknownEdition { .. }
+        | TargetError::UnknownArchitecture { .. }
+        | TargetError::MissingIntegrationPrerequisite { .. } => MunioExitCode::PolicyRefused,
+        // `TargetError` is `#[non_exhaustive]`; fail closed on any unclassified future variant.
+        _ => MunioExitCode::GeneralError,
+    }
+}
+
 fn write_json_line(io: &mut CliIo<'_>, value: &JsonValue) -> MunioExitCode {
     write_json_line_with_max_string_bytes(io, value, MCJ1_MAX_STRING_BYTES)
 }
@@ -652,5 +1200,203 @@ fn write_json_line_with_max_string_bytes(
             let _ = writeln!(io.stderr, "error: failed to encode canonical JSON: {err}");
             MunioExitCode::GeneralError
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_bounded_unmapped_legacy_fields_enforces_exact_node_and_byte_bounds() {
+        let long_gamma = "g".repeat(40);
+        let fields = vec!["alpha".to_owned(), "beta".to_owned(), long_gamma.clone()];
+
+        // Exact full fit emits array without omission field.
+        let mut obj_exact = BTreeMap::new();
+        let exact_nodes = 1 + 1 + fields.len();
+        let exact_bytes = "unmapped_legacy_fields".len() + 5 + 4 + long_gamma.len();
+        assert!(insert_bounded_unmapped_legacy_fields(
+            &mut obj_exact,
+            &fields,
+            exact_nodes,
+            exact_bytes,
+        ));
+        assert!(!obj_exact.contains_key("unmapped_legacy_fields_omitted"));
+        assert_eq!(
+            obj_exact.get("unmapped_legacy_fields"),
+            Some(&JsonValue::Array(vec![
+                JsonValue::String("alpha".to_owned()),
+                JsonValue::String("beta".to_owned()),
+                JsonValue::String(long_gamma),
+            ]))
+        );
+
+        // 1 node below full fit triggers compaction; with exact space for 1 item + overhead,
+        // keeps `["alpha"]` and reports `omitted = 2`.
+        let overhead_nodes = 1 + 2;
+        let overhead_bytes =
+            "unmapped_legacy_fields".len() + "unmapped_legacy_fields_omitted".len();
+        let mut obj_node_cap = BTreeMap::new();
+        assert!(insert_bounded_unmapped_legacy_fields(
+            &mut obj_node_cap,
+            &fields,
+            overhead_nodes + 1,
+            overhead_bytes + 100,
+        ));
+        assert_eq!(
+            obj_node_cap.get("unmapped_legacy_fields"),
+            Some(&JsonValue::Array(vec![JsonValue::String(
+                "alpha".to_owned()
+            )]))
+        );
+        assert_eq!(
+            obj_node_cap.get("unmapped_legacy_fields_omitted"),
+            Some(&JsonValue::Int(2))
+        );
+
+        // Tight byte budget keeps only items fitting byte ceiling (`alpha` + `beta`, omits `gamma`).
+        let mut obj_byte_cap = BTreeMap::new();
+        assert!(insert_bounded_unmapped_legacy_fields(
+            &mut obj_byte_cap,
+            &fields,
+            100,
+            overhead_bytes + 5 + 4,
+        ));
+        assert_eq!(
+            obj_byte_cap.get("unmapped_legacy_fields"),
+            Some(&JsonValue::Array(vec![
+                JsonValue::String("alpha".to_owned()),
+                JsonValue::String("beta".to_owned()),
+            ]))
+        );
+        assert_eq!(
+            obj_byte_cap.get("unmapped_legacy_fields_omitted"),
+            Some(&JsonValue::Int(1))
+        );
+
+        // Budgets smaller than overhead fail closed (`false`), for both nodes and bytes.
+        let mut obj_fail_nodes = BTreeMap::new();
+        assert!(!insert_bounded_unmapped_legacy_fields(
+            &mut obj_fail_nodes,
+            &fields,
+            overhead_nodes - 1,
+            overhead_bytes + 100,
+        ));
+        assert!(obj_fail_nodes.is_empty());
+
+        let mut obj_fail_bytes = BTreeMap::new();
+        assert!(!insert_bounded_unmapped_legacy_fields(
+            &mut obj_fail_bytes,
+            &fields,
+            100,
+            overhead_bytes - 1,
+        ));
+        assert!(obj_fail_bytes.is_empty());
+    }
+
+    #[test]
+    fn exit_code_for_target_error_maps_all_variants_explicitly() {
+        assert_eq!(
+            exit_code_for_target_error(&TargetError::UnknownCapability {
+                capability: "CAP-X".to_owned(),
+            }),
+            MunioExitCode::NotFound
+        );
+        assert_eq!(
+            exit_code_for_target_error(&TargetError::UnknownProfile {
+                profile: "SP-X".to_owned(),
+            }),
+            MunioExitCode::NotFound
+        );
+        for err in [
+            TargetError::UnknownOsFamily {
+                os_family: "ios".to_owned(),
+            },
+            TargetError::UnknownOsRelease {
+                os_family: "linux".to_owned(),
+                release: "suse-15".to_owned(),
+            },
+            TargetError::UnknownEdition {
+                os_family: "windows".to_owned(),
+                edition: "home".to_owned(),
+            },
+            TargetError::UnknownArchitecture {
+                os_family: "windows".to_owned(),
+                arch: "i686".to_owned(),
+            },
+            TargetError::MissingIntegrationPrerequisite {
+                integration: "INT-007",
+                code: "missing-mdm-channel",
+            },
+        ] {
+            assert_eq!(
+                exit_code_for_target_error(&err),
+                MunioExitCode::PolicyRefused,
+                "variant {err:?} must map to PolicyRefused (exit 7)"
+            );
+        }
+    }
+
+    #[test]
+    fn attach_ocsf_projection_syncs_top_level_class_uid_on_native_only_degradation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw = br#"{"schema_version":"0.2","record_id":"rec-degrade-1","tenant_id":"tenant-1","authority":{"source":"self","executed_via":"self-local","origin":"native"},"critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","check":{"check_id":"c1","pack_id":"p1","pack_version":"1.0"},"mappings":[],"result":{"status":"pass","status_id":1}}"#;
+        let verified = validate_evidence_schema_bytes(raw)?;
+        assert_eq!(verified.ocsf_class_uid(), Some(2003));
+
+        // 1. Generous budget retains `ocsf_class_uid == 2003` matching `ocsf_projection.class_uid`.
+        let mut generous = BTreeMap::new();
+        generous.insert("ocsf_class_uid".to_owned(), JsonValue::Int(2003));
+        attach_ocsf_projection(
+            &mut generous,
+            project_to_ocsf(&verified),
+            MCJ1_MAX_NODES,
+            MCJ1_MAX_STRING_BYTES,
+        )?;
+        assert_eq!(generous.get("ocsf_class_uid"), Some(&JsonValue::Int(2003)));
+        let Some(JsonValue::Object(proj_obj)) = generous.get("ocsf_projection") else {
+            return Err("missing ocsf_projection object".into());
+        };
+        assert_eq!(proj_obj.get("class_uid"), Some(&JsonValue::Int(2003)));
+        assert!(matches!(proj_obj.get("event"), Some(JsonValue::Object(_))));
+
+        // 2. Tight budget forcing native-only degradation clears top-level `ocsf_class_uid` to `null`
+        //    so it matches `ocsf_projection.class_uid == null` and still fits total budget.
+        let proj = project_to_ocsf(&verified);
+        let min = proj.minimal_native_only_budget();
+        let mut tight = BTreeMap::new();
+        tight.insert("ocsf_class_uid".to_owned(), JsonValue::Int(2003));
+        let base = measure_object_budget(&tight);
+        let max_nodes = base.nodes + min.nodes;
+        let max_bytes = base.string_bytes + "ocsf_projection".len() + min.string_bytes;
+        attach_ocsf_projection(&mut tight, proj, max_nodes, max_bytes)?;
+        assert_eq!(tight.get("ocsf_class_uid"), Some(&JsonValue::Null));
+        let Some(JsonValue::Object(degraded_obj)) = tight.get("ocsf_projection") else {
+            return Err("missing degraded ocsf_projection object".into());
+        };
+        assert_eq!(degraded_obj.get("class_uid"), Some(&JsonValue::Null));
+        assert_eq!(degraded_obj.get("event"), Some(&JsonValue::Null));
+        assert!(matches!(
+            degraded_obj.get("native_only_reason"),
+            Some(JsonValue::String(_))
+        ));
+        let final_usage = measure_object_budget(&tight);
+        assert!(final_usage.fits(max_nodes, max_bytes));
+
+        // 3. Budget below minimal fails closed and leaves `ocsf_projection` absent.
+        let mut too_small = BTreeMap::new();
+        too_small.insert("ocsf_class_uid".to_owned(), JsonValue::Int(2003));
+        assert!(
+            attach_ocsf_projection(
+                &mut too_small,
+                project_to_ocsf(&verified),
+                max_nodes,
+                max_bytes - 1,
+            )
+            .is_err()
+        );
+        assert!(!too_small.contains_key("ocsf_projection"));
+        Ok(())
     }
 }

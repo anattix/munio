@@ -1,0 +1,154 @@
+{
+  "extraction_procedure": {
+    "algorithm": [
+      "Check out https://github.com/ocsf/ocsf-schema at tag v1.10.0 (commit 9695d9beb6565e2a1df49ded27d9bcbe55a38a43).",
+      "Verify the SHA-256 digest and byte size of every file listed in source_files against the upstream checkout.",
+      "Read ocsf_version from version.json and verify it equals 1.10.0.",
+      "From dictionary.json, extract the primitive types map and only the dictionary attribute definitions referenced by selected_events and selected_objects.",
+      "For each event in selected_events and each object in selected_objects, load the corresponding JSON file from events/ or objects/, preserving extends, metadata (caption, category, uid), constraints (at_least_one, just_one), and attribute requirement and enum specifications.",
+      "Emit a single JSON document with top-level keys (dictionary, events, license, objects, ocsf_version, source, types), lexicographically sorted keys, 2-space indentation, and a trailing LF newline.",
+      "Verify the resulting file SHA-256 equals fixture_sha256."
+    ],
+    "verification_command": "sha256sum crates/munio-evidence/tests/fixtures/ocsf-1.10.0-schema.json"
+  },
+  "fixture_file": "ocsf-1.10.0-schema.json",
+  "fixture_sha256": "00d4c032ac6c8896dda50e187255b1febd0b6926b8a7515af1f78f42dc4e858b",
+  "schema_version": "1.10.0",
+  "selected_events": [
+    "base_event",
+    "compliance_finding",
+    "discovery",
+    "finding",
+    "inventory_info",
+    "vulnerability_finding"
+  ],
+  "selected_objects": [
+    "_entity",
+    "advisory",
+    "check",
+    "compliance",
+    "cve",
+    "cwe",
+    "device",
+    "endpoint",
+    "finding_info",
+    "metadata",
+    "object",
+    "product",
+    "vulnerability"
+  ],
+  "source_files": [
+    {
+      "bytes": 30,
+      "path": "version.json",
+      "sha256": "6031b463118bef3d27d383921382cfbcb95381c855b25c17b18054071d2ccd04"
+    },
+    {
+      "bytes": 356001,
+      "path": "dictionary.json",
+      "sha256": "c8be189dace2e53615f44c96e80ef239fa0be31c24d8a3439f2d98fa4921a8e3"
+    },
+    {
+      "bytes": 7599,
+      "path": "events/base_event.json",
+      "sha256": "92f43f05b32f73ba33a702d84c2e9996a7e6e6272399e5b419b615e3214e4cb6"
+    },
+    {
+      "bytes": 697,
+      "path": "events/discovery/discovery.json",
+      "sha256": "c92090adccda076b37e5be26474409384c0bd2dbd1f7691cad2d9891f95c7ad7"
+    },
+    {
+      "bytes": 656,
+      "path": "events/discovery/inventory_info.json",
+      "sha256": "0021f7a93869cdab4d344ff0514b4078e85e2996187f78299b629fa083c0e6c4"
+    },
+    {
+      "bytes": 1778,
+      "path": "events/findings/compliance_finding.json",
+      "sha256": "c265ef3fdfcd3ef4170d54e852c62356d5261aed268d9b95dd94e56d7e54d183"
+    },
+    {
+      "bytes": 6913,
+      "path": "events/findings/finding.json",
+      "sha256": "6bd0cd26a221770d53f3be09311723c4ec08c7784ccc5b4a769157335a30d2cc"
+    },
+    {
+      "bytes": 1532,
+      "path": "events/findings/vulnerability_finding.json",
+      "sha256": "a48d985620295660de826f2fe4ba375f49aaea22ae20633e39c1dbd96f2810a3"
+    },
+    {
+      "bytes": 923,
+      "path": "objects/_entity.json",
+      "sha256": "c9a23561c56ce842ee8c49c99c3446c23d0e8c8dd1e00859b304459206571752"
+    },
+    {
+      "bytes": 3275,
+      "path": "objects/advisory.json",
+      "sha256": "1f83ece94db4804adfef2a9c0316b77321b63e810bcd552ef8d4e8b02c33153b"
+    },
+    {
+      "bytes": 8930,
+      "path": "objects/check.json",
+      "sha256": "076641997955588d3d7b0e9653804c8e78179b0c7242acd3c8741e3d37ef337f"
+    },
+    {
+      "bytes": 7287,
+      "path": "objects/compliance.json",
+      "sha256": "1cc901dcc5edb9b7469509df1ef7f946feef852c9bb2193fa37be62372f0b184"
+    },
+    {
+      "bytes": 3570,
+      "path": "objects/cve.json",
+      "sha256": "65e61dcd87033184b45d7907744127f5861360b4acc8e84d22d2200e33f27241"
+    },
+    {
+      "bytes": 1127,
+      "path": "objects/cwe.json",
+      "sha256": "6d40aa317c254f4b2c12ef3265697719224a2ebc6ad5399937a5d584a590f13a"
+    },
+    {
+      "bytes": 5375,
+      "path": "objects/device.json",
+      "sha256": "60254456e4c2b8fc67e5f4887d6a8f69a1b7a630496b2e1842cc86e16d83cb7c"
+    },
+    {
+      "bytes": 7322,
+      "path": "objects/endpoint.json",
+      "sha256": "72628c4afec9c5ad39a067b97999e19fac87d989dc0b5769c732be74ab91e927"
+    },
+    {
+      "bytes": 4523,
+      "path": "objects/finding_info.json",
+      "sha256": "dd94cfecc9f615a8123dcd228d3f9eeef4165d76f680244b257762624f2fabb2"
+    },
+    {
+      "bytes": 8284,
+      "path": "objects/metadata.json",
+      "sha256": "cf6ccb8c43a3228434acbcff938110fc64134cf2126604a5a96b87554b12ddbb"
+    },
+    {
+      "bytes": 283,
+      "path": "objects/object.json",
+      "sha256": "43d2e6a20cdb776e4f7bd4b80198ad0a476b6a57acdf44a7ae79597d3da804a4"
+    },
+    {
+      "bytes": 1158,
+      "path": "objects/product.json",
+      "sha256": "00eb2d0f790fa5118c90b8194fd931757a4a2d3f8a58a575e5f99d5903e43834"
+    },
+    {
+      "bytes": 4631,
+      "path": "objects/vulnerability.json",
+      "sha256": "b167b43510ef0bfe49e3f9ef9c0ceae580a963bbc7abab6c24857ecf09429614"
+    }
+  ],
+  "upstream": {
+    "commit": "9695d9beb6565e2a1df49ded27d9bcbe55a38a43",
+    "license": "Apache-2.0",
+    "notice": "Open Cybersecurity Schema Framework - Copyright (c) OCSF a Series of LF Projects, LLC (includes the ICD Schema developed by Symantec, a division of Broadcom)",
+    "repository": "https://github.com/ocsf/ocsf-schema",
+    "tag": "v1.10.0"
+  }
+}

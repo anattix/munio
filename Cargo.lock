@@ -15,7 +15,9 @@ version = "0.1.0"
 dependencies = [
  "munio-contracts",
  "munio-crypto",
+ "munio-evidence",
  "munio-kernel",
+ "munio-support-profiles",
 ]
 
 [[package]]
@@ -30,7 +32,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-evidence"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+]
+
+[[package]]
 name = "munio-kernel"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+]
+
+[[package]]
+name = "munio-support-profiles"
 version = "0.1.0"
 dependencies = [
  "munio-contracts",
