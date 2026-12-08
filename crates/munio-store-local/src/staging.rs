@@ -55,6 +55,8 @@ pub(crate) mod fault_injection {
     struct State {
         fail_file_syncs_remaining: usize,
         fail_dir_syncs_remaining: usize,
+        partial_append_bytes: Option<usize>,
+        fail_append_rollback: bool,
         file_sync_successes: usize,
         dir_sync_successes: usize,
         synced_dirs: Vec<PathBuf>,
@@ -91,6 +93,31 @@ pub(crate) mod fault_injection {
         STATE.with(|cell| {
             cell.borrow_mut().fail_dir_syncs_remaining = count;
         });
+    }
+
+    pub(crate) fn fail_next_append_after_partial_write(bytes: usize) {
+        STATE.with(|cell| {
+            cell.borrow_mut().partial_append_bytes = Some(bytes);
+        });
+    }
+
+    pub(crate) fn fail_next_append_rollback() {
+        STATE.with(|cell| {
+            cell.borrow_mut().fail_append_rollback = true;
+        });
+    }
+
+    pub(crate) fn take_partial_append_bytes() -> Option<usize> {
+        STATE.with(|cell| cell.borrow_mut().partial_append_bytes.take())
+    }
+
+    pub(crate) fn maybe_fail_append_rollback() -> bool {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let fail = st.fail_append_rollback;
+            st.fail_append_rollback = false;
+            fail
+        })
     }
 
     pub(crate) fn reset_counts() {
@@ -870,6 +897,29 @@ pub(crate) fn preflight_append_target(
     }
 }
 
+fn write_append_payload(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(partial_len) = fault_injection::take_partial_append_bytes() {
+        let prefix_len = partial_len.min(bytes.len());
+        file.write_all(&bytes[..prefix_len])?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "injected partial append failure",
+        ));
+    }
+    file.write_all(bytes)
+}
+
+fn rollback_partial_append(file: &File, previous_len: u64) {
+    #[cfg(test)]
+    if fault_injection::maybe_fail_append_rollback() {
+        return;
+    }
+    if let Ok(()) = file.set_len(previous_len) {
+        let _ = sync_file(file);
+    }
+}
+
 pub(crate) fn append_line_and_sync_bounded(
     path: &Path,
     line: &str,
@@ -880,7 +930,7 @@ pub(crate) fn append_line_and_sync_bounded(
     if let Some(parent) = parent_dir_for_sync(path) {
         create_dir_all_synced(parent)?;
     }
-    let mut file = if let Some(lmeta) = existing_lmeta {
+    let (mut file, previous_len) = if let Some(lmeta) = existing_lmeta {
         let mut opts = OpenOptions::new();
         opts.append(true);
         let file = apply_safe_open_flags(&mut opts)
@@ -888,15 +938,20 @@ pub(crate) fn append_line_and_sync_bounded(
             .map_err(map_open_error)?;
         let fmeta = file.metadata()?;
         verify_same_regular_file(&lmeta, &fmeta)?;
-        file
+        let len = fmeta.len();
+        (file, len)
     } else {
         let mut opts = OpenOptions::new();
         opts.create_new(true).append(true);
-        apply_safe_open_flags(&mut opts)
+        let file = apply_safe_open_flags(&mut opts)
             .open(path)
-            .map_err(map_open_error)?
+            .map_err(map_open_error)?;
+        (file, 0)
     };
-    file.write_all(line.as_bytes())?;
+    if let Err(err) = write_append_payload(&mut file, line.as_bytes()) {
+        rollback_partial_append(&file, previous_len);
+        return Err(LocalStoreError::Io(err));
+    }
     sync_file(&file)?;
     if let Some(parent) = parent_dir_for_sync(path) {
         sync_dir(parent)?;
@@ -1430,7 +1485,10 @@ mod kani_proofs {
             }
             i += 1;
         }
-        match parse_canonical_u64_bytes(slice, "bad u64") {
+        let res = parse_canonical_u64_bytes(slice, "bad u64");
+        kani::cover!(res.is_ok(), "canonical u64 grammar reaches acceptance");
+        kani::cover!(res.is_err(), "canonical u64 grammar reaches rejection");
+        match res {
             Ok(val) => {
                 assert!(expected_valid);
                 assert_eq!(val, expected_val);
@@ -1462,7 +1520,17 @@ mod kani_proofs {
             i += 1;
         }
         let valid = !has_cr && (len == 0 || slice[len - 1] == b'\n');
-        match validate_lf_framing_bytes(slice, "bad lines") {
+        let res = validate_lf_framing_bytes(slice, "bad lines");
+        kani::cover!(
+            matches!(res, Ok(None)),
+            "lf framing reaches empty acceptance"
+        );
+        kani::cover!(
+            matches!(res, Ok(Some(_))),
+            "lf framing reaches non-empty acceptance"
+        );
+        kani::cover!(res.is_err(), "lf framing reaches rejection");
+        match res {
             Ok(None) => {
                 assert!(valid);
                 assert_eq!(len, 0);

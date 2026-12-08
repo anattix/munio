@@ -578,7 +578,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     let descendant_pid_path = dir.join("descendant.pid");
     let fake_cargo = dir.join("fake-cargo.sh");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  printf '%s\\n' '{{\"packages\":[{{\"name\":\"munio-contracts\",\"features\":{{\"default\":[],\"custody-seal-gate\":[]}},\"dependencies\":[]}}]}}'\n  exit 0\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  printf '%s\\n' '{{\"packages\":[{{\"name\":\"munio-contracts\",\"features\":{{\"default\":[],\"custody-seal-gate\":[]}},\"dependencies\":[]}}]}}'\n  exit 0\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: fake.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: fake.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
         log_path.display(),
         descendant_pid_path.display(),
         descendant_pid_path.display()
@@ -721,10 +721,23 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip --solver cadical",
             "kani -p munio-kernel --exact --harness quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
             "kani -p munio-kernel --exact --harness trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
+            "kani -p munio-store-local --exact --harness floor_store::kani_proofs::kani_wal_frame_roundtrip_and_framing_rejection --solver cadical",
+            "kani -p munio-store-local --exact --harness floor_store::kani_proofs::kani_wal_frame_arbitrary_input_strict_grammar --solver cadical",
+            "kani -p munio-store-local --exact --harness staging::kani_proofs::kani_parse_canonical_u64_exact_grammar --solver cadical",
+            "kani -p munio-store-local --exact --harness staging::kani_proofs::kani_split_lf_lines_rejects_cr_and_unterminated --solver cadical",
+            "kani -p munio-store-local --exact --harness staging::kani_proofs::kani_validate_confined_file_name_blocks_traversal_and_reserved --solver cadical",
+            "kani -p munio-store-local --exact --harness staging::kani_proofs::kani_is_munio_orphan_temp_name_strict_syntax --solver cadical",
         ] {
             if !logged.contains(expected) {
                 return Err(format!(
                     "missing expected gate `{expected}` in log:\n{logged}"
+                ));
+            }
+        }
+        for kani_line in logged.lines().filter(|line| line.starts_with("kani ")) {
+            if !kani_line.contains("--output-format regular --log-file ") {
+                return Err(format!(
+                    "kani invocation missing regular log capture flags: {kani_line}"
                 ));
             }
         }
@@ -917,6 +930,32 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             return Err(format!(
                 "kani non-zero exit left descendant process {nonzero_descendant} alive"
             ));
+        }
+
+        // Kani log-output verification must fail closed on missing log, failed verification,
+        // or unsatisfied cover properties even when the subprocess exits 0.
+        for (mode, expected_err) in [
+            ("missing_log", "failed to read kani log"),
+            ("failed", "VERIFICATION:- SUCCESSFUL"),
+            ("unsat_cover", "UNSATISFIABLE"),
+        ] {
+            let bad_kani_out = Command::new(xtask_bin)
+                .args(["verify-kani", "--root", fixture_root_str])
+                .env("CARGO", &fake_cargo)
+                .env("FAKE_KANI_LOG_MODE", mode)
+                .output()
+                .map_err(|e| format!("spawn xtask verify-kani ({mode}): {e}"))?;
+            if bad_kani_out.status.success() {
+                return Err(format!(
+                    "xtask verify-kani unexpectedly succeeded under FAKE_KANI_LOG_MODE={mode}"
+                ));
+            }
+            let stderr = String::from_utf8_lossy(&bad_kani_out.stderr);
+            if !stderr.contains(expected_err) {
+                return Err(format!(
+                    "verify-kani ({mode}) stderr did not contain `{expected_err}`: {stderr}"
+                ));
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);

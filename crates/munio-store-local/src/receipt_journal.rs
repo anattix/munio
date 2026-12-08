@@ -4015,4 +4015,88 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn partial_journal_append_rolls_back_and_preserves_complete_write_on_sync_error()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let t = tenant("e1")?;
+
+        // 1. Partial write on a brand-new active journal rolls back to length 0 and syncs.
+        let fresh_dir = temp_dir("partial-append-fresh");
+        let mut fresh_journal = DurableReceiptJournal::open(&fresh_dir)?;
+        let r1 = sample_receipt_for(&t, "rcpt-fresh-1", 1, 0x11);
+        fault_injection::reset_counts();
+        fault_injection::fail_next_append_after_partial_write(12);
+        assert!(matches!(
+            fresh_journal.append_idempotent(r1.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(fault_injection::file_sync_successes() >= 1);
+        assert_eq!(
+            fs::metadata(fresh_dir.join(RECEIPTS_JOURNAL_FILE))?.len(),
+            0
+        );
+        assert!(fresh_journal.list_receipts(&t)?.is_empty());
+        assert!(fresh_journal.append_idempotent(r1.clone())?);
+        assert_eq!(fresh_journal.list_receipts(&t)?, vec![r1.clone()]);
+
+        // 2. Partial write on an existing non-empty journal truncates back to previous_len,
+        //    preserving prior committed receipts with no torn tail.
+        let r2 = sample_receipt_for(&t, "rcpt-fresh-2", 2, 0x22);
+        let expected_len_after_r1 = fs::metadata(fresh_dir.join(RECEIPTS_JOURNAL_FILE))?.len();
+        assert!(expected_len_after_r1 > 0);
+        fault_injection::reset_counts();
+        fault_injection::fail_next_append_after_partial_write(15);
+        assert!(matches!(
+            fresh_journal.append_idempotent(r2.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(fault_injection::file_sync_successes() >= 1);
+        assert_eq!(
+            fs::metadata(fresh_dir.join(RECEIPTS_JOURNAL_FILE))?.len(),
+            expected_len_after_r1
+        );
+        assert_eq!(fresh_journal.list_receipts(&t)?, vec![r1.clone()]);
+        assert!(fresh_journal.append_idempotent(r2.clone())?);
+        assert_eq!(
+            fresh_journal.list_receipts(&t)?,
+            vec![r1.clone(), r2.clone()]
+        );
+
+        // 3. When rollback itself fails, the journal fails closed with TornJournalTail and
+        //    recovers cleanly via explicit `repair_torn_journal_tail`.
+        let r3 = sample_receipt_for(&t, "rcpt-fresh-3", 3, 0x33);
+        fault_injection::reset_counts();
+        fault_injection::fail_next_append_after_partial_write(17);
+        fault_injection::fail_next_append_rollback();
+        assert!(matches!(
+            fresh_journal.append_idempotent(r3.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert_eq!(fault_injection::file_sync_successes(), 0);
+        assert!(matches!(
+            fresh_journal.list_receipts(&t),
+            Err(LocalStoreError::TornJournalTail(_))
+        ));
+        let repaired_tail = DurableReceiptJournal::repair_torn_journal_tail(&fresh_dir)?;
+        assert_eq!(repaired_tail.as_deref().map(<[u8]>::len), Some(17));
+        let mut repaired = DurableReceiptJournal::open(&fresh_dir)?;
+        assert_eq!(repaired.list_receipts(&t)?, vec![r1.clone(), r2.clone()]);
+
+        // 4. Post-write `sync_file` error after a complete write must NOT truncate the written
+        //    record so fresh-inode recovery preserves it intact.
+        let len_before_r3 = fs::metadata(fresh_dir.join(RECEIPTS_JOURNAL_FILE))?.len();
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            repaired.append_idempotent(r3.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+        let len_after_r3_sync_err = fs::metadata(fresh_dir.join(RECEIPTS_JOURNAL_FILE))?.len();
+        assert!(len_after_r3_sync_err > len_before_r3);
+        assert_eq!(repaired.list_receipts(&t)?, vec![r1, r2, r3]);
+
+        let _ = fs::remove_dir_all(&fresh_dir);
+        Ok(())
+    }
 }

@@ -33,34 +33,35 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   257 catalog capabilities, 13 named support profiles, fail-closed MDM prerequisite evaluation, and
   the `munio self capability resolve` CLI command (`ADR-0008`).
 - Durable tenant-scoped receipt port (`munio-contracts::ports::DurableReceiptStore`,
-  `ReceiptRecord`, `MAX_RECEIPT_ID_LEN`, `is_valid_receipt_id`) and local filesystem persistence
-  adapter (`munio-store-local`: `LocalFloorStore`, `DurableReceiptJournal`, `LocalStagingStore`,
-  `ExclusiveDirLock`, `FloorJournalCompaction`, `FloorJournalRepair`, `PendingIntentWithdrawal`,
-  and `ReceiptJournalRotation`) with write-ahead commit recovery (`commit.wal`) and corrupt-WAL
-  quarantine repair (`LocalFloorStore::repair_corrupt_wal`), floor-vs-journal consistency
-  cross-checking and generation-archiving floor journal compaction
-  (`LocalFloorStore::compact_floor_journal`), anchor-first fail-closed advance enforcement,
+  `ReceiptRecord`, `MAX_RECEIPT_ID_LEN`, `is_valid_receipt_id`).
+- Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `FloorJournalCompaction`,
+  `FloorJournalRepair`, `PendingIntentWithdrawal`) with write-ahead commit recovery (`commit.wal`)
+  and corrupt-WAL quarantine repair (`LocalFloorStore::repair_corrupt_wal`), floor-vs-journal
+  consistency cross-checking and generation-archiving floor journal compaction
+  (`LocalFloorStore::compact_floor_journal`), anchor-first fail-closed advance enforcement, and
   configurable per-tenant pending-intent quotas and generation-archiving withdrawal
   (`LocalFloorStore::open_with_limits`, `DEFAULT_MAX_PENDING_INTENTS_PER_TENANT`,
-  `LocalFloorStore::withdraw_pending_intent`), OS-backed exclusive advisory locking
-  (`File::try_lock`), prefix-verified receipt-journal tail synchronization, generation-archiving
+  `LocalFloorStore::withdraw_pending_intent`).
+- Durable receipt journal adapter (`munio-store-local`: `DurableReceiptJournal`,
+  `ReceiptJournalRotation`) with prefix-verified tail synchronization, generation-archiving
   receipt rotation (`DurableReceiptJournal::rotate_journal`), configurable active, sealed-index,
   and per-tenant receipt capacity bounds (`DurableReceiptJournal::open_with_bounds`,
   `DurableReceiptJournal::open_with_limits`, `DEFAULT_MAX_SEALED_INDEX_BYTES`,
   `DEFAULT_MAX_RECEIPTS_PER_TENANT`, `LocalStoreError::CapacityExceeded`), cross-handle
-  fresh-inode durability recovery preserving raw evidence bytes verbatim, explicit torn-tail
-  quarantine repair, store-kind and empty-directory initialization guards with strict Munio
-  orphan temp-file reclamation (including locked pre-initialization reclamation of orphaned
-  capability-probe and store-kind staging residue), strict canonical generation-archive suffix
-  validation and checked sequence progression, once-per-process runtime no-follow/reparse
-  capability checks, Unix `O_NOFOLLOW | O_NONBLOCK` / `(dev, ino)` regular-file identity and
-  directory-`fsync` durability guarantees, cross-target compile-verified Windows
-  `FILE_FLAG_OPEN_REPARSE_POINT` and reparse-point rejection (native Windows runtime execution
-  remains tracked in `ci/matrix.toml`, and Windows directory-handle `fsync` / Unix `(dev, ino)`
-  identity checks are unavailable in safe stdlib and documented as platform limitations),
-  cross-platform reserved-name confinement, bounded Kani proofs with enforced acceptance-cover
-  reachability for pure parser, confinement, temp-name, and WAL framing helpers, and zero
-  third-party dependencies.
+  fresh-inode durability recovery preserving raw evidence bytes verbatim, partial-append rollback
+  to prior length on short write, and explicit torn-tail quarantine repair.
+- Local staging and platform durability foundation (`munio-store-local`: `LocalStagingStore`,
+  `ExclusiveDirLock`) with OS-backed exclusive advisory locking (`File::try_lock`), store-kind and
+  empty-directory initialization guards with strict Munio orphan temp-file and pre-initialization
+  probe/store-kind residue reclamation, strict canonical generation-archive suffix validation and
+  checked sequence progression, once-per-process runtime no-follow/reparse capability checks,
+  Unix `O_NOFOLLOW | O_NONBLOCK` / `(dev, ino)` regular-file identity and directory-`fsync`
+  durability guarantees, cross-target compile-verified Windows `FILE_FLAG_OPEN_REPARSE_POINT` and
+  reparse-point rejection (native Windows runtime execution remains tracked in `ci/matrix.toml`,
+  and Windows directory-handle `fsync` / Unix `(dev, ino)` identity checks are unavailable in safe
+  stdlib and documented as platform limitations), cross-platform reserved-name confinement,
+  bounded Kani proofs with enforced cover reachability for pure parser, confinement, temp-name,
+  and WAL framing helpers, and zero third-party dependencies.
 
 ### Changed
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper

@@ -1440,6 +1440,15 @@ mod kani_proofs {
         }
 
         let parsed = split_wal_field_ranges(&buf[..len]);
+        kani::cover!(
+            matches!(parsed, Ok(WalFieldRanges::NoneAnchor(_))),
+            "wal framing reaches none-anchor acceptance"
+        );
+        kani::cover!(
+            matches!(parsed, Ok(WalFieldRanges::SomeAnchor(_, _))),
+            "wal framing reaches anchored acceptance"
+        );
+        kani::cover!(parsed.is_err(), "wal framing reaches rejection");
         match mode {
             0 => match parsed {
                 Ok(WalFieldRanges::NoneAnchor(r)) => {
