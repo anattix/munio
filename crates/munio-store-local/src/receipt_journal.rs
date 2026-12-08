@@ -4,22 +4,25 @@
 //! # Capacity Bounds and Rotation Lifecycle
 //!
 //! By default, the active receipt journal (`receipts.journal`) is bounded to
-//! [`MAX_STAGED_FILE_BYTES`] (`16 MiB`, roughly `80,000` records at ~200 bytes/record) and the
+//! [`MAX_STAGED_FILE_BYTES`] (`16 MiB`, roughly `80,000` records at ~200 bytes/record), the
 //! sealed deduplication index (`receipts.sealed.index`) is bounded to
 //! [`DEFAULT_MAX_SEALED_INDEX_BYTES`] (`64 MiB`, roughly `320,000` cumulative unique receipts across
-//! rotations). Callers needing different explicit bounds can open or repair stores with
-//! [`DurableReceiptJournal::open_with_bounds`] and
+//! rotations), and each tenant is bounded to [`DEFAULT_MAX_RECEIPTS_PER_TENANT`] (`4,096` retained
+//! unique receipts across sealed and active generations). Callers needing different explicit bounds
+//! can open or repair stores with [`DurableReceiptJournal::open_with_bounds`],
+//! [`DurableReceiptJournal::open_with_limits`], and
 //! [`DurableReceiptJournal::repair_torn_journal_tail_with_bounds`].
 //!
-//! Appending beyond the active bound fails closed with [`LocalStoreError::InvalidInput`]. Callers
-//! reclaim active journal capacity via [`DurableReceiptJournal::rotate_journal`], which verifies
-//! that the combined sealed index fits within `max_sealed_bytes` (failing closed with
-//! [`LocalStoreError::CapacityExceeded`] before creating any generation archive if the sealed index
-//! bound would be exceeded), archives the active journal into an immutable sequential generation
-//! (`receipts.journal.gen.*`), persists all prior receipts in `receipts.sealed.index`, and resets
-//! `receipts.journal` atomically so historical receipts remain deduplicated and conflict-checked
-//! across rotations. Once `receipts.sealed.index` reaches its configured capacity bound, callers
-//! must configure a higher bound or transition to a backend store with external index retention.
+//! Appending beyond the active byte bound or per-tenant receipt quota fails closed with
+//! [`LocalStoreError::CapacityExceeded`]. Callers reclaim active journal capacity via
+//! [`DurableReceiptJournal::rotate_journal`], which verifies that the combined sealed index fits
+//! within `max_sealed_bytes` (failing closed with [`LocalStoreError::CapacityExceeded`] before
+//! creating any generation archive if the sealed index bound would be exceeded), archives the
+//! active journal into an immutable sequential generation (`receipts.journal.gen.*`), persists all
+//! prior receipts in `receipts.sealed.index`, and resets `receipts.journal` atomically so
+//! historical receipts remain deduplicated and conflict-checked across rotations. Once
+//! `receipts.sealed.index` reaches its configured capacity bound, callers must configure a higher
+//! bound or transition to a backend store with external index retention.
 
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
@@ -34,15 +37,22 @@ use munio_contracts::ports::{DurableReceiptStore, ReceiptRecord, is_valid_receip
 use crate::LocalStoreError;
 use crate::staging::{
     ExclusiveDirLock, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND, append_line_and_sync_bounded,
-    atomic_write_raw_unchecked, ensure_dir_durable, ensure_store_kind, open_regular_file_for_sync,
-    open_regular_file_read, parse_canonical_u64, preflight_append_target,
-    quarantine_torn_tail_bytes_bounded, read_bounded_from_file, read_regular_file_bounded,
-    reclaim_orphan_temp_files, split_lf_lines, sync_dir, sync_file, write_next_generation_file,
+    atomic_write_raw_unchecked, ensure_dir_durable, ensure_store_kind, open_regular_file_read,
+    parse_canonical_u64, preflight_append_target, quarantine_torn_tail_bytes_bounded,
+    read_bounded_from_file, read_regular_file_bounded, reclaim_orphan_temp_files, split_lf_lines,
+    verify_nofollow_runtime_capability, write_next_generation_file,
 };
 
 /// Default maximum permitted byte length of the cumulative sealed deduplication index
 /// (`receipts.sealed.index`, `64 MiB`, roughly `320,000` unique receipts).
 pub const DEFAULT_MAX_SEALED_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default maximum number of retained unique receipts permitted per tenant across sealed and
+/// active generations.
+///
+/// Bounds single-tenant accumulation in a shared local journal so one tenant cannot exhaust active
+/// or sealed capacity for other tenants.
+pub const DEFAULT_MAX_RECEIPTS_PER_TENANT: usize = 4_096;
 
 const RECEIPT_RECORD_VERSION: &str = "rcpt-v1";
 const RECEIPTS_JOURNAL_FILE: &str = "receipts.journal";
@@ -206,8 +216,9 @@ struct JournalState {
     sealed_synced_len: u64,
     #[cfg(unix)]
     sealed_synced_stamp: Option<FileStamp>,
-    sealed_durable_verified: bool,
-    sealed_needs_fresh_inode: bool,
+    sealed_durable_len: Option<u64>,
+    #[cfg(unix)]
+    sealed_durable_file_id: Option<(u64, u64)>,
 
     active_entries: Vec<ReceiptRecord>,
     active_index: BTreeMap<(TenantId, String), usize>,
@@ -218,7 +229,6 @@ struct JournalState {
     active_durable_len: Option<u64>,
     #[cfg(unix)]
     active_durable_file_id: Option<(u64, u64)>,
-    active_needs_fresh_inode: bool,
 
     #[cfg(test)]
     sealed_reloads: usize,
@@ -290,7 +300,6 @@ impl JournalState {
         self.active_synced_offset = 0;
         self.active_prefix_hash = PrefixHash::default();
         self.active_durable_len = None;
-        self.active_needs_fresh_inode = false;
         #[cfg(unix)]
         {
             self.active_synced_stamp = None;
@@ -302,12 +311,48 @@ impl JournalState {
         self.sealed_entries.clear();
         self.sealed_index.clear();
         self.sealed_synced_len = 0;
-        self.sealed_durable_verified = false;
-        self.sealed_needs_fresh_inode = false;
+        self.sealed_durable_len = None;
         #[cfg(unix)]
         {
             self.sealed_synced_stamp = None;
+            self.sealed_durable_file_id = None;
         }
+    }
+
+    fn invalidate_sealed_durability(&mut self) {
+        self.sealed_durable_len = None;
+        #[cfg(unix)]
+        {
+            self.sealed_durable_file_id = None;
+        }
+    }
+
+    fn mark_sealed_durable(&mut self, meta: &Metadata) {
+        self.sealed_durable_len = Some(meta.len());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.sealed_durable_file_id = Some((meta.dev(), meta.ino()));
+        }
+    }
+
+    fn is_sealed_durable_at(&self, path: &Path) -> Result<bool, LocalStoreError> {
+        let Some(expected_len) = self.sealed_durable_len else {
+            return Ok(false);
+        };
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.sealed_durable_file_id != Some((meta.dev(), meta.ino())) {
+                return Ok(false);
+            }
+        }
+        Ok(meta.len() == expected_len)
     }
 
     fn invalidate_active_durability(&mut self) {
@@ -331,7 +376,11 @@ impl JournalState {
         let Some(expected_len) = self.active_durable_len else {
             return Ok(false);
         };
-        let meta = fs::symlink_metadata(path)?;
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -408,7 +457,7 @@ impl JournalState {
         self.sealed_entries = rebuilt_entries;
         self.sealed_index = rebuilt_index;
         self.sealed_synced_len = file_len;
-        self.sealed_durable_verified = false;
+        self.invalidate_sealed_durability();
         #[cfg(unix)]
         {
             self.sealed_synced_stamp = Some(stamp);
@@ -450,8 +499,8 @@ impl JournalState {
 
         let file_len = fmeta.len();
         if file_len > max_bytes {
-            return Err(LocalStoreError::InvalidInput(
-                "file exceeds maximum permitted size",
+            return Err(LocalStoreError::CapacityExceeded(
+                "active receipt journal exceeds configured capacity bound",
             ));
         }
 
@@ -530,8 +579,8 @@ impl JournalState {
             .take(max_bytes.saturating_add(1))
             .read_to_end(&mut buf)?;
         if (buf.len() as u64) > max_bytes {
-            return Err(LocalStoreError::InvalidInput(
-                "file exceeds maximum permitted size",
+            return Err(LocalStoreError::CapacityExceeded(
+                "active receipt journal exceeds configured capacity bound",
             ));
         }
         let mut prefix_hash = PrefixHash::default();
@@ -589,6 +638,7 @@ pub struct DurableReceiptJournal {
     root: PathBuf,
     max_bytes: u64,
     max_sealed_bytes: u64,
+    max_receipts_per_tenant: usize,
     state: Mutex<JournalState>,
 }
 
@@ -601,11 +651,12 @@ impl DurableReceiptJournal {
         Self::open_with_bounds(root, max_bytes, DEFAULT_MAX_SEALED_INDEX_BYTES)
     }
 
-    /// Open or initialize a durable receipt journal rooted at `root` with explicit active and
-    /// sealed-index byte capacity bounds.
+    /// Open or initialize a durable receipt journal rooted at `root` with explicit active byte,
+    /// sealed-index byte, and per-tenant receipt capacity limits.
     ///
-    /// Verifies store-kind isolation (`.munio-store-kind`), flushes the root directory and any
-    /// unsynced ancestor directories, reclaims orphaned `.tmp.*` files, and replays every existing
+    /// Verifies store-kind isolation (`.munio-store-kind`), runs the once-per-process no-follow
+    /// capability check, flushes the root directory and any unsynced ancestor directories,
+    /// reclaims orphaned Munio `.tmp.<confined>.<pid>.<seq>` files, and replays every existing
     /// record from `receipts.sealed.index` (if present) and `receipts.journal`, failing closed on
     /// any corrupted line, torn trailing line, capacity overflow, or conflicting duplicate
     /// `(tenant_id, receipt_id)`.
@@ -616,19 +667,21 @@ impl DurableReceiptJournal {
     /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::ConflictingReceipt`],
     /// [`LocalStoreError::CapacityExceeded`], [`LocalStoreError::InvalidInput`],
     /// [`LocalStoreError::LockContended`], or [`LocalStoreError::Io`].
-    pub fn open_with_bounds(
+    pub fn open_with_limits(
         root: impl Into<PathBuf>,
         max_active_bytes: u64,
         max_sealed_bytes: u64,
+        max_receipts_per_tenant: usize,
     ) -> Result<Self, LocalStoreError> {
-        if max_active_bytes == 0 || max_sealed_bytes == 0 {
+        if max_active_bytes == 0 || max_sealed_bytes == 0 || max_receipts_per_tenant == 0 {
             return Err(LocalStoreError::InvalidInput(
-                "journal byte bounds must be non-zero",
+                "journal capacity bounds must be non-zero",
             ));
         }
         let root = root.into();
         ensure_dir_durable(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
+        verify_nofollow_runtime_capability(&root)?;
         ensure_store_kind(
             &root,
             RECEIPT_STORE_KIND,
@@ -641,12 +694,37 @@ impl DurableReceiptJournal {
             root,
             max_bytes: max_active_bytes,
             max_sealed_bytes,
+            max_receipts_per_tenant,
             state: Mutex::new(state),
         })
     }
 
+    /// Open or initialize a durable receipt journal rooted at `root` with explicit active and
+    /// sealed-index byte capacity bounds and the default per-tenant receipt quota
+    /// ([`DEFAULT_MAX_RECEIPTS_PER_TENANT`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreKindMismatch`], [`LocalStoreError::TornJournalTail`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::ConflictingReceipt`],
+    /// [`LocalStoreError::CapacityExceeded`], [`LocalStoreError::InvalidInput`],
+    /// [`LocalStoreError::LockContended`], or [`LocalStoreError::Io`].
+    pub fn open_with_bounds(
+        root: impl Into<PathBuf>,
+        max_active_bytes: u64,
+        max_sealed_bytes: u64,
+    ) -> Result<Self, LocalStoreError> {
+        Self::open_with_limits(
+            root,
+            max_active_bytes,
+            max_sealed_bytes,
+            DEFAULT_MAX_RECEIPTS_PER_TENANT,
+        )
+    }
+
     /// Open or initialize a durable receipt journal rooted at `root` with default bounds
-    /// ([`MAX_STAGED_FILE_BYTES`] active, [`DEFAULT_MAX_SEALED_INDEX_BYTES`] sealed index).
+    /// ([`MAX_STAGED_FILE_BYTES`] active, [`DEFAULT_MAX_SEALED_INDEX_BYTES`] sealed index,
+    /// [`DEFAULT_MAX_RECEIPTS_PER_TENANT`] per tenant).
     ///
     /// # Errors
     ///
@@ -655,38 +733,31 @@ impl DurableReceiptJournal {
     /// [`LocalStoreError::CapacityExceeded`], [`LocalStoreError::InvalidInput`],
     /// [`LocalStoreError::LockContended`], or [`LocalStoreError::Io`].
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, LocalStoreError> {
-        Self::open_with_bounds(root, MAX_STAGED_FILE_BYTES, DEFAULT_MAX_SEALED_INDEX_BYTES)
+        Self::open_with_limits(
+            root,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_SEALED_INDEX_BYTES,
+            DEFAULT_MAX_RECEIPTS_PER_TENANT,
+        )
     }
 
     fn ensure_sealed_durable_locked(
         &self,
         state: &mut JournalState,
     ) -> Result<(), LocalStoreError> {
-        if state.sealed_durable_verified {
+        let sealed_path = self.root.join(RECEIPTS_SEALED_INDEX_FILE);
+        if state.is_sealed_durable_at(&sealed_path)? {
             return Ok(());
         }
-        let sealed_path = self.root.join(RECEIPTS_SEALED_INDEX_FILE);
-        let Some((file, fmeta)) = open_regular_file_for_sync(&sealed_path)? else {
+        state.invalidate_sealed_durability();
+        let Some((file, _fmeta)) = open_regular_file_read(&sealed_path)? else {
             return Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index disappeared during locked sync",
             ));
         };
-        if !state.sealed_needs_fresh_inode {
-            if let Err(err) = sync_file(&file) {
-                state.sealed_needs_fresh_inode = true;
-                return Err(err);
-            }
-            sync_dir(&self.root)?;
-            state.sealed_synced_len = fmeta.len();
-            state.sealed_durable_verified = true;
-            #[cfg(unix)]
-            {
-                state.sealed_synced_stamp = Some(FileStamp::from_meta(&fmeta));
-            }
-            return Ok(());
-        }
-        // Prior file-sync error on this handle: move exact validated raw bytes (preserving any
-        // redundant evidence lines verbatim) onto a fresh inode.
+        // Unverified sealed index (fresh handle, reopen, or externally replaced file):
+        // conservatively move exact validated raw bytes (preserving any redundant evidence lines
+        // verbatim) onto a fresh durable inode instead of trusting a no-op fsync.
         let raw_bytes =
             read_bounded_from_file(file, self.max_sealed_bytes).map_err(|err| match err {
                 LocalStoreError::InvalidInput(_) => LocalStoreError::CapacityExceeded(
@@ -702,8 +773,7 @@ impl DurableReceiptJournal {
         )?;
         let sealed_meta = fs::symlink_metadata(&sealed_path)?;
         state.sealed_synced_len = sealed_meta.len();
-        state.sealed_durable_verified = true;
-        state.sealed_needs_fresh_inode = false;
+        state.mark_sealed_durable(&sealed_meta);
         #[cfg(unix)]
         {
             state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
@@ -720,28 +790,21 @@ impl DurableReceiptJournal {
             return Ok(());
         }
         state.invalidate_active_durability();
-        let Some((file, fmeta)) = open_regular_file_for_sync(&path)? else {
+        let Some((file, _fmeta)) = open_regular_file_read(&path)? else {
             return Err(LocalStoreError::CorruptedRecord(
                 "active receipt journal disappeared during locked sync",
             ));
         };
-        if !state.active_needs_fresh_inode {
-            if let Err(err) = sync_file(&file) {
-                state.active_needs_fresh_inode = true;
-                return Err(err);
-            }
-            sync_dir(&self.root)?;
-            state.mark_active_durable(&fmeta);
-            #[cfg(unix)]
-            {
-                state.active_synced_stamp = Some(FileStamp::from_meta(&fmeta));
-            }
-            return Ok(());
-        }
-        // Prior append/sync I/O error on this handle: move exact validated raw bytes (preserving
-        // any redundant evidence lines verbatim) onto a fresh inode instead of trusting a no-op
-        // fsync on the previously errored inode.
-        let raw_bytes = read_bounded_from_file(file, self.max_bytes)?;
+        // Unverified active journal (fresh handle, reopen, or externally grown after another
+        // handle's failed sync): conservatively move exact validated raw bytes (preserving any
+        // redundant evidence lines verbatim) onto a fresh durable inode instead of trusting a
+        // no-op fsync on an inode whose prior writeback error may already have been consumed.
+        let raw_bytes = read_bounded_from_file(file, self.max_bytes).map_err(|err| match err {
+            LocalStoreError::InvalidInput(_) => LocalStoreError::CapacityExceeded(
+                "active receipt journal exceeds configured capacity bound",
+            ),
+            other => other,
+        })?;
         let _ = atomic_write_raw_unchecked(
             &self.root,
             RECEIPTS_JOURNAL_FILE,
@@ -754,7 +817,6 @@ impl DurableReceiptJournal {
         state.active_synced_offset = meta.len();
         state.active_prefix_hash = prefix_hash;
         state.mark_active_durable(&meta);
-        state.active_needs_fresh_inode = false;
         #[cfg(unix)]
         {
             state.active_synced_stamp = Some(FileStamp::from_meta(&meta));
@@ -845,8 +907,7 @@ impl DurableReceiptJournal {
         state.sealed_entries = combined_sealed;
         state.sealed_index = new_sealed_index;
         state.sealed_synced_len = sealed_meta.len();
-        state.sealed_durable_verified = true;
-        state.sealed_needs_fresh_inode = false;
+        state.mark_sealed_durable(&sealed_meta);
         #[cfg(unix)]
         {
             state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
@@ -1013,12 +1074,25 @@ impl DurableReceiptStore for DurableReceiptJournal {
             return Ok(false);
         }
 
-        let needs_fresh_inode = state.active_needs_fresh_inode;
+        let tenant_receipt_count = state
+            .sealed_entries
+            .iter()
+            .chain(state.active_entries.iter())
+            .filter(|entry| entry.tenant_id == receipt.tenant_id)
+            .count();
+        if tenant_receipt_count >= self.max_receipts_per_tenant {
+            return Err(LocalStoreError::CapacityExceeded(
+                "tenant exceeded maximum retained receipts",
+            ));
+        }
+
+        let was_verified = state.is_active_durable_at(&path)?;
         state.invalidate_active_durability();
         let line = encode_receipt(&receipt);
-        let _ = preflight_append_target(&path, line.len() as u64, self.max_bytes)?;
-        state.active_needs_fresh_inode = true;
-        if needs_fresh_inode {
+        let existing_lmeta = preflight_append_target(&path, line.len() as u64, self.max_bytes)?;
+        if existing_lmeta.is_none() || was_verified {
+            append_line_and_sync_bounded(&path, &line, self.max_bytes)?;
+        } else {
             let mut combined =
                 read_regular_file_bounded(&path, self.max_bytes)?.unwrap_or_default();
             combined.extend_from_slice(line.as_bytes());
@@ -1028,10 +1102,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
                 &combined,
                 self.max_bytes,
             )?;
-        } else {
-            append_line_and_sync_bounded(&path, &line, self.max_bytes)?;
         }
-        state.active_needs_fresh_inode = false;
 
         let meta = fs::symlink_metadata(&path)?;
         state.active_synced_offset = meta.len();
@@ -1287,14 +1358,14 @@ mod tests {
         let r2 = sample_receipt_for(&t, "rcpt-cap-2", 2, 0x20);
         assert!(matches!(
             bounded.append_idempotent(r2),
-            Err(LocalStoreError::InvalidInput(_))
+            Err(LocalStoreError::CapacityExceeded(_))
         ));
         assert_eq!(bounded.list_receipts(&t)?.len(), 1);
         let reopened_exact = DurableReceiptJournal::open_with_max_bytes(&cap_dir, line_len)?;
         assert_eq!(reopened_exact.list_receipts(&t)?, vec![r1]);
         assert!(matches!(
             DurableReceiptJournal::open_with_max_bytes(&cap_dir, line_len - 1),
-            Err(LocalStoreError::InvalidInput(_))
+            Err(LocalStoreError::CapacityExceeded(_))
         ));
 
         let _ = fs::remove_dir_all(&dir);
@@ -1400,11 +1471,16 @@ mod tests {
     #[test]
     fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStoreError> {
         let dir = temp_dir("staging");
-        fs::create_dir_all(&dir)?;
-        // Orphan `.tmp.*` regular file is reclaimed during `LocalStagingStore::open`.
-        fs::write(dir.join(".tmp.stale.99"), b"orphan")?;
+        // Initialize on an empty directory first; then verify only Munio-pattern orphan
+        // `.tmp.<confined>.<pid>.<seq>` files are reclaimed on reopen while unrelated `.tmp.*`
+        // files are preserved untouched.
+        let _init = LocalStagingStore::open(&dir)?;
+        fs::write(dir.join(".tmp.stale.1234.99"), b"orphan")?;
+        fs::write(dir.join(".tmp.unrelated"), b"keep")?;
         let store = LocalStagingStore::open(&dir)?;
-        assert!(!dir.join(".tmp.stale.99").exists());
+        assert!(!dir.join(".tmp.stale.1234.99").exists());
+        assert!(dir.join(".tmp.unrelated").exists());
+        fs::remove_file(dir.join(".tmp.unrelated"))?;
 
         assert_eq!(store.read("missing.bin")?, None);
         let written = store.write_atomic("snapshot_01.bin", b"payload-bytes")?;
@@ -1437,6 +1513,7 @@ mod tests {
             "pending.journal.torn.1.0",
             "receipts.journal.torn.1.0",
             "floors.journal.gen.00000001",
+            "pending.journal.gen.00000001",
             "receipts.journal.gen.00000001",
             "commit.wal.corrupt.1.0",
             "trailing.",
@@ -1488,7 +1565,7 @@ mod tests {
         let bounded_log = dir.join("bounded.log");
         assert!(matches!(
             crate::staging::append_line_and_sync_bounded(&bounded_log, "12345\n", 5),
-            Err(LocalStoreError::InvalidInput(_))
+            Err(LocalStoreError::CapacityExceeded(_))
         ));
         let exact_log = dir.join("exact.log");
         crate::staging::append_line_and_sync_bounded(&exact_log, "1234\n", 5)?;
@@ -1496,7 +1573,7 @@ mod tests {
         crate::staging::append_line_and_sync_bounded(&bounded_log, "1234\n", 8)?;
         assert!(matches!(
             crate::staging::append_line_and_sync_bounded(&bounded_log, "5678\n", 8),
-            Err(LocalStoreError::InvalidInput(_))
+            Err(LocalStoreError::CapacityExceeded(_))
         ));
         crate::staging::append_line_and_sync_bounded(&bounded_log, "56\n", 8)?;
         assert_eq!(fs::read_to_string(&bounded_log)?, "1234\n56\n");
@@ -1589,11 +1666,13 @@ mod tests {
             crate::staging::reclaim_orphan_temp_files(&dir.join("nonexistent-dir"))?,
             0
         );
-        fs::create_dir_all(dir.join(".tmp.keepdir"))?;
-        fs::write(dir.join(".tmp.reclaim-me"), b"junk")?;
+        fs::create_dir_all(dir.join(".tmp.keepdir.42.1"))?;
+        fs::write(dir.join(".tmp.keep-unrelated"), b"keep")?;
+        fs::write(dir.join(".tmp.reclaim-me.42.7"), b"junk")?;
         assert_eq!(crate::staging::reclaim_orphan_temp_files(&dir)?, 1);
-        assert!(dir.join(".tmp.keepdir").is_dir());
-        assert!(!dir.join(".tmp.reclaim-me").exists());
+        assert!(dir.join(".tmp.keepdir.42.1").is_dir());
+        assert!(dir.join(".tmp.keep-unrelated").exists());
+        assert!(!dir.join(".tmp.reclaim-me.42.7").exists());
 
         // Legacy directory without `.munio-store-kind` containing conflicting layout entry fails closed.
         let legacy_dir = temp_dir("legacy-conflict");
@@ -2003,7 +2082,7 @@ mod tests {
         assert!(journal.append_idempotent(r2.clone())?);
         assert!(matches!(
             journal.append_idempotent(r3.clone()),
-            Err(LocalStoreError::InvalidInput(_))
+            Err(LocalStoreError::CapacityExceeded(_))
         ));
 
         // Rotate generation 1: archives `r1, r2`, updates `receipts.sealed.index`, resets active.
@@ -2419,10 +2498,6 @@ mod tests {
                 crate::staging::open_regular_file_read(&junction),
                 Err(LocalStoreError::InvalidInput(_))
             ));
-            assert!(matches!(
-                crate::staging::open_regular_file_for_sync(&junction),
-                Err(LocalStoreError::InvalidInput(_))
-            ));
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -2778,9 +2853,11 @@ mod tests {
             ((am.dev(), am.ino()), (sm.dev(), sm.ino()))
         };
 
-        // 1. Fresh handle `contains` on active and sealed preserves exact raw bytes and inode while
-        //    still establishing file + dir sync durability.
-        let h_contains = DurableReceiptJournal::open(&dir)?;
+        // 1. Fresh handle `contains` on active and sealed conservatively establishes fresh-inode
+        //    durability while preserving exact raw bytes (including duplicate lines) verbatim;
+        //    subsequent reads and duplicate appends on that verified handle keep the fresh inode
+        //    with zero extra syncs.
+        let mut h_contains = DurableReceiptJournal::open(&dir)?;
         fault_injection::reset_counts();
         assert!(h_contains.contains(&t, "rcpt-dup-1")?);
         assert!(fault_injection::file_sync_successes() >= 1);
@@ -2792,17 +2869,46 @@ mod tests {
         assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
         assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
         #[cfg(unix)]
+        let (active_id_verified, sealed_id_verified) = {
+            use std::os::unix::fs::MetadataExt;
+            let am = fs::symlink_metadata(&active_path)?;
+            let sm = fs::symlink_metadata(&sealed_path)?;
+            let aid = (am.dev(), am.ino());
+            let sid = (sm.dev(), sm.ino());
+            assert_ne!(aid, active_id_before);
+            assert_ne!(sid, sealed_id_before);
+            (aid, sid)
+        };
+        fault_injection::reset_counts();
+        assert!(h_contains.contains(&t, "rcpt-dup-1")?);
+        assert!(h_contains.contains(&t, "rcpt-sealed-dup-1")?);
+        assert_eq!(
+            h_contains.list_receipts(&t)?,
+            vec![
+                r_sealed_1.clone(),
+                r_sealed_2.clone(),
+                r1.clone(),
+                r2.clone(),
+            ]
+        );
+        assert!(!h_contains.append_idempotent(r1.clone())?);
+        assert!(!h_contains.append_idempotent(r_sealed_1.clone())?);
+        assert_eq!(fault_injection::file_sync_successes(), 0);
+        assert_eq!(fault_injection::dir_sync_successes(), 0);
+        assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
+        assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
+        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let am = fs::symlink_metadata(&active_path)?;
             let sm = fs::symlink_metadata(&sealed_path)?;
-            assert_eq!((am.dev(), am.ino()), active_id_before);
-            assert_eq!((sm.dev(), sm.ino()), sealed_id_before);
+            assert_eq!((am.dev(), am.ino()), active_id_verified);
+            assert_eq!((sm.dev(), sm.ino()), sealed_id_verified);
         }
         drop(h_contains);
 
-        // 2. Fresh handle `list_receipts` and duplicate `append_idempotent` also preserve exact
-        //    raw bytes and inode for both active and sealed files.
+        // 2. Fresh handle `list_receipts` and duplicate `append_idempotent` also establish
+        //    fresh-inode durability while preserving exact raw bytes verbatim for active and sealed.
         let mut h_list = DurableReceiptJournal::open(&dir)?;
         assert_eq!(
             h_list.list_receipts(&t)?,
@@ -2818,13 +2924,16 @@ mod tests {
         assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
         assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
         #[cfg(unix)]
-        {
+        let (active_id_after_list, sealed_id_after_list) = {
             use std::os::unix::fs::MetadataExt;
             let am = fs::symlink_metadata(&active_path)?;
             let sm = fs::symlink_metadata(&sealed_path)?;
-            assert_eq!((am.dev(), am.ino()), active_id_before);
-            assert_eq!((sm.dev(), sm.ino()), sealed_id_before);
-        }
+            let aid = (am.dev(), am.ino());
+            let sid = (sm.dev(), sm.ino());
+            assert_ne!(aid, active_id_verified);
+            assert_ne!(sid, sealed_id_verified);
+            (aid, sid)
+        };
         drop(h_list);
 
         // 3. After a file-sync EIO on a handle, retry recovers via a fresh inode while STILL
@@ -2841,7 +2950,7 @@ mod tests {
         {
             use std::os::unix::fs::MetadataExt;
             let am = fs::symlink_metadata(&active_path)?;
-            assert_ne!((am.dev(), am.ino()), active_id_before);
+            assert_ne!((am.dev(), am.ino()), active_id_after_list);
         }
 
         fault_injection::fail_next_file_syncs(1);
@@ -2855,7 +2964,7 @@ mod tests {
         {
             use std::os::unix::fs::MetadataExt;
             let sm = fs::symlink_metadata(&sealed_path)?;
-            assert_ne!((sm.dev(), sm.ino()), sealed_id_before);
+            assert_ne!((sm.dev(), sm.ino()), sealed_id_after_list);
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -2948,6 +3057,7 @@ mod tests {
         let active_path = dir.join(RECEIPTS_JOURNAL_FILE);
         let seed_raw = format!("{}{}", encode_receipt(&r0), encode_receipt(&r0));
         fs::write(&active_path, seed_raw.as_bytes())?;
+        assert!(journal.contains(&t, "rcpt-seed")?);
 
         #[cfg(unix)]
         let inode_before_a = {
@@ -3023,6 +3133,343 @@ mod tests {
         assert!(journal.contains(&t, "rcpt-d")?);
         assert!(!journal.contains(&t, "rcpt-e")?);
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_sync_failure_recovery_enforces_fresh_inode_across_reopen_and_second_handle()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let dir = temp_dir("receipt-cross-handle-recovery");
+        let t = tenant("e5")?;
+        let r0 = sample_receipt_for(&t, "rcpt-seed", 1, 0x10);
+        let r1 = sample_receipt_for(&t, "rcpt-1", 2, 0x20);
+        let r2 = sample_receipt_for(&t, "rcpt-2", 3, 0x30);
+        let r3 = sample_receipt_for(&t, "rcpt-3", 4, 0x40);
+        let r4 = sample_receipt_for(&t, "rcpt-4", 5, 0x50);
+        let r5 = sample_receipt_for(&t, "rcpt-5", 6, 0x60);
+
+        let active_path = dir.join(RECEIPTS_JOURNAL_FILE);
+        let sealed_path = dir.join(RECEIPTS_SEALED_INDEX_FILE);
+        let mut h1 = DurableReceiptJournal::open(&dir)?;
+        let seed_raw = format!("{}{}", encode_receipt(&r0), encode_receipt(&r0));
+        fs::write(&active_path, seed_raw.as_bytes())?;
+        assert!(h1.contains(&t, "rcpt-seed")?);
+
+        #[cfg(unix)]
+        let inode_of = |path: &Path| -> Result<(u64, u64), LocalStoreError> {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(path)?;
+            Ok((m.dev(), m.ino()))
+        };
+
+        // 1. Failed in-place append on `h1` followed by drop + reopen -> `contains` replaces inode
+        //    and preserves duplicate-bearing raw bytes verbatim.
+        #[cfg(unix)]
+        let ino1 = inode_of(&active_path)?;
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            h1.append_idempotent(r1.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+        let expected1 = format!("{seed_raw}{}", encode_receipt(&r1));
+        drop(h1);
+
+        let mut h_reopen = DurableReceiptJournal::open(&dir)?;
+        assert!(h_reopen.contains(&t, "rcpt-1")?);
+        assert_eq!(fs::read(&active_path)?, expected1.as_bytes());
+        #[cfg(unix)]
+        let ino2 = {
+            let id = inode_of(&active_path)?;
+            assert_ne!(id, ino1);
+            id
+        };
+
+        // 2. Second handle opened BEFORE failure recovers via `list_receipts` on a fresh inode,
+        //    and another handle opened BEFORE failure recovers via duplicate + new `append_idempotent`.
+        let mut h_second = DurableReceiptJournal::open(&dir)?;
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            h_reopen.append_idempotent(r2.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+        let expected2 = format!("{expected1}{}", encode_receipt(&r2));
+        assert_eq!(h_second.list_receipts(&t)?.len(), 3);
+        assert_eq!(fs::read(&active_path)?, expected2.as_bytes());
+        #[cfg(unix)]
+        let ino3 = {
+            let id = inode_of(&active_path)?;
+            assert_ne!(id, ino2);
+            id
+        };
+
+        // `h_second` is verified at `(ino3, expected2.len())`. Simulate a failed in-place append
+        // of `r3` on `ino3` (same inode, larger length `L1 -> L2`): `h_second` must invalidate its
+        // cached durability and rewrite onto a fresh durable inode on duplicate `append_idempotent`.
+        let mut raw_append = fs::OpenOptions::new().append(true).open(&active_path)?;
+        raw_append.write_all(encode_receipt(&r3).as_bytes())?;
+        drop(raw_append);
+        let expected3 = format!("{expected2}{}", encode_receipt(&r3));
+        assert!(!h_second.append_idempotent(r3.clone())?);
+        assert_eq!(fs::read(&active_path)?, expected3.as_bytes());
+        #[cfg(unix)]
+        let ino4 = {
+            let id = inode_of(&active_path)?;
+            assert_ne!(id, ino3);
+            id
+        };
+
+        // `h_reopen` (stale after failure) appending a brand-new record `r4` also establishes a
+        // fresh durable inode with all preceding raw bytes intact.
+        let expected4 = format!("{expected3}{}", encode_receipt(&r4));
+        assert!(h_reopen.append_idempotent(r4.clone())?);
+        assert_eq!(fs::read(&active_path)?, expected4.as_bytes());
+        #[cfg(unix)]
+        assert_ne!(inode_of(&active_path)?, ino4);
+
+        // 3. Sealed index: rotate, verify on `h_reopen`, fail sync on freshly opened handle, then
+        //    reopen and confirm `contains`, `list_receipts`, and duplicate `append_idempotent`
+        //    re-establish fresh-inode durability for `receipts.sealed.index`.
+        let _ = h_reopen.rotate_journal()?;
+        assert!(h_reopen.append_idempotent(r5.clone())?);
+        #[cfg(unix)]
+        let sealed_ino1 = inode_of(&sealed_path)?;
+        let h_sealed_fail = DurableReceiptJournal::open(&dir)?;
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            h_sealed_fail.contains(&t, "rcpt-seed"),
+            Err(LocalStoreError::Io(_))
+        ));
+        drop(h_sealed_fail);
+        let mut h_sealed_reopen = DurableReceiptJournal::open(&dir)?;
+        assert!(!h_sealed_reopen.append_idempotent(r0)?);
+        #[cfg(unix)]
+        assert_ne!(inode_of(&sealed_path)?, sealed_ino1);
+
+        // 4. Verify durability state transitions when files are invalidated or removed externally
+        //    (NotFound -> Ok(false), never Err(Io(NotFound))):
+        assert!(h_sealed_reopen.contains(&t, "rcpt-5")?);
+        {
+            let mut st = h_sealed_reopen.lock_state();
+            assert!(st.is_sealed_durable_at(&sealed_path)?);
+            assert!(st.is_active_durable_at(&active_path)?);
+            assert!(!st.is_sealed_durable_at(&dir.join("missing.sealed.index"))?);
+            assert!(!st.is_active_durable_at(&dir.join("missing.active.journal"))?);
+            st.invalidate_sealed_durability();
+            assert!(!st.is_sealed_durable_at(&sealed_path)?);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_per_tenant_quota_isolates_tenants_across_sealed_and_active_generations()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("receipt-per-tenant-quota");
+        assert!(matches!(
+            DurableReceiptJournal::open_with_limits(&dir, 0, DEFAULT_MAX_SEALED_INDEX_BYTES, 2),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            DurableReceiptJournal::open_with_limits(&dir, MAX_STAGED_FILE_BYTES, 0, 2),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            DurableReceiptJournal::open_with_limits(
+                &dir,
+                MAX_STAGED_FILE_BYTES,
+                DEFAULT_MAX_SEALED_INDEX_BYTES,
+                0
+            ),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+
+        let mut journal = DurableReceiptJournal::open_with_limits(
+            &dir,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_SEALED_INDEX_BYTES,
+            2,
+        )?;
+        let tenant_a = tenant("c1")?;
+        let tenant_b = tenant("c2")?;
+
+        let a1 = sample_receipt_for(&tenant_a, "rcpt-a1", 1, 0xA1);
+        let a2 = sample_receipt_for(&tenant_a, "rcpt-a2", 2, 0xA2);
+        let a3 = sample_receipt_for(&tenant_a, "rcpt-a3", 3, 0xA3);
+        let b1 = sample_receipt_for(&tenant_b, "rcpt-b1", 1, 0xB1);
+        let b2 = sample_receipt_for(&tenant_b, "rcpt-b2", 2, 0xB2);
+
+        // Tenant A appends 1 receipt, rotates it into `receipts.sealed.index`, then appends a 2nd
+        // active receipt: combined sealed + active count reaches its quota of 2.
+        assert!(journal.append_idempotent(a1.clone())?);
+        let _ = journal.rotate_journal()?;
+        assert!(journal.append_idempotent(a2.clone())?);
+
+        // Exact duplicate retries for both sealed (`a1`) and active (`a2`) receipts still succeed,
+        // while a 3rd distinct receipt for Tenant A fails closed with `CapacityExceeded`.
+        assert!(!journal.append_idempotent(a1.clone())?);
+        assert!(!journal.append_idempotent(a2.clone())?);
+        assert!(matches!(
+            journal.append_idempotent(a3),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        // Tenant B remains completely unaffected and can append up to its own quota of 2.
+        assert!(journal.append_idempotent(b1.clone())?);
+        assert!(journal.append_idempotent(b2.clone())?);
+        assert_eq!(journal.list_receipts(&tenant_a)?, vec![a1, a2]);
+        assert_eq!(journal.list_receipts(&tenant_b)?, vec![b1, b2]);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn non_empty_directory_init_rejection_and_strict_orphan_temp_reclamation()
+    -> Result<(), LocalStoreError> {
+        // 1. All three stores refuse to initialize on a non-empty directory without a store-kind
+        //    marker (protecting misconfigured roots containing user files or subdirectories).
+        for (label, plant_dir) in [("user-file", false), ("user-subdir", true)] {
+            let staging_dir = temp_dir(&format!("non-empty-staging-{label}"));
+            let floor_dir = temp_dir(&format!("non-empty-floor-{label}"));
+            let receipt_dir = temp_dir(&format!("non-empty-receipt-{label}"));
+            for d in [&staging_dir, &floor_dir, &receipt_dir] {
+                fs::create_dir_all(d)?;
+                if plant_dir {
+                    fs::create_dir_all(d.join("user-data"))?;
+                } else {
+                    fs::write(d.join("important.txt"), b"do-not-touch")?;
+                }
+            }
+            assert!(matches!(
+                LocalStagingStore::open(&staging_dir),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                LocalFloorStore::open(&floor_dir),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                DurableReceiptJournal::open(&receipt_dir),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            // None of the failed opens created `.munio-store-kind` or `floors/`.
+            for d in [&staging_dir, &floor_dir, &receipt_dir] {
+                assert!(!d.join(crate::staging::STORE_KIND_FILE).exists());
+                assert!(!d.join("floors").exists());
+                let _ = fs::remove_dir_all(d);
+            }
+        }
+
+        // 2. A directory containing ONLY `.munio.lock` initializes cleanly.
+        let lock_only_dir = temp_dir("lock-only-init");
+        fs::create_dir_all(&lock_only_dir)?;
+        fs::write(lock_only_dir.join(".munio.lock"), b"")?;
+        let _store = LocalStagingStore::open(&lock_only_dir)?;
+        assert!(lock_only_dir.join(crate::staging::STORE_KIND_FILE).exists());
+
+        // 3. Strict Munio orphan temp-file pattern matcher accepts exact `.tmp.<confined>.<u32>.<u64>`
+        //    and `.tmp..munio-store-kind.<u32>.<u64>`, while rejecting every unrelated `.tmp.*` name.
+        for valid in [
+            ".tmp.snapshot.1.0",
+            ".tmp.receipts.journal.42.99",
+            ".tmp..munio-store-kind.12345.0",
+            ".tmp.a.4294967295.18446744073709551615",
+        ] {
+            assert!(
+                crate::staging::is_munio_orphan_temp_name(valid),
+                "expected valid Munio orphan temp name: {valid}"
+            );
+        }
+        for invalid in [
+            "snapshot.1.0",
+            ".tmp.",
+            ".tmp.unrelated",
+            ".tmp.foo.bar.1",
+            ".tmp.foo.1.bar",
+            ".tmp.foo.01.1",
+            ".tmp.foo.1.01",
+            ".tmp.foo.4294967296.1",
+            ".tmp.foo.1.18446744073709551616",
+            ".tmp..bad.1.2",
+            ".tmp.CON.1.2",
+            ".tmp..1.2",
+            ".tmp.foo..2",
+            ".tmp.foo.1.",
+        ] {
+            assert!(
+                !crate::staging::is_munio_orphan_temp_name(invalid),
+                "expected non-Munio temp name to be preserved: {invalid}"
+            );
+        }
+
+        // Verify `reclaim_orphan_temp_files` deletes ONLY matching regular files and leaves
+        // unrelated `.tmp.*` files intact on disk.
+        fs::write(lock_only_dir.join(".tmp.valid-a.42.0"), b"x")?;
+        fs::write(lock_only_dir.join(".tmp..munio-store-kind.42.1"), b"x")?;
+        fs::write(lock_only_dir.join(".tmp.user-editor-swap"), b"keep")?;
+        fs::write(lock_only_dir.join(".tmp.foo.01.2"), b"keep")?;
+        fs::write(lock_only_dir.join(".tmp.foo.4294967296.2"), b"keep")?;
+        assert_eq!(
+            crate::staging::reclaim_orphan_temp_files(&lock_only_dir)?,
+            2
+        );
+        assert!(!lock_only_dir.join(".tmp.valid-a.42.0").exists());
+        assert!(!lock_only_dir.join(".tmp..munio-store-kind.42.1").exists());
+        assert!(lock_only_dir.join(".tmp.user-editor-swap").exists());
+        assert!(lock_only_dir.join(".tmp.foo.01.2").exists());
+        assert!(lock_only_dir.join(".tmp.foo.4294967296.2").exists());
+
+        let _ = fs::remove_dir_all(&lock_only_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_nofollow_runtime_capability_self_check_fails_closed_and_cleans_up()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("unix-nofollow-probe");
+        let _store = LocalStagingStore::open(&dir)?;
+
+        // Once verified, the `OnceLock` cache short-circuits without touching the filesystem.
+        crate::staging::verify_nofollow_runtime_capability(&dir.join("nonexistent-subdir"))?;
+
+        // Direct self-check helper succeeds with the platform constants and removes both probe
+        // artifacts on exit.
+        let probe_dir = temp_dir("unix-nofollow-direct");
+        fs::create_dir_all(&probe_dir)?;
+        crate::staging::verify_unix_nofollow_with(
+            &probe_dir,
+            crate::staging::UNIX_SAFE_OPEN_FLAGS,
+            crate::staging::UNIX_ELOOP_ERRNO,
+        )?;
+        assert_eq!(fs::read_dir(&probe_dir)?.count(), 0);
+
+        // Wrong open flags (`0` follows the symlink -> `Ok(_)`) and wrong expected `ELOOP` errno
+        // both fail closed with `InvalidInput` AND clean up probe artifacts via `ProbeCleanup`.
+        assert!(matches!(
+            crate::staging::verify_unix_nofollow_with(
+                &probe_dir,
+                0,
+                crate::staging::UNIX_ELOOP_ERRNO
+            ),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(fs::read_dir(&probe_dir)?.count(), 0);
+
+        assert!(matches!(
+            crate::staging::verify_unix_nofollow_with(
+                &probe_dir,
+                crate::staging::UNIX_SAFE_OPEN_FLAGS,
+                crate::staging::UNIX_ELOOP_ERRNO + 1
+            ),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(fs::read_dir(&probe_dir)?.count(), 0);
+
+        let _ = fs::remove_dir_all(&probe_dir);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -15,19 +15,25 @@
 //!
 //! # Platform Durability and Identity Guarantees
 //!
-//! - **Unix (`cfg(unix)`):** store opens walk and flush the canonicalized same-filesystem ancestor
-//!   chain bottom-up via `File::sync_all` (stopping at mount boundaries), and mutations flush
-//!   parent directories after atomic renames and creations; file opens use
+//! - **Unix (`cfg(unix)`):** store opens verify once per process that `O_NOFOLLOW | O_NONBLOCK`
+//!   rejects a temporary symlink with `ELOOP`, walk and flush the canonicalized same-filesystem
+//!   ancestor chain bottom-up via `File::sync_all` (stopping at mount boundaries), and mutations
+//!   flush parent directories after atomic renames and creations; file opens use
 //!   `O_NOFOLLOW | O_NONBLOCK`; file-identity checks verify `(dev, ino)` equality between
 //!   `symlink_metadata` and open file descriptors (as well as active journal prefix continuity);
-//!   and read/duplicate durability checks sync existing descriptors in place without rewriting
-//!   evidence-preserving files unless recovering from a prior sync I/O error.
+//!   and any unverified journal or sealed index observed across handle reopens, clones, or
+//!   concurrent handles is durably re-established onto a fresh inode (preserving exact validated
+//!   raw bytes verbatim) before acknowledging reads or writes, while verified steady-state handles
+//!   append in place and serve reads with zero extra syncs.
 //! - **Windows (`cfg(windows)`):** file contents are flushed with `File::sync_all()` and replaced
-//!   with `fs::rename`; reads, sync-opens, and appends pre-check `symlink_metadata` against
-//!   symlinks and reparse points, open with `FILE_FLAG_OPEN_REPARSE_POINT`, and validate the
-//!   opened handle as a non-reparse regular file; however, directory-handle `fsync` and Unix
-//!   `(dev, ino)` inode identity checks are unavailable in `#![forbid(unsafe_code)]` Rust stdlib
-//!   and are documented as platform no-ops/full-reload fallbacks.
+//!   with `fs::rename`; store opens run a once-per-process reparse-point capability check (full
+//!   symlink round-trip when the process holds symlink privileges, falling back to regular-file
+//!   attribute verification under `ERROR_PRIVILEGE_NOT_HELD`); reads and appends pre-check
+//!   `symlink_metadata` against symlinks and reparse points, open with
+//!   `FILE_FLAG_OPEN_REPARSE_POINT`, and validate the opened handle as a non-reparse regular file;
+//!   however, directory-handle `fsync` and Unix `(dev, ino)` inode identity checks are unavailable
+//!   in `#![forbid(unsafe_code)]` Rust stdlib and are documented as platform no-ops/full-reload
+//!   fallbacks.
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
 //!
@@ -44,7 +50,10 @@
 //!
 //! - `x86_64-unknown-linux-gnu`: executes the full runtime test suite (including `O_NOFOLLOW |
 //!   O_NONBLOCK` symlink/FIFO rejection, directory-handle fsync, and `(dev, ino)` checks),
-//!   coverage, mutation testing, and formal verification in CI.
+//!   coverage, mutation testing, and bounded Kani proofs for pure parser, confinement, temp-name,
+//!   and WAL framing helpers (`staging::kani_proofs` and `floor_store::kani_proofs`) in CI.
+//!   Filesystem syscalls and crash-durability paths are verified by runtime, fault-injection, and
+//!   mutation tests rather than Kani.
 //! - `x86_64-pc-windows-msvc`: verified via cross-target compile checks (`cargo check
 //!   --all-targets`) in CI; native Windows runtime execution (including junction/reparse-point
 //!   tests) and `aarch64-unknown-linux-gnu` / `aarch64-apple-darwin` runtime runners are tracked
@@ -56,6 +65,8 @@ pub mod error;
 pub mod floor_store;
 pub mod receipt_journal;
 pub mod staging;
+#[cfg(windows)]
+mod windows_probe;
 
 pub use error::LocalStoreError;
 pub use floor_store::{
@@ -63,6 +74,7 @@ pub use floor_store::{
     LocalFloorStore, PendingIntentWithdrawal,
 };
 pub use receipt_journal::{
-    DEFAULT_MAX_SEALED_INDEX_BYTES, DurableReceiptJournal, ReceiptJournalRotation,
+    DEFAULT_MAX_RECEIPTS_PER_TENANT, DEFAULT_MAX_SEALED_INDEX_BYTES, DurableReceiptJournal,
+    ReceiptJournalRotation,
 };
 pub use staging::{ExclusiveDirLock, LocalStagingStore};

@@ -193,6 +193,12 @@ harnesses = [
     "munio_kernel::trust::kani_proofs::kani_profile_selection_genesis_only_null",
     "munio_kernel::trust::kani_proofs::kani_restore_epoch_fence",
     "munio_kernel::trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest",
+    "munio_store_local::floor_store::kani_proofs::kani_wal_frame_roundtrip_and_framing_rejection",
+    "munio_store_local::floor_store::kani_proofs::kani_wal_frame_arbitrary_input_strict_grammar",
+    "munio_store_local::staging::kani_proofs::kani_is_munio_orphan_temp_name_strict_syntax",
+    "munio_store_local::staging::kani_proofs::kani_parse_canonical_u64_exact_grammar",
+    "munio_store_local::staging::kani_proofs::kani_split_lf_lines_rejects_cr_and_unterminated",
+    "munio_store_local::staging::kani_proofs::kani_validate_confined_file_name_blocks_traversal_and_reserved",
 ]
 
 [dependency_updates]

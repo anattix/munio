@@ -24,10 +24,11 @@ use crate::LocalStoreError;
 use crate::staging::{
     ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES, append_line_and_sync_bounded,
     atomic_write_and_sync_bounded, atomic_write_raw_unchecked, ensure_dir_durable,
-    ensure_store_kind, open_regular_file_for_sync, parse_canonical_u64, preflight_append_target,
-    quarantine_corrupt_wal_bytes, quarantine_torn_tail_bytes, read_bounded_from_file,
-    read_regular_file_bounded, read_regular_utf8_bounded, reclaim_orphan_temp_files,
-    split_lf_lines, sync_dir, sync_file, write_next_generation_file,
+    ensure_store_kind, find_ascii_byte, is_munio_orphan_temp_name, open_regular_file_read,
+    parse_canonical_u64, preflight_append_target, quarantine_corrupt_wal_bytes,
+    quarantine_torn_tail_bytes, read_bounded_from_file, read_regular_file_bounded,
+    read_regular_utf8_bounded, reclaim_orphan_temp_files, split_lf_lines, sync_dir,
+    validate_lf_framing_bytes, verify_nofollow_runtime_capability, write_next_generation_file,
 };
 
 /// Default maximum number of concurrent distinct pending advance sequences permitted per tenant
@@ -181,52 +182,109 @@ fn encode_wal(entry: &CommitWalEntry) -> String {
     }
 }
 
-fn decode_wal(raw: &str) -> Result<CommitWalEntry, LocalStoreError> {
-    let lines = split_lf_lines(raw, "unterminated or non-canonical commit WAL record")?;
-    let [first] = lines.as_slice() else {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalFieldRanges {
+    NoneAnchor([(usize, usize); 5]),
+    SomeAnchor([(usize, usize); 5], [(usize, usize); 3]),
+}
+
+fn split_wal_field_ranges(bytes: &[u8]) -> Result<WalFieldRanges, LocalStoreError> {
+    let Some(line) =
+        validate_lf_framing_bytes(bytes, "unterminated or non-canonical commit WAL record")?
+    else {
         return Err(LocalStoreError::CorruptedRecord(
             "commit WAL record must contain exactly one line",
         ));
     };
-    let fields: Vec<&str> = first.split('|').collect();
-    match fields.as_slice() {
-        [
-            WAL_RECORD_VERSION,
-            tenant,
-            trust_root,
-            role,
-            sequence,
-            digest,
-            WAL_ANCHOR_NONE_TAG,
-        ] => {
-            let pending = parse_pending_fields(&[tenant, trust_root, role, sequence, digest])?;
+    if find_ascii_byte(line, b'\n').is_some() {
+        return Err(LocalStoreError::CorruptedRecord(
+            "commit WAL record must contain exactly one line",
+        ));
+    }
+    let version_bytes = WAL_RECORD_VERSION.as_bytes();
+    if line.len() <= version_bytes.len()
+        || &line[..version_bytes.len()] != version_bytes
+        || line[version_bytes.len()] != b'|'
+    {
+        return Err(LocalStoreError::CorruptedRecord(
+            "invalid commit WAL record",
+        ));
+    }
+
+    let base = version_bytes.len() + 1;
+    let mut ranges = [(0usize, 0usize); 9];
+    let mut count = 0usize;
+    let mut start = base;
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "index loop keeps bounded Kani verification free of slice-iterator pointer overhead"
+    )]
+    for idx in base..line.len() {
+        if line[idx] == b'|' {
+            if count + 1 >= ranges.len() {
+                return Err(LocalStoreError::CorruptedRecord(
+                    "invalid commit WAL record",
+                ));
+            }
+            ranges[count] = (start, idx);
+            count += 1;
+            start = idx + 1;
+        }
+    }
+    ranges[count] = (start, line.len());
+    count += 1;
+
+    let (tag_start, tag_end) = ranges[5];
+    let tag = &line[tag_start..tag_end];
+    if count == 6 && tag == WAL_ANCHOR_NONE_TAG.as_bytes() {
+        Ok(WalFieldRanges::NoneAnchor([
+            ranges[0], ranges[1], ranges[2], ranges[3], ranges[4],
+        ]))
+    } else if count == 9 && tag == WAL_ANCHOR_SOME_TAG.as_bytes() {
+        Ok(WalFieldRanges::SomeAnchor(
+            [ranges[0], ranges[1], ranges[2], ranges[3], ranges[4]],
+            [ranges[6], ranges[7], ranges[8]],
+        ))
+    } else {
+        Err(LocalStoreError::CorruptedRecord(
+            "invalid commit WAL record",
+        ))
+    }
+}
+
+fn decode_wal(raw: &str) -> Result<CommitWalEntry, LocalStoreError> {
+    let slice = |(start, end): (usize, usize)| &raw[start..end];
+    match split_wal_field_ranges(raw.as_bytes())? {
+        WalFieldRanges::NoneAnchor(p) => {
+            let pending_fields = [
+                slice(p[0]),
+                slice(p[1]),
+                slice(p[2]),
+                slice(p[3]),
+                slice(p[4]),
+            ];
+            let pending = parse_pending_fields(&pending_fields)?;
             Ok(CommitWalEntry {
                 pending,
                 anchor: None,
             })
         }
-        [
-            WAL_RECORD_VERSION,
-            tenant,
-            trust_root,
-            role,
-            sequence,
-            digest,
-            WAL_ANCHOR_SOME_TAG,
-            anchor_tenant,
-            anchor_epoch,
-            anchor_digest,
-        ] => {
-            let pending = parse_pending_fields(&[tenant, trust_root, role, sequence, digest])?;
-            let anchor = parse_checkpoint_fields(&[anchor_tenant, anchor_epoch, anchor_digest])?;
+        WalFieldRanges::SomeAnchor(p, a) => {
+            let pending_fields = [
+                slice(p[0]),
+                slice(p[1]),
+                slice(p[2]),
+                slice(p[3]),
+                slice(p[4]),
+            ];
+            let anchor_fields = [slice(a[0]), slice(a[1]), slice(a[2])];
+            let pending = parse_pending_fields(&pending_fields)?;
+            let anchor = parse_checkpoint_fields(&anchor_fields)?;
             Ok(CommitWalEntry {
                 pending,
                 anchor: Some(anchor),
             })
         }
-        _ => Err(LocalStoreError::CorruptedRecord(
-            "invalid commit WAL record",
-        )),
     }
 }
 
@@ -438,7 +496,6 @@ struct PendingDurability {
     len: Option<u64>,
     #[cfg(unix)]
     file_id: Option<(u64, u64)>,
-    needs_fresh_inode: bool,
 }
 
 /// Local filesystem implementation of [`MonotonicFloorStore`] with strict anchor-first two-phase
@@ -509,6 +566,7 @@ impl LocalFloorStore {
         let root = root.into();
         ensure_dir_durable(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
+        verify_nofollow_runtime_capability(&root)?;
         ensure_store_kind(
             &root,
             FLOOR_STORE_KIND,
@@ -588,15 +646,12 @@ impl LocalFloorStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn invalidate_pending_durability(&self, needs_fresh_inode: bool) {
+    fn invalidate_pending_durability(&self) {
         let mut dur = self.lock_pending_durability();
         dur.len = None;
         #[cfg(unix)]
         {
             dur.file_id = None;
-        }
-        if needs_fresh_inode {
-            dur.needs_fresh_inode = true;
         }
     }
 
@@ -604,7 +659,6 @@ impl LocalFloorStore {
         let meta = fs::symlink_metadata(self.pending_journal_path())?;
         let mut dur = self.lock_pending_durability();
         dur.len = Some(meta.len());
-        dur.needs_fresh_inode = false;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -618,7 +672,11 @@ impl LocalFloorStore {
         let Some(expected_len) = dur.len else {
             return Ok(false);
         };
-        let meta = fs::symlink_metadata(self.pending_journal_path())?;
+        let meta = match fs::symlink_metadata(self.pending_journal_path()) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -636,26 +694,23 @@ impl LocalFloorStore {
         if entries.is_empty() || self.is_pending_durably_verified()? {
             return Ok(());
         }
+        self.invalidate_pending_durability();
         let pending_path = self.pending_journal_path();
-        let Some((file, _fmeta)) = open_regular_file_for_sync(&pending_path)? else {
+        let Some((file, _fmeta)) = open_regular_file_read(&pending_path)? else {
             return Err(LocalStoreError::CorruptedRecord(
                 "pending journal disappeared during locked sync",
             ));
         };
-        let needs_fresh_inode = self.lock_pending_durability().needs_fresh_inode;
-        self.invalidate_pending_durability(false);
-        if !needs_fresh_inode {
-            if let Err(err) = sync_file(&file) {
-                self.lock_pending_durability().needs_fresh_inode = true;
-                return Err(err);
+        // Unverified pending journal (fresh handle, clone, reopened handle, or externally grown
+        // after another handle's failed sync): conservatively move exact validated raw bytes
+        // (preserving any redundant lines verbatim) onto a fresh durable inode instead of trusting
+        // a no-op fsync on an inode whose prior writeback error may already have been consumed.
+        let raw_bytes = read_bounded_from_file(file, self.max_bytes).map_err(|err| match err {
+            LocalStoreError::InvalidInput(_) => {
+                LocalStoreError::CapacityExceeded("pending journal exceeds maximum permitted size")
             }
-            sync_dir(&self.root)?;
-            self.mark_pending_durable()?;
-            return Ok(());
-        }
-        // Prior append/sync I/O error on this handle: move exact validated raw bytes (preserving
-        // any redundant lines verbatim) onto a fresh inode instead of trusting a no-op fsync.
-        let raw_bytes = read_bounded_from_file(file, self.max_bytes)?;
+            other => other,
+        })?;
         let _ = atomic_write_raw_unchecked(
             &self.root,
             PENDING_JOURNAL_FILE,
@@ -741,7 +796,7 @@ impl LocalFloorStore {
                     "non-utf8 entry in floors directory",
                 ));
             };
-            if name_str.starts_with(".tmp.") {
+            if is_munio_orphan_temp_name(name_str) {
                 continue;
             }
             let Some(stem) = name_str.strip_suffix(".floor") else {
@@ -873,7 +928,7 @@ impl LocalFloorStore {
             .cloned()
             .collect();
         if self.pending_journal_path().exists() {
-            self.invalidate_pending_durability(true);
+            self.invalidate_pending_durability();
             self.write_pending_compacted_locked(&remaining)?;
             self.mark_pending_durable()?;
         }
@@ -1047,8 +1102,9 @@ impl LocalFloorStore {
     /// # Errors
     ///
     /// Returns [`LocalStoreError::Kernel`] on stale sequence (`sequence <= current_floor.epoch`),
-    /// [`LocalStoreError::CapacityExceeded`] when the tenant reaches its outstanding-intent quota,
-    /// [`LocalStoreError::InvalidInput`] on conflicting pending intent or journal byte exhaustion,
+    /// [`LocalStoreError::CapacityExceeded`] when the tenant reaches its outstanding-intent quota
+    /// or `pending.journal` reaches its byte bound,
+    /// [`LocalStoreError::InvalidInput`] on conflicting pending intent,
     /// [`LocalStoreError::TornJournalTail`], [`LocalStoreError::CorruptedRecord`],
     /// [`LocalStoreError::LockContended`], or [`LocalStoreError::Io`].
     pub fn record_pending_intent(
@@ -1091,10 +1147,17 @@ impl LocalFloorStore {
                 "tenant exceeded maximum outstanding pending advance intents",
             ));
         }
-        let needs_fresh_inode = self.lock_pending_durability().needs_fresh_inode;
+        let was_verified = self.is_pending_durably_verified()?;
         let line = encode_pending(pending);
-        self.invalidate_pending_durability(true);
-        if needs_fresh_inode {
+        self.invalidate_pending_durability();
+        let existing_lmeta = preflight_append_target(
+            &self.pending_journal_path(),
+            line.len() as u64,
+            self.max_bytes,
+        )?;
+        if existing_lmeta.is_none() || was_verified {
+            append_line_and_sync_bounded(&self.pending_journal_path(), &line, self.max_bytes)?;
+        } else {
             let mut combined =
                 read_regular_file_bounded(&self.pending_journal_path(), self.max_bytes)?
                     .unwrap_or_default();
@@ -1105,8 +1168,6 @@ impl LocalFloorStore {
                 &combined,
                 self.max_bytes,
             )?;
-        } else {
-            append_line_and_sync_bounded(&self.pending_journal_path(), &line, self.max_bytes)?;
         }
         self.mark_pending_durable()?;
         Ok(())
@@ -1164,7 +1225,7 @@ impl LocalFloorStore {
             existing_raw.as_bytes(),
             self.max_bytes,
         )?);
-        self.invalidate_pending_durability(true);
+        self.invalidate_pending_durability();
         self.write_pending_compacted_locked(&remaining)?;
         self.mark_pending_durable()?;
         Ok(PendingIntentWithdrawal {
@@ -1304,6 +1365,140 @@ impl MonotonicFloorStore for LocalFloorStore {
         Err(LocalStoreError::UnsupportedOperation(
             "unanchored compare_and_advance is disabled; use record_pending_intent and commit_anchored_advance",
         ))
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(32)]
+    #[kani::solver(cadical)]
+    fn kani_wal_frame_roundtrip_and_framing_rejection() {
+        // Valid `none` and `anchor` WAL v2 frames with arbitrary single-byte non-delimiter
+        // payloads always roundtrip through `split_wal_field_ranges`, and mutating their
+        // trailing LF to missing LF or CRLF always fails closed.
+        let mut p = [0u8; 5];
+        let mut i = 0;
+        while i < 5 {
+            let b: u8 = kani::any();
+            kani::assume(b != b'|' && b != b'\n' && b != b'\r');
+            p[i] = b;
+            i += 1;
+        }
+        let mut a = [0u8; 3];
+        let mut j = 0;
+        while j < 3 {
+            let b: u8 = kani::any();
+            kani::assume(b != b'|' && b != b'\n' && b != b'\r');
+            a[j] = b;
+            j += 1;
+        }
+        let mode: u8 = kani::any();
+        kani::assume(mode < 5);
+
+        let mut buf = [0u8; 30];
+        let len: usize;
+        if mode < 3 {
+            let base = [
+                b'w', b'a', b'l', b'-', b'v', b'2', b'|', p[0], b'|', p[1], b'|', p[2], b'|', p[3],
+                b'|', p[4], b'|', b'n', b'o', b'n', b'e',
+            ];
+            let mut k = 0;
+            while k < base.len() {
+                buf[k] = base[k];
+                k += 1;
+            }
+            if mode == 0 {
+                buf[21] = b'\n';
+                len = 22;
+            } else if mode == 1 {
+                len = 21;
+            } else {
+                buf[21] = b'\r';
+                buf[22] = b'\n';
+                len = 23;
+            }
+        } else {
+            let base = [
+                b'w', b'a', b'l', b'-', b'v', b'2', b'|', p[0], b'|', p[1], b'|', p[2], b'|', p[3],
+                b'|', p[4], b'|', b'a', b'n', b'c', b'h', b'o', b'r', b'|', a[0], b'|', a[1], b'|',
+                a[2],
+            ];
+            let mut k = 0;
+            while k < base.len() {
+                buf[k] = base[k];
+                k += 1;
+            }
+            if mode == 3 {
+                buf[29] = b'\n';
+                len = 30;
+            } else {
+                len = 29;
+            }
+        }
+
+        let parsed = split_wal_field_ranges(&buf[..len]);
+        match mode {
+            0 => match parsed {
+                Ok(WalFieldRanges::NoneAnchor(r)) => {
+                    assert_eq!(&buf[r[0].0..r[0].1], &[p[0]]);
+                    assert_eq!(&buf[r[1].0..r[1].1], &[p[1]]);
+                    assert_eq!(&buf[r[2].0..r[2].1], &[p[2]]);
+                    assert_eq!(&buf[r[3].0..r[3].1], &[p[3]]);
+                    assert_eq!(&buf[r[4].0..r[4].1], &[p[4]]);
+                }
+                _ => unreachable!(),
+            },
+            3 => match parsed {
+                Ok(WalFieldRanges::SomeAnchor(pr, ar)) => {
+                    assert_eq!(&buf[pr[0].0..pr[0].1], &[p[0]]);
+                    assert_eq!(&buf[pr[4].0..pr[4].1], &[p[4]]);
+                    assert_eq!(&buf[ar[0].0..ar[0].1], &[a[0]]);
+                    assert_eq!(&buf[ar[1].0..ar[1].1], &[a[1]]);
+                    assert_eq!(&buf[ar[2].0..ar[2].1], &[a[2]]);
+                }
+                _ => unreachable!(),
+            },
+            _ => {
+                assert!(parsed.is_err());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    #[kani::solver(cadical)]
+    fn kani_wal_frame_arbitrary_input_strict_grammar() {
+        // Arbitrary short byte slices can only be accepted if they strictly match single-line LF
+        // framing, version `wal-v2|`, and exact pipe/tag arity.
+        let mut raw = [0u8; 18];
+        let mut m = 0;
+        while m < raw.len() {
+            raw[m] = kani::any();
+            m += 1;
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(parsed) = split_wal_field_ranges(&raw[..len]) {
+            assert!(len >= 17);
+            assert_eq!(raw[len - 1], b'\n');
+            assert_eq!(&raw[..7], b"wal-v2|");
+            let mut pipes = 0usize;
+            let mut n = 0;
+            while n + 1 < len {
+                assert!(raw[n] != b'\r' && raw[n] != b'\n');
+                if raw[n] == b'|' {
+                    pipes += 1;
+                }
+                n += 1;
+            }
+            match parsed {
+                WalFieldRanges::NoneAnchor(_) => assert_eq!(pipes, 6),
+                WalFieldRanges::SomeAnchor(_, _) => assert_eq!(pipes, 9),
+            }
+        }
     }
 }
 
@@ -1958,12 +2153,23 @@ mod tests {
             })
         ));
 
-        // Orphan `.tmp.*` regular files in root and `floors/` are reclaimed on open.
-        fs::write(dir.join(".tmp.orphan.1"), b"junk")?;
-        fs::write(dir.join("floors").join(".tmp.floor.2"), b"junk")?;
+        // Only Munio-pattern orphan `.tmp.<confined>.<pid>.<seq>` regular files are reclaimed;
+        // unrelated `.tmp.*` files in root are preserved, and unrelated `.tmp.*` files in
+        // `floors/` fail closed instead of being silently ignored.
+        fs::write(dir.join(".tmp.orphan.42.1"), b"junk")?;
+        fs::write(dir.join(".tmp.unrelated"), b"keep")?;
+        fs::write(dir.join("floors").join(".tmp.floor.42.2"), b"junk")?;
         let _ = LocalFloorStore::open(&dir)?;
-        assert!(!dir.join(".tmp.orphan.1").exists());
-        assert!(!dir.join("floors").join(".tmp.floor.2").exists());
+        assert!(!dir.join(".tmp.orphan.42.1").exists());
+        assert!(dir.join(".tmp.unrelated").exists());
+        assert!(!dir.join("floors").join(".tmp.floor.42.2").exists());
+        fs::remove_file(dir.join(".tmp.unrelated"))?;
+        fs::write(dir.join("floors").join(".tmp.unrelated"), b"stray")?;
+        assert!(matches!(
+            LocalFloorStore::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+        fs::remove_file(dir.join("floors").join(".tmp.unrelated"))?;
 
         // Tenant mismatch inside per-tenant floor file is rejected.
         let bad_owner = FloorCheckpoint {
@@ -2547,7 +2753,7 @@ mod tests {
         store.record_pending_intent(&p3)?;
         assert!(matches!(
             store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&cp3)),
-            Err(LocalStoreError::InvalidInput(_))
+            Err(LocalStoreError::CapacityExceeded(_))
         ));
         assert_eq!(store.current_floor(&tenant)?, Some(cp2.clone()));
 
@@ -2583,7 +2789,7 @@ mod tests {
         store.record_pending_intent(&p5)?;
         assert!(matches!(
             store.record_pending_intent(&p6),
-            Err(LocalStoreError::InvalidInput(_))
+            Err(LocalStoreError::CapacityExceeded(_))
         ));
         // Compact floor journal so epoch 5 fits in `floors.journal`, then commit epoch 5.
         let compaction2 = store.compact_floor_journal()?;
@@ -2966,7 +3172,7 @@ mod tests {
         // Second append exceeds `max_bytes` AFTER `invalidate_pending_durability()` runs.
         assert!(matches!(
             bounded.record_pending_intent(&pb2),
-            Err(LocalStoreError::InvalidInput(_))
+            Err(LocalStoreError::CapacityExceeded(_))
         ));
         {
             let _guard = crate::staging::fault_injection::arm();
@@ -3009,26 +3215,41 @@ mod tests {
             (meta.dev(), meta.ino())
         };
 
-        // Fresh handle `recover_pending` and duplicate `record_pending_intent` flush in place
-        // without rewriting or replacing the inode.
+        // Fresh handle `recover_pending` conservatively establishes fresh-inode durability while
+        // preserving exact raw bytes (including duplicate lines) verbatim; subsequent queries and
+        // duplicate `record_pending_intent` on the verified handle keep that fresh inode with zero
+        // extra syncs.
         let mut fresh = LocalFloorStore::open(&dir)?;
         fault_injection::reset_counts();
         let recovered = fresh.recover_pending()?;
         assert_eq!(recovered.len(), 3);
         assert!(fault_injection::file_sync_successes() >= 1);
         assert!(fault_injection::dir_sync_successes() >= 1);
+        assert_eq!(fs::read(&pending_path)?, raw_pending.as_bytes());
+        #[cfg(unix)]
+        let id_after_verify = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&pending_path)?;
+            let id = (meta.dev(), meta.ino());
+            assert_ne!(id, id_before);
+            id
+        };
+        fault_injection::reset_counts();
+        assert_eq!(fresh.recover_pending()?.len(), 3);
         fresh.record_pending_intent(&p1)?;
+        assert_eq!(fault_injection::file_sync_successes(), 0);
+        assert_eq!(fault_injection::dir_sync_successes(), 0);
         assert_eq!(fs::read(&pending_path)?, raw_pending.as_bytes());
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let meta = fs::symlink_metadata(&pending_path)?;
-            assert_eq!((meta.dev(), meta.ino()), id_before);
+            assert_eq!((meta.dev(), meta.ino()), id_after_verify);
         }
         drop(fresh);
 
-        // File-sync EIO on a fresh handle triggers fresh-inode recovery on retry while still
-        // preserving exact raw bytes (including duplicate lines) verbatim.
+        // File-sync EIO on a fresh handle fails closed without marking durable; retry succeeds via
+        // a fresh inode while preserving exact raw bytes (including duplicate lines) verbatim.
         let eio_handle = LocalFloorStore::open(&dir)?;
         fault_injection::fail_next_file_syncs(1);
         assert!(matches!(
@@ -3041,7 +3262,7 @@ mod tests {
         {
             use std::os::unix::fs::MetadataExt;
             let meta = fs::symlink_metadata(&pending_path)?;
-            assert_ne!((meta.dev(), meta.ino()), id_before);
+            assert_ne!((meta.dev(), meta.ino()), id_after_verify);
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -3124,6 +3345,36 @@ mod tests {
             decode_wal(&crlf_wal),
             Err(LocalStoreError::CorruptedRecord(_))
         ));
+        let valid_none_wal = format!("wal-v2|{}|1|1|1|{digest}|none\n", tenant.as_str());
+        for bad_wal in [
+            String::new(),
+            format!("{valid_none_wal}{valid_none_wal}"),
+            String::from("wal-v2\n"),
+            format!("wal-v1|{}|1|1|1|{digest}|none\n", tenant.as_str()),
+            format!("wal-v2|{}|1|1|1|{digest}|other\n", tenant.as_str()),
+            format!("wal-v2|{}|1|1|1|{digest}|nonx\n", tenant.as_str()),
+            format!("wal-v2|{}|1|1|1|{digest}|anchor\n", tenant.as_str()),
+            format!(
+                "wal-v2|{}|1|1|1|{digest}|anchox|{}|1|{digest}\n",
+                tenant.as_str(),
+                tenant.as_str()
+            ),
+            format!(
+                "wal-v2|{}|1|1|1|{digest}|none|{}|1|{digest}\n",
+                tenant.as_str(),
+                tenant.as_str()
+            ),
+            format!(
+                "wal-v2|{}|1|1|1|{digest}|anchor|{}|1|{digest}|extra\n",
+                tenant.as_str(),
+                tenant.as_str()
+            ),
+        ] {
+            assert!(matches!(
+                decode_wal(&bad_wal),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+        }
 
         // Active `.floor` file rejects CRLF and multi-line content.
         let dir = temp_dir("floor-non-canonical");
@@ -3162,6 +3413,7 @@ mod tests {
         let pending_path = dir.join(PENDING_JOURNAL_FILE);
         let seed_raw = format!("{}{}", encode_pending(&p0), encode_pending(&p0));
         fs::write(&pending_path, seed_raw.as_bytes())?;
+        assert_eq!(store.recover_pending()?.len(), 2);
 
         #[cfg(unix)]
         let inode_before_a = {
@@ -3338,6 +3590,150 @@ mod tests {
         store.record_pending_intent(&a3)?;
         assert!(store.recover_pending()?.contains(&a3));
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_sync_failure_recovery_enforces_fresh_inode_across_reopen_clone_and_second_handle()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let dir = temp_dir("pending-cross-handle-recovery");
+        let tenant = sample_tenant("e6")?;
+        let (p0, _, _) = make_pending_and_ack(&tenant, 1, 0x10);
+        let (p1, _, _) = make_pending_and_ack(&tenant, 2, 0x20);
+        let (p2, _, _) = make_pending_and_ack(&tenant, 3, 0x30);
+        let (p3, _, _) = make_pending_and_ack(&tenant, 4, 0x40);
+        let (p4, _, _) = make_pending_and_ack(&tenant, 5, 0x50);
+        let (p5, _, _) = make_pending_and_ack(&tenant, 6, 0x60);
+        let (p6, _, _) = make_pending_and_ack(&tenant, 7, 0x70);
+        let (p7, _, _) = make_pending_and_ack(&tenant, 8, 0x80);
+
+        let pending_path = dir.join(PENDING_JOURNAL_FILE);
+        let mut primary = LocalFloorStore::open(&dir)?;
+        let seed_raw = format!("{}{}", encode_pending(&p0), encode_pending(&p0));
+        fs::write(&pending_path, seed_raw.as_bytes())?;
+        assert_eq!(primary.recover_pending()?.len(), 2);
+
+        // Helper closure to snapshot `(dev, ino)` on Unix.
+        #[cfg(unix)]
+        let inode_of = |path: &Path| -> Result<(u64, u64), LocalStoreError> {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(path)?;
+            Ok((m.dev(), m.ino()))
+        };
+
+        // 1. Drop and reopen after failed in-place append -> `recover_pending` replaces inode
+        //    and preserves raw duplicate-bearing bytes verbatim.
+        #[cfg(unix)]
+        let ino1 = inode_of(&pending_path)?;
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            primary.record_pending_intent(&p1),
+            Err(LocalStoreError::Io(_))
+        ));
+        let expected1 = format!("{seed_raw}{}", encode_pending(&p1));
+        drop(primary);
+        let mut reopened = LocalFloorStore::open(&dir)?;
+        assert_eq!(reopened.recover_pending()?.len(), 3);
+        assert_eq!(fs::read(&pending_path)?, expected1.as_bytes());
+        #[cfg(unix)]
+        let ino2 = {
+            let id = inode_of(&pending_path)?;
+            assert_ne!(id, ino1);
+            id
+        };
+
+        // 2. Clone created BEFORE failure and clone created AFTER failure both enforce fresh inode:
+        //    pre-cloned handle recovers via duplicate `record_pending_intent`; post-cloned handle
+        //    recovers via new `record_pending_intent`.
+        let mut clone_before = reopened.clone();
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            reopened.record_pending_intent(&p2),
+            Err(LocalStoreError::Io(_))
+        ));
+        let expected2 = format!("{expected1}{}", encode_pending(&p2));
+        let mut clone_after = reopened.clone();
+        clone_before.record_pending_intent(&p2)?;
+        assert_eq!(fs::read(&pending_path)?, expected2.as_bytes());
+        #[cfg(unix)]
+        let ino3 = {
+            let id = inode_of(&pending_path)?;
+            assert_ne!(id, ino2);
+            id
+        };
+
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            clone_before.record_pending_intent(&p3),
+            Err(LocalStoreError::Io(_))
+        ));
+        let expected3 = format!("{expected2}{}{}", encode_pending(&p3), encode_pending(&p4));
+        clone_after.record_pending_intent(&p4)?;
+        assert_eq!(fs::read(&pending_path)?, expected3.as_bytes());
+        #[cfg(unix)]
+        assert_ne!(inode_of(&pending_path)?, ino3);
+
+        // 3. Pre-existing second handle (both unverified and pre-verified) observes another
+        //    writer's failed in-place append (length growth `L1 -> L2` on the same inode) and
+        //    recovers onto a fresh durable inode with raw bytes preserved verbatim.
+        let dir2 = temp_dir("pending-pre-existing-handle");
+        let mut h_writer = LocalFloorStore::open(&dir2)?;
+        let h_reader_unverified = LocalFloorStore::open(&dir2)?;
+        let p_path2 = dir2.join(PENDING_JOURNAL_FILE);
+        h_writer.record_pending_intent(&p5)?;
+        #[cfg(unix)]
+        let ino_a = inode_of(&p_path2)?;
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            h_writer.record_pending_intent(&p6),
+            Err(LocalStoreError::Io(_))
+        ));
+        let expected_dir2 = format!("{}{}", encode_pending(&p5), encode_pending(&p6));
+        assert_eq!(h_reader_unverified.recover_pending()?.len(), 2);
+        assert_eq!(fs::read(&p_path2)?, expected_dir2.as_bytes());
+        #[cfg(unix)]
+        let ino_b = {
+            let id = inode_of(&p_path2)?;
+            assert_ne!(id, ino_a);
+            id
+        };
+        // `h_reader_unverified` is now verified at `(ino_b, expected_dir2.len())`. Simulate an
+        // in-place append of `p7` on `ino_b` whose fsync failed (leaving `ino_b` longer without
+        // replacing the inode): `h_reader_unverified` must detect `len` mismatch and rewrite onto
+        // a fresh durable inode `ino_c != ino_b`.
+        let mut raw_append = fs::OpenOptions::new().append(true).open(&p_path2)?;
+        raw_append.write_all(encode_pending(&p7).as_bytes())?;
+        drop(raw_append);
+        let expected_dir2_after_p7 = format!("{expected_dir2}{}", encode_pending(&p7));
+        assert_eq!(h_reader_unverified.recover_pending()?.len(), 3);
+        assert_eq!(fs::read(&p_path2)?, expected_dir2_after_p7.as_bytes());
+        #[cfg(unix)]
+        let ino_c = {
+            let id = inode_of(&p_path2)?;
+            assert_ne!(id, ino_b);
+            id
+        };
+        // Subsequent new append through `h_writer` (whose cached durability was invalidated) also
+        // enforces a fresh inode on the first unverified write.
+        let (p8, _, _) = make_pending_and_ack(&tenant, 9, 0x90);
+        let expected_dir2_after_p8 = format!("{expected_dir2_after_p7}{}", encode_pending(&p8));
+        h_writer.record_pending_intent(&p8)?;
+        assert_eq!(fs::read(&p_path2)?, expected_dir2_after_p8.as_bytes());
+        #[cfg(unix)]
+        assert_ne!(inode_of(&p_path2)?, ino_c);
+
+        // 4. Cross-handle deletion of `pending.journal` while `h_writer` still holds cached
+        //    durability metadata treats `NotFound` as unverified (`Ok(false)`) rather than an I/O
+        //    error so the next `record_pending_intent` cleanly recreates the file.
+        let (p9, _, _) = make_pending_and_ack(&tenant, 10, 0xA0);
+        fs::remove_file(&p_path2)?;
+        assert!(!h_writer.is_pending_durably_verified()?);
+        h_writer.record_pending_intent(&p9)?;
+        assert_eq!(h_writer.recover_pending()?, vec![p9]);
+
+        let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

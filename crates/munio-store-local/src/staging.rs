@@ -16,6 +16,8 @@
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::LocalStoreError;
@@ -37,7 +39,7 @@ const RESERVED_INTERNAL_NAMES: &[&str] = &[
     "commit.wal",
 ];
 
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static TORN_QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
 static WAL_QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_QUARANTINE_ATTEMPTS: u32 = 4096;
@@ -155,7 +157,7 @@ pub(crate) mod fault_injection {
 
 // macOS `<sys/fcntl.h>`: O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100) = 0x0104.
 #[cfg(target_os = "macos")]
-const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0104;
+pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0104;
 
 // Linux `<uapi/asm-generic/fcntl.h>`: O_NONBLOCK (0o4000 = 0x0800) | O_NOFOLLOW (0o400000 = 0x20000).
 #[cfg(all(
@@ -167,12 +169,12 @@ const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0104;
         target_arch = "s390x"
     )
 ))]
-const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0002_0800;
+pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0002_0800;
 
 // Linux `<uapi/asm/fcntl.h>` (arm / arm64):
 // O_NONBLOCK (0o4000 = 0x0800) | O_NOFOLLOW (0o100000 = 1 << 15 = 0x8000).
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0000_8800;
+pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0000_8800;
 
 #[cfg(all(
     unix,
@@ -213,6 +215,76 @@ const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 // Windows `<winnt.h>`: `FILE_ATTRIBUTE_REPARSE_POINT`.
 #[cfg(any(windows, test))]
 const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+#[cfg(unix)]
+static UNIX_NOFOLLOW_VERIFIED: OnceLock<()> = OnceLock::new();
+
+#[cfg(any(unix, windows))]
+pub(crate) struct ProbeCleanup {
+    pub(crate) link: PathBuf,
+    pub(crate) target: PathBuf,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for ProbeCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.link);
+        let _ = fs::remove_file(&self.target);
+    }
+}
+
+/// Execute a fail-closed Unix runtime self-check proving that `open_flags` refuses to follow a
+/// symbolic link inside `dir` and surfaces `expected_eloop`.
+#[cfg(unix)]
+pub(crate) fn verify_unix_nofollow_with(
+    dir: &Path,
+    open_flags: i32,
+    expected_eloop: i32,
+) -> Result<(), LocalStoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let pid = std::process::id();
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let target = dir.join(format!(".tmp.nofollow-probe-target.{pid}.{seq}"));
+    let link = dir.join(format!(".tmp.nofollow-probe-link.{pid}.{seq}"));
+    let _cleanup = ProbeCleanup {
+        link: link.clone(),
+        target: target.clone(),
+    };
+
+    let _target_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)?;
+    std::os::unix::fs::symlink(&target, &link)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).custom_flags(open_flags);
+    match opts.open(&link) {
+        Err(err) if err.raw_os_error() == Some(expected_eloop) => Ok(()),
+        Ok(_) | Err(_) => Err(LocalStoreError::InvalidInput(
+            "platform no-follow open capability check failed",
+        )),
+    }
+}
+
+/// Fail-closed once-per-process runtime capability verification for Unix no-follow open constants
+/// inside a locked writable store directory `dir`.
+///
+/// Unconditionally proves that [`UNIX_SAFE_OPEN_FLAGS`] rejects a temporary symlink with
+/// [`UNIX_ELOOP_ERRNO`] before caching verification for the process.
+#[cfg(unix)]
+pub(crate) fn verify_nofollow_runtime_capability(dir: &Path) -> Result<(), LocalStoreError> {
+    if UNIX_NOFOLLOW_VERIFIED.get().is_some() {
+        return Ok(());
+    }
+    verify_unix_nofollow_with(dir, UNIX_SAFE_OPEN_FLAGS, UNIX_ELOOP_ERRNO)?;
+    let _ = UNIX_NOFOLLOW_VERIFIED.set(());
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) use crate::windows_probe::verify_nofollow_runtime_capability;
 
 #[cfg(any(windows, test))]
 pub(crate) fn is_windows_reparse_point_attr(attrs: u32) -> bool {
@@ -260,20 +332,19 @@ pub(crate) fn parent_dir_for_sync(path: &Path) -> Option<&Path> {
     })
 }
 
-fn is_windows_reserved_stem(stem: &str) -> bool {
-    let bytes = stem.as_bytes();
-    match bytes.len() {
+fn is_windows_reserved_stem(stem: &[u8]) -> bool {
+    match stem.len() {
         3 => {
-            stem.eq_ignore_ascii_case("CON")
-                || stem.eq_ignore_ascii_case("PRN")
-                || stem.eq_ignore_ascii_case("AUX")
-                || stem.eq_ignore_ascii_case("NUL")
+            stem.eq_ignore_ascii_case(b"CON")
+                || stem.eq_ignore_ascii_case(b"PRN")
+                || stem.eq_ignore_ascii_case(b"AUX")
+                || stem.eq_ignore_ascii_case(b"NUL")
         }
         4 => {
             let prefix = &stem[..3];
-            let digit = bytes[3];
+            let digit = stem[3];
             digit.is_ascii_digit()
-                && (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
         }
         _ => false,
     }
@@ -288,8 +359,43 @@ fn is_reserved_internal_name(name: &str) -> bool {
         || lower.starts_with("pending.journal.torn.")
         || lower.starts_with("receipts.journal.torn.")
         || lower.starts_with("floors.journal.gen.")
+        || lower.starts_with("pending.journal.gen.")
         || lower.starts_with("receipts.journal.gen.")
         || lower.starts_with("commit.wal.corrupt.")
+}
+
+pub(crate) fn find_ascii_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    (0..bytes.len()).find(|&i| bytes[i] == needle)
+}
+
+fn rfind_ascii_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    (0..bytes.len()).rev().find(|&i| bytes[i] == needle)
+}
+
+pub(crate) fn validate_confined_file_name_bytes(bytes: &[u8]) -> Result<(), LocalStoreError> {
+    if bytes.is_empty() || bytes.len() > 128 || bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' {
+        return Err(LocalStoreError::InvalidInput(
+            "file name must be a non-empty confined single segment",
+        ));
+    }
+    for &b in bytes {
+        let allowed = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        if !allowed {
+            return Err(LocalStoreError::InvalidInput(
+                "file name contains disallowed characters",
+            ));
+        }
+    }
+    let stem = match find_ascii_byte(bytes, b'.') {
+        Some(dot) => &bytes[..dot],
+        None => bytes,
+    };
+    if is_windows_reserved_stem(stem) {
+        return Err(LocalStoreError::InvalidInput(
+            "file name must not use a reserved device stem",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a single confined file name (no path separators, no leading or trailing `.`, no
@@ -305,26 +411,39 @@ fn is_reserved_internal_name(name: &str) -> bool {
 /// Returns [`LocalStoreError::InvalidInput`] if `name` is empty, exceeds 128 bytes, starts or ends
 /// with `.`, names a Windows reserved device, or contains disallowed characters.
 pub(crate) fn validate_confined_file_name(name: &str) -> Result<(), LocalStoreError> {
-    if name.is_empty() || name.len() > 128 || name.starts_with('.') || name.ends_with('.') {
-        return Err(LocalStoreError::InvalidInput(
-            "file name must be a non-empty confined single segment",
-        ));
+    validate_confined_file_name_bytes(name.as_bytes())
+}
+
+pub(crate) fn is_munio_orphan_temp_name_bytes(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(b".tmp.") else {
+        return false;
+    };
+    let Some(last_dot) = rfind_ascii_byte(rest, b'.') else {
+        return false;
+    };
+    let (before_seq, seq_bytes) = (&rest[..last_dot], &rest[last_dot + 1..]);
+    let Some(prev_dot) = rfind_ascii_byte(before_seq, b'.') else {
+        return false;
+    };
+    let (inner_bytes, pid_bytes) = (&before_seq[..prev_dot], &before_seq[prev_dot + 1..]);
+    if parse_canonical_u64_bytes(seq_bytes, "invalid orphan temp sequence").is_err() {
+        return false;
     }
-    for &b in name.as_bytes() {
-        let allowed = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
-        if !allowed {
-            return Err(LocalStoreError::InvalidInput(
-                "file name contains disallowed characters",
-            ));
-        }
+    let Ok(pid) = parse_canonical_u64_bytes(pid_bytes, "invalid orphan temp pid") else {
+        return false;
+    };
+    if u32::try_from(pid).is_err() {
+        return false;
     }
-    let stem = name.split('.').next().unwrap_or(name);
-    if is_windows_reserved_stem(stem) {
-        return Err(LocalStoreError::InvalidInput(
-            "file name must not use a reserved device stem",
-        ));
-    }
-    Ok(())
+    inner_bytes == STORE_KIND_FILE.as_bytes()
+        || validate_confined_file_name_bytes(inner_bytes).is_ok()
+}
+
+/// Return `true` if `name` strictly matches Munio's staging temporary file naming scheme
+/// `.tmp.<inner-name>.<canonical u32 pid>.<canonical u64 seq>`, where `<inner-name>` is either
+/// `.munio-store-kind` or a valid confined file name accepted by [`validate_confined_file_name`].
+pub(crate) fn is_munio_orphan_temp_name(name: &str) -> bool {
+    is_munio_orphan_temp_name_bytes(name.as_bytes())
 }
 
 pub(crate) fn check_plain_regular_file(meta: &Metadata) -> Result<(), LocalStoreError> {
@@ -402,20 +521,25 @@ pub(crate) fn open_regular_file_read(
     open_regular_file_with_options(path, opts)
 }
 
-/// Open an existing regular (non-symlink, non-reparse-point) file with a handle suitable for
-/// calling [`sync_file`] (`File::sync_all`) and bounded reading without modifying file contents.
-///
-/// On Unix, `fsync(2)` succeeds on a read-only descriptor so a read-only handle suffices. On
-/// Windows, `FlushFileBuffers` requires write access on the handle, so the file is opened with
-/// `read(true).write(true)` without truncating or writing.
-pub(crate) fn open_regular_file_for_sync(
-    path: &Path,
-) -> Result<Option<(File, Metadata)>, LocalStoreError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(not(unix))]
-    opts.write(true);
-    open_regular_file_with_options(path, opts)
+pub(crate) fn parse_canonical_u64_bytes(
+    bytes: &[u8],
+    err_msg: &'static str,
+) -> Result<u64, LocalStoreError> {
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return Err(LocalStoreError::CorruptedRecord(err_msg));
+    }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return Err(LocalStoreError::CorruptedRecord(err_msg));
+        }
+        let digit = u64::from(b - b'0');
+        let Some(next) = acc.checked_mul(10).and_then(|v| v.checked_add(digit)) else {
+            return Err(LocalStoreError::CorruptedRecord(err_msg));
+        };
+        acc = next;
+    }
+    Ok(acc)
 }
 
 /// Parse a canonical base-10 unsigned 64-bit integer: ASCII digits only (`'0'..='9'`), no sign
@@ -425,11 +549,37 @@ pub(crate) fn parse_canonical_u64(
     raw: &str,
     err_msg: &'static str,
 ) -> Result<u64, LocalStoreError> {
-    if (raw.len() > 1 && raw.starts_with('0')) || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    parse_canonical_u64_bytes(raw.as_bytes(), err_msg)
+}
+
+/// Validate canonical LF (`\n`) framing over raw bytes without allocating: rejects any CR (`\r`)
+/// byte anywhere in `bytes`, maps empty input to `Ok(None)`, and requires a trailing LF otherwise.
+pub(crate) fn validate_lf_framing_bytes<'a>(
+    bytes: &'a [u8],
+    err_msg: &'static str,
+) -> Result<Option<&'a [u8]>, LocalStoreError> {
+    if find_ascii_byte(bytes, b'\r').is_some() {
         return Err(LocalStoreError::CorruptedRecord(err_msg));
     }
-    raw.parse::<u64>()
-        .map_err(|_| LocalStoreError::CorruptedRecord(err_msg))
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes[bytes.len() - 1] != b'\n' {
+        return Err(LocalStoreError::CorruptedRecord(err_msg));
+    }
+    Ok(Some(&bytes[..bytes.len() - 1]))
+}
+
+/// Validate canonical LF (`\n`) framing without allocating: rejects any CR (`\r`) byte anywhere
+/// in `raw`, maps empty input to `Ok(None)`, and requires a trailing LF otherwise.
+pub(crate) fn validate_lf_framing<'a>(
+    raw: &'a str,
+    err_msg: &'static str,
+) -> Result<Option<&'a str>, LocalStoreError> {
+    let Some(stripped_bytes) = validate_lf_framing_bytes(raw.as_bytes(), err_msg)? else {
+        return Ok(None);
+    };
+    Ok(Some(&raw[..stripped_bytes.len()]))
 }
 
 /// Split LF-terminated text into lines while rejecting any CR (`'\r'`) byte anywhere in `raw`.
@@ -440,14 +590,8 @@ pub(crate) fn split_lf_lines<'a>(
     raw: &'a str,
     err_msg: &'static str,
 ) -> Result<Vec<&'a str>, LocalStoreError> {
-    if raw.contains('\r') {
-        return Err(LocalStoreError::CorruptedRecord(err_msg));
-    }
-    let Some(stripped) = raw.strip_suffix('\n') else {
-        if raw.is_empty() {
-            return Ok(Vec::new());
-        }
-        return Err(LocalStoreError::CorruptedRecord(err_msg));
+    let Some(stripped) = validate_lf_framing(raw, err_msg)? else {
+        return Ok(Vec::new());
     };
     Ok(stripped.split('\n').collect())
 }
@@ -676,7 +820,7 @@ pub(crate) fn preflight_append_target(
                 .checked_add(add_bytes)
                 .is_none_or(|total| total > max_bytes)
             {
-                return Err(LocalStoreError::InvalidInput(
+                return Err(LocalStoreError::CapacityExceeded(
                     "append would exceed maximum permitted file size",
                 ));
             }
@@ -684,7 +828,7 @@ pub(crate) fn preflight_append_target(
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if add_bytes > max_bytes {
-                return Err(LocalStoreError::InvalidInput(
+                return Err(LocalStoreError::CapacityExceeded(
                     "append would exceed maximum permitted file size",
                 ));
             }
@@ -733,17 +877,19 @@ pub(crate) fn append_line_and_sync_bounded(
 ///
 /// # Errors
 ///
-/// Returns [`LocalStoreError::InvalidInput`] if `path` is not a regular file or the append would
-/// exceed [`MAX_STAGED_FILE_BYTES`], or [`LocalStoreError::Io`] on any filesystem failure.
+/// Returns [`LocalStoreError::InvalidInput`] if `path` is not a regular file,
+/// [`LocalStoreError::CapacityExceeded`] if the append would exceed [`MAX_STAGED_FILE_BYTES`], or
+/// [`LocalStoreError::Io`] on any filesystem failure.
 #[cfg(test)]
 pub(crate) fn append_line_and_sync(path: &Path, line: &str) -> Result<(), LocalStoreError> {
     append_line_and_sync_bounded(path, line, MAX_STAGED_FILE_BYTES)
 }
 
-/// Reclaim orphaned `.tmp.*` staging files in `dir` while holding an [`ExclusiveDirLock`].
+/// Reclaim orphaned Munio staging temporary files in `dir` while holding an [`ExclusiveDirLock`].
 ///
-/// Only regular files whose name starts with `".tmp."` are unlinked; symlinks and subdirectories
-/// are never modified.
+/// Only regular files whose name strictly parses as `.tmp.<confined-name>.<u32 pid>.<u64 seq>`
+/// (or `.tmp..munio-store-kind.<u32 pid>.<u64 seq>`) via [`is_munio_orphan_temp_name`] are
+/// unlinked; unrelated `.tmp.*` files, symlinks, and subdirectories are never modified.
 pub(crate) fn reclaim_orphan_temp_files(dir: &Path) -> Result<usize, LocalStoreError> {
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -757,7 +903,7 @@ pub(crate) fn reclaim_orphan_temp_files(dir: &Path) -> Result<usize, LocalStoreE
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(".tmp.") {
+        if !is_munio_orphan_temp_name(name_str) {
             continue;
         }
         let path = entry.path();
@@ -772,8 +918,9 @@ pub(crate) fn reclaim_orphan_temp_files(dir: &Path) -> Result<usize, LocalStoreE
 }
 
 /// Verify or initialize the `.munio-store-kind` marker for `dir` while holding
-/// [`ExclusiveDirLock`], rejecting directories that belong to a different store kind or already
-/// hold conflicting store artifacts.
+/// [`ExclusiveDirLock`], rejecting directories that belong to a different store kind, hold
+/// conflicting store artifacts, or contain any unrelated pre-existing entries (anything other than
+/// `.munio.lock`) before first-time initialization.
 pub(crate) fn ensure_store_kind(
     dir: &Path,
     expected_kind: &'static str,
@@ -807,6 +954,15 @@ pub(crate) fn ensure_store_kind(
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(LocalStoreError::Io(err)),
+        }
+    }
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().as_os_str() != ".munio.lock" {
+            return Err(LocalStoreError::InvalidInput(
+                "cannot initialize store in a non-empty directory",
+            ));
         }
     }
 
@@ -1082,6 +1238,7 @@ impl LocalStagingStore {
         let root = root.into();
         ensure_dir_durable(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
+        verify_nofollow_runtime_capability(&root)?;
         ensure_store_kind(
             &root,
             STAGING_STORE_KIND,
@@ -1135,5 +1292,159 @@ impl LocalStagingStore {
         Self::validate_staging_name(name)?;
         let path = self.root.join(name);
         read_regular_file_bounded(&path, MAX_STAGED_FILE_BYTES)
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::solver(cadical)]
+    fn kani_parse_canonical_u64_exact_grammar() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        let mut expected_valid = !slice.is_empty() && !(len > 1 && slice[0] == b'0');
+        let mut expected_val: u64 = 0;
+        let mut i = 0;
+        while i < len {
+            let b = slice[i];
+            if b.is_ascii_digit() {
+                expected_val = expected_val * 10 + u64::from(b - b'0');
+            } else {
+                expected_valid = false;
+            }
+            i += 1;
+        }
+        match parse_canonical_u64_bytes(slice, "bad u64") {
+            Ok(val) => {
+                assert!(expected_valid);
+                assert_eq!(val, expected_val);
+            }
+            Err(_) => {
+                assert!(!expected_valid);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::solver(cadical)]
+    fn kani_split_lf_lines_rejects_cr_and_unterminated() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        let mut has_cr = false;
+        let mut lf_count = 0usize;
+        let mut i = 0;
+        while i < len {
+            if slice[i] == b'\r' {
+                has_cr = true;
+            }
+            if slice[i] == b'\n' {
+                lf_count += 1;
+            }
+            i += 1;
+        }
+        let valid = !has_cr && (len == 0 || slice[len - 1] == b'\n');
+        match validate_lf_framing_bytes(slice, "bad lines") {
+            Ok(None) => {
+                assert!(valid);
+                assert_eq!(len, 0);
+            }
+            Ok(Some(stripped)) => {
+                assert!(valid);
+                assert!(len > 0);
+                assert_eq!(stripped.len(), len - 1);
+                assert_eq!(slice[len - 1], b'\n');
+                assert!(find_ascii_byte(stripped, b'\r').is_none());
+                assert!(lf_count >= 1);
+            }
+            Err(_) => {
+                assert!(!valid);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::solver(cadical)]
+    fn kani_validate_confined_file_name_blocks_traversal_and_reserved() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        let res = validate_confined_file_name_bytes(slice);
+        if res.is_ok() {
+            assert!(len > 0);
+            assert!(slice[0] != b'.');
+            assert!(slice[len - 1] != b'.');
+            let mut i = 0;
+            while i < len {
+                let b = slice[i];
+                assert!(b != b'/' && b != b'\\' && b != 0);
+                assert!(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+                i += 1;
+            }
+            let stem = match find_ascii_byte(slice, b'.') {
+                Some(dot) => &slice[..dot],
+                None => slice,
+            };
+            assert!(!is_windows_reserved_stem(stem));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    #[kani::solver(cadical)]
+    fn kani_is_munio_orphan_temp_name_strict_syntax() {
+        let raw: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        if is_munio_orphan_temp_name_bytes(slice) {
+            assert!(len >= 10);
+            assert_eq!(&slice[..5], b".tmp.");
+            let rest = &slice[5..];
+            let last_dot = rfind_ascii_byte(rest, b'.');
+            assert!(last_dot.is_some());
+            if let Some(ld) = last_dot {
+                let before_seq = &rest[..ld];
+                let seq_bytes = &rest[ld + 1..];
+                let prev_dot = rfind_ascii_byte(before_seq, b'.');
+                assert!(prev_dot.is_some());
+                if let Some(pd) = prev_dot {
+                    let inner = &before_seq[..pd];
+                    let pid_bytes = &before_seq[pd + 1..];
+                    assert!(!seq_bytes.is_empty());
+                    assert!(!(seq_bytes.len() > 1 && seq_bytes[0] == b'0'));
+                    let mut i = 0;
+                    while i < seq_bytes.len() {
+                        assert!(seq_bytes[i].is_ascii_digit());
+                        i += 1;
+                    }
+                    assert!(!pid_bytes.is_empty());
+                    assert!(!(pid_bytes.len() > 1 && pid_bytes[0] == b'0'));
+                    let mut j = 0;
+                    while j < pid_bytes.len() {
+                        assert!(pid_bytes[j].is_ascii_digit());
+                        j += 1;
+                    }
+                    assert!(!inner.is_empty());
+                    assert!(inner[0] != b'.' && inner[inner.len() - 1] != b'.');
+                    let mut k = 0;
+                    while k < inner.len() {
+                        let b = inner[k];
+                        assert!(b != b'/' && b != b'\\' && b != 0);
+                        assert!(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+                        k += 1;
+                    }
+                }
+            }
+        }
     }
 }
