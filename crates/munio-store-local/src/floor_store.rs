@@ -26,15 +26,18 @@ use crate::LocalStoreError;
 use crate::staging::FileStamp;
 use crate::staging::{
     ChunkedPrefixDigest, DirIdentity, ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES,
-    append_line_and_sync_bounded, atomic_write_and_sync_bounded, atomic_write_raw_unchecked,
-    capture_dir_identity, check_plain_regular_file, ensure_dir_durable, ensure_store_kind,
-    find_ascii_byte, hash_file_prefix, is_munio_orphan_temp_name, lock_existing_store_exclusive,
-    lock_existing_store_shared, open_regular_file_read, parse_canonical_u64,
-    preflight_append_target, prepare_existing_store_for_repair, prepare_locked_store_root,
-    quarantine_corrupt_wal_bytes, quarantine_torn_tail_bytes, quarantine_unrelated_floor_bytes,
-    read_bounded_from_file, read_regular_file_bounded, read_regular_utf8_bounded,
-    reclaim_orphan_temp_files, split_lf_lines, sync_dir, validate_lf_framing_bytes,
-    write_next_generation_file,
+    SharedDirLock, append_line_and_sync_bounded, atomic_write_in_verified_dir,
+    atomic_write_raw_unchecked, capture_dir_identity, check_plain_regular_file,
+    ensure_confined_subdir_durable, ensure_dir_durable, ensure_store_kind,
+    ensure_store_root_not_symlink, find_ascii_byte, hash_file_prefix, is_munio_orphan_temp_name,
+    lock_existing_store_exclusive, lock_existing_store_shared, open_regular_file_read,
+    parse_canonical_u64, preflight_append_target, prepare_existing_store_for_repair,
+    prepare_locked_store_root, quarantine_corrupt_wal_bytes, quarantine_torn_tail_bytes,
+    quarantine_unrelated_floor_bytes, read_bounded_from_file, read_regular_file_bounded,
+    read_regular_utf8_bounded, read_regular_utf8_in_verified_dir,
+    reclaim_orphan_temp_files_verified, split_lf_lines, sync_dir, sync_dir_identity,
+    validate_lf_framing_bytes, verify_existing_plain_dir_with_identity,
+    verify_optional_plain_subdir, write_next_generation_file,
 };
 
 /// Default maximum number of concurrent distinct pending advance sequences permitted per tenant
@@ -689,6 +692,7 @@ fn derive_max_floor_tenants(max_bytes: u64, max_pending_intents_per_tenant: usiz
 pub struct LocalFloorStore {
     root: PathBuf,
     root_id: DirIdentity,
+    floors_id: DirIdentity,
     max_bytes: u64,
     max_pending_intents_per_tenant: usize,
     max_tenants: usize,
@@ -700,7 +704,8 @@ impl Clone for LocalFloorStore {
     fn clone(&self) -> Self {
         Self {
             root: self.root.clone(),
-            root_id: self.root_id,
+            root_id: self.root_id.clone(),
+            floors_id: self.floors_id.clone(),
             max_bytes: self.max_bytes,
             max_pending_intents_per_tenant: self.max_pending_intents_per_tenant,
             max_tenants: self.max_tenants,
@@ -717,22 +722,24 @@ impl LocalFloorStore {
         max_pending_intents_per_tenant: usize,
         max_tenants: usize,
     ) -> Result<Self, LocalStoreError> {
+        ensure_store_root_not_symlink(&root)?;
         ensure_dir_durable(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
         prepare_locked_store_root(&root)?;
         ensure_store_kind(
             &root,
             FLOOR_STORE_KIND,
-            &["receipts.journal", "receipts.sealed.index"],
+            &["receipts.journal", "receipts.sealed.index", "rotation.wal"],
         )?;
-        let floors_dir = root.join("floors");
-        ensure_dir_durable(&floors_dir)?;
-        let _ = reclaim_orphan_temp_files(&root)?;
-        let _ = reclaim_orphan_temp_files(&floors_dir)?;
         let root_id = capture_dir_identity(&root)?;
+        let floors_dir = root.join("floors");
+        let floors_id = ensure_confined_subdir_durable(&root, "floors")?;
+        let _ = reclaim_orphan_temp_files_verified(&root, &root_id)?;
+        let _ = reclaim_orphan_temp_files_verified(&floors_dir, &floors_id)?;
         let store = Self {
             root,
             root_id,
+            floors_id,
             max_bytes,
             max_pending_intents_per_tenant,
             max_tenants,
@@ -875,6 +882,23 @@ impl LocalFloorStore {
 
     fn floors_dir(&self) -> PathBuf {
         self.root.join("floors")
+    }
+
+    fn verify_floors_dir_locked(&self) -> Result<(), LocalStoreError> {
+        let _ = verify_existing_plain_dir_with_identity(&self.floors_dir(), Some(&self.floors_id))?;
+        Ok(())
+    }
+
+    fn lock_exclusive_verified(&self) -> Result<ExclusiveDirLock, LocalStoreError> {
+        let lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, &self.root_id)?;
+        self.verify_floors_dir_locked()?;
+        Ok(lock)
+    }
+
+    fn lock_shared_verified(&self) -> Result<SharedDirLock, LocalStoreError> {
+        let lock = lock_existing_store_shared(&self.root, FLOOR_STORE_KIND, &self.root_id)?;
+        self.verify_floors_dir_locked()?;
+        Ok(lock)
     }
 
     fn journal_path(&self) -> PathBuf {
@@ -1215,8 +1239,14 @@ impl LocalFloorStore {
         &self,
         tenant_id: &TenantId,
     ) -> Result<Option<FloorCheckpoint>, LocalStoreError> {
-        let path = self.floors_dir().join(floor_file_name(tenant_id));
-        let Some(raw) = read_regular_utf8_bounded(&path, self.max_bytes)? else {
+        let file_name = floor_file_name(tenant_id);
+        let Some(raw) = read_regular_utf8_in_verified_dir(
+            &self.floors_dir(),
+            &self.floors_id,
+            &file_name,
+            self.max_bytes,
+        )?
+        else {
             return Ok(None);
         };
         let lines = split_lf_lines(&raw, "non-canonical floor record")?;
@@ -1238,11 +1268,8 @@ impl LocalFloorStore {
         &self,
     ) -> Result<BTreeMap<TenantId, FloorCheckpoint>, LocalStoreError> {
         let floors_dir = self.floors_dir();
-        let entries = match fs::read_dir(&floors_dir) {
-            Ok(rd) => rd,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(err) => return Err(LocalStoreError::Io(err)),
-        };
+        self.verify_floors_dir_locked()?;
+        let entries = fs::read_dir(&floors_dir)?;
         let mut active = BTreeMap::new();
         for entry in entries {
             let entry = entry?;
@@ -1270,6 +1297,7 @@ impl LocalFloorStore {
             };
             let _ = active.insert(tenant_id, checkpoint);
         }
+        self.verify_floors_dir_locked()?;
         Ok(active)
     }
 
@@ -1358,8 +1386,9 @@ impl LocalFloorStore {
             let _ = evaluate_trust_floor(current.as_ref(), wal_entry.anchor.as_ref(), &target)?;
         }
         let file_name = floor_file_name(&target.tenant_id);
-        let _ = atomic_write_and_sync_bounded(
+        let _ = atomic_write_in_verified_dir(
             &self.floors_dir(),
+            &self.floors_id,
             &file_name,
             encoded.as_bytes(),
             self.max_bytes,
@@ -1385,7 +1414,12 @@ impl LocalFloorStore {
             .filter(|item| !(item.tenant_id == target.tenant_id && item.sequence <= target.epoch))
             .cloned()
             .collect();
-        if self.pending_journal_path().exists() {
+        let pending_exists = match fs::symlink_metadata(self.pending_journal_path()) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        };
+        if pending_exists {
             self.invalidate_pending_durability();
             self.write_pending_compacted_locked(&remaining)?;
             self.mark_pending_durable()?;
@@ -1425,24 +1459,38 @@ impl LocalFloorStore {
     ) -> Result<FloorJournalRepair, LocalStoreError> {
         let root = root.as_ref().to_path_buf();
         let _lock = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
+        let floors_dir = root.join("floors");
+        let existing_floors_id = verify_optional_plain_subdir(&floors_dir)?;
         let floors_torn_bytes =
             repair_single_journal_tail(&root, FLOORS_JOURNAL_FILE, parse_floor_journal_lines)?;
         let pending_torn_bytes =
             repair_single_journal_tail(&root, PENDING_JOURNAL_FILE, parse_pending_journal_lines)?;
-        let root_id = capture_dir_identity(&root)?;
-        let store = Self {
-            root,
-            root_id,
-            max_bytes: MAX_STAGED_FILE_BYTES,
-            max_pending_intents_per_tenant: DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-            max_tenants: derive_max_floor_tenants(
-                MAX_STAGED_FILE_BYTES,
-                DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-            ),
-            pending_durability: Mutex::new(PendingDurability::default()),
-            floor_cache: Mutex::new(FloorJournalCache::default()),
+        let wal_exists = match fs::symlink_metadata(root.join(COMMIT_WAL_FILE)) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(LocalStoreError::Io(err)),
         };
-        store.recover_wal_locked()?;
+        if wal_exists {
+            let root_id = capture_dir_identity(&root)?;
+            let floors_id = match existing_floors_id {
+                Some(id) => id,
+                None => ensure_confined_subdir_durable(&root, "floors")?,
+            };
+            let store = Self {
+                root,
+                root_id,
+                floors_id,
+                max_bytes: MAX_STAGED_FILE_BYTES,
+                max_pending_intents_per_tenant: DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+                max_tenants: derive_max_floor_tenants(
+                    MAX_STAGED_FILE_BYTES,
+                    DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+                ),
+                pending_durability: Mutex::new(PendingDurability::default()),
+                floor_cache: Mutex::new(FloorJournalCache::default()),
+            };
+            store.recover_wal_locked()?;
+        }
         Ok(FloorJournalRepair {
             floors_torn_bytes,
             pending_torn_bytes,
@@ -1481,22 +1529,40 @@ impl LocalFloorStore {
             ));
         }
 
-        let root_id = capture_dir_identity(&root)?;
-        let store = Self {
-            root: root.clone(),
-            root_id,
-            max_bytes: MAX_STAGED_FILE_BYTES,
-            max_pending_intents_per_tenant: DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-            max_tenants: derive_max_floor_tenants(
-                MAX_STAGED_FILE_BYTES,
-                DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-            ),
-            pending_durability: Mutex::new(PendingDurability::default()),
-            floor_cache: Mutex::new(FloorJournalCache::default()),
+        let floors_id = verify_optional_plain_subdir(&root.join("floors"))?;
+        let journal = match read_regular_utf8_bounded(
+            &root.join(FLOORS_JOURNAL_FILE),
+            MAX_STAGED_FILE_BYTES,
+        )? {
+            Some(raw) => parse_floor_journal_lines(&raw)?,
+            None => Vec::new(),
         };
-        let journal = store.read_journal_unlocked()?;
-        let _ = store.read_pending_unlocked()?;
-        let active_floors = store.read_all_active_floors_unlocked()?;
+        let _ = match read_regular_utf8_bounded(
+            &root.join(PENDING_JOURNAL_FILE),
+            MAX_STAGED_FILE_BYTES,
+        )? {
+            Some(raw) => parse_pending_journal_lines(&raw)?,
+            None => Vec::new(),
+        };
+        let active_floors = if let Some(floors_id) = floors_id {
+            let root_id = capture_dir_identity(&root)?;
+            let store = Self {
+                root: root.clone(),
+                root_id,
+                floors_id,
+                max_bytes: MAX_STAGED_FILE_BYTES,
+                max_pending_intents_per_tenant: DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+                max_tenants: derive_max_floor_tenants(
+                    MAX_STAGED_FILE_BYTES,
+                    DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+                ),
+                pending_durability: Mutex::new(PendingDurability::default()),
+                floor_cache: Mutex::new(FloorJournalCache::default()),
+            };
+            store.read_all_active_floors_unlocked()?
+        } else {
+            BTreeMap::new()
+        };
         verify_floors_and_journal_consistent(&active_floors, &journal)?;
 
         let _ = quarantine_corrupt_wal_bytes(&root, COMMIT_WAL_FILE, &raw_bytes)?;
@@ -1529,15 +1595,13 @@ impl LocalFloorStore {
         let root = root.as_ref().to_path_buf();
         let _lock = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
         let floors_dir = root.join("floors");
-        let entries = match fs::read_dir(&floors_dir) {
-            Ok(rd) => rd,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(FloorDirQuarantine {
-                    quarantined_names: Vec::new(),
-                });
-            }
-            Err(err) => return Err(LocalStoreError::Io(err)),
+        let Some(floors_id) = verify_optional_plain_subdir(&floors_dir)? else {
+            return Ok(FloorDirQuarantine {
+                quarantined_names: Vec::new(),
+            });
         };
+        let _ = verify_existing_plain_dir_with_identity(&floors_dir, Some(&floors_id))?;
+        let entries = fs::read_dir(&floors_dir)?;
 
         let mut candidates: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries {
@@ -1579,14 +1643,16 @@ impl LocalFloorStore {
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
         let mut quarantined_names = Vec::with_capacity(candidates.len());
         for (name, path) in candidates {
+            let _ = verify_existing_plain_dir_with_identity(&floors_dir, Some(&floors_id))?;
             let Some(bytes) = read_regular_file_bounded(&path, MAX_STAGED_FILE_BYTES)? else {
                 continue;
             };
             let _ = quarantine_unrelated_floor_bytes(&root, &bytes)?;
+            let _ = verify_existing_plain_dir_with_identity(&floors_dir, Some(&floors_id))?;
             fs::remove_file(&path)?;
             quarantined_names.push(name);
         }
-        sync_dir(&floors_dir)?;
+        sync_dir_identity(&floors_dir, &floors_id)?;
         sync_dir(&root)?;
         Ok(FloorDirQuarantine { quarantined_names })
     }
@@ -1635,12 +1701,12 @@ impl LocalFloorStore {
     /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
     pub fn journal_status(&self) -> Result<FloorJournalStatus, LocalStoreError> {
         {
-            let _shared = lock_existing_store_shared(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+            let _shared = self.lock_shared_verified()?;
             if self.wal_absent_checked()? {
                 return self.compute_journal_status_locked();
             }
         }
-        let _lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+        let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         self.compute_journal_status_locked()
     }
@@ -1716,7 +1782,7 @@ impl LocalFloorStore {
     /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
     /// [`LocalStoreError::Io`].
     pub fn compact_floor_journal(&mut self) -> Result<FloorJournalCompaction, LocalStoreError> {
-        let _lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+        let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         self.compact_floor_journal_locked()
     }
@@ -1736,7 +1802,7 @@ impl LocalFloorStore {
     /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
     /// [`LocalStoreError::Io`].
     pub fn compact_if_needed(&mut self) -> Result<Option<FloorJournalCompaction>, LocalStoreError> {
-        let _lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+        let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         let status = self.compute_journal_status_locked()?;
         if !status.compaction_recommended {
@@ -1768,7 +1834,7 @@ impl LocalFloorStore {
         &mut self,
         pending: &PendingAdvance,
     ) -> Result<(), LocalStoreError> {
-        let _lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+        let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         if let Some(current) = self.read_verified_floor_unlocked(&pending.tenant_id)?
             && pending.sequence <= current.epoch
@@ -1867,7 +1933,7 @@ impl LocalFloorStore {
         tenant_id: &TenantId,
         sequence: u64,
     ) -> Result<PendingIntentWithdrawal, LocalStoreError> {
-        let _lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+        let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         let Some(existing_raw) =
             read_regular_utf8_bounded(&self.pending_journal_path(), self.max_bytes)?
@@ -1920,7 +1986,7 @@ impl LocalFloorStore {
     /// Returns [`LocalStoreError::TornJournalTail`], [`LocalStoreError::CorruptedRecord`],
     /// [`LocalStoreError::LockContended`], or [`LocalStoreError::Io`].
     pub fn recover_pending(&self) -> Result<Vec<PendingAdvance>, LocalStoreError> {
-        let _lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+        let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         let entries = self.read_pending_unlocked()?;
         self.ensure_pending_durable_locked(&entries)?;
@@ -1988,7 +2054,7 @@ impl LocalFloorStore {
             return Err(LocalStoreError::AnchorNotCommitted(outcome));
         }
 
-        let _lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+        let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
 
         let current = self.read_verified_floor_unlocked(&next.tenant_id)?;
@@ -2047,7 +2113,7 @@ impl LocalFloorStore {
     /// [`LocalStoreError::Io`].
     pub fn read_journal(&self) -> Result<Vec<FloorCheckpoint>, LocalStoreError> {
         {
-            let _shared = lock_existing_store_shared(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+            let _shared = self.lock_shared_verified()?;
             if self.wal_absent_checked()? {
                 let journal = self.read_journal_unlocked()?;
                 let active_floors = self.read_all_active_floors_unlocked()?;
@@ -2055,7 +2121,7 @@ impl LocalFloorStore {
                 return Ok(journal);
             }
         }
-        let _lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+        let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         let journal = self.read_journal_unlocked()?;
         let active_floors = self.read_all_active_floors_unlocked()?;
@@ -2069,12 +2135,12 @@ impl MonotonicFloorStore for LocalFloorStore {
 
     fn current_floor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
         {
-            let _shared = lock_existing_store_shared(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+            let _shared = self.lock_shared_verified()?;
             if self.wal_absent_checked()? {
                 return self.read_verified_floor_cached_locked(tenant_id);
             }
         }
-        let _lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, self.root_id)?;
+        let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         self.read_verified_floor_cached_locked(tenant_id)
     }
@@ -5119,7 +5185,7 @@ mod tests {
         ));
 
         // 6. `quarantine_unrelated_floor_entries`: missing `floors/` returns `Ok(empty)`, while a
-        // non-directory `floors` path returns `Err(Io)`.
+        // non-directory `floors` path fails closed with `Err(InvalidInput)`.
         let q_dir = temp_dir("floor-quarantine-missing-and-err");
         let _ = LocalFloorStore::open(&q_dir)?;
         fs::remove_dir(q_dir.join("floors"))?;
@@ -5128,7 +5194,7 @@ mod tests {
         fs::write(q_dir.join("floors"), b"not-a-dir")?;
         assert!(matches!(
             LocalFloorStore::quarantine_unrelated_floor_entries(&q_dir),
-            Err(LocalStoreError::Io(_))
+            Err(LocalStoreError::InvalidInput(_))
         ));
 
         let _ = fs::remove_dir_all(&dir);
@@ -5499,6 +5565,137 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn floors_subdir_confinement_rejects_symlinks_and_protects_outside_files()
+    -> Result<(), LocalStoreError> {
+        use std::os::unix::fs::symlink;
+
+        let t = sample_tenant("83")?;
+        let external = temp_dir("floors-symlink-outside");
+        fs::create_dir_all(&external)?;
+        let ext_tmp = external.join(".tmp.sentinel.42.1");
+        let ext_dot = external.join(".DS_Store");
+        let ext_floor = external.join(floor_file_name(&t));
+        fs::write(&ext_tmp, b"outside-tmp-sentinel")?;
+        fs::write(&ext_dot, b"outside-dot-sentinel")?;
+        fs::write(&ext_floor, b"outside-floor-sentinel")?;
+
+        // 1. Pre-existing symlinked store root fails closed on open without touching target.
+        let symlink_root = temp_dir("floor-symlink-root");
+        symlink(&external, &symlink_root)?;
+        assert!(matches!(
+            LocalFloorStore::open(&symlink_root),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(fs::read(&ext_tmp)?, b"outside-tmp-sentinel");
+        let _ = fs::remove_file(&symlink_root);
+
+        // 2. Pre-existing `root/floors -> external` fails closed on `open` BEFORE any orphan
+        //    reclamation or floor writes, leaving every outside file untouched.
+        let dir_pre = temp_dir("floors-symlink-pre-open");
+        fs::create_dir_all(&dir_pre)?;
+        symlink(&external, dir_pre.join("floors"))?;
+        assert!(matches!(
+            LocalFloorStore::open(&dir_pre),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(fs::read(&ext_tmp)?, b"outside-tmp-sentinel");
+        assert_eq!(fs::read(&ext_dot)?, b"outside-dot-sentinel");
+        assert_eq!(fs::read(&ext_floor)?, b"outside-floor-sentinel");
+        let _ = fs::remove_dir_all(&dir_pre);
+
+        // 3. Live handle + clone + all static repair paths fail closed if `floors/` is swapped
+        //    with a symlink to `external`, leaving all outside files untouched.
+        let dir = temp_dir("floors-symlink-live");
+        let mut store = LocalFloorStore::open(&dir)?;
+        let cloned = store.clone();
+        let (p1, ack1, cp1) = make_pending_and_ack(&t, 1, 0x41);
+        store.record_pending_intent(&p1)?;
+        store.commit_anchored_advance(&p1, &ack1, cp1, None)?;
+        let (p2, ack2, cp2) = make_pending_and_ack(&t, 2, 0x42);
+        store.record_pending_intent(&p2)?;
+        let (p3, _, _) = make_pending_and_ack(&t, 3, 0x43);
+
+        fs::remove_dir_all(dir.join("floors"))?;
+        symlink(&external, dir.join("floors"))?;
+
+        assert!(matches!(
+            store.current_floor(&t),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cloned.current_floor(&t),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.read_journal(),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.journal_status(),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.record_pending_intent(&p3),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.withdraw_pending_intent(&t, 2),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.recover_pending(),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.commit_anchored_advance(&p2, &ack2, cp2, None),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.compact_floor_journal(),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.compact_if_needed(),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::repair_torn_journal_tail(&dir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::quarantine_unrelated_floor_entries(&dir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        fs::write(dir.join(COMMIT_WAL_FILE), b"corrupt-wal-bytes")?;
+        assert!(matches!(
+            LocalFloorStore::repair_corrupt_wal(&dir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(fs::read(&ext_tmp)?, b"outside-tmp-sentinel");
+        assert_eq!(fs::read(&ext_dot)?, b"outside-dot-sentinel");
+        assert_eq!(fs::read(&ext_floor)?, b"outside-floor-sentinel");
+
+        // 4. Replacing `floors/` with a freshly created real directory (even if Linux/Unix would
+        //    otherwise recycle inodes) fails closed with `StoreNotFound` because `LocalFloorStore`
+        //    pins `floors_id`.
+        fs::remove_file(dir.join("floors"))?;
+        fs::create_dir(dir.join("floors"))?;
+        assert!(matches!(
+            store.current_floor(&t),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+        assert!(matches!(
+            cloned.read_journal(),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&external);
         Ok(())
     }
 }
