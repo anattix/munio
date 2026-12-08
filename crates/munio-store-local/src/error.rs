@@ -17,7 +17,13 @@ pub enum LocalStoreError {
     UnsupportedOperation(&'static str),
     /// An anchored floor commit was attempted without a matching durably recorded pending intent.
     PendingIntentRequired,
+    /// Target store directory or `.munio-store-kind` marker does not exist (for example, when an
+    /// explicit repair operation is invoked on a missing or uninitialized path).
+    StoreNotFound,
     /// Store directory belongs to a different local store kind.
+    ///
+    /// [`fmt::Display`] escapes control characters in `found` via [`str::escape_debug`] so
+    /// untrusted disk contents cannot inject newlines or terminal escape sequences into logs.
     StoreKindMismatch {
         /// Store kind expected by the opener.
         expected: &'static str,
@@ -54,9 +60,13 @@ impl fmt::Display for LocalStoreError {
             Self::PendingIntentRequired => f.write_str(
                 "anchor-first floor commit requires a matching durably recorded pending intent",
             ),
+            Self::StoreNotFound => {
+                f.write_str("local store directory or store-kind marker does not exist")
+            }
             Self::StoreKindMismatch { expected, found } => write!(
                 f,
-                "local store directory kind mismatch: expected `{expected}`, found `{found}`"
+                "local store directory kind mismatch: expected `{expected}`, found `{}`",
+                found.escape_debug()
             ),
             Self::InvalidInput(msg) => write!(f, "invalid local store input: {msg}"),
             Self::CapacityExceeded(msg) => write!(f, "local store capacity exceeded: {msg}"),
@@ -79,6 +89,7 @@ impl std::error::Error for LocalStoreError {
             Self::AnchorNotCommitted(_)
             | Self::UnsupportedOperation(_)
             | Self::PendingIntentRequired
+            | Self::StoreNotFound
             | Self::StoreKindMismatch { .. }
             | Self::InvalidInput(_)
             | Self::CapacityExceeded(_)

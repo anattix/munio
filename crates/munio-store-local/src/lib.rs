@@ -31,9 +31,10 @@
 //!   attribute verification under `ERROR_PRIVILEGE_NOT_HELD`); reads and appends pre-check
 //!   `symlink_metadata` against symlinks and reparse points, open with
 //!   `FILE_FLAG_OPEN_REPARSE_POINT`, and validate the opened handle as a non-reparse regular file;
-//!   however, directory-handle `fsync` and Unix `(dev, ino)` inode identity checks are unavailable
-//!   in `#![forbid(unsafe_code)]` Rust stdlib and are documented as platform no-ops/full-reload
-//!   fallbacks.
+//!   steady-state receipt journal handles retain verified durability across unchanged files via
+//!   length + 128-bit content-fingerprint checks (avoiding full-file rewrites on unchanged reads
+//!   and appends); directory-handle `fsync` and Unix `(dev, ino)` inode identity checks remain
+//!   unavailable in `#![forbid(unsafe_code)]` Rust stdlib and are documented as platform no-ops.
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
 //!

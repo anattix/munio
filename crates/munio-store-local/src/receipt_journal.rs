@@ -47,9 +47,10 @@ use crate::LocalStoreError;
 use crate::staging::{
     ExclusiveDirLock, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND, append_line_and_sync_bounded,
     atomic_write_raw_unchecked, ensure_dir_durable, ensure_store_kind, open_regular_file_read,
-    parse_canonical_u64, preflight_append_target, prepare_locked_store_root,
-    quarantine_torn_tail_bytes_bounded, read_bounded_from_file, read_regular_file_bounded,
-    reclaim_orphan_temp_files, split_lf_lines, write_next_generation_file,
+    parse_canonical_u64, preflight_append_target, prepare_existing_store_for_repair,
+    prepare_locked_store_root, quarantine_torn_tail_bytes_bounded, read_bounded_from_file,
+    read_regular_file_bounded, reclaim_orphan_temp_files, split_lf_lines,
+    write_next_generation_file,
 };
 
 /// Default maximum permitted byte length of the cumulative sealed deduplication index
@@ -233,6 +234,25 @@ fn decode_receipt(line: &str) -> Result<ReceiptRecord, LocalStoreError> {
     })
 }
 
+#[cfg(any(not(unix), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentFingerprint {
+    len: u64,
+    hash: PrefixHash,
+}
+
+#[cfg(any(not(unix), test))]
+impl ContentFingerprint {
+    fn of_bytes(bytes: &[u8]) -> Self {
+        let mut hash = PrefixHash::default();
+        hash.update(bytes);
+        Self {
+            len: bytes.len() as u64,
+            hash,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct JournalState {
     sealed_entries: Vec<ReceiptRecord>,
@@ -244,6 +264,8 @@ struct JournalState {
     sealed_durable_len: Option<u64>,
     #[cfg(unix)]
     sealed_durable_file_id: Option<(u64, u64)>,
+    #[cfg(any(not(unix), test))]
+    sealed_durable_fingerprint: Option<ContentFingerprint>,
 
     active_entries: Vec<ReceiptRecord>,
     active_index: BTreeMap<(TenantId, String), usize>,
@@ -255,6 +277,8 @@ struct JournalState {
     active_durable_len: Option<u64>,
     #[cfg(unix)]
     active_durable_file_id: Option<(u64, u64)>,
+    #[cfg(any(not(unix), test))]
+    active_durable_fingerprint: Option<ContentFingerprint>,
 
     #[cfg(test)]
     sealed_reloads: usize,
@@ -332,6 +356,10 @@ impl JournalState {
             self.active_synced_stamp = None;
             self.active_durable_file_id = None;
         }
+        #[cfg(any(not(unix), test))]
+        {
+            self.active_durable_fingerprint = None;
+        }
     }
 
     fn clear_sealed(&mut self) {
@@ -344,6 +372,10 @@ impl JournalState {
         {
             self.sealed_synced_stamp = None;
             self.sealed_durable_file_id = None;
+        }
+        #[cfg(any(not(unix), test))]
+        {
+            self.sealed_durable_fingerprint = None;
         }
     }
 
@@ -381,6 +413,10 @@ impl JournalState {
         {
             self.sealed_durable_file_id = None;
         }
+        #[cfg(any(not(unix), test))]
+        {
+            self.sealed_durable_fingerprint = None;
+        }
     }
 
     fn mark_sealed_durable(&mut self, meta: &Metadata) {
@@ -390,6 +426,16 @@ impl JournalState {
             use std::os::unix::fs::MetadataExt;
             self.sealed_durable_file_id = Some((meta.dev(), meta.ino()));
         }
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn set_sealed_durable_fingerprint(&mut self, bytes: &[u8]) {
+        self.sealed_durable_fingerprint = Some(ContentFingerprint::of_bytes(bytes));
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn matches_durable_sealed_content(&self, bytes: &[u8]) -> bool {
+        self.sealed_durable_fingerprint == Some(ContentFingerprint::of_bytes(bytes))
     }
 
     fn is_sealed_durable_at(&self, path: &Path) -> Result<bool, LocalStoreError> {
@@ -417,6 +463,10 @@ impl JournalState {
         {
             self.active_durable_file_id = None;
         }
+        #[cfg(any(not(unix), test))]
+        {
+            self.active_durable_fingerprint = None;
+        }
     }
 
     fn mark_active_durable(&mut self, meta: &Metadata) {
@@ -426,6 +476,31 @@ impl JournalState {
             use std::os::unix::fs::MetadataExt;
             self.active_durable_file_id = Some((meta.dev(), meta.ino()));
         }
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn set_active_durable_fingerprint(&mut self, len: u64) {
+        self.active_durable_fingerprint = Some(ContentFingerprint {
+            len,
+            hash: self.active_prefix_hash,
+        });
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn matches_durable_active_content(&self, len: u64, hash: PrefixHash) -> bool {
+        self.active_durable_fingerprint == Some(ContentFingerprint { len, hash })
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn try_retain_durable_active_noop(&mut self, len: u64, hash: PrefixHash) -> bool {
+        if self.matches_durable_active_content(len, hash) {
+            #[cfg(test)]
+            {
+                self.active_noop_syncs += 1;
+            }
+            return true;
+        }
+        false
     }
 
     fn is_active_durable_at(&self, path: &Path) -> Result<bool, LocalStoreError> {
@@ -497,6 +572,10 @@ impl JournalState {
             ),
             other => other,
         })?;
+        #[cfg(not(unix))]
+        if self.matches_durable_sealed_content(&buf) {
+            return Ok(false);
+        }
         let text = String::from_utf8(buf)
             .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
         let empty_entries: &[ReceiptRecord] = &[];
@@ -547,6 +626,10 @@ impl JournalState {
             #[cfg(unix)]
             {
                 self.active_synced_stamp = None;
+            }
+            #[cfg(not(unix))]
+            {
+                self.invalidate_active_durability();
             }
         }
         self.sync_active_from_path(&root.join(RECEIPTS_JOURNAL_FILE), max_bytes)
@@ -633,12 +716,6 @@ impl JournalState {
             let _ = file.seek(SeekFrom::Start(0))?;
         }
 
-        // Full fail-closed reload (first open, file replacement/new inode, metadata rewrite at
-        // equal length, prefix hash mismatch, truncation, or non-Unix).
-        #[cfg(test)]
-        {
-            self.active_full_reloads += 1;
-        }
         let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
         let _ = file
             .take(max_bytes.saturating_add(1))
@@ -650,6 +727,16 @@ impl JournalState {
         }
         let mut prefix_hash = PrefixHash::default();
         prefix_hash.update(&buf);
+        #[cfg(not(unix))]
+        if self.try_retain_durable_active_noop(buf.len() as u64, prefix_hash) {
+            return Ok(());
+        }
+        // Full fail-closed reload (first open, file replacement/new inode, metadata rewrite at
+        // equal length, prefix hash mismatch, truncation, or unverified/changed content on non-Unix).
+        #[cfg(test)]
+        {
+            self.active_full_reloads += 1;
+        }
         let text = String::from_utf8(buf)
             .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
         let empty_entries: &[ReceiptRecord] = &[];
@@ -844,6 +931,8 @@ impl DurableReceiptJournal {
         let sealed_meta = fs::symlink_metadata(&sealed_path)?;
         state.sealed_synced_len = sealed_meta.len();
         state.mark_sealed_durable(&sealed_meta);
+        #[cfg(any(not(unix), test))]
+        state.set_sealed_durable_fingerprint(&raw_bytes);
         #[cfg(unix)]
         {
             state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
@@ -887,6 +976,8 @@ impl DurableReceiptJournal {
         state.active_synced_offset = meta.len();
         state.active_prefix_hash = prefix_hash;
         state.mark_active_durable(&meta);
+        #[cfg(any(not(unix), test))]
+        state.set_active_durable_fingerprint(meta.len());
         #[cfg(unix)]
         {
             state.active_synced_stamp = Some(FileStamp::from_meta(&meta));
@@ -987,6 +1078,8 @@ impl DurableReceiptJournal {
         state.sealed_tenant_counts = new_sealed_tenant_counts;
         state.sealed_synced_len = sealed_meta.len();
         state.mark_sealed_durable(&sealed_meta);
+        #[cfg(any(not(unix), test))]
+        state.set_sealed_durable_fingerprint(sealed_body.as_bytes());
         #[cfg(unix)]
         {
             state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
@@ -994,6 +1087,8 @@ impl DurableReceiptJournal {
 
         state.clear_active();
         state.mark_active_durable(&active_meta);
+        #[cfg(any(not(unix), test))]
+        state.set_active_durable_fingerprint(active_meta.len());
         #[cfg(unix)]
         {
             state.active_synced_stamp = Some(FileStamp::from_meta(&active_meta));
@@ -1011,10 +1106,10 @@ impl DurableReceiptJournal {
     ///
     /// # Errors
     ///
-    /// Returns [`LocalStoreError::StoreKindMismatch`], [`LocalStoreError::CorruptedRecord`],
-    /// [`LocalStoreError::ConflictingReceipt`], [`LocalStoreError::CapacityExceeded`],
-    /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
-    /// [`LocalStoreError::Io`].
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::ConflictingReceipt`],
+    /// [`LocalStoreError::CapacityExceeded`], [`LocalStoreError::LockContended`],
+    /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
     pub fn repair_torn_journal_tail_with_bounds(
         root: impl AsRef<Path>,
         max_active_bytes: u64,
@@ -1026,12 +1121,7 @@ impl DurableReceiptJournal {
             ));
         }
         let root = root.as_ref().to_path_buf();
-        let _lock = ExclusiveDirLock::acquire(&root)?;
-        ensure_store_kind(
-            &root,
-            RECEIPT_STORE_KIND,
-            &["floors", "floors.journal", "pending.journal", "commit.wal"],
-        )?;
+        let _lock = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
         let mut probe = JournalState::default();
         let _ = probe
             .sync_sealed_from_path(&root.join(RECEIPTS_SEALED_INDEX_FILE), max_sealed_bytes)?;
@@ -1072,10 +1162,10 @@ impl DurableReceiptJournal {
     ///
     /// # Errors
     ///
-    /// Returns [`LocalStoreError::StoreKindMismatch`], [`LocalStoreError::CorruptedRecord`],
-    /// [`LocalStoreError::ConflictingReceipt`], [`LocalStoreError::CapacityExceeded`],
-    /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
-    /// [`LocalStoreError::Io`].
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::ConflictingReceipt`],
+    /// [`LocalStoreError::CapacityExceeded`], [`LocalStoreError::LockContended`],
+    /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
     pub fn repair_torn_journal_tail(
         root: impl AsRef<Path>,
     ) -> Result<Option<Vec<u8>>, LocalStoreError> {
@@ -1181,6 +1271,8 @@ impl DurableReceiptStore for DurableReceiptJournal {
         state.active_synced_offset = meta.len();
         state.active_prefix_hash.update(line.as_bytes());
         state.mark_active_durable(&meta);
+        #[cfg(any(not(unix), test))]
+        state.set_active_durable_fingerprint(meta.len());
         #[cfg(unix)]
         {
             state.active_synced_stamp = Some(FileStamp::from_meta(&meta));
@@ -1801,6 +1893,7 @@ mod tests {
             LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending),
             LocalStoreError::UnsupportedOperation("unanchored"),
             LocalStoreError::PendingIntentRequired,
+            LocalStoreError::StoreNotFound,
             LocalStoreError::StoreKindMismatch {
                 expected: "a",
                 found: String::from("b"),
@@ -4097,6 +4190,165 @@ mod tests {
         assert_eq!(repaired.list_receipts(&t)?, vec![r1, r2, r3]);
 
         let _ = fs::remove_dir_all(&fresh_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn repair_requires_existing_receipt_store_and_escapes_untrusted_kind_marker()
+    -> Result<(), LocalStoreError> {
+        let missing = temp_dir("receipt-repair-missing");
+        assert!(!missing.exists());
+        assert!(matches!(
+            DurableReceiptJournal::repair_torn_journal_tail(&missing),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+        assert!(!missing.exists());
+
+        let empty = temp_dir("receipt-repair-empty");
+        fs::create_dir_all(&empty)?;
+        assert!(matches!(
+            DurableReceiptJournal::repair_torn_journal_tail(&empty),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+        assert!(!empty.join(".munio.lock").exists());
+        assert!(!empty.join(crate::staging::STORE_KIND_FILE).exists());
+
+        // Untrusted `.munio-store-kind` text with ANSI escapes and newlines is escaped in Display.
+        let spoof_dir = temp_dir("receipt-kind-escape");
+        fs::create_dir_all(&spoof_dir)?;
+        fs::write(
+            spoof_dir.join(crate::staging::STORE_KIND_FILE),
+            "\x1b[31mforged\nsecond-line\r\n",
+        )?;
+        let err = DurableReceiptJournal::open(&spoof_dir)
+            .err()
+            .ok_or(LocalStoreError::InvalidInput("expected mismatch error"))?;
+        let rendered = err.to_string();
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
+        assert!(rendered.contains("\\u{1b}[31mforged\\nsecond-line\\r"));
+
+        // Repair on wrong store kind fails closed with StoreKindMismatch without mutating store.
+        let floor_dir = temp_dir("receipt-repair-wrong-kind");
+        let _floor = LocalFloorStore::open(&floor_dir)?;
+        assert!(matches!(
+            DurableReceiptJournal::repair_torn_journal_tail(&floor_dir),
+            Err(LocalStoreError::StoreKindMismatch {
+                expected: RECEIPT_STORE_KIND,
+                ..
+            })
+        ));
+
+        let _ = fs::remove_dir_all(&floor_dir);
+        let _ = fs::remove_dir_all(&spoof_dir);
+        let _ = fs::remove_dir_all(&empty);
+        Ok(())
+    }
+
+    #[test]
+    fn content_fingerprint_retains_verified_durability_and_invalidates_on_change_or_failed_sync()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let dir = temp_dir("receipt-content-fingerprint");
+        let t = tenant("fa")?;
+        let r1 = sample_receipt_for(&t, "rcpt-fp-1", 1, 0x11);
+        let r2 = sample_receipt_for(&t, "rcpt-fp-2", 2, 0x22);
+        let r3 = sample_receipt_for(&t, "rcpt-fp-3", 3, 0x33);
+
+        let mut journal = DurableReceiptJournal::open(&dir)?;
+        assert!(journal.append_idempotent(r1.clone())?);
+        let raw_after_r1 = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
+        let mut h1 = PrefixHash::default();
+        h1.update(&raw_after_r1);
+        {
+            let mut state = journal.lock_state();
+            let before_noops = state.active_noop_syncs;
+            assert!(state.try_retain_durable_active_noop(raw_after_r1.len() as u64, h1));
+            assert_eq!(state.active_noop_syncs, before_noops + 1);
+            assert!(state.try_retain_durable_active_noop(raw_after_r1.len() as u64, h1));
+            assert_eq!(state.active_noop_syncs, before_noops + 2);
+            let mut altered = raw_after_r1.clone();
+            altered[0] ^= 0xff;
+            let mut h_alt = PrefixHash::default();
+            h_alt.update(&altered);
+            assert!(!state.try_retain_durable_active_noop(altered.len() as u64, h_alt));
+            assert!(!state.try_retain_durable_active_noop(raw_after_r1.len() as u64 + 1, h1));
+            assert_eq!(state.active_noop_syncs, before_noops + 2);
+        }
+
+        // Failed sync invalidates the active content fingerprint so recovery cannot skip durability.
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            journal.append_idempotent(r2.clone()),
+            Err(LocalStoreError::Io(_))
+        ));
+        let raw_after_failed_r2 = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
+        let mut h2 = PrefixHash::default();
+        h2.update(&raw_after_failed_r2);
+        {
+            let state = journal.lock_state();
+            assert!(!state.matches_durable_active_content(raw_after_failed_r2.len() as u64, h2));
+        }
+
+        // Subsequent verified read re-establishes active content fingerprint.
+        assert!(journal.contains(&t, "rcpt-fp-2")?);
+        {
+            let state = journal.lock_state();
+            assert!(state.matches_durable_active_content(raw_after_failed_r2.len() as u64, h2));
+        }
+
+        // Rotation sets both sealed and empty active content fingerprints.
+        let rot = journal.rotate_journal()?;
+        assert_eq!(
+            rot.archived_generation.as_deref(),
+            Some("receipts.journal.gen.00000001")
+        );
+        let raw_sealed = fs::read(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
+        {
+            let state = journal.lock_state();
+            assert!(state.matches_durable_sealed_content(&raw_sealed));
+            assert!(!state.matches_durable_sealed_content(b"tampered"));
+            assert!(state.matches_durable_active_content(0, PrefixHash::default()));
+        }
+
+        // Appending after rotation advances the active fingerprint cleanly.
+        assert!(journal.append_idempotent(r3)?);
+        let raw_after_r3 = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
+        let mut h3 = PrefixHash::default();
+        h3.update(&raw_after_r3);
+        {
+            let state = journal.lock_state();
+            assert!(state.matches_durable_active_content(raw_after_r3.len() as u64, h3));
+        }
+
+        // Fresh reopen starts unverified until durability is re-established on read.
+        let reopened = DurableReceiptJournal::open(&dir)?;
+        {
+            let state = reopened.lock_state();
+            assert!(!state.matches_durable_sealed_content(&raw_sealed));
+            assert!(!state.matches_durable_active_content(raw_after_r3.len() as u64, h3));
+        }
+        assert!(reopened.contains(&t, "rcpt-fp-1")?);
+        {
+            let state = reopened.lock_state();
+            assert!(state.matches_durable_sealed_content(&raw_sealed));
+        }
+
+        // Failed `sync_file` during receipt rotation archival leaves no truncated `.gen.00000002`.
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            journal.rotate_journal(),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(!dir.join("receipts.journal.gen.00000002").exists());
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name();
+            let s = name.to_string_lossy();
+            assert!(!s.starts_with(".tmp."), "leaked temp file {s}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

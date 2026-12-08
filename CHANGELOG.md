@@ -43,21 +43,24 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   (`LocalFloorStore::open_with_limits`, `DEFAULT_MAX_PENDING_INTENTS_PER_TENANT`,
   `LocalFloorStore::withdraw_pending_intent`).
 - Durable receipt journal adapter (`munio-store-local`: `DurableReceiptJournal`,
-  `ReceiptJournalRotation`) with prefix-verified tail synchronization, generation-archiving
-  receipt rotation (`DurableReceiptJournal::rotate_journal`), configurable active, sealed-index,
-  and per-tenant receipt capacity bounds (`DurableReceiptJournal::open_with_bounds`,
+  `ReceiptJournalRotation`) with prefix-verified tail synchronization, cross-platform
+  content-fingerprint durability retention across unchanged files, generation-archiving receipt
+  rotation (`DurableReceiptJournal::rotate_journal`), configurable active, sealed-index, and
+  per-tenant receipt capacity bounds (`DurableReceiptJournal::open_with_bounds`,
   `DurableReceiptJournal::open_with_limits`, `DEFAULT_MAX_SEALED_INDEX_BYTES`,
   `DEFAULT_MAX_RECEIPTS_PER_TENANT`, `LocalStoreError::CapacityExceeded`), cross-handle
   fresh-inode durability recovery preserving raw evidence bytes verbatim, partial-append rollback
   to prior length on short write, and explicit torn-tail quarantine repair.
 - Local staging and platform durability foundation (`munio-store-local`: `LocalStagingStore`,
-  `ExclusiveDirLock`) with OS-backed exclusive advisory locking (`File::try_lock`), store-kind and
-  empty-directory initialization guards with strict Munio orphan temp-file and pre-initialization
-  probe/store-kind residue reclamation, strict canonical generation-archive suffix validation and
-  checked sequence progression, once-per-process runtime no-follow/reparse capability checks,
-  Unix `O_NOFOLLOW | O_NONBLOCK` / `(dev, ino)` regular-file identity and directory-`fsync`
-  durability guarantees, cross-target compile-verified Windows `FILE_FLAG_OPEN_REPARSE_POINT` and
-  reparse-point rejection (native Windows runtime execution remains tracked in `ci/matrix.toml`,
+  `ExclusiveDirLock`, `LocalStoreError::StoreNotFound`) with OS-backed exclusive advisory locking
+  (`File::try_lock`), store-kind and empty-directory initialization guards with escaped untrusted
+  marker display, fail-closed existing-store verification on explicit repair entry points, strict
+  Munio orphan temp-file and pre-initialization probe/store-kind residue reclamation, atomic staged
+  generation-archive publication with canonical suffix validation and checked sequence progression,
+  once-per-process runtime no-follow/reparse capability checks, Unix `O_NOFOLLOW | O_NONBLOCK` /
+  `(dev, ino)` regular-file identity and directory-`fsync` durability guarantees, cross-target
+  compile-verified Windows `FILE_FLAG_OPEN_REPARSE_POINT` and reparse-point rejection (native
+  Windows runtime execution remains tracked in `ci/matrix.toml`,
   and Windows directory-handle `fsync` / Unix `(dev, ino)` identity checks are unavailable in safe
   stdlib and documented as platform limitations), cross-platform reserved-name confinement,
   bounded Kani proofs with enforced cover reachability for pure parser, confinement, temp-name,

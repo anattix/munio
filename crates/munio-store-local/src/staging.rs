@@ -1046,6 +1046,76 @@ pub(crate) fn reclaim_orphan_temp_files(dir: &Path) -> Result<usize, LocalStoreE
     Ok(reclaimed)
 }
 
+fn validate_store_kind_marker(
+    raw: String,
+    expected_kind: &'static str,
+) -> Result<(), LocalStoreError> {
+    let Some(found) = raw.strip_suffix('\n') else {
+        return Err(LocalStoreError::StoreKindMismatch {
+            expected: expected_kind,
+            found: raw,
+        });
+    };
+    if found != expected_kind {
+        return Err(LocalStoreError::StoreKindMismatch {
+            expected: expected_kind,
+            found: found.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_existing_plain_dir(dir: &Path) -> Result<(), LocalStoreError> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LocalStoreError::StoreNotFound);
+        }
+        Err(err) => return Err(LocalStoreError::Io(err)),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_dir() {
+        return Err(LocalStoreError::InvalidInput(
+            "store root must be an existing directory",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if is_windows_reparse_point_attr(meta.file_attributes()) {
+            return Err(LocalStoreError::InvalidInput(
+                "store root must be an existing directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Lock and validate an already-initialized local store directory for explicit repair without
+/// creating missing directories, creating `.munio.lock` in an uninitialized directory, or
+/// initializing a new `.munio-store-kind` marker.
+pub(crate) fn prepare_existing_store_for_repair(
+    dir: &Path,
+    expected_kind: &'static str,
+) -> Result<ExclusiveDirLock, LocalStoreError> {
+    verify_existing_plain_dir(dir)?;
+    let marker_path = dir.join(STORE_KIND_FILE);
+    match fs::symlink_metadata(&marker_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LocalStoreError::StoreNotFound);
+        }
+        Err(err) => return Err(LocalStoreError::Io(err)),
+    }
+    let lock = ExclusiveDirLock::acquire_in_existing_dir(dir)?;
+    prepare_locked_store_root(dir)?;
+    let Some(raw) = read_regular_utf8_bounded(&marker_path, 128)? else {
+        return Err(LocalStoreError::StoreNotFound);
+    };
+    validate_store_kind_marker(raw, expected_kind)?;
+    Ok(lock)
+}
+
 /// Verify or initialize the `.munio-store-kind` marker for `dir` while holding
 /// [`ExclusiveDirLock`], rejecting directories that belong to a different store kind, hold
 /// conflicting store artifacts, or contain any unrelated pre-existing entries (anything other than
@@ -1057,19 +1127,7 @@ pub(crate) fn ensure_store_kind(
 ) -> Result<(), LocalStoreError> {
     let marker_path = dir.join(STORE_KIND_FILE);
     if let Some(raw) = read_regular_utf8_bounded(&marker_path, 128)? {
-        let Some(found) = raw.strip_suffix('\n') else {
-            return Err(LocalStoreError::StoreKindMismatch {
-                expected: expected_kind,
-                found: raw,
-            });
-        };
-        if found != expected_kind {
-            return Err(LocalStoreError::StoreKindMismatch {
-                expected: expected_kind,
-                found: found.to_owned(),
-            });
-        }
-        return Ok(());
+        return validate_store_kind_marker(raw, expected_kind);
     }
 
     for &entry in forbidden_existing_entries {
@@ -1197,8 +1255,10 @@ pub(crate) fn generation_suffix_from_encoded_name<'a>(
     )
 }
 
-/// Write a durable sequential generation archive `<base_name>.gen.<08u>` via `create_new`,
-/// `sync_file`, and `sync_dir`, never overwriting an existing generation file.
+/// Write a durable sequential generation archive `<base_name>.gen.<08u>` atomically via a
+/// staged `.tmp.<gen_name>.<pid>.<seq>` file (`create_new -> write_all -> sync_file -> rename ->
+/// sync_dir`) under the store's [`ExclusiveDirLock`], ensuring abrupt termination never leaves a
+/// truncated `.gen.<08u>` archive on disk.
 pub(crate) fn write_next_generation_file(
     dir: &Path,
     base_name: &str,
@@ -1229,13 +1289,7 @@ pub(crate) fn write_next_generation_file(
             "generation archive sequence number exhausted",
         ))?;
     let gen_name = format!("{prefix}{next_gen:08}");
-    let out_path = dir.join(&gen_name);
-    let out_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&out_path)?;
-    write_and_sync_new_file(&out_path, out_file, bytes)?;
-    sync_dir(dir)?;
+    let _ = atomic_write_raw_unchecked(dir, &gen_name, bytes, max_bytes)?;
     Ok(gen_name)
 }
 
@@ -1338,6 +1392,10 @@ impl ExclusiveDirLock {
     /// [`LocalStoreError::Io`] on other filesystem failures.
     pub fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
         create_dir_all_synced(dir)?;
+        Self::acquire_in_existing_dir(dir)
+    }
+
+    fn acquire_in_existing_dir(dir: &Path) -> Result<Self, LocalStoreError> {
         let lock_path = dir.join(".munio.lock");
         let mut create_opts = OpenOptions::new();
         create_opts.read(true).write(true).create_new(true);

@@ -25,10 +25,11 @@ use crate::staging::{
     ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES, append_line_and_sync_bounded,
     atomic_write_and_sync_bounded, atomic_write_raw_unchecked, ensure_dir_durable,
     ensure_store_kind, find_ascii_byte, is_munio_orphan_temp_name, open_regular_file_read,
-    parse_canonical_u64, preflight_append_target, prepare_locked_store_root,
-    quarantine_corrupt_wal_bytes, quarantine_torn_tail_bytes, read_bounded_from_file,
-    read_regular_file_bounded, read_regular_utf8_bounded, reclaim_orphan_temp_files,
-    split_lf_lines, sync_dir, validate_lf_framing_bytes, write_next_generation_file,
+    parse_canonical_u64, preflight_append_target, prepare_existing_store_for_repair,
+    prepare_locked_store_root, quarantine_corrupt_wal_bytes, quarantine_torn_tail_bytes,
+    read_bounded_from_file, read_regular_file_bounded, read_regular_utf8_bounded,
+    reclaim_orphan_temp_files, split_lf_lines, sync_dir, validate_lf_framing_bytes,
+    write_next_generation_file,
 };
 
 /// Default maximum number of concurrent distinct pending advance sequences permitted per tenant
@@ -958,19 +959,15 @@ impl LocalFloorStore {
     ///
     /// # Errors
     ///
-    /// Returns [`LocalStoreError::StoreKindMismatch`], [`LocalStoreError::CorruptedRecord`],
-    /// [`LocalStoreError::Kernel`], [`LocalStoreError::LockContended`],
-    /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::Kernel`],
+    /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
+    /// [`LocalStoreError::Io`].
     pub fn repair_torn_journal_tail(
         root: impl AsRef<Path>,
     ) -> Result<FloorJournalRepair, LocalStoreError> {
         let root = root.as_ref().to_path_buf();
-        let _lock = ExclusiveDirLock::acquire(&root)?;
-        ensure_store_kind(
-            &root,
-            FLOOR_STORE_KIND,
-            &["receipts.journal", "receipts.sealed.index"],
-        )?;
+        let _lock = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
         let floors_torn_bytes =
             repair_single_journal_tail(&root, FLOORS_JOURNAL_FILE, parse_floor_journal_lines)?;
         let pending_torn_bytes =
@@ -1001,17 +998,13 @@ impl LocalFloorStore {
     ///
     /// # Errors
     ///
-    /// Returns [`LocalStoreError::StoreKindMismatch`], [`LocalStoreError::InvalidInput`],
-    /// [`LocalStoreError::TornJournalTail`], [`LocalStoreError::CorruptedRecord`],
-    /// [`LocalStoreError::LockContended`], or [`LocalStoreError::Io`].
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::InvalidInput`], [`LocalStoreError::TornJournalTail`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`], or
+    /// [`LocalStoreError::Io`].
     pub fn repair_corrupt_wal(root: impl AsRef<Path>) -> Result<Option<Vec<u8>>, LocalStoreError> {
         let root = root.as_ref().to_path_buf();
-        let _lock = ExclusiveDirLock::acquire(&root)?;
-        ensure_store_kind(
-            &root,
-            FLOOR_STORE_KIND,
-            &["receipts.journal", "receipts.sealed.index"],
-        )?;
+        let _lock = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
         let wal_path = root.join(COMMIT_WAL_FILE);
         let Some(raw_bytes) = read_regular_file_bounded(&wal_path, MAX_STAGED_FILE_BYTES)? else {
             return Ok(None);
@@ -3767,6 +3760,103 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn repair_requires_existing_initialized_floor_store_and_atomic_generation_archive()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let missing = temp_dir("repair-missing-root");
+        assert!(!missing.exists());
+        assert!(matches!(
+            LocalFloorStore::repair_torn_journal_tail(&missing),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+        assert!(matches!(
+            LocalFloorStore::repair_corrupt_wal(&missing),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+        assert!(!missing.exists());
+
+        // Existing empty directory must fail closed with StoreNotFound without creating `.munio.lock`
+        // or `.munio-store-kind`.
+        let empty = temp_dir("repair-empty-root");
+        fs::create_dir_all(&empty)?;
+        assert!(matches!(
+            LocalFloorStore::repair_torn_journal_tail(&empty),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+        assert!(matches!(
+            LocalFloorStore::repair_corrupt_wal(&empty),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+        assert!(!empty.join(".munio.lock").exists());
+        assert!(!empty.join(crate::staging::STORE_KIND_FILE).exists());
+
+        // Non-directory path (regular file) fails closed with InvalidInput.
+        let file_path = empty.join("not-a-dir");
+        fs::write(&file_path, b"x")?;
+        assert!(matches!(
+            LocalFloorStore::repair_torn_journal_tail(&file_path),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::repair_corrupt_wal(&file_path),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+
+        // Symlink root must be rejected without following.
+        #[cfg(unix)]
+        {
+            let target_dir = temp_dir("repair-symlink-target");
+            let _store = LocalFloorStore::open(&target_dir)?;
+            let symlink_root = empty.join("symlink-root");
+            std::os::unix::fs::symlink(&target_dir, &symlink_root)?;
+            assert!(matches!(
+                LocalFloorStore::repair_torn_journal_tail(&symlink_root),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                LocalFloorStore::repair_corrupt_wal(&symlink_root),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            let _ = fs::remove_dir_all(&target_dir);
+        }
+
+        // Failed `sync_file` during `compact_floor_journal` generation archival must not leave a
+        // truncated `.gen.00000001` archive or orphaned temp file behind.
+        let compact_dir = temp_dir("atomic-gen-archive");
+        let tenant = sample_tenant("f9")?;
+        let mut store = LocalFloorStore::open(&compact_dir)?;
+        let (p1, ack1, cp1) = make_pending_and_ack(&tenant, 1, 0x11);
+        store.record_pending_intent(&p1)?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&cp1))?;
+        let (p2, ack2, cp2) = make_pending_and_ack(&tenant, 2, 0x22);
+        store.record_pending_intent(&p2)?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&cp2))?;
+
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            store.compact_floor_journal(),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(!compact_dir.join("floors.journal.gen.00000001").exists());
+        for entry in fs::read_dir(&compact_dir)? {
+            let name = entry?.file_name();
+            let s = name.to_string_lossy();
+            assert!(!s.starts_with(".tmp."), "leaked temp file {s}");
+        }
+        // Retry without fault publishes generation 1 cleanly.
+        let compaction = store.compact_floor_journal()?;
+        assert_eq!(
+            compaction.archived_generation.as_deref(),
+            Some("floors.journal.gen.00000001")
+        );
+        assert!(compact_dir.join("floors.journal.gen.00000001").exists());
+
+        let _ = fs::remove_dir_all(&compact_dir);
+        let _ = fs::remove_dir_all(&empty);
         Ok(())
     }
 }
