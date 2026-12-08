@@ -592,23 +592,16 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
 
     // Authenticated adapted legacy records preserve `munio_original_signature_status` identically
     // through both `project_authenticated_to_ocsf` and `project_to_ocsf(auth.evidence())`.
-    for (orig_check, expected_status_str) in [
-        (
-            munio_evidence::verifier::OriginalSignatureCheck::Verified,
-            "verified",
-        ),
-        (
-            munio_evidence::verifier::OriginalSignatureCheck::Unverifiable,
-            "unverifiable",
-        ),
-    ] {
+    let accept_orig = AcceptAllVerifier;
+    let verifier_cases: [(Option<&dyn EvidenceSignatureVerifier>, &str); 2] =
+        [(Some(&accept_orig), "verified"), (None, "unverifiable")];
+    for (orig_verifier, expected_status_str) in verifier_cases {
         let import_ctx = munio_evidence::verifier::LegacyImportContext {
             authority_source: munio_evidence::verifier::AuthoritySource::Server,
             executed_via: "server-connector".to_owned(),
             import_ref: "import-ref-ocsf".to_owned(),
             imported_at: "2026-12-01T01:00:00Z".to_owned(),
             importer: "server-connector:evidence-import".to_owned(),
-            original_signature_check: orig_check,
             import_signer: "importer-01".to_owned(),
             import_algorithm: "ml-dsa-65".to_owned(),
             import_digest: DIG_C.to_owned(),
@@ -618,6 +611,7 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
             legacy_01.as_bytes(),
             &import_ctx,
             sha256,
+            orig_verifier,
         )?;
         let encoded = adapted.to_canonical_string()?;
         let auth_imp =

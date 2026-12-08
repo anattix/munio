@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use munio_contracts::mcj1::{self, JsonValue};
+use munio_contracts::mcj1::{self, JsonValue, Mcj1Error};
 use munio_crypto::digest::sha256;
 use munio_evidence::OCSF_SCHEMA_VERSION;
 use munio_evidence::base64::encode_standard;
@@ -13,7 +13,8 @@ use munio_evidence::verifier::{
     AuthorityOrigin, AuthoritySource, DispatchBranch, EvidenceError, EvidenceProfile,
     EvidenceSignatureVerifier, LegacyImportContext, MAX_SIGNATURE_VALUE_BYTES,
     OriginalSignatureCheck, SignatureContext, SignatureEnvelope, SignatureVerificationState,
-    adapt_legacy_01_to_02, reject_execution_authority_from_evidence, status_from_status_id,
+    adapt_legacy_01_to_02, evidence_outer_signing_payload, legacy_signing_payload,
+    reject_execution_authority_from_evidence, status_from_status_id,
     validate_evidence_schema_bytes, verify_evidence_authenticated,
 };
 
@@ -376,14 +377,14 @@ fn legacy_01_adapter_produces_verified_02_record_with_exact_lossless_bytes()
         import_ref: "import-receipt-01".to_owned(),
         imported_at: "2026-12-01T01:00:00Z".to_owned(),
         importer: "server-connector:evidence-import".to_owned(),
-        original_signature_check: OriginalSignatureCheck::Verified,
         import_signer: "importer-01".to_owned(),
         import_algorithm: "ml-dsa-65".to_owned(),
         import_digest: TEST_DIG_3.to_owned(),
         import_signature_value: None,
     };
+    let ok_orig = RecordingSignatureVerifier::new(true, true, true);
     for fx in [ef01, ef03] {
-        let adapted = adapt_legacy_01_to_02(fx.payload.as_bytes(), &ctx, sha256)?;
+        let adapted = adapt_legacy_01_to_02(fx.payload.as_bytes(), &ctx, sha256, Some(&ok_orig))?;
         let encoded = adapted.to_canonical_string()?;
         let verified = validate_evidence_schema_bytes(encoded.as_bytes(), sha256)?;
         assert_eq!(verified.branch(), DispatchBranch::Current02);
@@ -684,30 +685,23 @@ fn dispatch_execution_boundary_and_adapter_edge_cases_fail_closed()
         import_ref: String::new(),
         imported_at: "2026-12-01T00:00:00Z".to_owned(),
         importer: "imp".to_owned(),
-        original_signature_check: OriginalSignatureCheck::Verified,
         import_signer: "s".to_owned(),
         import_algorithm: "ml-dsa-65".to_owned(),
         import_digest: TEST_DIG_3.to_owned(),
         import_signature_value: None,
     };
     assert_eq!(
-        adapt_legacy_01_to_02(b"{}", &ctx, sha256),
+        adapt_legacy_01_to_02(b"{}", &ctx, sha256, None),
         Err(EvidenceError::ImportRefRequired)
     );
     ctx.import_ref = "ref-1".to_owned();
-    ctx.original_signature_check = OriginalSignatureCheck::Failed;
     assert_eq!(OriginalSignatureCheck::Failed.as_str(), "failed");
     assert_eq!(
-        adapt_legacy_01_to_02(b"{}", &ctx, sha256),
-        Err(EvidenceError::OriginalSignatureFailed)
-    );
-    ctx.original_signature_check = OriginalSignatureCheck::Unverifiable;
-    assert_eq!(
-        adapt_legacy_01_to_02(b"[]", &ctx, sha256),
+        adapt_legacy_01_to_02(b"[]", &ctx, sha256, None),
         Err(EvidenceError::NotAnObject)
     );
     assert_eq!(
-        adapt_legacy_01_to_02(b"{\"schema_version\":\"0.2\"}", &ctx, sha256),
+        adapt_legacy_01_to_02(b"{\"schema_version\":\"0.2\"}", &ctx, sha256, None),
         Err(EvidenceError::UnsupportedVersion {
             found: Some("0.2".to_owned()),
         })
@@ -716,7 +710,7 @@ fn dispatch_execution_boundary_and_adapter_edge_cases_fail_closed()
     let legacy_raw = format!(
         r#"{{"tenant_id":"t1","asset":{{"asset_id":"a1","aliases":[{{"namespace":"hn","value":"n1"}}]}},"policy_revision_digest":"{TEST_DIG_1}","check":{{"check_id":"c1","pack_id":"pk1","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s1","algorithm":"ml-dsa-65","digest":"{TEST_DIG_2}"}}}}"#
     );
-    let adapted = adapt_legacy_01_to_02(legacy_raw.as_bytes(), &ctx, sha256)?;
+    let adapted = adapt_legacy_01_to_02(legacy_raw.as_bytes(), &ctx, sha256, None)?;
     let encoded = adapted.to_canonical_string()?;
     assert!(validate_evidence_schema_bytes(encoded.as_bytes(), sha256).is_ok());
 
@@ -1128,14 +1122,14 @@ fn dispatch_execution_boundary_and_adapter_edge_cases_fail_closed()
         })
     );
     assert_eq!(
-        adapt_legacy_01_to_02(b"{\"tenant_id\":\"t1\"}", &ctx, sha256),
+        adapt_legacy_01_to_02(b"{\"tenant_id\":\"t1\"}", &ctx, sha256, None),
         Err(EvidenceError::UnsupportedVersion { found: None })
     );
     let legacy_with_sv = format!(
         r#"{{"schema_version":"0.2","tenant_id":"t1","asset":{{"asset_id":"a1"}},"policy_revision_digest":"{TEST_DIG_1}","check":{{"check_id":"c1","pack_id":"pk1","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s1","algorithm":"ml-dsa-65","digest":"{TEST_DIG_2}"}}}}"#
     );
     assert_eq!(
-        adapt_legacy_01_to_02(legacy_with_sv.as_bytes(), &ctx, sha256),
+        adapt_legacy_01_to_02(legacy_with_sv.as_bytes(), &ctx, sha256, None),
         Err(EvidenceError::UnsupportedVersion {
             found: Some("0.2".to_owned()),
         })
@@ -1155,7 +1149,8 @@ fn dispatch_execution_boundary_and_adapter_edge_cases_fail_closed()
         verified_extra.unmapped_legacy_fields(),
         &["x_extra".to_owned()]
     );
-    let adapted_no_aliases = adapt_legacy_01_to_02(legacy_no_aliases.as_bytes(), &ctx, sha256)?;
+    let adapted_no_aliases =
+        adapt_legacy_01_to_02(legacy_no_aliases.as_bytes(), &ctx, sha256, None)?;
     if let JsonValue::Object(ref map) = adapted_no_aliases
         && let Some(JsonValue::Object(subj)) = map.get("subject")
     {
@@ -1346,6 +1341,10 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
         expected_v02_outer_signing_payload(ef05.payload)?
     );
     assert_eq!(
+        evidence_outer_signing_payload(&mcj1::parse(ef05.payload)?)?,
+        calls[0].signing_payload
+    );
+    assert_eq!(
         calls[0].signature,
         SignatureEnvelope {
             signer: "fixture-agent-01".to_owned(),
@@ -1397,6 +1396,10 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
     assert_eq!(
         ext_calls[0].signing_payload,
         expected_v02_outer_signing_payload(ef10.payload)?
+    );
+    assert_eq!(
+        evidence_outer_signing_payload(&mcj1::parse(ef10.payload)?)?,
+        ext_calls[0].signing_payload
     );
     let ext_payload_str = std::str::from_utf8(
         &ext_calls[0].signing_payload
@@ -1518,21 +1521,24 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
         SignatureContext::EmbeddedLegacyOriginal
     );
 
-    // 5. Imported record with original_signature_check == "unverifiable" only invokes outer
-    //    signature verification and never silently promotes embedded verification.
+    // 5. Imported record with `original_verifier = None` records `"unverifiable"`, only invokes
+    //    outer signature verification, and never silently promotes embedded verification.
     let ctx = LegacyImportContext {
         authority_source: AuthoritySource::Server,
         executed_via: "server-connector".to_owned(),
         import_ref: "import-ref-unverifiable".to_owned(),
         imported_at: "2026-12-01T01:00:00Z".to_owned(),
         importer: "server-connector:evidence-import".to_owned(),
-        original_signature_check: OriginalSignatureCheck::Unverifiable,
         import_signer: "importer-01".to_owned(),
         import_algorithm: "ml-dsa-65".to_owned(),
         import_digest: TEST_DIG_3.to_owned(),
         import_signature_value: None,
     };
-    let adapted_unverifiable = adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256)?;
+    let adapted_unverifiable = adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256, None)?;
+    assert_eq!(
+        legacy_signing_payload(&mcj1::parse(ef01.payload)?)?,
+        expected_legacy_signing_payload(ef01.payload)?
+    );
     let encoded_unverifiable = adapted_unverifiable.to_canonical_string()?;
     let auth_unverifiable =
         verify_evidence_authenticated(encoded_unverifiable.as_bytes(), sha256, &fail_legacy)?;
@@ -1588,7 +1594,6 @@ fn legacy_01_entry_path_parity_and_serialization_invariant_record_id()
         import_ref: "import-ref-1".to_owned(),
         imported_at: "2026-12-01T01:00:00Z".to_owned(),
         importer: "server-connector:evidence-import".to_owned(),
-        original_signature_check: OriginalSignatureCheck::Verified,
         import_signer: "importer-01".to_owned(),
         import_algorithm: "ml-dsa-65".to_owned(),
         import_digest: TEST_DIG_3.to_owned(),
@@ -1603,15 +1608,16 @@ fn legacy_01_entry_path_parity_and_serialization_invariant_record_id()
             found: Some("0.1".to_owned()),
         })
     );
+    let ok_orig = RecordingSignatureVerifier::new(true, true, true);
     assert_eq!(
-        adapt_legacy_01_to_02(legacy_with_01.as_bytes(), &ctx, sha256),
+        adapt_legacy_01_to_02(legacy_with_01.as_bytes(), &ctx, sha256, Some(&ok_orig)),
         Err(EvidenceError::UnsupportedVersion {
             found: Some("0.1".to_owned()),
         })
     );
 
     // Embedded legacy_source.original_bytes_b64 containing schema_version: "0.1" is also rejected.
-    let adapted_ok = adapt_legacy_01_to_02(compact.as_bytes(), &ctx, sha256)?;
+    let adapted_ok = adapt_legacy_01_to_02(compact.as_bytes(), &ctx, sha256, Some(&ok_orig))?;
     let mut poisoned = adapted_ok;
     if let JsonValue::Object(ref mut m) = poisoned
         && let Some(JsonValue::Object(ls)) = m.get_mut("legacy_source")
@@ -1801,14 +1807,13 @@ fn strict_token_rfc3339_digest_and_context_validation_rejects_malformed_inputs()
         import_ref: "ref-1".to_owned(),
         imported_at: "yesterday".to_owned(),
         importer: "importer-1".to_owned(),
-        original_signature_check: OriginalSignatureCheck::Verified,
         import_signer: "s".to_owned(),
         import_algorithm: "ml-dsa-65".to_owned(),
         import_digest: TEST_DIG_3.to_owned(),
         import_signature_value: None,
     };
     assert!(matches!(
-        adapt_legacy_01_to_02(valid_legacy.as_bytes(), &bad_ts_ctx, sha256),
+        adapt_legacy_01_to_02(valid_legacy.as_bytes(), &bad_ts_ctx, sha256, None),
         Err(EvidenceError::SchemaViolation {
             field: "import_provenance.imported_at",
             ..
@@ -1986,13 +1991,13 @@ fn pq_inline_signature_value_accepts_mldsa65_and_mldsa87_and_rejects_malformed()
         import_ref: "import-ref-pq".to_owned(),
         imported_at: "2026-12-01T01:00:00Z".to_owned(),
         importer: "server-connector:evidence-import".to_owned(),
-        original_signature_check: OriginalSignatureCheck::Verified,
         import_signer: "importer-pq-01".to_owned(),
         import_algorithm: "ml-dsa-65".to_owned(),
         import_digest: mldsa65_dig,
         import_signature_value: Some(mldsa65_b64.clone()),
     };
-    let adapted = adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256)?;
+    let adapted = adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256, Some(&verifier))?;
+    let _ = verifier.take_calls();
     let encoded = adapted.to_canonical_string()?;
     let _auth = verify_evidence_authenticated(encoded.as_bytes(), sha256, &verifier)?;
     let calls = verifier.take_calls();
@@ -2068,13 +2073,13 @@ fn legacy_record_id_binding_and_aliases_integrity_are_enforced()
         import_ref: "import-ref-bind".to_owned(),
         imported_at: "2026-12-01T01:00:00Z".to_owned(),
         importer: "server-connector:evidence-import".to_owned(),
-        original_signature_check: OriginalSignatureCheck::Verified,
         import_signer: "importer-bind-01".to_owned(),
         import_algorithm: "ml-dsa-65".to_owned(),
         import_digest: TEST_DIG_3.to_owned(),
         import_signature_value: None,
     };
-    let adapted = adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256)?;
+    let ok_orig = RecordingSignatureVerifier::new(true, true, true);
+    let adapted = adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256, Some(&ok_orig))?;
     assert!(
         validate_evidence_schema_bytes(adapted.to_canonical_string()?.as_bytes(), sha256).is_ok()
     );
@@ -2101,7 +2106,8 @@ fn legacy_record_id_binding_and_aliases_integrity_are_enforced()
     let legacy_with_aliases = format!(
         r#"{{"tenant_id":"t1","asset":{{"asset_id":"a1","aliases":[{{"namespace":"hostname","value":"ward-01.local"}}]}},"policy_revision_digest":"{TEST_DIG_1}","check":{{"check_id":"c1","pack_id":"pk1","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s1","algorithm":"ml-dsa-65","digest":"{TEST_DIG_2}"}}}}"#
     );
-    let adapted_with_aliases = adapt_legacy_01_to_02(legacy_with_aliases.as_bytes(), &ctx, sha256)?;
+    let adapted_with_aliases =
+        adapt_legacy_01_to_02(legacy_with_aliases.as_bytes(), &ctx, sha256, Some(&ok_orig))?;
     assert!(
         validate_evidence_schema_bytes(
             adapted_with_aliases.to_canonical_string()?.as_bytes(),
@@ -2267,14 +2273,13 @@ fn signature_envelope_closed_schema_inline_digest_binding_and_trust_boundary_sep
         import_ref: "import-ref-mismatch".to_owned(),
         imported_at: "2026-12-01T01:00:00Z".to_owned(),
         importer: "server-connector:evidence-import".to_owned(),
-        original_signature_check: OriginalSignatureCheck::Verified,
         import_signer: "importer-01".to_owned(),
         import_algorithm: "ml-dsa-65".to_owned(),
         import_digest: TEST_DIG_3.to_owned(),
         import_signature_value: Some(inline_b64.clone()),
     };
     assert!(matches!(
-        adapt_legacy_01_to_02(ef01.payload.as_bytes(), &bad_ctx, sha256),
+        adapt_legacy_01_to_02(ef01.payload.as_bytes(), &bad_ctx, sha256, None),
         Err(EvidenceError::SchemaViolation {
             field: "signature.digest",
             ..
@@ -2412,14 +2417,14 @@ fn legacy_01_logical_record_id_is_stable_across_signature_representations()
         import_ref: "import-ref-stable".to_owned(),
         imported_at: "2026-12-01T01:00:00Z".to_owned(),
         importer: "server-connector:evidence-import".to_owned(),
-        original_signature_check: OriginalSignatureCheck::Verified,
         import_signer: "importer-01".to_owned(),
         import_algorithm: "ml-dsa-65".to_owned(),
         import_digest: TEST_DIG_3.to_owned(),
         import_signature_value: None,
     };
-    let adapted_a = adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256)?;
-    let adapted_b = adapt_legacy_01_to_02(raw_b.as_bytes(), &ctx, sha256)?;
+    let ok_orig = RecordingSignatureVerifier::new(true, true, true);
+    let adapted_a = adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256, Some(&ok_orig))?;
+    let adapted_b = adapt_legacy_01_to_02(raw_b.as_bytes(), &ctx, sha256, Some(&ok_orig))?;
     let val_a =
         validate_evidence_schema_bytes(adapted_a.to_canonical_string()?.as_bytes(), sha256)?;
     let val_b =
@@ -2640,6 +2645,172 @@ fn legacy_source_enforces_unmapped_fields_consistency_and_closed_member_policy()
     }
     assert!(
         validate_evidence_schema_bytes(ok_ext.to_canonical_string()?.as_bytes(), sha256).is_ok()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn legacy_adapter_enforces_output_mcj1_budget_verifies_original_signature_and_supports_signing_helpers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ef01 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-01")
+        .ok_or("missing EF-01")?;
+    let ef05 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-05")
+        .ok_or("missing EF-05")?;
+
+    let ctx = LegacyImportContext {
+        authority_source: AuthoritySource::Server,
+        executed_via: "server-connector".to_owned(),
+        import_ref: "import-ref-budget".to_owned(),
+        imported_at: "2026-12-01T01:00:00Z".to_owned(),
+        importer: "server-connector:evidence-import".to_owned(),
+        import_signer: "importer-01".to_owned(),
+        import_algorithm: "ml-dsa-65".to_owned(),
+        import_digest: TEST_DIG_3.to_owned(),
+        import_signature_value: None,
+    };
+
+    // 1. Small round-trip control: validates as 0.1, adapts with verified original signature,
+    //    produces canonical signing payload, populates signature value/digest, and authenticates.
+    let accept_all = RecordingSignatureVerifier::new(true, true, true);
+    let mut adapted_small =
+        adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256, Some(&accept_all))?;
+    let adapt_calls = accept_all.take_calls();
+    assert_eq!(adapt_calls.len(), 1);
+    assert_eq!(adapt_calls[0].context, SignatureContext::LegacyOuterRecord);
+    assert_eq!(
+        adapt_calls[0].signing_payload,
+        legacy_signing_payload(&mcj1::parse(ef01.payload)?)?
+    );
+    assert_eq!(
+        adapt_calls[0].signing_payload,
+        expected_legacy_signing_payload(ef01.payload)?
+    );
+
+    // Sign adapted envelope using `evidence_outer_signing_payload` with placeholder digest/no value,
+    // then set consistent inline signature value and digest; payload bytes must stay invariant.
+    let payload_before_sig = evidence_outer_signing_payload(&adapted_small)?;
+    let sig_bytes = sha256(&payload_before_sig).as_bytes().to_vec();
+    let sig_b64 = encode_standard(&sig_bytes);
+    let sig_digest = format!("sha256:{}", sha256(&sig_bytes).to_hex());
+    if let JsonValue::Object(ref mut m) = adapted_small
+        && let Some(JsonValue::Object(sig)) = m.get_mut("signature")
+    {
+        sig.insert("digest".to_owned(), JsonValue::String(sig_digest));
+        sig.insert("value".to_owned(), JsonValue::String(sig_b64));
+    }
+    let payload_after_sig = evidence_outer_signing_payload(&adapted_small)?;
+    assert_eq!(payload_before_sig, payload_after_sig);
+    let encoded_small = adapted_small.to_canonical_string()?;
+    assert_eq!(
+        payload_after_sig,
+        expected_v02_outer_signing_payload(&encoded_small)?
+    );
+    let auth_small = verify_evidence_authenticated(encoded_small.as_bytes(), sha256, &accept_all)?;
+    assert_eq!(
+        auth_small.original_signature_status(),
+        Some(OriginalSignatureCheck::Verified)
+    );
+    let verify_calls = accept_all.take_calls();
+    assert_eq!(verify_calls.len(), 2);
+    assert_eq!(verify_calls[0].signing_payload, payload_before_sig);
+
+    // 2. Rejecting verifier fails closed with `SignatureVerificationFailed { LegacyOuterRecord }`.
+    let reject_legacy = RecordingSignatureVerifier::new(true, false, true);
+    assert_eq!(
+        adapt_legacy_01_to_02(ef01.payload.as_bytes(), &ctx, sha256, Some(&reject_legacy)),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::LegacyOuterRecord,
+        })
+    );
+    let rej_calls = reject_legacy.take_calls();
+    assert_eq!(rej_calls.len(), 1);
+    assert_eq!(rej_calls[0].context, SignatureContext::LegacyOuterRecord);
+
+    // 3. Valid legacy 0.1 record whose adapted 0.2 envelope exceeds `MCJ1_MAX_STRING_BYTES`
+    //    (both via >786 KiB Base64 expansion alone and via cumulative copied fields + envelope
+    //    metadata when Base64 alone is < 1 MiB) is rejected fail-closed with `InvalidJson`.
+    for note_len in [800_000usize, 785_600usize] {
+        let mut big_legacy = mcj1::parse(ef01.payload)?;
+        if let JsonValue::Object(ref mut m) = big_legacy {
+            m.insert("x_note".to_owned(), JsonValue::String("a".repeat(note_len)));
+        }
+        let big_raw = big_legacy.to_canonical_string()?;
+        assert!(
+            validate_evidence_schema_bytes(big_raw.as_bytes(), sha256).is_ok(),
+            "input legacy 0.1 record with note_len={note_len} must remain valid 0.1"
+        );
+        assert_eq!(
+            adapt_legacy_01_to_02(big_raw.as_bytes(), &ctx, sha256, None),
+            Err(EvidenceError::InvalidJson(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes",
+            })),
+            "oversized adapted 0.2 record (note_len={note_len}) must fail closed against MCJ-1 budget"
+        );
+    }
+
+    // 4. Error paths on `evidence_outer_signing_payload` and `legacy_signing_payload`.
+    assert_eq!(
+        evidence_outer_signing_payload(&JsonValue::Array(Vec::new())),
+        Err(EvidenceError::NotAnObject)
+    );
+    assert_eq!(
+        evidence_outer_signing_payload(&mcj1::parse(ef01.payload)?),
+        Err(EvidenceError::UnsupportedVersion { found: None })
+    );
+    assert_eq!(
+        evidence_outer_signing_payload(&mcj1::parse(r#"{"schema_version":"0.3"}"#)?),
+        Err(EvidenceError::UnsupportedVersion {
+            found: Some("0.3".to_owned()),
+        })
+    );
+    assert_eq!(
+        evidence_outer_signing_payload(&mcj1::parse(r#"{"schema_version":2}"#)?),
+        Err(EvidenceError::UnsupportedVersion { found: None })
+    );
+    assert!(matches!(
+        evidence_outer_signing_payload(&mcj1::parse(r#"{"schema_version":"0.2"}"#)?),
+        Err(EvidenceError::SchemaViolation {
+            field: "signature",
+            ..
+        })
+    ));
+    assert!(matches!(
+        evidence_outer_signing_payload(&mcj1::parse(
+            r#"{"schema_version":"0.2","signature":{"algorithm":"ml-dsa-65"}}"#
+        )?),
+        Err(EvidenceError::SchemaViolation {
+            field: "signature.signer",
+            ..
+        })
+    ));
+    assert!(matches!(
+        evidence_outer_signing_payload(&mcj1::parse(
+            r#"{"schema_version":"0.2","signature":{"signer":"s1"}}"#
+        )?),
+        Err(EvidenceError::SchemaViolation {
+            field: "signature.algorithm",
+            ..
+        })
+    ));
+
+    assert_eq!(
+        legacy_signing_payload(&JsonValue::Bool(true)),
+        Err(EvidenceError::NotAnObject)
+    );
+    assert_eq!(
+        legacy_signing_payload(&mcj1::parse(ef05.payload)?),
+        Err(EvidenceError::UnsupportedVersion {
+            found: Some("0.2".to_owned()),
+        })
+    );
+    assert_eq!(
+        legacy_signing_payload(&mcj1::parse(r#"{"tenant_id":"t1"}"#)?),
+        Err(EvidenceError::UnsupportedVersion { found: None })
     );
 
     Ok(())

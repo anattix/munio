@@ -332,8 +332,6 @@ pub struct LegacyImportContext {
     pub imported_at: String,
     /// Identifier of the importing component.
     pub importer: String,
-    /// Result of checking the original 0.1 signature (`Failed` is rejected).
-    pub original_signature_check: OriginalSignatureCheck,
     /// Signer identifier for the importing authority's 0.2 signature.
     pub import_signer: String,
     /// Signature algorithm for the importing authority's 0.2 signature.
@@ -1033,11 +1031,11 @@ pub fn verify_evidence_authenticated(
     let (outer_context, outer_payload) = match validated.branch {
         DispatchBranch::Current02 => (
             SignatureContext::OuterRecord,
-            canonical_v02_outer_signing_payload(obj, &outer_sig)?,
+            evidence_outer_signing_payload(&validated.record)?,
         ),
         DispatchBranch::Legacy01 => (
             SignatureContext::LegacyOuterRecord,
-            canonical_legacy_signing_payload(obj)?,
+            legacy_signing_payload(&validated.record)?,
         ),
     };
     verifier
@@ -1074,7 +1072,7 @@ pub fn verify_evidence_authenticated(
                     mcj1::parse(orig_text).map_err(|_| EvidenceError::LegacyOriginalInvalid {
                         detail: "decoded original bytes are not valid JSON",
                     })?;
-                let JsonValue::Object(ref orig_obj) = orig_val else {
+                let JsonValue::Object(_) = orig_val else {
                     return Err(EvidenceError::LegacyOriginalInvalid {
                         detail: "decoded original bytes root must be a JSON object",
                     });
@@ -1089,7 +1087,7 @@ pub fn verify_evidence_authenticated(
                     "legacy_source.original_signature.value",
                     &sha256,
                 )?;
-                let orig_payload = canonical_legacy_signing_payload(orig_obj)?;
+                let orig_payload = legacy_signing_payload(&orig_val)?;
                 verifier
                     .verify_signature(
                         SignatureContext::EmbeddedLegacyOriginal,
@@ -1194,26 +1192,49 @@ pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), Eviden
 
 /// Losslessly adapt verified legacy 0.1 compliance record bytes into a 0.2 `compliance-assessment` record.
 ///
+/// Original-signature provenance (`import_provenance.original_signature_check`) is derived
+/// internally and cannot be asserted without cryptographic verification:
+/// - Passing `Some(verifier)` verifies the legacy `0.1` signature over [`legacy_signing_payload`]
+///   in [`SignatureContext::LegacyOuterRecord`] and records `"verified"` on success (failing
+///   closed with [`EvidenceError::SignatureVerificationFailed`] if verification fails).
+/// - Passing `None` records `"unverifiable"` without promoting the original signature to verified.
+///
+/// # Import signing sequence
+///
+/// To sign the adapted `0.2` envelope with the importing authority key:
+/// 1. Call [`adapt_legacy_01_to_02`] with a placeholder `import_digest` (valid prefixed digest
+///    format) and `import_signature_value: None`.
+/// 2. Call [`evidence_outer_signing_payload`] on the returned `JsonValue` to obtain the canonical
+///    domain-separated signing bytes (which bind `signature.signer` and `signature.algorithm` and
+///    exclude `signature.digest` and `signature.value`).
+/// 3. Sign those bytes, then populate `signature.value` (standard Base64 of the signature bytes)
+///    and `signature.digest` (`sha256:<hex>` of the raw signature bytes) consistently before
+///    emitting canonical MCJ-1 JSON.
+///
 /// # Security requirements
 ///
-/// `sha256` **must** implement cryptographic FIPS 180-4 SHA-256 (for example,
-/// `munio_crypto::digest::sha256`) so `legacy_source.original_sha256`, inline `signature.digest`
-/// verification, and deterministic `legacy-sha256:<hex>` identifiers remain cryptographically sound.
+/// - `sha256` **must** implement cryptographic FIPS 180-4 SHA-256 (for example,
+///   `munio_crypto::digest::sha256`) so `legacy_source.original_sha256`, inline `signature.digest`
+///   verification, and deterministic `legacy-sha256:<hex>` identifiers remain cryptographically
+///   sound.
+/// - When `original_verifier` is `Some(_)`, it **must** enforce all [`EvidenceSignatureVerifier`]
+///   security requirements, including dedicated historical `0.1` key isolation.
 ///
 /// # Errors
 ///
 /// Returns [`EvidenceError`] if `raw` is not a valid 0.1 record, any `ctx` metadata field is
-/// empty/malformed, or `ctx.original_signature_check` is [`OriginalSignatureCheck::Failed`].
+/// empty/malformed, `original_verifier` rejects the legacy 0.1 signature
+/// ([`EvidenceError::SignatureVerificationFailed`]), or the completed `0.2` envelope (including
+/// Base64-encoded `legacy_source.original_bytes_b64`, copied fields, and envelope metadata)
+/// exceeds MCJ-1 canonicalization budgets ([`EvidenceError::InvalidJson`]).
 pub fn adapt_legacy_01_to_02(
     raw: &[u8],
     ctx: &LegacyImportContext,
     sha256: impl Fn(&[u8]) -> Sha256Digest,
+    original_verifier: Option<&dyn EvidenceSignatureVerifier>,
 ) -> Result<JsonValue, EvidenceError> {
     if ctx.import_ref.is_empty() {
         return Err(EvidenceError::ImportRefRequired);
-    }
-    if ctx.original_signature_check == OriginalSignatureCheck::Failed {
-        return Err(EvidenceError::OriginalSignatureFailed);
     }
     validate_token_value(&ctx.import_ref, "authority.import_ref")?;
     validate_token_value(&ctx.executed_via, "authority.executed_via")?;
@@ -1239,6 +1260,32 @@ pub fn adapt_legacy_01_to_02(
         return Err(EvidenceError::NotAnObject);
     };
     let verified_01 = verify_legacy_01(raw, orig, &value, &sha256)?;
+
+    let original_signature_check = if let Some(verifier) = original_verifier {
+        let orig_sig = extract_signature_envelope(
+            orig,
+            "signature",
+            "signature",
+            "signature.signer",
+            "signature.algorithm",
+            "signature.digest",
+            "signature.value",
+            &sha256,
+        )?;
+        let orig_payload = canonical_legacy_signing_payload(orig)?;
+        verifier
+            .verify_signature(
+                SignatureContext::LegacyOuterRecord,
+                &orig_payload,
+                &orig_sig,
+            )
+            .map_err(|_| EvidenceError::SignatureVerificationFailed {
+                context: SignatureContext::LegacyOuterRecord,
+            })?;
+        OriginalSignatureCheck::Verified
+    } else {
+        OriginalSignatureCheck::Unverifiable
+    };
 
     let raw_digest_hex = verified_01
         .raw_sha256
@@ -1316,7 +1363,7 @@ pub fn adapt_legacy_01_to_02(
     );
     import_provenance.insert(
         "original_signature_check".to_string(),
-        JsonValue::String(ctx.original_signature_check.as_str().to_string()),
+        JsonValue::String(original_signature_check.as_str().to_string()),
     );
 
     let mut legacy_source = BTreeMap::new();
@@ -1396,7 +1443,74 @@ pub fn adapt_legacy_01_to_02(
         JsonValue::Object(legacy_source),
     );
 
-    Ok(JsonValue::Object(out))
+    let adapted = JsonValue::Object(out);
+    let _ = adapted
+        .to_canonical_string()
+        .map_err(EvidenceError::InvalidJson)?;
+    Ok(adapted)
+}
+
+/// Build the domain-separated canonical signing payload for a `0.2` outer evidence record.
+///
+/// Replaces `signature` with the bound subset `{"algorithm": ..., "signer": ...}` (excluding
+/// `"digest"` and `"value"`), canonicalizes the resulting MCJ-1 object, and prepends
+/// [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`].
+///
+/// # Import signing sequence
+///
+/// Producers adapting a legacy `0.1` record into `0.2` should:
+/// 1. Call [`adapt_legacy_01_to_02`] with a placeholder `import_digest` and
+///    `import_signature_value: None`.
+/// 2. Call [`evidence_outer_signing_payload`] on the returned `0.2` object to obtain the exact
+///    bytes to sign.
+/// 3. Sign those bytes with the importing authority key, then set `signature.value` (standard
+///    Base64 of the signature bytes) and `signature.digest` (`sha256:<hex>` of the raw signature
+///    bytes) consistently before serializing.
+///
+/// # Errors
+///
+/// Returns [`EvidenceError::NotAnObject`] if `value` is not a JSON object,
+/// [`EvidenceError::UnsupportedVersion`] if `schema_version` is missing or not `"0.2"`,
+/// [`EvidenceError::SchemaViolation`] if `signature`, `signature.signer`, or
+/// `signature.algorithm` is missing or invalid, or [`EvidenceError::InvalidJson`] if the object
+/// violates MCJ-1 canonicalization budgets.
+pub fn evidence_outer_signing_payload(value: &JsonValue) -> Result<Vec<u8>, EvidenceError> {
+    let JsonValue::Object(obj) = value else {
+        return Err(EvidenceError::NotAnObject);
+    };
+    match obj.get("schema_version") {
+        Some(JsonValue::String(s)) if s == EVIDENCE_SCHEMA_VERSION => {}
+        Some(JsonValue::String(other)) => {
+            return Err(EvidenceError::UnsupportedVersion {
+                found: Some(other.clone()),
+            });
+        }
+        _ => return Err(EvidenceError::UnsupportedVersion { found: None }),
+    }
+    let sig_obj = require_obj(obj, "signature")?;
+    let signer = require_token(sig_obj, "signature.signer", "signer")?;
+    let algorithm = require_token(sig_obj, "signature.algorithm", "algorithm")?;
+    canonical_v02_outer_signing_payload(obj, algorithm, signer)
+}
+
+/// Build the canonical untagged signing payload for a legacy `0.1` compliance evidence record.
+///
+/// Checks that `value` matches the legacy `0.1` admission envelope (absent `schema_version` and
+/// all required legacy top-level keys present), removes `"signature"`, and canonicalizes the
+/// remaining MCJ-1 object.
+///
+/// # Errors
+///
+/// Returns [`EvidenceError::NotAnObject`] if `value` is not a JSON object,
+/// [`EvidenceError::UnsupportedVersion`] if `value` does not match the legacy `0.1` admission
+/// envelope, or [`EvidenceError::InvalidJson`] if the remaining object violates MCJ-1
+/// canonicalization budgets.
+pub fn legacy_signing_payload(value: &JsonValue) -> Result<Vec<u8>, EvidenceError> {
+    let JsonValue::Object(obj) = value else {
+        return Err(EvidenceError::NotAnObject);
+    };
+    admit_legacy_01_object(obj)?;
+    canonical_legacy_signing_payload(obj)
 }
 
 /// Unified exact admission helper for legacy 0.1 objects across all entry paths.
@@ -1427,18 +1541,16 @@ fn canonical_legacy_signing_payload(
 
 fn canonical_v02_outer_signing_payload(
     obj: &BTreeMap<String, JsonValue>,
-    outer_sig: &SignatureEnvelope,
+    algorithm: &str,
+    signer: &str,
 ) -> Result<Vec<u8>, EvidenceError> {
     let mut bound = obj.clone();
     let mut sig_binding = BTreeMap::new();
     sig_binding.insert(
         "algorithm".to_string(),
-        JsonValue::String(outer_sig.algorithm.clone()),
+        JsonValue::String(algorithm.to_string()),
     );
-    sig_binding.insert(
-        "signer".to_string(),
-        JsonValue::String(outer_sig.signer.clone()),
-    );
+    sig_binding.insert("signer".to_string(), JsonValue::String(signer.to_string()));
     bound.insert("signature".to_string(), JsonValue::Object(sig_binding));
     let canonical = JsonValue::Object(bound)
         .to_canonical_string()
