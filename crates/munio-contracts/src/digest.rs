@@ -16,6 +16,31 @@ pub const CAS_OBJECT_DIGEST_PROFILE: &str = "munio:cas:object:sha256:v1";
 /// Domain-separation prefix for content-addressed storage SHA-256 object digests.
 pub const DOMAIN_CAS_OBJECT_SHA256: &[u8] = b"munio:cas:object:sha256:v1\0";
 
+/// Canonical profile identifier for legacy 0.1 evidence logical `record_id` derivation
+/// (domain tag without trailing NUL).
+pub const LEGACY_RECORD_ID_DIGEST_PROFILE: &str = "munio.evidence.legacy01.record_id.v1";
+
+/// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
+///
+/// The derived `legacy-sha256:<hex>` logical identifier hashes `LEGACY_RECORD_ID_DOMAIN`
+/// concatenated with the canonical MCJ-1 JSON of the legacy 0.1 signed content (with the
+/// unsigned `"signature"` object removed), so admitted representations of the same signed
+/// legacy content share a stable logical ID while raw input bytes remain tracked separately
+/// via `raw_sha256` / `legacy_source.original_sha256`.
+pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio.evidence.legacy01.record_id.v1\0";
+
+/// Canonical profile identifier for outer cryptographic signing payloads of Evidence 0.2 records
+/// (domain tag without trailing NUL).
+pub const EVIDENCE_OUTER_SIGNING_V1_PROFILE: &str = "munio:evidence:mcj1:outer:v1";
+
+/// Domain-separation prefix for outer cryptographic signing payloads of Evidence 0.2 records.
+///
+/// The v0.2 outer signing payload is `DOMAIN_EVIDENCE_OUTER_SIGNING_V1` concatenated with the
+/// canonical MCJ-1 JSON of the record where `"signature"` is replaced by
+/// `{"algorithm": <signature.algorithm>, "signer": <signature.signer>}`, binding both signer
+/// identity and declared algorithm under the signature while excluding `digest` and `value`.
+pub const DOMAIN_EVIDENCE_OUTER_SIGNING_V1: &[u8] = b"munio:evidence:mcj1:outer:v1\0";
+
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -294,14 +319,33 @@ mod tests {
     }
 
     #[test]
-    fn domain_separation_prefixes_match_profile_labels() {
-        assert_eq!(
-            DOMAIN_PLAN_CANONICAL_SHA512,
-            format!("{PLAN_CANONICAL_DIGEST_PROFILE}\0").as_bytes()
-        );
-        assert_eq!(
-            DOMAIN_CAS_OBJECT_SHA256,
-            format!("{CAS_OBJECT_DIGEST_PROFILE}\0").as_bytes()
-        );
+    fn domain_separation_prefixes_match_profile_labels_and_are_prefix_free() {
+        let entries: &[(&str, &[u8])] = &[
+            (PLAN_CANONICAL_DIGEST_PROFILE, DOMAIN_PLAN_CANONICAL_SHA512),
+            (CAS_OBJECT_DIGEST_PROFILE, DOMAIN_CAS_OBJECT_SHA256),
+            (LEGACY_RECORD_ID_DIGEST_PROFILE, LEGACY_RECORD_ID_DOMAIN),
+            (
+                EVIDENCE_OUTER_SIGNING_V1_PROFILE,
+                DOMAIN_EVIDENCE_OUTER_SIGNING_V1,
+            ),
+        ];
+
+        for &(profile, prefix) in entries {
+            assert_eq!(prefix, format!("{profile}\0").as_bytes());
+            assert_eq!(prefix.last(), Some(&0u8));
+            assert!(!profile.as_bytes().contains(&0u8));
+        }
+
+        for (i, &(_, a)) in entries.iter().enumerate() {
+            for (j, &(_, b)) in entries.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "duplicate domain-separation prefix at {i} and {j}");
+                    assert!(
+                        !a.starts_with(b),
+                        "domain prefix {j} must not be a prefix of domain prefix {i}"
+                    );
+                }
+            }
+        }
     }
 }

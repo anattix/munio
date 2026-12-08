@@ -1116,13 +1116,23 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
         }
         Err(err) => {
             let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
-            match err {
-                TargetError::UnknownCapability { .. } | TargetError::UnknownProfile { .. } => {
-                    MunioExitCode::NotFound
-                }
-                _ => MunioExitCode::PolicyRefused,
-            }
+            exit_code_for_target_error(&err)
         }
+    }
+}
+
+fn exit_code_for_target_error(err: &TargetError) -> MunioExitCode {
+    match err {
+        TargetError::UnknownCapability { .. } | TargetError::UnknownProfile { .. } => {
+            MunioExitCode::NotFound
+        }
+        TargetError::UnknownOsFamily { .. }
+        | TargetError::UnknownOsRelease { .. }
+        | TargetError::UnknownEdition { .. }
+        | TargetError::UnknownArchitecture { .. }
+        | TargetError::MissingIntegrationPrerequisite { .. } => MunioExitCode::PolicyRefused,
+        // `TargetError` is `#[non_exhaustive]`; fail closed on any unclassified future variant.
+        _ => MunioExitCode::GeneralError,
     }
 }
 
@@ -1240,5 +1250,48 @@ mod tests {
             overhead_bytes - 1,
         ));
         assert!(obj_fail_bytes.is_empty());
+    }
+
+    #[test]
+    fn exit_code_for_target_error_maps_all_variants_explicitly() {
+        assert_eq!(
+            exit_code_for_target_error(&TargetError::UnknownCapability {
+                capability: "CAP-X".to_owned(),
+            }),
+            MunioExitCode::NotFound
+        );
+        assert_eq!(
+            exit_code_for_target_error(&TargetError::UnknownProfile {
+                profile: "SP-X".to_owned(),
+            }),
+            MunioExitCode::NotFound
+        );
+        for err in [
+            TargetError::UnknownOsFamily {
+                os_family: "ios".to_owned(),
+            },
+            TargetError::UnknownOsRelease {
+                os_family: "linux".to_owned(),
+                release: "suse-15".to_owned(),
+            },
+            TargetError::UnknownEdition {
+                os_family: "windows".to_owned(),
+                edition: "home".to_owned(),
+            },
+            TargetError::UnknownArchitecture {
+                os_family: "windows".to_owned(),
+                arch: "i686".to_owned(),
+            },
+            TargetError::MissingIntegrationPrerequisite {
+                integration: "INT-007",
+                code: "missing-mdm-channel",
+            },
+        ] {
+            assert_eq!(
+                exit_code_for_target_error(&err),
+                MunioExitCode::PolicyRefused,
+                "variant {err:?} must map to PolicyRefused (exit 7)"
+            );
+        }
     }
 }

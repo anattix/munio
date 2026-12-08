@@ -830,7 +830,7 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
         "stdout: {out}"
     );
     assert!(
-        out.contains("\"projected_and_preserved_fields\":[\"subject\"]"),
+        out.contains("\"projected_and_preserved_fields\":[\"observation\",\"subject\"]"),
         "stdout: {out}"
     );
     assert!(out.contains("\"_munio_truncated\":true"), "stdout: {out}");
@@ -999,6 +999,45 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
             ],
             "unknown-architecture",
         ),
+        (
+            [
+                "--os-family",
+                "windows",
+                "--release",
+                "windows-11",
+                "--edition",
+                "client",
+                "--arch",
+                "i686",
+            ],
+            "unknown-architecture",
+        ),
+        (
+            [
+                "--os-family",
+                "windows",
+                "--release",
+                "windows-10-32bit",
+                "--edition",
+                "client",
+                "--arch",
+                "x86_64",
+            ],
+            "unknown-architecture",
+        ),
+        (
+            [
+                "--os-family",
+                "windows",
+                "--release",
+                "windows-10-32bit",
+                "--edition",
+                "client",
+                "--arch",
+                "aarch64",
+            ],
+            "unknown-architecture",
+        ),
     ] {
         let mut full = vec![
             "self",
@@ -1014,6 +1053,40 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
         assert_eq!(c, MunioExitCode::PolicyRefused, "stderr: {e}");
         assert!(o.is_empty());
         assert!(e.contains(expected_err), "stderr: {e}");
+    }
+
+    // Valid Windows client release/arch pairings resolve to their exact support profiles.
+    for (release, arch, expected_profile) in [
+        ("windows-11", "x86_64", "SP-WIN-CL-X64"),
+        ("windows-11", "aarch64", "SP-WIN-CL-ARM64"),
+        ("windows-10-32bit", "i686", "SP-WIN-AGENT-I686"),
+    ] {
+        let (c, o, e) = invoke(
+            &[
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "MOD-011",
+                "--mode",
+                "server",
+                "--os-family",
+                "windows",
+                "--release",
+                release,
+                "--edition",
+                "client",
+                "--arch",
+                arch,
+            ],
+            b"",
+            &[],
+        );
+        assert_eq!(c, MunioExitCode::Ok, "stderr: {e}");
+        assert!(
+            o.contains(&format!("\"profile\":\"{expected_profile}\"")),
+            "stdout: {o}"
+        );
     }
 
     // Trailing unknown flag reports `unexpected option`, not `missing value`.

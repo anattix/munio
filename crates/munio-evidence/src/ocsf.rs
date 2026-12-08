@@ -589,7 +589,17 @@ fn project_inner(
             "attestation-appraisal remains a signed native record; no ratified OCSF class",
         ),
     };
-    let _ = proj.fit_within_budget(MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES);
+    let fit = proj.fit_within_budget(MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES);
+    debug_assert!(
+        fit.is_ok(),
+        "minimal native-only OCSF projection must always fit within global MCJ-1 limits"
+    );
+    if fit.is_err() {
+        // Unreachable under global MCJ-1 limits (verified against worst-case
+        // `minimal_native_only_budget()`); `fit_within_budget` has already degraded `proj`
+        // to its minimal native-only form.
+        proj.manifest.native_only_reason = Some(BUDGET_DEGRADED_NATIVE_ONLY_REASON);
+    }
     proj
 }
 
@@ -1018,6 +1028,24 @@ fn project_compliance(
         );
     }
 
+    if let Some(observation) = map.get("observation") {
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "observation",
+            observation,
+        );
+    }
+    if let Some(result_val) = map.get("result") {
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "result",
+            result_val,
+        );
+    }
     if let Some(policy_rev) = map.get("policy_revision_digest") {
         preserve_in_unmapped(
             &mut unmapped,
@@ -1025,6 +1053,15 @@ fn project_compliance(
             &mut truncated_fields,
             "policy_revision_digest",
             policy_rev,
+        );
+    }
+    if let Some(observation) = map.get("observation") {
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "observation",
+            observation,
         );
     }
     if let Some(subject) = map.get("subject") {
@@ -1145,6 +1182,15 @@ fn project_inventory(
     let mapped_keys = BTreeSet::from(["observation", "record_id", "subject", "tenant_id"]);
     let mut unmapped_keys = BTreeSet::new();
     let mut truncated_fields = BTreeSet::new();
+    if let Some(observation) = map.get("observation") {
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "observation",
+            observation,
+        );
+    }
     if let Some(subject) = map.get("subject") {
         preserve_in_unmapped(
             &mut unmapped,
@@ -1215,16 +1261,16 @@ fn is_valid_cwe_id(alias: &str) -> bool {
 }
 
 fn vulnerability_entry_from_alias(alias: &str) -> JsonValue {
-    let mut inner = BTreeMap::new();
-    inner.insert("uid".to_string(), JsonValue::String(alias.to_string()));
-    let mut vuln = BTreeMap::new();
-    let key = if is_valid_cve_id(alias) {
-        "cve"
+    let (key, uid) = if is_valid_cve_id(alias) {
+        ("cve", alias.to_ascii_uppercase())
     } else if is_valid_cwe_id(alias) {
-        "cwe"
+        ("cwe", alias.to_ascii_uppercase())
     } else {
-        "advisory"
+        ("advisory", alias.to_string())
     };
+    let mut inner = BTreeMap::new();
+    inner.insert("uid".to_string(), JsonValue::String(uid));
+    let mut vuln = BTreeMap::new();
     vuln.insert(key.to_string(), JsonValue::Object(inner));
     JsonValue::Object(vuln)
 }
@@ -1324,6 +1370,15 @@ fn project_vulnerability(
     }
     let mut unmapped_keys = BTreeSet::new();
     let mut truncated_fields = BTreeSet::new();
+    if let Some(observation) = map.get("observation") {
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "observation",
+            observation,
+        );
+    }
     if let Some(source) = map.get("advisory_source") {
         preserve_in_unmapped(
             &mut unmapped,
@@ -1331,6 +1386,15 @@ fn project_vulnerability(
             &mut truncated_fields,
             "advisory_source",
             source,
+        );
+    }
+    if let Some(observation) = map.get("observation") {
+        preserve_in_unmapped(
+            &mut unmapped,
+            &mut unmapped_keys,
+            &mut truncated_fields,
+            "observation",
+            observation,
         );
     }
     if let Some(subject) = map.get("subject") {
@@ -1495,7 +1559,7 @@ mod tests {
         assert_eq!(comp.manifest.class_uid, Some(2003));
         assert_eq!(
             comp.manifest.projected_and_preserved_fields,
-            vec!["check", "mappings"]
+            vec!["check", "mappings", "observation", "result"]
         );
         assert_eq!(
             comp.manifest.unmapped_preserved_fields,
@@ -1594,7 +1658,7 @@ mod tests {
         assert_eq!(inv_dev.manifest.class_uid, Some(5001));
         assert_eq!(
             inv_dev.manifest.projected_and_preserved_fields,
-            vec!["subject"]
+            vec!["observation", "subject"]
         );
         assert_eq!(
             inv_dev.manifest.unmapped_preserved_fields,
@@ -1763,7 +1827,7 @@ mod tests {
         assert_eq!(fallback_proj.manifest.class_uid, Some(2002));
         assert_eq!(
             fallback_proj.manifest.projected_and_preserved_fields,
-            vec!["advisory_source"]
+            vec!["advisory_source", "observation"]
         );
         assert_eq!(
             fallback_proj.manifest.unprojected_native_fields,
@@ -1859,22 +1923,25 @@ mod tests {
 
     #[test]
     fn cve_and_cwe_alias_classification_is_case_insensitive_and_strict() {
-        for (alias, expected_key) in [
-            ("CVE-2026-0001", "cve"),
-            ("cve-2026-12345", "cve"),
-            ("Cve-1999-0001", "cve"),
-            ("CVE-2026-123", "advisory"),
-            ("CVE-garbage", "advisory"),
-            ("CVE-2026-abcd", "advisory"),
-            ("CVE-20ab-0001", "advisory"),
-            ("CVE-2026_0001", "advisory"),
-            ("CWE-7", "cwe"),
-            ("CWE-79", "cwe"),
-            ("cwe-1234", "cwe"),
-            ("CWE-", "advisory"),
-            ("CWE-abc", "advisory"),
-            ("CWE-79a", "advisory"),
-            ("GHSA-1234-5678", "advisory"),
+        for (alias, expected_key, expected_uid) in [
+            ("CVE-2026-0001", "cve", "CVE-2026-0001"),
+            ("cve-2026-12345", "cve", "CVE-2026-12345"),
+            ("Cve-1999-0001", "cve", "CVE-1999-0001"),
+            ("CVE-2026-123", "advisory", "CVE-2026-123"),
+            ("cve-2026-123", "advisory", "cve-2026-123"),
+            ("CVE-garbage", "advisory", "CVE-garbage"),
+            ("CVE-2026-abcd", "advisory", "CVE-2026-abcd"),
+            ("CVE-20ab-0001", "advisory", "CVE-20ab-0001"),
+            ("CVE-2026_0001", "advisory", "CVE-2026_0001"),
+            ("CWE-7", "cwe", "CWE-7"),
+            ("CWE-79", "cwe", "CWE-79"),
+            ("cwe-1234", "cwe", "CWE-1234"),
+            ("CwE-89", "cwe", "CWE-89"),
+            ("CWE-", "advisory", "CWE-"),
+            ("CWE-abc", "advisory", "CWE-abc"),
+            ("CWE-79a", "advisory", "CWE-79a"),
+            ("GHSA-1234-5678", "advisory", "GHSA-1234-5678"),
+            ("ghsa-abcd-efgh", "advisory", "ghsa-abcd-efgh"),
         ] {
             let entry = vulnerability_entry_from_alias(alias);
             assert!(
@@ -1887,6 +1954,18 @@ mod tests {
                     "alias `{alias}` must classify under `{expected_key}`, got {obj:?}"
                 );
                 assert_eq!(obj.len(), 1);
+                if let Some(JsonValue::Object(inner)) = obj.get(expected_key) {
+                    assert_eq!(
+                        inner.get("uid"),
+                        Some(&JsonValue::String(expected_uid.to_string())),
+                        "alias `{alias}` must emit uid `{expected_uid}`"
+                    );
+                } else {
+                    assert!(
+                        matches!(obj.get(expected_key), Some(JsonValue::Object(_))),
+                        "expected nested object for `{expected_key}`"
+                    );
+                }
             }
         }
     }
@@ -2258,5 +2337,203 @@ mod tests {
         );
         assert!(proj_bo.event.is_none());
         assert!(proj_bo.manifest.truncated_unmapped_fields.is_empty());
+    }
+
+    #[test]
+    fn observation_and_result_details_are_preserved_and_participate_in_budget_truncation() {
+        // Compliance assessment with rich observation (method, value, custom extension) and
+        // rich result (status_id, custom extension).
+        let mut rich_obs = BTreeMap::new();
+        rich_obs.insert("method".to_string(), JsonValue::String("agent".to_string()));
+        rich_obs.insert(
+            "collected_at".to_string(),
+            JsonValue::String("2026-12-01T00:00:00Z".to_string()),
+        );
+        rich_obs.insert("value".to_string(), JsonValue::String("v".repeat(320)));
+        rich_obs.insert(
+            "x_collector_probe".to_string(),
+            JsonValue::String("systemd-unit-check".to_string()),
+        );
+
+        let mut rich_res = BTreeMap::new();
+        rich_res.insert("status_id".to_string(), JsonValue::Int(3));
+        rich_res.insert(
+            "x_remediation_hint".to_string(),
+            JsonValue::String("h".repeat(260)),
+        );
+
+        let mut comp_rec = BTreeMap::new();
+        comp_rec.insert(
+            "record_id".to_string(),
+            JsonValue::String("rec-obs-res".to_string()),
+        );
+        comp_rec.insert(
+            "tenant_id".to_string(),
+            JsonValue::String("ten-obs-res".to_string()),
+        );
+        comp_rec.insert(
+            "observation".to_string(),
+            JsonValue::Object(rich_obs.clone()),
+        );
+        comp_rec.insert("result".to_string(), JsonValue::Object(rich_res));
+
+        let comp_ev = make_validated(
+            EvidenceProfile::ComplianceAssessment,
+            JsonValue::Object(comp_rec),
+        );
+        let mut comp_proj = project_to_ocsf(&comp_ev);
+        assert_eq!(
+            comp_proj.manifest.projected_and_preserved_fields,
+            vec!["observation", "result"]
+        );
+        assert_disjoint_complete_partition(comp_ev.record(), &comp_proj.manifest);
+        if let Some(JsonValue::Object(ref ev)) = comp_proj.event
+            && let Some(JsonValue::Object(unm)) = ev.get("unmapped")
+        {
+            assert!(matches!(unm.get("observation"), Some(JsonValue::Object(_))));
+            if let Some(JsonValue::Object(obs_unm)) = unm.get("observation") {
+                assert_eq!(
+                    obs_unm.get("method"),
+                    Some(&JsonValue::String("agent".to_string()))
+                );
+                assert_eq!(
+                    obs_unm.get("value"),
+                    Some(&JsonValue::String("v".repeat(320)))
+                );
+                assert_eq!(
+                    obs_unm.get("x_collector_probe"),
+                    Some(&JsonValue::String("systemd-unit-check".to_string()))
+                );
+            }
+            if let Some(JsonValue::Object(res_unm)) = unm.get("result") {
+                assert_eq!(res_unm.get("status_id"), Some(&JsonValue::Int(3)));
+                assert_eq!(
+                    res_unm.get("x_remediation_hint"),
+                    Some(&JsonValue::String("h".repeat(260)))
+                );
+            }
+        }
+
+        // Tightening byte budget truncates `observation` first (largest), then `result`, while
+        // keeping the projected OCSF event intact and tracking both in `truncated_unmapped_fields`.
+        let full_usage = measure_json_budget(&comp_proj.to_json_object());
+        assert_eq!(
+            comp_proj.fit_within_budget(full_usage.nodes + 100, full_usage.string_bytes - 200),
+            Ok(())
+        );
+        assert!(comp_proj.event.is_some());
+        assert_eq!(
+            comp_proj.manifest.truncated_unmapped_fields,
+            vec!["observation"]
+        );
+        assert_eq!(
+            comp_proj.fit_within_budget(full_usage.nodes + 100, full_usage.string_bytes - 450),
+            Ok(())
+        );
+        assert!(comp_proj.event.is_some());
+        assert_eq!(
+            comp_proj.manifest.truncated_unmapped_fields,
+            vec!["observation", "result"]
+        );
+
+        // Inventory (5001) preserves `observation` under `unmapped` and reports it as dual-mapped.
+        let mut inv_subj = BTreeMap::new();
+        inv_subj.insert("kind".to_string(), JsonValue::String("device".to_string()));
+        inv_subj.insert("id".to_string(), JsonValue::String("dev-obs".to_string()));
+        let mut inv_rec = BTreeMap::new();
+        inv_rec.insert(
+            "observation".to_string(),
+            JsonValue::Object(rich_obs.clone()),
+        );
+        inv_rec.insert("subject".to_string(), JsonValue::Object(inv_subj));
+        let inv_ev = make_validated(
+            EvidenceProfile::InventoryObservation,
+            JsonValue::Object(inv_rec),
+        );
+        let mut inv_proj = project_to_ocsf(&inv_ev);
+        assert_eq!(
+            inv_proj.manifest.projected_and_preserved_fields,
+            vec!["observation", "subject"]
+        );
+        if let Some(JsonValue::Object(ref ev)) = inv_proj.event
+            && let Some(JsonValue::Object(unm)) = ev.get("unmapped")
+            && let Some(JsonValue::Object(obs_unm)) = unm.get("observation")
+        {
+            assert_eq!(
+                obs_unm.get("x_collector_probe"),
+                Some(&JsonValue::String("systemd-unit-check".to_string()))
+            );
+        }
+        let inv_usage = measure_json_budget(&inv_proj.to_json_object());
+        assert_eq!(
+            inv_proj.fit_within_budget(inv_usage.nodes + 100, inv_usage.string_bytes - 200),
+            Ok(())
+        );
+        assert!(inv_proj.event.is_some());
+        assert_eq!(
+            inv_proj.manifest.truncated_unmapped_fields,
+            vec!["observation"]
+        );
+
+        // Vulnerability (2002) preserves `observation` under `unmapped` and reports it as dual-mapped.
+        let mut vuln_rec = BTreeMap::new();
+        vuln_rec.insert("observation".to_string(), JsonValue::Object(rich_obs));
+        vuln_rec.insert(
+            "vulnerability_aliases".to_string(),
+            JsonValue::Array(vec![JsonValue::String("cve-2026-4242".to_string())]),
+        );
+        let vuln_ev = make_validated(
+            EvidenceProfile::VulnerabilityFinding,
+            JsonValue::Object(vuln_rec),
+        );
+        let mut vuln_proj = project_to_ocsf(&vuln_ev);
+        assert_eq!(
+            vuln_proj.manifest.projected_and_preserved_fields,
+            vec!["observation"]
+        );
+        if let Some(JsonValue::Object(ref ev)) = vuln_proj.event
+            && let Some(JsonValue::Object(unm)) = ev.get("unmapped")
+            && let Some(JsonValue::Object(obs_unm)) = unm.get("observation")
+        {
+            assert_eq!(
+                obs_unm.get("x_collector_probe"),
+                Some(&JsonValue::String("systemd-unit-check".to_string()))
+            );
+        }
+        let vuln_usage = measure_json_budget(&vuln_proj.to_json_object());
+        assert_eq!(
+            vuln_proj.fit_within_budget(vuln_usage.nodes + 100, vuln_usage.string_bytes - 200),
+            Ok(())
+        );
+        assert!(vuln_proj.event.is_some());
+        assert_eq!(
+            vuln_proj.manifest.truncated_unmapped_fields,
+            vec!["observation"]
+        );
+    }
+
+    #[test]
+    fn minimal_native_only_budget_fits_global_mcj1_limits_for_all_profiles() {
+        let mut populated = BTreeMap::new();
+        populated.insert("observation".to_string(), valid_obs());
+        populated.insert(
+            "extra_native_field".to_string(),
+            JsonValue::String("x".to_string()),
+        );
+        for profile in [
+            EvidenceProfile::ComplianceAssessment,
+            EvidenceProfile::InventoryObservation,
+            EvidenceProfile::VulnerabilityFinding,
+            EvidenceProfile::ExecutionReceipt,
+            EvidenceProfile::AttestationAppraisal,
+        ] {
+            let ev = make_validated(profile, JsonValue::Object(populated.clone()));
+            let proj = project_to_ocsf(&ev);
+            let min = proj.minimal_native_only_budget();
+            assert!(
+                min.fits(MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES),
+                "minimal native-only budget {min:?} for {profile:?} must fit global MCJ-1 limits"
+            );
+        }
     }
 }

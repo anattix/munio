@@ -16,22 +16,7 @@ use crate::base64::{decode_standard, encode_standard};
 use crate::ocsf::eligible_ocsf_class_uid;
 use crate::{EVIDENCE_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION};
 
-/// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
-///
-/// The derived `legacy-sha256:<hex>` logical identifier hashes `LEGACY_RECORD_ID_DOMAIN`
-/// concatenated with the canonical MCJ-1 JSON of the legacy 0.1 signed content (with the
-/// unsigned `"signature"` object removed), so admitted representations of the same signed
-/// legacy content share a stable logical ID while raw input bytes remain tracked separately
-/// via `raw_sha256` / `legacy_source.original_sha256`.
-pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio.evidence.legacy01.record_id.v1\0";
-
-/// Domain-separation prefix for outer cryptographic signing payloads of Evidence 0.2 records.
-///
-/// The v0.2 outer signing payload is `DOMAIN_EVIDENCE_OUTER_SIGNING_V1` concatenated with the
-/// canonical MCJ-1 JSON of the record where `"signature"` is replaced by
-/// `{"algorithm": <signature.algorithm>, "signer": <signature.signer>}`, binding both signer
-/// identity and declared algorithm under the signature while excluding `digest` and `value`.
-pub const DOMAIN_EVIDENCE_OUTER_SIGNING_V1: &[u8] = b"munio:evidence:mcj1:outer:v1\0";
+pub use munio_contracts::digest::{DOMAIN_EVIDENCE_OUTER_SIGNING_V1, LEGACY_RECORD_ID_DOMAIN};
 
 /// Maximum byte length for bounded identifier, provenance, version, and digest tokens.
 const MAX_TOKEN_BYTES: usize = 256;
@@ -332,6 +317,30 @@ pub struct LegacyImportContext {
 /// validated record in place. Always carries [`SignatureVerificationState::UnverifiedSchemaOnly`]
 /// unless authenticated through [`verify_evidence_authenticated`].
 ///
+/// Valid records are constructed exclusively through [`validate_evidence_schema_bytes`] and
+/// inspected through immutable accessors:
+///
+/// ```
+/// use munio_contracts::digest::Sha256Digest;
+/// use munio_contracts::mcj1::JsonValue;
+/// use munio_evidence::verifier::{
+///     AuthorityOrigin, DispatchBranch, EvidenceError, EvidenceProfile, SchemaValidatedEvidence,
+///     SignatureVerificationState, validate_evidence_schema_bytes,
+/// };
+///
+/// # fn main() -> Result<(), EvidenceError> {
+/// let raw = br#"{"schema_version":"0.2","record_id":"rec-doc-1","tenant_id":"tenant-1","authority":{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null},"critical_extensions":[],"signature":{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"agent","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","check":{"check_id":"CIS-1.1","pack_id":"cis","pack_version":"1.0.0"},"mappings":[{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0"}],"result":{"status":"pass","status_id":1}}"#;
+/// let ev: SchemaValidatedEvidence =
+///     validate_evidence_schema_bytes(raw, |_| Sha256Digest::from_bytes([0u8; 32]))?;
+/// assert_eq!(ev.branch(), DispatchBranch::Current02);
+/// assert_eq!(ev.profile(), EvidenceProfile::ComplianceAssessment);
+/// assert_eq!(ev.origin(), AuthorityOrigin::Native);
+/// assert_eq!(ev.signature_verification(), SignatureVerificationState::UnverifiedSchemaOnly);
+/// assert!(matches!(ev.record(), JsonValue::Object(_)));
+/// # Ok(())
+/// # }
+/// ```
+///
 /// External construction is rejected at compile time:
 ///
 /// ```compile_fail
@@ -355,6 +364,16 @@ pub struct LegacyImportContext {
 ///     unmapped_legacy_fields: Vec::new(),
 ///     ocsf_class_uid: None,
 /// };
+/// ```
+///
+/// Callers can read verification state without mutating the validated wrapper:
+///
+/// ```
+/// use munio_evidence::verifier::{SchemaValidatedEvidence, SignatureVerificationState};
+///
+/// fn inspect(ev: &SchemaValidatedEvidence) -> SignatureVerificationState {
+///     ev.signature_verification()
+/// }
 /// ```
 ///
 /// External in-place mutation of validated metadata or record fields is rejected at compile time:
@@ -515,6 +534,45 @@ impl SchemaValidatedEvidence {
 /// Envelope-level signature metadata (`signer`, `algorithm`, `digest`, optional inline `value`)
 /// is exposed separately via [`Self::outer_signature`].
 ///
+/// Valid authenticated records are obtained exclusively via [`verify_evidence_authenticated`]:
+///
+/// ```
+/// use munio_contracts::digest::Sha256Digest;
+/// use munio_evidence::verifier::{
+///     AuthenticatedEvidence, EvidenceError, EvidenceSignatureVerifier, SchemaValidatedEvidence,
+///     SignatureContext, SignatureEnvelope, verify_evidence_authenticated,
+/// };
+///
+/// struct StubVerifier;
+/// impl EvidenceSignatureVerifier for StubVerifier {
+///     fn verify_signature(
+///         &self,
+///         _context: SignatureContext,
+///         _signing_payload: &[u8],
+///         _signature: &SignatureEnvelope,
+///     ) -> Result<(), EvidenceError> {
+///         Ok(())
+///     }
+/// }
+///
+/// fn inspect_auth(auth: &AuthenticatedEvidence) -> (&SchemaValidatedEvidence, &SignatureEnvelope) {
+///     (auth.evidence(), auth.outer_signature())
+/// }
+///
+/// # fn main() -> Result<(), EvidenceError> {
+/// let raw = br#"{"schema_version":"0.2","record_id":"rec-doc-2","tenant_id":"tenant-1","authority":{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null},"critical_extensions":[],"signature":{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","observation":{"method":"agent","collected_at":"2026-12-01T00:00:00Z"},"policy_revision_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","check":{"check_id":"CIS-1.1","pack_id":"cis","pack_version":"1.0.0"},"mappings":[{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0"}],"result":{"status":"pass","status_id":1}}"#;
+/// let auth = verify_evidence_authenticated(
+///     raw,
+///     |_| Sha256Digest::from_bytes([0u8; 32]),
+///     &StubVerifier,
+/// )?;
+/// let (ev, sig) = inspect_auth(&auth);
+/// assert_eq!(ev.record_id(), "rec-doc-2");
+/// assert_eq!(sig.signer, "agent-01");
+/// # Ok(())
+/// # }
+/// ```
+///
 /// External construction is rejected at compile time:
 ///
 /// ```compile_fail
@@ -528,6 +586,16 @@ impl SchemaValidatedEvidence {
 ///         outer_signature: sig,
 ///         original_signature_status: None,
 ///     }
+/// }
+/// ```
+///
+/// Callers inspect embedded original signature status through read-only accessors:
+///
+/// ```
+/// use munio_evidence::verifier::{AuthenticatedEvidence, OriginalSignatureCheck};
+///
+/// fn inspect_original(auth: &AuthenticatedEvidence) -> Option<OriginalSignatureCheck> {
+///     auth.original_signature_status()
 /// }
 /// ```
 ///

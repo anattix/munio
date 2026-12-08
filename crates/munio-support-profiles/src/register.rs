@@ -565,7 +565,7 @@ pub fn discover_profile(target: &TargetDescriptor) -> Result<SupportProfileId, T
                 match arch {
                     "x86_64" if release == "windows-11" => Ok(SupportProfileId::SpWinClX64),
                     "aarch64" if release == "windows-11" => Ok(SupportProfileId::SpWinClArm64),
-                    "i686" => Ok(SupportProfileId::SpWinAgentI686),
+                    "i686" if release == "windows-10-32bit" => Ok(SupportProfileId::SpWinAgentI686),
                     _ => Err(TargetError::UnknownArchitecture {
                         os_family: family.to_string(),
                         arch: arch.to_string(),
@@ -944,10 +944,6 @@ mod tests {
                 SupportProfileId::SpWinAgentI686,
             ),
             (
-                td("windows", "windows-11", "client", "i686"),
-                SupportProfileId::SpWinAgentI686,
-            ),
-            (
                 td("windows", "windows-server-2022", "server-desktop", "x86_64"),
                 SupportProfileId::SpWinSvX64,
             ),
@@ -1015,6 +1011,10 @@ mod tests {
             ),
             (
                 td("windows", "windows-10-32bit", "client", "aarch64"),
+                "unknown-architecture",
+            ),
+            (
+                td("windows", "windows-11", "client", "i686"),
                 "unknown-architecture",
             ),
             (

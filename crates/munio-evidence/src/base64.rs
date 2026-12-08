@@ -75,10 +75,12 @@ pub(crate) fn encode_standard_into(input: &[u8], out: &mut [u8]) -> Option<usize
 /// Encode `input` bytes using RFC 4648 standard Base64 with `=` padding.
 #[must_use]
 pub fn encode_standard(input: &[u8]) -> String {
-    let mut buf = alloc::vec![0u8; input.len().div_ceil(3) * 4];
-    let _ = encode_standard_into(input, &mut buf);
-    let mut out = String::with_capacity(buf.len());
-    for b in buf {
+    let expected = input.len().div_ceil(3) * 4;
+    let mut buf = alloc::vec![0u8; expected];
+    let written = encode_standard_into(input, &mut buf).unwrap_or(0);
+    debug_assert_eq!(written, expected);
+    let mut out = String::with_capacity(written);
+    for &b in &buf[..written] {
         out.push(char::from(b));
     }
     out
