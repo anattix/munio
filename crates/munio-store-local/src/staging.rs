@@ -35,6 +35,7 @@ const RESERVED_INTERNAL_NAMES: &[&str] = &[
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static TORN_QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_QUARANTINE_ATTEMPTS: u32 = 4096;
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
     let bytes = stem.as_bytes();
@@ -200,6 +201,46 @@ pub fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
     Ok(())
 }
 
+pub(crate) fn plan_dirs_to_sync(dir: &Path, mut exists: impl FnMut(&Path) -> bool) -> Vec<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let mut to_sync: Vec<PathBuf> = Vec::new();
+    let mut cursor = dir;
+    while !exists(cursor) {
+        to_sync.push(cursor.to_path_buf());
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
+            _ => break,
+        }
+    }
+    if let Some(existing_parent) = to_sync
+        .last()
+        .and_then(|shallowest| shallowest.parent())
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        to_sync.push(existing_parent.to_path_buf());
+    }
+    to_sync
+}
+
+/// Create `dir` and any missing ancestor directories, then flush every newly created directory and
+/// the deepest pre-existing containing ancestor via [`sync_dir`].
+///
+/// On non-Unix platforms where [`sync_dir`] is a documented no-op, directory creation still
+/// completes without `unsafe` OS FFI.
+pub(crate) fn create_dir_all_synced(dir: &Path) -> Result<(), LocalStoreError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let to_sync = plan_dirs_to_sync(dir, Path::exists);
+    fs::create_dir_all(dir)?;
+    for path in &to_sync {
+        sync_dir(path)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn atomic_write_raw_unchecked(
     dir: &Path,
     file_name: &str,
@@ -211,7 +252,7 @@ pub(crate) fn atomic_write_raw_unchecked(
             "staged payload exceeds maximum permitted size",
         ));
     }
-    fs::create_dir_all(dir)?;
+    create_dir_all_synced(dir)?;
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!(".tmp.{file_name}.{}.{seq}", std::process::id()));
     let final_path = dir.join(file_name);
@@ -303,7 +344,7 @@ pub(crate) fn append_line_and_sync_bounded(
     let add_bytes = line.len() as u64;
     let existing_lmeta = preflight_append_target(path, add_bytes, max_bytes)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        create_dir_all_synced(parent)?;
     }
     let mut file = if let Some(lmeta) = existing_lmeta {
         let file = OpenOptions::new().append(true).open(path)?;
@@ -405,20 +446,78 @@ pub(crate) fn ensure_store_kind(
     Ok(())
 }
 
-/// Quarantine a torn journal tail into a uniquely named sibling file inside `dir`, returning the
+/// Quarantine a torn journal tail into a newly created sibling file (`create_new`, never
+/// overwriting existing quarantine artifacts even across PID/sequence reuse), returning the
 /// quarantined bytes after atomically rewriting `journal_file_name` to `valid_prefix`.
+pub(crate) fn quarantine_torn_tail_bytes_with_seq(
+    dir: &Path,
+    journal_file_name: &str,
+    valid_prefix: &[u8],
+    torn_tail: &[u8],
+    max_bytes: u64,
+    seq_counter: &AtomicU64,
+    max_attempts: u32,
+) -> Result<Vec<u8>, LocalStoreError> {
+    if (torn_tail.len() as u64) > max_bytes {
+        return Err(LocalStoreError::InvalidInput(
+            "staged payload exceeds maximum permitted size",
+        ));
+    }
+    create_dir_all_synced(dir)?;
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..max_attempts {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("{journal_file_name}.torn.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        }
+    }
+    let Some((quarantine_path, mut quarantine_file)) = opened else {
+        return Err(LocalStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "unable to allocate unique torn-tail quarantine file",
+        )));
+    };
+    let write_result = (|| -> Result<(), LocalStoreError> {
+        quarantine_file.write_all(torn_tail)?;
+        quarantine_file.sync_all()?;
+        Ok(())
+    })();
+    drop(quarantine_file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&quarantine_path);
+        return Err(err);
+    }
+    sync_dir(dir)?;
+    let _ = atomic_write_raw_unchecked(dir, journal_file_name, valid_prefix, max_bytes)?;
+    Ok(torn_tail.to_vec())
+}
+
 pub(crate) fn quarantine_torn_tail_bytes(
     dir: &Path,
     journal_file_name: &str,
     valid_prefix: &[u8],
     torn_tail: &[u8],
 ) -> Result<Vec<u8>, LocalStoreError> {
-    let seq = TORN_QUARANTINE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let quarantine_name = format!("{journal_file_name}.torn.{}.{seq}", std::process::id());
-    let _ = atomic_write_raw_unchecked(dir, &quarantine_name, torn_tail, MAX_STAGED_FILE_BYTES)?;
-    let _ =
-        atomic_write_raw_unchecked(dir, journal_file_name, valid_prefix, MAX_STAGED_FILE_BYTES)?;
-    Ok(torn_tail.to_vec())
+    quarantine_torn_tail_bytes_with_seq(
+        dir,
+        journal_file_name,
+        valid_prefix,
+        torn_tail,
+        MAX_STAGED_FILE_BYTES,
+        &TORN_QUARANTINE_SEQ,
+        MAX_QUARANTINE_ATTEMPTS,
+    )
 }
 
 /// Exclusive directory lock backed by an OS file lock (`std::fs::File::try_lock`) on a stable
@@ -445,7 +544,7 @@ impl ExclusiveDirLock {
     /// [`LocalStoreError::InvalidInput`] if `.munio.lock` is not a regular file, or
     /// [`LocalStoreError::Io`] on other filesystem failures.
     pub fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
-        fs::create_dir_all(dir)?;
+        create_dir_all_synced(dir)?;
         let lock_path = dir.join(".munio.lock");
         let existing_lmeta = match fs::symlink_metadata(&lock_path) {
             Ok(meta) => {
@@ -490,6 +589,10 @@ impl Drop for ExclusiveDirLock {
 }
 
 /// Atomic staged file store rooted at a dedicated local directory.
+///
+/// Write and open operations acquire a non-blocking [`ExclusiveDirLock`] and surface
+/// [`LocalStoreError::LockContended`] under contention; callers must retry with backoff or
+/// serialize access rather than treating lock contention as missing data.
 #[derive(Debug, Clone)]
 pub struct LocalStagingStore {
     root: PathBuf,
@@ -508,7 +611,7 @@ impl LocalStagingStore {
     /// [`LocalStoreError::Io`] if `root` cannot be initialized.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, LocalStoreError> {
         let root = root.into();
-        fs::create_dir_all(&root)?;
+        create_dir_all_synced(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
         ensure_store_kind(
             &root,

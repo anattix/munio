@@ -21,7 +21,7 @@ use munio_contracts::ports::{DurableReceiptStore, ReceiptRecord, is_valid_receip
 use crate::LocalStoreError;
 use crate::staging::{
     ExclusiveDirLock, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND, append_line_and_sync_bounded,
-    ensure_store_kind, preflight_append_target, quarantine_torn_tail_bytes,
+    create_dir_all_synced, ensure_store_kind, preflight_append_target, quarantine_torn_tail_bytes,
     read_regular_file_bounded, reclaim_orphan_temp_files, verify_same_regular_file,
 };
 
@@ -236,6 +236,14 @@ impl JournalState {
 /// Maintains an incremental `(dev, ino)` + byte-offset cache on Unix so steady-state appends and
 /// reads scan only newly appended bytes (`O(delta)`), while automatically falling back to a full
 /// fail-closed reload whenever the backing file is replaced or truncated.
+///
+/// # Concurrency and Lock Contention
+///
+/// Every synchronized method acquires a non-blocking [`ExclusiveDirLock`] and surfaces
+/// [`LocalStoreError::LockContended`] when another writer or reader holds the directory lock.
+/// Callers must treat [`LocalStoreError::LockContended`] as a retryable error (using bounded
+/// backoff or external serialization) and must never interpret lock contention as absence of a
+/// receipt.
 #[derive(Debug)]
 pub struct DurableReceiptJournal {
     root: PathBuf,
@@ -249,7 +257,7 @@ impl DurableReceiptJournal {
         max_bytes: u64,
     ) -> Result<Self, LocalStoreError> {
         let root = root.into();
-        fs::create_dir_all(&root)?;
+        create_dir_all_synced(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
         ensure_store_kind(
             &root,
@@ -345,15 +353,21 @@ impl DurableReceiptJournal {
     /// Return the total number of unique `(tenant_id, receipt_id)` entries observed during the
     /// last synchronization across all tenants in this journal.
     ///
-    /// Use [`DurableReceiptStore::list_receipts`] for a synchronized, tenant-scoped listing.
+    /// Restricted to crate-internal diagnostics and tests; external callers must use
+    /// [`DurableReceiptStore::list_receipts`] for a synchronized, tenant-scoped view.
+    #[cfg(test)]
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.lock_state().entries.len()
     }
 
     /// Return `true` when no receipts were observed during the last synchronization.
+    ///
+    /// Restricted to crate-internal diagnostics and tests; external callers must use
+    /// [`DurableReceiptStore::list_receipts`] for a synchronized, tenant-scoped view.
+    #[cfg(test)]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.lock_state().entries.is_empty()
     }
 
@@ -644,7 +658,8 @@ mod tests {
         let journal = DurableReceiptJournal::open(&dir)?;
         drop(journal);
 
-        // Opening wrong store kind on a receipt journal directory fails closed.
+        // Opening wrong store kind on a receipt journal directory fails closed without mutating
+        // directory layout (e.g. `floors/` must NOT be created before store-kind validation).
         assert!(matches!(
             LocalFloorStore::open(&dir),
             Err(LocalStoreError::StoreKindMismatch {
@@ -652,6 +667,7 @@ mod tests {
                 ..
             })
         ));
+        assert!(!dir.join("floors").exists());
         assert!(matches!(
             LocalStagingStore::open(&dir),
             Err(LocalStoreError::StoreKindMismatch {
@@ -969,6 +985,7 @@ mod tests {
 
         for err in [
             LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending),
+            LocalStoreError::UnsupportedOperation("unanchored"),
             LocalStoreError::PendingIntentRequired,
             LocalStoreError::StoreKindMismatch {
                 expected: "a",
@@ -984,6 +1001,98 @@ mod tests {
             assert!(!format!("{err}").is_empty());
         }
 
+        // `plan_dirs_to_sync` and `create_dir_all_synced` handle empty, relative, existing, and
+        // nested directories and fail on regular files colliding with directory paths.
+        assert!(crate::staging::plan_dirs_to_sync(Path::new(""), |_| false).is_empty());
+        assert!(crate::staging::plan_dirs_to_sync(Path::new("existing/dir"), |_| true).is_empty());
+        assert_eq!(
+            crate::staging::plan_dirs_to_sync(Path::new("root/a/b"), |p| p == Path::new("root")),
+            vec![
+                PathBuf::from("root/a/b"),
+                PathBuf::from("root/a"),
+                PathBuf::from("root"),
+            ]
+        );
+        assert_eq!(
+            crate::staging::plan_dirs_to_sync(Path::new("rel/child"), |_| false),
+            vec![PathBuf::from("rel/child"), PathBuf::from("rel")]
+        );
+        crate::staging::create_dir_all_synced(Path::new(""))?;
+        let nested_dir = dir.join("nested").join("leaf");
+        crate::staging::create_dir_all_synced(&nested_dir)?;
+        assert!(nested_dir.is_dir());
+        crate::staging::create_dir_all_synced(&nested_dir)?;
+        assert!(matches!(
+            crate::staging::create_dir_all_synced(&dir.join("snapshot_01.bin")),
+            Err(LocalStoreError::Io(_))
+        ));
+
+        // Torn-tail quarantine never overwrites pre-existing quarantine artifacts (even across
+        // PID/sequence reuse) and leaves the journal untouched if allocation is exhausted.
+        let q_dir = temp_dir("quarantine-collision");
+        let q_journal = q_dir.join("receipts.journal");
+        fs::create_dir_all(&q_dir)?;
+        fs::write(&q_journal, b"ok-prefix\ntorn-bytes")?;
+        let existing_q = q_dir.join(format!("receipts.journal.torn.{}.0", std::process::id()));
+        fs::write(&existing_q, b"prior-evidence-do-not-overwrite")?;
+
+        let exhausted_seq = AtomicU64::new(0);
+        assert!(matches!(
+            crate::staging::quarantine_torn_tail_bytes_with_seq(
+                &q_dir,
+                "receipts.journal",
+                b"ok-prefix\n",
+                b"torn-bytes",
+                9,
+                &exhausted_seq,
+                4,
+            ),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(fs::read(&q_journal)?, b"ok-prefix\ntorn-bytes");
+        assert!(matches!(
+            crate::staging::quarantine_torn_tail_bytes_with_seq(
+                &q_dir,
+                "receipts.journal",
+                b"ok-prefix\n",
+                b"torn-bytes",
+                64,
+                &exhausted_seq,
+                1,
+            ),
+            Err(LocalStoreError::Io(ref err)) if err.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read(&existing_q)?, b"prior-evidence-do-not-overwrite");
+        assert_eq!(fs::read(&q_journal)?, b"ok-prefix\ntorn-bytes");
+
+        // Exact-ceiling boundary (`torn_tail.len() == max_bytes == 10`) succeeds and advances to seq 1.
+        let retry_seq = AtomicU64::new(0);
+        let quarantined = crate::staging::quarantine_torn_tail_bytes_with_seq(
+            &q_dir,
+            "receipts.journal",
+            b"ok-prefix\n",
+            b"torn-bytes",
+            10,
+            &retry_seq,
+            4,
+        )?;
+        assert_eq!(quarantined, b"torn-bytes");
+        assert_eq!(fs::read(&existing_q)?, b"prior-evidence-do-not-overwrite");
+        let next_q = q_dir.join(format!("receipts.journal.torn.{}.1", std::process::id()));
+        assert_eq!(fs::read(&next_q)?, b"torn-bytes");
+        assert_eq!(fs::read(&q_journal)?, b"ok-prefix\n");
+
+        // Opening LocalFloorStore on a LocalStagingStore directory fails closed without creating `floors/`.
+        assert!(matches!(
+            LocalFloorStore::open(&dir),
+            Err(LocalStoreError::StoreKindMismatch {
+                expected: "munio-floor-store-v1",
+                ..
+            })
+        ));
+        assert!(!dir.join("floors").exists());
+
+        let _ = fs::remove_dir_all(&q_dir);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

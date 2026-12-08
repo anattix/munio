@@ -20,52 +20,33 @@ use munio_kernel::trust::{
 use crate::LocalStoreError;
 use crate::staging::{
     ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES, append_line_and_sync,
-    atomic_write_and_sync, atomic_write_raw_unchecked, ensure_store_kind, preflight_append_target,
-    quarantine_torn_tail_bytes, read_regular_file_bounded, read_regular_utf8_bounded,
-    reclaim_orphan_temp_files, sync_dir,
+    atomic_write_and_sync, atomic_write_raw_unchecked, create_dir_all_synced, ensure_store_kind,
+    preflight_append_target, quarantine_torn_tail_bytes, read_regular_file_bounded,
+    read_regular_utf8_bounded, reclaim_orphan_temp_files, sync_dir,
 };
 
 const FLOOR_RECORD_VERSION: &str = "v1";
 const PENDING_RECORD_VERSION: &str = "pending-v1";
-const WAL_RECORD_VERSION: &str = "wal-v1";
+const WAL_V1_RECORD_VERSION: &str = "wal-v1";
+const WAL_V2_RECORD_VERSION: &str = "wal-v2";
+const WAL_ANCHOR_NONE_TAG: &str = "none";
+const WAL_ANCHOR_SOME_TAG: &str = "anchor";
 const FLOORS_JOURNAL_FILE: &str = "floors.journal";
 const PENDING_JOURNAL_FILE: &str = "pending.journal";
 const COMMIT_WAL_FILE: &str = "commit.wal";
 
-fn encode_checkpoint(cp: &FloorCheckpoint) -> String {
-    format!(
-        "{FLOOR_RECORD_VERSION}|{}|{}|{}\n",
-        cp.tenant_id.as_str(),
-        cp.epoch,
-        cp.state_digest.to_hex()
-    )
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommitWalEntry {
+    pending: PendingAdvance,
+    anchor: Option<FloorCheckpoint>,
 }
 
-fn decode_checkpoint(line: &str) -> Result<FloorCheckpoint, LocalStoreError> {
-    let trimmed = line.strip_suffix('\n').unwrap_or(line);
-    let mut parts = trimmed.split('|');
-    let version = parts
-        .next()
-        .ok_or(LocalStoreError::CorruptedRecord("missing version field"))?;
-    if version != FLOOR_RECORD_VERSION {
+fn parse_checkpoint_fields(fields: &[&str]) -> Result<FloorCheckpoint, LocalStoreError> {
+    let [tenant_raw, epoch_raw, digest_raw] = *fields else {
         return Err(LocalStoreError::CorruptedRecord(
-            "unexpected floor record version",
+            "unexpected floor record field count",
         ));
-    }
-    let tenant_raw = parts
-        .next()
-        .ok_or(LocalStoreError::CorruptedRecord("missing tenant_id field"))?;
-    let epoch_raw = parts
-        .next()
-        .ok_or(LocalStoreError::CorruptedRecord("missing epoch field"))?;
-    let digest_raw = parts
-        .next()
-        .ok_or(LocalStoreError::CorruptedRecord("missing digest field"))?;
-    if parts.next().is_some() {
-        return Err(LocalStoreError::CorruptedRecord(
-            "trailing fields in floor record",
-        ));
-    }
+    };
     let tenant_id = TenantId::parse(tenant_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid tenant_id"))?;
     let epoch = epoch_raw
@@ -80,6 +61,29 @@ fn decode_checkpoint(line: &str) -> Result<FloorCheckpoint, LocalStoreError> {
     })
 }
 
+fn encode_checkpoint(cp: &FloorCheckpoint) -> String {
+    format!(
+        "{FLOOR_RECORD_VERSION}|{}|{}|{}\n",
+        cp.tenant_id.as_str(),
+        cp.epoch,
+        cp.state_digest.to_hex()
+    )
+}
+
+fn decode_checkpoint(line: &str) -> Result<FloorCheckpoint, LocalStoreError> {
+    let trimmed = line.strip_suffix('\n').unwrap_or(line);
+    let fields: Vec<&str> = trimmed.split('|').collect();
+    let Some((&version, rest)) = fields.split_first() else {
+        return Err(LocalStoreError::CorruptedRecord("missing version field"));
+    };
+    if version != FLOOR_RECORD_VERSION {
+        return Err(LocalStoreError::CorruptedRecord(
+            "unexpected floor record version",
+        ));
+    }
+    parse_checkpoint_fields(rest)
+}
+
 fn encode_pending_with_version(version: &str, pending: &PendingAdvance) -> String {
     format!(
         "{version}|{}|{}|{}|{}|{}\n",
@@ -91,40 +95,19 @@ fn encode_pending_with_version(version: &str, pending: &PendingAdvance) -> Strin
     )
 }
 
-fn decode_pending_with_version(
-    line: &str,
-    expected_version: &str,
-) -> Result<PendingAdvance, LocalStoreError> {
-    let trimmed = line.strip_suffix('\n').unwrap_or(line);
-    let mut parts = trimmed.split('|');
-    let version = parts
-        .next()
-        .ok_or(LocalStoreError::CorruptedRecord("missing pending version"))?;
-    if version != expected_version {
+fn parse_pending_fields(fields: &[&str]) -> Result<PendingAdvance, LocalStoreError> {
+    let [
+        tenant_raw,
+        trust_root_raw,
+        role_raw,
+        sequence_raw,
+        digest_raw,
+    ] = *fields
+    else {
         return Err(LocalStoreError::CorruptedRecord(
-            "unexpected pending record version",
+            "unexpected pending record field count",
         ));
-    }
-    let tenant_raw = parts.next().ok_or(LocalStoreError::CorruptedRecord(
-        "missing pending tenant_id",
-    ))?;
-    let trust_root_raw = parts.next().ok_or(LocalStoreError::CorruptedRecord(
-        "missing pending trust_root_id",
-    ))?;
-    let role_raw = parts
-        .next()
-        .ok_or(LocalStoreError::CorruptedRecord("missing pending role_id"))?;
-    let sequence_raw = parts
-        .next()
-        .ok_or(LocalStoreError::CorruptedRecord("missing pending sequence"))?;
-    let digest_raw = parts
-        .next()
-        .ok_or(LocalStoreError::CorruptedRecord("missing pending digest"))?;
-    if parts.next().is_some() {
-        return Err(LocalStoreError::CorruptedRecord(
-            "trailing fields in pending record",
-        ));
-    }
+    };
     let tenant_id = TenantId::parse(tenant_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid pending tenant_id"))?;
     let trust_root_id = trust_root_raw
@@ -147,6 +130,23 @@ fn decode_pending_with_version(
     })
 }
 
+fn decode_pending_with_version(
+    line: &str,
+    expected_version: &str,
+) -> Result<PendingAdvance, LocalStoreError> {
+    let trimmed = line.strip_suffix('\n').unwrap_or(line);
+    let fields: Vec<&str> = trimmed.split('|').collect();
+    let Some((&version, rest)) = fields.split_first() else {
+        return Err(LocalStoreError::CorruptedRecord("missing pending version"));
+    };
+    if version != expected_version {
+        return Err(LocalStoreError::CorruptedRecord(
+            "unexpected pending record version",
+        ));
+    }
+    parse_pending_fields(rest)
+}
+
 fn encode_pending(pending: &PendingAdvance) -> String {
     encode_pending_with_version(PENDING_RECORD_VERSION, pending)
 }
@@ -155,11 +155,31 @@ fn decode_pending(line: &str) -> Result<PendingAdvance, LocalStoreError> {
     decode_pending_with_version(line, PENDING_RECORD_VERSION)
 }
 
-fn encode_wal(pending: &PendingAdvance) -> String {
-    encode_pending_with_version(WAL_RECORD_VERSION, pending)
+fn encode_wal(entry: &CommitWalEntry) -> String {
+    match &entry.anchor {
+        None => format!(
+            "{WAL_V2_RECORD_VERSION}|{}|{}|{}|{}|{}|{WAL_ANCHOR_NONE_TAG}\n",
+            entry.pending.tenant_id,
+            entry.pending.trust_root_id,
+            entry.pending.role_id,
+            entry.pending.sequence,
+            entry.pending.checkpoint_digest.to_hex()
+        ),
+        Some(anchor) => format!(
+            "{WAL_V2_RECORD_VERSION}|{}|{}|{}|{}|{}|{WAL_ANCHOR_SOME_TAG}|{}|{}|{}\n",
+            entry.pending.tenant_id,
+            entry.pending.trust_root_id,
+            entry.pending.role_id,
+            entry.pending.sequence,
+            entry.pending.checkpoint_digest.to_hex(),
+            anchor.tenant_id.as_str(),
+            anchor.epoch,
+            anchor.state_digest.to_hex()
+        ),
+    }
 }
 
-fn decode_wal(raw: &str) -> Result<PendingAdvance, LocalStoreError> {
+fn decode_wal(raw: &str) -> Result<CommitWalEntry, LocalStoreError> {
     if !raw.ends_with('\n') {
         return Err(LocalStoreError::CorruptedRecord(
             "unterminated commit WAL record",
@@ -174,7 +194,53 @@ fn decode_wal(raw: &str) -> Result<PendingAdvance, LocalStoreError> {
             "multiple lines in commit WAL record",
         ));
     }
-    decode_pending_with_version(first, WAL_RECORD_VERSION)
+    let fields: Vec<&str> = first.split('|').collect();
+    match fields.as_slice() {
+        [WAL_V1_RECORD_VERSION, pending_fields @ ..] => {
+            let pending = parse_pending_fields(pending_fields)?;
+            Ok(CommitWalEntry {
+                pending,
+                anchor: None,
+            })
+        }
+        [
+            WAL_V2_RECORD_VERSION,
+            tenant,
+            trust_root,
+            role,
+            sequence,
+            digest,
+            WAL_ANCHOR_NONE_TAG,
+        ] => {
+            let pending = parse_pending_fields(&[tenant, trust_root, role, sequence, digest])?;
+            Ok(CommitWalEntry {
+                pending,
+                anchor: None,
+            })
+        }
+        [
+            WAL_V2_RECORD_VERSION,
+            tenant,
+            trust_root,
+            role,
+            sequence,
+            digest,
+            WAL_ANCHOR_SOME_TAG,
+            anchor_tenant,
+            anchor_epoch,
+            anchor_digest,
+        ] => {
+            let pending = parse_pending_fields(&[tenant, trust_root, role, sequence, digest])?;
+            let anchor = parse_checkpoint_fields(&[anchor_tenant, anchor_epoch, anchor_digest])?;
+            Ok(CommitWalEntry {
+                pending,
+                anchor: Some(anchor),
+            })
+        }
+        _ => Err(LocalStoreError::CorruptedRecord(
+            "invalid commit WAL record",
+        )),
+    }
 }
 
 fn checkpoint_from_pending(pending: &PendingAdvance) -> FloorCheckpoint {
@@ -265,8 +331,16 @@ fn repair_single_journal_tail<T>(
 /// commits and crash-safe write-ahead recovery.
 ///
 /// Unanchored direct calls to [`MonotonicFloorStore::compare_and_advance`] fail closed with
-/// [`LocalStoreError::AnchorNotCommitted`]; callers must persist an intent with
+/// [`LocalStoreError::UnsupportedOperation`]; callers must persist an intent with
 /// [`Self::record_pending_intent`] and commit with [`Self::commit_anchored_advance`].
+///
+/// # Concurrency and Lock Contention
+///
+/// Every synchronized method acquires a non-blocking [`ExclusiveDirLock`] and surfaces
+/// [`LocalStoreError::LockContended`] when another writer or reader holds the directory lock.
+/// Callers must treat [`LocalStoreError::LockContended`] as a retryable error (using bounded
+/// backoff or external serialization) and must never interpret lock contention as absence of a
+/// persisted floor checkpoint.
 #[derive(Debug, Clone)]
 pub struct LocalFloorStore {
     root: PathBuf,
@@ -275,9 +349,10 @@ pub struct LocalFloorStore {
 impl LocalFloorStore {
     /// Open or initialize a local floor store rooted at `root`.
     ///
-    /// Verifies store-kind isolation (`.munio-store-kind`), reclaims orphaned `.tmp.*` staging
-    /// files, replays any interrupted `commit.wal` transition idempotently, and validates both
-    /// `floors.journal` and `pending.journal` fail-closed.
+    /// Acquires the exclusive store lock, verifies store-kind isolation (`.munio-store-kind`)
+    /// before creating `floors/`, reclaims orphaned `.tmp.*` staging files, replays any
+    /// interrupted `commit.wal` transition idempotently, and validates both `floors.journal` and
+    /// `pending.journal` fail-closed.
     ///
     /// # Errors
     ///
@@ -286,11 +361,13 @@ impl LocalFloorStore {
     /// [`LocalStoreError::Io`].
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, LocalStoreError> {
         let root = root.into();
-        fs::create_dir_all(root.join("floors"))?;
+        create_dir_all_synced(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
         ensure_store_kind(&root, FLOOR_STORE_KIND, &["receipts.journal"])?;
+        let floors_dir = root.join("floors");
+        create_dir_all_synced(&floors_dir)?;
         let _ = reclaim_orphan_temp_files(&root)?;
-        let _ = reclaim_orphan_temp_files(&root.join("floors"))?;
+        let _ = reclaim_orphan_temp_files(&floors_dir)?;
         let store = Self { root };
         store.recover_wal_locked()?;
         let _ = store.read_journal_unlocked()?;
@@ -376,14 +453,15 @@ impl LocalFloorStore {
         Ok(())
     }
 
-    fn apply_wal_locked(&self, wal_pending: &PendingAdvance) -> Result<(), LocalStoreError> {
-        let target = checkpoint_from_pending(wal_pending);
+    fn apply_wal_locked(&self, wal_entry: &CommitWalEntry) -> Result<(), LocalStoreError> {
+        let target = checkpoint_from_pending(&wal_entry.pending);
         let encoded = encode_checkpoint(&target);
 
-        // 1. Publish or verify active per-tenant floor file, enforcing kernel monotonicity.
+        // 1. Publish or verify active per-tenant floor file, enforcing kernel monotonicity with
+        //    the exact anchor context recorded in the WAL entry.
         let current = self.read_floor_unlocked(&target.tenant_id)?;
         if current.as_ref() != Some(&target) {
-            let _ = evaluate_trust_floor(current.as_ref(), None, &target)?;
+            let _ = evaluate_trust_floor(current.as_ref(), wal_entry.anchor.as_ref(), &target)?;
             let file_name = floor_file_name(&target.tenant_id);
             let _ = atomic_write_and_sync(&self.floors_dir(), &file_name, encoded.as_bytes())?;
         }
@@ -407,10 +485,13 @@ impl LocalFloorStore {
 
         // 3. Compact resolved pending intent from `pending.journal`.
         let pending_entries = self.read_pending_unlocked()?;
-        if pending_entries.iter().any(|item| item == wal_pending) {
+        if pending_entries
+            .iter()
+            .any(|item| item == &wal_entry.pending)
+        {
             let remaining: Vec<PendingAdvance> = pending_entries
                 .into_iter()
-                .filter(|item| item != wal_pending)
+                .filter(|item| item != &wal_entry.pending)
                 .collect();
             self.write_pending_compacted_locked(&remaining)?;
         }
@@ -425,8 +506,8 @@ impl LocalFloorStore {
         let Some(raw) = read_regular_utf8_bounded(&self.wal_path(), MAX_STAGED_FILE_BYTES)? else {
             return Ok(());
         };
-        let wal_pending = decode_wal(&raw)?;
-        self.apply_wal_locked(&wal_pending)
+        let wal_entry = decode_wal(&raw)?;
+        self.apply_wal_locked(&wal_entry)
     }
 
     /// Explicitly repair torn trailing lines on `floors.journal` and `pending.journal` without
@@ -565,14 +646,18 @@ impl LocalFloorStore {
         let current = self.read_floor_unlocked(&next.tenant_id)?;
         let _ = evaluate_trust_floor(current.as_ref(), anchor, &next)?;
 
-        let wal_encoded = encode_wal(pending);
+        let wal_entry = CommitWalEntry {
+            pending: pending.clone(),
+            anchor: anchor.cloned(),
+        };
+        let wal_encoded = encode_wal(&wal_entry);
         let _ = atomic_write_raw_unchecked(
             &self.root,
             COMMIT_WAL_FILE,
             wal_encoded.as_bytes(),
             MAX_STAGED_FILE_BYTES,
         )?;
-        self.apply_wal_locked(pending)
+        self.apply_wal_locked(&wal_entry)
     }
 
     /// Read and validate all committed floor transitions from the append-only journal.
@@ -602,7 +687,9 @@ impl MonotonicFloorStore for LocalFloorStore {
     }
 
     fn compare_and_advance(&mut self, _next: FloorCheckpoint) -> Result<(), Self::Error> {
-        Err(LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending))
+        Err(LocalStoreError::UnsupportedOperation(
+            "unanchored compare_and_advance is disabled; use record_pending_intent and commit_anchored_advance",
+        ))
     }
 }
 
@@ -681,10 +768,10 @@ mod tests {
 
         let (p1, ack1, cp1) = make_pending_and_ack(&tenant, 1, 0x11);
 
-        // Unanchored MonotonicFloorStore::compare_and_advance fails closed.
+        // Unanchored MonotonicFloorStore::compare_and_advance fails closed with UnsupportedOperation.
         assert!(matches!(
             store.compare_and_advance(cp1.clone()),
-            Err(LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending))
+            Err(LocalStoreError::UnsupportedOperation(_))
         ));
         // Commit without durable pending intent fails closed with PendingIntentRequired.
         assert!(matches!(
@@ -844,6 +931,13 @@ mod tests {
         Ok(())
     }
 
+    fn wal_entry(pending: &PendingAdvance, anchor: Option<&FloorCheckpoint>) -> CommitWalEntry {
+        CommitWalEntry {
+            pending: pending.clone(),
+            anchor: anchor.cloned(),
+        }
+    }
+
     #[test]
     fn wal_recovery_reconciles_all_mid_commit_crash_points_and_torn_journal_tail()
     -> Result<(), LocalStoreError> {
@@ -851,10 +945,13 @@ mod tests {
         let tenant = sample_tenant("0c")?;
         let mut store = LocalFloorStore::open(&dir)?;
 
-        // Crash point 1: `commit.wal` persisted before active floor or journal written.
+        // Crash point 1: legacy `wal-v1` persisted before active floor or journal written.
         let (p1, _, cp1) = make_pending_and_ack(&tenant, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&p1))?;
+        fs::write(
+            dir.join(COMMIT_WAL_FILE),
+            encode_pending_with_version(WAL_V1_RECORD_VERSION, &p1),
+        )?;
         let reopened1 = LocalFloorStore::open(&dir)?;
         assert_eq!(reopened1.current_floor(&tenant)?, Some(cp1.clone()));
         assert_eq!(reopened1.read_journal()?, vec![cp1.clone()]);
@@ -864,7 +961,7 @@ mod tests {
         // Crash point 2: active floor updated to epoch 2, crash BEFORE `floors.journal` append.
         let (p2, _, cp2) = make_pending_and_ack(&tenant, 2, 0x22);
         store.record_pending_intent(&p2)?;
-        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&p2))?;
+        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&wal_entry(&p2, None)))?;
         fs::write(
             dir.join("floors").join(floor_file_name(&tenant)),
             encode_checkpoint(&cp2),
@@ -878,7 +975,7 @@ mod tests {
         // Crash point 3: floor AND journal updated for epoch 3, crash BEFORE pending compaction/WAL delete.
         let (p3, _, cp3) = make_pending_and_ack(&tenant, 3, 0x33);
         store.record_pending_intent(&p3)?;
-        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&p3))?;
+        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&wal_entry(&p3, None)))?;
         fs::write(
             dir.join("floors").join(floor_file_name(&tenant)),
             encode_checkpoint(&cp3),
@@ -898,7 +995,7 @@ mod tests {
         // quarantines torn bytes and replays `commit.wal` cleanly.
         let (p4, _, cp4) = make_pending_and_ack(&tenant, 4, 0x44);
         store.record_pending_intent(&p4)?;
-        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&p4))?;
+        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&wal_entry(&p4, None)))?;
         fs::write(
             dir.join("floors").join(floor_file_name(&tenant)),
             encode_checkpoint(&cp4),
@@ -960,16 +1057,235 @@ mod tests {
         );
         assert!(LocalFloorStore::open(&dir)?.recover_pending()?.is_empty());
 
-        // Tampered `commit.wal` skipping an epoch (4 -> 6) fails closed via kernel monotonicity.
+        // Tampered anchorless `wal-v1` AND `wal-v2|...|none` skipping an epoch (4 -> 6) fail
+        // closed via kernel monotonicity.
         let (p6, _, _) = make_pending_and_ack(&tenant, 6, 0x66);
-        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&p6))?;
+        fs::write(
+            dir.join(COMMIT_WAL_FILE),
+            encode_pending_with_version(WAL_V1_RECORD_VERSION, &p6),
+        )?;
         assert!(matches!(
             LocalFloorStore::open(&dir),
-            Err(LocalStoreError::Kernel(_))
+            Err(LocalStoreError::Kernel(
+                KernelError::EpochJumpNotPermitted {
+                    expected: 5,
+                    candidate: 6
+                }
+            ))
+        ));
+        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&wal_entry(&p6, None)))?;
+        assert!(matches!(
+            LocalFloorStore::open(&dir),
+            Err(LocalStoreError::Kernel(
+                KernelError::EpochJumpNotPermitted {
+                    expected: 5,
+                    candidate: 6
+                }
+            ))
         ));
         fs::remove_file(dir.join(COMMIT_WAL_FILE))?;
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_recovery_and_advance_from_absent_or_lagging_floor_and_wal_replay()
+    -> Result<(), LocalStoreError> {
+        let tenant = sample_tenant("0d")?;
+        let (p1, ack1, cp1) = make_pending_and_ack(&tenant, 1, 0x11);
+        let (_, _, cp4) = make_pending_and_ack(&tenant, 4, 0x44);
+        let (p5, ack5, cp5) = make_pending_and_ack(&tenant, 5, 0x55);
+
+        // Scenarios: (label, seed_epoch_1, anchor_checkpoint, expected_journal)
+        let scenarios: [(&str, bool, &FloorCheckpoint); 4] = [
+            ("absent-exact-anchor", false, &cp5),
+            ("absent-anchor-successor", false, &cp4),
+            ("lagging-exact-anchor", true, &cp5),
+            ("lagging-anchor-successor", true, &cp4),
+        ];
+
+        for (label, seed_first, anchor) in scenarios {
+            // 1. Live `commit_anchored_advance` path.
+            let dir = temp_dir(&format!("live-{label}"));
+            let mut store = LocalFloorStore::open(&dir)?;
+            let mut expected_journal = Vec::new();
+            if seed_first {
+                store.record_pending_intent(&p1)?;
+                store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&cp1))?;
+                expected_journal.push(cp1.clone());
+            }
+            store.record_pending_intent(&p5)?;
+            store.commit_anchored_advance(&p5, &ack5, cp5.clone(), Some(anchor))?;
+            expected_journal.push(cp5.clone());
+
+            assert_eq!(store.current_floor(&tenant)?, Some(cp5.clone()));
+            assert_eq!(store.read_journal()?, expected_journal);
+            assert!(store.recover_pending()?.is_empty());
+            assert!(!dir.join(COMMIT_WAL_FILE).exists());
+            let reopened = LocalFloorStore::open(&dir)?;
+            assert_eq!(reopened.current_floor(&tenant)?, Some(cp5.clone()));
+            assert_eq!(reopened.read_journal()?, expected_journal);
+            let _ = fs::remove_dir_all(&dir);
+
+            // 2. Crash immediately after durable `commit.wal` write (before active floor update).
+            let crash_dir = temp_dir(&format!("crash-{label}"));
+            let mut crash_store = LocalFloorStore::open(&crash_dir)?;
+            if seed_first {
+                crash_store.record_pending_intent(&p1)?;
+                crash_store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&cp1))?;
+            }
+            crash_store.record_pending_intent(&p5)?;
+            fs::write(
+                crash_dir.join(COMMIT_WAL_FILE),
+                encode_wal(&wal_entry(&p5, Some(anchor))),
+            )?;
+            drop(crash_store);
+
+            let recovered = LocalFloorStore::open(&crash_dir)?;
+            assert_eq!(recovered.current_floor(&tenant)?, Some(cp5.clone()));
+            assert_eq!(recovered.read_journal()?, expected_journal);
+            assert!(recovered.recover_pending()?.is_empty());
+            assert!(!crash_dir.join(COMMIT_WAL_FILE).exists());
+            // Reopening again after recovery stays clean and consistent.
+            let reopened_after = LocalFloorStore::open(&crash_dir)?;
+            assert_eq!(reopened_after.current_floor(&tenant)?, Some(cp5.clone()));
+            assert_eq!(reopened_after.read_journal()?, expected_journal);
+            let _ = fs::remove_dir_all(&crash_dir);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn commit_anchored_advance_and_wal_replay_match_kernel_decision_grid()
+    -> Result<(), LocalStoreError> {
+        let tenant = sample_tenant("0e")?;
+        let other_tenant = sample_tenant("0f")?;
+        let current_options: [Option<u64>; 4] = [None, Some(1), Some(2), Some(5)];
+        // (anchor_epoch, same_digest_as_candidate, same_tenant_as_candidate)
+        let anchor_options: [Option<(u64, bool, bool)>; 7] = [
+            None,
+            Some((1, true, true)),
+            Some((4, true, true)),
+            Some((5, true, true)),
+            Some((5, false, true)),
+            Some((6, true, true)),
+            Some((5, true, false)),
+        ];
+        let candidate_epochs: [u64; 7] = [0, 1, 2, 3, 5, 6, 7];
+
+        for current_opt in current_options {
+            for anchor_opt in anchor_options {
+                for candidate_epoch in candidate_epochs {
+                    let current_cp = current_opt.map(|e| FloorCheckpoint {
+                        tenant_id: tenant.clone(),
+                        epoch: e,
+                        state_digest: digest(0x10 + (e as u8)),
+                    });
+                    let (pending, ack, candidate_cp) = make_pending_and_ack(
+                        &tenant,
+                        candidate_epoch,
+                        0x80 + (candidate_epoch as u8),
+                    );
+                    let anchor_cp =
+                        anchor_opt.map(|(a_epoch, same_digest, same_tenant)| FloorCheckpoint {
+                            tenant_id: if same_tenant {
+                                tenant.clone()
+                            } else {
+                                other_tenant.clone()
+                            },
+                            epoch: a_epoch,
+                            state_digest: if same_digest {
+                                candidate_cp.state_digest
+                            } else {
+                                digest(0xFE)
+                            },
+                        });
+
+                    let expected = evaluate_trust_floor(
+                        current_cp.as_ref(),
+                        anchor_cp.as_ref(),
+                        &candidate_cp,
+                    );
+
+                    // 1. Live commit agreement with `evaluate_trust_floor`.
+                    let dir = temp_dir("grid-live");
+                    let mut store = LocalFloorStore::open(&dir)?;
+                    if let Some(ref cur) = current_cp {
+                        fs::write(
+                            dir.join("floors").join(floor_file_name(&tenant)),
+                            encode_checkpoint(cur),
+                        )?;
+                        fs::write(dir.join(FLOORS_JOURNAL_FILE), encode_checkpoint(cur))?;
+                    }
+                    store.record_pending_intent(&pending)?;
+                    let live_res = store.commit_anchored_advance(
+                        &pending,
+                        &ack,
+                        candidate_cp.clone(),
+                        anchor_cp.as_ref(),
+                    );
+                    match (&expected, &live_res) {
+                        (Ok(_), Ok(())) => {
+                            assert_eq!(store.current_floor(&tenant)?, Some(candidate_cp.clone()));
+                            assert!(store.recover_pending()?.is_empty());
+                            assert!(!dir.join(COMMIT_WAL_FILE).exists());
+                        }
+                        (Err(exp_err), Err(LocalStoreError::Kernel(act_err))) => {
+                            assert_eq!(act_err, exp_err);
+                            assert!(!dir.join(COMMIT_WAL_FILE).exists());
+                            assert_eq!(store.current_floor(&tenant)?, current_cp);
+                        }
+                        _ => {
+                            return Err(LocalStoreError::InvalidInput(
+                                "live commit diverged from kernel trust floor decision",
+                            ));
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&dir);
+
+                    // 2. WAL-only restart recovery agreement with `evaluate_trust_floor`.
+                    let wal_dir = temp_dir("grid-wal");
+                    let mut wal_store = LocalFloorStore::open(&wal_dir)?;
+                    if let Some(ref cur) = current_cp {
+                        fs::write(
+                            wal_dir.join("floors").join(floor_file_name(&tenant)),
+                            encode_checkpoint(cur),
+                        )?;
+                        fs::write(wal_dir.join(FLOORS_JOURNAL_FILE), encode_checkpoint(cur))?;
+                    }
+                    wal_store.record_pending_intent(&pending)?;
+                    fs::write(
+                        wal_dir.join(COMMIT_WAL_FILE),
+                        encode_wal(&wal_entry(&pending, anchor_cp.as_ref())),
+                    )?;
+                    drop(wal_store);
+
+                    let replay_res = LocalFloorStore::open(&wal_dir);
+                    match (&expected, &replay_res) {
+                        (Ok(_), Ok(reopened)) => {
+                            assert_eq!(
+                                reopened.current_floor(&tenant)?,
+                                Some(candidate_cp.clone())
+                            );
+                            assert!(reopened.recover_pending()?.is_empty());
+                            assert!(!wal_dir.join(COMMIT_WAL_FILE).exists());
+                            assert_eq!(reopened.read_journal()?.last(), Some(&candidate_cp));
+                        }
+                        (Err(exp_err), Err(LocalStoreError::Kernel(act_err))) => {
+                            assert_eq!(act_err, exp_err);
+                        }
+                        _ => {
+                            return Err(LocalStoreError::InvalidInput(
+                                "WAL replay diverged from kernel trust floor decision",
+                            ));
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&wal_dir);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1046,14 +1362,30 @@ mod tests {
                 Err(LocalStoreError::CorruptedRecord(_))
             ));
         }
-        assert!(matches!(
-            decode_wal("wal-v1|no-newline"),
-            Err(LocalStoreError::CorruptedRecord(_))
-        ));
-        assert!(matches!(
-            decode_wal("\n"),
-            Err(LocalStoreError::CorruptedRecord(_))
-        ));
+        let valid_hex = digest(0x11).to_hex();
+        for bad_wal in [
+            String::from("wal-v1|no-newline"),
+            String::from("\n"),
+            format!("wal-v1|11111111-2222-3333-4444-55555555550a|1|1|1|{valid_hex}|extra\n"),
+            format!("wal-v3|11111111-2222-3333-4444-55555555550a|1|1|1|{valid_hex}|none\n"),
+            format!("wal-v2|11111111-2222-3333-4444-55555555550a|1|1|1|{valid_hex}\n"),
+            format!("wal-v2|11111111-2222-3333-4444-55555555550a|1|1|1|{valid_hex}|bogus\n"),
+            format!("wal-v2|11111111-2222-3333-4444-55555555550a|1|1|1|{valid_hex}|none|extra\n"),
+            format!(
+                "wal-v2|11111111-2222-3333-4444-55555555550a|1|1|1|{valid_hex}|anchor|11111111-2222-3333-4444-55555555550a|1\n"
+            ),
+            format!(
+                "wal-v2|11111111-2222-3333-4444-55555555550a|1|1|1|{valid_hex}|anchor|11111111-2222-3333-4444-55555555550a|1|{valid_hex}|extra\n"
+            ),
+            format!(
+                "wal-v2|11111111-2222-3333-4444-55555555550a|1|1|1|{valid_hex}|none\nwal-v2|11111111-2222-3333-4444-55555555550a|1|1|1|{valid_hex}|none\n"
+            ),
+        ] {
+            assert!(matches!(
+                decode_wal(&bad_wal),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+        }
 
         // Blank line in journal is CorruptedRecord; unterminated trailing line is TornJournalTail.
         fs::write(dir.join(FLOORS_JOURNAL_FILE), "\n")?;
@@ -1091,7 +1423,10 @@ mod tests {
             state_digest: digest(0xEE),
         };
         fs::write(&path_a, encode_checkpoint(&divergent))?;
-        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&p_wal))?;
+        fs::write(
+            dir.join(COMMIT_WAL_FILE),
+            encode_wal(&wal_entry(&p_wal, None)),
+        )?;
         assert!(matches!(
             LocalFloorStore::open(&dir),
             Err(LocalStoreError::Kernel(_))
@@ -1101,7 +1436,10 @@ mod tests {
 
         // Divergent journal entry vs commit.wal fails closed on recovery.
         fs::write(dir.join(FLOORS_JOURNAL_FILE), encode_checkpoint(&divergent))?;
-        fs::write(dir.join(COMMIT_WAL_FILE), encode_wal(&p_wal))?;
+        fs::write(
+            dir.join(COMMIT_WAL_FILE),
+            encode_wal(&wal_entry(&p_wal, None)),
+        )?;
         assert!(matches!(
             LocalFloorStore::open(&dir),
             Err(LocalStoreError::CorruptedRecord(_))
@@ -1216,6 +1554,49 @@ mod tests {
 
         let reacquired = ExclusiveDirLock::acquire(&dir)?;
         drop(reacquired);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn torn_quarantine_collision_helper_for_fresh_process() -> Result<(), LocalStoreError> {
+        let Ok(store_dir) = std::env::var("MUNIO_TEST_QUARANTINE_COLLISION_DIR") else {
+            return Ok(());
+        };
+        let dir = Path::new(&store_dir);
+        let pid = std::process::id();
+        let sentinel_path = dir.join(format!("floors.journal.torn.{pid}.0"));
+        fs::write(&sentinel_path, b"prior-quarantine-sentinel")?;
+        let repair = LocalFloorStore::repair_torn_journal_tail(dir)?;
+        assert_eq!(
+            repair.floors_torn_bytes.as_deref(),
+            Some(b"v1|partial-tail-bytes".as_slice())
+        );
+        assert_eq!(fs::read(&sentinel_path)?, b"prior-quarantine-sentinel");
+        let next_path = dir.join(format!("floors.journal.torn.{pid}.1"));
+        assert_eq!(fs::read(&next_path)?, b"v1|partial-tail-bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn public_repair_preserves_existing_quarantine_file_on_pid_seq_collision()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("public-quarantine-collision");
+        let _store = LocalFloorStore::open(&dir)?;
+        append_line_and_sync(&dir.join(FLOORS_JOURNAL_FILE), "v1|partial-tail-bytes")?;
+
+        let exe = std::env::current_exe()?;
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "floor_store::tests::torn_quarantine_collision_helper_for_fresh_process",
+            ])
+            .env("MUNIO_TEST_QUARANTINE_COLLISION_DIR", &dir)
+            .status()?;
+        assert!(status.success());
+
+        let reopened = LocalFloorStore::open(&dir)?;
+        assert!(reopened.read_journal()?.is_empty());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

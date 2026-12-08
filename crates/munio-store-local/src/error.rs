@@ -13,6 +13,8 @@ pub enum LocalStoreError {
     Kernel(KernelError),
     /// Anchor-first two-phase commit could not proceed because acknowledgement is not verified.
     AnchorNotCommitted(AdvanceOutcome),
+    /// Operation is intentionally unsupported by this store adapter.
+    UnsupportedOperation(&'static str),
     /// An anchored floor commit was attempted without a matching durably recorded pending intent.
     PendingIntentRequired,
     /// Store directory belongs to a different local store kind.
@@ -44,6 +46,9 @@ impl fmt::Display for LocalStoreError {
             Self::AnchorNotCommitted(outcome) => {
                 write!(f, "anchor-first commit not verified: {outcome:?}")
             }
+            Self::UnsupportedOperation(msg) => {
+                write!(f, "unsupported local store operation: {msg}")
+            }
             Self::PendingIntentRequired => f.write_str(
                 "anchor-first floor commit requires a matching durably recorded pending intent",
             ),
@@ -69,6 +74,7 @@ impl std::error::Error for LocalStoreError {
             Self::Kernel(err) => Some(err),
             Self::Io(err) => Some(err),
             Self::AnchorNotCommitted(_)
+            | Self::UnsupportedOperation(_)
             | Self::PendingIntentRequired
             | Self::StoreKindMismatch { .. }
             | Self::InvalidInput(_)

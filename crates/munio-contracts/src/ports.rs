@@ -45,6 +45,11 @@ pub struct ReceiptRecord {
 }
 
 /// Cross-context port for persisting monotonic trust floors (zero IO in `munio-contracts`).
+///
+/// Adapters backed by non-blocking OS file locks may return transient contention errors from both
+/// reads and writes. Callers must treat lock contention as a retryable error (for example via
+/// bounded backoff or serialized access) and must never interpret a contention error as absence of
+/// a persisted floor checkpoint.
 pub trait MonotonicFloorStore {
     /// Adapter-specific storage error type.
     type Error;
@@ -70,6 +75,11 @@ pub trait MonotonicFloorStore {
 
 /// Cross-context port for tenant-scoped durable idempotent receipt journaling (zero IO in
 /// `munio-contracts`).
+///
+/// Adapters backed by non-blocking OS file locks may return transient contention errors from both
+/// reads and writes. Callers must treat lock contention as a retryable error (for example via
+/// bounded backoff or serialized access) and must never interpret a contention error as absence of
+/// a persisted receipt.
 pub trait DurableReceiptStore {
     /// Adapter-specific storage error type.
     type Error;
