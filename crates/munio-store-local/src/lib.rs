@@ -33,6 +33,6 @@ pub mod receipt_journal;
 pub mod staging;
 
 pub use error::LocalStoreError;
-pub use floor_store::{FloorJournalRepair, LocalFloorStore};
-pub use receipt_journal::DurableReceiptJournal;
+pub use floor_store::{FloorJournalCompaction, FloorJournalRepair, LocalFloorStore};
+pub use receipt_journal::{DurableReceiptJournal, ReceiptJournalRotation};
 pub use staging::{ExclusiveDirLock, LocalStagingStore};

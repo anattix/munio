@@ -30,12 +30,213 @@ const RESERVED_INTERNAL_NAMES: &[&str] = &[
     "floors.journal",
     "pending.journal",
     "receipts.journal",
+    "receipts.sealed.index",
     "commit.wal",
 ];
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static TORN_QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
+static WAL_QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_QUARANTINE_ATTEMPTS: u32 = 4096;
+
+#[cfg(test)]
+pub(crate) mod fault_injection {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    use crate::LocalStoreError;
+
+    #[derive(Default)]
+    struct State {
+        fail_file_syncs_remaining: usize,
+        fail_dir_syncs_remaining: usize,
+        file_sync_successes: usize,
+        dir_sync_successes: usize,
+        synced_dirs: Vec<PathBuf>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(crate) struct FaultGuard;
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            STATE.with(|cell| {
+                *cell.borrow_mut() = State::default();
+            });
+        }
+    }
+
+    pub(crate) fn arm() -> FaultGuard {
+        STATE.with(|cell| {
+            *cell.borrow_mut() = State::default();
+        });
+        FaultGuard
+    }
+
+    pub(crate) fn fail_next_file_syncs(count: usize) {
+        STATE.with(|cell| {
+            cell.borrow_mut().fail_file_syncs_remaining = count;
+        });
+    }
+
+    pub(crate) fn fail_next_dir_syncs(count: usize) {
+        STATE.with(|cell| {
+            cell.borrow_mut().fail_dir_syncs_remaining = count;
+        });
+    }
+
+    pub(crate) fn reset_counts() {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.file_sync_successes = 0;
+            st.dir_sync_successes = 0;
+            st.synced_dirs.clear();
+        });
+    }
+
+    pub(crate) fn file_sync_successes() -> usize {
+        STATE.with(|cell| cell.borrow().file_sync_successes)
+    }
+
+    pub(crate) fn dir_sync_successes() -> usize {
+        STATE.with(|cell| cell.borrow().dir_sync_successes)
+    }
+
+    pub(crate) fn synced_dirs() -> Vec<PathBuf> {
+        STATE.with(|cell| cell.borrow().synced_dirs.clone())
+    }
+
+    pub(crate) fn maybe_fail_file_sync() -> Result<(), LocalStoreError> {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.fail_file_syncs_remaining > 0 {
+                st.fail_file_syncs_remaining -= 1;
+                return Err(LocalStoreError::Io(std::io::Error::other(
+                    "injected file sync EIO",
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn record_file_sync_success() {
+        STATE.with(|cell| {
+            cell.borrow_mut().file_sync_successes += 1;
+        });
+    }
+
+    pub(crate) fn maybe_fail_dir_sync() -> Result<(), LocalStoreError> {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.fail_dir_syncs_remaining > 0 {
+                st.fail_dir_syncs_remaining -= 1;
+                return Err(LocalStoreError::Io(std::io::Error::other(
+                    "injected directory sync EIO",
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn record_dir_sync_success(dir: &Path) {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.dir_sync_successes += 1;
+            st.synced_dirs.push(dir.to_path_buf());
+        });
+    }
+}
+
+// macOS `<sys/fcntl.h>`: O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100) = 0x0104.
+#[cfg(target_os = "macos")]
+const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0104;
+
+// Linux `<uapi/asm-generic/fcntl.h>`: O_NONBLOCK (0o4000 = 0x0800) | O_NOFOLLOW (0o400000 = 0x20000).
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    )
+))]
+const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0002_0800;
+
+// Linux `<uapi/asm/fcntl.h>`: O_NONBLOCK (0o4000 = 0x0800) | O_NOFOLLOW (0o100000 = 0x10000).
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0001_0800;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    ))
+))]
+const UNIX_SAFE_OPEN_FLAGS: i32 = 0;
+
+// macOS `<sys/errno.h>`: ELOOP = 62.
+#[cfg(target_os = "macos")]
+const UNIX_ELOOP_ERRNO: Option<i32> = Some(62);
+
+// Linux `<uapi/asm-generic/errno.h>`: ELOOP = 40.
+#[cfg(target_os = "linux")]
+const UNIX_ELOOP_ERRNO: Option<i32> = Some(40);
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+const UNIX_ELOOP_ERRNO: Option<i32> = None;
+
+pub(crate) fn apply_safe_open_flags(opts: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_SAFE_OPEN_FLAGS);
+    }
+    opts
+}
+
+pub(crate) fn map_open_error(err: std::io::Error) -> LocalStoreError {
+    #[cfg(unix)]
+    if let Some(eloop) = UNIX_ELOOP_ERRNO
+        && err.raw_os_error() == Some(eloop)
+    {
+        return LocalStoreError::InvalidInput("path must be a regular file");
+    }
+    LocalStoreError::Io(err)
+}
+
+pub(crate) fn sync_file(file: &File) -> Result<(), LocalStoreError> {
+    #[cfg(test)]
+    fault_injection::maybe_fail_file_sync()?;
+    file.sync_all()?;
+    #[cfg(test)]
+    fault_injection::record_file_sync_success();
+    Ok(())
+}
+
+pub(crate) fn parent_dir_for_sync(path: &Path) -> Option<&Path> {
+    path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    })
+}
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
     let bytes = stem.as_bytes();
@@ -64,6 +265,9 @@ fn is_reserved_internal_name(name: &str) -> bool {
         || lower.starts_with("floors.journal.torn.")
         || lower.starts_with("pending.journal.torn.")
         || lower.starts_with("receipts.journal.torn.")
+        || lower.starts_with("floors.journal.gen.")
+        || lower.starts_with("receipts.journal.gen.")
+        || lower.starts_with("commit.wal.corrupt.")
 }
 
 /// Validate a single confined file name (no path separators, no leading or trailing `.`, no
@@ -124,31 +328,32 @@ pub(crate) fn verify_same_regular_file(
     Ok(())
 }
 
-/// Read a regular (non-symlink) file with an upper size bound, returning `Ok(None)` if absent.
-///
-/// Verifies regular-file identity both before and after opening (including `(dev, ino)` equality
-/// on Unix; regular-file handle verification on non-Unix) and bounds reads to `max_bytes`.
-///
-/// # Errors
-///
-/// Returns [`LocalStoreError::InvalidInput`] if `path` is not a regular file (for example, a
-/// symlink or directory), changed during open, or exceeds `max_bytes`, or [`LocalStoreError::Io`]
-/// on filesystem failure.
-pub fn read_regular_file_bounded(
+pub(crate) fn open_regular_file_read(
     path: &Path,
-    max_bytes: u64,
-) -> Result<Option<Vec<u8>>, LocalStoreError> {
-    let lmeta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+) -> Result<Option<(File, Metadata)>, LocalStoreError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let file = match apply_safe_open_flags(&mut opts).open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(LocalStoreError::Io(err)),
+        Err(err) => return Err(map_open_error(err)),
     };
-    if !lmeta.file_type().is_file() {
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
         return Err(LocalStoreError::InvalidInput("path must be a regular file"));
     }
-    let file = File::open(path)?;
-    let fmeta = file.metadata()?;
-    verify_same_regular_file(&lmeta, &fmeta)?;
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)?;
+        verify_same_regular_file(&lmeta, &fmeta)?;
+    }
+    Ok(Some((file, fmeta)))
+}
+
+pub(crate) fn read_bounded_from_file(
+    file: File,
+    max_bytes: u64,
+) -> Result<Vec<u8>, LocalStoreError> {
     let mut buf = Vec::new();
     let _ = file
         .take(max_bytes.saturating_add(1))
@@ -158,7 +363,28 @@ pub fn read_regular_file_bounded(
             "file exceeds maximum permitted size",
         ));
     }
-    Ok(Some(buf))
+    Ok(buf)
+}
+
+/// Read a regular (non-symlink) file with an upper size bound, returning `Ok(None)` if absent.
+///
+/// Verifies regular-file identity using kernel `O_NOFOLLOW | O_NONBLOCK` and `fstat` regular-file
+/// checks on Unix (or pre-open/post-open regular-file verification on non-Unix) and bounds reads
+/// to `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`LocalStoreError::InvalidInput`] if `path` is not a regular file (for example, a
+/// symlink, FIFO, or directory), changed during open, or exceeds `max_bytes`, or
+/// [`LocalStoreError::Io`] on filesystem failure.
+pub fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, LocalStoreError> {
+    let Some((file, _fmeta)) = open_regular_file_read(path)? else {
+        return Ok(None);
+    };
+    read_bounded_from_file(file, max_bytes).map(Some)
 }
 
 /// Read a regular (non-symlink) UTF-8 text file with an upper size bound.
@@ -189,6 +415,8 @@ pub fn read_regular_utf8_bounded(
 ///
 /// Returns [`LocalStoreError::Io`] if opening or syncing the directory fails on Unix.
 pub fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
+    #[cfg(test)]
+    fault_injection::maybe_fail_dir_sync()?;
     #[cfg(unix)]
     {
         let handle = File::open(dir)?;
@@ -198,6 +426,8 @@ pub fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
     {
         let _ = dir;
     }
+    #[cfg(test)]
+    fault_injection::record_dir_sync_success(dir);
     Ok(())
 }
 
@@ -214,12 +444,12 @@ pub(crate) fn plan_dirs_to_sync(dir: &Path, mut exists: impl FnMut(&Path) -> boo
             _ => break,
         }
     }
-    if let Some(existing_parent) = to_sync
-        .last()
-        .and_then(|shallowest| shallowest.parent())
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        to_sync.push(existing_parent.to_path_buf());
+    if let Some(existing_parent) = to_sync.last().and_then(|shallowest| shallowest.parent()) {
+        if existing_parent.as_os_str().is_empty() {
+            to_sync.push(PathBuf::from("."));
+        } else {
+            to_sync.push(existing_parent.to_path_buf());
+        }
     }
     to_sync
 }
@@ -263,7 +493,7 @@ pub(crate) fn atomic_write_raw_unchecked(
         .open(&tmp_path)?;
     let write_and_rename = || -> Result<(), LocalStoreError> {
         tmp_file.write_all(bytes)?;
-        tmp_file.sync_all()?;
+        sync_file(&tmp_file)?;
         drop(tmp_file);
         fs::rename(&tmp_path, &final_path)?;
         Ok(())
@@ -343,23 +573,28 @@ pub(crate) fn append_line_and_sync_bounded(
 ) -> Result<(), LocalStoreError> {
     let add_bytes = line.len() as u64;
     let existing_lmeta = preflight_append_target(path, add_bytes, max_bytes)?;
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = parent_dir_for_sync(path) {
         create_dir_all_synced(parent)?;
     }
     let mut file = if let Some(lmeta) = existing_lmeta {
-        let file = OpenOptions::new().append(true).open(path)?;
+        let mut opts = OpenOptions::new();
+        opts.append(true);
+        let file = apply_safe_open_flags(&mut opts)
+            .open(path)
+            .map_err(map_open_error)?;
         let fmeta = file.metadata()?;
         verify_same_regular_file(&lmeta, &fmeta)?;
         file
     } else {
-        OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .open(path)?
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).append(true);
+        apply_safe_open_flags(&mut opts)
+            .open(path)
+            .map_err(map_open_error)?
     };
     file.write_all(line.as_bytes())?;
-    file.sync_all()?;
-    if let Some(parent) = path.parent() {
+    sync_file(&file)?;
+    if let Some(parent) = parent_dir_for_sync(path) {
         sync_dir(parent)?;
     }
     Ok(())
@@ -446,19 +681,34 @@ pub(crate) fn ensure_store_kind(
     Ok(())
 }
 
-/// Quarantine a torn journal tail into a newly created sibling file (`create_new`, never
-/// overwriting existing quarantine artifacts even across PID/sequence reuse), returning the
-/// quarantined bytes after atomically rewriting `journal_file_name` to `valid_prefix`.
-pub(crate) fn quarantine_torn_tail_bytes_with_seq(
+fn write_and_sync_new_file(
+    out_path: &Path,
+    mut out_file: File,
+    bytes: &[u8],
+) -> Result<(), LocalStoreError> {
+    let write_result = (|| -> Result<(), LocalStoreError> {
+        out_file.write_all(bytes)?;
+        sync_file(&out_file)?;
+        Ok(())
+    })();
+    drop(out_file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(out_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_unique_tagged_file_with_seq(
     dir: &Path,
-    journal_file_name: &str,
-    valid_prefix: &[u8],
-    torn_tail: &[u8],
+    base_name: &str,
+    tag: &str,
+    bytes: &[u8],
     max_bytes: u64,
     seq_counter: &AtomicU64,
     max_attempts: u32,
-) -> Result<Vec<u8>, LocalStoreError> {
-    if (torn_tail.len() as u64) > max_bytes {
+) -> Result<PathBuf, LocalStoreError> {
+    if (bytes.len() as u64) > max_bytes {
         return Err(LocalStoreError::InvalidInput(
             "staged payload exceeds maximum permitted size",
         ));
@@ -468,7 +718,7 @@ pub(crate) fn quarantine_torn_tail_bytes_with_seq(
     let mut opened = None;
     for _ in 0..max_attempts {
         let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!("{journal_file_name}.torn.{pid}.{seq}"));
+        let candidate = dir.join(format!("{base_name}.{tag}.{pid}.{seq}"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -482,23 +732,78 @@ pub(crate) fn quarantine_torn_tail_bytes_with_seq(
             Err(err) => return Err(LocalStoreError::Io(err)),
         }
     }
-    let Some((quarantine_path, mut quarantine_file)) = opened else {
+    let Some((out_path, out_file)) = opened else {
         return Err(LocalStoreError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            "unable to allocate unique torn-tail quarantine file",
+            "unable to allocate unique quarantine file",
         )));
     };
-    let write_result = (|| -> Result<(), LocalStoreError> {
-        quarantine_file.write_all(torn_tail)?;
-        quarantine_file.sync_all()?;
-        Ok(())
-    })();
-    drop(quarantine_file);
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&quarantine_path);
-        return Err(err);
-    }
+    write_and_sync_new_file(&out_path, out_file, bytes)?;
     sync_dir(dir)?;
+    Ok(out_path)
+}
+
+/// Write a durable sequential generation archive `<base_name>.gen.<08u>` via `create_new`,
+/// `sync_file`, and `sync_dir`, never overwriting an existing generation file.
+pub(crate) fn write_next_generation_file(
+    dir: &Path,
+    base_name: &str,
+    bytes: &[u8],
+    max_bytes: u64,
+) -> Result<String, LocalStoreError> {
+    if (bytes.len() as u64) > max_bytes {
+        return Err(LocalStoreError::InvalidInput(
+            "staged payload exceeds maximum permitted size",
+        ));
+    }
+    create_dir_all_synced(dir)?;
+    let prefix = format!("{base_name}.gen.");
+    let mut max_gen: u64 = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(suffix) = name_str.strip_prefix(&prefix)
+            && let Ok(num) = suffix.parse::<u64>()
+        {
+            max_gen = max_gen.max(num);
+        }
+    }
+    let next_gen = max_gen.saturating_add(1);
+    let gen_name = format!("{prefix}{next_gen:08}");
+    let out_path = dir.join(&gen_name);
+    let out_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out_path)?;
+    write_and_sync_new_file(&out_path, out_file, bytes)?;
+    sync_dir(dir)?;
+    Ok(gen_name)
+}
+
+/// Quarantine a torn journal tail into a newly created sibling file (`create_new`, never
+/// overwriting existing quarantine artifacts even across PID/sequence reuse), returning the
+/// quarantined bytes after atomically rewriting `journal_file_name` to `valid_prefix`.
+pub(crate) fn quarantine_torn_tail_bytes_with_seq(
+    dir: &Path,
+    journal_file_name: &str,
+    valid_prefix: &[u8],
+    torn_tail: &[u8],
+    max_bytes: u64,
+    seq_counter: &AtomicU64,
+    max_attempts: u32,
+) -> Result<Vec<u8>, LocalStoreError> {
+    let _ = write_unique_tagged_file_with_seq(
+        dir,
+        journal_file_name,
+        "torn",
+        torn_tail,
+        max_bytes,
+        seq_counter,
+        max_attempts,
+    )?;
     let _ = atomic_write_raw_unchecked(dir, journal_file_name, valid_prefix, max_bytes)?;
     Ok(torn_tail.to_vec())
 }
@@ -516,6 +821,22 @@ pub(crate) fn quarantine_torn_tail_bytes(
         torn_tail,
         MAX_STAGED_FILE_BYTES,
         &TORN_QUARANTINE_SEQ,
+        MAX_QUARANTINE_ATTEMPTS,
+    )
+}
+
+pub(crate) fn quarantine_corrupt_wal_bytes(
+    dir: &Path,
+    wal_file_name: &str,
+    corrupt_bytes: &[u8],
+) -> Result<PathBuf, LocalStoreError> {
+    write_unique_tagged_file_with_seq(
+        dir,
+        wal_file_name,
+        "corrupt",
+        corrupt_bytes,
+        MAX_STAGED_FILE_BYTES,
+        &WAL_QUARANTINE_SEQ,
         MAX_QUARANTINE_ATTEMPTS,
     )
 }
@@ -546,39 +867,41 @@ impl ExclusiveDirLock {
     pub fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
         create_dir_all_synced(dir)?;
         let lock_path = dir.join(".munio.lock");
-        let existing_lmeta = match fs::symlink_metadata(&lock_path) {
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    return Err(LocalStoreError::InvalidInput(
-                        "lock path must be a regular file",
-                    ));
-                }
-                Some(meta)
+        let mut create_opts = OpenOptions::new();
+        create_opts.read(true).write(true).create_new(true);
+        let file = match apply_safe_open_flags(&mut create_opts).open(&lock_path) {
+            Ok(created) => {
+                sync_dir(dir)?;
+                created
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(LocalStoreError::Io(err)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let lmeta = fs::symlink_metadata(&lock_path)?;
+                Self::open_existing_lock(&lock_path, &lmeta)?
+            }
+            Err(err) => return Err(map_open_error(err)),
         };
-
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        let fmeta = file.metadata()?;
-        if let Some(lmeta) = existing_lmeta {
-            verify_same_regular_file(&lmeta, &fmeta)?;
-        } else if !fmeta.file_type().is_file() {
-            return Err(LocalStoreError::InvalidInput(
-                "lock path must be a regular file",
-            ));
-        }
 
         match file.try_lock() {
             Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => Err(LocalStoreError::LockContended),
             Err(TryLockError::Error(err)) => Err(LocalStoreError::Io(err)),
         }
+    }
+
+    fn open_existing_lock(lock_path: &Path, lmeta: &Metadata) -> Result<File, LocalStoreError> {
+        if !lmeta.file_type().is_file() {
+            return Err(LocalStoreError::InvalidInput(
+                "lock path must be a regular file",
+            ));
+        }
+        let mut open_opts = OpenOptions::new();
+        open_opts.read(true).write(true);
+        let file = apply_safe_open_flags(&mut open_opts)
+            .open(lock_path)
+            .map_err(map_open_error)?;
+        let fmeta = file.metadata()?;
+        verify_same_regular_file(lmeta, &fmeta)?;
+        Ok(file)
     }
 }
 
@@ -621,6 +944,7 @@ impl LocalStagingStore {
                 "floors.journal",
                 "pending.journal",
                 "receipts.journal",
+                "receipts.sealed.index",
                 "commit.wal",
             ],
         )?;
