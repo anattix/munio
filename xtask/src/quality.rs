@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::cli::{resolve_input_path, validate_mutant_shard};
 use crate::evidence::{
     mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
-    verify_llvm_cov_json,
+    verify_kani_log_output, verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
@@ -705,25 +705,47 @@ pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
         kani_cfg.harness_memory_limit_bytes,
     )?;
 
-    for target in &kani_cfg.harnesses {
-        run_step_with_timeout(
-            repo_root,
-            &cargo,
-            &[
-                "kani",
-                "-p",
-                &target.package,
-                "--exact",
-                "--harness",
-                &target.harness,
-                "--solver",
-                &kani_cfg.solver,
-            ],
-            kani_timeout_secs,
-            Some(kani_memory_limit_bytes),
-        )?;
-    }
-    Ok(())
+    let log_dir =
+        create_exclusive_temp_dir("munio-xtask-kani-logs").map_err(|e| format!("blocked: {e}"))?;
+    let verify_result = (|| -> Result<(), String> {
+        for (idx, target) in kani_cfg.harnesses.iter().enumerate() {
+            let log_path = log_dir.join(format!("harness-{idx}.log"));
+            let log_path_str = log_path
+                .to_str()
+                .ok_or_else(|| "non-utf8 kani log path".to_owned())?;
+            run_step_with_timeout(
+                repo_root,
+                &cargo,
+                &[
+                    "kani",
+                    "-p",
+                    &target.package,
+                    "--exact",
+                    "--harness",
+                    &target.harness,
+                    "--solver",
+                    &kani_cfg.solver,
+                    "--output-format",
+                    "regular",
+                    "--log-file",
+                    log_path_str,
+                ],
+                kani_timeout_secs,
+                Some(kani_memory_limit_bytes),
+            )?;
+            let log_text = fs::read_to_string(&log_path).map_err(|e| {
+                format!(
+                    "failed to read kani log `{}` for `{}`: {e}",
+                    log_path.display(),
+                    target.harness
+                )
+            })?;
+            verify_kani_log_output(&target.harness, &log_text)?;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&log_dir);
+    verify_result
 }
 
 /// Execute the requested CI tier (`fast`, `full`, or `release`) against `repo_root`.

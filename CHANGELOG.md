@@ -50,11 +50,17 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `DEFAULT_MAX_RECEIPTS_PER_TENANT`, `LocalStoreError::CapacityExceeded`), cross-handle
   fresh-inode durability recovery preserving raw evidence bytes verbatim, explicit torn-tail
   quarantine repair, store-kind and empty-directory initialization guards with strict Munio
-  orphan temp-file reclamation, once-per-process runtime no-follow/reparse capability checks,
-  Unix `O_NOFOLLOW | O_NONBLOCK` / `(dev, ino)` regular-file identity and directory-`fsync`
-  durability guarantees, Windows `FILE_FLAG_OPEN_REPARSE_POINT` and reparse-point rejection,
-  cross-platform reserved-name confinement, bounded Kani proofs for pure parser, confinement,
-  temp-name, and WAL framing helpers, and zero third-party dependencies.
+  orphan temp-file reclamation (including locked pre-initialization reclamation of orphaned
+  capability-probe and store-kind staging residue), strict canonical generation-archive suffix
+  validation and checked sequence progression, once-per-process runtime no-follow/reparse
+  capability checks, Unix `O_NOFOLLOW | O_NONBLOCK` / `(dev, ino)` regular-file identity and
+  directory-`fsync` durability guarantees, cross-target compile-verified Windows
+  `FILE_FLAG_OPEN_REPARSE_POINT` and reparse-point rejection (native Windows runtime execution
+  remains tracked in `ci/matrix.toml`, and Windows directory-handle `fsync` / Unix `(dev, ino)`
+  identity checks are unavailable in safe stdlib and documented as platform limitations),
+  cross-platform reserved-name confinement, bounded Kani proofs with enforced acceptance-cover
+  reachability for pure parser, confinement, temp-name, and WAL framing helpers, and zero
+  third-party dependencies.
 
 ### Changed
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper

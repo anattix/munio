@@ -305,6 +305,107 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
     })
 }
 
+fn is_kani_cover_property_id(property: &str) -> bool {
+    property
+        .rsplit_once(".cover.")
+        .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn parse_kani_cover_summary_line(trimmed: &str) -> Option<Result<(usize, usize), String>> {
+    let rest = trimmed.strip_prefix("** ")?;
+    let body = rest
+        .strip_suffix(" cover properties satisfied")
+        .or_else(|| rest.strip_suffix(" cover property satisfied"))?;
+    let Some((sat_raw, total_raw)) = body.split_once(" of ") else {
+        return Some(Err(format!("malformed kani cover summary `{trimmed}`")));
+    };
+    let Ok(satisfied) = sat_raw.parse::<usize>() else {
+        return Some(Err(format!("malformed kani cover summary `{trimmed}`")));
+    };
+    let Ok(total) = total_raw.parse::<usize>() else {
+        return Some(Err(format!("malformed kani cover summary `{trimmed}`")));
+    };
+    Some(Ok((satisfied, total)))
+}
+
+/// Verify Kani `--output-format regular --log-file` output for a single harness, rejecting
+/// missing verification success as well as any unsatisfied, unreachable, or mismatched
+/// `kani::cover!` property.
+pub(crate) fn verify_kani_log_output(harness: &str, log_text: &str) -> Result<(), String> {
+    let mut in_summary = false;
+    let mut pending_cover: Option<String> = None;
+    let mut satisfied_covers: usize = 0;
+    let mut summary_cover: Option<(usize, usize)> = None;
+    let mut verification_successful = false;
+
+    for raw_line in log_text.lines() {
+        let trimmed = raw_line.trim();
+        if !in_summary {
+            if trimmed == "SUMMARY:" {
+                if let Some(check) = pending_cover.take() {
+                    return Err(format!(
+                        "kani harness `{harness}` cover check `{check}` missing status before SUMMARY"
+                    ));
+                }
+                in_summary = true;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Check ")
+                && let Some((_, prop)) = rest.split_once(": ")
+            {
+                if let Some(prev) = pending_cover.take() {
+                    return Err(format!(
+                        "kani harness `{harness}` cover check `{prev}` missing status before next check"
+                    ));
+                }
+                if is_kani_cover_property_id(prop) {
+                    pending_cover = Some(prop.to_owned());
+                }
+                continue;
+            }
+            if let Some(status_raw) = trimmed.strip_prefix("- Status:")
+                && let Some(check) = pending_cover.take()
+            {
+                let status = status_raw.trim();
+                if status != "SATISFIED" {
+                    return Err(format!(
+                        "kani harness `{harness}` cover check `{check}` reported `{status}` (expected `SATISFIED`)"
+                    ));
+                }
+                satisfied_covers += 1;
+            }
+            continue;
+        }
+
+        if trimmed == "VERIFICATION:- SUCCESSFUL" {
+            verification_successful = true;
+        } else if let Some(parsed) = parse_kani_cover_summary_line(trimmed) {
+            let (satisfied, total) = parsed?;
+            if satisfied != total {
+                return Err(format!(
+                    "kani harness `{harness}` satisfied only {satisfied} of {total} cover properties"
+                ));
+            }
+            summary_cover = Some((satisfied, total));
+        }
+    }
+
+    if !verification_successful {
+        return Err(format!(
+            "kani harness `{harness}` log did not confirm `VERIFICATION:- SUCCESSFUL`"
+        ));
+    }
+    match summary_cover {
+        Some((_, total)) if total != satisfied_covers => Err(format!(
+            "kani harness `{harness}` cover summary total ({total}) disagreed with satisfied cover checks ({satisfied_covers})"
+        )),
+        None if satisfied_covers > 0 => Err(format!(
+            "kani harness `{harness}` reported {satisfied_covers} cover check(s) without a cover summary line"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Derive the deduplicated ordered list of source files that require zero surviving viable
 /// non-equivalent mutants across every `[coverage.*]` section in `ci/gates.toml`.
 pub(crate) fn mutation_target_paths(gates_toml: &str) -> Result<Vec<String>, String> {
@@ -3679,5 +3780,80 @@ name = \"third\"
                 .map(|r| r.non_reviewer_contributors.is_empty())
                 .unwrap_or(false)
         );
+    }
+
+    #[test]
+    fn verify_kani_log_output_enforces_success_and_cover_satisfiability() {
+        // Harness without cover checks succeeds even when solver prints internal UNSATISFIABLE.
+        let no_cover_ok = "\
+SAT checker: instance is UNSATISFIABLE
+Check 1: foo::bar.assertion.1
+\t - Status: SUCCESS
+Check 2: foo::bar.cover.notdigits
+\t - Status: SUCCESS
+Check 3: foo::bar.cover.
+\t - Status: SUCCESS
+SUMMARY:
+ ** 0 of 3 failed (0 unreachable)
+
+VERIFICATION:- SUCCESSFUL
+";
+        assert!(verify_kani_log_output("foo::bar", no_cover_ok).is_ok());
+
+        // Harness with satisfied cover checks (plural and singular summary lines) succeeds.
+        let two_covers_ok = "\
+Check 1: foo::bar.cover.1
+\t - Status: SATISFIED
+Check 2: foo::bar.cover.2
+\t - Status: SATISFIED
+SUMMARY:
+ ** 0 of 8 failed (1 unreachable)
+
+ ** 2 of 2 cover properties satisfied
+
+VERIFICATION:- SUCCESSFUL
+";
+        assert!(verify_kani_log_output("foo::bar", two_covers_ok).is_ok());
+
+        let one_cover_ok = "\
+Check 1: foo::bar.cover.1
+\t - Status: SATISFIED
+SUMMARY:
+ ** 0 of 5 failed
+
+ ** 1 of 1 cover property satisfied
+
+VERIFICATION:- SUCCESSFUL
+";
+        assert!(verify_kani_log_output("foo::bar", one_cover_ok).is_ok());
+
+        // Unsatisfiable, unreachable, missing-status, malformed, or mismatched logs fail closed.
+        for bad in [
+            // Missing VERIFICATION:- SUCCESSFUL
+            "SUMMARY:\n ** 0 of 1 failed\n",
+            // Unsatisfiable cover check
+            "Check 1: foo::bar.cover.1\n\t - Status: UNSATISFIABLE\nSUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Unreachable cover check
+            "Check 1: foo::bar.cover.1\n\t - Status: UNREACHABLE\nSUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Missing status before next Check
+            "Check 1: foo::bar.cover.1\nCheck 2: foo::bar.assertion.1\n\t - Status: SUCCESS\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+            // Missing status before SUMMARY
+            "Check 1: foo::bar.cover.1\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+            // Summary reports fewer satisfied covers than total
+            "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Malformed cover summary lines (missing ` of `, bad satisfied, bad total)
+            "SUMMARY:\n ** 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            "SUMMARY:\n ** x of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            "SUMMARY:\n ** 1 of y cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Cover summary total disagrees with satisfied cover checks count
+            "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 2 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Cover check reported without cover summary line
+            "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 0 of 5 failed\nVERIFICATION:- SUCCESSFUL\n",
+        ] {
+            assert!(
+                verify_kani_log_output("foo::bar", bad).is_err(),
+                "expected kani log verification to fail closed for:\n{bad}"
+            );
+        }
     }
 }

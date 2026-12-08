@@ -25,10 +25,10 @@ use crate::staging::{
     ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES, append_line_and_sync_bounded,
     atomic_write_and_sync_bounded, atomic_write_raw_unchecked, ensure_dir_durable,
     ensure_store_kind, find_ascii_byte, is_munio_orphan_temp_name, open_regular_file_read,
-    parse_canonical_u64, preflight_append_target, quarantine_corrupt_wal_bytes,
-    quarantine_torn_tail_bytes, read_bounded_from_file, read_regular_file_bounded,
-    read_regular_utf8_bounded, reclaim_orphan_temp_files, split_lf_lines, sync_dir,
-    validate_lf_framing_bytes, verify_nofollow_runtime_capability, write_next_generation_file,
+    parse_canonical_u64, preflight_append_target, prepare_locked_store_root,
+    quarantine_corrupt_wal_bytes, quarantine_torn_tail_bytes, read_bounded_from_file,
+    read_regular_file_bounded, read_regular_utf8_bounded, reclaim_orphan_temp_files,
+    split_lf_lines, sync_dir, validate_lf_framing_bytes, write_next_generation_file,
 };
 
 /// Default maximum number of concurrent distinct pending advance sequences permitted per tenant
@@ -566,7 +566,7 @@ impl LocalFloorStore {
         let root = root.into();
         ensure_dir_durable(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
-        verify_nofollow_runtime_capability(&root)?;
+        prepare_locked_store_root(&root)?;
         ensure_store_kind(
             &root,
             FLOOR_STORE_KIND,
@@ -1468,12 +1468,14 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(26)]
     #[kani::solver(cadical)]
     fn kani_wal_frame_arbitrary_input_strict_grammar() {
-        // Arbitrary short byte slices can only be accepted if they strictly match single-line LF
-        // framing, version `wal-v2|`, and exact pipe/tag arity.
-        let mut raw = [0u8; 18];
+        // Arbitrary byte slices up to 24 bytes cover both the shortest valid `NoneAnchor`
+        // (17 bytes: `wal-v2||||||none\n`) and `SomeAnchor` (22 bytes: `wal-v2||||||anchor|||\n`)
+        // frames plus non-empty field bytes, and can only be accepted if they strictly match
+        // single-line LF framing, version `wal-v2|`, and exact pipe/tag arity.
+        let mut raw = [0u8; 24];
         let mut m = 0;
         while m < raw.len() {
             raw[m] = kani::any();
@@ -1481,6 +1483,9 @@ mod kani_proofs {
         }
         let len: usize = kani::any();
         kani::assume(len <= raw.len());
+        let mut accepted_none_anchor = false;
+        let mut accepted_some_anchor = false;
+        let mut rejected = false;
         if let Ok(parsed) = split_wal_field_ranges(&raw[..len]) {
             assert!(len >= 17);
             assert_eq!(raw[len - 1], b'\n');
@@ -1495,10 +1500,28 @@ mod kani_proofs {
                 n += 1;
             }
             match parsed {
-                WalFieldRanges::NoneAnchor(_) => assert_eq!(pipes, 6),
-                WalFieldRanges::SomeAnchor(_, _) => assert_eq!(pipes, 9),
+                WalFieldRanges::NoneAnchor(_) => {
+                    assert_eq!(pipes, 6);
+                    accepted_none_anchor = true;
+                }
+                WalFieldRanges::SomeAnchor(_, _) => {
+                    assert!(len >= 22);
+                    assert_eq!(pipes, 9);
+                    accepted_some_anchor = true;
+                }
             }
+        } else {
+            rejected = true;
         }
+        kani::cover!(
+            accepted_none_anchor,
+            "arbitrary WAL input reaches NoneAnchor acceptance"
+        );
+        kani::cover!(
+            accepted_some_anchor,
+            "arbitrary WAL input reaches SomeAnchor acceptance"
+        );
+        kani::cover!(rejected, "arbitrary WAL input reaches grammar rejection");
     }
 }
 

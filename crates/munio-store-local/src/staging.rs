@@ -286,6 +286,14 @@ pub(crate) fn verify_nofollow_runtime_capability(dir: &Path) -> Result<(), Local
 #[cfg(windows)]
 pub(crate) use crate::windows_probe::verify_nofollow_runtime_capability;
 
+/// Verify runtime no-follow capability and reclaim any orphaned initialization-probe or
+/// store-kind staging residue inside a locked store root before store-kind validation.
+pub(crate) fn prepare_locked_store_root(dir: &Path) -> Result<(), LocalStoreError> {
+    verify_nofollow_runtime_capability(dir)?;
+    let _ = reclaim_orphan_init_artifacts(dir)?;
+    Ok(())
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn is_windows_reparse_point_attr(attrs: u32) -> bool {
     (attrs & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -414,27 +422,51 @@ pub(crate) fn validate_confined_file_name(name: &str) -> Result<(), LocalStoreEr
     validate_confined_file_name_bytes(name.as_bytes())
 }
 
+fn strip_canonical_pid_seq_suffix(rest: &[u8]) -> Option<&[u8]> {
+    let last_dot = rfind_ascii_byte(rest, b'.')?;
+    let (before_seq, seq_bytes) = (&rest[..last_dot], &rest[last_dot + 1..]);
+    let prev_dot = rfind_ascii_byte(before_seq, b'.')?;
+    let (inner_bytes, pid_bytes) = (&before_seq[..prev_dot], &before_seq[prev_dot + 1..]);
+    if parse_canonical_u64_bytes(seq_bytes, "invalid orphan temp sequence").is_err() {
+        return None;
+    }
+    let Ok(pid) = parse_canonical_u64_bytes(pid_bytes, "invalid orphan temp pid") else {
+        return None;
+    };
+    if u32::try_from(pid).is_err() {
+        return None;
+    }
+    Some(inner_bytes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrphanInitArtifactKind {
+    ProbeTarget,
+    ProbeLink,
+    StoreKindTemp,
+}
+
+pub(crate) fn classify_orphan_init_artifact_bytes(bytes: &[u8]) -> Option<OrphanInitArtifactKind> {
+    let rest = bytes.strip_prefix(b".tmp.")?;
+    let inner = strip_canonical_pid_seq_suffix(rest)?;
+    if inner == b"nofollow-probe-target" {
+        Some(OrphanInitArtifactKind::ProbeTarget)
+    } else if inner == b"nofollow-probe-link" {
+        Some(OrphanInitArtifactKind::ProbeLink)
+    } else if inner == STORE_KIND_FILE.as_bytes() {
+        Some(OrphanInitArtifactKind::StoreKindTemp)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn is_munio_orphan_temp_name_bytes(bytes: &[u8]) -> bool {
     let Some(rest) = bytes.strip_prefix(b".tmp.") else {
         return false;
     };
-    let Some(last_dot) = rfind_ascii_byte(rest, b'.') else {
+    let Some(inner_bytes) = strip_canonical_pid_seq_suffix(rest) else {
         return false;
     };
-    let (before_seq, seq_bytes) = (&rest[..last_dot], &rest[last_dot + 1..]);
-    let Some(prev_dot) = rfind_ascii_byte(before_seq, b'.') else {
-        return false;
-    };
-    let (inner_bytes, pid_bytes) = (&before_seq[..prev_dot], &before_seq[prev_dot + 1..]);
-    if parse_canonical_u64_bytes(seq_bytes, "invalid orphan temp sequence").is_err() {
-        return false;
-    }
-    let Ok(pid) = parse_canonical_u64_bytes(pid_bytes, "invalid orphan temp pid") else {
-        return false;
-    };
-    if u32::try_from(pid).is_err() {
-        return false;
-    }
     inner_bytes == STORE_KIND_FILE.as_bytes()
         || validate_confined_file_name_bytes(inner_bytes).is_ok()
 }
@@ -885,6 +917,48 @@ pub(crate) fn append_line_and_sync(path: &Path, line: &str) -> Result<(), LocalS
     append_line_and_sync_bounded(path, line, MAX_STAGED_FILE_BYTES)
 }
 
+/// Reclaim orphaned capability-probe and store-kind initialization artifacts in `dir` while
+/// holding an [`ExclusiveDirLock`] before [`ensure_store_kind`] checks directory emptiness.
+///
+/// Only exact Munio initialization residue is unlinked:
+/// - `.tmp.nofollow-probe-target.<u32 pid>.<u64 seq>` when it is a plain regular file;
+/// - `.tmp.nofollow-probe-link.<u32 pid>.<u64 seq>` when `symlink_metadata` confirms it is a
+///   symbolic link (unlinked directly without following the target);
+/// - `.tmp..munio-store-kind.<u32 pid>.<u64 seq>` when it is a plain regular file.
+///
+/// Unrelated files, unrelated symlinks, mismatched file types, and directories are never modified.
+pub(crate) fn reclaim_orphan_init_artifacts(dir: &Path) -> Result<usize, LocalStoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(LocalStoreError::Io(err)),
+    };
+    let mut reclaimed = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(kind) = classify_orphan_init_artifact_bytes(name.as_encoded_bytes()) else {
+            continue;
+        };
+        let path = entry.path();
+        let lmeta = fs::symlink_metadata(&path)?;
+        let should_remove = match kind {
+            OrphanInitArtifactKind::ProbeTarget | OrphanInitArtifactKind::StoreKindTemp => {
+                check_plain_regular_file(&lmeta).is_ok()
+            }
+            OrphanInitArtifactKind::ProbeLink => lmeta.file_type().is_symlink(),
+        };
+        if should_remove {
+            fs::remove_file(&path)?;
+            reclaimed = reclaimed.saturating_add(1);
+        }
+    }
+    if reclaimed > 0 {
+        sync_dir(dir)?;
+    }
+    Ok(reclaimed)
+}
+
 /// Reclaim orphaned Munio staging temporary files in `dir` while holding an [`ExclusiveDirLock`].
 ///
 /// Only regular files whose name strictly parses as `.tmp.<confined-name>.<u32 pid>.<u64 seq>`
@@ -1033,6 +1107,41 @@ pub(crate) fn write_unique_tagged_file_with_seq(
     Ok(out_path)
 }
 
+/// Parse a canonical generation archive suffix (`format!("{num:08}")` for `num >= 1`).
+///
+/// Rejects empty strings, signs (`+7`), non-ASCII digits, zero (`00000000`), overflow, and
+/// non-canonical padding (`1`, `000000001`, `0100000000`).
+pub(crate) fn parse_generation_suffix(suffix: &str) -> Result<u64, LocalStoreError> {
+    if !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(LocalStoreError::CorruptedRecord(
+            "malformed generation archive suffix",
+        ));
+    }
+    let num = suffix.parse::<u64>().map_err(|_| {
+        LocalStoreError::CorruptedRecord("malformed or overflowing generation archive suffix")
+    })?;
+    if num == 0 || suffix != format!("{num:08}") {
+        return Err(LocalStoreError::CorruptedRecord(
+            "non-canonical generation archive suffix",
+        ));
+    }
+    Ok(num)
+}
+
+/// Extract the UTF-8 suffix following `prefix` from an encoded directory entry name, returning
+/// `None` for unrelated names and `Some(Err(CorruptedRecord))` when a matching generation prefix
+/// has a non-UTF-8 suffix.
+pub(crate) fn generation_suffix_from_encoded_name<'a>(
+    encoded: &'a [u8],
+    prefix: &[u8],
+) -> Option<Result<&'a str, LocalStoreError>> {
+    let suffix_bytes = encoded.strip_prefix(prefix)?;
+    Some(
+        std::str::from_utf8(suffix_bytes)
+            .map_err(|_| LocalStoreError::CorruptedRecord("non-utf8 generation archive file name")),
+    )
+}
+
 /// Write a durable sequential generation archive `<base_name>.gen.<08u>` via `create_new`,
 /// `sync_file`, and `sync_dir`, never overwriting an existing generation file.
 pub(crate) fn write_next_generation_file(
@@ -1052,16 +1161,18 @@ pub(crate) fn write_next_generation_file(
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if let Some(suffix) = name_str.strip_prefix(&prefix)
-            && let Ok(num) = suffix.parse::<u64>()
+        if let Some(suffix_res) =
+            generation_suffix_from_encoded_name(name.as_encoded_bytes(), prefix.as_bytes())
         {
+            let num = parse_generation_suffix(suffix_res?)?;
             max_gen = max_gen.max(num);
         }
     }
-    let next_gen = max_gen.saturating_add(1);
+    let next_gen = max_gen
+        .checked_add(1)
+        .ok_or(LocalStoreError::CapacityExceeded(
+            "generation archive sequence number exhausted",
+        ))?;
     let gen_name = format!("{prefix}{next_gen:08}");
     let out_path = dir.join(&gen_name);
     let out_file = OpenOptions::new()
@@ -1238,7 +1349,7 @@ impl LocalStagingStore {
         let root = root.into();
         ensure_dir_durable(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
-        verify_nofollow_runtime_capability(&root)?;
+        prepare_locked_store_root(&root)?;
         ensure_store_kind(
             &root,
             STAGING_STORE_KIND,
@@ -1379,6 +1490,8 @@ mod kani_proofs {
         kani::assume(len <= raw.len());
         let slice = &raw[..len];
         let res = validate_confined_file_name_bytes(slice);
+        kani::cover!(res.is_ok(), "confined file name reaches acceptance");
+        kani::cover!(res.is_err(), "confined file name reaches rejection");
         if res.is_ok() {
             assert!(len > 0);
             assert!(slice[0] != b'.');
@@ -1406,7 +1519,10 @@ mod kani_proofs {
         let len: usize = kani::any();
         kani::assume(len <= raw.len());
         let slice = &raw[..len];
-        if is_munio_orphan_temp_name_bytes(slice) {
+        let accepted = is_munio_orphan_temp_name_bytes(slice);
+        kani::cover!(accepted, "orphan temp name reaches acceptance");
+        kani::cover!(!accepted, "orphan temp name reaches rejection");
+        if accepted {
             assert!(len >= 10);
             assert_eq!(&slice[..5], b".tmp.");
             let rest = &slice[5..];

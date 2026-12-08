@@ -14,15 +14,24 @@
 //! [`DurableReceiptJournal::repair_torn_journal_tail_with_bounds`].
 //!
 //! Appending beyond the active byte bound or per-tenant receipt quota fails closed with
-//! [`LocalStoreError::CapacityExceeded`]. Callers reclaim active journal capacity via
+//! [`LocalStoreError::CapacityExceeded`]. Callers reclaim active journal byte capacity via
 //! [`DurableReceiptJournal::rotate_journal`], which verifies that the combined sealed index fits
 //! within `max_sealed_bytes` (failing closed with [`LocalStoreError::CapacityExceeded`] before
 //! creating any generation archive if the sealed index bound would be exceeded), archives the
 //! active journal into an immutable sequential generation (`receipts.journal.gen.*`), persists all
 //! prior receipts in `receipts.sealed.index`, and resets `receipts.journal` atomically so
-//! historical receipts remain deduplicated and conflict-checked across rotations. Once
-//! `receipts.sealed.index` reaches its configured capacity bound, callers must configure a higher
-//! bound or transition to a backend store with external index retention.
+//! historical receipts remain deduplicated and conflict-checked across rotations.
+//!
+//! Because sealed receipts are retained for non-expiring replay deduplication and conflict
+//! detection, [`DurableReceiptJournal::rotate_journal`] intentionally does **not** discard sealed
+//! receipts or reset a tenant's `max_receipts_per_tenant` count. When a tenant reaches its
+//! retained-receipt quota (or `receipts.sealed.index` reaches `max_sealed_bytes`), existing
+//! receipts remain readable, idempotently replayable (`Ok(false)`), and conflict-checked
+//! (`Err(LocalStoreError::ConflictingReceipt)`). To admit further unique receipts without expiring
+//! replay protection, operators either reopen the local store with explicitly raised limits via
+//! [`DurableReceiptJournal::open_with_limits`] or export retained receipts via
+//! [`DurableReceiptStore::list_receipts`] and migrate to a server-backed
+//! [`DurableReceiptStore`] with external index retention.
 
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
@@ -38,9 +47,9 @@ use crate::LocalStoreError;
 use crate::staging::{
     ExclusiveDirLock, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND, append_line_and_sync_bounded,
     atomic_write_raw_unchecked, ensure_dir_durable, ensure_store_kind, open_regular_file_read,
-    parse_canonical_u64, preflight_append_target, quarantine_torn_tail_bytes_bounded,
-    read_bounded_from_file, read_regular_file_bounded, reclaim_orphan_temp_files, split_lf_lines,
-    verify_nofollow_runtime_capability, write_next_generation_file,
+    parse_canonical_u64, preflight_append_target, prepare_locked_store_root,
+    quarantine_torn_tail_bytes_bounded, read_bounded_from_file, read_regular_file_bounded,
+    reclaim_orphan_temp_files, split_lf_lines, write_next_generation_file,
 };
 
 /// Default maximum permitted byte length of the cumulative sealed deduplication index
@@ -50,8 +59,23 @@ pub const DEFAULT_MAX_SEALED_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 /// Default maximum number of retained unique receipts permitted per tenant across sealed and
 /// active generations.
 ///
-/// Bounds single-tenant accumulation in a shared local journal so one tenant cannot exhaust active
-/// or sealed capacity for other tenants.
+/// This is a per-tenant retained-receipt count quota rather than a reserved byte partition; shared
+/// aggregate index size is bounded separately by `max_sealed_bytes` and `max_active_bytes`.
+///
+/// # Progression Lifecycle at Quota
+///
+/// [`DurableReceiptJournal::rotate_journal`] reclaims active-journal byte capacity while retaining
+/// all sealed receipts for non-expiring replay deduplication and conflict detection, so rotation
+/// does not reset a tenant's retained-receipt count. Once a tenant reaches
+/// `max_receipts_per_tenant`:
+/// - Existing receipts for that tenant continue to succeed on idempotent replay (`Ok(false)`) and
+///   fail closed on conflicting payloads (`Err(LocalStoreError::ConflictingReceipt)`).
+/// - New unique receipts for that tenant fail closed with [`LocalStoreError::CapacityExceeded`].
+/// - To admit additional unique receipts without expiring replay protection, reopen the store with
+///   a higher `max_receipts_per_tenant` (and `max_sealed_bytes` if required) via
+///   [`DurableReceiptJournal::open_with_limits`], or export retained receipts via
+///   [`DurableReceiptStore::list_receipts`] and migrate the tenant to a server-backed
+///   [`DurableReceiptStore`] with external index retention.
 pub const DEFAULT_MAX_RECEIPTS_PER_TENANT: usize = 4_096;
 
 const RECEIPT_RECORD_VERSION: &str = "rcpt-v1";
@@ -213,6 +237,7 @@ fn decode_receipt(line: &str) -> Result<ReceiptRecord, LocalStoreError> {
 struct JournalState {
     sealed_entries: Vec<ReceiptRecord>,
     sealed_index: BTreeMap<(TenantId, String), usize>,
+    sealed_tenant_counts: BTreeMap<TenantId, usize>,
     sealed_synced_len: u64,
     #[cfg(unix)]
     sealed_synced_stamp: Option<FileStamp>,
@@ -222,6 +247,7 @@ struct JournalState {
 
     active_entries: Vec<ReceiptRecord>,
     active_index: BTreeMap<(TenantId, String), usize>,
+    active_tenant_counts: BTreeMap<TenantId, usize>,
     active_synced_offset: u64,
     active_prefix_hash: PrefixHash,
     #[cfg(unix)]
@@ -297,6 +323,7 @@ impl JournalState {
     fn clear_active(&mut self) {
         self.active_entries.clear();
         self.active_index.clear();
+        self.active_tenant_counts.clear();
         self.active_synced_offset = 0;
         self.active_prefix_hash = PrefixHash::default();
         self.active_durable_len = None;
@@ -310,6 +337,7 @@ impl JournalState {
     fn clear_sealed(&mut self) {
         self.sealed_entries.clear();
         self.sealed_index.clear();
+        self.sealed_tenant_counts.clear();
         self.sealed_synced_len = 0;
         self.sealed_durable_len = None;
         #[cfg(unix)]
@@ -317,6 +345,34 @@ impl JournalState {
             self.sealed_synced_stamp = None;
             self.sealed_durable_file_id = None;
         }
+    }
+
+    fn tenant_receipt_count(&self, tenant_id: &TenantId) -> usize {
+        self.sealed_tenant_counts
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0)
+            + self
+                .active_tenant_counts
+                .get(tenant_id)
+                .copied()
+                .unwrap_or(0)
+    }
+
+    fn has_sealed_for(&self, tenant_id: &TenantId) -> bool {
+        self.sealed_tenant_counts
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn has_active_for(&self, tenant_id: &TenantId) -> bool {
+        self.active_tenant_counts
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     fn invalidate_sealed_durability(&mut self) {
@@ -398,6 +454,10 @@ impl JournalState {
             &(&self.active_entries, &self.active_index),
         )?;
         for record in staged {
+            *self
+                .active_tenant_counts
+                .entry(record.tenant_id.clone())
+                .or_insert(0) += 1;
             let key = (record.tenant_id.clone(), record.receipt_id.clone());
             let idx = self.active_entries.len();
             self.active_index.insert(key, idx);
@@ -448,7 +508,11 @@ impl JournalState {
         )?;
         let mut rebuilt_entries = Vec::with_capacity(records.len());
         let mut rebuilt_index = BTreeMap::new();
+        let mut rebuilt_tenant_counts: BTreeMap<TenantId, usize> = BTreeMap::new();
         for record in records {
+            *rebuilt_tenant_counts
+                .entry(record.tenant_id.clone())
+                .or_insert(0) += 1;
             let key = (record.tenant_id.clone(), record.receipt_id.clone());
             let idx = rebuilt_entries.len();
             rebuilt_index.insert(key, idx);
@@ -456,6 +520,7 @@ impl JournalState {
         }
         self.sealed_entries = rebuilt_entries;
         self.sealed_index = rebuilt_index;
+        self.sealed_tenant_counts = rebuilt_tenant_counts;
         self.sealed_synced_len = file_len;
         self.invalidate_sealed_durability();
         #[cfg(unix)]
@@ -596,7 +661,11 @@ impl JournalState {
         )?;
         let mut rebuilt_entries = Vec::with_capacity(records.len());
         let mut rebuilt_index = BTreeMap::new();
+        let mut rebuilt_tenant_counts: BTreeMap<TenantId, usize> = BTreeMap::new();
         for record in records {
+            *rebuilt_tenant_counts
+                .entry(record.tenant_id.clone())
+                .or_insert(0) += 1;
             let key = (record.tenant_id.clone(), record.receipt_id.clone());
             let idx = rebuilt_entries.len();
             rebuilt_index.insert(key, idx);
@@ -604,6 +673,7 @@ impl JournalState {
         }
         self.active_entries = rebuilt_entries;
         self.active_index = rebuilt_index;
+        self.active_tenant_counts = rebuilt_tenant_counts;
         self.active_synced_offset = file_len;
         self.active_prefix_hash = prefix_hash;
         self.invalidate_active_durability();
@@ -681,7 +751,7 @@ impl DurableReceiptJournal {
         let root = root.into();
         ensure_dir_durable(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
-        verify_nofollow_runtime_capability(&root)?;
+        prepare_locked_store_root(&root)?;
         ensure_store_kind(
             &root,
             RECEIPT_STORE_KIND,
@@ -844,7 +914,11 @@ impl DurableReceiptJournal {
     /// overflow), archives the non-empty `receipts.journal` bytes into a newly created immutable
     /// `receipts.journal.gen.<08u>` file, atomically updates the durable `receipts.sealed.index`
     /// with all prior receipts, and atomically resets `receipts.journal` to empty so new appends
-    /// reclaim active capacity without ever re-admitting rotated receipts.
+    /// reclaim active-journal byte capacity without ever re-admitting rotated receipts.
+    ///
+    /// Because sealed receipts are preserved for non-expiring replay deduplication and conflict
+    /// detection, rotating does **not** reset a tenant's `max_receipts_per_tenant` quota; see
+    /// [`DEFAULT_MAX_RECEIPTS_PER_TENANT`] for the supported quota-progression lifecycle.
     ///
     /// # Errors
     ///
@@ -900,12 +974,17 @@ impl DurableReceiptJournal {
         let active_meta = fs::symlink_metadata(&active_path)?;
 
         let mut new_sealed_index = BTreeMap::new();
+        let mut new_sealed_tenant_counts: BTreeMap<TenantId, usize> = BTreeMap::new();
         for (idx, record) in combined_sealed.iter().enumerate() {
+            *new_sealed_tenant_counts
+                .entry(record.tenant_id.clone())
+                .or_insert(0) += 1;
             new_sealed_index.insert((record.tenant_id.clone(), record.receipt_id.clone()), idx);
         }
         let total_sealed_records = combined_sealed.len();
         state.sealed_entries = combined_sealed;
         state.sealed_index = new_sealed_index;
+        state.sealed_tenant_counts = new_sealed_tenant_counts;
         state.sealed_synced_len = sealed_meta.len();
         state.mark_sealed_durable(&sealed_meta);
         #[cfg(unix)]
@@ -1074,13 +1153,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
             return Ok(false);
         }
 
-        let tenant_receipt_count = state
-            .sealed_entries
-            .iter()
-            .chain(state.active_entries.iter())
-            .filter(|entry| entry.tenant_id == receipt.tenant_id)
-            .count();
-        if tenant_receipt_count >= self.max_receipts_per_tenant {
+        if state.tenant_receipt_count(&receipt.tenant_id) >= self.max_receipts_per_tenant {
             return Err(LocalStoreError::CapacityExceeded(
                 "tenant exceeded maximum retained receipts",
             ));
@@ -1113,6 +1186,10 @@ impl DurableReceiptStore for DurableReceiptJournal {
             state.active_synced_stamp = Some(FileStamp::from_meta(&meta));
         }
         let idx = state.active_entries.len();
+        *state
+            .active_tenant_counts
+            .entry(receipt.tenant_id.clone())
+            .or_insert(0) += 1;
         state.active_index.insert(key, idx);
         state.active_entries.push(receipt);
         Ok(true)
@@ -1138,14 +1215,8 @@ impl DurableReceiptStore for DurableReceiptJournal {
         let _lock = ExclusiveDirLock::acquire(&self.root)?;
         let mut state = self.lock_state();
         state.sync_from_root(&self.root, self.max_bytes, self.max_sealed_bytes)?;
-        let has_sealed = state
-            .sealed_entries
-            .iter()
-            .any(|entry| entry.tenant_id == *tenant_id);
-        let has_active = state
-            .active_entries
-            .iter()
-            .any(|entry| entry.tenant_id == *tenant_id);
+        let has_sealed = state.has_sealed_for(tenant_id);
+        let has_active = state.has_active_for(tenant_id);
         if has_sealed {
             self.ensure_sealed_durable_locked(&mut state)?;
         }
@@ -2483,7 +2554,7 @@ mod tests {
         let target_dir = dir.join("target-dir");
         fs::create_dir_all(&target_dir)?;
         let junction = dir.join("junction-entry");
-        let created = Command::new("cmd")
+        let status = Command::new("cmd")
             .args([
                 "/C",
                 "mklink",
@@ -2491,14 +2562,16 @@ mod tests {
                 &junction.to_string_lossy(),
                 &target_dir.to_string_lossy(),
             ])
-            .status()
-            .is_ok_and(|s| s.success());
-        if created {
-            assert!(matches!(
-                crate::staging::open_regular_file_read(&junction),
-                Err(LocalStoreError::InvalidInput(_))
-            ));
-        }
+            .status()?;
+        assert!(
+            status.success(),
+            "mklink /J must succeed for unprivileged Windows directory junction creation"
+        );
+        assert!(matches!(
+            crate::staging::open_regular_file_read(&junction),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        let _ = fs::remove_dir(&junction);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -3471,6 +3544,475 @@ mod tests {
 
         let _ = fs::remove_dir_all(&probe_dir);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_quota_progression_via_rotate_reopen_with_raised_limits_and_export()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("quota-progression");
+        let tenant_a = tenant("a1")?;
+        let tenant_b = tenant("b1")?;
+
+        let mut journal = DurableReceiptJournal::open_with_limits(
+            &dir,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_SEALED_INDEX_BYTES,
+            3,
+        )?;
+        let r_a1 = sample_receipt_for(&tenant_a, "rcpt-a1", 1, 0x11);
+        let r_a2 = sample_receipt_for(&tenant_a, "rcpt-a2", 2, 0x12);
+        let r_a3 = sample_receipt_for(&tenant_a, "rcpt-a3", 3, 0x13);
+        let r_a4 = sample_receipt_for(&tenant_a, "rcpt-a4", 4, 0x14);
+        let r_a5 = sample_receipt_for(&tenant_a, "rcpt-a5", 5, 0x15);
+        let r_b1 = sample_receipt_for(&tenant_b, "rcpt-b1", 1, 0x21);
+
+        assert!(journal.append_idempotent(r_a1.clone())?);
+        assert!(journal.append_idempotent(r_a2.clone())?);
+        assert!(journal.append_idempotent(r_a3.clone())?);
+
+        // At quota: new unique receipts fail closed, while idempotent replays, conflict checks,
+        // and independent tenants continue operating normally.
+        assert!(matches!(
+            journal.append_idempotent(r_a4.clone()),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        assert!(!journal.append_idempotent(r_a1.clone())?);
+        let conflict_a1 = sample_receipt_for(&tenant_a, "rcpt-a1", 1, 0xff);
+        assert!(matches!(
+            journal.append_idempotent(conflict_a1.clone()),
+            Err(LocalStoreError::ConflictingReceipt)
+        ));
+        assert!(journal.append_idempotent(r_b1.clone())?);
+
+        // Rotating reclaims active bytes without discarding sealed replay protection or resetting
+        // the per-tenant retained receipt count.
+        let rot = journal.rotate_journal()?;
+        assert_eq!(
+            rot.archived_generation.as_deref(),
+            Some("receipts.journal.gen.00000001")
+        );
+        assert_eq!(rot.rotated_records, 4);
+        assert_eq!(rot.total_sealed_records, 4);
+        assert!(matches!(
+            journal.append_idempotent(r_a4.clone()),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        assert!(!journal.append_idempotent(r_a2.clone())?);
+        assert!(matches!(
+            journal.append_idempotent(conflict_a1.clone()),
+            Err(LocalStoreError::ConflictingReceipt)
+        ));
+
+        // Export path for backend migration preserves every retained receipt verbatim.
+        let exported = journal.list_receipts(&tenant_a)?;
+        assert_eq!(exported, vec![r_a1.clone(), r_a2.clone(), r_a3.clone()]);
+
+        // Reopening with an explicitly raised `max_receipts_per_tenant` admits additional unique
+        // receipts while keeping all prior sealed receipts deduplicated and conflict-checked.
+        drop(journal);
+        let mut raised = DurableReceiptJournal::open_with_limits(
+            &dir,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_SEALED_INDEX_BYTES,
+            5,
+        )?;
+        assert!(!raised.append_idempotent(r_a1.clone())?);
+        assert!(matches!(
+            raised.append_idempotent(conflict_a1),
+            Err(LocalStoreError::ConflictingReceipt)
+        ));
+        assert!(raised.append_idempotent(r_a4.clone())?);
+        assert!(raised.append_idempotent(r_a5.clone())?);
+        let r_a6 = sample_receipt_for(&tenant_a, "rcpt-a6", 6, 0x16);
+        assert!(matches!(
+            raised.append_idempotent(r_a6.clone()),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        assert_eq!(
+            raised.list_receipts(&tenant_a)?,
+            vec![r_a1.clone(), r_a2, r_a3, r_a4, r_a5]
+        );
+        assert_eq!(raised.list_receipts(&tenant_b)?, vec![r_b1]);
+
+        // Reopening with a lower limit than already retained never drops historical receipts:
+        // reads and replays still work while new unique appends fail closed.
+        drop(raised);
+        let mut tightened = DurableReceiptJournal::open_with_limits(
+            &dir,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_SEALED_INDEX_BYTES,
+            2,
+        )?;
+        assert_eq!(tightened.list_receipts(&tenant_a)?.len(), 5);
+        assert!(!tightened.append_idempotent(r_a1)?);
+        assert!(matches!(
+            tightened.append_idempotent(r_a6),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_tenant_counts_match_full_scan_across_appends_syncs_reloads_and_rotations()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("cached-tenant-counts");
+        let tenant_a = tenant("c1")?;
+        let tenant_b = tenant("c2")?;
+        let tenant_c = tenant("c3")?;
+
+        let assert_counts_match_scan = |journal: &DurableReceiptJournal| {
+            let state = journal.lock_state();
+            let mut expected_sealed: BTreeMap<TenantId, usize> = BTreeMap::new();
+            for entry in &state.sealed_entries {
+                *expected_sealed.entry(entry.tenant_id.clone()).or_insert(0) += 1;
+            }
+            let mut expected_active: BTreeMap<TenantId, usize> = BTreeMap::new();
+            for entry in &state.active_entries {
+                *expected_active.entry(entry.tenant_id.clone()).or_insert(0) += 1;
+            }
+            assert_eq!(state.sealed_tenant_counts, expected_sealed);
+            assert_eq!(state.active_tenant_counts, expected_active);
+            for t in [&tenant_a, &tenant_b, &tenant_c] {
+                let scan_total = expected_sealed.get(t).copied().unwrap_or(0)
+                    + expected_active.get(t).copied().unwrap_or(0);
+                assert_eq!(state.tenant_receipt_count(t), scan_total);
+                assert_eq!(
+                    state.has_sealed_for(t),
+                    expected_sealed.get(t).copied().unwrap_or(0) > 0
+                );
+                assert_eq!(
+                    state.has_active_for(t),
+                    expected_active.get(t).copied().unwrap_or(0) > 0
+                );
+            }
+        };
+
+        let mut writer = DurableReceiptJournal::open_with_limits(
+            &dir,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_SEALED_INDEX_BYTES,
+            3,
+        )?;
+        let mut peer = DurableReceiptJournal::open_with_limits(
+            &dir,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_SEALED_INDEX_BYTES,
+            3,
+        )?;
+
+        // 1. Direct appends + duplicate replay (must not double-count).
+        let a1 = sample_receipt_for(&tenant_a, "cnt-a1", 1, 0x31);
+        let a2 = sample_receipt_for(&tenant_a, "cnt-a2", 2, 0x32);
+        let a3 = sample_receipt_for(&tenant_a, "cnt-a3", 3, 0x33);
+        let a4 = sample_receipt_for(&tenant_a, "cnt-a4", 4, 0x34);
+        let b1 = sample_receipt_for(&tenant_b, "cnt-b1", 1, 0x41);
+        assert!(writer.append_idempotent(a1.clone())?);
+        assert!(!writer.append_idempotent(a1.clone())?);
+        assert_counts_match_scan(&writer);
+
+        // 2. Peer observes initial active entry (full reload), then an in-place active append on
+        //    the same inode (incremental tail sync through `ingest_active_lines`).
+        assert!(peer.contains(&tenant_a, "cnt-a1")?);
+        assert_counts_match_scan(&peer);
+        let mut raw_append = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(RECEIPTS_JOURNAL_FILE))?;
+        raw_append.write_all(encode_receipt(&a2).as_bytes())?;
+        raw_append.sync_data()?;
+        drop(raw_append);
+        assert!(peer.contains(&tenant_a, "cnt-a2")?);
+        #[cfg(unix)]
+        assert_eq!(peer.lock_state().active_incremental_syncs, 1);
+        assert_counts_match_scan(&peer);
+
+        // 3. Rotate moves 2 tenant_a entries to sealed and clears active counts.
+        let _ = writer.rotate_journal()?;
+        assert_counts_match_scan(&writer);
+        assert_eq!(writer.list_receipts(&tenant_a)?.len(), 2);
+        assert_eq!(writer.list_receipts(&tenant_c)?.len(), 0);
+
+        // 4. Add 1 active entry for tenant_a (2 sealed + 1 active == 3) and 1 active for tenant_b
+        //    (0 sealed + 1 active == 1) -> hits quota exactly on mixed sealed+active total.
+        assert!(writer.append_idempotent(a3.clone())?);
+        assert!(writer.append_idempotent(b1.clone())?);
+        assert_counts_match_scan(&writer);
+        assert!(matches!(
+            writer.append_idempotent(a4.clone()),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        // 5. Peer reloads updated sealed index + active journal and enforces the exact same quota.
+        assert_eq!(peer.list_receipts(&tenant_a)?.len(), 3);
+        assert_eq!(peer.list_receipts(&tenant_b)?.len(), 1);
+        assert_counts_match_scan(&peer);
+        assert!(matches!(
+            peer.append_idempotent(a4),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        // 6. Removing sealed and active files clears both count maps cleanly on sync.
+        fs::remove_file(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
+        fs::remove_file(dir.join(RECEIPTS_JOURNAL_FILE))?;
+        assert!(!peer.contains(&tenant_a, "cnt-a1")?);
+        assert_counts_match_scan(&peer);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn generation_suffix_strict_validation_and_exhaustion() -> Result<(), LocalStoreError> {
+        // Canonical generation suffix parser accepts `format!("{n:08}")` for `n >= 1` and rejects
+        // signs, zero, non-digits, overflow, and non-canonical padding.
+        assert_eq!(crate::staging::parse_generation_suffix("00000001")?, 1);
+        assert_eq!(
+            crate::staging::parse_generation_suffix("99999999")?,
+            99_999_999
+        );
+        assert_eq!(
+            crate::staging::parse_generation_suffix("100000000")?,
+            100_000_000
+        );
+        assert_eq!(
+            crate::staging::parse_generation_suffix("18446744073709551615")?,
+            u64::MAX
+        );
+        for bad in [
+            "",
+            "+7",
+            "+00000001",
+            "-1",
+            "1",
+            "00000000",
+            "000000001",
+            "0100000000",
+            "0000000a",
+            "999999999999999999999",
+        ] {
+            assert!(
+                matches!(
+                    crate::staging::parse_generation_suffix(bad),
+                    Err(LocalStoreError::CorruptedRecord(_))
+                ),
+                "expected malformed generation suffix `{bad}` to fail closed"
+            );
+        }
+
+        // Encoded filename prefix extractor rejects non-UTF-8 generation suffixes while ignoring
+        // unrelated directory entries.
+        let prefix = b"receipts.journal.gen.";
+        assert!(
+            crate::staging::generation_suffix_from_encoded_name(b"other.file", prefix).is_none()
+        );
+        assert!(matches!(
+            crate::staging::generation_suffix_from_encoded_name(
+                b"receipts.journal.gen.00000001",
+                prefix
+            ),
+            Some(Ok("00000001"))
+        ));
+        assert!(matches!(
+            crate::staging::generation_suffix_from_encoded_name(
+                b"receipts.journal.gen.\xff",
+                prefix
+            ),
+            Some(Err(LocalStoreError::CorruptedRecord(_)))
+        ));
+
+        // End-to-end `write_next_generation_file`: malformed names fail closed without writing.
+        for bad_name in [
+            "test.journal.gen.+7",
+            "test.journal.gen.1",
+            "test.journal.gen.00000000",
+        ] {
+            let bad_dir = temp_dir("gen-malformed");
+            fs::create_dir_all(&bad_dir)?;
+            fs::write(bad_dir.join(bad_name), b"corrupt")?;
+            assert!(matches!(
+                crate::staging::write_next_generation_file(&bad_dir, "test.journal", b"ok\n", 1024),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+            assert!(!bad_dir.join("test.journal.gen.00000001").exists());
+            let _ = fs::remove_dir_all(&bad_dir);
+        }
+
+        // Valid 8-digit rollover into 9-digit canonical generation number (`99999999 -> 100000000`).
+        let rollover_dir = temp_dir("gen-rollover");
+        fs::create_dir_all(&rollover_dir)?;
+        fs::write(rollover_dir.join("test.journal.gen.99999999"), b"prev\n")?;
+        let next = crate::staging::write_next_generation_file(
+            &rollover_dir,
+            "test.journal",
+            b"next\n",
+            1024,
+        )?;
+        assert_eq!(next, "test.journal.gen.100000000");
+        assert_eq!(fs::read(rollover_dir.join(&next))?, b"next\n");
+        let _ = fs::remove_dir_all(&rollover_dir);
+
+        // Sequence exhaustion at `u64::MAX` returns `CapacityExceeded` rather than saturating.
+        let max_dir = temp_dir("gen-exhausted");
+        fs::create_dir_all(&max_dir)?;
+        fs::write(
+            max_dir.join(format!("test.journal.gen.{}", u64::MAX)),
+            b"max\n",
+        )?;
+        assert!(matches!(
+            crate::staging::write_next_generation_file(
+                &max_dir,
+                "test.journal",
+                b"overflow\n",
+                1024
+            ),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        let _ = fs::remove_dir_all(&max_dir);
+
+        Ok(())
+    }
+
+    #[test]
+    fn orphan_probe_and_init_residue_reclaimed_before_first_open_across_all_stores()
+    -> Result<(), LocalStoreError> {
+        use crate::staging::{
+            OrphanInitArtifactKind, classify_orphan_init_artifact_bytes,
+            reclaim_orphan_init_artifacts,
+        };
+
+        assert_eq!(
+            classify_orphan_init_artifact_bytes(b".tmp.nofollow-probe-target.42.0"),
+            Some(OrphanInitArtifactKind::ProbeTarget)
+        );
+        assert_eq!(
+            classify_orphan_init_artifact_bytes(b".tmp.nofollow-probe-link.42.1"),
+            Some(OrphanInitArtifactKind::ProbeLink)
+        );
+        assert_eq!(
+            classify_orphan_init_artifact_bytes(b".tmp..munio-store-kind.42.2"),
+            Some(OrphanInitArtifactKind::StoreKindTemp)
+        );
+        for non_init in [
+            b"nofollow-probe-target.42.0".as_slice(),
+            b".tmp.nofollow-probe-target.01.0".as_slice(),
+            b".tmp.nofollow-probe-link.4294967296.0".as_slice(),
+            b".tmp.nofollow-probe-other.42.0".as_slice(),
+            b".tmp.other.42.0".as_slice(),
+        ] {
+            assert_eq!(classify_orphan_init_artifact_bytes(non_init), None);
+        }
+
+        // Missing directory returns 0; non-directory returns `Io`.
+        let missing = temp_dir("orphan-init-missing");
+        assert_eq!(reclaim_orphan_init_artifacts(&missing)?, 0);
+        let file_not_dir = temp_dir("orphan-init-file");
+        fs::write(&file_not_dir, b"not a dir")?;
+        assert!(matches!(
+            reclaim_orphan_init_artifacts(&file_not_dir),
+            Err(LocalStoreError::Io(_))
+        ));
+        let _ = fs::remove_file(&file_not_dir);
+
+        // Clean empty directory does not trigger an extra `sync_dir`.
+        let empty_dir = temp_dir("orphan-init-empty");
+        fs::create_dir_all(&empty_dir)?;
+        let _guard = fault_injection::arm();
+        fault_injection::reset_counts();
+        assert_eq!(reclaim_orphan_init_artifacts(&empty_dir)?, 0);
+        assert_eq!(fault_injection::dir_sync_successes(), 0);
+
+        // Seeding exact probe/init residue reclaims only matching types and syncs the directory.
+        let target_path = empty_dir.join(".tmp.nofollow-probe-target.9999.0");
+        let link_path = empty_dir.join(".tmp.nofollow-probe-link.9999.0");
+        let kind_tmp_path = empty_dir.join(".tmp..munio-store-kind.9999.1");
+        let unrelated_file = empty_dir.join("user-file.txt");
+        let wrong_type_link = empty_dir.join(".tmp.nofollow-probe-link.9999.2");
+        fs::write(&target_path, b"")?;
+        fs::write(&kind_tmp_path, b"partial")?;
+        fs::write(&unrelated_file, b"keep")?;
+        fs::write(&wrong_type_link, b"regular-not-symlink")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_path, &link_path)?;
+        #[cfg(unix)]
+        let wrong_type_target = {
+            let p = empty_dir.join(".tmp.nofollow-probe-target.9999.3");
+            std::os::unix::fs::symlink(&unrelated_file, &p)?;
+            p
+        };
+
+        fault_injection::reset_counts();
+        let reclaimed = reclaim_orphan_init_artifacts(&empty_dir)?;
+        #[cfg(unix)]
+        assert_eq!(reclaimed, 3);
+        #[cfg(not(unix))]
+        assert_eq!(reclaimed, 2);
+        assert!(fault_injection::dir_sync_successes() >= 1);
+        assert!(!target_path.exists());
+        assert!(fs::symlink_metadata(&link_path).is_err());
+        assert!(!kind_tmp_path.exists());
+        assert!(unrelated_file.exists());
+        assert!(wrong_type_link.exists());
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(&wrong_type_target).is_ok());
+        drop(_guard);
+        let _ = fs::remove_dir_all(&empty_dir);
+
+        // End-to-end first-time open recovery across LocalStagingStore, LocalFloorStore, and
+        // DurableReceiptJournal when orphaned probe/init residue sits in an unmarked directory.
+        let seed_orphan_init = |dir: &Path| -> Result<(), LocalStoreError> {
+            fs::create_dir_all(dir)?;
+            let target = dir.join(".tmp.nofollow-probe-target.7777.0");
+            fs::write(&target, b"")?;
+            fs::write(dir.join(".tmp..munio-store-kind.7777.1"), b"stale")?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, dir.join(".tmp.nofollow-probe-link.7777.0"))?;
+            Ok(())
+        };
+
+        let staging_dir = temp_dir("orphan-probe-staging-open");
+        seed_orphan_init(&staging_dir)?;
+        let _staging = LocalStagingStore::open(&staging_dir)?;
+        assert!(
+            !staging_dir
+                .join(".tmp.nofollow-probe-target.7777.0")
+                .exists()
+        );
+        assert!(fs::symlink_metadata(staging_dir.join(".tmp.nofollow-probe-link.7777.0")).is_err());
+        let _ = fs::remove_dir_all(&staging_dir);
+
+        let floor_dir = temp_dir("orphan-probe-floor-open");
+        seed_orphan_init(&floor_dir)?;
+        let _floor = LocalFloorStore::open(&floor_dir)?;
+        assert!(!floor_dir.join(".tmp.nofollow-probe-target.7777.0").exists());
+        assert!(fs::symlink_metadata(floor_dir.join(".tmp.nofollow-probe-link.7777.0")).is_err());
+        let _ = fs::remove_dir_all(&floor_dir);
+
+        let receipt_dir = temp_dir("orphan-probe-receipt-open");
+        seed_orphan_init(&receipt_dir)?;
+        let _receipt = DurableReceiptJournal::open(&receipt_dir)?;
+        assert!(
+            !receipt_dir
+                .join(".tmp.nofollow-probe-target.7777.0")
+                .exists()
+        );
+        assert!(fs::symlink_metadata(receipt_dir.join(".tmp.nofollow-probe-link.7777.0")).is_err());
+        let _ = fs::remove_dir_all(&receipt_dir);
+
+        // Unrelated symlink or mismatched-type probe name still fails first initialization closed.
+        let rejected_dir = temp_dir("orphan-probe-reject-mismatched");
+        fs::create_dir_all(&rejected_dir)?;
+        fs::write(
+            rejected_dir.join(".tmp.nofollow-probe-link.8888.0"),
+            b"regular-file-not-symlink",
+        )?;
+        assert!(matches!(
+            LocalStagingStore::open(&rejected_dir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        let _ = fs::remove_dir_all(&rejected_dir);
+
         Ok(())
     }
 }

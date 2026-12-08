@@ -92,6 +92,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         verify_nofollow_runtime_capability(&dir)?;
+
+        // Confirm `apply_safe_open_flags` opens regular files and classifies their attributes as
+        // non-reparse, while `is_windows_reparse_point_attr` flags the reparse bit.
+        let regular = dir.join("regular.txt");
+        fs::write(&regular, b"ok")?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let file = apply_safe_open_flags(&mut opts).open(&regular)?;
+        let meta = file.metadata()?;
+        assert!(!is_windows_reparse_point_attr(meta.file_attributes()));
+        assert!(is_windows_reparse_point_attr(0x0000_0400));
+        drop(file);
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
