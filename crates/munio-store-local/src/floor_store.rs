@@ -24,9 +24,10 @@ use crate::LocalStoreError;
 use crate::staging::{
     ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES, append_line_and_sync_bounded,
     atomic_write_and_sync_bounded, atomic_write_raw_unchecked, ensure_dir_durable,
-    ensure_store_kind, preflight_append_target, quarantine_corrupt_wal_bytes,
-    quarantine_torn_tail_bytes, read_regular_file_bounded, read_regular_utf8_bounded,
-    reclaim_orphan_temp_files, sync_dir, write_next_generation_file,
+    ensure_store_kind, open_regular_file_for_sync, parse_canonical_u64, preflight_append_target,
+    quarantine_corrupt_wal_bytes, quarantine_torn_tail_bytes, read_bounded_from_file,
+    read_regular_file_bounded, read_regular_utf8_bounded, reclaim_orphan_temp_files,
+    split_lf_lines, sync_dir, sync_file, write_next_generation_file,
 };
 
 const FLOOR_RECORD_VERSION: &str = "v1";
@@ -52,9 +53,7 @@ fn parse_checkpoint_fields(fields: &[&str]) -> Result<FloorCheckpoint, LocalStor
     };
     let tenant_id = TenantId::parse(tenant_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid tenant_id"))?;
-    let epoch = epoch_raw
-        .parse::<u64>()
-        .map_err(|_| LocalStoreError::CorruptedRecord("invalid epoch integer"))?;
+    let epoch = parse_canonical_u64(epoch_raw, "invalid epoch integer")?;
     let state_digest = Sha512Digest::from_hex(digest_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid sha512 digest"))?;
     Ok(FloorCheckpoint {
@@ -74,6 +73,11 @@ fn encode_checkpoint(cp: &FloorCheckpoint) -> String {
 }
 
 fn decode_checkpoint(line: &str) -> Result<FloorCheckpoint, LocalStoreError> {
+    if line.contains('\r') {
+        return Err(LocalStoreError::CorruptedRecord(
+            "non-canonical carriage return in floor record",
+        ));
+    }
     let trimmed = line.strip_suffix('\n').unwrap_or(line);
     let fields: Vec<&str> = trimmed.split('|').collect();
     let Some((&version, rest)) = fields.split_first() else {
@@ -113,15 +117,9 @@ fn parse_pending_fields(fields: &[&str]) -> Result<PendingAdvance, LocalStoreErr
     };
     let tenant_id = TenantId::parse(tenant_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid pending tenant_id"))?;
-    let trust_root_id = trust_root_raw
-        .parse::<u64>()
-        .map_err(|_| LocalStoreError::CorruptedRecord("invalid pending trust_root_id"))?;
-    let role_id = role_raw
-        .parse::<u64>()
-        .map_err(|_| LocalStoreError::CorruptedRecord("invalid pending role_id"))?;
-    let sequence = sequence_raw
-        .parse::<u64>()
-        .map_err(|_| LocalStoreError::CorruptedRecord("invalid pending sequence"))?;
+    let trust_root_id = parse_canonical_u64(trust_root_raw, "invalid pending trust_root_id")?;
+    let role_id = parse_canonical_u64(role_raw, "invalid pending role_id")?;
+    let sequence = parse_canonical_u64(sequence_raw, "invalid pending sequence")?;
     let checkpoint_digest = Sha512Digest::from_hex(digest_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid pending sha512 digest"))?;
     Ok(PendingAdvance {
@@ -134,6 +132,11 @@ fn parse_pending_fields(fields: &[&str]) -> Result<PendingAdvance, LocalStoreErr
 }
 
 fn decode_pending(line: &str) -> Result<PendingAdvance, LocalStoreError> {
+    if line.contains('\r') {
+        return Err(LocalStoreError::CorruptedRecord(
+            "non-canonical carriage return in pending record",
+        ));
+    }
     let trimmed = line.strip_suffix('\n').unwrap_or(line);
     let fields: Vec<&str> = trimmed.split('|').collect();
     let Some((&version, rest)) = fields.split_first() else {
@@ -172,20 +175,12 @@ fn encode_wal(entry: &CommitWalEntry) -> String {
 }
 
 fn decode_wal(raw: &str) -> Result<CommitWalEntry, LocalStoreError> {
-    if !raw.ends_with('\n') {
+    let lines = split_lf_lines(raw, "unterminated or non-canonical commit WAL record")?;
+    let [first] = lines.as_slice() else {
         return Err(LocalStoreError::CorruptedRecord(
-            "unterminated commit WAL record",
+            "commit WAL record must contain exactly one line",
         ));
-    }
-    let mut lines = raw.lines();
-    let first = lines
-        .next()
-        .ok_or(LocalStoreError::CorruptedRecord("empty commit WAL record"))?;
-    if lines.next().is_some() {
-        return Err(LocalStoreError::CorruptedRecord(
-            "multiple lines in commit WAL record",
-        ));
-    }
+    };
     let fields: Vec<&str> = first.split('|').collect();
     match fields.as_slice() {
         [
@@ -247,7 +242,7 @@ fn parse_floor_journal_lines(raw: &str) -> Result<Vec<FloorCheckpoint>, LocalSto
         ));
     }
     let mut out = Vec::new();
-    for line in raw.lines() {
+    for line in split_lf_lines(raw, "non-canonical line ending in floor journal")? {
         if line.is_empty() {
             return Err(LocalStoreError::CorruptedRecord(
                 "blank line in floor journal",
@@ -265,7 +260,7 @@ fn parse_pending_journal_lines(raw: &str) -> Result<Vec<PendingAdvance>, LocalSt
         ));
     }
     let mut out = Vec::new();
-    for line in raw.lines() {
+    for line in split_lf_lines(raw, "non-canonical line ending in pending journal")? {
         if line.is_empty() {
             return Err(LocalStoreError::CorruptedRecord(
                 "blank line in pending journal",
@@ -424,6 +419,7 @@ struct PendingDurability {
     len: Option<u64>,
     #[cfg(unix)]
     file_id: Option<(u64, u64)>,
+    needs_fresh_inode: bool,
 }
 
 /// Local filesystem implementation of [`MonotonicFloorStore`] with strict anchor-first two-phase
@@ -543,12 +539,15 @@ impl LocalFloorStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn invalidate_pending_durability(&self) {
+    fn invalidate_pending_durability(&self, needs_fresh_inode: bool) {
         let mut dur = self.lock_pending_durability();
         dur.len = None;
         #[cfg(unix)]
         {
             dur.file_id = None;
+        }
+        if needs_fresh_inode {
+            dur.needs_fresh_inode = true;
         }
     }
 
@@ -556,6 +555,7 @@ impl LocalFloorStore {
         let meta = fs::symlink_metadata(self.pending_journal_path())?;
         let mut dur = self.lock_pending_durability();
         dur.len = Some(meta.len());
+        dur.needs_fresh_inode = false;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -584,14 +584,36 @@ impl LocalFloorStore {
         &self,
         entries: &[PendingAdvance],
     ) -> Result<(), LocalStoreError> {
-        if entries.is_empty() {
+        if entries.is_empty() || self.is_pending_durably_verified()? {
             return Ok(());
         }
-        if !self.is_pending_durably_verified()? {
-            self.invalidate_pending_durability();
-            self.write_pending_compacted_locked(entries)?;
+        let pending_path = self.pending_journal_path();
+        let Some((file, _fmeta)) = open_regular_file_for_sync(&pending_path)? else {
+            return Err(LocalStoreError::CorruptedRecord(
+                "pending journal disappeared during locked sync",
+            ));
+        };
+        let needs_fresh_inode = self.lock_pending_durability().needs_fresh_inode;
+        self.invalidate_pending_durability(false);
+        if !needs_fresh_inode {
+            if let Err(err) = sync_file(&file) {
+                self.lock_pending_durability().needs_fresh_inode = true;
+                return Err(err);
+            }
+            sync_dir(&self.root)?;
             self.mark_pending_durable()?;
+            return Ok(());
         }
+        // Prior append/sync I/O error on this handle: move exact validated raw bytes (preserving
+        // any redundant lines verbatim) onto a fresh inode instead of trusting a no-op fsync.
+        let raw_bytes = read_bounded_from_file(file, self.max_bytes)?;
+        let _ = atomic_write_raw_unchecked(
+            &self.root,
+            PENDING_JOURNAL_FILE,
+            &raw_bytes,
+            self.max_bytes,
+        )?;
+        self.mark_pending_durable()?;
         Ok(())
     }
 
@@ -637,12 +659,13 @@ impl LocalFloorStore {
         let Some(raw) = read_regular_utf8_bounded(&path, self.max_bytes)? else {
             return Ok(None);
         };
-        if !raw.ends_with('\n') {
+        let lines = split_lf_lines(&raw, "non-canonical floor record")?;
+        let [line] = lines.as_slice() else {
             return Err(LocalStoreError::CorruptedRecord(
-                "unterminated floor record",
+                "floor file must contain exactly one line",
             ));
-        }
-        let checkpoint = decode_checkpoint(&raw)?;
+        };
+        let checkpoint = decode_checkpoint(line)?;
         if checkpoint.tenant_id != *tenant_id {
             return Err(LocalStoreError::CorruptedRecord(
                 "floor file tenant_id does not match requested tenant",
@@ -801,7 +824,7 @@ impl LocalFloorStore {
             .cloned()
             .collect();
         if self.pending_journal_path().exists() {
-            self.invalidate_pending_durability();
+            self.invalidate_pending_durability(true);
             self.write_pending_compacted_locked(&remaining)?;
             self.mark_pending_durable()?;
         }
@@ -1004,7 +1027,7 @@ impl LocalFloorStore {
             self.ensure_pending_durable_locked(&existing)?;
             return Ok(());
         }
-        self.invalidate_pending_durability();
+        self.invalidate_pending_durability(true);
         let line = encode_pending(pending);
         append_line_and_sync_bounded(&self.pending_journal_path(), &line, self.max_bytes)?;
         self.mark_pending_durable()?;
@@ -1976,10 +1999,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "subprocess helper"]
     fn os_lock_holder_helper_for_subprocess_crash_recovery() -> Result<(), LocalStoreError> {
-        let Ok(lock_dir) = std::env::var("MUNIO_TEST_LOCK_HOLDER_DIR") else {
-            return Ok(());
-        };
+        let lock_dir = std::env::var("MUNIO_TEST_LOCK_HOLDER_DIR")
+            .map_err(|_| LocalStoreError::InvalidInput("missing lock holder dir env"))?;
         let _guard = ExclusiveDirLock::acquire(Path::new(&lock_dir))?;
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(b"LOCKED\n")?;
@@ -1999,6 +2022,7 @@ mod tests {
         let exe = std::env::current_exe()?;
         let mut child = Command::new(exe)
             .args([
+                "--ignored",
                 "--exact",
                 "floor_store::tests::os_lock_holder_helper_for_subprocess_crash_recovery",
                 "--nocapture",
@@ -2048,10 +2072,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "subprocess helper"]
     fn torn_quarantine_collision_helper_for_fresh_process() -> Result<(), LocalStoreError> {
-        let Ok(store_dir) = std::env::var("MUNIO_TEST_QUARANTINE_COLLISION_DIR") else {
-            return Ok(());
-        };
+        let store_dir = std::env::var("MUNIO_TEST_QUARANTINE_COLLISION_DIR")
+            .map_err(|_| LocalStoreError::InvalidInput("missing quarantine collision dir env"))?;
         let dir = Path::new(&store_dir);
         let pid = std::process::id();
         let sentinel_path = dir.join(format!("floors.journal.torn.{pid}.0"));
@@ -2077,6 +2101,7 @@ mod tests {
         let exe = std::env::current_exe()?;
         let status = Command::new(exe)
             .args([
+                "--ignored",
                 "--exact",
                 "floor_store::tests::torn_quarantine_collision_helper_for_fresh_process",
             ])
@@ -2814,6 +2839,168 @@ mod tests {
         assert_eq!(bounded.recover_pending()?, vec![pb1]);
 
         let _ = fs::remove_dir_all(&bound_dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_queries_preserve_bytes_and_inode_and_recover_fresh_inode_on_eio()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let dir = temp_dir("pending-evidence-preserve");
+        let tenant = sample_tenant("e7")?;
+        let _init = LocalFloorStore::open(&dir)?;
+        let (p1, _, _) = make_pending_and_ack(&tenant, 1, 0x11);
+        let (p2, _, _) = make_pending_and_ack(&tenant, 2, 0x22);
+
+        let raw_pending = format!(
+            "{}{}{}",
+            encode_pending(&p1),
+            encode_pending(&p1),
+            encode_pending(&p2)
+        );
+        let pending_path = dir.join(PENDING_JOURNAL_FILE);
+        fs::write(&pending_path, raw_pending.as_bytes())?;
+
+        #[cfg(unix)]
+        let id_before = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&pending_path)?;
+            (meta.dev(), meta.ino())
+        };
+
+        // Fresh handle `recover_pending` and duplicate `record_pending_intent` flush in place
+        // without rewriting or replacing the inode.
+        let mut fresh = LocalFloorStore::open(&dir)?;
+        fault_injection::reset_counts();
+        let recovered = fresh.recover_pending()?;
+        assert_eq!(recovered.len(), 3);
+        assert!(fault_injection::file_sync_successes() >= 1);
+        assert!(fault_injection::dir_sync_successes() >= 1);
+        fresh.record_pending_intent(&p1)?;
+        assert_eq!(fs::read(&pending_path)?, raw_pending.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&pending_path)?;
+            assert_eq!((meta.dev(), meta.ino()), id_before);
+        }
+        drop(fresh);
+
+        // File-sync EIO on a fresh handle triggers fresh-inode recovery on retry while still
+        // preserving exact raw bytes (including duplicate lines) verbatim.
+        let eio_handle = LocalFloorStore::open(&dir)?;
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            eio_handle.recover_pending(),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert_eq!(eio_handle.recover_pending()?.len(), 3);
+        assert_eq!(fs::read(&pending_path)?, raw_pending.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&pending_path)?;
+            assert_ne!((meta.dev(), meta.ino()), id_before);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn floor_store_decoders_reject_non_canonical_line_endings_and_integers()
+    -> Result<(), LocalStoreError> {
+        let tenant = sample_tenant("f4")?;
+        let digest = Sha512Digest::from_bytes([0x66; 64]).to_hex();
+
+        // Canonical boundary integers (`"0"` and `"10"`) succeed.
+        let cp0 = decode_checkpoint(&format!("v1|{}|0|{digest}\n", tenant.as_str()))?;
+        assert_eq!(cp0.epoch, 0);
+        let cp10 = decode_checkpoint(&format!("v1|{}|10|{digest}\n", tenant.as_str()))?;
+        assert_eq!(cp10.epoch, 10);
+        let p0 = decode_pending(&format!("pending-v1|{}|0|10|0|{digest}\n", tenant.as_str()))?;
+        assert_eq!((p0.trust_root_id, p0.role_id, p0.sequence), (0, 10, 0));
+
+        // Non-canonical integers (`+1`, `-1`, `00`, `01`, `001`) fail closed across floor, pending,
+        // and WAL decoders.
+        for bad_int in ["+1", "-1", "00", "01", "001", ""] {
+            assert!(matches!(
+                decode_checkpoint(&format!("v1|{}|{bad_int}|{digest}\n", tenant.as_str())),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+            assert!(matches!(
+                decode_pending(&format!(
+                    "pending-v1|{}|{bad_int}|1|1|{digest}\n",
+                    tenant.as_str()
+                )),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+            assert!(matches!(
+                decode_pending(&format!(
+                    "pending-v1|{}|1|{bad_int}|1|{digest}\n",
+                    tenant.as_str()
+                )),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+            assert!(matches!(
+                decode_pending(&format!(
+                    "pending-v1|{}|1|1|{bad_int}|{digest}\n",
+                    tenant.as_str()
+                )),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+            assert!(matches!(
+                decode_wal(&format!(
+                    "wal-v2|{}|1|1|2|{digest}|anchor|{}|{bad_int}|{digest}\n",
+                    tenant.as_str(),
+                    tenant.as_str()
+                )),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+        }
+
+        // CRLF (`\r\n`) endings fail closed across all decoders and journal parsers.
+        let crlf_cp = format!("v1|{}|1|{digest}\r\n", tenant.as_str());
+        assert!(matches!(
+            decode_checkpoint(&crlf_cp),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+        assert!(matches!(
+            parse_floor_journal_lines(&crlf_cp),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+        let crlf_pending = format!("pending-v1|{}|1|1|1|{digest}\r\n", tenant.as_str());
+        assert!(matches!(
+            decode_pending(&crlf_pending),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+        assert!(matches!(
+            parse_pending_journal_lines(&crlf_pending),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+        let crlf_wal = format!("wal-v2|{}|1|1|1|{digest}|none\r\n", tenant.as_str());
+        assert!(matches!(
+            decode_wal(&crlf_wal),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+
+        // Active `.floor` file rejects CRLF and multi-line content.
+        let dir = temp_dir("floor-non-canonical");
+        let _init = LocalFloorStore::open(&dir)?;
+        let floor_path = dir.join("floors").join(floor_file_name(&tenant));
+        let good_line = encode_checkpoint(&cp10);
+        fs::write(&floor_path, crlf_cp.as_bytes())?;
+        assert!(matches!(
+            LocalFloorStore::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+        fs::write(&floor_path, format!("{good_line}{good_line}").as_bytes())?;
+        assert!(matches!(
+            LocalFloorStore::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

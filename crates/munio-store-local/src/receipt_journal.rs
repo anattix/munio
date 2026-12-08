@@ -34,9 +34,10 @@ use munio_contracts::ports::{DurableReceiptStore, ReceiptRecord, is_valid_receip
 use crate::LocalStoreError;
 use crate::staging::{
     ExclusiveDirLock, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND, append_line_and_sync_bounded,
-    atomic_write_raw_unchecked, ensure_dir_durable, ensure_store_kind, open_regular_file_read,
-    preflight_append_target, quarantine_torn_tail_bytes_bounded, read_bounded_from_file,
-    read_regular_file_bounded, reclaim_orphan_temp_files, write_next_generation_file,
+    atomic_write_raw_unchecked, ensure_dir_durable, ensure_store_kind, open_regular_file_for_sync,
+    open_regular_file_read, parse_canonical_u64, preflight_append_target,
+    quarantine_torn_tail_bytes_bounded, read_bounded_from_file, read_regular_file_bounded,
+    reclaim_orphan_temp_files, split_lf_lines, sync_dir, sync_file, write_next_generation_file,
 };
 
 /// Default maximum permitted byte length of the cumulative sealed deduplication index
@@ -151,6 +152,11 @@ fn encode_receipt(record: &ReceiptRecord) -> String {
 }
 
 fn decode_receipt(line: &str) -> Result<ReceiptRecord, LocalStoreError> {
+    if line.contains('\r') {
+        return Err(LocalStoreError::CorruptedRecord(
+            "non-canonical carriage return in receipt record",
+        ));
+    }
     let trimmed = line.strip_suffix('\n').unwrap_or(line);
     let mut parts = trimmed.split('|');
     let version = parts
@@ -182,9 +188,7 @@ fn decode_receipt(line: &str) -> Result<ReceiptRecord, LocalStoreError> {
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid receipt_id in journal"))?;
     let tenant_id = TenantId::parse(tenant_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid tenant_id in journal"))?;
-    let floor_epoch = epoch_raw
-        .parse::<u64>()
-        .map_err(|_| LocalStoreError::CorruptedRecord("invalid floor_epoch in journal"))?;
+    let floor_epoch = parse_canonical_u64(epoch_raw, "invalid floor_epoch in journal")?;
     let payload_digest = Sha512Digest::from_hex(digest_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid payload_digest in journal"))?;
     Ok(ReceiptRecord {
@@ -203,6 +207,7 @@ struct JournalState {
     #[cfg(unix)]
     sealed_synced_stamp: Option<FileStamp>,
     sealed_durable_verified: bool,
+    sealed_needs_fresh_inode: bool,
 
     active_entries: Vec<ReceiptRecord>,
     active_index: BTreeMap<(TenantId, String), usize>,
@@ -213,6 +218,7 @@ struct JournalState {
     active_durable_len: Option<u64>,
     #[cfg(unix)]
     active_durable_file_id: Option<(u64, u64)>,
+    active_needs_fresh_inode: bool,
 
     #[cfg(test)]
     sealed_reloads: usize,
@@ -244,7 +250,7 @@ fn parse_receipt_chunk_into(
     }
     let mut staged: Vec<ReceiptRecord> = Vec::new();
     let mut staged_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
-    for line in chunk.lines() {
+    for line in split_lf_lines(chunk, "non-canonical line ending in receipt journal")? {
         if line.is_empty() {
             return Err(LocalStoreError::CorruptedRecord(
                 "blank line in receipt journal",
@@ -284,6 +290,7 @@ impl JournalState {
         self.active_synced_offset = 0;
         self.active_prefix_hash = PrefixHash::default();
         self.active_durable_len = None;
+        self.active_needs_fresh_inode = false;
         #[cfg(unix)]
         {
             self.active_synced_stamp = None;
@@ -296,6 +303,7 @@ impl JournalState {
         self.sealed_index.clear();
         self.sealed_synced_len = 0;
         self.sealed_durable_verified = false;
+        self.sealed_needs_fresh_inode = false;
         #[cfg(unix)]
         {
             self.sealed_synced_stamp = None;
@@ -657,21 +665,45 @@ impl DurableReceiptJournal {
         if state.sealed_durable_verified {
             return Ok(());
         }
-        let body = encode_receipt_list(&state.sealed_entries);
-        if (body.len() as u64) > self.max_sealed_bytes {
-            return Err(LocalStoreError::CapacityExceeded(
-                "sealed receipt index exceeds configured capacity bound",
+        let sealed_path = self.root.join(RECEIPTS_SEALED_INDEX_FILE);
+        let Some((file, fmeta)) = open_regular_file_for_sync(&sealed_path)? else {
+            return Err(LocalStoreError::CorruptedRecord(
+                "sealed receipt index disappeared during locked sync",
             ));
+        };
+        if !state.sealed_needs_fresh_inode {
+            if let Err(err) = sync_file(&file) {
+                state.sealed_needs_fresh_inode = true;
+                return Err(err);
+            }
+            sync_dir(&self.root)?;
+            state.sealed_synced_len = fmeta.len();
+            state.sealed_durable_verified = true;
+            #[cfg(unix)]
+            {
+                state.sealed_synced_stamp = Some(FileStamp::from_meta(&fmeta));
+            }
+            return Ok(());
         }
+        // Prior file-sync error on this handle: move exact validated raw bytes (preserving any
+        // redundant evidence lines verbatim) onto a fresh inode.
+        let raw_bytes =
+            read_bounded_from_file(file, self.max_sealed_bytes).map_err(|err| match err {
+                LocalStoreError::InvalidInput(_) => LocalStoreError::CapacityExceeded(
+                    "sealed receipt index exceeds configured capacity bound",
+                ),
+                other => other,
+            })?;
         let _ = atomic_write_raw_unchecked(
             &self.root,
             RECEIPTS_SEALED_INDEX_FILE,
-            body.as_bytes(),
+            &raw_bytes,
             self.max_sealed_bytes,
         )?;
-        let sealed_meta = fs::symlink_metadata(self.root.join(RECEIPTS_SEALED_INDEX_FILE))?;
+        let sealed_meta = fs::symlink_metadata(&sealed_path)?;
         state.sealed_synced_len = sealed_meta.len();
         state.sealed_durable_verified = true;
+        state.sealed_needs_fresh_inode = false;
         #[cfg(unix)]
         {
             state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
@@ -687,22 +719,42 @@ impl DurableReceiptJournal {
         if state.is_active_durable_at(&path)? {
             return Ok(());
         }
-        // Re-establish fresh-inode file and directory durability via a validated atomic
-        // rewrite rather than trusting visible bytes or a no-op fsync after a prior EIO.
         state.invalidate_active_durability();
-        let body = encode_receipt_list(&state.active_entries);
+        let Some((file, fmeta)) = open_regular_file_for_sync(&path)? else {
+            return Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal disappeared during locked sync",
+            ));
+        };
+        if !state.active_needs_fresh_inode {
+            if let Err(err) = sync_file(&file) {
+                state.active_needs_fresh_inode = true;
+                return Err(err);
+            }
+            sync_dir(&self.root)?;
+            state.mark_active_durable(&fmeta);
+            #[cfg(unix)]
+            {
+                state.active_synced_stamp = Some(FileStamp::from_meta(&fmeta));
+            }
+            return Ok(());
+        }
+        // Prior append/sync I/O error on this handle: move exact validated raw bytes (preserving
+        // any redundant evidence lines verbatim) onto a fresh inode instead of trusting a no-op
+        // fsync on the previously errored inode.
+        let raw_bytes = read_bounded_from_file(file, self.max_bytes)?;
         let _ = atomic_write_raw_unchecked(
             &self.root,
             RECEIPTS_JOURNAL_FILE,
-            body.as_bytes(),
+            &raw_bytes,
             self.max_bytes,
         )?;
         let meta = fs::symlink_metadata(&path)?;
         let mut prefix_hash = PrefixHash::default();
-        prefix_hash.update(body.as_bytes());
+        prefix_hash.update(&raw_bytes);
         state.active_synced_offset = meta.len();
         state.active_prefix_hash = prefix_hash;
         state.mark_active_durable(&meta);
+        state.active_needs_fresh_inode = false;
         #[cfg(unix)]
         {
             state.active_synced_stamp = Some(FileStamp::from_meta(&meta));
@@ -794,6 +846,7 @@ impl DurableReceiptJournal {
         state.sealed_index = new_sealed_index;
         state.sealed_synced_len = sealed_meta.len();
         state.sealed_durable_verified = true;
+        state.sealed_needs_fresh_inode = false;
         #[cfg(unix)]
         {
             state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
@@ -963,7 +1016,9 @@ impl DurableReceiptStore for DurableReceiptJournal {
         state.invalidate_active_durability();
         let line = encode_receipt(&receipt);
         let _ = preflight_append_target(&path, line.len() as u64, self.max_bytes)?;
+        state.active_needs_fresh_inode = true;
         append_line_and_sync_bounded(&path, &line, self.max_bytes)?;
+        state.active_needs_fresh_inode = false;
 
         let meta = fs::symlink_metadata(&path)?;
         state.active_synced_offset = meta.len();
@@ -2268,37 +2323,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "subprocess helper"]
     fn relative_root_helper_verifies_containing_current_dir_sync() -> Result<(), LocalStoreError> {
-        if std::env::var_os("MUNIO_TEST_RELATIVE_ROOT_CHILD").is_none() {
-            return Ok(());
-        }
         let _guard = fault_injection::arm();
+        let canon_cwd = fs::canonicalize(".")?;
 
         // One-component relative root: `LocalStagingStore::open("relative-store")`.
         fault_injection::reset_counts();
         let _staging = LocalStagingStore::open("relative-store")?;
+        let canon_staging = fs::canonicalize("relative-store")?;
+        let staging_dirs = fault_injection::synced_dirs();
+        assert!(staging_dirs.iter().any(|p| p == &canon_staging));
         assert!(
-            fault_injection::synced_dirs()
-                .iter()
-                .any(|p| p == Path::new(".")),
-            "expected containing `.` dir sync for one-component relative root"
+            staging_dirs.iter().any(|p| p == &canon_cwd),
+            "expected containing current dir sync for one-component relative root"
         );
 
         // Multi-component relative root: `LocalFloorStore::open("rel/floor-child")`.
         fault_injection::reset_counts();
         let _floor = LocalFloorStore::open("rel/floor-child")?;
         let floor_dirs = fault_injection::synced_dirs();
-        assert!(floor_dirs.iter().any(|p| p == Path::new(".")));
-        assert!(floor_dirs.iter().any(|p| p == Path::new("rel")));
-        assert!(floor_dirs.iter().any(|p| p == Path::new("rel/floor-child")));
+        let canon_rel = fs::canonicalize("rel")?;
+        let canon_floor = fs::canonicalize("rel/floor-child")?;
+        assert!(floor_dirs.iter().any(|p| p == &canon_cwd));
+        assert!(floor_dirs.iter().any(|p| p == &canon_rel));
+        assert!(floor_dirs.iter().any(|p| p == &canon_floor));
 
         // Multi-component relative root: `DurableReceiptJournal::open("nested/rcpt-child")`.
         fault_injection::reset_counts();
         let _rcpt = DurableReceiptJournal::open("nested/rcpt-child")?;
+        let rcpt_dirs = fault_injection::synced_dirs();
+        assert!(rcpt_dirs.iter().any(|p| p == &canon_cwd));
         assert!(
-            fault_injection::synced_dirs()
+            rcpt_dirs
                 .iter()
-                .any(|p| p == Path::new("."))
+                .any(|p| p == &fs::canonicalize("nested").unwrap_or_default())
         );
 
         Ok(())
@@ -2311,17 +2370,48 @@ mod tests {
         let exe = std::env::current_exe()?;
         let status = Command::new(exe)
             .args([
+                "--ignored",
                 "--exact",
                 "receipt_journal::tests::relative_root_helper_verifies_containing_current_dir_sync",
             ])
             .current_dir(&parent)
-            .env("MUNIO_TEST_RELATIVE_ROOT_CHILD", "1")
             .status()?;
         assert!(status.success());
         assert!(parent.join("relative-store").is_dir());
         assert!(parent.join("rel").join("floor-child").is_dir());
         assert!(parent.join("nested").join("rcpt-child").is_dir());
         let _ = fs::remove_dir_all(&parent);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_flags_reject_reparse_points() -> Result<(), LocalStoreError> {
+        let dir = temp_dir("windows-reparse-flags");
+        let target_dir = dir.join("target-dir");
+        fs::create_dir_all(&target_dir)?;
+        let junction = dir.join("junction-entry");
+        let created = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if created {
+            assert!(matches!(
+                crate::staging::open_regular_file_read(&junction),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                crate::staging::open_regular_file_for_sync(&junction),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+        }
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -2510,63 +2600,107 @@ mod tests {
     }
 
     #[test]
-    fn nested_store_root_retries_directory_sync_after_initial_dir_sync_failure()
-    -> Result<(), LocalStoreError> {
+    #[ignore = "subprocess helper"]
+    fn nested_dir_sync_restart_helper() -> Result<(), LocalStoreError> {
         let _guard = fault_injection::arm();
-        let base = temp_dir("dir-sync-retry");
+        let phase = std::env::var("MUNIO_TEST_DIR_SYNC_PHASE")
+            .map_err(|_| LocalStoreError::InvalidInput("missing dir sync phase env"))?;
+        let nested_root = PathBuf::from(
+            std::env::var_os("MUNIO_TEST_DIR_SYNC_ROOT")
+                .ok_or(LocalStoreError::InvalidInput("missing dir sync root env"))?,
+        );
+        let base = PathBuf::from(
+            std::env::var_os("MUNIO_TEST_DIR_SYNC_BASE")
+                .ok_or(LocalStoreError::InvalidInput("missing dir sync base env"))?,
+        );
+
+        if phase == "fail" {
+            // Process 1 creates `a/b/store` and fails before completing directory syncs, then exits.
+            fault_injection::fail_next_dir_syncs(1);
+            assert!(matches!(
+                DurableReceiptJournal::open(&nested_root),
+                Err(LocalStoreError::Io(_))
+            ));
+            assert!(nested_root.is_dir());
+            return Ok(());
+        }
+
+        // Process 2 starts fresh with zero process-local state and reopens the already-existing
+        // nested root: it MUST still sync `store`, `b`, `a`, and `base` in bottom-up order before
+        // acknowledging the first write.
+        assert_eq!(phase, "recover");
+        fault_injection::reset_counts();
+        let mut journal = DurableReceiptJournal::open(&nested_root)?;
+        let synced = fault_injection::synced_dirs();
+        let canon_store = fs::canonicalize(&nested_root)?;
+        let canon_b = fs::canonicalize(base.join("a").join("b"))?;
+        let canon_a = fs::canonicalize(base.join("a"))?;
+        let canon_base = fs::canonicalize(&base)?;
+        let expected_prefix = [canon_store, canon_b, canon_a, canon_base];
+        assert!(
+            synced.starts_with(&expected_prefix),
+            "expected bottom-up canonical ancestor sync prefix {expected_prefix:?}, got {synced:?}"
+        );
+
+        let t = tenant("d3")?;
+        let r1 = sample_receipt_for(&t, "rcpt-retry-dir", 1, 0x33);
+        assert!(journal.append_idempotent(r1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_store_root_retries_directory_sync_after_process_restart()
+    -> Result<(), LocalStoreError> {
+        let base = temp_dir("dir-sync-restart");
         fs::create_dir_all(&base)?;
         let nested_a = base.join("a");
         let nested_b = nested_a.join("b");
         let nested_root = nested_b.join("store");
 
-        // Fail directory sync on initial open after `create_dir_all` creates `a/b/store`.
-        fault_injection::fail_next_dir_syncs(1);
-        assert!(matches!(
-            DurableReceiptJournal::open(&nested_root),
-            Err(LocalStoreError::Io(_))
-        ));
+        let exe = std::env::current_exe()?;
+        let fail_status = Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "receipt_journal::tests::nested_dir_sync_restart_helper",
+            ])
+            .env("MUNIO_TEST_DIR_SYNC_PHASE", "fail")
+            .env("MUNIO_TEST_DIR_SYNC_ROOT", &nested_root)
+            .env("MUNIO_TEST_DIR_SYNC_BASE", &base)
+            .status()?;
+        assert!(fail_status.success());
         assert!(nested_root.is_dir());
 
-        // Subsequent open on the now-existing nested root MUST still sync every created directory
-        // (`store`, `b`, `a`, and containing `base`) rather than skipping them because they exist.
-        fault_injection::reset_counts();
-        let mut journal = DurableReceiptJournal::open(&nested_root)?;
-        let synced = fault_injection::synced_dirs();
-        assert!(synced.iter().any(|p| p == &nested_root));
-        assert!(synced.iter().any(|p| p == &nested_b));
-        assert!(synced.iter().any(|p| p == &nested_a));
-        assert!(synced.iter().any(|p| p == &base));
+        let recover_status = Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "receipt_journal::tests::nested_dir_sync_restart_helper",
+            ])
+            .env("MUNIO_TEST_DIR_SYNC_PHASE", "recover")
+            .env("MUNIO_TEST_DIR_SYNC_ROOT", &nested_root)
+            .env("MUNIO_TEST_DIR_SYNC_BASE", &base)
+            .status()?;
+        assert!(recover_status.success());
 
+        let reopened = DurableReceiptJournal::open(&nested_root)?;
         let t = tenant("d3")?;
-        let r1 = sample_receipt_for(&t, "rcpt-retry-dir", 1, 0x33);
-        assert!(journal.append_idempotent(r1)?);
+        assert!(reopened.contains(&t, "rcpt-retry-dir")?);
 
-        // Opening an already-existing store root still flushes the root and its containing parent.
-        fault_injection::reset_counts();
-        crate::staging::ensure_dir_durable(&nested_root)?;
-        assert_eq!(
-            fault_injection::synced_dirs(),
-            vec![nested_root.clone(), nested_b.clone()]
-        );
-
-        // When a parent directory is already pending sync from a failed sibling initialization
-        // while `partial_child` itself already exists, `ensure_dir_durable(&partial_child)` MUST
-        // flush BOTH `partial_child` and the pending parent `nested_b`.
-        let partial_child = nested_b.join("partial-child");
-        crate::staging::ensure_dir_durable(&partial_child)?;
-        let failed_sibling = nested_b.join("failed-sibling");
-        fault_injection::fail_next_dir_syncs(1);
-        assert!(matches!(
-            crate::staging::ensure_dir_durable(&failed_sibling),
-            Err(LocalStoreError::Io(_))
-        ));
-        fault_injection::reset_counts();
-        crate::staging::ensure_dir_durable(&partial_child)?;
-        assert_eq!(
-            fault_injection::synced_dirs(),
-            vec![partial_child.clone(), nested_b.clone()]
-        );
-        crate::staging::ensure_dir_durable(&failed_sibling)?;
+        // Same-process `ensure_dir_durable` deterministically syncs canonical ancestors bottom-up.
+        {
+            let _guard = fault_injection::arm();
+            fault_injection::reset_counts();
+            crate::staging::ensure_dir_durable(&nested_root)?;
+            let synced = fault_injection::synced_dirs();
+            let expected_prefix = [
+                fs::canonicalize(&nested_root)?,
+                fs::canonicalize(&nested_b)?,
+                fs::canonicalize(&nested_a)?,
+                fs::canonicalize(&base)?,
+            ];
+            assert!(synced.starts_with(&expected_prefix));
+        }
 
         // Verify `preflight_open_regular_file_read` handles absent files, regular files,
         // non-`NotFound` OS errors (`ENOTDIR`), and non-regular entries fail-closed.
@@ -2588,6 +2722,197 @@ mod tests {
         crate::staging::ensure_dir_durable(Path::new(""))?;
 
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_queries_and_duplicates_preserve_file_bytes_and_inode_and_recover_fresh_inode_on_eio()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let dir = temp_dir("receipt-evidence-preserve");
+        let t = tenant("e9")?;
+        let _init = DurableReceiptJournal::open(&dir)?;
+
+        let r1 = sample_receipt_for(&t, "rcpt-dup-1", 1, 0x11);
+        let r2 = sample_receipt_for(&t, "rcpt-dup-2", 2, 0x22);
+        let r_sealed_1 = sample_receipt_for(&t, "rcpt-sealed-dup-1", 1, 0x33);
+        let r_sealed_2 = sample_receipt_for(&t, "rcpt-sealed-dup-2", 2, 0x44);
+
+        // Populate both `receipts.journal` and `receipts.sealed.index` with redundant identical
+        // duplicate lines so any rewrite from deduplicated in-memory entries would shrink the file.
+        let active_raw = format!(
+            "{}{}{}",
+            encode_receipt(&r1),
+            encode_receipt(&r1),
+            encode_receipt(&r2)
+        );
+        let sealed_raw = format!(
+            "{}{}{}",
+            encode_receipt(&r_sealed_1),
+            encode_receipt(&r_sealed_1),
+            encode_receipt(&r_sealed_2)
+        );
+        let active_path = dir.join(RECEIPTS_JOURNAL_FILE);
+        let sealed_path = dir.join(RECEIPTS_SEALED_INDEX_FILE);
+        fs::write(&active_path, active_raw.as_bytes())?;
+        fs::write(&sealed_path, sealed_raw.as_bytes())?;
+
+        #[cfg(unix)]
+        let (active_id_before, sealed_id_before) = {
+            use std::os::unix::fs::MetadataExt;
+            let am = fs::symlink_metadata(&active_path)?;
+            let sm = fs::symlink_metadata(&sealed_path)?;
+            ((am.dev(), am.ino()), (sm.dev(), sm.ino()))
+        };
+
+        // 1. Fresh handle `contains` on active and sealed preserves exact raw bytes and inode while
+        //    still establishing file + dir sync durability.
+        let h_contains = DurableReceiptJournal::open(&dir)?;
+        fault_injection::reset_counts();
+        assert!(h_contains.contains(&t, "rcpt-dup-1")?);
+        assert!(fault_injection::file_sync_successes() >= 1);
+        assert!(fault_injection::dir_sync_successes() >= 1);
+        fault_injection::reset_counts();
+        assert!(h_contains.contains(&t, "rcpt-sealed-dup-1")?);
+        assert!(fault_injection::file_sync_successes() >= 1);
+        assert!(fault_injection::dir_sync_successes() >= 1);
+        assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
+        assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let am = fs::symlink_metadata(&active_path)?;
+            let sm = fs::symlink_metadata(&sealed_path)?;
+            assert_eq!((am.dev(), am.ino()), active_id_before);
+            assert_eq!((sm.dev(), sm.ino()), sealed_id_before);
+        }
+        drop(h_contains);
+
+        // 2. Fresh handle `list_receipts` and duplicate `append_idempotent` also preserve exact
+        //    raw bytes and inode for both active and sealed files.
+        let mut h_list = DurableReceiptJournal::open(&dir)?;
+        assert_eq!(
+            h_list.list_receipts(&t)?,
+            vec![
+                r_sealed_1.clone(),
+                r_sealed_2.clone(),
+                r1.clone(),
+                r2.clone(),
+            ]
+        );
+        assert!(!h_list.append_idempotent(r1.clone())?);
+        assert!(!h_list.append_idempotent(r_sealed_1.clone())?);
+        assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
+        assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let am = fs::symlink_metadata(&active_path)?;
+            let sm = fs::symlink_metadata(&sealed_path)?;
+            assert_eq!((am.dev(), am.ino()), active_id_before);
+            assert_eq!((sm.dev(), sm.ino()), sealed_id_before);
+        }
+        drop(h_list);
+
+        // 3. After a file-sync EIO on a handle, retry recovers via a fresh inode while STILL
+        //    preserving the exact duplicate-bearing raw bytes verbatim for both active and sealed.
+        let h_eio = DurableReceiptJournal::open(&dir)?;
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            h_eio.contains(&t, "rcpt-dup-1"),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(h_eio.contains(&t, "rcpt-dup-1")?);
+        assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let am = fs::symlink_metadata(&active_path)?;
+            assert_ne!((am.dev(), am.ino()), active_id_before);
+        }
+
+        fault_injection::fail_next_file_syncs(1);
+        assert!(matches!(
+            h_eio.contains(&t, "rcpt-sealed-dup-1"),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(h_eio.contains(&t, "rcpt-sealed-dup-1")?);
+        assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let sm = fs::symlink_metadata(&sealed_path)?;
+            assert_ne!((sm.dev(), sm.ino()), sealed_id_before);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_decoders_reject_non_canonical_line_endings_and_integers()
+    -> Result<(), LocalStoreError> {
+        let t = tenant("f3")?;
+        let digest_hex = Sha512Digest::from_bytes([0x55; 64]).to_hex();
+
+        // Canonical integer boundaries: `"0"` and `"10"` succeed.
+        let r_zero = decode_receipt(&format!("rcpt-v1|r0|{}|0|{digest_hex}\n", t.as_str()))?;
+        assert_eq!(r_zero.floor_epoch, 0);
+        let r_ten = decode_receipt(&format!("rcpt-v1|r10|{}|10|{digest_hex}\n", t.as_str()))?;
+        assert_eq!(r_ten.floor_epoch, 10);
+
+        // Non-canonical integers (`+1`, `-1`, `00`, `01`, `001`) and CRLF endings fail closed.
+        for bad_epoch in ["+1", "-1", "00", "01", "001", ""] {
+            let line = format!("rcpt-v1|rbad|{}|{bad_epoch}|{digest_hex}\n", t.as_str());
+            assert!(matches!(
+                decode_receipt(&line),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+        }
+        let crlf_line = format!("rcpt-v1|rcrlf|{}|1|{digest_hex}\r\n", t.as_str());
+        assert!(matches!(
+            decode_receipt(&crlf_line),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+
+        let dir = temp_dir("receipt-non-canonical");
+        let _init = DurableReceiptJournal::open(&dir)?;
+        fs::write(dir.join(RECEIPTS_JOURNAL_FILE), crlf_line.as_bytes())?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+
+        let leading_zero_line = format!("rcpt-v1|rlead|{}|01|{digest_hex}\n", t.as_str());
+        fs::write(
+            dir.join(RECEIPTS_JOURNAL_FILE),
+            leading_zero_line.as_bytes(),
+        )?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+
+        // `.munio-store-kind` also rejects CRLF or extra newlines.
+        fs::remove_file(dir.join(RECEIPTS_JOURNAL_FILE))?;
+        fs::write(
+            dir.join(crate::staging::STORE_KIND_FILE),
+            format!("{RECEIPT_STORE_KIND}\r\n"),
+        )?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        fs::write(
+            dir.join(crate::staging::STORE_KIND_FILE),
+            RECEIPT_STORE_KIND,
+        )?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

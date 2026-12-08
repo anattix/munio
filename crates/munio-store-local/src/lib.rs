@@ -15,19 +15,31 @@
 //!
 //! # Platform Durability and Identity Guarantees
 //!
-//! - **Unix (`cfg(unix)`):** parent directories are opened and flushed with `File::sync_all` to
-//!   establish directory-entry durability after atomic renames, creations, and store opens; file
-//!   opens use `O_NOFOLLOW | O_NONBLOCK`; and file-identity checks verify `(dev, ino)` equality
-//!   between `symlink_metadata` and open file descriptors (as well as active journal prefix
-//!   continuity).
+//! - **Unix (`cfg(unix)`):** store opens walk and flush the canonicalized same-filesystem ancestor
+//!   chain bottom-up via `File::sync_all` (stopping at mount boundaries), and mutations flush
+//!   parent directories after atomic renames and creations; file opens use
+//!   `O_NOFOLLOW | O_NONBLOCK`; file-identity checks verify `(dev, ino)` equality between
+//!   `symlink_metadata` and open file descriptors (as well as active journal prefix continuity);
+//!   and read/duplicate durability checks sync existing descriptors in place without rewriting
+//!   evidence-preserving files unless recovering from a prior sync I/O error.
 //! - **Windows (`cfg(windows)`):** file contents are flushed with `File::sync_all()` and replaced
-//!   with `fs::rename`; reads and appends pre-check `symlink_metadata` against symlinks and
-//!   reparse points, open with `FILE_FLAG_OPEN_REPARSE_POINT`, and validate the opened handle as a
-//!   non-reparse regular file; however, directory-handle `fsync` and Unix `(dev, ino)` inode
-//!   identity checks are unavailable in `#![forbid(unsafe_code)]` Rust stdlib and are documented
-//!   as platform no-ops/full-reload fallbacks.
+//!   with `fs::rename`; reads, sync-opens, and appends pre-check `symlink_metadata` against
+//!   symlinks and reparse points, open with `FILE_FLAG_OPEN_REPARSE_POINT`, and validate the
+//!   opened handle as a non-reparse regular file; however, directory-handle `fsync` and Unix
+//!   `(dev, ino)` inode identity checks are unavailable in `#![forbid(unsafe_code)]` Rust stdlib
+//!   and are documented as platform no-ops/full-reload fallbacks.
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
+//!
+//! # CI Platform Verification Scope
+//!
+//! - `x86_64-unknown-linux-gnu`: executes the full runtime test suite (including `O_NOFOLLOW |
+//!   O_NONBLOCK` symlink/FIFO rejection, directory-handle fsync, and `(dev, ino)` checks),
+//!   coverage, mutation testing, and formal verification in CI.
+//! - `x86_64-pc-windows-msvc`: verified via cross-target compile checks (`cargo check
+//!   --all-targets`) in CI; native Windows runtime execution (including junction/reparse-point
+//!   tests) and `aarch64-unknown-linux-gnu` / `aarch64-apple-darwin` runtime runners are tracked
+//!   as planned targets in `ci/matrix.toml`.
 
 #![forbid(unsafe_code)]
 

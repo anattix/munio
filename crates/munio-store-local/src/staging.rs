@@ -13,12 +13,10 @@
 //! - Unsupported targets fail to compile rather than silently dropping no-follow or non-blocking
 //!   open semantics.
 
-use std::collections::BTreeSet;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use crate::LocalStoreError;
 
@@ -376,15 +374,14 @@ pub(crate) fn preflight_open_regular_file_read(
     }
 }
 
-pub(crate) fn open_regular_file_read(
+fn open_regular_file_with_options(
     path: &Path,
+    mut opts: OpenOptions,
 ) -> Result<Option<(File, Metadata)>, LocalStoreError> {
     #[cfg(not(unix))]
     let Some(lmeta) = preflight_open_regular_file_read(path)? else {
         return Ok(None);
     };
-    let mut opts = OpenOptions::new();
-    opts.read(true);
     let file = match apply_safe_open_flags(&mut opts).open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -395,6 +392,64 @@ pub(crate) fn open_regular_file_read(
     #[cfg(not(unix))]
     verify_same_regular_file(&lmeta, &fmeta)?;
     Ok(Some((file, fmeta)))
+}
+
+pub(crate) fn open_regular_file_read(
+    path: &Path,
+) -> Result<Option<(File, Metadata)>, LocalStoreError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    open_regular_file_with_options(path, opts)
+}
+
+/// Open an existing regular (non-symlink, non-reparse-point) file with a handle suitable for
+/// calling [`sync_file`] (`File::sync_all`) and bounded reading without modifying file contents.
+///
+/// On Unix, `fsync(2)` succeeds on a read-only descriptor so a read-only handle suffices. On
+/// Windows, `FlushFileBuffers` requires write access on the handle, so the file is opened with
+/// `read(true).write(true)` without truncating or writing.
+pub(crate) fn open_regular_file_for_sync(
+    path: &Path,
+) -> Result<Option<(File, Metadata)>, LocalStoreError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(not(unix))]
+    opts.write(true);
+    open_regular_file_with_options(path, opts)
+}
+
+/// Parse a canonical base-10 unsigned 64-bit integer: ASCII digits only (`'0'..='9'`), no sign
+/// prefix, no whitespace, and no redundant leading zeros (`"0"` is valid; `"00"` and `"01"` are
+/// rejected).
+pub(crate) fn parse_canonical_u64(
+    raw: &str,
+    err_msg: &'static str,
+) -> Result<u64, LocalStoreError> {
+    if (raw.len() > 1 && raw.starts_with('0')) || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(LocalStoreError::CorruptedRecord(err_msg));
+    }
+    raw.parse::<u64>()
+        .map_err(|_| LocalStoreError::CorruptedRecord(err_msg))
+}
+
+/// Split LF-terminated text into lines while rejecting any CR (`'\r'`) byte anywhere in `raw`.
+///
+/// Persisted store records use canonical Unix LF (`\n`) framing; non-canonical `\r\n` endings or
+/// embedded `\r` characters fail closed with [`LocalStoreError::CorruptedRecord`].
+pub(crate) fn split_lf_lines<'a>(
+    raw: &'a str,
+    err_msg: &'static str,
+) -> Result<Vec<&'a str>, LocalStoreError> {
+    if raw.contains('\r') {
+        return Err(LocalStoreError::CorruptedRecord(err_msg));
+    }
+    let Some(stripped) = raw.strip_suffix('\n') else {
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(LocalStoreError::CorruptedRecord(err_msg));
+    };
+    Ok(stripped.split('\n').collect())
 }
 
 pub(crate) fn read_bounded_from_file(
@@ -478,15 +533,6 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
     Ok(())
 }
 
-static PENDING_DIR_SYNCS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
-
-fn lock_pending_dir_syncs() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
-    PENDING_DIR_SYNCS
-        .get_or_init(|| Mutex::new(BTreeSet::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 pub(crate) fn plan_dirs_to_sync(dir: &Path, mut exists: impl FnMut(&Path) -> bool) -> Vec<PathBuf> {
     if dir.as_os_str().is_empty() {
         return Vec::new();
@@ -510,80 +556,51 @@ pub(crate) fn plan_dirs_to_sync(dir: &Path, mut exists: impl FnMut(&Path) -> boo
     to_sync
 }
 
-fn collect_pending_ancestors(dir: &Path, pending: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut cursor = Some(dir);
-    while let Some(path) = cursor {
-        if path.as_os_str().is_empty() {
-            let dot = Path::new(".");
-            if pending.contains(dot) {
-                found.push(dot.to_path_buf());
-            }
-            break;
-        }
-        if pending.contains(path) {
-            found.push(path.to_path_buf());
-        }
-        cursor = path.parent();
-    }
-    found
-}
-
-fn collect_dirs_to_sync(
-    dir: &Path,
-    pending: &BTreeSet<PathBuf>,
-    always_sync_dir_and_parent: bool,
-) -> Vec<PathBuf> {
-    let mut ordered = collect_pending_ancestors(dir, pending);
-    if always_sync_dir_and_parent {
-        if !ordered.iter().any(|p| p == dir) {
-            ordered.insert(0, dir.to_path_buf());
-        }
-        if let Some(parent) = parent_dir_for_sync(dir)
-            && !ordered.iter().any(|p| p == parent)
-        {
-            ordered.push(parent.to_path_buf());
-        }
-    }
-    ordered
-}
-
-fn create_dir_all_and_flush(
-    dir: &Path,
-    always_sync_dir_and_parent: bool,
-) -> Result<(), LocalStoreError> {
+/// Create `dir` and any missing ancestor directories, then flush every newly created directory and
+/// its immediate existing parent directory via [`sync_dir`].
+pub(crate) fn create_dir_all_synced(dir: &Path) -> Result<(), LocalStoreError> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    let planned = plan_dirs_to_sync(dir, Path::exists);
-    let create_res = fs::create_dir_all(dir);
-    let to_sync = {
-        let mut pending = lock_pending_dir_syncs();
-        for p in &planned {
-            if p.is_dir() {
-                pending.insert(p.clone());
-            }
-        }
-        create_res?;
-        collect_dirs_to_sync(dir, &pending, always_sync_dir_and_parent)
-    };
+    let to_sync = plan_dirs_to_sync(dir, Path::exists);
+    fs::create_dir_all(dir)?;
     for path in &to_sync {
         sync_dir(path)?;
-        lock_pending_dir_syncs().remove(path);
     }
     Ok(())
 }
 
-/// Create `dir` and any missing ancestor directories, then flush every newly created directory and
-/// any still-unsynced ancestor from an earlier failed attempt via [`sync_dir`].
-pub(crate) fn create_dir_all_synced(dir: &Path) -> Result<(), LocalStoreError> {
-    create_dir_all_and_flush(dir, false)
-}
-
-/// Ensure `dir` exists and unconditionally flush `dir`, its immediate containing parent directory,
-/// and any still-unsynced ancestor recorded from an earlier failed initialization attempt.
+/// Ensure `dir` exists and flush `dir` and its same-filesystem ancestor chain bottom-up via
+/// [`sync_dir`].
+///
+/// Walking the canonicalized ancestor chain without relying on process-local memory guarantees
+/// that newly created nested store directories remain durably synced even after a crash or
+/// process restart interrupts an earlier initialization attempt before ancestor flushes finished.
+/// On Unix, the walk stops at a filesystem mount boundary (`dev()` change) so parent mount points
+/// outside the store's filesystem are never touched.
 pub(crate) fn ensure_dir_durable(dir: &Path) -> Result<(), LocalStoreError> {
-    create_dir_all_and_flush(dir, true)
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    let canonical = fs::canonicalize(dir)?;
+    #[cfg(unix)]
+    let root_dev = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&canonical)?.dev()
+    };
+    for ancestor in canonical.ancestors() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(ancestor)?;
+            if meta.dev() != root_dev {
+                break;
+            }
+        }
+        sync_dir(ancestor)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn atomic_write_raw_unchecked(
@@ -764,11 +781,16 @@ pub(crate) fn ensure_store_kind(
 ) -> Result<(), LocalStoreError> {
     let marker_path = dir.join(STORE_KIND_FILE);
     if let Some(raw) = read_regular_utf8_bounded(&marker_path, 128)? {
-        let found = raw.trim_end_matches('\n').to_owned();
+        let Some(found) = raw.strip_suffix('\n') else {
+            return Err(LocalStoreError::StoreKindMismatch {
+                expected: expected_kind,
+                found: raw,
+            });
+        };
         if found != expected_kind {
             return Err(LocalStoreError::StoreKindMismatch {
                 expected: expected_kind,
-                found,
+                found: found.to_owned(),
             });
         }
         return Ok(());
