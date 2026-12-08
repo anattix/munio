@@ -1,6 +1,16 @@
-//! Crash-safe atomic file staging, directory fsync, and exclusive lockfile guards.
+//! Crash-safe atomic file staging, directory fsync, orphan staging reclamation, store-kind
+//! isolation, and OS-backed exclusive directory locks.
+//!
+//! # Platform Guarantees
+//!
+//! - On Unix (`cfg(unix)`): [`sync_dir`] flushes parent directory entries with `File::sync_all`,
+//!   and regular-file identity checks enforce `(dev, ino)` equality between `symlink_metadata`
+//!   and the opened file handle.
+//! - On non-Unix targets: file payloads are flushed via `File::sync_all` and replaced via
+//!   `fs::rename`, and regular-file type is verified on the open handle, while directory-handle
+//!   fsync and Unix `(dev, ino)` comparison are not available without `unsafe` OS FFI.
 
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,7 +20,21 @@ use crate::LocalStoreError;
 /// Maximum permitted byte length when reading or writing a staged file or local journal (`16 MiB`).
 pub const MAX_STAGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+pub(crate) const STORE_KIND_FILE: &str = ".munio-store-kind";
+pub(crate) const STAGING_STORE_KIND: &str = "munio-staging-store-v1";
+pub(crate) const FLOOR_STORE_KIND: &str = "munio-floor-store-v1";
+pub(crate) const RECEIPT_STORE_KIND: &str = "munio-receipt-journal-v1";
+
+const RESERVED_INTERNAL_NAMES: &[&str] = &[
+    "floors",
+    "floors.journal",
+    "pending.journal",
+    "receipts.journal",
+    "commit.wal",
+];
+
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static TORN_QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
     let bytes = stem.as_bytes();
@@ -31,12 +55,23 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
     }
 }
 
+fn is_reserved_internal_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    RESERVED_INTERNAL_NAMES
+        .iter()
+        .any(|reserved| lower == *reserved)
+        || lower.starts_with("floors.journal.torn.")
+        || lower.starts_with("pending.journal.torn.")
+        || lower.starts_with("receipts.journal.torn.")
+}
+
 /// Validate a single confined file name (no path separators, no leading or trailing `.`, no
 /// Windows reserved device names, no NUL, printable ASCII subset).
 ///
-/// Disallowing a leading `.` simultaneously rejects `.`, `..`, internal `.munio.lock`, and
-/// `.tmp.*` staging control files. Disallowing trailing `.` and Windows reserved device names
-/// prevents cross-platform path collisions and device-name hijacking on Windows hosts.
+/// Disallowing a leading `.` simultaneously rejects `.`, `..`, internal `.munio.lock`,
+/// `.munio-store-kind`, and `.tmp.*` staging control files. Disallowing trailing `.` and Windows
+/// reserved device names prevents cross-platform path collisions and device-name hijacking on
+/// Windows hosts.
 ///
 /// # Errors
 ///
@@ -91,7 +126,7 @@ pub(crate) fn verify_same_regular_file(
 /// Read a regular (non-symlink) file with an upper size bound, returning `Ok(None)` if absent.
 ///
 /// Verifies regular-file identity both before and after opening (including `(dev, ino)` equality
-/// on Unix) and bounds reads to `max_bytes`.
+/// on Unix; regular-file handle verification on non-Unix) and bounds reads to `max_bytes`.
 ///
 /// # Errors
 ///
@@ -144,7 +179,10 @@ pub fn read_regular_utf8_bounded(
         .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))
 }
 
-/// Sync a directory handle on platforms that support directory `sync_all`.
+/// Sync a directory handle on Unix platforms (`cfg(unix)`).
+///
+/// On non-Unix platforms (such as Windows), directory-handle `fsync` is not exposed by safe
+/// stdlib and this function returns `Ok(())`.
 ///
 /// # Errors
 ///
@@ -162,13 +200,12 @@ pub fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
     Ok(())
 }
 
-pub(crate) fn atomic_write_and_sync_bounded(
+pub(crate) fn atomic_write_raw_unchecked(
     dir: &Path,
     file_name: &str,
     bytes: &[u8],
     max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
-    validate_confined_file_name(file_name)?;
     if (bytes.len() as u64) > max_bytes {
         return Err(LocalStoreError::InvalidInput(
             "staged payload exceeds maximum permitted size",
@@ -198,8 +235,18 @@ pub(crate) fn atomic_write_and_sync_bounded(
     Ok(final_path)
 }
 
+pub(crate) fn atomic_write_and_sync_bounded(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    max_bytes: u64,
+) -> Result<PathBuf, LocalStoreError> {
+    validate_confined_file_name(file_name)?;
+    atomic_write_raw_unchecked(dir, file_name, bytes, max_bytes)
+}
+
 /// Atomically write `bytes` to `dir/file_name` via a uniquely named `create_new` staged temporary
-/// file, `sync_all`, `fs::rename`, and parent directory `sync_all`.
+/// file, `sync_all`, `fs::rename`, and parent directory `sync_all` (Unix).
 ///
 /// # Errors
 ///
@@ -278,7 +325,7 @@ pub(crate) fn append_line_and_sync_bounded(
 }
 
 /// Append `line` to regular file `path` with `O_APPEND`, enforcing [`MAX_STAGED_FILE_BYTES`],
-/// rejecting symlinks and non-regular files, and syncing both the file and parent directory.
+/// rejecting symlinks and non-regular files, and syncing both the file and parent directory (Unix).
 ///
 /// # Errors
 ///
@@ -288,53 +335,161 @@ pub fn append_line_and_sync(path: &Path, line: &str) -> Result<(), LocalStoreErr
     append_line_and_sync_bounded(path, line, MAX_STAGED_FILE_BYTES)
 }
 
-/// Exclusive directory lock backed by atomic `O_CREAT | O_EXCL` lockfile creation.
+/// Reclaim orphaned `.tmp.*` staging files in `dir` while holding an [`ExclusiveDirLock`].
 ///
-/// Automatically removes the lockfile on drop.
+/// Only regular files whose name starts with `".tmp."` are unlinked; symlinks and subdirectories
+/// are never modified.
+pub(crate) fn reclaim_orphan_temp_files(dir: &Path) -> Result<usize, LocalStoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(LocalStoreError::Io(err)),
+    };
+    let mut reclaimed = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".tmp.") {
+            continue;
+        }
+        let path = entry.path();
+        let lmeta = fs::symlink_metadata(&path)?;
+        if lmeta.file_type().is_file() {
+            fs::remove_file(&path)?;
+            reclaimed = reclaimed.saturating_add(1);
+        }
+    }
+    sync_dir(dir)?;
+    Ok(reclaimed)
+}
+
+/// Verify or initialize the `.munio-store-kind` marker for `dir` while holding
+/// [`ExclusiveDirLock`], rejecting directories that belong to a different store kind or already
+/// hold conflicting store artifacts.
+pub(crate) fn ensure_store_kind(
+    dir: &Path,
+    expected_kind: &'static str,
+    forbidden_existing_entries: &[&str],
+) -> Result<(), LocalStoreError> {
+    let marker_path = dir.join(STORE_KIND_FILE);
+    if let Some(raw) = read_regular_utf8_bounded(&marker_path, 128)? {
+        let found = raw.trim_end_matches('\n').to_owned();
+        if found != expected_kind {
+            return Err(LocalStoreError::StoreKindMismatch {
+                expected: expected_kind,
+                found,
+            });
+        }
+        return Ok(());
+    }
+
+    for &entry in forbidden_existing_entries {
+        let candidate = dir.join(entry);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                return Err(LocalStoreError::StoreKindMismatch {
+                    expected: expected_kind,
+                    found: format!("conflicting layout entry `{entry}`"),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        }
+    }
+
+    let marker_body = format!("{expected_kind}\n");
+    let _ = atomic_write_raw_unchecked(dir, STORE_KIND_FILE, marker_body.as_bytes(), 128)?;
+    Ok(())
+}
+
+/// Quarantine a torn journal tail into a uniquely named sibling file inside `dir`, returning the
+/// quarantined bytes after atomically rewriting `journal_file_name` to `valid_prefix`.
+pub(crate) fn quarantine_torn_tail_bytes(
+    dir: &Path,
+    journal_file_name: &str,
+    valid_prefix: &[u8],
+    torn_tail: &[u8],
+) -> Result<Vec<u8>, LocalStoreError> {
+    let seq = TORN_QUARANTINE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let quarantine_name = format!("{journal_file_name}.torn.{}.{seq}", std::process::id());
+    let _ = atomic_write_raw_unchecked(dir, &quarantine_name, torn_tail, MAX_STAGED_FILE_BYTES)?;
+    let _ =
+        atomic_write_raw_unchecked(dir, journal_file_name, valid_prefix, MAX_STAGED_FILE_BYTES)?;
+    Ok(torn_tail.to_vec())
+}
+
+/// Exclusive directory lock backed by an OS file lock (`std::fs::File::try_lock`) on a stable
+/// `.munio.lock` inode.
+///
+/// Unlike `create_new` lockfiles, OS-managed locks are automatically released by the kernel if
+/// the owning process terminates abruptly (`SIGKILL`, `std::process::exit`, panic, or abort),
+/// preventing permanent lockout after crashes. The `.munio.lock` file is intentionally left in
+/// place across acquisitions so the locked inode remains stable.
 #[derive(Debug)]
 pub struct ExclusiveDirLock {
-    lock_path: PathBuf,
+    file: File,
 }
 
 impl ExclusiveDirLock {
-    /// Acquire an exclusive lockfile inside `dir`.
+    /// Acquire a non-blocking exclusive OS lock on `dir/.munio.lock`.
     ///
-    /// Constructs the drop guard immediately after atomic lockfile creation so any subsequent
-    /// write or sync failure still removes `.munio.lock`.
+    /// Rejects non-regular lock targets (such as symlinks or directories) and maps OS lock
+    /// contention directly to [`LocalStoreError::LockContended`].
     ///
     /// # Errors
     ///
-    /// Returns [`LocalStoreError::LockContended`] if the lockfile already exists, or
+    /// Returns [`LocalStoreError::LockContended`] if another handle or process holds the lock,
+    /// [`LocalStoreError::InvalidInput`] if `.munio.lock` is not a regular file, or
     /// [`LocalStoreError::Io`] on other filesystem failures.
     pub fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
         fs::create_dir_all(dir)?;
         let lock_path = dir.join(".munio.lock");
-        match OpenOptions::new()
+        let existing_lmeta = match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(LocalStoreError::InvalidInput(
+                        "lock path must be a regular file",
+                    ));
+                }
+                Some(meta)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        };
+
+        let file = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let guard = Self { lock_path };
-                file.write_all(b"locked\n")?;
-                file.sync_all()?;
-                Ok(guard)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(LocalStoreError::LockContended)
-            }
-            Err(err) => Err(LocalStoreError::Io(err)),
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let fmeta = file.metadata()?;
+        if let Some(lmeta) = existing_lmeta {
+            verify_same_regular_file(&lmeta, &fmeta)?;
+        } else if !fmeta.file_type().is_file() {
+            return Err(LocalStoreError::InvalidInput(
+                "lock path must be a regular file",
+            ));
+        }
+
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(TryLockError::WouldBlock) => Err(LocalStoreError::LockContended),
+            Err(TryLockError::Error(err)) => Err(LocalStoreError::Io(err)),
         }
     }
 }
 
 impl Drop for ExclusiveDirLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        let _ = self.file.unlock();
     }
 }
 
-/// Atomic staged file store rooted at a local directory.
+/// Atomic staged file store rooted at a dedicated local directory.
 #[derive(Debug, Clone)]
 pub struct LocalStagingStore {
     root: PathBuf,
@@ -343,37 +498,68 @@ pub struct LocalStagingStore {
 impl LocalStagingStore {
     /// Open or initialize a staged file store at `root`.
     ///
+    /// Verifies store-kind isolation (`.munio-store-kind`) and reclaims any orphaned `.tmp.*`
+    /// staging files left behind by interrupted writes under an exclusive OS lock.
+    ///
     /// # Errors
     ///
-    /// Returns [`LocalStoreError::Io`] if `root` cannot be created.
+    /// Returns [`LocalStoreError::StoreKindMismatch`] if `root` belongs to another store type,
+    /// [`LocalStoreError::LockContended`] if another writer holds the lock, or
+    /// [`LocalStoreError::Io`] if `root` cannot be initialized.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, LocalStoreError> {
         let root = root.into();
         fs::create_dir_all(&root)?;
+        let _lock = ExclusiveDirLock::acquire(&root)?;
+        ensure_store_kind(
+            &root,
+            STAGING_STORE_KIND,
+            &[
+                "floors",
+                "floors.journal",
+                "pending.journal",
+                "receipts.journal",
+                "commit.wal",
+            ],
+        )?;
+        let _ = reclaim_orphan_temp_files(&root)?;
         Ok(Self { root })
+    }
+
+    fn validate_staging_name(name: &str) -> Result<(), LocalStoreError> {
+        validate_confined_file_name(name)?;
+        if is_reserved_internal_name(name) {
+            return Err(LocalStoreError::InvalidInput(
+                "file name collides with reserved internal store name",
+            ));
+        }
+        Ok(())
     }
 
     /// Atomically write and fsync a confined artifact file under the store root.
     ///
     /// # Errors
     ///
-    /// Returns [`LocalStoreError::InvalidInput`] if `name` is not confined or `bytes` exceeds
-    /// [`MAX_STAGED_FILE_BYTES`], [`LocalStoreError::LockContended`] if the store is locked, or
-    /// [`LocalStoreError::Io`].
+    /// Returns [`LocalStoreError::InvalidInput`] if `name` is not confined, uses a reserved
+    /// internal store name, or `bytes` exceeds [`MAX_STAGED_FILE_BYTES`],
+    /// [`LocalStoreError::LockContended`] if the store is locked, or [`LocalStoreError::Io`].
     pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, LocalStoreError> {
+        Self::validate_staging_name(name)?;
         let _lock = ExclusiveDirLock::acquire(&self.root)?;
         atomic_write_and_sync(&self.root, name, bytes)
     }
 
     /// Read a confined regular artifact file from the store root, returning `Ok(None)` if absent.
     ///
-    /// Rejects symlinks, non-regular entries, and files exceeding [`MAX_STAGED_FILE_BYTES`].
+    /// Rejects reserved internal names, symlinks, non-regular entries, and files exceeding
+    /// [`MAX_STAGED_FILE_BYTES`].
     ///
     /// # Errors
     ///
-    /// Returns [`LocalStoreError::InvalidInput`] if `name` is not confined, points to a non-regular
-    /// file, or exceeds [`MAX_STAGED_FILE_BYTES`], or [`LocalStoreError::Io`] on read failure.
+    /// Returns [`LocalStoreError::InvalidInput`] if `name` is not confined, uses a reserved
+    /// internal store name, points to a non-regular file, or exceeds [`MAX_STAGED_FILE_BYTES`],
+    /// or [`LocalStoreError::Io`] on read failure.
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, LocalStoreError> {
-        validate_confined_file_name(name)?;
+        Self::validate_staging_name(name)?;
         let path = self.root.join(name);
         read_regular_file_bounded(&path, MAX_STAGED_FILE_BYTES)
     }

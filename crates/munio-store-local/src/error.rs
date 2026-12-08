@@ -13,13 +13,25 @@ pub enum LocalStoreError {
     Kernel(KernelError),
     /// Anchor-first two-phase commit could not proceed because acknowledgement is not verified.
     AnchorNotCommitted(AdvanceOutcome),
+    /// An anchored floor commit was attempted without a matching durably recorded pending intent.
+    PendingIntentRequired,
+    /// Store directory belongs to a different local store kind.
+    StoreKindMismatch {
+        /// Store kind expected by the opener.
+        expected: &'static str,
+        /// Store kind marker or conflicting layout discovered on disk.
+        found: String,
+    },
     /// Invalid file name, identifier, or record encoding supplied by caller.
     InvalidInput(&'static str),
-    /// Persisted floor file or journal record failed integrity or format validation.
+    /// Append-only journal ends with an unterminated trailing record (for example, after a
+    /// mid-write crash); callers must invoke the explicit evidence-preserving repair routine.
+    TornJournalTail(&'static str),
+    /// Persisted floor file, WAL entry, or journal record failed integrity or format validation.
     CorruptedRecord(&'static str),
-    /// Conflicting duplicate receipt recorded under the same `receipt_id`.
+    /// Conflicting duplicate receipt recorded under the same `(tenant_id, receipt_id)`.
     ConflictingReceipt,
-    /// Exclusive lock file is already held by another writer.
+    /// Exclusive OS file lock is already held by another writer.
     LockContended,
     /// Underlying filesystem IO failure.
     Io(std::io::Error),
@@ -32,10 +44,18 @@ impl fmt::Display for LocalStoreError {
             Self::AnchorNotCommitted(outcome) => {
                 write!(f, "anchor-first commit not verified: {outcome:?}")
             }
+            Self::PendingIntentRequired => f.write_str(
+                "anchor-first floor commit requires a matching durably recorded pending intent",
+            ),
+            Self::StoreKindMismatch { expected, found } => write!(
+                f,
+                "local store directory kind mismatch: expected `{expected}`, found `{found}`"
+            ),
             Self::InvalidInput(msg) => write!(f, "invalid local store input: {msg}"),
+            Self::TornJournalTail(msg) => write!(f, "torn local journal tail: {msg}"),
             Self::CorruptedRecord(msg) => write!(f, "corrupted local store record: {msg}"),
             Self::ConflictingReceipt => {
-                f.write_str("conflicting payload for already recorded receipt_id")
+                f.write_str("conflicting payload for already recorded tenant receipt_id")
             }
             Self::LockContended => f.write_str("local store exclusive lock is already held"),
             Self::Io(err) => write!(f, "local store IO error: {err}"),
@@ -49,7 +69,10 @@ impl std::error::Error for LocalStoreError {
             Self::Kernel(err) => Some(err),
             Self::Io(err) => Some(err),
             Self::AnchorNotCommitted(_)
+            | Self::PendingIntentRequired
+            | Self::StoreKindMismatch { .. }
             | Self::InvalidInput(_)
+            | Self::TornJournalTail(_)
             | Self::CorruptedRecord(_)
             | Self::ConflictingReceipt
             | Self::LockContended => None,
