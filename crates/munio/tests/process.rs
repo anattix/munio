@@ -203,7 +203,111 @@ fn binary_capability_resolve_exit_codes_match_documented_contract() {
                     stdout.contains(substr),
                     "args={args:?} expected stdout containing {substr}, got: {stdout}"
                 );
+            } else {
+                assert!(
+                    output.stdout.is_empty(),
+                    "args={args:?} expected empty stdout on error, got: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                assert!(
+                    !output.stderr.is_empty(),
+                    "args={args:?} expected diagnostic on stderr"
+                );
             }
         }
     }
+}
+
+#[test]
+fn binary_help_and_empty_option_values_match_contract() {
+    let help = Command::new(env!("CARGO_BIN_EXE_munio"))
+        .arg("--help")
+        .output();
+    assert!(help.is_ok());
+    if let Ok(output) = help {
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("--schema-only"), "help: {stdout}");
+        assert!(stdout.contains("--mdm-state"), "help: {stdout}");
+    }
+
+    let empty_cap = Command::new(env!("CARGO_BIN_EXE_munio"))
+        .args([
+            "self",
+            "capability",
+            "resolve",
+            "--capability=",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ])
+        .output();
+    assert!(empty_cap.is_ok());
+    if let Ok(output) = empty_cap {
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("empty value"), "stderr: {stderr}");
+    }
+}
+
+#[test]
+fn binary_evidence_verify_fails_closed_without_schema_only_opt_in()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let sample = concat!(
+        r#"{"schema_version":"0.2","record_id":"rec-proc-1","tenant_id":"tenant-1","#,
+        r#""authority":{"source":"self","executed_via":"self-local","origin":"native"},"#,
+        r#""critical_extensions":[],"signature":{"signer":"s","algorithm":"ml-dsa-65","#,
+        r#""digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"#,
+        r#""subject":{"kind":"asset","id":"asset-1"},"profile":"compliance-assessment","#,
+        r#""observation":{"method":"local","collected_at":"2026-12-01T00:00:00Z"},"#,
+        r#""policy_revision_digest":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","#,
+        r#""check":{"check_id":"c1","pack_id":"p1","pack_version":"1.0"},"mappings":[],"#,
+        r#""result":{"status":"pass","status_id":1}}"#
+    );
+
+    // Without --schema-only, `munio self evidence verify` MUST fail closed with exit 7 and empty stdout.
+    let mut refused_child = Command::new(env!("CARGO_BIN_EXE_munio"))
+        .args(["self", "evidence", "verify", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = refused_child.stdin.take() {
+        stdin.write_all(sample.as_bytes())?;
+    }
+    let refused = refused_child.wait_with_output()?;
+    assert_eq!(refused.status.code(), Some(7));
+    assert!(refused.stdout.is_empty());
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains("signature_verification_unavailable"),
+        "stderr: {refused_err}"
+    );
+    assert!(
+        refused_err.contains("--schema-only"),
+        "stderr: {refused_err}"
+    );
+
+    // With explicit --schema-only, structural validation succeeds and discloses unauthenticated state.
+    let mut opt_in_child = Command::new(env!("CARGO_BIN_EXE_munio"))
+        .args(["self", "evidence", "verify", "--schema-only", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = opt_in_child.stdin.take() {
+        stdin.write_all(sample.as_bytes())?;
+    }
+    let opt_in = opt_in_child.wait_with_output()?;
+    assert_eq!(opt_in.status.code(), Some(0));
+    let opt_in_out = String::from_utf8_lossy(&opt_in.stdout);
+    assert!(opt_in_out.contains(r#""status":"schema_valid_unauthenticated""#));
+    assert!(opt_in_out.contains(r#""authenticated":false"#));
+
+    Ok(())
 }

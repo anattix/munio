@@ -54,6 +54,20 @@ const RESERVED_LEGACY_SOURCE_MEMBERS: [&str; 5] = [
     "collection_metadata",
 ];
 
+/// Closed allowlist of standard member names permitted inside `legacy_source`.
+///
+/// Forward-compatible optional extension members prefixed with `x_` (with a non-empty suffix)
+/// are also permitted unless listed in [`RESERVED_LEGACY_SOURCE_MEMBERS`]; all other unknown
+/// members are rejected fail-closed.
+const ALLOWED_LEGACY_SOURCE_MEMBERS: [&str; 6] = [
+    "contract_version",
+    "original_bytes_b64",
+    "original_sha256",
+    "original_signature",
+    "unmapped_fields",
+    "critical_extensions",
+];
+
 /// Closed allowlist of permitted member names in `signature` and `legacy_source.original_signature`.
 const ALLOWED_SIGNATURE_KEYS: [&str; 4] = ["signer", "algorithm", "digest", "value"];
 
@@ -218,10 +232,23 @@ impl SignatureVerificationState {
 
 /// Context distinguishing which signature envelope is being authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SignatureContext {
-    /// Outer record signature covering canonical MCJ-1 JSON excluding `"signature"`.
+    /// Outer signature on an Evidence 0.2 record ([`DispatchBranch::Current02`]).
+    ///
+    /// Payload: [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`] concatenated with the canonical MCJ-1 JSON
+    /// of the record where `"signature"` retains only `{"algorithm": ..., "signer": ...}`
+    /// (excluding `"digest"` and `"value"`).
     OuterRecord,
-    /// Embedded legacy 0.1 `original_signature` covering decoded original canonical JSON excluding `"signature"`.
+    /// Outer signature on a direct legacy 0.1 record ([`DispatchBranch::Legacy01`]).
+    ///
+    /// Payload: untagged canonical MCJ-1 JSON of the legacy 0.1 record with the entire
+    /// `"signature"` member removed.
+    LegacyOuterRecord,
+    /// Embedded legacy 0.1 `legacy_source.original_signature` inside an imported 0.2 record.
+    ///
+    /// Payload: untagged canonical MCJ-1 JSON of the decoded original legacy 0.1 record with the
+    /// entire `"signature"` member removed.
     EmbeddedLegacyOriginal,
 }
 
@@ -231,6 +258,7 @@ impl SignatureContext {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OuterRecord => "outer_record",
+            Self::LegacyOuterRecord => "legacy_outer_record",
             Self::EmbeddedLegacyOriginal => "embedded_legacy_original",
         }
     }
@@ -262,12 +290,13 @@ pub struct SignatureEnvelope {
 ///
 /// - Implementations **must** pin the set of allowed algorithms per `signature.signer` identity
 ///   rather than trusting `signature.algorithm` unconditionally.
-/// - Implementations **must** enforce domain separation on `context` (never treating an
-///   [`SignatureContext::EmbeddedLegacyOriginal`] verification as interchangeable with
-///   [`SignatureContext::OuterRecord`]).
-/// - For `0.2` outer records ([`DispatchBranch::Current02`]), `signing_payload` is prefixed with
-///   [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`] and binds `signature.signer` and `signature.algorithm`
-///   inside the canonical MCJ-1 object. For legacy `0.1` records ([`DispatchBranch::Legacy01`] and
+/// - Implementations **must** enforce domain separation on `context` (never treating
+///   [`SignatureContext::LegacyOuterRecord`] or [`SignatureContext::EmbeddedLegacyOriginal`]
+///   verifications as interchangeable with [`SignatureContext::OuterRecord`]).
+/// - For `0.2` outer records ([`SignatureContext::OuterRecord`]), `signing_payload` is prefixed
+///   with [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`] and binds `signature.signer` and
+///   `signature.algorithm` inside the canonical MCJ-1 object (excluding `"digest"` and `"value"`).
+/// - For legacy `0.1` records ([`SignatureContext::LegacyOuterRecord`] and
 ///   [`SignatureContext::EmbeddedLegacyOriginal`]), `signing_payload` is the untagged canonical
 ///   MCJ-1 JSON with `"signature"` removed for historical `0.1` wire compatibility.
 pub trait EvidenceSignatureVerifier {
@@ -984,14 +1013,20 @@ pub fn verify_evidence_authenticated(
         "signature.value",
         &sha256,
     )?;
-    let outer_payload = match validated.branch {
-        DispatchBranch::Current02 => canonical_v02_outer_signing_payload(obj, &outer_sig)?,
-        DispatchBranch::Legacy01 => canonical_legacy_signing_payload(obj)?,
+    let (outer_context, outer_payload) = match validated.branch {
+        DispatchBranch::Current02 => (
+            SignatureContext::OuterRecord,
+            canonical_v02_outer_signing_payload(obj, &outer_sig)?,
+        ),
+        DispatchBranch::Legacy01 => (
+            SignatureContext::LegacyOuterRecord,
+            canonical_legacy_signing_payload(obj)?,
+        ),
     };
     verifier
-        .verify_signature(SignatureContext::OuterRecord, &outer_payload, &outer_sig)
+        .verify_signature(outer_context, &outer_payload, &outer_sig)
         .map_err(|_| EvidenceError::SignatureVerificationFailed {
-            context: SignatureContext::OuterRecord,
+            context: outer_context,
         })?;
 
     let mut original_signature_status = None;
@@ -2195,6 +2230,18 @@ fn verify_legacy_source(
         }
     }
 
+    // Closed member allowlist with explicit `x_`-prefixed forward-compatible extension policy.
+    for key in legacy.keys() {
+        let is_standard = ALLOWED_LEGACY_SOURCE_MEMBERS.contains(&key.as_str());
+        let is_optional_ext = key.starts_with("x_") && key.len() > 2;
+        if !is_standard && !is_optional_ext {
+            return Err(EvidenceError::SchemaViolation {
+                field: "legacy_source",
+                detail: "contains disallowed member (only documented fields and x_-prefixed extensions are permitted)",
+            });
+        }
+    }
+
     // EC-05: reject unknown legacy_source.critical_extensions.
     if let Some(crit_val) = legacy.get("critical_extensions") {
         let JsonValue::Array(items) = crit_val else {
@@ -2309,6 +2356,36 @@ fn verify_legacy_source(
     if legacy.get("original_signature") != orig_obj.get("signature") {
         return Err(EvidenceError::LegacyFieldMismatch {
             field: "legacy_source.original_signature",
+        });
+    }
+
+    // Validate declared `legacy_source.unmapped_fields` against recomputed original bytes so raw
+    // consumers cannot observe a contradictory unmapped-field list.
+    let unmapped_val = legacy
+        .get("unmapped_fields")
+        .ok_or(EvidenceError::SchemaViolation {
+            field: "legacy_source.unmapped_fields",
+            detail: "missing required array",
+        })?;
+    let JsonValue::Array(declared_items) = unmapped_val else {
+        return Err(EvidenceError::SchemaViolation {
+            field: "legacy_source.unmapped_fields",
+            detail: "expected JSON array of strings",
+        });
+    };
+    let mut declared_unmapped = Vec::with_capacity(declared_items.len());
+    for item in declared_items {
+        let JsonValue::String(name) = item else {
+            return Err(EvidenceError::SchemaViolation {
+                field: "legacy_source.unmapped_fields",
+                detail: "expected JSON array of strings",
+            });
+        };
+        declared_unmapped.push(name.clone());
+    }
+    if declared_unmapped != orig_verified.unmapped_legacy_fields {
+        return Err(EvidenceError::LegacyFieldMismatch {
+            field: "legacy_source.unmapped_fields",
         });
     }
 

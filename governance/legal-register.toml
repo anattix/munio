@@ -11,6 +11,13 @@ owner = "legal"
 scope = "Data-table license required if unicode-ident enters the resolved Cargo graph"
 
 [[records]]
+id = "LIC-002"
+subject = "OCSF Schema v1.10.0 (ocsf/ocsf-schema)"
+status = "approved-test-fixture"
+owner = "legal"
+scope = "Apache-2.0 vendored conformance test fixture subset (crates/munio-evidence/tests/fixtures/ocsf-1.10.0-schema.json, upstream commit 9695d9beb6565e2a1df49ded27d9bcbe55a38a43)"
+
+[[records]]
 id = "FTO-000"
 subject = "Tanium linear-chain exclusion"
 status = "permanent-exclusion"

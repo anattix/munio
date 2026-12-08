@@ -1055,15 +1055,6 @@ fn project_compliance(
             policy_rev,
         );
     }
-    if let Some(observation) = map.get("observation") {
-        preserve_in_unmapped(
-            &mut unmapped,
-            &mut unmapped_keys,
-            &mut truncated_fields,
-            "observation",
-            observation,
-        );
-    }
     if let Some(subject) = map.get("subject") {
         preserve_in_unmapped(
             &mut unmapped,
@@ -1386,15 +1377,6 @@ fn project_vulnerability(
             &mut truncated_fields,
             "advisory_source",
             source,
-        );
-    }
-    if let Some(observation) = map.get("observation") {
-        preserve_in_unmapped(
-            &mut unmapped,
-            &mut unmapped_keys,
-            &mut truncated_fields,
-            "observation",
-            observation,
         );
     }
     if let Some(subject) = map.get("subject") {

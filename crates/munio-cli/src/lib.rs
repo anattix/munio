@@ -160,11 +160,11 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self evidence verify [--ocsf] [--] <path|->  Schema-validate an evidence 0.2 or legacy 0.1 record (unauthenticated)"
+        "  self evidence verify [--schema-only] [--ocsf] [--] <path|->  Verify evidence (fail-closed; --schema-only for unauthenticated validation)"
     )?;
     writeln!(
         out,
-        "  self capability resolve --capability <id> --mode <m> (--profile <p> | --os-family <f> --release <r> --edition <e> --arch <a>)  Resolve a capability"
+        "  self capability resolve --capability <id> --mode <m> (--profile <p> | --os-family <f> --release <r> --edition <e> --arch <a>) [--mdm-state <state>]  Resolve a capability"
     )?;
     for module in modules {
         writeln!(out, "  {:<44} {}", module.name(), module.summary())?;
@@ -691,12 +691,21 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
 }
 
 fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    let mut schema_only = false;
     let mut include_ocsf = false;
     let mut path_arg: Option<&str> = None;
     let mut end_of_options = false;
     for arg in args {
         if !end_of_options && arg == "--" {
             end_of_options = true;
+            continue;
+        }
+        if !end_of_options && arg == "--schema-only" {
+            if schema_only {
+                let _ = writeln!(io.stderr, "error: duplicate --schema-only option");
+                return MunioExitCode::UsageError;
+            }
+            schema_only = true;
             continue;
         }
         if !end_of_options && arg == "--ocsf" {
@@ -715,7 +724,7 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         if path_arg.is_some() {
             let _ = writeln!(
                 io.stderr,
-                "error: usage: munio self evidence verify [--ocsf] [--] <path|->"
+                "error: usage: munio self evidence verify [--schema-only] [--ocsf] [--] <path|->"
             );
             return MunioExitCode::UsageError;
         }
@@ -725,10 +734,18 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
     let Some(path_arg) = path_arg else {
         let _ = writeln!(
             io.stderr,
-            "error: usage: munio self evidence verify [--ocsf] [--] <path|->"
+            "error: usage: munio self evidence verify [--schema-only] [--ocsf] [--] <path|->"
         );
         return MunioExitCode::UsageError;
     };
+
+    if !schema_only {
+        let _ = writeln!(
+            io.stderr,
+            "error [signature_verification_unavailable]: cryptographic signature verification requires configured trust roots; pass --schema-only to perform unauthenticated structural validation"
+        );
+        return MunioExitCode::PolicyRefused;
+    }
 
     let raw = match read_input_bytes(path_arg, "evidence", io) {
         Ok(bytes) => bytes,
@@ -960,6 +977,11 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
             }
             (v, 2usize)
         };
+        if val.is_empty() {
+            let safe = format_escaped_bounded(flag, 64);
+            let _ = writeln!(io.stderr, "error: empty value for `{safe}`");
+            return MunioExitCode::UsageError;
+        }
         match parsed_flag {
             CapabilityResolveFlag::Capability => {
                 if capability.is_some() {

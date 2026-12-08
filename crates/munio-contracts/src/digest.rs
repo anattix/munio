@@ -18,7 +18,7 @@ pub const DOMAIN_CAS_OBJECT_SHA256: &[u8] = b"munio:cas:object:sha256:v1\0";
 
 /// Canonical profile identifier for legacy 0.1 evidence logical `record_id` derivation
 /// (domain tag without trailing NUL).
-pub const LEGACY_RECORD_ID_DIGEST_PROFILE: &str = "munio.evidence.legacy01.record_id.v1";
+pub const LEGACY_RECORD_ID_DIGEST_PROFILE: &str = "munio:evidence:legacy01:record-id:sha256:v1";
 
 /// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
 ///
@@ -27,7 +27,7 @@ pub const LEGACY_RECORD_ID_DIGEST_PROFILE: &str = "munio.evidence.legacy01.recor
 /// unsigned `"signature"` object removed), so admitted representations of the same signed
 /// legacy content share a stable logical ID while raw input bytes remain tracked separately
 /// via `raw_sha256` / `legacy_source.original_sha256`.
-pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio.evidence.legacy01.record_id.v1\0";
+pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio:evidence:legacy01:record-id:sha256:v1\0";
 
 /// Canonical profile identifier for outer cryptographic signing payloads of Evidence 0.2 records
 /// (domain tag without trailing NUL).
@@ -334,6 +334,34 @@ mod tests {
             assert_eq!(prefix, format!("{profile}\0").as_bytes());
             assert_eq!(prefix.last(), Some(&0u8));
             assert!(!profile.as_bytes().contains(&0u8));
+            // Enforce consistent colon-separated lowercase kebab-case naming with `munio:` prefix
+            // and trailing version segment (`v<digits>`).
+            let segments: alloc::vec::Vec<&str> = profile.split(':').collect();
+            assert!(
+                segments.len() >= 4,
+                "domain profile `{profile}` must have at least 4 colon-separated segments"
+            );
+            assert_eq!(
+                segments.first().copied(),
+                Some("munio"),
+                "domain profile `{profile}` must start with `munio:`"
+            );
+            for seg in &segments {
+                assert!(
+                    !seg.is_empty()
+                        && seg
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                    "domain profile `{profile}` segment `{seg}` must be non-empty lowercase ASCII alphanumeric/hyphen"
+                );
+            }
+            let version_seg = segments.last().copied().unwrap_or("");
+            assert!(
+                version_seg.starts_with('v')
+                    && version_seg.len() > 1
+                    && version_seg.as_bytes()[1..].iter().all(u8::is_ascii_digit),
+                "domain profile `{profile}` must end with version segment `v<digits>`"
+            );
         }
 
         for (i, &(_, a)) in entries.iter().enumerate() {

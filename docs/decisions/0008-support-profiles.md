@@ -120,17 +120,36 @@ All wire `limit_id` tokens emitted by the resolver are stable, machine-readable 
   - `LIM-SP-NO-REMOTE-TARGET`: Named profile cannot serve as an agentless `remote` target.
   - `LIM-SP-NO-SELF-HOST`: Named profile cannot serve as a `self`-mode local authority host.
 
-### 4. CLI Exit Code Contract (`munio self capability resolve`)
+### 4. CLI Exit Code, Output, and Diagnostic Contract (`munio self capability resolve`)
 
 - `0` (`Ok`): Resolution succeeded with `ResolutionOutcome::Supported` or `ResolutionOutcome::Partial`.
-- `2` (`UsageError`): Invalid CLI syntax, unknown flag, duplicate flag, missing value, unsupported
-  `--mode` or `--mdm-state`, passing `--mdm-state` outside `--mode self`, or combining `--profile`
-  with raw target descriptors.
+  Emits a single canonical MCJ-1 JSON line on `stdout` and nothing on `stderr`.
+- `1` (`GeneralError`): I/O write failure, canonical JSON encoding failure, or fail-closed fallback
+  for any unclassified future `#[non_exhaustive]` `TargetError` variant. Emits diagnostic text on
+  `stderr` and no JSON response on `stdout`.
+- `2` (`UsageError`): Invalid CLI syntax, unknown flag, duplicate flag, missing or empty option
+  value (whether inline `--flag=` or separate `--flag ""`), unsupported `--mode` or `--mdm-state`,
+  passing `--mdm-state` outside `--mode self`, or combining `--profile` with raw target descriptors.
+  Emits diagnostic text on `stderr` and nothing on `stdout`.
 - `4` (`NotFound`): Unknown capability identifier (`TargetError::UnknownCapability`) or unknown
-  named support profile identifier (`TargetError::UnknownProfile`).
-- `7` (`PolicyRefused`): Resolved `ResolutionOutcome::NotSupported`, unsupported target platform
-  descriptors (`UnknownOsFamily`, `UnknownOsRelease`, `UnknownEdition`, `UnknownArchitecture`),
-  or unsatisfied integration prerequisite (`MissingIntegrationPrerequisite`).
+  named support profile identifier (`TargetError::UnknownProfile`). Emits `error [<code>]: ...` on
+  `stderr` with empty `stdout`.
+- `7` (`PolicyRefused`):
+  - Resolved `ResolutionOutcome::NotSupported`: emits the structured canonical MCJ-1 JSON response
+    on `stdout` (including `outcome`, `limit_id`, `capability`, `mode`, `profile`) and exits `7`.
+  - Unsupported target platform descriptors (`UnknownOsFamily`, `UnknownOsRelease`,
+    `UnknownEdition`, `UnknownArchitecture`) or unsatisfied integration prerequisite
+    (`MissingIntegrationPrerequisite`): emits `error [<code>]: ...` on `stderr` with empty
+    `stdout` and exits `7`.
+
+#### Diagnostic-Code Naming Convention
+
+Machine-readable diagnostic codes inside `error [<code>]: ...` follow a per-domain convention:
+`munio-support-profiles` emits lowercase `kebab-case` codes (for example, `unknown-capability`,
+`unknown-profile`, `mdm-prerequisite-unknown`), whereas `munio-evidence` and evidence CLI gates
+emit lowercase `snake_case` codes (for example, `invalid_json`, `unsupported_version`,
+`signature_verification_unavailable`, documented in `ADR-0009`). Both conventions are stable wire
+identifiers for their respective command families.
 
 ## Alternatives Considered
 

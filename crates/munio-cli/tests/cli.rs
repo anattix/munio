@@ -700,8 +700,45 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     let v02_compliance = format!(
         r#"{{"schema_version":"0.2","record_id":"rec-cli-1","tenant_id":"tenant-1","authority":{{"source":"self","executed_via":"self-local","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}},"subject":{{"kind":"asset","id":"asset-1"}},"profile":"compliance-assessment","observation":{{"method":"local","collected_at":"2026-12-01T00:00:00Z"}},"policy_revision_digest":"{dig2}","check":{{"check_id":"c1","pack_id":"p1","pack_version":"1.0"}},"mappings":[],"result":{{"status":"pass","status_id":1}}}}"#
     );
+    // Default `self evidence verify` without `--schema-only` MUST fail closed with PolicyRefused
+    // and empty stdout so callers never confuse structural validation with authentication.
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "-"],
+        v02_compliance.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused, "stderr: {err}");
+    assert!(out.is_empty(), "expected empty stdout, got: {out}");
+    assert!(
+        err.contains("signature_verification_unavailable"),
+        "stderr: {err}"
+    );
+    assert!(err.contains("--schema-only"), "stderr: {err}");
+
     let (code, out, err) = invoke(
         &["self", "evidence", "verify", "--ocsf", "-"],
+        v02_compliance.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused, "stderr: {err}");
+    assert!(out.is_empty(), "expected empty stdout, got: {out}");
+    assert!(
+        err.contains("signature_verification_unavailable"),
+        "stderr: {err}"
+    );
+
+    // Passing `--schema-only` after `--` treats it as a filename operand, not the opt-in flag.
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--", "--schema-only"],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused, "stderr: {err}");
+    assert!(out.is_empty(), "expected empty stdout, got: {out}");
+
+    // Explicit `--schema-only` enables unauthenticated structural validation + optional OCSF projection.
+    let (code, out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
         v02_compliance.as_bytes(),
         &[],
     );
@@ -721,7 +758,7 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
         r#"{{"schema_version":"0.2","record_id":"rec-cli-svc","tenant_id":"tenant-1","authority":{{"source":"self","executed_via":"self-local","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}},"subject":{{"kind":"service","id":"svc-1"}},"profile":"inventory-observation","observation":{{"method":"local","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{dig2}","result":{{"status":"collected"}}}}"#
     );
     let (code, out, err) = invoke(
-        &["self", "evidence", "verify", "--ocsf", "-"],
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
         v02_inv_service.as_bytes(),
         &[],
     );
@@ -734,7 +771,15 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
         r#"{{"schema_version":"0.2","record_id":"rec-cli-2","tenant_id":"tenant-1","authority":{{"source":"self","executed_via":"self-local","origin":"native"}},"critical_extensions":[],"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}},"subject":{{"kind":"asset","id":"asset-1"}},"profile":"execution-receipt","observation":{{"method":"local","collected_at":"2026-12-01T00:00:00Z"}},"plan_digest":"{dig2}","step_id":"s-1","recovery_class":"tested_reversal","outcome":"succeeded","result":{{"status":"succeeded"}}}}"#
     );
     let (code, out, err) = invoke(
-        &["self", "evidence", "verify", "--ocsf", "--", "-"],
+        &[
+            "self",
+            "evidence",
+            "verify",
+            "--schema-only",
+            "--ocsf",
+            "--",
+            "-",
+        ],
         v02_exec.as_bytes(),
         &[],
     );
@@ -746,7 +791,7 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
         r#"{{"tenant_id":"t1","asset":{{"asset_id":"a1","aliases":[]}},"policy_revision_digest":"{dig2}","check":{{"check_id":"c1","pack_id":"pk","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}}}}"#
     );
     let (code, out, err) = invoke(
-        &["self", "evidence", "verify", "-"],
+        &["self", "evidence", "verify", "--schema-only", "-"],
         legacy_01.as_bytes(),
         &[],
     );
@@ -756,7 +801,7 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
 
     let unsupported = r#"{"schema_version":"0.3","record_id":"r"}"#;
     let (code, _out, err) = invoke(
-        &["self", "evidence", "verify", "-"],
+        &["self", "evidence", "verify", "--schema-only", "-"],
         unsupported.as_bytes(),
         &[],
     );
@@ -765,7 +810,13 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
 
     // Evidence input diagnostics accurately label evidence files/stdin (never "plan").
     let (code, _out, err) = invoke(
-        &["self", "evidence", "verify", "/nonexistent/munio-ev.json"],
+        &[
+            "self",
+            "evidence",
+            "verify",
+            "--schema-only",
+            "/nonexistent/munio-ev.json",
+        ],
         b"",
         &[],
     );
@@ -777,7 +828,11 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir_arg = tmp_dir.to_string_lossy().into_owned();
-    let (code, _out, err) = invoke(&["self", "evidence", "verify", &dir_arg], b"", &[]);
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", &dir_arg],
+        b"",
+        &[],
+    );
     assert_eq!(code, MunioExitCode::ValidationError);
     assert!(err.contains("evidence input"), "stderr: {err}");
     assert!(err.contains("regular file"), "stderr: {err}");
@@ -785,7 +840,11 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
 
     let oversize_len = usize::try_from(MAX_PLAN_INPUT_BYTES + 1).unwrap_or(16 * 1024 * 1024 + 1);
     let oversize = vec![b' '; oversize_len];
-    let (code, _out, err) = invoke(&["self", "evidence", "verify", "-"], &oversize, &[]);
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "-"],
+        &oversize,
+        &[],
+    );
     assert_eq!(code, MunioExitCode::ValidationError);
     assert!(
         err.contains("evidence input from stdin exceeds maximum size"),
@@ -800,6 +859,20 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     let (code, _out, _err) = invoke(&["self", "evidence", "verify"], b"", &[]);
     assert_eq!(code, MunioExitCode::UsageError);
     let (code, _out, err) = invoke(
+        &[
+            "self",
+            "evidence",
+            "verify",
+            "--schema-only",
+            "--schema-only",
+            "-",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::UsageError);
+    assert!(err.contains("duplicate --schema-only"), "stderr: {err}");
+    let (code, _out, err) = invoke(
         &["self", "evidence", "verify", "--ocsf", "--ocsf", "-"],
         b"",
         &[],
@@ -811,7 +884,7 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     let (code, _out, _err) = invoke(&["self", "evidence", "verify", "-", "extra"], b"", &[]);
     assert_eq!(code, MunioExitCode::UsageError);
 
-    // Depth-boundary evidence record at exact MCJ1_MAX_DEPTH succeeds with `--ocsf` via headroom truncation.
+    // Depth-boundary evidence record at exact MCJ1_MAX_DEPTH succeeds with `--schema-only --ocsf` via headroom truncation.
     let mut deep_json = String::from("\"leaf\"");
     for _ in 0..62 {
         deep_json = format!("{{\"k\":{deep_json}}}");
@@ -820,7 +893,7 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
         r#"{{"schema_version":"0.2","record_id":"rec-deep-cli","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}},"subject":{{"kind":"device","id":"dev-deep","extra":{deep_json}}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","result":{{"status":"collected"}}}}"#
     );
     let (code, out, err) = invoke(
-        &["self", "evidence", "verify", "--ocsf", "-"],
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
         deep_evidence.as_bytes(),
         &[],
     );
@@ -1454,10 +1527,94 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
             "--mdm-state",
             "unavailable",
         ][..],
+        // Empty inline or separate option values must fail with UsageError (exit 2), never reach resolver.
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability=",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode=",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile=",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--os-family=",
+            "--release",
+            "ubuntu-24.04",
+            "--edition",
+            "server",
+            "--arch",
+            "x86_64",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "INT-007",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-MAC-ARM64",
+            "--mdm-state=",
+        ][..],
     ] {
-        let (c, _, _) = invoke(bad_args, b"", &[]);
-        assert_eq!(c, MunioExitCode::UsageError, "args: {bad_args:?}");
+        let (c, out, err) = invoke(bad_args, b"", &[]);
+        assert_eq!(
+            c,
+            MunioExitCode::UsageError,
+            "args: {bad_args:?} err: {err}"
+        );
+        assert!(
+            out.is_empty(),
+            "expected empty stdout for args: {bad_args:?}"
+        );
     }
+
+    // Usage output documents both `--schema-only` and `--mdm-state`.
+    let (help_code, help_out, _help_err) = invoke(&["--help"], b"", &[]);
+    assert_eq!(help_code, MunioExitCode::Ok);
+    assert!(help_out.contains("--schema-only"), "help: {help_out}");
+    assert!(help_out.contains("--mdm-state"), "help: {help_out}");
 }
 
 #[test]
@@ -1472,7 +1629,7 @@ fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
         r#"{{"schema_version":"0.2","record_id":"rec-big-str","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{dig_a}"}},"subject":{{"kind":"device","id":"dev-01","blob":"{big_str}"}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{dig_b}","result":{{"status":"collected"}}}}"#
     );
     let (code, out, err) = invoke(
-        &["self", "evidence", "verify", "--ocsf", "-"],
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
         near_str_limit.as_bytes(),
         &[],
     );
@@ -1501,7 +1658,7 @@ fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
         r#"{{"schema_version":"0.2","record_id":"rec-big-nodes","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{dig_a}"}},"subject":{{"kind":"device","id":"dev-02","items":[{nums}]}},"profile":"inventory-observation","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"inventory_schema_version":"0.2","snapshot_digest":"{dig_b}","result":{{"status":"collected"}}}}"#
     );
     let (code, out, err) = invoke(
-        &["self", "evidence", "verify", "--ocsf", "-"],
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
         near_node_limit.as_bytes(),
         &[],
     );
@@ -1527,7 +1684,7 @@ fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
         r#"{{"schema_version":"0.2","record_id":"rec-big-vuln","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{dig_a}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"vulnerability-finding","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z"}},"vulnerability_aliases":[{aliases}],"advisory_source":{{"format":"csaf","document_id":"CSAF-1","revision":"1"}},"result":{{"status":"affected"}}}}"#
     );
     let (code, out, err) = invoke(
-        &["self", "evidence", "verify", "--ocsf", "-"],
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
         huge_vulns.as_bytes(),
         &[],
     );
@@ -1570,7 +1727,7 @@ fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
     let exact_limit_legacy = format!("{base_legacy_prefix}{huge_key}\":1}}");
 
     let (code_plain, out_plain, err_plain) = invoke(
-        &["self", "evidence", "verify", "-"],
+        &["self", "evidence", "verify", "--schema-only", "-"],
         exact_limit_legacy.as_bytes(),
         &[],
     );
@@ -1589,7 +1746,7 @@ fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
     );
 
     let (code_ocsf, out_ocsf, err_ocsf) = invoke(
-        &["self", "evidence", "verify", "--ocsf", "-"],
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
         exact_limit_legacy.as_bytes(),
         &[],
     );
@@ -1622,8 +1779,8 @@ fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
     let safe_legacy = format!("{base_legacy_prefix}{safe_key}\":1}}");
 
     for args in [
-        &["self", "evidence", "verify", "-"][..],
-        &["self", "evidence", "verify", "--ocsf", "-"][..],
+        &["self", "evidence", "verify", "--schema-only", "-"][..],
+        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"][..],
     ] {
         let (code_safe, out_safe, err_safe) = invoke(args, safe_legacy.as_bytes(), &[]);
         assert_eq!(

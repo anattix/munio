@@ -43,7 +43,7 @@ const FIXTURES: &[FixtureCase] = &[
         branch: "0.2",
         expect_accept: true,
         violates: None,
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
     },
     FixtureCase {
         id: "EF-03",
@@ -57,7 +57,7 @@ const FIXTURES: &[FixtureCase] = &[
         branch: "0.2",
         expect_accept: true,
         violates: None,
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:72ff2b447fd7263e8faa2dac52d0bb8da4c87d3c75eef4744059d2c82ebb16ce\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-02\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\",\"legacy_aliases\":[{\"namespace\":\"hostname\",\"value\":\"ward-3-ws-07\"}]},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:05:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W3sibmFtZXNwYWNlIjoiaG9zdG5hbWUiLCJ2YWx1ZSI6IndhcmQtMy13cy0wNyJ9XX0sInBvbGljeV9yZXZpc2lvbl9kaWdlc3QiOiJzaGEyNTY6MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsImNoZWNrIjp7ImNoZWNrX2lkIjoiZml4dHVyZSIsInBhY2tfaWQiOiJmaXh0dXJlIiwicGFja192ZXJzaW9uIjoiMC4xIn0sIm1hcHBpbmdzIjpbXSwib2JzZXJ2YXRpb24iOnsibWV0aG9kIjoiYWdlbnQiLCJjb2xsZWN0ZWRfYXQiOiIyMDI2LTEyLTAxVDAwOjAwOjAwWiIsInZhbHVlIjoiZml4dHVyZSJ9LCJyZXN1bHQiOnsib2NzZl9jbGFzc191aWQiOjIwMDMsInN0YXR1c19pZCI6MX0sInNpZ25hdHVyZSI6eyJzaWduZXIiOiJmaXh0dXJlIiwiYWxnb3JpdGhtIjoiZml4dHVyZSIsImRpZ2VzdCI6InNoYTI1NjoyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyIn0sInhfc2l0ZV9ub3RlIjoidW5rbm93biBvcHRpb25hbCAwLjEgZmllbGQga2VwdCBpbiB0aGUgb3JpZ2luYWwgYnl0ZXMifQ==\",\"original_sha256\":\"3c7ea75961d866cdc2abe32e7fdf1379037e02d0a437e81d716761d1362b646f\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[\"x_site_note\"]}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:35e8669a3410720ad71edf4f1e836da71cff70f9c02ed599cbb8c0d8e1380a9d\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-02\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\",\"legacy_aliases\":[{\"namespace\":\"hostname\",\"value\":\"ward-3-ws-07\"}]},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:05:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W3sibmFtZXNwYWNlIjoiaG9zdG5hbWUiLCJ2YWx1ZSI6IndhcmQtMy13cy0wNyJ9XX0sInBvbGljeV9yZXZpc2lvbl9kaWdlc3QiOiJzaGEyNTY6MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsImNoZWNrIjp7ImNoZWNrX2lkIjoiZml4dHVyZSIsInBhY2tfaWQiOiJmaXh0dXJlIiwicGFja192ZXJzaW9uIjoiMC4xIn0sIm1hcHBpbmdzIjpbXSwib2JzZXJ2YXRpb24iOnsibWV0aG9kIjoiYWdlbnQiLCJjb2xsZWN0ZWRfYXQiOiIyMDI2LTEyLTAxVDAwOjAwOjAwWiIsInZhbHVlIjoiZml4dHVyZSJ9LCJyZXN1bHQiOnsib2NzZl9jbGFzc191aWQiOjIwMDMsInN0YXR1c19pZCI6MX0sInNpZ25hdHVyZSI6eyJzaWduZXIiOiJmaXh0dXJlIiwiYWxnb3JpdGhtIjoiZml4dHVyZSIsImRpZ2VzdCI6InNoYTI1NjoyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyIn0sInhfc2l0ZV9ub3RlIjoidW5rbm93biBvcHRpb25hbCAwLjEgZmllbGQga2VwdCBpbiB0aGUgb3JpZ2luYWwgYnl0ZXMifQ==\",\"original_sha256\":\"3c7ea75961d866cdc2abe32e7fdf1379037e02d0a437e81d716761d1362b646f\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[\"x_site_note\"]}}",
     },
     FixtureCase {
         id: "EF-05",
@@ -120,35 +120,35 @@ const FIXTURES: &[FixtureCase] = &[
         branch: "0.2",
         expect_accept: false,
         violates: Some("EC-03"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"native\",\"import_ref\":null},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"native\",\"import_ref\":null},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
     },
     FixtureCase {
         id: "EF-14",
         branch: "0.2",
         expect_accept: false,
         violates: Some("EC-02"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":null},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":null},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
     },
     FixtureCase {
         id: "EF-15",
         branch: "0.2",
         expect_accept: false,
         violates: Some("EC-05"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[],\"original_authority\":{\"source\":\"server\",\"origin\":\"native\"}}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[],\"original_authority\":{\"source\":\"server\",\"origin\":\"native\"}}}",
     },
     FixtureCase {
         id: "EF-16",
         branch: "0.2",
         expect_accept: false,
         violates: Some("EC-05"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-11-30T00:00:00Z\",\"value\":\"fixture\",\"clock_uncertainty_ms\":5},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-11-30T00:00:00Z\",\"value\":\"fixture\",\"clock_uncertainty_ms\":5},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
     },
     FixtureCase {
         id: "EF-17",
         branch: "0.2",
         expect_accept: false,
         violates: Some("EC-04"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
     },
     FixtureCase {
         id: "EF-18",
@@ -162,7 +162,7 @@ const FIXTURES: &[FixtureCase] = &[
         branch: "0.2",
         expect_accept: false,
         violates: Some("EC-08"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"failed\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"failed\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[]}}",
     },
     FixtureCase {
         id: "EF-20",
@@ -253,28 +253,28 @@ const FIXTURES: &[FixtureCase] = &[
         branch: "0.2",
         expect_accept: true,
         violates: None,
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[],\"x_import_tool_version\":\"future-optional-v1\"}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[],\"x_import_tool_version\":\"future-optional-v1\"}}",
     },
     FixtureCase {
         id: "EF-33",
         branch: "0.2",
         expect_accept: false,
         violates: Some("EC-05"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[],\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-11-30T00:00:00Z\",\"value\":\"fabricated\"}}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[],\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-11-30T00:00:00Z\",\"value\":\"fabricated\"}}}",
     },
     FixtureCase {
         id: "EF-34",
         branch: "0.2",
         expect_accept: false,
         violates: Some("EC-05"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:72ff2b447fd7263e8faa2dac52d0bb8da4c87d3c75eef4744059d2c82ebb16ce\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-02\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\",\"legacy_aliases\":[{\"namespace\":\"hostname\",\"value\":\"ward-3-ws-07\"}],\"aliases\":[{\"issuer\":\"fabricated\",\"realm\":\"fabricated\",\"namespace\":\"hostname\",\"value\":\"ward-3-ws-07\",\"uniqueness_scope\":\"tenant\",\"authority_class\":\"authoritative\"}]},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:05:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W3sibmFtZXNwYWNlIjoiaG9zdG5hbWUiLCJ2YWx1ZSI6IndhcmQtMy13cy0wNyJ9XX0sInBvbGljeV9yZXZpc2lvbl9kaWdlc3QiOiJzaGEyNTY6MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsImNoZWNrIjp7ImNoZWNrX2lkIjoiZml4dHVyZSIsInBhY2tfaWQiOiJmaXh0dXJlIiwicGFja192ZXJzaW9uIjoiMC4xIn0sIm1hcHBpbmdzIjpbXSwib2JzZXJ2YXRpb24iOnsibWV0aG9kIjoiYWdlbnQiLCJjb2xsZWN0ZWRfYXQiOiIyMDI2LTEyLTAxVDAwOjAwOjAwWiIsInZhbHVlIjoiZml4dHVyZSJ9LCJyZXN1bHQiOnsib2NzZl9jbGFzc191aWQiOjIwMDMsInN0YXR1c19pZCI6MX0sInNpZ25hdHVyZSI6eyJzaWduZXIiOiJmaXh0dXJlIiwiYWxnb3JpdGhtIjoiZml4dHVyZSIsImRpZ2VzdCI6InNoYTI1NjoyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyIn0sInhfc2l0ZV9ub3RlIjoidW5rbm93biBvcHRpb25hbCAwLjEgZmllbGQga2VwdCBpbiB0aGUgb3JpZ2luYWwgYnl0ZXMifQ==\",\"original_sha256\":\"3c7ea75961d866cdc2abe32e7fdf1379037e02d0a437e81d716761d1362b646f\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[\"x_site_note\"]}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:35e8669a3410720ad71edf4f1e836da71cff70f9c02ed599cbb8c0d8e1380a9d\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-02\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\",\"legacy_aliases\":[{\"namespace\":\"hostname\",\"value\":\"ward-3-ws-07\"}],\"aliases\":[{\"issuer\":\"fabricated\",\"realm\":\"fabricated\",\"namespace\":\"hostname\",\"value\":\"ward-3-ws-07\",\"uniqueness_scope\":\"tenant\",\"authority_class\":\"authoritative\"}]},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:05:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W3sibmFtZXNwYWNlIjoiaG9zdG5hbWUiLCJ2YWx1ZSI6IndhcmQtMy13cy0wNyJ9XX0sInBvbGljeV9yZXZpc2lvbl9kaWdlc3QiOiJzaGEyNTY6MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsImNoZWNrIjp7ImNoZWNrX2lkIjoiZml4dHVyZSIsInBhY2tfaWQiOiJmaXh0dXJlIiwicGFja192ZXJzaW9uIjoiMC4xIn0sIm1hcHBpbmdzIjpbXSwib2JzZXJ2YXRpb24iOnsibWV0aG9kIjoiYWdlbnQiLCJjb2xsZWN0ZWRfYXQiOiIyMDI2LTEyLTAxVDAwOjAwOjAwWiIsInZhbHVlIjoiZml4dHVyZSJ9LCJyZXN1bHQiOnsib2NzZl9jbGFzc191aWQiOjIwMDMsInN0YXR1c19pZCI6MX0sInNpZ25hdHVyZSI6eyJzaWduZXIiOiJmaXh0dXJlIiwiYWxnb3JpdGhtIjoiZml4dHVyZSIsImRpZ2VzdCI6InNoYTI1NjoyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyIn0sInhfc2l0ZV9ub3RlIjoidW5rbm93biBvcHRpb25hbCAwLjEgZmllbGQga2VwdCBpbiB0aGUgb3JpZ2luYWwgYnl0ZXMifQ==\",\"original_sha256\":\"3c7ea75961d866cdc2abe32e7fdf1379037e02d0a437e81d716761d1362b646f\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[\"x_site_note\"]}}",
     },
     FixtureCase {
         id: "EF-35",
         branch: "0.2",
         expect_accept: false,
         violates: Some("EC-05"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:498ea3f03a14fe2194f806aab7b48bf88fbc6112496135d188cfc0e7275e0892\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[],\"critical_extensions\":[\"munio.ext.legacy-unknown-critical\"]}}",
+        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-fixture-01\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"fixture\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\",\"value\":\"fixture\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"fixture\",\"pack_id\":\"fixture\",\"pack_version\":\"0.1\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.1\",\"original_signature_check\":\"verified\"},\"legacy_source\":{\"contract_version\":\"0.1\",\"original_bytes_b64\":\"eyJ0ZW5hbnRfaWQiOiJmaXh0dXJlIiwiYXNzZXQiOnsiYXNzZXRfaWQiOiJmaXh0dXJlIiwiYWxpYXNlcyI6W119LCJwb2xpY3lfcmV2aXNpb25fZGlnZXN0Ijoic2hhMjU2OjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJjaGVjayI6eyJjaGVja19pZCI6ImZpeHR1cmUiLCJwYWNrX2lkIjoiZml4dHVyZSIsInBhY2tfdmVyc2lvbiI6IjAuMSJ9LCJtYXBwaW5ncyI6W10sIm9ic2VydmF0aW9uIjp7Im1ldGhvZCI6ImFnZW50IiwiY29sbGVjdGVkX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMFoiLCJ2YWx1ZSI6ImZpeHR1cmUifSwicmVzdWx0Ijp7Im9jc2ZfY2xhc3NfdWlkIjoyMDAzLCJzdGF0dXNfaWQiOjF9LCJzaWduYXR1cmUiOnsic2lnbmVyIjoiZml4dHVyZSIsImFsZ29yaXRobSI6ImZpeHR1cmUiLCJkaWdlc3QiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9fQ==\",\"original_sha256\":\"385cd558b839ef6f74b2e27332e5c414197bd9af3c01f540d8216aa412260766\",\"original_signature\":{\"signer\":\"fixture\",\"algorithm\":\"fixture\",\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"unmapped_fields\":[],\"critical_extensions\":[\"munio.ext.legacy-unknown-critical\"]}}",
     },
 ];
 
@@ -533,11 +533,26 @@ fn evidence_error_codes_display_and_status_mapping_cover_all_variants()
         ),
         (
             EvidenceError::SignatureVerificationFailed {
+                context: SignatureContext::LegacyOuterRecord,
+            },
+            "signature_verification_failed",
+        ),
+        (
+            EvidenceError::SignatureVerificationFailed {
                 context: SignatureContext::EmbeddedLegacyOriginal,
             },
             "signature_verification_failed",
         ),
     ];
+    assert_eq!(SignatureContext::OuterRecord.as_str(), "outer_record");
+    assert_eq!(
+        SignatureContext::LegacyOuterRecord.as_str(),
+        "legacy_outer_record"
+    );
+    assert_eq!(
+        SignatureContext::EmbeddedLegacyOriginal.as_str(),
+        "embedded_legacy_original"
+    );
     for (err, expected_code) in errors {
         assert_eq!(err.code(), expected_code);
         assert!(!format!("{err}").is_empty());
@@ -1194,15 +1209,17 @@ struct RecordedCall {
 
 struct RecordingSignatureVerifier {
     accept_outer: bool,
-    accept_legacy: bool,
+    accept_legacy_outer: bool,
+    accept_embedded_legacy: bool,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
 impl RecordingSignatureVerifier {
-    fn new(accept_outer: bool, accept_legacy: bool) -> Self {
+    fn new(accept_outer: bool, accept_legacy_outer: bool, accept_embedded_legacy: bool) -> Self {
         Self {
             accept_outer,
-            accept_legacy,
+            accept_legacy_outer,
+            accept_embedded_legacy,
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -1228,7 +1245,9 @@ impl EvidenceSignatureVerifier for RecordingSignatureVerifier {
         });
         let ok = match context {
             SignatureContext::OuterRecord => self.accept_outer,
-            SignatureContext::EmbeddedLegacyOriginal => self.accept_legacy,
+            SignatureContext::LegacyOuterRecord => self.accept_legacy_outer,
+            SignatureContext::EmbeddedLegacyOriginal => self.accept_embedded_legacy,
+            _ => false,
         };
         if ok {
             Ok(())
@@ -1303,7 +1322,7 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
     // 1. Native record (EF-05) and extension-bearing native record (EF-10): domain-separated v0.2
     //    outer signing payload binding `signature.signer` + `signature.algorithm` while preserving
     //    `x_site_note`, `x_rack`, `x_probe_build` and excluding `signature.digest` / `signature.value`.
-    let ok_all = RecordingSignatureVerifier::new(true, true);
+    let ok_all = RecordingSignatureVerifier::new(true, true, true);
     let auth_native = verify_evidence_authenticated(ef05.payload.as_bytes(), sha256, &ok_all)?;
     assert_eq!(
         auth_native.evidence().signature_verification(),
@@ -1388,22 +1407,45 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
     assert!(ext_payload_str.contains("\"signature\":{\"algorithm\":"));
     assert!(!ext_payload_str.contains("\"digest\""));
 
-    // 2. Direct legacy 0.1 record (EF-03): single OuterRecord call covering `x_site_note`
+    // 2. Direct legacy 0.1 record (EF-03): single LegacyOuterRecord call covering `x_site_note`
     //    using historical untagged canonical MCJ-1 bytes.
     let auth_leg = verify_evidence_authenticated(ef03.payload.as_bytes(), sha256, &ok_all)?;
     assert_eq!(auth_leg.evidence().branch(), DispatchBranch::Legacy01);
     assert_eq!(auth_leg.original_signature_status(), None);
     let leg_calls = ok_all.take_calls();
     assert_eq!(leg_calls.len(), 1);
-    assert_eq!(leg_calls[0].context, SignatureContext::OuterRecord);
+    assert_eq!(leg_calls[0].context, SignatureContext::LegacyOuterRecord);
     assert_eq!(
         leg_calls[0].signing_payload,
         expected_legacy_signing_payload(ef03.payload)?
     );
     assert!(std::str::from_utf8(&leg_calls[0].signing_payload)?.contains("\"x_site_note\""));
 
+    // 2b. Policy separation: verifier allowing current 0.2 OuterRecord while rejecting direct
+    //     legacy 0.1 LegacyOuterRecord accepts EF-05 and rejects EF-03 fail-closed.
+    let v02_only_policy = RecordingSignatureVerifier::new(true, false, false);
+    assert!(
+        verify_evidence_authenticated(ef05.payload.as_bytes(), sha256, &v02_only_policy).is_ok()
+    );
+    let v02_calls = v02_only_policy.take_calls();
+    assert_eq!(v02_calls.len(), 1);
+    assert_eq!(v02_calls[0].context, SignatureContext::OuterRecord);
+
+    assert_eq!(
+        verify_evidence_authenticated(ef03.payload.as_bytes(), sha256, &v02_only_policy),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::LegacyOuterRecord,
+        })
+    );
+    let rejected_leg_calls = v02_only_policy.take_calls();
+    assert_eq!(rejected_leg_calls.len(), 1);
+    assert_eq!(
+        rejected_leg_calls[0].context,
+        SignatureContext::LegacyOuterRecord
+    );
+
     // 3. Forged outer signature rejected fail-closed on first call (never invokes embedded check).
-    let fail_outer = RecordingSignatureVerifier::new(false, true);
+    let fail_outer = RecordingSignatureVerifier::new(false, true, true);
     assert_eq!(
         verify_evidence_authenticated(ef02.payload.as_bytes(), sha256, &fail_outer),
         Err(EvidenceError::SignatureVerificationFailed {
@@ -1461,7 +1503,7 @@ fn authenticated_verification_checks_outer_and_embedded_legacy_signatures()
         }
     );
 
-    let fail_legacy = RecordingSignatureVerifier::new(true, false);
+    let fail_legacy = RecordingSignatureVerifier::new(true, true, false);
     assert_eq!(
         verify_evidence_authenticated(ef02.payload.as_bytes(), sha256, &fail_legacy),
         Err(EvidenceError::SignatureVerificationFailed {
@@ -1910,7 +1952,7 @@ fn pq_inline_signature_value_accepts_mldsa65_and_mldsa87_and_rejects_malformed()
         .iter()
         .find(|f| f.id == "EF-05")
         .ok_or("missing EF-05")?;
-    let verifier = RecordingSignatureVerifier::new(true, true);
+    let verifier = RecordingSignatureVerifier::new(true, true, true);
 
     for (alg, b64, dig) in [
         ("ml-dsa-65", &mldsa65_b64, &mldsa65_dig),
@@ -2256,7 +2298,7 @@ fn signature_envelope_closed_schema_inline_digest_binding_and_trust_boundary_sep
     ));
 
     // 3. `AuthenticatedEvidence` strips unbound signature envelope fields from `authenticated_record()`.
-    let verifier = RecordingSignatureVerifier::new(true, true);
+    let verifier = RecordingSignatureVerifier::new(true, true, true);
 
     // 3a. Current 0.2 record: `authenticated_record().signature` keeps only `{algorithm, signer}`.
     let mut v02_inline = mcj1::parse(ef05.payload)?;
@@ -2485,6 +2527,119 @@ fn native_v02_rejects_import_provenance_and_non_null_import_ref()
     assert!(
         validate_evidence_schema_bytes(rec_omitted_ref.to_canonical_string()?.as_bytes(), sha256)
             .is_ok()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn legacy_source_enforces_unmapped_fields_consistency_and_closed_member_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ef02 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-02")
+        .ok_or("missing EF-02")?;
+    let ef04 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-04")
+        .ok_or("missing EF-04")?;
+
+    // 1. Contradictory `legacy_source.unmapped_fields` (extra entry when original has none).
+    let mut extra_unmapped = mcj1::parse(ef02.payload)?;
+    if let JsonValue::Object(ref mut m) = extra_unmapped
+        && let Some(JsonValue::Object(ls)) = m.get_mut("legacy_source")
+    {
+        ls.insert(
+            "unmapped_fields".to_owned(),
+            JsonValue::Array(vec![JsonValue::String("x_fabricated".to_owned())]),
+        );
+    }
+    assert_eq!(
+        validate_evidence_schema_bytes(extra_unmapped.to_canonical_string()?.as_bytes(), sha256),
+        Err(EvidenceError::LegacyFieldMismatch {
+            field: "legacy_source.unmapped_fields",
+        })
+    );
+
+    // 2. Contradictory `legacy_source.unmapped_fields` (omitting `x_site_note` present in EF-04).
+    let mut dropped_unmapped = mcj1::parse(ef04.payload)?;
+    if let JsonValue::Object(ref mut m) = dropped_unmapped
+        && let Some(JsonValue::Object(ls)) = m.get_mut("legacy_source")
+    {
+        ls.insert("unmapped_fields".to_owned(), JsonValue::Array(vec![]));
+    }
+    assert_eq!(
+        validate_evidence_schema_bytes(dropped_unmapped.to_canonical_string()?.as_bytes(), sha256),
+        Err(EvidenceError::LegacyFieldMismatch {
+            field: "legacy_source.unmapped_fields",
+        })
+    );
+
+    // 3. Missing `legacy_source.unmapped_fields` is rejected with SchemaViolation.
+    let mut missing_unmapped = mcj1::parse(ef02.payload)?;
+    if let JsonValue::Object(ref mut m) = missing_unmapped
+        && let Some(JsonValue::Object(ls)) = m.get_mut("legacy_source")
+    {
+        ls.remove("unmapped_fields");
+    }
+    assert_eq!(
+        validate_evidence_schema_bytes(missing_unmapped.to_canonical_string()?.as_bytes(), sha256),
+        Err(EvidenceError::SchemaViolation {
+            field: "legacy_source.unmapped_fields",
+            detail: "missing required array",
+        })
+    );
+
+    // 4. Non-array or non-string element in `legacy_source.unmapped_fields` is rejected.
+    for bad_val in [
+        JsonValue::String("x_site_note".to_owned()),
+        JsonValue::Array(vec![JsonValue::Int(42)]),
+    ] {
+        let mut bad_unmapped = mcj1::parse(ef02.payload)?;
+        if let JsonValue::Object(ref mut m) = bad_unmapped
+            && let Some(JsonValue::Object(ls)) = m.get_mut("legacy_source")
+        {
+            ls.insert("unmapped_fields".to_owned(), bad_val);
+        }
+        assert_eq!(
+            validate_evidence_schema_bytes(bad_unmapped.to_canonical_string()?.as_bytes(), sha256),
+            Err(EvidenceError::SchemaViolation {
+                field: "legacy_source.unmapped_fields",
+                detail: "expected JSON array of strings",
+            })
+        );
+    }
+
+    // 5. Disallowed non-reserved, non-`x_` members (and bare `"x_"`) in `legacy_source` are rejected.
+    for bad_key in ["rogue_member", "x_", "extra_metadata"] {
+        let mut bad_member = mcj1::parse(ef02.payload)?;
+        if let JsonValue::Object(ref mut m) = bad_member
+            && let Some(JsonValue::Object(ls)) = m.get_mut("legacy_source")
+        {
+            ls.insert(bad_key.to_owned(), JsonValue::Bool(true));
+        }
+        assert_eq!(
+            validate_evidence_schema_bytes(bad_member.to_canonical_string()?.as_bytes(), sha256),
+            Err(EvidenceError::SchemaViolation {
+                field: "legacy_source",
+                detail: "contains disallowed member (only documented fields and x_-prefixed extensions are permitted)",
+            }),
+            "key `{bad_key}` in legacy_source must be rejected"
+        );
+    }
+
+    // 6. Valid `x_`-prefixed optional extension remains accepted.
+    let mut ok_ext = mcj1::parse(ef02.payload)?;
+    if let JsonValue::Object(ref mut m) = ok_ext
+        && let Some(JsonValue::Object(ls)) = m.get_mut("legacy_source")
+    {
+        ls.insert(
+            "x_adapter_build".to_owned(),
+            JsonValue::String("build-1".to_owned()),
+        );
+    }
+    assert!(
+        validate_evidence_schema_bytes(ok_ext.to_canonical_string()?.as_bytes(), sha256).is_ok()
     );
 
     Ok(())

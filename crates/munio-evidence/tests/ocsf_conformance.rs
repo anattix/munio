@@ -23,6 +23,9 @@ use munio_evidence::verifier::{
 };
 
 const OCSF_SCHEMA_JSON: &str = include_str!("fixtures/ocsf-1.10.0-schema.json");
+const OCSF_PROVENANCE_JSON: &str = include_str!("fixtures/ocsf-1.10.0-provenance.json");
+const PINNED_OCSF_FIXTURE_SHA256: &str =
+    "00d4c032ac6c8896dda50e187255b1febd0b6926b8a7515af1f78f42dc4e858b";
 const DIG_A: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const DIG_B: &str = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 const DIG_C: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
@@ -771,5 +774,124 @@ fn ocsf_compliance_status_captions_conform_for_all_supported_status_ids()
             return Err("expected compliance object".into());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn ocsf_fixture_matches_pinned_provenance_manifest() -> Result<(), Box<dyn std::error::Error>> {
+    let actual_sha256 = sha256(OCSF_SCHEMA_JSON.as_bytes()).to_hex();
+    assert_eq!(
+        actual_sha256, PINNED_OCSF_FIXTURE_SHA256,
+        "OCSF fixture SHA-256 drifted from pinned constant"
+    );
+
+    let prov = match mcj1::parse(OCSF_PROVENANCE_JSON)? {
+        JsonValue::Object(map) => map,
+        _ => return Err("provenance manifest must be a JSON object".into()),
+    };
+    let schema = load_schema_root()?;
+
+    assert_eq!(
+        prov.get("fixture_file"),
+        Some(&JsonValue::String("ocsf-1.10.0-schema.json".to_owned()))
+    );
+    assert_eq!(
+        prov.get("fixture_sha256"),
+        Some(&JsonValue::String(actual_sha256))
+    );
+    assert_eq!(
+        prov.get("schema_version"),
+        Some(&JsonValue::String(OCSF_SCHEMA_VERSION.to_owned()))
+    );
+    assert_eq!(
+        schema.get("ocsf_version"),
+        Some(&JsonValue::String(OCSF_SCHEMA_VERSION.to_owned()))
+    );
+
+    let Some(JsonValue::Object(upstream)) = prov.get("upstream") else {
+        return Err("missing upstream object in provenance manifest".into());
+    };
+    assert_eq!(
+        upstream.get("repository"),
+        Some(&JsonValue::String(
+            "https://github.com/ocsf/ocsf-schema".to_owned()
+        ))
+    );
+    assert_eq!(
+        upstream.get("tag"),
+        Some(&JsonValue::String("v1.10.0".to_owned()))
+    );
+    assert_eq!(
+        upstream.get("commit"),
+        Some(&JsonValue::String(
+            "9695d9beb6565e2a1df49ded27d9bcbe55a38a43".to_owned()
+        ))
+    );
+    assert_eq!(
+        upstream.get("license"),
+        Some(&JsonValue::String("Apache-2.0".to_owned()))
+    );
+
+    let extract_string_set = |val: Option<&JsonValue>| -> Result<BTreeSet<String>, String> {
+        let Some(JsonValue::Array(items)) = val else {
+            return Err("expected string array in provenance manifest".to_owned());
+        };
+        let mut out = BTreeSet::new();
+        for item in items {
+            let JsonValue::String(s) = item else {
+                return Err("expected string element in provenance array".to_owned());
+            };
+            out.insert(s.clone());
+        }
+        Ok(out)
+    };
+
+    let selected_events = extract_string_set(prov.get("selected_events"))?;
+    let selected_objects = extract_string_set(prov.get("selected_objects"))?;
+    let Some(JsonValue::Object(schema_events)) = schema.get("events") else {
+        return Err("missing events object in schema fixture".into());
+    };
+    let Some(JsonValue::Object(schema_objects)) = schema.get("objects") else {
+        return Err("missing objects object in schema fixture".into());
+    };
+    let actual_events: BTreeSet<String> = schema_events.keys().cloned().collect();
+    let actual_objects: BTreeSet<String> = schema_objects.keys().cloned().collect();
+    assert_eq!(selected_events, actual_events);
+    assert_eq!(selected_objects, actual_objects);
+
+    let Some(JsonValue::Array(source_files)) = prov.get("source_files") else {
+        return Err("missing source_files array in provenance manifest".into());
+    };
+    assert_eq!(
+        source_files.len(),
+        2 + selected_events.len() + selected_objects.len(),
+        "source_files must enumerate version.json, dictionary.json, all selected events, and all selected objects"
+    );
+    let mut paths = BTreeSet::new();
+    for entry in source_files {
+        let JsonValue::Object(map) = entry else {
+            return Err("source_files entry must be an object".into());
+        };
+        let Some(JsonValue::String(path)) = map.get("path") else {
+            return Err("source_files entry missing path".into());
+        };
+        let Some(JsonValue::String(hash)) = map.get("sha256") else {
+            return Err("source_files entry missing sha256".into());
+        };
+        let Some(JsonValue::Int(bytes)) = map.get("bytes") else {
+            return Err("source_files entry missing bytes".into());
+        };
+        assert_eq!(hash.len(), 64, "invalid sha256 length for {path}");
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "sha256 must be lowercase hex for {path}"
+        );
+        assert!(*bytes > 0, "byte count must be positive for {path}");
+        assert!(paths.insert(path.clone()), "duplicate source path {path}");
+    }
+    assert!(paths.contains("version.json"));
+    assert!(paths.contains("dictionary.json"));
+
     Ok(())
 }
