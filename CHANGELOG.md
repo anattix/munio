@@ -35,36 +35,44 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - Durable tenant-scoped receipt port (`munio-contracts::ports::DurableReceiptStore`,
   `ReceiptRecord`, `MAX_RECEIPT_ID_LEN`, `is_valid_receipt_id`).
 - Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `FloorJournalCompaction`,
-  `FloorJournalRepair`, `PendingIntentWithdrawal`) with write-ahead commit recovery (`commit.wal`)
-  and corrupt-WAL quarantine repair (`LocalFloorStore::repair_corrupt_wal`), floor-vs-journal
-  consistency cross-checking and generation-archiving floor journal compaction
-  (`LocalFloorStore::compact_floor_journal`), anchor-first fail-closed advance enforcement, and
-  configurable per-tenant pending-intent quotas and generation-archiving withdrawal
-  (`LocalFloorStore::open_with_limits`, `DEFAULT_MAX_PENDING_INTENTS_PER_TENANT`,
+  `FloorJournalRepair`, `FloorJournalStatus`, `FloorDirQuarantine`, `PendingIntentWithdrawal`) with
+  write-ahead commit recovery (`commit.wal`) and corrupt-WAL quarantine repair
+  (`LocalFloorStore::repair_corrupt_wal`), shared-lock verified reads with bounded rolling chunk
+  verification, floor-vs-journal consistency cross-checking, proactive compaction status and
+  threshold compaction (`LocalFloorStore::journal_status`, `LocalFloorStore::compact_if_needed`,
+  `LocalFloorStore::compact_floor_journal`, `DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT`), explicit
+  unrelated dot-prefixed file quarantine recovery
+  (`LocalFloorStore::quarantine_unrelated_floor_entries`), anchor-first fail-closed advance
+  enforcement, and non-oversubscribed per-tenant pending-intent quotas and generation-archiving
+  withdrawal (`LocalFloorStore::open_with_limits`, `LocalFloorStore::open_with_tenant_limits`,
+  `DEFAULT_MAX_PENDING_INTENTS_PER_TENANT`, `MAX_FLOOR_RECORD_BYTES`, `MAX_PENDING_RECORD_BYTES`,
   `LocalFloorStore::withdraw_pending_intent`).
 - Durable receipt journal adapter (`munio-store-local`: `DurableReceiptJournal`,
-  `ReceiptJournalRotation`) with prefix-verified tail synchronization, cross-platform
-  content-fingerprint durability retention across unchanged files, generation-archiving receipt
-  rotation (`DurableReceiptJournal::rotate_journal`), configurable active, sealed-index, and
-  per-tenant receipt capacity bounds (`DurableReceiptJournal::open_with_bounds`,
-  `DurableReceiptJournal::open_with_limits`, `DEFAULT_MAX_SEALED_INDEX_BYTES`,
-  `DEFAULT_MAX_RECEIPTS_PER_TENANT`, `LocalStoreError::CapacityExceeded`), cross-handle
-  fresh-inode durability recovery preserving raw evidence bytes verbatim, partial-append rollback
-  to prior length on short write, and explicit torn-tail quarantine repair.
+  `ReceiptJournalRotation`) with bounded-I/O rolling chunk prefix-verified tail synchronization,
+  shared-lock verified reads, cross-platform content-fingerprint durability retention across
+  unchanged files, generation-archiving receipt rotation (`DurableReceiptJournal::rotate_journal`),
+  configurable active, sealed-index, tenant-count, and per-tenant non-oversubscribed receipt
+  capacity bounds (`DurableReceiptJournal::open_with_bounds`,
+  `DurableReceiptJournal::open_with_limits`, `DurableReceiptJournal::open_with_tenant_limits`,
+  `DEFAULT_MAX_SEALED_INDEX_BYTES`, `DEFAULT_MAX_RECEIPTS_PER_TENANT`, `MAX_RECEIPT_RECORD_BYTES`,
+  `LocalStoreError::CapacityExceeded`), cross-handle fresh-inode durability recovery preserving raw
+  evidence bytes verbatim, partial-append rollback to prior length on short write, and explicit
+  torn-tail quarantine repair.
 - Local staging and platform durability foundation (`munio-store-local`: `LocalStagingStore`,
-  `ExclusiveDirLock`, `LocalStoreError::StoreNotFound`) with OS-backed exclusive advisory locking
-  (`File::try_lock`), store-kind and empty-directory initialization guards with escaped untrusted
-  marker display, fail-closed existing-store verification on explicit repair entry points, strict
-  Munio orphan temp-file and pre-initialization probe/store-kind residue reclamation, atomic staged
-  generation-archive publication with canonical suffix validation and checked sequence progression,
-  once-per-process runtime no-follow/reparse capability checks, Unix `O_NOFOLLOW | O_NONBLOCK` /
-  `(dev, ino)` regular-file identity and directory-`fsync` durability guarantees, cross-target
-  compile-verified Windows `FILE_FLAG_OPEN_REPARSE_POINT` and reparse-point rejection (native
-  Windows runtime execution remains tracked in `ci/matrix.toml`,
-  and Windows directory-handle `fsync` / Unix `(dev, ino)` identity checks are unavailable in safe
-  stdlib and documented as platform limitations), cross-platform reserved-name confinement,
-  bounded Kani proofs with enforced cover reachability for pure parser, confinement, temp-name,
-  and WAL framing helpers, and zero third-party dependencies.
+  `ExclusiveDirLock`, `SharedDirLock`, `LocalStoreError::StoreNotFound`) with OS-backed shared
+  (`File::try_lock_shared`) and exclusive (`File::try_lock`) advisory locking, store-kind and
+  empty-directory initialization guards with escaped untrusted marker display, fail-closed
+  existing-store verification on explicit repair entry points, strict Munio orphan temp-file and
+  pre-initialization probe/store-kind residue reclamation, atomic staged generation-archive
+  publication with canonical suffix validation and checked sequence progression, once-per-process
+  runtime no-follow/reparse capability checks, Unix `O_NOFOLLOW | O_NONBLOCK` / `(dev, ino)`
+  regular-file identity and directory-`fsync` durability guarantees, cross-target compile-verified
+  Windows `FILE_FLAG_OPEN_REPARSE_POINT` and reparse-point rejection (native Windows runtime
+  execution remains tracked in `ci/matrix.toml`, and Windows directory-handle `fsync` / Unix
+  `(dev, ino)` identity checks are unavailable in safe stdlib and documented as platform
+  limitations), cross-platform reserved-name confinement, bounded Kani proofs with enforced
+  mandatory `kani::cover!` reachability and unreachable user-assertion rejection for pure parser,
+  confinement, temp-name, and WAL framing helpers, and zero third-party dependencies.
 
 ### Changed
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper

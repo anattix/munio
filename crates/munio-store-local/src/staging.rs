@@ -1,5 +1,5 @@
 //! Crash-safe atomic file staging, directory fsync, orphan staging reclamation, store-kind
-//! isolation, and OS-backed exclusive directory locks.
+//! isolation, and OS-backed exclusive and shared directory locks.
 //!
 //! # Platform Guarantees
 //!
@@ -15,6 +15,8 @@
 
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{Read, Write};
+#[cfg(any(unix, test))]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -42,7 +44,12 @@ const RESERVED_INTERNAL_NAMES: &[&str] = &[
 pub(crate) static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static TORN_QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
 static WAL_QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
+static FLOOR_UNRELATED_QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_QUARANTINE_ATTEMPTS: u32 = 4096;
+
+/// Fixed chunk size (`4 KiB`) used by [`ChunkedPrefixDigest`] for bounded rolling accidental
+/// in-place corruption verification on unchanged cached journal reads.
+pub(crate) const VERIFICATION_CHUNK_BYTES: u64 = 4096;
 
 #[cfg(test)]
 pub(crate) mod fault_injection {
@@ -182,11 +189,37 @@ pub(crate) mod fault_injection {
     }
 }
 
-// macOS `<sys/fcntl.h>`: O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100) = 0x0104.
+// macOS `<sys/fcntl.h>`: O_NONBLOCK (0x0004), O_NOFOLLOW (0x0100).
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) const UNIX_O_NONBLOCK: i32 = 0x0004;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0x0100;
 #[cfg(target_os = "macos")]
 pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0104;
 
-// Linux `<uapi/asm-generic/fcntl.h>`: O_NONBLOCK (0o4000 = 0x0800) | O_NOFOLLOW (0o400000 = 0x20000).
+// Linux `<uapi/asm-generic/fcntl.h>`: O_NONBLOCK (0o4000 = 0x0800), O_NOFOLLOW (0o400000 = 0x20000).
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    )
+))]
+pub(crate) const UNIX_O_NONBLOCK: i32 = 0x0800;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    )
+))]
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0x0002_0000;
 #[cfg(all(
     target_os = "linux",
     any(
@@ -199,7 +232,19 @@ pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0104;
 pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0002_0800;
 
 // Linux `<uapi/asm/fcntl.h>` (arm / arm64):
-// O_NONBLOCK (0o4000 = 0x0800) | O_NOFOLLOW (0o100000 = 1 << 15 = 0x8000).
+// O_NONBLOCK (0o4000 = 0x0800), O_NOFOLLOW (0o100000 = 1 << 15 = 0x8000).
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "arm")
+))]
+pub(crate) const UNIX_O_NONBLOCK: i32 = 0x0800;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "arm")
+))]
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0x0000_8000;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0000_8800;
 
@@ -397,6 +442,7 @@ fn is_reserved_internal_name(name: &str) -> bool {
         || lower.starts_with("pending.journal.gen.")
         || lower.starts_with("receipts.journal.gen.")
         || lower.starts_with("commit.wal.corrupt.")
+        || lower.starts_with("floors.unrelated.quarantine.")
 }
 
 pub(crate) fn find_ascii_byte(bytes: &[u8], needle: u8) -> Option<usize> {
@@ -1367,6 +1413,206 @@ pub(crate) fn quarantine_corrupt_wal_bytes(
     )
 }
 
+pub(crate) fn quarantine_unrelated_floor_bytes(
+    dir: &Path,
+    bytes: &[u8],
+) -> Result<PathBuf, LocalStoreError> {
+    write_unique_tagged_file_with_seq(
+        dir,
+        "floors.unrelated",
+        "quarantine",
+        bytes,
+        MAX_STAGED_FILE_BYTES,
+        &FLOOR_UNRELATED_QUARANTINE_SEQ,
+        MAX_QUARANTINE_ATTEMPTS,
+    )
+}
+
+/// Non-cryptographic 128-bit streaming checksum used to detect accidental in-place prefix or
+/// chunk modifications independently of chunk/read boundaries. Not intended for cryptographic
+/// authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefixHash {
+    pub(crate) h1: u64,
+    pub(crate) h2: u64,
+}
+
+impl Default for PrefixHash {
+    fn default() -> Self {
+        Self {
+            h1: 0xcbf2_9ce4_8422_2325,
+            h2: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+}
+
+impl PrefixHash {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            let v = u64::from(b);
+            self.h1 ^= v;
+            self.h1 = self.h1.wrapping_mul(0x0100_0000_01b3);
+            self.h2 = self.h2.rotate_left(7) ^ v.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            self.h2 = self.h2.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        }
+    }
+}
+
+pub(crate) fn hash_file_prefix(
+    file: &File,
+    len: u64,
+) -> Result<Option<PrefixHash>, LocalStoreError> {
+    let mut reader = file.take(len);
+    let mut hash = PrefixHash::default();
+    let mut scratch = [0u8; 4096];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = reader.read(&mut scratch)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        hash.update(&scratch[..n]);
+        remaining = remaining.saturating_sub(n as u64);
+    }
+    Ok(Some(hash))
+}
+
+/// Streaming whole-prefix checksum plus fixed-size (`4 KiB`) chunk checksums enabling `O(1)`
+/// bounded rolling verification (`<= 4 KiB` per unchanged read) while preserving deterministic
+/// detection of accidental same-length in-place rewrites even within coarse timestamp ticks.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChunkedPrefixDigest {
+    total_len: u64,
+    full_hash: PrefixHash,
+    chunk_hashes: Vec<PrefixHash>,
+    #[cfg(any(unix, test))]
+    verify_cursor: usize,
+}
+
+impl ChunkedPrefixDigest {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        let mut digest = Self::default();
+        digest.update(bytes);
+        digest
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.full_hash.update(bytes);
+        let mut rest = bytes;
+        let offset_in_chunk = (self.total_len % VERIFICATION_CHUNK_BYTES) as usize;
+        if offset_in_chunk != 0 {
+            let space = (VERIFICATION_CHUNK_BYTES as usize) - offset_in_chunk;
+            let take = rest.len().min(space);
+            if let Some(last) = self.chunk_hashes.last_mut() {
+                last.update(&rest[..take]);
+            }
+            self.total_len = self.total_len.saturating_add(take as u64);
+            rest = &rest[take..];
+        }
+        for chunk in rest.chunks(VERIFICATION_CHUNK_BYTES as usize) {
+            let mut hash = PrefixHash::default();
+            hash.update(chunk);
+            self.chunk_hashes.push(hash);
+            self.total_len = self.total_len.saturating_add(chunk.len() as u64);
+        }
+    }
+
+    pub(crate) fn full_hash(&self) -> PrefixHash {
+        self.full_hash
+    }
+
+    /// Verify the next `<= 4 KiB` chunk in round-robin order and return `(matched, bytes_read)`.
+    ///
+    /// For files `<= 4 KiB`, every call verifies 100% of the file immediately. For larger files,
+    /// each unchanged read performs at most one `4 KiB` seek+read and advances the verification
+    /// cursor so the full file is scrubbed within `ceil(len / 4096)` unchanged reads.
+    #[cfg(any(unix, test))]
+    pub(crate) fn verify_next_chunk(
+        &mut self,
+        file: &mut File,
+    ) -> Result<(bool, u64), LocalStoreError> {
+        if self.chunk_hashes.is_empty() {
+            return Ok((true, 0));
+        }
+        let idx = self.verify_cursor;
+        self.verify_cursor = (idx + 1) % self.chunk_hashes.len();
+        let start = (idx as u64) * VERIFICATION_CHUNK_BYTES;
+        let expected_len = (self.total_len - start).min(VERIFICATION_CHUNK_BYTES);
+        let _ = file.seek(SeekFrom::Start(start))?;
+        let mut buf = [0u8; 4096];
+        let mut read_total = 0usize;
+        let target = expected_len as usize;
+        while read_total < target {
+            let n = file.read(&mut buf[read_total..target])?;
+            if n == 0 {
+                return Ok((false, read_total as u64));
+            }
+            read_total += n;
+        }
+        let mut actual = PrefixHash::default();
+        actual.update(&buf[..read_total]);
+        Ok((actual == self.chunk_hashes[idx], read_total as u64))
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl FileStamp {
+    pub(crate) fn from_meta(meta: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+fn open_existing_lock_file(lock_path: &Path, lmeta: &Metadata) -> Result<File, LocalStoreError> {
+    check_plain_regular_file(lmeta)?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true).write(true);
+    let file = apply_safe_open_flags(&mut open_opts)
+        .open(lock_path)
+        .map_err(map_open_error)?;
+    let fmeta = file.metadata()?;
+    verify_same_regular_file(lmeta, &fmeta)?;
+    Ok(file)
+}
+
+fn open_or_create_lock_file(dir: &Path) -> Result<File, LocalStoreError> {
+    let lock_path = dir.join(".munio.lock");
+    let mut create_opts = OpenOptions::new();
+    create_opts.read(true).write(true).create_new(true);
+    match apply_safe_open_flags(&mut create_opts).open(&lock_path) {
+        Ok(created) => {
+            sync_dir(dir)?;
+            Ok(created)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let lmeta = fs::symlink_metadata(&lock_path)?;
+            open_existing_lock_file(&lock_path, &lmeta)
+        }
+        Err(err) => Err(map_open_error(err)),
+    }
+}
+
 /// Exclusive directory lock backed by an OS file lock (`std::fs::File::try_lock`) on a stable
 /// `.munio.lock` inode.
 ///
@@ -1395,43 +1641,56 @@ impl ExclusiveDirLock {
         Self::acquire_in_existing_dir(dir)
     }
 
-    fn acquire_in_existing_dir(dir: &Path) -> Result<Self, LocalStoreError> {
-        let lock_path = dir.join(".munio.lock");
-        let mut create_opts = OpenOptions::new();
-        create_opts.read(true).write(true).create_new(true);
-        let file = match apply_safe_open_flags(&mut create_opts).open(&lock_path) {
-            Ok(created) => {
-                sync_dir(dir)?;
-                created
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let lmeta = fs::symlink_metadata(&lock_path)?;
-                Self::open_existing_lock(&lock_path, &lmeta)?
-            }
-            Err(err) => return Err(map_open_error(err)),
-        };
-
+    pub(crate) fn acquire_in_existing_dir(dir: &Path) -> Result<Self, LocalStoreError> {
+        let file = open_or_create_lock_file(dir)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => Err(LocalStoreError::LockContended),
             Err(TryLockError::Error(err)) => Err(LocalStoreError::Io(err)),
         }
     }
-
-    fn open_existing_lock(lock_path: &Path, lmeta: &Metadata) -> Result<File, LocalStoreError> {
-        check_plain_regular_file(lmeta)?;
-        let mut open_opts = OpenOptions::new();
-        open_opts.read(true).write(true);
-        let file = apply_safe_open_flags(&mut open_opts)
-            .open(lock_path)
-            .map_err(map_open_error)?;
-        let fmeta = file.metadata()?;
-        verify_same_regular_file(lmeta, &fmeta)?;
-        Ok(file)
-    }
 }
 
 impl Drop for ExclusiveDirLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Shared (reader) directory lock backed by an OS shared file lock
+/// (`std::fs::File::try_lock_shared`) on the store's `.munio.lock` inode.
+///
+/// Multiple concurrent readers may hold [`SharedDirLock`] simultaneously while any
+/// [`ExclusiveDirLock`] writer excludes all readers and writers. Used strictly for read-only
+/// queries that never replay WAL transitions or rewrite files.
+#[derive(Debug)]
+pub struct SharedDirLock {
+    file: File,
+}
+
+impl SharedDirLock {
+    /// Acquire a non-blocking shared OS lock on `dir/.munio.lock`.
+    ///
+    /// Rejects non-regular lock targets (such as symlinks, FIFOs, or directories) and maps OS lock
+    /// contention directly to [`LocalStoreError::LockContended`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::LockContended`] if an exclusive writer holds the lock,
+    /// [`LocalStoreError::InvalidInput`] if `.munio.lock` is not a regular file, or
+    /// [`LocalStoreError::Io`] on other filesystem failures.
+    pub fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
+        create_dir_all_synced(dir)?;
+        let file = open_or_create_lock_file(dir)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(Self { file }),
+            Err(TryLockError::WouldBlock) => Err(LocalStoreError::LockContended),
+            Err(TryLockError::Error(err)) => Err(LocalStoreError::Io(err)),
+        }
+    }
+}
+
+impl Drop for SharedDirLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
@@ -1677,16 +1936,288 @@ mod kani_proofs {
                         j += 1;
                     }
                     assert!(!inner.is_empty());
-                    assert!(inner[0] != b'.' && inner[inner.len() - 1] != b'.');
-                    let mut k = 0;
-                    while k < inner.len() {
-                        let b = inner[k];
-                        assert!(b != b'/' && b != b'\\' && b != 0);
-                        assert!(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-                        k += 1;
+                    if inner != STORE_KIND_FILE.as_bytes() {
+                        assert!(inner[0] != b'.' && inner[inner.len() - 1] != b'.');
+                        let mut k = 0;
+                        while k < inner.len() {
+                            let b = inner[k];
+                            assert!(b != b'/' && b != b'\\' && b != 0);
+                            assert!(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+                            k += 1;
+                        }
                     }
                 }
             }
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(29)]
+    #[kani::solver(cadical)]
+    fn kani_is_munio_orphan_temp_name_store_kind_branch() {
+        // Exercise the exact `.tmp..munio-store-kind.<pid>.<seq>` branch explicitly:
+        // fixed 23-byte prefix `b".tmp..munio-store-kind."` plus up to 5 symbolic suffix bytes
+        // covering canonical `<pid>.<seq>` acceptance and malformed suffix rejection.
+        const PREFIX: &[u8] = b".tmp..munio-store-kind.";
+        let suffix: [u8; 5] = kani::any();
+        let suffix_len: usize = kani::any();
+        kani::assume(suffix_len <= suffix.len());
+        let mut raw = [0u8; 28];
+        let mut idx = 0;
+        while idx < PREFIX.len() {
+            raw[idx] = PREFIX[idx];
+            idx += 1;
+        }
+        let mut s_idx = 0;
+        while s_idx < suffix_len {
+            raw[PREFIX.len() + s_idx] = suffix[s_idx];
+            s_idx += 1;
+        }
+        let slice = &raw[..PREFIX.len() + suffix_len];
+        let accepted = is_munio_orphan_temp_name_bytes(slice);
+        kani::cover!(accepted, "store-kind orphan temp name reaches acceptance");
+        kani::cover!(!accepted, "store-kind orphan temp name reaches rejection");
+        if accepted {
+            let tail = &slice[PREFIX.len()..];
+            let dot = rfind_ascii_byte(tail, b'.');
+            assert!(dot.is_some());
+            if let Some(dot_pos) = dot {
+                let pid_bytes = &tail[..dot_pos];
+                let seq_bytes = &tail[dot_pos + 1..];
+                assert!(!pid_bytes.is_empty());
+                assert!(!(pid_bytes.len() > 1 && pid_bytes[0] == b'0'));
+                assert!(!seq_bytes.is_empty());
+                assert!(!(seq_bytes.len() > 1 && seq_bytes[0] == b'0'));
+                let mut i = 0;
+                while i < pid_bytes.len() {
+                    assert!(pid_bytes[i].is_ascii_digit());
+                    i += 1;
+                }
+                let mut j = 0;
+                while j < seq_bytes.len() {
+                    assert!(seq_bytes[j].is_ascii_digit());
+                    j += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_open_flag_bits_are_distinct_and_match_platform_abi() {
+        assert_eq!(UNIX_SAFE_OPEN_FLAGS, UNIX_O_NONBLOCK | UNIX_O_NOFOLLOW);
+        assert_eq!(UNIX_O_NONBLOCK & UNIX_O_NOFOLLOW, 0);
+        assert_ne!(UNIX_O_NONBLOCK, 0);
+        assert_ne!(UNIX_O_NOFOLLOW, 0);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(UNIX_O_NONBLOCK, 0x0004);
+            assert_eq!(UNIX_O_NOFOLLOW, 0x0100);
+            assert_eq!(UNIX_SAFE_OPEN_FLAGS, 0x0104);
+        }
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x"
+            )
+        ))]
+        {
+            assert_eq!(UNIX_O_NONBLOCK, 0x0800);
+            assert_eq!(UNIX_O_NOFOLLOW, 0x0002_0000);
+            assert_eq!(UNIX_SAFE_OPEN_FLAGS, 0x0002_0800);
+        }
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        {
+            assert_eq!(UNIX_O_NONBLOCK, 0x0800);
+            assert_eq!(UNIX_O_NOFOLLOW, 0x0000_8000);
+            assert_eq!(UNIX_SAFE_OPEN_FLAGS, 0x0000_8800);
+        }
+    }
+
+    #[test]
+    fn chunked_prefix_digest_matches_across_arbitrary_splits_and_detects_in_place_mutation()
+    -> Result<(), LocalStoreError> {
+        let mut payload = Vec::with_capacity(9000);
+        for i in 0..9000usize {
+            payload.push(((i * 31 + 7) & 0xff) as u8);
+        }
+        let whole = ChunkedPrefixDigest::from_bytes(&payload);
+        let mut split = ChunkedPrefixDigest::default();
+        split.update(&payload[..1000]);
+        split.update(&payload[1000..4096]);
+        split.update(&payload[4096..4097]);
+        split.update(&payload[4097..8192]);
+        split.update(&payload[8192..]);
+        assert_eq!(whole.full_hash(), split.full_hash());
+        assert_eq!(whole.total_len, payload.len() as u64);
+        assert_eq!(whole.chunk_hashes, split.chunk_hashes);
+        let mut cross = ChunkedPrefixDigest::default();
+        cross.update(&payload[..1000]);
+        cross.update(&payload[1000..6000]);
+        cross.update(&payload[6000..]);
+        assert_eq!(whole.full_hash(), cross.full_hash());
+        assert_eq!(whole.total_len, cross.total_len);
+        assert_eq!(whole.chunk_hashes, cross.chunk_hashes);
+        assert_eq!(whole.chunk_hashes.len(), 3);
+
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = base.join(format!(
+            "munio-chunked-digest-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("data.bin");
+        fs::write(&path, &payload)?;
+
+        // Empty digest short-circuits cleanly with 0 bytes read.
+        let mut empty_digest = ChunkedPrefixDigest::default();
+        let mut empty_file = File::open(&path)?;
+        assert_eq!(empty_digest.verify_next_chunk(&mut empty_file)?, (true, 0));
+
+        // Rolling chunk checks cover chunks 0, 1, 2 in bounded <= 4096-byte reads.
+        let mut digest = whole;
+        let mut reader = File::open(&path)?;
+        assert_eq!(digest.verify_next_chunk(&mut reader)?, (true, 4096));
+        assert_eq!(digest.verify_next_chunk(&mut reader)?, (true, 4096));
+        assert_eq!(digest.verify_next_chunk(&mut reader)?, (true, 9000 - 8192));
+
+        // Mutate 1 byte inside chunk 1 (offset 5000): chunk 0 passes, chunk 1 fails immediately.
+        let mut corrupted = payload.clone();
+        corrupted[5000] ^= 0x01;
+        fs::write(&path, &corrupted)?;
+        let mut reader2 = File::open(&path)?;
+        assert_eq!(digest.verify_next_chunk(&mut reader2)?, (true, 4096));
+        assert_eq!(digest.verify_next_chunk(&mut reader2)?, (false, 4096));
+
+        // Truncated file returns `(false, short_len)`.
+        fs::write(&path, &payload[..8500])?;
+        let mut reader3 = File::open(&path)?;
+        assert_eq!(
+            digest.verify_next_chunk(&mut reader3)?,
+            (false, 8500 - 8192)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_dir_lock_allows_concurrent_readers_and_excludes_exclusive_writers()
+    -> Result<(), LocalStoreError> {
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = base.join(format!(
+            "munio-shared-lock-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let r1 = SharedDirLock::acquire(&dir)?;
+        let r2 = SharedDirLock::acquire(&dir)?;
+        assert!(matches!(
+            ExclusiveDirLock::acquire(&dir),
+            Err(LocalStoreError::LockContended)
+        ));
+        drop(r1);
+        assert!(matches!(
+            ExclusiveDirLock::acquire(&dir),
+            Err(LocalStoreError::LockContended)
+        ));
+        drop(r2);
+
+        let w1 = ExclusiveDirLock::acquire(&dir)?;
+        assert!(matches!(
+            SharedDirLock::acquire(&dir),
+            Err(LocalStoreError::LockContended)
+        ));
+        drop(w1);
+
+        let _r3 = SharedDirLock::acquire(&dir)?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_hash_and_file_prefix_detect_bit_flips_and_short_reads() -> Result<(), LocalStoreError>
+    {
+        // Exercise both `h1` and `h2` under 0x00/0xFF inputs so bitwise operator mutations cannot
+        // collapse either accumulator.
+        let mut a = PrefixHash::default();
+        a.update(&[0xff, 0x01, 0xaa]);
+        let mut b = PrefixHash::default();
+        b.update(&[0xff, 0x02, 0xaa]);
+        assert_ne!(a.h1, b.h1);
+        assert_ne!(a.h2, b.h2);
+
+        let mut c = PrefixHash::default();
+        c.update(&[0x00, 0x00, 0x55]);
+        let mut d = PrefixHash::default();
+        d.update(&[0x00, 0x01, 0x55]);
+        assert_ne!(c.h1, d.h1);
+        assert_ne!(c.h2, d.h2);
+
+        let mut exact = PrefixHash::default();
+        exact.update(&[0x12]);
+        let mut expected_h1 = PrefixHash::default().h1;
+        let mut expected_h2 = PrefixHash::default().h2;
+        let v = u64::from(0x12u8);
+        expected_h1 ^= v;
+        expected_h1 = expected_h1.wrapping_mul(0x0100_0000_01b3);
+        expected_h2 = expected_h2.rotate_left(7) ^ v.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        expected_h2 = expected_h2.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        assert_eq!(exact.h1, expected_h1);
+        assert_eq!(exact.h2, expected_h2);
+
+        assert!(is_reserved_internal_name("floors.unrelated.quarantine.1.0"));
+        assert!(!is_reserved_internal_name("regular.data"));
+
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = base.join(format!(
+            "munio-prefix-hash-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("sample.bin");
+        let payload = [0xffu8, 0x01, 0xaa, 0x00, 0x55];
+        fs::write(&path, payload)?;
+
+        let zero_file = File::open(&path)?;
+        assert_eq!(
+            hash_file_prefix(&zero_file, 0)?,
+            Some(PrefixHash::default())
+        );
+
+        let exact_file = File::open(&path)?;
+        let mut expected_full = PrefixHash::default();
+        expected_full.update(&payload);
+        assert_eq!(
+            hash_file_prefix(&exact_file, payload.len() as u64)?,
+            Some(expected_full)
+        );
+
+        let short_file = File::open(&path)?;
+        assert_eq!(
+            hash_file_prefix(&short_file, (payload.len() as u64) + 1)?,
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

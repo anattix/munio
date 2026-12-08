@@ -4,14 +4,17 @@
 //! zero external database dependencies:
 //! - [`floor_store::LocalFloorStore`]: write-ahead-logged, crash-recoverable monotonic trust-floor
 //!   store implementing [`munio_contracts::ports::MonotonicFloorStore`] with strict anchor-first
-//!   two-phase commit enforcement, durable pending-intent tracking, and evidence-preserving
-//!   torn-journal-tail repair.
+//!   two-phase commit enforcement, durable pending-intent tracking, proactive compaction status,
+//!   shared-lock verified reads, explicit quarantine recovery for unrelated dot-prefixed clutter,
+//!   and evidence-preserving torn-journal-tail repair.
 //! - [`receipt_journal::DurableReceiptJournal`]: tenant-scoped, append-only, fsynced receipt
-//!   journal implementing [`munio_contracts::ports::DurableReceiptStore`] with prefix-verified
-//!   synchronization, idempotent replay deduplication, conflict detection, and torn-tail repair.
+//!   journal implementing [`munio_contracts::ports::DurableReceiptStore`] with bounded-I/O
+//!   chunked prefix verification, shared-lock verified reads, per-tenant non-oversubscribed
+//!   capacity reservation, idempotent replay deduplication, conflict detection, and torn-tail
+//!   repair.
 //! - [`staging::LocalStagingStore`]: confined atomic staged file store (`write -> sync_all ->
-//!   rename -> sync_dir`) with OS-backed exclusive directory locks (`File::try_lock`) that
-//!   automatically release on abrupt process termination.
+//!   rename -> sync_dir`) with OS-backed shared (`File::try_lock_shared`) and exclusive
+//!   (`File::try_lock`) directory locks that automatically release on abrupt process termination.
 //!
 //! # Platform Durability and Identity Guarantees
 //!
@@ -24,7 +27,8 @@
 //!   and any unverified journal or sealed index observed across handle reopens, clones, or
 //!   concurrent handles is durably re-established onto a fresh inode (preserving exact validated
 //!   raw bytes verbatim) before acknowledging reads or writes, while verified steady-state handles
-//!   append in place and serve reads with zero extra syncs.
+//!   append in place and serve unchanged reads under a shared lock with bounded `<= 4096`-byte
+//!   rolling chunk verification and zero extra syncs.
 //! - **Windows (`cfg(windows)`):** file contents are flushed with `File::sync_all()` and replaced
 //!   with `fs::rename`; store opens run a once-per-process reparse-point capability check (full
 //!   symlink round-trip when the process holds symlink privileges, falling back to regular-file
@@ -49,12 +53,13 @@
 //!
 //! # CI Platform Verification Scope
 //!
-//! - `x86_64-unknown-linux-gnu`: executes the full runtime test suite (including `O_NOFOLLOW |
-//!   O_NONBLOCK` symlink/FIFO rejection, directory-handle fsync, and `(dev, ino)` checks),
-//!   coverage, mutation testing, and bounded Kani proofs for pure parser, confinement, temp-name,
-//!   and WAL framing helpers (`staging::kani_proofs` and `floor_store::kani_proofs`) in CI.
-//!   Filesystem syscalls and crash-durability paths are verified by runtime, fault-injection, and
-//!   mutation tests rather than Kani.
+//! - `x86_64-unknown-linux-gnu`: executes the full runtime test suite (including mandatory
+//!   `O_NOFOLLOW | O_NONBLOCK` symlink and bounded-timeout FIFO rejection, directory-handle
+//!   fsync, and `(dev, ino)` checks), coverage, mutation testing, and bounded Kani proofs with
+//!   enforced `kani::cover!` reachability and unreachable user-assertion rejection for pure
+//!   parser, confinement, temp-name, and WAL framing helpers (`staging::kani_proofs` and
+//!   `floor_store::kani_proofs`) in CI. Filesystem syscalls and crash-durability paths are
+//!   verified by runtime, fault-injection, and mutation tests rather than Kani.
 //! - `x86_64-pc-windows-msvc`: verified via cross-target compile checks (`cargo check
 //!   --all-targets`) in CI; native Windows runtime execution (including junction/reparse-point
 //!   tests) and `aarch64-unknown-linux-gnu` / `aarch64-apple-darwin` runtime runners are tracked
@@ -71,11 +76,12 @@ mod windows_probe;
 
 pub use error::LocalStoreError;
 pub use floor_store::{
-    DEFAULT_MAX_PENDING_INTENTS_PER_TENANT, FloorJournalCompaction, FloorJournalRepair,
-    LocalFloorStore, PendingIntentWithdrawal,
+    DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT, DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+    FloorDirQuarantine, FloorJournalCompaction, FloorJournalRepair, FloorJournalStatus,
+    LocalFloorStore, MAX_FLOOR_RECORD_BYTES, MAX_PENDING_RECORD_BYTES, PendingIntentWithdrawal,
 };
 pub use receipt_journal::{
     DEFAULT_MAX_RECEIPTS_PER_TENANT, DEFAULT_MAX_SEALED_INDEX_BYTES, DurableReceiptJournal,
-    ReceiptJournalRotation,
+    MAX_RECEIPT_RECORD_BYTES, ReceiptJournalRotation,
 };
-pub use staging::{ExclusiveDirLock, LocalStagingStore};
+pub use staging::{ExclusiveDirLock, LocalStagingStore, SharedDirLock};
