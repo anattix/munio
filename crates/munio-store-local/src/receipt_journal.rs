@@ -1047,14 +1047,12 @@ impl JournalState {
 
     #[cfg(any(not(unix), test))]
     fn try_retain_durable_active_noop(&mut self, len: u64, hash: PrefixHash) -> bool {
-        if self.matches_durable_active_content(len, hash) {
-            #[cfg(test)]
-            {
-                self.active_noop_syncs += 1;
-            }
-            return true;
+        let matched = self.matches_durable_active_content(len, hash);
+        #[cfg(test)]
+        if matched {
+            self.active_noop_syncs += 1;
         }
-        false
+        matched
     }
 
     fn is_active_durable_at(&self, path: &Path) -> Result<bool, LocalStoreError> {
@@ -1234,7 +1232,7 @@ impl JournalState {
         for prior in &self.sealed_entries {
             let key = (prior.tenant_id.clone(), prior.receipt_id.clone());
             match rebuilt_index.get(&key) {
-                Some(&idx) if rebuilt_entries[idx] == *prior => {}
+                Some(&idx) if rebuilt_entries.get(idx) == Some(prior) => {}
                 _ => {
                     return Err(LocalStoreError::CorruptedRecord(
                         "sealed receipt index dropped or modified previously committed receipts",
@@ -1256,7 +1254,7 @@ impl JournalState {
             for archived in &archive_entries {
                 let key = (archived.tenant_id.clone(), archived.receipt_id.clone());
                 match rebuilt_index.get(&key) {
-                    Some(&idx) if rebuilt_entries[idx] == *archived => {}
+                    Some(&idx) if rebuilt_entries.get(idx) == Some(archived) => {}
                     _ => {
                         return Err(LocalStoreError::CorruptedRecord(
                             "sealed receipt index does not match archived receipt generations",
@@ -1330,11 +1328,11 @@ impl JournalState {
             let key = (prior.tenant_id.clone(), prior.receipt_id.clone());
             let in_active = rebuilt_index
                 .get(&key)
-                .is_some_and(|&idx| rebuilt_entries[idx] == *prior);
+                .is_some_and(|&idx| rebuilt_entries.get(idx) == Some(prior));
             let in_sealed = self
                 .sealed_index
                 .get(&key)
-                .is_some_and(|&idx| self.sealed_entries[idx] == *prior);
+                .is_some_and(|&idx| self.sealed_entries.get(idx) == Some(prior));
             if !in_active && !in_sealed {
                 return Err(LocalStoreError::CorruptedRecord(
                     "active receipt journal dropped or modified previously committed receipts",
@@ -2605,7 +2603,14 @@ impl DurableReceiptStore for DurableReceiptJournal {
 
         let key = (receipt.tenant_id.clone(), receipt.receipt_id.clone());
         if let Some(&sealed_idx) = state.sealed_index.get(&key) {
-            if state.sealed_entries[sealed_idx] != receipt {
+            let existing =
+                state
+                    .sealed_entries
+                    .get(sealed_idx)
+                    .ok_or(LocalStoreError::CorruptedRecord(
+                        "receipt index out of sync",
+                    ))?;
+            if *existing != receipt {
                 return Err(LocalStoreError::ConflictingReceipt);
             }
             self.ensure_sealed_durable_locked(&mut state)?;
@@ -2613,7 +2618,14 @@ impl DurableReceiptStore for DurableReceiptJournal {
         }
 
         if let Some(&active_idx) = state.active_index.get(&key) {
-            if state.active_entries[active_idx] != receipt {
+            let existing =
+                state
+                    .active_entries
+                    .get(active_idx)
+                    .ok_or(LocalStoreError::CorruptedRecord(
+                        "receipt index out of sync",
+                    ))?;
+            if *existing != receipt {
                 return Err(LocalStoreError::ConflictingReceipt);
             }
             self.ensure_active_durable_locked(&mut state)?;

@@ -43,6 +43,8 @@ jobs:
         run: |
           rustup target add x86_64-pc-windows-msvc
           cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc
+          cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings
       - name: Nextest suite (CI profile)
         run: |
           cargo nextest run --workspace --locked --profile ci
