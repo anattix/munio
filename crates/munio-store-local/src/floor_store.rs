@@ -28,15 +28,16 @@ use crate::staging::{
     ChunkedPrefixDigest, DirIdentity, ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES,
     SharedDirLock, append_line_and_sync_bounded, atomic_write_in_verified_dir,
     atomic_write_raw_unchecked, check_plain_regular_file, ensure_confined_subdir_durable,
-    find_ascii_byte, hash_file_prefix, is_munio_orphan_temp_name, lock_existing_store_exclusive,
-    lock_existing_store_shared, open_and_initialize_store_root, open_regular_file_read,
-    parse_canonical_u64, preflight_append_target, prepare_existing_store_for_repair,
-    quarantine_corrupt_wal_bytes_bounded, quarantine_torn_tail_bytes_bounded,
-    quarantine_unrelated_floor_bytes_bounded, read_bounded_from_file, read_regular_file_bounded,
-    read_regular_utf8_bounded, read_regular_utf8_in_verified_dir,
-    reclaim_orphan_temp_files_verified, split_lf_lines, sync_dir, sync_dir_identity,
-    validate_lf_framing_bytes, verify_existing_plain_dir_with_identity,
-    verify_optional_plain_subdir, write_next_generation_file,
+    find_ascii_byte, hash_file_prefix, is_munio_orphan_temp_name, list_generation_files,
+    lock_existing_store_exclusive, lock_existing_store_shared, open_and_initialize_store_root,
+    open_regular_file_read, parse_canonical_u64, preflight_append_target,
+    prepare_existing_store_for_repair, quarantine_corrupt_wal_bytes_bounded,
+    quarantine_torn_tail_bytes_bounded, quarantine_unrelated_floor_bytes_bounded,
+    read_bounded_from_file, read_regular_file_bounded, read_regular_utf8_bounded,
+    read_regular_utf8_in_verified_dir, reclaim_orphan_temp_files_verified, split_lf_lines,
+    sync_dir, sync_dir_identity, validate_lf_framing_bytes,
+    verify_existing_plain_dir_with_identity, verify_optional_plain_subdir,
+    write_next_generation_file,
 };
 
 /// Default maximum number of concurrent distinct pending advance sequences permitted per tenant
@@ -62,6 +63,18 @@ pub const MAX_FLOOR_RECORD_BYTES: u64 = 190;
 /// [`LocalFloorStore::journal_status`] recommends proactive compaction via
 /// [`LocalFloorStore::compact_if_needed`] or [`LocalFloorStore::compact_floor_journal`].
 pub const DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT: u64 = 80;
+
+/// Maximum number of retained `floors.journal.gen.<08u>` compaction archives permitted before
+/// [`LocalFloorStore::compact_floor_journal`] fails closed with
+/// [`LocalStoreError::CapacityExceeded`] until older archives are pruned via
+/// [`LocalFloorStore::prune_floor_generation_archives`].
+pub const DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES: usize = 64;
+
+/// Maximum number of retained `pending.journal.gen.<08u>` withdrawal archives permitted before
+/// [`LocalFloorStore::withdraw_pending_intent`] fails closed with
+/// [`LocalStoreError::CapacityExceeded`] until older archives are pruned via
+/// [`LocalFloorStore::prune_pending_generation_archives`].
+pub const DEFAULT_MAX_PENDING_GENERATION_ARCHIVES: usize = 64;
 
 const FLOOR_RECORD_VERSION: &str = "v1";
 const PENDING_RECORD_VERSION: &str = "pending-v1";
@@ -666,14 +679,29 @@ const _: () = {
     assert!(MAX_PENDING_RECORD_BYTES >= MAX_FLOOR_RECORD_BYTES);
 };
 
-fn derive_max_floor_tenants(max_bytes: u64, max_pending_intents_per_tenant: usize) -> usize {
-    let per_tenant_bytes = u64::try_from(max_pending_intents_per_tenant)
+fn derive_max_floor_tenants(
+    max_bytes: u64,
+    max_pending_intents_per_tenant: usize,
+) -> Result<usize, LocalStoreError> {
+    if max_bytes == 0 || max_pending_intents_per_tenant == 0 {
+        return Err(LocalStoreError::InvalidInput(
+            "floor store capacity bounds must be non-zero",
+        ));
+    }
+    let per_tenant_pending = u64::try_from(max_pending_intents_per_tenant)
         .ok()
         .and_then(|n| n.checked_mul(MAX_PENDING_RECORD_BYTES))
-        .unwrap_or(u64::MAX)
-        .max(MAX_FLOOR_RECORD_BYTES);
-    let count = (max_bytes / per_tenant_bytes).clamp(1, 1_024);
-    usize::try_from(count).unwrap_or(1_024)
+        .ok_or(LocalStoreError::InvalidInput(
+            "floor store pending reservation overflows u64",
+        ))?;
+    let per_tenant_bytes = per_tenant_pending.max(MAX_FLOOR_RECORD_BYTES);
+    let count = max_bytes / per_tenant_bytes;
+    if count == 0 {
+        return Err(LocalStoreError::InvalidInput(
+            "floor store byte capacity cannot fit a single tenant's worst-case reservation",
+        ));
+    }
+    Ok(usize::try_from(count.min(1_024)).unwrap_or(1_024))
 }
 
 /// Local filesystem implementation of [`MonotonicFloorStore`] with strict anchor-first two-phase
@@ -720,6 +748,11 @@ fn derive_max_floor_tenants(max_bytes: u64, max_pending_intents_per_tenant: usiz
 /// [`crate::ExclusiveDirLock`] before replaying recovery so shared locks never mutate files.
 /// Callers must treat [`LocalStoreError::LockContended`] as retryable and must never interpret
 /// lock contention as absence of a persisted floor checkpoint.
+///
+/// Directory-flush crash durability applies on Unix (subject to underlying filesystem flush
+/// guarantees); on Windows, directory-handle flushes (`sync_dir`) are no-ops and stronger
+/// power-loss rename guarantees require a reviewed OS-specific implementation and native crash
+/// testing.
 ///
 /// The store's parent directory must not be writable by untrusted principals.
 #[derive(Debug)]
@@ -815,13 +848,17 @@ impl LocalFloorStore {
 
     /// Open or initialize a local floor store rooted at `root` with explicit file byte and
     /// per-tenant pending-intent capacity bounds, automatically bounding the admitted tenant
-    /// population to `clamp(max_bytes / max(max_pending_intents_per_tenant * MAX_PENDING_RECORD_BYTES, MAX_FLOOR_RECORD_BYTES), 1, 1024)`
+    /// population to `min(max_bytes / max(max_pending_intents_per_tenant * MAX_PENDING_RECORD_BYTES, MAX_FLOOR_RECORD_BYTES), 1024)`
     /// (inspectable via [`Self::max_tenants`]) so each admitted tenant has guaranteed worst-case
     /// byte capacity.
     ///
+    /// Fails closed with [`LocalStoreError::InvalidInput`] if either bound is zero, if the
+    /// per-tenant reservation overflows `u64`, or if `max_bytes` cannot fit at least one tenant's
+    /// worst-case reservation.
+    ///
     /// # Errors
     ///
-    /// Returns [`LocalStoreError::InvalidInput`] if either bound is zero, or
+    /// Returns [`LocalStoreError::InvalidInput`] if bounds are invalid or undersized, or
     /// [`LocalStoreError::StoreKindMismatch`], [`LocalStoreError::TornJournalTail`],
     /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`], or
     /// [`LocalStoreError::Io`].
@@ -830,12 +867,7 @@ impl LocalFloorStore {
         max_bytes: u64,
         max_pending_intents_per_tenant: usize,
     ) -> Result<Self, LocalStoreError> {
-        if max_bytes == 0 || max_pending_intents_per_tenant == 0 {
-            return Err(LocalStoreError::InvalidInput(
-                "floor store capacity bounds must be non-zero",
-            ));
-        }
-        let max_tenants = derive_max_floor_tenants(max_bytes, max_pending_intents_per_tenant);
+        let max_tenants = derive_max_floor_tenants(max_bytes, max_pending_intents_per_tenant)?;
         Self::open_internal(
             root.into(),
             max_bytes,
@@ -849,7 +881,17 @@ impl LocalFloorStore {
         root: impl Into<PathBuf>,
         max_bytes: u64,
     ) -> Result<Self, LocalStoreError> {
-        Self::open_with_limits(root, max_bytes, DEFAULT_MAX_PENDING_INTENTS_PER_TENANT)
+        if max_bytes == 0 {
+            return Err(LocalStoreError::InvalidInput(
+                "floor store capacity bounds must be non-zero",
+            ));
+        }
+        Self::open_internal(
+            root.into(),
+            max_bytes,
+            DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+            1,
+        )
     }
 
     /// Open or initialize a local floor store rooted at `root` with default bounds
@@ -1539,12 +1581,14 @@ impl LocalFloorStore {
             derive_max_floor_tenants(
                 MAX_STAGED_FILE_BYTES,
                 DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-            ),
+            )?,
         )
     }
 
     /// Explicitly quarantine an undecodable `commit.wal` file using explicit capacity bounds
-    /// matching [`Self::open_with_tenant_limits`].
+    /// matching [`Self::open_with_tenant_limits`], also compacting any pending intents already
+    /// superseded by committed active floors (`sequence <= active_floor.epoch`) out of
+    /// `pending.journal` before removing `commit.wal`.
     ///
     /// # Errors
     ///
@@ -1578,10 +1622,11 @@ impl LocalFloorStore {
             Some(raw) => parse_floor_journal_lines(&raw)?,
             None => Vec::new(),
         };
-        let _ = match read_regular_utf8_bounded(&root.join(PENDING_JOURNAL_FILE), max_bytes)? {
-            Some(raw) => parse_pending_journal_lines(&raw)?,
-            None => Vec::new(),
-        };
+        let pending_entries =
+            match read_regular_utf8_bounded(&root.join(PENDING_JOURNAL_FILE), max_bytes)? {
+                Some(raw) => parse_pending_journal_lines(&raw)?,
+                None => Vec::new(),
+            };
         let active_floors = if let Some(floors_id) = floors_id {
             let store = Self {
                 root: root.clone(),
@@ -1599,6 +1644,28 @@ impl LocalFloorStore {
         };
         verify_floors_and_journal_consistent(&active_floors, &journal)?;
 
+        let retained_pending: Vec<PendingAdvance> = pending_entries
+            .iter()
+            .filter(|entry| {
+                !active_floors
+                    .get(&entry.tenant_id)
+                    .is_some_and(|floor| entry.sequence <= floor.epoch)
+            })
+            .cloned()
+            .collect();
+        if retained_pending.len() != pending_entries.len() {
+            let mut body = String::new();
+            for item in &retained_pending {
+                body.push_str(&encode_pending(item));
+            }
+            let _ = atomic_write_raw_unchecked(
+                &root,
+                PENDING_JOURNAL_FILE,
+                body.as_bytes(),
+                max_bytes,
+            )?;
+        }
+
         let _ =
             quarantine_corrupt_wal_bytes_bounded(&root, COMMIT_WAL_FILE, &raw_bytes, max_bytes)?;
         fs::remove_file(&wal_path)?;
@@ -1607,11 +1674,13 @@ impl LocalFloorStore {
     }
 
     /// Explicitly quarantine an undecodable `commit.wal` file after verifying that `floors/`,
-    /// `floors.journal`, and `pending.journal` parse cleanly and remain mutually consistent.
+    /// `floors.journal`, and `pending.journal` parse cleanly and remain mutually consistent,
+    /// compacting any pending intents already superseded by committed active floors.
     ///
-    /// Returns `Ok(None)` when `commit.wal` is absent, or `Ok(Some(corrupt_bytes))` after copying
-    /// the undecodable WAL bytes to a durable `commit.wal.corrupt.<pid>.<seq>` quarantine file,
-    /// removing `commit.wal`, and syncing the store directory.
+    /// Returns `Ok(None)` when `commit.wal` is absent, or `Ok(Some(corrupt_bytes))` after
+    /// purging any superseded pending intents, copying the undecodable WAL bytes to a durable
+    /// `commit.wal.corrupt.<pid>.<seq>` quarantine file, removing `commit.wal`, and syncing the
+    /// store directory.
     ///
     /// Fails closed without modifying `commit.wal` if `commit.wal` is actually decodable (use
     /// normal recovery via [`Self::open`] instead) or if active floor files and `floors.journal`
@@ -1631,7 +1700,7 @@ impl LocalFloorStore {
             derive_max_floor_tenants(
                 MAX_STAGED_FILE_BYTES,
                 DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-            ),
+            )?,
         )
     }
 
@@ -1743,7 +1812,7 @@ impl LocalFloorStore {
             derive_max_floor_tenants(
                 MAX_STAGED_FILE_BYTES,
                 DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
-            ),
+            )?,
         )
     }
 
@@ -1828,6 +1897,19 @@ impl LocalFloorStore {
                 "compacted floor journal exceeds configured capacity bound",
             ));
         }
+        if existing_raw == retained_body {
+            return Ok(FloorJournalCompaction {
+                archived_generation: None,
+                previous_entries,
+                retained_entries,
+            });
+        }
+        let existing_archives = list_generation_files(&self.root, FLOORS_JOURNAL_FILE)?;
+        if existing_archives.len() >= DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES {
+            return Err(LocalStoreError::CapacityExceeded(
+                "maximum retained floor generation archive count reached; prune old archives before compacting",
+            ));
+        }
 
         let archived_generation = Some(write_next_generation_file(
             &self.root,
@@ -1848,6 +1930,66 @@ impl LocalFloorStore {
             previous_entries,
             retained_entries,
         })
+    }
+
+    fn prune_generation_archives_locked(
+        &self,
+        base_name: &str,
+        retain_latest: usize,
+    ) -> Result<usize, LocalStoreError> {
+        let archives = list_generation_files(&self.root, base_name)?;
+        let remove_count = archives.len().saturating_sub(retain_latest);
+        if remove_count == 0 {
+            return Ok(0);
+        }
+        for name in archives.iter().take(remove_count) {
+            let path = self.root.join(name);
+            let lmeta = fs::symlink_metadata(&path)?;
+            check_plain_regular_file(&lmeta)?;
+            fs::remove_file(&path)?;
+        }
+        sync_dir_identity(&self.root, &self.root_id)?;
+        Ok(remove_count)
+    }
+
+    /// Prune the oldest `floors.journal.gen.<08u>` compaction archives under the exclusive store
+    /// lock, retaining the newest `retain_latest` archives and syncing the store root directory.
+    ///
+    /// Returns the number of archive files removed. Calling this with `retain_latest` greater than
+    /// or equal to the current archive count is a no-op returning `Ok(0)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`],
+    /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
+    pub fn prune_floor_generation_archives(
+        &mut self,
+        retain_latest: usize,
+    ) -> Result<usize, LocalStoreError> {
+        let _lock = self.lock_exclusive_verified()?;
+        self.recover_wal_locked()?;
+        self.prune_generation_archives_locked(FLOORS_JOURNAL_FILE, retain_latest)
+    }
+
+    /// Prune the oldest `pending.journal.gen.<08u>` withdrawal archives under the exclusive store
+    /// lock, retaining the newest `retain_latest` archives and syncing the store root directory.
+    ///
+    /// Returns the number of archive files removed. Calling this with `retain_latest` greater than
+    /// or equal to the current archive count is a no-op returning `Ok(0)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`],
+    /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
+    pub fn prune_pending_generation_archives(
+        &mut self,
+        retain_latest: usize,
+    ) -> Result<usize, LocalStoreError> {
+        let _lock = self.lock_exclusive_verified()?;
+        self.recover_wal_locked()?;
+        self.prune_generation_archives_locked(PENDING_JOURNAL_FILE, retain_latest)
     }
 
     /// Compact `floors.journal` under the exclusive store lock while preserving full history in an
@@ -2050,6 +2192,12 @@ impl LocalFloorStore {
                 removed_entries: 0,
                 remaining_entries: remaining.len(),
             });
+        }
+        let existing_archives = list_generation_files(&self.root, PENDING_JOURNAL_FILE)?;
+        if existing_archives.len() >= DEFAULT_MAX_PENDING_GENERATION_ARCHIVES {
+            return Err(LocalStoreError::CapacityExceeded(
+                "maximum retained pending generation archive count reached; prune old archives before withdrawing",
+            ));
         }
         let archived_generation = Some(write_next_generation_file(
             &self.root,
@@ -5053,9 +5201,12 @@ mod tests {
         assert!(st.retained_exceeds_high_water);
         assert!(!st.compaction_recommended);
         assert_eq!(tight_reopened.compact_if_needed()?, None);
-        // Explicit compaction at exact `retained_body.len() == max_bytes` succeeds cleanly.
+        // Explicit compaction when already compacted to latest checkpoints is a no-op without
+        // churning redundant generation archives.
         let exact_compact = tight_reopened.compact_floor_journal()?;
+        assert_eq!(exact_compact.archived_generation, None);
         assert_eq!(exact_compact.retained_entries, 2);
+        assert!(list_generation_files(&tight_dir, FLOORS_JOURNAL_FILE)?.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tight_dir);
@@ -5077,10 +5228,36 @@ mod tests {
         assert!(!is_quarantinable_unrelated_dot_entry(".tmp.foreign"));
         assert!(!is_quarantinable_unrelated_dot_entry(".munio-store-kind"));
 
-        // 2. Exact math for `derive_max_floor_tenants`.
-        assert_eq!(derive_max_floor_tenants(2_400, 2), 5);
-        assert_eq!(derive_max_floor_tenants(1_900, 0), 10);
-        assert_eq!(derive_max_floor_tenants(100, 2), 1);
+        // 2. Exact math and fail-closed rejection for `derive_max_floor_tenants`.
+        assert_eq!(derive_max_floor_tenants(2_400, 2)?, 5);
+        assert_eq!(
+            derive_max_floor_tenants(MAX_PENDING_RECORD_BYTES * 2, 2)?,
+            1
+        );
+        assert!(matches!(
+            derive_max_floor_tenants(0, 2),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            derive_max_floor_tenants(1_900, 0),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            derive_max_floor_tenants(MAX_PENDING_RECORD_BYTES * 2 - 1, 2),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            derive_max_floor_tenants(MAX_STAGED_FILE_BYTES, usize::MAX),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::open_with_limits(
+                temp_dir("floor-undersized-limits"),
+                MAX_PENDING_RECORD_BYTES * 2 - 1,
+                2
+            ),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
 
         // 3. Individual zero bounds and exact capacity boundary on `open_with_tenant_limits`.
         let dir = temp_dir("floor-boundaries-and-cache");
@@ -5551,6 +5728,9 @@ mod tests {
 
         // 3. Injected post-compaction cache refresh error propagates from `compact_floor_journal`
         //    while leaving compacted state durable on disk.
+        let (p3, ack3, cp3) = make_pending_and_ack(&t, 3, 0x33);
+        store.record_pending_intent(&p3)?;
+        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&cp3))?;
         {
             let _fault = fault_injection::arm();
             fault_injection::fail_next_floor_cache_refreshes(1);
@@ -5559,7 +5739,7 @@ mod tests {
                 Err(LocalStoreError::Io(_))
             ));
         }
-        assert_eq!(store.current_floor(&t)?, Some(cp2));
+        assert_eq!(store.current_floor(&t)?, Some(cp3));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -5926,6 +6106,134 @@ mod tests {
             max_tenants,
         )?;
         assert_eq!(reopened.current_floor(&t)?, Some(cp_2));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn repair_corrupt_wal_compacts_superseded_pending_intents_to_preserve_quota()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("floor-corrupt-wal-pending-compact");
+        let t1 = sample_tenant("e1")?;
+        let t2 = sample_tenant("e2")?;
+        let max_bytes = MAX_PENDING_RECORD_BYTES * 4;
+        let mut store = LocalFloorStore::open_with_tenant_limits(&dir, max_bytes, 1, 2)?;
+
+        let (p1, ack1, cp1) = make_pending_and_ack(&t1, 1, 0x11);
+        store.record_pending_intent(&p1)?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&cp1))?;
+
+        // Record an unresolved future intent for t2 (must be retained across repair).
+        let (p2_t2, _, _) = make_pending_and_ack(&t2, 2, 0x22);
+        store.record_pending_intent(&p2_t2)?;
+
+        // Simulate crash after active floor + floors.journal committed t1@1 but before pending.journal
+        // purged t1@1, paired with a corrupted commit.wal.
+        let stale_pending = format!("{}{}", encode_pending(&p1), encode_pending(&p2_t2));
+        fs::write(dir.join(PENDING_JOURNAL_FILE), stale_pending.as_bytes())?;
+        fs::write(dir.join(COMMIT_WAL_FILE), b"corrupt-wal-payload\n")?;
+
+        let quarantined = LocalFloorStore::repair_corrupt_wal_with_limits(&dir, max_bytes, 1, 2)?;
+        assert_eq!(
+            quarantined.as_deref(),
+            Some(b"corrupt-wal-payload\n".as_slice())
+        );
+
+        let mut reopened = LocalFloorStore::open_with_tenant_limits(&dir, max_bytes, 1, 2)?;
+        assert_eq!(reopened.recover_pending()?, vec![p2_t2]);
+        // With superseded t1@1 compacted out of pending.journal, t1 can record sequence 2 despite
+        // max_pending_intents_per_tenant = 1.
+        let (p2_t1, _, _) = make_pending_and_ack(&t1, 2, 0x33);
+        reopened.record_pending_intent(&p2_t1)?;
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn floor_and_pending_generation_archives_enforce_retention_cap_and_prune()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("floor-archive-retention-and-prune");
+        let t = sample_tenant("e3")?;
+        let mut store = LocalFloorStore::open(&dir)?;
+
+        let (p1, ack1, cp1) = make_pending_and_ack(&t, 1, 0x01);
+        store.record_pending_intent(&p1)?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&cp1))?;
+        let (p2, ack2, cp2) = make_pending_and_ack(&t, 2, 0x02);
+        store.record_pending_intent(&p2)?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&cp2))?;
+
+        // First compaction archives generation 1; immediate repeat compaction is a no-op with zero
+        // extra archives.
+        let first = store.compact_floor_journal()?;
+        assert_eq!(
+            first.archived_generation.as_deref(),
+            Some("floors.journal.gen.00000001")
+        );
+        let repeat = store.compact_floor_journal()?;
+        assert_eq!(repeat.archived_generation, None);
+        assert_eq!(list_generation_files(&dir, FLOORS_JOURNAL_FILE)?.len(), 1);
+
+        // Populate remaining generation archive slots up to DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES
+        // so the cap is hit cleanly.
+        for gen_idx in 2..=DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES {
+            fs::write(
+                dir.join(format!("floors.journal.gen.{gen_idx:08}")),
+                encode_checkpoint(&cp1).as_bytes(),
+            )?;
+        }
+        let (p3, ack3, cp3) = make_pending_and_ack(&t, 3, 0x03);
+        store.record_pending_intent(&p3)?;
+        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&cp3))?;
+        assert!(matches!(
+            store.compact_floor_journal(),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        // Pruning oldest archives retains the newest 2 and restores compaction headroom.
+        assert_eq!(store.prune_floor_generation_archives(2)?, 62);
+        assert_eq!(store.prune_floor_generation_archives(2)?, 0);
+        let remaining_floor_gens = list_generation_files(&dir, FLOORS_JOURNAL_FILE)?;
+        assert_eq!(
+            remaining_floor_gens,
+            vec![
+                String::from("floors.journal.gen.00000063"),
+                String::from("floors.journal.gen.00000064"),
+            ]
+        );
+        let post_prune = store.compact_floor_journal()?;
+        assert_eq!(
+            post_prune.archived_generation.as_deref(),
+            Some("floors.journal.gen.00000065")
+        );
+
+        // Pending generation archive cap + pruning.
+        let (p4, _, _) = make_pending_and_ack(&t, 4, 0x04);
+        store.record_pending_intent(&p4)?;
+        for gen_idx in 1..=DEFAULT_MAX_PENDING_GENERATION_ARCHIVES {
+            fs::write(
+                dir.join(format!("pending.journal.gen.{gen_idx:08}")),
+                encode_pending(&p4).as_bytes(),
+            )?;
+        }
+        assert!(matches!(
+            store.withdraw_pending_intent(&t, 4),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        assert_eq!(store.prune_pending_generation_archives(1)?, 63);
+        assert_eq!(store.prune_pending_generation_archives(5)?, 0);
+        assert_eq!(
+            list_generation_files(&dir, PENDING_JOURNAL_FILE)?,
+            vec![String::from("pending.journal.gen.00000064")]
+        );
+        let withdrawn = store.withdraw_pending_intent(&t, 4)?;
+        assert_eq!(
+            withdrawn.archived_generation.as_deref(),
+            Some("pending.journal.gen.00000065")
+        );
+        assert_eq!(withdrawn.removed_entries, 1);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

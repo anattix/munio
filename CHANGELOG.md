@@ -36,43 +36,54 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `ReceiptRecord`, `MAX_RECEIPT_ID_LEN`, `is_valid_receipt_id`).
 - Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `FloorJournalCompaction`,
   `FloorJournalRepair`, `FloorJournalStatus`, `FloorDirQuarantine`, `PendingIntentWithdrawal`) with
-  write-ahead commit recovery (`commit.wal`) and corrupt-WAL quarantine repair
-  (`LocalFloorStore::repair_corrupt_wal`, `LocalFloorStore::repair_corrupt_wal_with_limits`),
-  fail-closed `floors/` subdirectory confinement with pinned directory identity across open, read,
-  write, repair, and orphan-temp reclamation paths, shared-lock verified reads with bounded rolling
-  chunk verification, floor-vs-journal consistency cross-checking, proactive compaction status,
-  threshold compaction, and automatic compaction fallback when `floors.journal` reaches capacity
-  with reclaimable history (`LocalFloorStore::journal_status`, `LocalFloorStore::compact_if_needed`,
-  `LocalFloorStore::compact_floor_journal`, `DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT`), explicit
-  capacity-aware torn-tail and unrelated dot-prefixed file quarantine recovery
-  (`LocalFloorStore::repair_torn_journal_tail`, `LocalFloorStore::repair_torn_journal_tail_with_limits`,
+  write-ahead commit recovery (`commit.wal`) and corrupt-WAL quarantine repair with superseded
+  pending-intent compaction (`LocalFloorStore::repair_corrupt_wal`,
+  `LocalFloorStore::repair_corrupt_wal_with_limits`), fail-closed `floors/` subdirectory confinement
+  with pinned directory identity across open, read, write, repair, and orphan-temp reclamation
+  paths, shared-lock verified reads with bounded rolling chunk verification, floor-vs-journal
+  consistency cross-checking, proactive compaction status, threshold compaction, idempotent no-op
+  compaction when already canonical, bounded generation archive retention with explicit pruning
+  (`DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES`, `DEFAULT_MAX_PENDING_GENERATION_ARCHIVES`,
+  `LocalFloorStore::prune_floor_generation_archives`,
+  `LocalFloorStore::prune_pending_generation_archives`), and automatic compaction fallback when
+  `floors.journal` reaches capacity with reclaimable history (`LocalFloorStore::journal_status`,
+  `LocalFloorStore::compact_if_needed`, `LocalFloorStore::compact_floor_journal`,
+  `DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT`), explicit capacity-aware torn-tail and unrelated
+  dot-prefixed file quarantine recovery (`LocalFloorStore::repair_torn_journal_tail`,
+  `LocalFloorStore::repair_torn_journal_tail_with_limits`,
   `LocalFloorStore::quarantine_unrelated_floor_entries`,
   `LocalFloorStore::quarantine_unrelated_floor_entries_with_limits`), anchor-first fail-closed advance
   enforcement with explicit post-commit cache-refresh error propagation, and non-oversubscribed
-  per-tenant pending-intent quotas and generation-archiving withdrawal
+  fail-closed per-tenant pending-intent quotas and generation-archiving withdrawal
   (`LocalFloorStore::open_with_limits`, `LocalFloorStore::open_with_tenant_limits`,
   `LocalFloorStore::max_tenants`, `DEFAULT_MAX_PENDING_INTENTS_PER_TENANT`,
   `MAX_FLOOR_RECORD_BYTES`, `MAX_PENDING_RECORD_BYTES`,
   `LocalFloorStore::withdraw_pending_intent`).
 - Durable receipt journal adapter (`munio-store-local`: `DurableReceiptJournal`,
   `ReceiptJournalRotation`) with bounded-I/O rolling chunk prefix-verified tail synchronization
-  across both `receipts.journal` and `receipts.sealed.index`, monotonic live-handle retention and
-  exact archive-union completeness enforcement against `receipts.journal.gen.*` with explicit
-  rebuild recovery (`DurableReceiptJournal::rebuild_sealed_index_from_archives`,
+  across both `receipts.journal` and `receipts.sealed.index`, in-process shared content-bound
+  durability witnesses keyed by directory identity to prevent inode churn across peer handles,
+  monotonic live-handle retention and exact archive-union completeness enforcement against
+  `receipts.journal.gen.*` with explicit rebuild recovery
+  (`DurableReceiptJournal::rebuild_sealed_index_from_archives`,
   `DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds`), shared-lock verified
   reads, cross-platform content-fingerprint durability retention across unchanged files,
   transactional write-ahead (`rotation.wal`) generation-archiving receipt rotation committed with
   domain-separated SHA-256 digests and automatic crash recovery across open, read, append, rotate,
   and torn-tail repair entry points (`DurableReceiptJournal::rotate_journal`), explicit corrupt
   rotation-WAL quarantine recovery (`DurableReceiptJournal::repair_corrupt_rotation_wal`,
-  `DurableReceiptJournal::repair_corrupt_rotation_wal_with_bounds`), configurable
-  active, sealed-index, tenant-count, and per-tenant non-oversubscribed receipt capacity bounds
-  (`DurableReceiptJournal::open_with_bounds`, `DurableReceiptJournal::open_with_limits`,
-  `DurableReceiptJournal::open_with_tenant_limits`, `DurableReceiptJournal::max_tenants`,
-  `DEFAULT_MAX_SEALED_INDEX_BYTES`, `DEFAULT_MAX_RECEIPTS_PER_TENANT`, `MAX_RECEIPT_RECORD_BYTES`,
-  `LocalStoreError::CapacityExceeded`), cross-handle fresh-inode durability recovery preserving raw
-  evidence bytes verbatim, composite-diagnostic partial-append rollback to prior length on short
-  write, and explicit torn-tail quarantine repair.
+  `DurableReceiptJournal::repair_corrupt_rotation_wal_with_bounds`) and combined corrupt-WAL plus
+  sealed-index rebuild recovery
+  (`DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index`,
+  `DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index_with_bounds`),
+  configurable fail-closed active, sealed-index, tenant-count, and per-tenant non-oversubscribed
+  receipt capacity bounds (`DurableReceiptJournal::open_with_bounds`,
+  `DurableReceiptJournal::open_with_limits`, `DurableReceiptJournal::open_with_tenant_limits`,
+  `DurableReceiptJournal::max_tenants`, `DEFAULT_MAX_SEALED_INDEX_BYTES`,
+  `DEFAULT_MAX_RECEIPTS_PER_TENANT`, `MAX_RECEIPT_RECORD_BYTES`,
+  `LocalStoreError::CapacityExceeded`), fresh-inode durability recovery preserving raw evidence
+  bytes verbatim across process restarts and external mutations, composite-diagnostic
+  partial-append rollback to prior length on short write, and explicit torn-tail quarantine repair.
 - Local staging and platform durability foundation (`munio-store-local`: `LocalStagingStore`,
   `ExclusiveDirLock`, `SharedDirLock`, `LocalStoreError::StoreNotFound`) with OS-backed shared
   (`File::try_lock_shared`) and exclusive (`File::try_lock`) advisory locking, pre-lock foreign
@@ -89,8 +100,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   Windows runtime execution remains tracked in `ci/matrix.toml`, and Windows directory-handle
   `fsync` / Unix `(dev, ino)` identity checks are unavailable in safe stdlib and documented as
   platform limitations), cross-platform reserved-name confinement, bounded Kani proofs with
-  enforced mandatory `kani::cover!` reachability and unreachable user-assertion rejection for pure
-  parser, confinement, temp-name, and WAL framing helpers, and zero third-party dependencies.
+  enforced mandatory `kani::cover!` reachability, unreachable user-assertion rejection, and
+  sunset-governed `cover_exempt` cap/owner/issue/review-date policy (`ci/gates.toml`), and zero
+  third-party dependencies.
 
 ### Changed
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper

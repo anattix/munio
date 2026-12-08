@@ -936,7 +936,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         // or unsatisfied cover properties even when the subprocess exits 0.
         for (mode, expected_err) in [
             ("missing_log", "failed to read kani log"),
-            ("failed", "VERIFICATION:- SUCCESSFUL"),
+            ("failed", "non-successful verdict"),
             ("unsat_cover", "UNSATISFIABLE"),
         ] {
             let bad_kani_out = Command::new(xtask_bin)

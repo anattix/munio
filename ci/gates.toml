@@ -201,6 +201,10 @@ harnesses = [
     "munio_store_local::staging::kani_proofs::kani_split_lf_lines_rejects_cr_and_unterminated",
     "munio_store_local::staging::kani_proofs::kani_validate_confined_file_name_blocks_traversal_and_reserved",
 ]
+cover_exempt_max_count = 35
+cover_exempt_owner = "safety"
+cover_exempt_tracking_issue = "#14"
+cover_exempt_review_date = "2027-03-01"
 cover_exempt_harnesses = [
     "munio_contracts::digest::kani_proofs::digest_byte_hex_roundtrip",
     "munio_contracts::digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex",

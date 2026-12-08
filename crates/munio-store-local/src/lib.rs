@@ -6,17 +6,19 @@
 //!   store implementing [`munio_contracts::ports::MonotonicFloorStore`] with strict anchor-first
 //!   two-phase commit enforcement, durable pending-intent tracking, proactive compaction status
 //!   plus automatic compaction fallback when `floors.journal` reaches capacity with reclaimable
-//!   history, shared-lock verified reads, pinned root and `floors/` directory identity and
-//!   store-kind re-validation, explicit quarantine recovery for unrelated dot-prefixed clutter,
-//!   and capacity-bounded torn-journal-tail and corrupt-WAL repair.
+//!   history, bounded generation archive retention with explicit pruning, shared-lock verified
+//!   reads, pinned root and `floors/` directory identity and store-kind re-validation, explicit
+//!   quarantine recovery for unrelated dot-prefixed clutter, and capacity-bounded torn-journal-tail
+//!   and corrupt-WAL repair.
 //! - [`receipt_journal::DurableReceiptJournal`]: tenant-scoped, append-only, fsynced receipt
 //!   journal implementing [`munio_contracts::ports::DurableReceiptStore`] with bounded-I/O
 //!   chunked prefix verification across both `receipts.journal` and `receipts.sealed.index`,
 //!   transactional `rotation.wal` recovery committed with domain-separated SHA-256 digests,
-//!   fail-closed sealed-index completeness enforcement against live handles and retained
-//!   generation archives, shared-lock verified reads, pinned root directory identity and
-//!   store-kind re-validation, per-tenant non-oversubscribed capacity reservation, idempotent
-//!   replay deduplication, conflict detection, and explicit torn-tail, corrupt-rotation-WAL, and
+//!   in-process shared durability witnesses across peer handles, fail-closed sealed-index
+//!   completeness enforcement against live handles and retained generation archives, shared-lock
+//!   verified reads, pinned root directory identity and store-kind re-validation, per-tenant
+//!   non-oversubscribed capacity reservation, idempotent replay deduplication, conflict detection,
+//!   and explicit torn-tail, corrupt-rotation-WAL, combined corrupt-WAL-plus-rebuild, and
 //!   sealed-index rebuild repair APIs.
 //! - [`staging::LocalStagingStore`]: confined atomic staged file store (`write -> sync_all ->
 //!   rename -> sync_dir`) with pinned root directory identity and store-kind re-validation and
@@ -25,17 +27,18 @@
 //!
 //! # Platform Durability and Identity Guarantees
 //!
-//! - **Unix (`cfg(unix)`):** store opens verify once per process that `O_NOFOLLOW | O_NONBLOCK`
-//!   rejects a temporary symlink with `ELOOP`, walk and flush the canonicalized same-filesystem
-//!   ancestor chain bottom-up via `File::sync_all` (stopping at mount boundaries), and mutations
-//!   flush parent directories after atomic renames and creations; file opens use
-//!   `O_NOFOLLOW | O_NONBLOCK`; file-identity checks verify `(dev, ino)` equality between
-//!   `symlink_metadata` and open file descriptors (as well as active journal prefix continuity);
-//!   and any unverified journal or sealed index observed across handle reopens, clones, or
-//!   concurrent handles is durably re-established onto a fresh inode (preserving exact validated
-//!   raw bytes verbatim) before acknowledging reads or writes, while verified steady-state handles
-//!   append in place and serve unchanged reads under a shared lock with bounded `<= 4096`-byte
-//!   rolling chunk verification and zero extra syncs.
+//! - **Unix (`cfg(unix)`):** crash-durability guarantees with directory-flush barriers apply on
+//!   Unix (subject to underlying filesystem and storage-device flush semantics). Store opens
+//!   verify once per process that `O_NOFOLLOW | O_NONBLOCK` rejects a temporary symlink with
+//!   `ELOOP`, walk and flush the canonicalized same-filesystem ancestor chain bottom-up via
+//!   `File::sync_all` (stopping at mount boundaries), and mutations flush parent directories after
+//!   atomic renames and creations; file opens use `O_NOFOLLOW | O_NONBLOCK`; file-identity checks
+//!   verify `(dev, ino)` equality between `symlink_metadata` and open file descriptors (as well as
+//!   active journal prefix continuity); verified in-process handles share content-bound durability
+//!   witnesses keyed by directory identity so peer handles reuse verified files without inode
+//!   churn, while any unverified journal or sealed index observed across process restarts or
+//!   external mutations is durably re-established onto a fresh inode (preserving exact validated
+//!   raw bytes verbatim) before acknowledging reads or writes.
 //! - **Windows (`cfg(windows)`):** file contents are flushed with `File::sync_all()` and replaced
 //!   with `fs::rename`; store opens run a once-per-process reparse-point capability check (full
 //!   symlink round-trip when the process holds symlink privileges, falling back to regular-file
@@ -44,8 +47,10 @@
 //!   `FILE_FLAG_OPEN_REPARSE_POINT`, and validate the opened handle as a non-reparse regular file;
 //!   steady-state receipt journal handles retain verified durability across unchanged files via
 //!   length + 128-bit content-fingerprint checks (avoiding full-file rewrites on unchanged reads
-//!   and appends); directory-handle `fsync` and Unix `(dev, ino)` inode identity checks remain
-//!   unavailable in `#![forbid(unsafe_code)]` Rust stdlib and are documented as platform no-ops.
+//!   and appends). However, directory-handle `fsync` (`sync_dir` / `sync_dir_identity`) and Unix
+//!   `(dev, ino)` inode identity checks are no-ops in `#![forbid(unsafe_code)]` Rust stdlib, so
+//!   directory-flush rename power-loss durability is **not** guaranteed on Windows and stronger
+//!   Windows durability requires a reviewed OS-specific implementation and native crash testing.
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
 //!
@@ -89,7 +94,8 @@ mod windows_probe;
 
 pub use error::LocalStoreError;
 pub use floor_store::{
-    DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT, DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+    DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT, DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES,
+    DEFAULT_MAX_PENDING_GENERATION_ARCHIVES, DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
     FloorDirQuarantine, FloorJournalCompaction, FloorJournalRepair, FloorJournalStatus,
     LocalFloorStore, MAX_FLOOR_RECORD_BYTES, MAX_PENDING_RECORD_BYTES, PendingIntentWithdrawal,
 };

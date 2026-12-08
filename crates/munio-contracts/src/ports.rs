@@ -50,6 +50,11 @@ pub struct ReceiptRecord {
 /// reads and writes. Callers must treat lock contention as a retryable error (for example via
 /// bounded backoff or serialized access) and must never interpret a contention error as absence of
 /// a persisted floor checkpoint.
+///
+/// Crash-durability guarantees depend on the concrete storage adapter and host platform (for
+/// example, Unix local-filesystem adapters flush both file descriptors and parent directories,
+/// whereas platforms without stdlib directory-handle `fsync` provide weaker rename power-loss
+/// guarantees unless backed by a reviewed platform-specific durability implementation).
 pub trait MonotonicFloorStore {
     /// Adapter-specific storage error type.
     type Error;
@@ -80,6 +85,11 @@ pub trait MonotonicFloorStore {
 /// reads and writes. Callers must treat lock contention as a retryable error (for example via
 /// bounded backoff or serialized access) and must never interpret a contention error as absence of
 /// a persisted receipt.
+///
+/// Crash-durability guarantees depend on the concrete storage adapter and host platform (for
+/// example, Unix local-filesystem adapters flush both file descriptors and parent directories,
+/// whereas platforms without stdlib directory-handle `fsync` provide weaker rename power-loss
+/// guarantees unless backed by a reviewed platform-specific durability implementation).
 pub trait DurableReceiptStore {
     /// Adapter-specific storage error type.
     type Error;

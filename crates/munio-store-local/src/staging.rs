@@ -3,15 +3,19 @@
 //!
 //! # Platform Guarantees
 //!
-//! - On Unix (`cfg(unix)`): directory flushes open the directory handle and call `File::sync_all`,
-//!   file opens enforce `O_NOFOLLOW | O_NONBLOCK`, regular-file identity checks enforce
-//!   `(dev, ino)` equality between `symlink_metadata` and the opened file handle, and open store
-//!   handles pin both root and `floors/` directory inodes via open `Arc<File>` descriptors so
-//!   directory identity `(dev, ino)` revalidation cannot suffer ABA inode reuse after unlinking.
+//! - On Unix (`cfg(unix)`): directory-flush crash durability applies on Unix (subject to
+//!   underlying filesystem and storage-device flush semantics): directory flushes open the
+//!   directory handle and call `File::sync_all`, file opens enforce `O_NOFOLLOW | O_NONBLOCK`,
+//!   regular-file identity checks enforce `(dev, ino)` equality between `symlink_metadata` and the
+//!   opened file handle, and open store handles pin both root and `floors/` directory inodes via
+//!   open `Arc<File>` descriptors so directory identity `(dev, ino)` revalidation cannot suffer
+//!   ABA inode reuse after unlinking.
 //! - On Windows (`cfg(windows)`): file payloads are flushed via `File::sync_all` and replaced via
-//!   `fs::rename`, directory and file operations pre-check `symlink_metadata` and reject reparse
-//!   points (`FILE_FLAG_OPEN_REPARSE_POINT`), while directory-handle fsync and Unix `(dev, ino)`
-//!   pinning are not available without `unsafe` OS FFI.
+//!   `fs::rename`, and directory and file operations pre-check `symlink_metadata` and reject
+//!   reparse points (`FILE_FLAG_OPEN_REPARSE_POINT`). However, directory-handle `fsync` (`sync_dir`
+//!   / `sync_dir_identity`) and Unix `(dev, ino)` pinning are no-ops without `unsafe` OS FFI, so
+//!   directory-flush rename power-loss durability is not guaranteed on Windows and requires a
+//!   reviewed OS-specific implementation and native crash testing.
 //! - Under `#![forbid(unsafe_code)]` with zero OS-FFI crates, directory confinement relies on
 //!   locked pre/post `(dev, ino)` verification with pinned Unix directory handles rather than
 //!   kernel `openat2(RESOLVE_BENEATH)` / `unlinkat` syscalls.
@@ -1296,6 +1300,14 @@ fn validate_store_kind_marker(
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DirWitnessKey(u64, u64);
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DirWitnessKey(PathBuf);
+
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub(crate) struct DirIdentity {
     dev: u64,
@@ -1308,6 +1320,21 @@ pub(crate) struct DirIdentity {
 #[cfg(not(unix))]
 #[derive(Debug, Clone)]
 pub(crate) struct DirIdentity;
+
+impl DirIdentity {
+    pub(crate) fn witness_key(&self, dir: &Path) -> DirWitnessKey {
+        #[cfg(unix)]
+        {
+            let _ = dir;
+            DirWitnessKey(self.dev, self.ino)
+        }
+        #[cfg(not(unix))]
+        {
+            let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            DirWitnessKey(canonical)
+        }
+    }
+}
 
 fn verify_plain_dir_metadata(
     meta: &Metadata,
@@ -2111,6 +2138,9 @@ impl Drop for SharedDirLock {
 /// Write and open operations acquire a non-blocking [`ExclusiveDirLock`] and surface
 /// [`LocalStoreError::LockContended`] under contention; callers must retry with backoff or
 /// serialize access rather than treating lock contention as missing data.
+///
+/// Directory-flush crash durability applies on Unix (subject to filesystem guarantees); on Windows
+/// directory-handle flushes are no-ops (see crate-level platform durability documentation).
 ///
 /// The store's parent directory must not be writable by untrusted principals.
 #[derive(Debug, Clone)]
