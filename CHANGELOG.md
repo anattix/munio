@@ -35,12 +35,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - Durable tenant-scoped receipt port (`munio-contracts::ports::DurableReceiptStore`,
   `ReceiptRecord`, `is_valid_receipt_id`) and local filesystem persistence adapter
   (`munio-store-local`: `LocalFloorStore`, `DurableReceiptJournal`, `LocalStagingStore`, and
-  `ExclusiveDirLock`) with write-ahead commit recovery (`commit.wal`), anchor-first fail-closed
-  advance enforcement, OS-backed exclusive advisory locking (`File::try_lock`), incremental
-  receipt-journal tail synchronization, explicit torn-tail quarantine repair, store-kind
-  directory isolation, Unix `(dev, ino)` regular-file identity and directory-`fsync` durability
-  guarantees (explicitly qualified on non-Unix targets), cross-platform reserved-name confinement,
-  and zero third-party dependencies.
+  `ExclusiveDirLock`) with write-ahead commit recovery (`commit.wal`), floor-vs-journal
+  consistency cross-checking, anchor-first fail-closed advance enforcement, OS-backed exclusive
+  advisory locking (`File::try_lock`), prefix-verified receipt-journal tail synchronization,
+  configurable active and sealed-index capacity bounds (`DEFAULT_MAX_SEALED_INDEX_BYTES`,
+  `LocalStoreError::CapacityExceeded`), explicit torn-tail quarantine repair, store-kind
+  directory isolation, Unix `O_NOFOLLOW | O_NONBLOCK` / `(dev, ino)` regular-file identity and
+  directory-`fsync` durability guarantees, Windows `FILE_FLAG_OPEN_REPARSE_POINT` and
+  reparse-point rejection, cross-platform reserved-name confinement, and zero third-party
+  dependencies.
 
 ### Changed
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper

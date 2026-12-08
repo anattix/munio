@@ -26,6 +26,8 @@ pub enum LocalStoreError {
     },
     /// Invalid file name, identifier, or record encoding supplied by caller.
     InvalidInput(&'static str),
+    /// Configured journal or sealed deduplication index byte capacity was exceeded.
+    CapacityExceeded(&'static str),
     /// Append-only journal ends with an unterminated trailing record (for example, after a
     /// mid-write crash); callers must invoke the explicit evidence-preserving repair routine.
     TornJournalTail(&'static str),
@@ -57,6 +59,7 @@ impl fmt::Display for LocalStoreError {
                 "local store directory kind mismatch: expected `{expected}`, found `{found}`"
             ),
             Self::InvalidInput(msg) => write!(f, "invalid local store input: {msg}"),
+            Self::CapacityExceeded(msg) => write!(f, "local store capacity exceeded: {msg}"),
             Self::TornJournalTail(msg) => write!(f, "torn local journal tail: {msg}"),
             Self::CorruptedRecord(msg) => write!(f, "corrupted local store record: {msg}"),
             Self::ConflictingReceipt => {
@@ -78,6 +81,7 @@ impl std::error::Error for LocalStoreError {
             | Self::PendingIntentRequired
             | Self::StoreKindMismatch { .. }
             | Self::InvalidInput(_)
+            | Self::CapacityExceeded(_)
             | Self::TornJournalTail(_)
             | Self::CorruptedRecord(_)
             | Self::ConflictingReceipt

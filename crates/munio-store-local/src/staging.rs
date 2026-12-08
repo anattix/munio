@@ -3,17 +3,22 @@
 //!
 //! # Platform Guarantees
 //!
-//! - On Unix (`cfg(unix)`): [`sync_dir`] flushes parent directory entries with `File::sync_all`,
-//!   and regular-file identity checks enforce `(dev, ino)` equality between `symlink_metadata`
-//!   and the opened file handle.
-//! - On non-Unix targets: file payloads are flushed via `File::sync_all` and replaced via
-//!   `fs::rename`, and regular-file type is verified on the open handle, while directory-handle
+//! - On Unix (`cfg(unix)`): directory flushes open the directory handle and call `File::sync_all`,
+//!   file opens enforce `O_NOFOLLOW | O_NONBLOCK`, and regular-file identity checks enforce
+//!   `(dev, ino)` equality between `symlink_metadata` and the opened file handle.
+//! - On Windows (`cfg(windows)`): file payloads are flushed via `File::sync_all` and replaced via
+//!   `fs::rename`, reads and appends pre-check `symlink_metadata` and open with
+//!   `FILE_FLAG_OPEN_REPARSE_POINT` to reject symlinks and reparse points, while directory-handle
 //!   fsync and Unix `(dev, ino)` comparison are not available without `unsafe` OS FFI.
+//! - Unsupported targets fail to compile rather than silently dropping no-follow or non-blocking
+//!   open semantics.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::LocalStoreError;
 
@@ -166,9 +171,10 @@ const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0104;
 ))]
 const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0002_0800;
 
-// Linux `<uapi/asm/fcntl.h>`: O_NONBLOCK (0o4000 = 0x0800) | O_NOFOLLOW (0o100000 = 0x10000).
+// Linux `<uapi/asm/fcntl.h>` (arm / arm64):
+// O_NONBLOCK (0o4000 = 0x0800) | O_NOFOLLOW (0o100000 = 1 << 15 = 0x8000).
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0001_0800;
+const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0000_8800;
 
 #[cfg(all(
     unix,
@@ -187,18 +193,33 @@ const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0001_0800;
         )
     ))
 ))]
-const UNIX_SAFE_OPEN_FLAGS: i32 = 0;
+compile_error!(
+    "munio-store-local requires verified O_NONBLOCK | O_NOFOLLOW constants for this Unix target"
+);
+
+#[cfg(all(not(unix), not(windows)))]
+compile_error!("munio-store-local requires Unix or Windows safe no-follow file-open semantics");
 
 // macOS `<sys/errno.h>`: ELOOP = 62.
 #[cfg(target_os = "macos")]
-const UNIX_ELOOP_ERRNO: Option<i32> = Some(62);
+pub(crate) const UNIX_ELOOP_ERRNO: i32 = 62;
 
 // Linux `<uapi/asm-generic/errno.h>`: ELOOP = 40.
 #[cfg(target_os = "linux")]
-const UNIX_ELOOP_ERRNO: Option<i32> = Some(40);
+pub(crate) const UNIX_ELOOP_ERRNO: i32 = 40;
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-const UNIX_ELOOP_ERRNO: Option<i32> = None;
+// Windows `<fileapi.h>` / `<winbase.h>`: open reparse points directly instead of following them.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+// Windows `<winnt.h>`: `FILE_ATTRIBUTE_REPARSE_POINT`.
+#[cfg(any(windows, test))]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_reparse_point_attr(attrs: u32) -> bool {
+    (attrs & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
 
 pub(crate) fn apply_safe_open_flags(opts: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(unix)]
@@ -206,14 +227,17 @@ pub(crate) fn apply_safe_open_flags(opts: &mut OpenOptions) -> &mut OpenOptions 
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(UNIX_SAFE_OPEN_FLAGS);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     opts
 }
 
 pub(crate) fn map_open_error(err: std::io::Error) -> LocalStoreError {
     #[cfg(unix)]
-    if let Some(eloop) = UNIX_ELOOP_ERRNO
-        && err.raw_os_error() == Some(eloop)
-    {
+    if err.raw_os_error() == Some(UNIX_ELOOP_ERRNO) {
         return LocalStoreError::InvalidInput("path must be a regular file");
     }
     LocalStoreError::Io(err)
@@ -282,7 +306,7 @@ fn is_reserved_internal_name(name: &str) -> bool {
 ///
 /// Returns [`LocalStoreError::InvalidInput`] if `name` is empty, exceeds 128 bytes, starts or ends
 /// with `.`, names a Windows reserved device, or contains disallowed characters.
-pub fn validate_confined_file_name(name: &str) -> Result<(), LocalStoreError> {
+pub(crate) fn validate_confined_file_name(name: &str) -> Result<(), LocalStoreError> {
     if name.is_empty() || name.len() > 128 || name.starts_with('.') || name.ends_with('.') {
         return Err(LocalStoreError::InvalidInput(
             "file name must be a non-empty confined single segment",
@@ -305,13 +329,27 @@ pub fn validate_confined_file_name(name: &str) -> Result<(), LocalStoreError> {
     Ok(())
 }
 
+pub(crate) fn check_plain_regular_file(meta: &Metadata) -> Result<(), LocalStoreError> {
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() {
+        return Err(LocalStoreError::InvalidInput("path must be a regular file"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if is_windows_reparse_point_attr(meta.file_attributes()) {
+            return Err(LocalStoreError::InvalidInput("path must be a regular file"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_same_regular_file(
     lmeta: &Metadata,
     fmeta: &Metadata,
 ) -> Result<(), LocalStoreError> {
-    if !fmeta.file_type().is_file() {
-        return Err(LocalStoreError::InvalidInput("path must be a regular file"));
-    }
+    check_plain_regular_file(lmeta)?;
+    check_plain_regular_file(fmeta)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -321,16 +359,30 @@ pub(crate) fn verify_same_regular_file(
             ));
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = lmeta;
-    }
     Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn preflight_open_regular_file_read(
+    path: &Path,
+) -> Result<Option<Metadata>, LocalStoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            check_plain_regular_file(&meta)?;
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(LocalStoreError::Io(err)),
+    }
 }
 
 pub(crate) fn open_regular_file_read(
     path: &Path,
 ) -> Result<Option<(File, Metadata)>, LocalStoreError> {
+    #[cfg(not(unix))]
+    let Some(lmeta) = preflight_open_regular_file_read(path)? else {
+        return Ok(None);
+    };
     let mut opts = OpenOptions::new();
     opts.read(true);
     let file = match apply_safe_open_flags(&mut opts).open(path) {
@@ -339,14 +391,9 @@ pub(crate) fn open_regular_file_read(
         Err(err) => return Err(map_open_error(err)),
     };
     let fmeta = file.metadata()?;
-    if !fmeta.file_type().is_file() {
-        return Err(LocalStoreError::InvalidInput("path must be a regular file"));
-    }
+    check_plain_regular_file(&fmeta)?;
     #[cfg(not(unix))]
-    {
-        let lmeta = fs::symlink_metadata(path)?;
-        verify_same_regular_file(&lmeta, &fmeta)?;
-    }
+    verify_same_regular_file(&lmeta, &fmeta)?;
     Ok(Some((file, fmeta)))
 }
 
@@ -377,7 +424,7 @@ pub(crate) fn read_bounded_from_file(
 /// Returns [`LocalStoreError::InvalidInput`] if `path` is not a regular file (for example, a
 /// symlink, FIFO, or directory), changed during open, or exceeds `max_bytes`, or
 /// [`LocalStoreError::Io`] on filesystem failure.
-pub fn read_regular_file_bounded(
+pub(crate) fn read_regular_file_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, LocalStoreError> {
@@ -394,7 +441,7 @@ pub fn read_regular_file_bounded(
 /// Returns [`LocalStoreError::InvalidInput`] if `path` is not a regular file or exceeds
 /// `max_bytes`, [`LocalStoreError::CorruptedRecord`] if the bytes are not valid UTF-8, or
 /// [`LocalStoreError::Io`] on filesystem failure.
-pub fn read_regular_utf8_bounded(
+pub(crate) fn read_regular_utf8_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> Result<Option<String>, LocalStoreError> {
@@ -408,13 +455,13 @@ pub fn read_regular_utf8_bounded(
 
 /// Sync a directory handle on Unix platforms (`cfg(unix)`).
 ///
-/// On non-Unix platforms (such as Windows), directory-handle `fsync` is not exposed by safe
-/// stdlib and this function returns `Ok(())`.
+/// On Windows, directory-handle `fsync` is not exposed by safe stdlib and this function returns
+/// `Ok(())`.
 ///
 /// # Errors
 ///
 /// Returns [`LocalStoreError::Io`] if opening or syncing the directory fails on Unix.
-pub fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
     #[cfg(test)]
     fault_injection::maybe_fail_dir_sync()?;
     #[cfg(unix)]
@@ -429,6 +476,15 @@ pub fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
     #[cfg(test)]
     fault_injection::record_dir_sync_success(dir);
     Ok(())
+}
+
+static PENDING_DIR_SYNCS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+
+fn lock_pending_dir_syncs() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    PENDING_DIR_SYNCS
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(crate) fn plan_dirs_to_sync(dir: &Path, mut exists: impl FnMut(&Path) -> bool) -> Vec<PathBuf> {
@@ -454,21 +510,80 @@ pub(crate) fn plan_dirs_to_sync(dir: &Path, mut exists: impl FnMut(&Path) -> boo
     to_sync
 }
 
-/// Create `dir` and any missing ancestor directories, then flush every newly created directory and
-/// the deepest pre-existing containing ancestor via [`sync_dir`].
-///
-/// On non-Unix platforms where [`sync_dir`] is a documented no-op, directory creation still
-/// completes without `unsafe` OS FFI.
-pub(crate) fn create_dir_all_synced(dir: &Path) -> Result<(), LocalStoreError> {
+fn collect_pending_ancestors(dir: &Path, pending: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut cursor = Some(dir);
+    while let Some(path) = cursor {
+        if path.as_os_str().is_empty() {
+            let dot = Path::new(".");
+            if pending.contains(dot) {
+                found.push(dot.to_path_buf());
+            }
+            break;
+        }
+        if pending.contains(path) {
+            found.push(path.to_path_buf());
+        }
+        cursor = path.parent();
+    }
+    found
+}
+
+fn collect_dirs_to_sync(
+    dir: &Path,
+    pending: &BTreeSet<PathBuf>,
+    always_sync_dir_and_parent: bool,
+) -> Vec<PathBuf> {
+    let mut ordered = collect_pending_ancestors(dir, pending);
+    if always_sync_dir_and_parent {
+        if !ordered.iter().any(|p| p == dir) {
+            ordered.insert(0, dir.to_path_buf());
+        }
+        if let Some(parent) = parent_dir_for_sync(dir)
+            && !ordered.iter().any(|p| p == parent)
+        {
+            ordered.push(parent.to_path_buf());
+        }
+    }
+    ordered
+}
+
+fn create_dir_all_and_flush(
+    dir: &Path,
+    always_sync_dir_and_parent: bool,
+) -> Result<(), LocalStoreError> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    let to_sync = plan_dirs_to_sync(dir, Path::exists);
-    fs::create_dir_all(dir)?;
+    let planned = plan_dirs_to_sync(dir, Path::exists);
+    let create_res = fs::create_dir_all(dir);
+    let to_sync = {
+        let mut pending = lock_pending_dir_syncs();
+        for p in &planned {
+            if p.is_dir() {
+                pending.insert(p.clone());
+            }
+        }
+        create_res?;
+        collect_dirs_to_sync(dir, &pending, always_sync_dir_and_parent)
+    };
     for path in &to_sync {
         sync_dir(path)?;
+        lock_pending_dir_syncs().remove(path);
     }
     Ok(())
+}
+
+/// Create `dir` and any missing ancestor directories, then flush every newly created directory and
+/// any still-unsynced ancestor from an earlier failed attempt via [`sync_dir`].
+pub(crate) fn create_dir_all_synced(dir: &Path) -> Result<(), LocalStoreError> {
+    create_dir_all_and_flush(dir, false)
+}
+
+/// Ensure `dir` exists and unconditionally flush `dir`, its immediate containing parent directory,
+/// and any still-unsynced ancestor recorded from an earlier failed initialization attempt.
+pub(crate) fn ensure_dir_durable(dir: &Path) -> Result<(), LocalStoreError> {
+    create_dir_all_and_flush(dir, true)
 }
 
 pub(crate) fn atomic_write_raw_unchecked(
@@ -523,7 +638,7 @@ pub(crate) fn atomic_write_and_sync_bounded(
 ///
 /// Returns [`LocalStoreError::InvalidInput`] if `file_name` is not confined or `bytes` exceeds
 /// [`MAX_STAGED_FILE_BYTES`], or [`LocalStoreError::Io`] on any filesystem failure.
-pub fn atomic_write_and_sync(
+pub(crate) fn atomic_write_and_sync(
     dir: &Path,
     file_name: &str,
     bytes: &[u8],
@@ -538,11 +653,7 @@ pub(crate) fn preflight_append_target(
 ) -> Result<Option<Metadata>, LocalStoreError> {
     match fs::symlink_metadata(path) {
         Ok(lmeta) => {
-            if !lmeta.file_type().is_file() {
-                return Err(LocalStoreError::InvalidInput(
-                    "append target must be a regular file",
-                ));
-            }
+            check_plain_regular_file(&lmeta)?;
             if lmeta
                 .len()
                 .checked_add(add_bytes)
@@ -607,7 +718,8 @@ pub(crate) fn append_line_and_sync_bounded(
 ///
 /// Returns [`LocalStoreError::InvalidInput`] if `path` is not a regular file or the append would
 /// exceed [`MAX_STAGED_FILE_BYTES`], or [`LocalStoreError::Io`] on any filesystem failure.
-pub fn append_line_and_sync(path: &Path, line: &str) -> Result<(), LocalStoreError> {
+#[cfg(test)]
+pub(crate) fn append_line_and_sync(path: &Path, line: &str) -> Result<(), LocalStoreError> {
     append_line_and_sync_bounded(path, line, MAX_STAGED_FILE_BYTES)
 }
 
@@ -633,7 +745,7 @@ pub(crate) fn reclaim_orphan_temp_files(dir: &Path) -> Result<usize, LocalStoreE
         }
         let path = entry.path();
         let lmeta = fs::symlink_metadata(&path)?;
-        if lmeta.file_type().is_file() {
+        if check_plain_regular_file(&lmeta).is_ok() {
             fs::remove_file(&path)?;
             reclaimed = reclaimed.saturating_add(1);
         }
@@ -808,20 +920,36 @@ pub(crate) fn quarantine_torn_tail_bytes_with_seq(
     Ok(torn_tail.to_vec())
 }
 
-pub(crate) fn quarantine_torn_tail_bytes(
+pub(crate) fn quarantine_torn_tail_bytes_bounded(
     dir: &Path,
     journal_file_name: &str,
     valid_prefix: &[u8],
     torn_tail: &[u8],
+    max_bytes: u64,
 ) -> Result<Vec<u8>, LocalStoreError> {
     quarantine_torn_tail_bytes_with_seq(
         dir,
         journal_file_name,
         valid_prefix,
         torn_tail,
-        MAX_STAGED_FILE_BYTES,
+        max_bytes,
         &TORN_QUARANTINE_SEQ,
         MAX_QUARANTINE_ATTEMPTS,
+    )
+}
+
+pub(crate) fn quarantine_torn_tail_bytes(
+    dir: &Path,
+    journal_file_name: &str,
+    valid_prefix: &[u8],
+    torn_tail: &[u8],
+) -> Result<Vec<u8>, LocalStoreError> {
+    quarantine_torn_tail_bytes_bounded(
+        dir,
+        journal_file_name,
+        valid_prefix,
+        torn_tail,
+        MAX_STAGED_FILE_BYTES,
     )
 }
 
@@ -889,11 +1017,7 @@ impl ExclusiveDirLock {
     }
 
     fn open_existing_lock(lock_path: &Path, lmeta: &Metadata) -> Result<File, LocalStoreError> {
-        if !lmeta.file_type().is_file() {
-            return Err(LocalStoreError::InvalidInput(
-                "lock path must be a regular file",
-            ));
-        }
+        check_plain_regular_file(lmeta)?;
         let mut open_opts = OpenOptions::new();
         open_opts.read(true).write(true);
         let file = apply_safe_open_flags(&mut open_opts)
@@ -934,7 +1058,7 @@ impl LocalStagingStore {
     /// [`LocalStoreError::Io`] if `root` cannot be initialized.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, LocalStoreError> {
         let root = root.into();
-        create_dir_all_synced(&root)?;
+        ensure_dir_durable(&root)?;
         let _lock = ExclusiveDirLock::acquire(&root)?;
         ensure_store_kind(
             &root,
