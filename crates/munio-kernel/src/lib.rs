@@ -23,7 +23,9 @@
 
 extern crate alloc;
 
+pub mod authz_gate;
 pub mod planner;
+pub mod protection;
 pub mod quorum;
 pub mod trust;
 

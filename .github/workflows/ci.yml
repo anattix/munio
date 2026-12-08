@@ -34,7 +34,9 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Windows cross-target check
         env:
           RUSTFLAGS: "-D warnings"
@@ -42,9 +44,13 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc
       - name: Nextest suite (CI profile)
-        run: cargo nextest run --workspace --locked --profile ci
+        run: |
+          cargo nextest run --workspace --locked --profile ci
+          cargo nextest run --workspace --all-features --locked --profile ci
       - name: Doc tests
-        run: cargo test --workspace --doc --locked
+        run: |
+          cargo test --workspace --doc --locked
+          cargo test --workspace --doc --locked --all-features
       - name: Policy and hygiene gates
         run: |
           cargo xtask policy-check

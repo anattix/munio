@@ -2001,6 +2001,445 @@ pub(crate) fn validate_governance_exceptions(
     Ok(())
 }
 
+const CUSTODY_SEAL_GATE_CRATE: &str = "munio-contracts";
+const CUSTODY_SEAL_GATE_FEATURE: &str = "custody-seal-gate";
+
+fn parse_custody_seal_gate_allowlist(gates_toml: &str) -> Result<BTreeSet<String>, String> {
+    let array_body = extract_toml_array(gates_toml, "gates.custody_seal_gate", "allowed_crates")
+        .ok_or_else(|| "missing-custody-seal-gate-policy".to_owned())?;
+    let trimmed = array_body.trim();
+    if trimmed.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut raw_items: Vec<&str> = trimmed.split(',').collect();
+    if raw_items.last().is_some_and(|tail| tail.trim().is_empty()) {
+        raw_items.pop();
+    }
+    let mut allowed = BTreeSet::new();
+    for item in raw_items {
+        let name = unquote_toml_string(item.trim())
+            .ok_or_else(|| "invalid-custody-seal-gate-allowlist".to_owned())?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || name == CUSTODY_SEAL_GATE_CRATE
+            || !allowed.insert(name.to_owned())
+        {
+            return Err("invalid-custody-seal-gate-allowlist".to_owned());
+        }
+    }
+    Ok(allowed)
+}
+
+struct MetadataDependency<'a> {
+    name: &'a str,
+    rename: Option<&'a str>,
+    features: Vec<&'a str>,
+    uses_default_features: bool,
+    optional: bool,
+}
+
+struct MetadataPackage<'a> {
+    name: &'a str,
+    manifest_path: Option<&'a str>,
+    features: BTreeMap<&'a str, Vec<&'a str>>,
+    dependencies: Vec<MetadataDependency<'a>>,
+}
+
+fn parse_json_string_array(val: &crate::evidence::JsonValue) -> Result<Vec<&str>, String> {
+    let crate::evidence::JsonValue::Array(items) = val else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let crate::evidence::JsonValue::String(s) = item else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        out.push(s.as_str());
+    }
+    Ok(out)
+}
+
+fn parse_cargo_metadata_packages(
+    parsed: &crate::evidence::JsonValue,
+) -> Result<Vec<MetadataPackage<'_>>, String> {
+    use crate::evidence::JsonValue;
+
+    let JsonValue::Object(root) = parsed else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    let Some(JsonValue::Array(raw_packages)) = root.get("packages") else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    let mut packages = Vec::with_capacity(raw_packages.len());
+    for raw_pkg in raw_packages {
+        let JsonValue::Object(pkg_obj) = raw_pkg else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(JsonValue::String(name)) = pkg_obj.get("name") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        if name.is_empty() {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        }
+        let manifest_path = match pkg_obj.get("manifest_path") {
+            None => None,
+            Some(JsonValue::String(path)) if !path.is_empty() => Some(path.as_str()),
+            _ => return Err("invalid-cargo-metadata-json".to_owned()),
+        };
+        let Some(JsonValue::Object(raw_features)) = pkg_obj.get("features") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let mut features = BTreeMap::new();
+        for (feat_name, feat_targets) in raw_features {
+            features.insert(feat_name.as_str(), parse_json_string_array(feat_targets)?);
+        }
+        let Some(JsonValue::Array(raw_deps)) = pkg_obj.get("dependencies") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let mut dependencies = Vec::with_capacity(raw_deps.len());
+        for raw_dep in raw_deps {
+            let JsonValue::Object(dep_obj) = raw_dep else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let Some(JsonValue::String(dep_name)) = dep_obj.get("name") else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let rename = match dep_obj.get("rename") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(r)) if !r.is_empty() => Some(r.as_str()),
+                _ => return Err("invalid-cargo-metadata-json".to_owned()),
+            };
+            let Some(raw_dep_features) = dep_obj.get("features") else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let uses_default_features = match dep_obj.get("uses_default_features") {
+                None => true,
+                Some(JsonValue::Bool(enabled)) => *enabled,
+                _ => return Err("invalid-cargo-metadata-json".to_owned()),
+            };
+            let optional = match dep_obj.get("optional") {
+                None => false,
+                Some(JsonValue::Bool(is_opt)) => *is_opt,
+                _ => return Err("invalid-cargo-metadata-json".to_owned()),
+            };
+            dependencies.push(MetadataDependency {
+                name: dep_name.as_str(),
+                rename,
+                features: parse_json_string_array(raw_dep_features)?,
+                uses_default_features,
+                optional,
+            });
+        }
+        packages.push(MetadataPackage {
+            name: name.as_str(),
+            manifest_path,
+            features,
+            dependencies,
+        });
+    }
+    Ok(packages)
+}
+
+fn dep_enables_gate(dep: &MetadataDependency<'_>, gate_features: &BTreeSet<(&str, &str)>) -> bool {
+    dep.features
+        .iter()
+        .any(|feat| gate_features.contains(&(dep.name, *feat)))
+        || (dep.uses_default_features && gate_features.contains(&(dep.name, "default")))
+}
+
+fn feature_target_enables_gate(
+    pkg: &MetadataPackage<'_>,
+    target: &str,
+    gate_features: &BTreeSet<(&str, &str)>,
+) -> bool {
+    if let Some((lhs, rhs)) = target.split_once('/') {
+        let conditional = lhs.ends_with('?');
+        let dep_key = lhs.strip_suffix('?').unwrap_or(lhs);
+        return pkg.dependencies.iter().any(|dep| {
+            dep.rename.unwrap_or(dep.name) == dep_key
+                && (gate_features.contains(&(dep.name, rhs))
+                    || (!conditional && dep.optional && dep_enables_gate(dep, gate_features)))
+        });
+    }
+    if let Some(dep_key) = target.strip_prefix("dep:") {
+        return pkg.dependencies.iter().any(|dep| {
+            dep.rename.unwrap_or(dep.name) == dep_key && dep_enables_gate(dep, gate_features)
+        });
+    }
+    if gate_features.contains(&(pkg.name, target)) {
+        return true;
+    }
+    pkg.dependencies.iter().any(|dep| {
+        dep.optional
+            && dep.rename.unwrap_or(dep.name) == target
+            && dep_enables_gate(dep, gate_features)
+    })
+}
+
+/// Enforce `[gates.custody_seal_gate].allowed_crates` against the workspace Cargo metadata graph.
+///
+/// Computes gate-enabling features to a fixed point across the entire workspace package graph
+/// (including local feature aliases, dependency feature lists, enabled default features, optional
+/// dependency activation via `dep:` or implicit optional-dep features, renamed dependencies, and
+/// explicit or conditional feature forwards `dep/feat` and `dep?/feat`).
+///
+/// Fails closed if `munio-contracts` enables `custody-seal-gate` in `default` (directly or via
+/// aliases) or if any workspace crate not explicitly listed in `allowed_crates` activates any
+/// gate-enabling feature directly or through an allowlisted intermediary.
+pub(crate) fn validate_custody_seal_gate_allowlist(
+    gates_toml: &str,
+    cargo_metadata_json: &str,
+) -> Result<(), String> {
+    let allowed_crates = parse_custody_seal_gate_allowlist(gates_toml)?;
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let packages = parse_cargo_metadata_packages(&parsed)?;
+    let contracts_pkg = packages
+        .iter()
+        .find(|pkg| pkg.name == CUSTODY_SEAL_GATE_CRATE)
+        .ok_or_else(|| "missing-munio-contracts-package".to_owned())?;
+    if !contracts_pkg
+        .features
+        .contains_key(CUSTODY_SEAL_GATE_FEATURE)
+    {
+        return Err("missing-custody-seal-gate-feature".to_owned());
+    }
+
+    let mut gate_features: BTreeSet<(&str, &str)> = BTreeSet::new();
+    gate_features.insert((CUSTODY_SEAL_GATE_CRATE, CUSTODY_SEAL_GATE_FEATURE));
+    let max_passes: usize = packages.iter().map(|pkg| pkg.features.len()).sum();
+    for _ in 0..max_passes {
+        for pkg in &packages {
+            for (&feat_name, targets) in &pkg.features {
+                if targets
+                    .iter()
+                    .any(|target| feature_target_enables_gate(pkg, target, &gate_features))
+                {
+                    gate_features.insert((pkg.name, feat_name));
+                }
+            }
+        }
+    }
+    if gate_features.contains(&(CUSTODY_SEAL_GATE_CRATE, "default")) {
+        return Err("custody-seal-gate-enabled-by-default".to_owned());
+    }
+
+    for pkg in &packages {
+        if pkg.name == CUSTODY_SEAL_GATE_CRATE {
+            continue;
+        }
+        let enables_gate = pkg
+            .dependencies
+            .iter()
+            .any(|dep| dep_enables_gate(dep, &gate_features))
+            || pkg
+                .features
+                .keys()
+                .any(|feat_name| gate_features.contains(&(pkg.name, *feat_name)));
+        if enables_gate && !allowed_crates.contains(pkg.name) {
+            return Err("unauthorized-custody-seal-gate-enabler".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn is_rust_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+fn strip_rust_block_comment(rest: &str) -> Option<&str> {
+    let mut tail = rest.strip_prefix("/*")?;
+    let mut depth: usize = 1;
+    while depth > 0 {
+        if let Some(after_open) = tail.strip_prefix("/*") {
+            depth = depth.saturating_add(1);
+            tail = after_open;
+        } else if let Some(after_close) = tail.strip_prefix("*/") {
+            depth -= 1;
+            tail = after_close;
+        } else {
+            let mut chars = tail.chars();
+            if chars.next().is_none() {
+                return Some("");
+            }
+            tail = chars.as_str();
+        }
+    }
+    Some(tail)
+}
+
+fn strip_rust_raw_string(rest: &str) -> Option<&str> {
+    let after_prefix = rest
+        .strip_prefix("br")
+        .or_else(|| rest.strip_prefix("cr"))
+        .or_else(|| rest.strip_prefix('r'))?;
+    let hashes = after_prefix.bytes().take_while(|&b| b == b'#').count();
+    let after_open = after_prefix[hashes..].strip_prefix('"')?;
+    let mut closing = String::with_capacity(hashes + 1);
+    closing.push('"');
+    for _ in 0..hashes {
+        closing.push('#');
+    }
+    Some(after_open.split_once(&closing).map_or("", |(_, tail)| tail))
+}
+
+fn strip_rust_quoted_string(rest: &str) -> Option<&str> {
+    let mut tail = rest
+        .strip_prefix("b\"")
+        .or_else(|| rest.strip_prefix("c\""))
+        .or_else(|| rest.strip_prefix('"'))?;
+    loop {
+        let Some(pos) = tail.find(['\\', '"']) else {
+            return Some("");
+        };
+        let from = &tail[pos..];
+        if let Some(after_quote) = from.strip_prefix('"') {
+            return Some(after_quote);
+        }
+        let mut chars = from[1..].chars();
+        let _ = chars.next();
+        tail = chars.as_str();
+    }
+}
+
+fn strip_rust_char_literal(rest: &str) -> Option<&str> {
+    let after_quote = rest
+        .strip_prefix("b'")
+        .or_else(|| rest.strip_prefix('\''))?;
+    if let Some(after_slash) = after_quote.strip_prefix('\\') {
+        let mut chars = after_slash.chars();
+        let _ = chars.next()?;
+        let (_, tail) = chars.as_str().split_once('\'')?;
+        return Some(tail);
+    }
+    let mut chars = after_quote.chars();
+    let _ = chars.next()?;
+    chars.as_str().strip_prefix('\'')
+}
+
+/// Returns `true` if Rust source code contains an unquoted, uncommented identifier reference to
+/// `ASSERTED_SEAL` or `seal_with_assertion` (including `r#` raw identifiers).
+pub(crate) fn rust_source_uses_custody_seal_construction(source: &str) -> bool {
+    let mut rest = source;
+    while !rest.is_empty() {
+        if let Some(after_slashes) = rest.strip_prefix("//") {
+            rest = after_slashes.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        if let Some(after_comment) = strip_rust_block_comment(rest) {
+            rest = after_comment;
+            continue;
+        }
+        if let Some(after_raw) = strip_rust_raw_string(rest) {
+            rest = after_raw;
+            continue;
+        }
+        if let Some(after_str) = strip_rust_quoted_string(rest) {
+            rest = after_str;
+            continue;
+        }
+        if let Some(after_char) = strip_rust_char_literal(rest) {
+            rest = after_char;
+            continue;
+        }
+        if let Some(after_raw_ident) = rest.strip_prefix("r#") {
+            let ident_len = after_raw_ident
+                .bytes()
+                .take_while(|&b| is_rust_ident_byte(b))
+                .count();
+            if matches!(
+                &after_raw_ident[..ident_len],
+                "ASSERTED_SEAL" | "seal_with_assertion"
+            ) {
+                return true;
+            }
+            rest = &after_raw_ident[ident_len..];
+            continue;
+        }
+        if rest
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| is_rust_ident_byte(b))
+        {
+            let ident_len = rest.bytes().take_while(|&b| is_rust_ident_byte(b)).count();
+            if matches!(&rest[..ident_len], "ASSERTED_SEAL" | "seal_with_assertion") {
+                return true;
+            }
+            rest = &rest[ident_len..];
+            continue;
+        }
+        let mut chars = rest.chars();
+        let _ = chars.next();
+        rest = chars.as_str();
+    }
+    false
+}
+
+fn scan_crate_dir_for_custody_seal_usage(dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            return Err("symlink-in-custody-seal-source-scan".to_owned());
+        }
+        if file_type.is_dir() {
+            if entry.file_name() == "target" {
+                continue;
+            }
+            scan_crate_dir_for_custody_seal_usage(&path)?;
+        } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+        {
+            let content = fs::read_to_string(&path)
+                .map_err(|_| "unreadable-custody-seal-source-file".to_owned())?;
+            if rust_source_uses_custody_seal_construction(&content) {
+                return Err("unauthorized-custody-seal-source-usage".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enforce workspace source-usage restriction for custody seal construction alongside
+/// [`validate_custody_seal_gate_allowlist`].
+///
+/// Because Cargo unifies enabled features across a workspace build, a non-allowlisted workspace
+/// crate could otherwise observe `AssertedCustodySeal::ASSERTED_SEAL` whenever an allowlisted
+/// crate activates `custody-seal-gate`. This check scans all Rust source files belonging to
+/// workspace crates outside `munio-contracts` and `[gates.custody_seal_gate].allowed_crates` and
+/// fails closed on any unquoted, uncommented reference to `ASSERTED_SEAL` or
+/// `seal_with_assertion`.
+pub(crate) fn validate_custody_seal_source_usage(
+    gates_toml: &str,
+    cargo_metadata_json: &str,
+) -> Result<(), String> {
+    let allowed_crates = parse_custody_seal_gate_allowlist(gates_toml)?;
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let packages = parse_cargo_metadata_packages(&parsed)?;
+    for pkg in &packages {
+        if pkg.name == CUSTODY_SEAL_GATE_CRATE || allowed_crates.contains(pkg.name) {
+            continue;
+        }
+        let Some(manifest_path) = pkg.manifest_path else {
+            return Err("missing-package-manifest-path".to_owned());
+        };
+        let Some(pkg_dir) = Path::new(manifest_path).parent() else {
+            return Err("invalid-package-manifest-path".to_owned());
+        };
+        if pkg_dir.as_os_str().is_empty() {
+            return Err("invalid-package-manifest-path".to_owned());
+        }
+        scan_crate_dir_for_custody_seal_usage(pkg_dir)?;
+    }
+    Ok(())
+}
+
 /// Execute all governance policy checks against `repo_root`.
 pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let deny_toml = read_text(repo_root, "deny.toml")?;
@@ -2034,6 +2473,9 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &gatekeeper_policy,
     )?;
     validate_gate_network_declarations(&gates_toml)?;
+    let cargo_metadata_json = crate::quality::read_workspace_cargo_metadata(repo_root)?;
+    validate_custody_seal_gate_allowlist(&gates_toml, &cargo_metadata_json)?;
+    validate_custody_seal_source_usage(&gates_toml, &cargo_metadata_json)?;
     validate_governance_exceptions(
         repo_root,
         &exceptions_toml,
@@ -2704,6 +3146,8 @@ jobs:
         assert_eq!(parse_shell_statements("echo ok; exit 0"), Err(()));
         assert_eq!(parse_shell_statements("set +e; echo ok"), Err(()));
         assert_eq!(parse_shell_statements("set +o pipefail; echo ok"), Err(()));
+        assert_eq!(parse_shell_statements("echo ok; set +e"), Err(()));
+        assert_eq!(parse_shell_statements("echo ok; set +o pipefail"), Err(()));
         assert_eq!(
             parse_yaml_kv_strict(": missing-key"),
             Err("malformed-workflow-yaml".to_owned())
@@ -4273,7 +4717,6 @@ jobs:
             }
         }
     }
-
     #[test]
     fn parse_shell_statements_rejects_every_exit_masking_or_errexit_bypass_form() {
         assert!(parse_shell_statements("set -euo pipefail\ncargo xtask policy-check").is_ok());
@@ -4291,5 +4734,510 @@ jobs:
                 "expected shell statement bypass to be rejected: {bypass:?}"
             );
         }
+    }
+
+    #[test]
+    fn custody_seal_gate_allowlist_enforces_direct_optional_renamed_and_transitive_paths() {
+        let empty_policy = "[gates.custody_seal_gate]\nallowed_crates = []\n";
+        let allow_custody =
+            "[gates.custody_seal_gate]\nallowed_crates = [\"munio-custody\", \"munio_seal_2\",]\n";
+
+        let clean_meta = r#"{
+            "packages": [
+                {
+                    "name": "munio-contracts",
+                    "features": { "default": [], "custody-seal-gate": [], "other": [] },
+                    "dependencies": []
+                },
+                {
+                    "name": "munio-kernel",
+                    "features": { "default": [], "extra": ["munio-contracts/other", "other-dep/custody-seal-gate"] },
+                    "dependencies": [
+                        { "name": "munio-contracts", "rename": null, "features": ["other"] },
+                        { "name": "other-dep", "features": ["custody-seal-gate"] }
+                    ]
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(empty_policy, clean_meta),
+            Ok(())
+        );
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, clean_meta),
+            Ok(())
+        );
+
+        // Policy config validation failures.
+        assert_eq!(
+            validate_custody_seal_gate_allowlist("[gates.other]\n", clean_meta),
+            Err("missing-custody-seal-gate-policy".to_owned())
+        );
+        for bad_allowlist in [
+            "[gates.custody_seal_gate]\nallowed_crates = [123]\n",
+            "[gates.custody_seal_gate]\nallowed_crates = [,]\n",
+            "[gates.custody_seal_gate]\nallowed_crates = [\"\"]\n",
+            "[gates.custody_seal_gate]\nallowed_crates = [\"bad crate\"]\n",
+            "[gates.custody_seal_gate]\nallowed_crates = [\"munio-contracts\"]\n",
+            "[gates.custody_seal_gate]\nallowed_crates = [\"munio-custody\", \"munio-custody\"]\n",
+        ] {
+            assert_eq!(
+                validate_custody_seal_gate_allowlist(bad_allowlist, clean_meta),
+                Err("invalid-custody-seal-gate-allowlist".to_owned()),
+                "expected invalid allowlist for {bad_allowlist}"
+            );
+        }
+
+        // Strict cargo metadata JSON schema failures.
+        for bad_meta in [
+            "not json",
+            "[]",
+            "{}",
+            r#"{"packages":[1]}"#,
+            r#"{"packages":[{}]}"#,
+            r#"{"packages":[{"name":"","features":{},"dependencies":[]}]}"#,
+            r#"{"packages":[{"name":"a","features":[],"dependencies":[]}]}"#,
+            r#"{"packages":[{"name":"a","features":{"f":1},"dependencies":[]}]}"#,
+            r#"{"packages":[{"name":"a","features":{"f":[1]},"dependencies":[]}]}"#,
+            r#"{"packages":[{"name":"a","features":{},"dependencies":{}}]}"#,
+            r#"{"packages":[{"name":"a","features":{},"dependencies":[1]}]}"#,
+            r#"{"packages":[{"name":"a","features":{},"dependencies":[{}]}]}"#,
+            r#"{"packages":[{"name":"a","features":{},"dependencies":[{"name":"b","rename":1,"features":[]}]}]}"#,
+            r#"{"packages":[{"name":"a","features":{},"dependencies":[{"name":"b","rename":"","features":[]}]}]}"#,
+            r#"{"packages":[{"name":"a","features":{},"dependencies":[{"name":"b"}]}]}"#,
+            r#"{"packages":[{"name":"a","features":{},"dependencies":[{"name":"b","features":[1]}]}]}"#,
+            r#"{"packages":[{"name":"a","features":{},"dependencies":[{"name":"b","features":[],"uses_default_features":"yes"}]}]}"#,
+            r#"{"packages":[{"name":"a","features":{},"dependencies":[{"name":"b","features":[],"optional":1}]}]}"#,
+        ] {
+            assert_eq!(
+                validate_custody_seal_gate_allowlist(empty_policy, bad_meta),
+                Err("invalid-cargo-metadata-json".to_owned()),
+                "expected invalid-cargo-metadata-json for {bad_meta}"
+            );
+        }
+
+        // Missing munio-contracts package or missing custody-seal-gate feature.
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(
+                empty_policy,
+                r#"{"packages":[{"name":"munio-kernel","features":{},"dependencies":[]}]}"#,
+            ),
+            Err("missing-munio-contracts-package".to_owned())
+        );
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(
+                empty_policy,
+                r#"{"packages":[{"name":"munio-contracts","features":{"default":[]},"dependencies":[]}]}"#,
+            ),
+            Err("missing-custody-seal-gate-feature".to_owned())
+        );
+
+        // Direct or transitive default enabling inside munio-contracts fails closed.
+        let default_direct = r#"{"packages":[{"name":"munio-contracts","features":{"default":["custody-seal-gate"],"custody-seal-gate":[]},"dependencies":[]}]}"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(empty_policy, default_direct),
+            Err("custody-seal-gate-enabled-by-default".to_owned())
+        );
+        let default_transitive = r#"{"packages":[{"name":"munio-contracts","features":{"default":["outer"],"outer":["inner"],"inner":["custody-seal-gate"],"custody-seal-gate":[]},"dependencies":[]}]}"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(empty_policy, default_transitive),
+            Err("custody-seal-gate-enabled-by-default".to_owned())
+        );
+
+        // Direct dependency feature, dep/feat, dep?/feat, renamed dep/feat, renamed dep?/feat,
+        // and transitive munio-contracts alias feature all reject unallowlisted crates and pass
+        // when the crate is explicitly allowlisted.
+        let direct_dep_enabler = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{},"dependencies":[{"name":"munio-contracts","rename":null,"features":["custody-seal-gate"]}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(empty_policy, direct_dep_enabler),
+            Err("unauthorized-custody-seal-gate-enabler".to_owned())
+        );
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, direct_dep_enabler),
+            Ok(())
+        );
+
+        let feature_forward_enabler = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{"seal":["munio-contracts/custody-seal-gate"]},"dependencies":[{"name":"munio-contracts","features":[]}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(empty_policy, feature_forward_enabler),
+            Err("unauthorized-custody-seal-gate-enabler".to_owned())
+        );
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, feature_forward_enabler),
+            Ok(())
+        );
+
+        let optional_renamed_transitive = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[],"inner":["custody-seal-gate"],"alias":["inner"]},"dependencies":[]},
+                {"name":"munio-custody","features":{"seal":["mc?/alias"]},"dependencies":[{"name":"munio-contracts","rename":"mc","features":[]}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(empty_policy, optional_renamed_transitive),
+            Err("unauthorized-custody-seal-gate-enabler".to_owned())
+        );
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, optional_renamed_transitive),
+            Ok(())
+        );
+
+        // Graph-wide propagation through allowlisted intermediaries:
+        // 1. Non-allowlisted package enabling a gate-enabling feature on an allowlisted intermediary
+        //    via dependency `features` list is rejected.
+        let intermediary_dep_feature = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{"default":[],"seal":["munio-contracts/custody-seal-gate"]},"dependencies":[{"name":"munio-contracts","features":[]}]},
+                {"name":"munio-cli","features":{},"dependencies":[{"name":"munio-custody","features":["seal"],"uses_default_features":false}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, intermediary_dep_feature),
+            Err("unauthorized-custody-seal-gate-enabler".to_owned())
+        );
+
+        // 2. Non-allowlisted package depending on an allowlisted intermediary WITHOUT enabling its
+        //    gate feature passes.
+        let intermediary_clean_consumer = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{"default":[],"seal":["munio-contracts/custody-seal-gate"]},"dependencies":[{"name":"munio-contracts","features":[]}]},
+                {"name":"munio-cli","features":{},"dependencies":[{"name":"munio-custody","features":[],"uses_default_features":true}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, intermediary_clean_consumer),
+            Ok(())
+        );
+
+        // 3. Non-allowlisted package enabling an allowlisted intermediary's `default` feature when
+        //    that intermediary's `default` enables the gate is rejected (unless `uses_default_features: false`).
+        let intermediary_default_enabler = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{"default":["seal"],"seal":["munio-contracts/custody-seal-gate"]},"dependencies":[{"name":"munio-contracts","features":[]}]},
+                {"name":"munio-cli","features":{},"dependencies":[{"name":"munio-custody","features":[],"uses_default_features":true}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, intermediary_default_enabler),
+            Err("unauthorized-custody-seal-gate-enabler".to_owned())
+        );
+        let intermediary_default_disabled = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{"default":["seal"],"seal":["munio-contracts/custody-seal-gate"]},"dependencies":[{"name":"munio-contracts","features":[]}]},
+                {"name":"munio-cli","features":{},"dependencies":[{"name":"munio-custody","features":[],"uses_default_features":false}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, intermediary_default_disabled),
+            Ok(())
+        );
+
+        // 4. Multi-hop renamed conditional forward (`mid?/reexport`) through two allowlisted
+        //    intermediaries rejects a non-allowlisted consumer.
+        let multihop_renamed_conditional = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{"seal":["munio-contracts/custody-seal-gate"]},"dependencies":[{"name":"munio-contracts","features":[]}]},
+                {"name":"munio_seal_2","features":{"outer":["inner"],"inner":["cust?/seal"]},"dependencies":[{"name":"munio-custody","rename":"cust","features":[],"optional":true}]},
+                {"name":"munio-cli","features":{"bridge":["s2?/outer"]},"dependencies":[{"name":"munio_seal_2","rename":"s2","features":[],"optional":true}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, multihop_renamed_conditional),
+            Err("unauthorized-custody-seal-gate-enabler".to_owned())
+        );
+
+        // 5. Optional dependency activation via `dep:key`, implicit optional feature name, and
+        //    non-conditional `key/other` forward when the optional dep itself carries the gate
+        //    feature propagates to callers and rejects non-allowlisted consumers.
+        for forwarded_feat in ["via_dep", "via_implicit", "via_noncond"] {
+            let optional_dep_syntax = format!(
+                r#"{{
+                    "packages": [
+                        {{"name":"munio-contracts","features":{{"default":[],"custody-seal-gate":[],"other":[]}},"dependencies":[]}},
+                        {{"name":"munio-custody","features":{{"via_dep":["dep:mc"],"via_implicit":["mc"],"via_noncond":["mc/other"],"via_cond_only":["mc?/other"]}},"dependencies":[{{"name":"munio-contracts","rename":"mc","features":["custody-seal-gate"],"optional":true}}]}},
+                        {{"name":"munio-cli","features":{{"t1":["munio-custody/{forwarded_feat}"]}},"dependencies":[{{"name":"munio-custody","features":[]}}]}}
+                    ]
+                }}"#
+            );
+            assert_eq!(
+                validate_custody_seal_gate_allowlist(allow_custody, &optional_dep_syntax),
+                Err("unauthorized-custody-seal-gate-enabler".to_owned()),
+                "expected unauthorized enabler when forwarding {forwarded_feat}"
+            );
+        }
+        // Conditional `mc?/other` alone does NOT activate optional dep `mc`, so forwarding only
+        // `via_cond_only` does not enable the gate.
+        let optional_cond_only_safe = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[],"other":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{"via_cond_only":["mc?/other"]},"dependencies":[{"name":"munio-contracts","rename":"mc","features":["custody-seal-gate"],"optional":true}]},
+                {"name":"munio-cli","features":{"t1":["munio-custody/via_cond_only"]},"dependencies":[{"name":"munio-custody","features":[]}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, optional_cond_only_safe),
+            Ok(())
+        );
+        // Non-optional dep `mc` already unconditionally enabled by allowlisted `munio-custody`:
+        // forwarding an unrelated feature `mc/other` or referencing a non-optional dep name does
+        // not make those features gate-enabling.
+        let non_optional_other_forward_safe = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[],"other":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{"via_other":["mc/other"],"via_name":["mc"]},"dependencies":[{"name":"munio-contracts","rename":"mc","features":["custody-seal-gate"],"optional":false}]},
+                {"name":"munio-cli","features":{"t1":["munio-custody/via_other","munio-custody/via_name"]},"dependencies":[{"name":"munio-custody","features":[]}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, non_optional_other_forward_safe),
+            Ok(())
+        );
+        // `dep:<other>` targeting an optional dep that does NOT enable the gate must not match
+        // a sibling optional dep that does enable the gate.
+        let optional_dep_benign_safe = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[],"other":[]},"dependencies":[]},
+                {"name":"munio-custody","features":{"via_benign":["dep:benign"]},"dependencies":[
+                    {"name":"munio-contracts","rename":"mc","features":["custody-seal-gate"],"optional":true},
+                    {"name":"munio-contracts","rename":"benign","features":["other"],"optional":true}
+                ]},
+                {"name":"munio-cli","features":{"t1":["munio-custody/via_benign"]},"dependencies":[{"name":"munio-custody","features":[]}]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, optional_dep_benign_safe),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn custody_seal_source_usage_blocks_non_allowlisted_consumer_under_unified_feature_graph()
+    -> Result<(), String> {
+        let base_root = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let root = base_root.join(format!(
+            "munio-policy-custody-source-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let contracts_dir = root.join("crates/munio-contracts");
+        let custody_dir = root.join("crates/munio-custody");
+        let consumer_dir = root.join("crates/munio-consumer");
+        fs::create_dir_all(contracts_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(custody_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(consumer_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(consumer_dir.join("target")).map_err(|e| e.to_string())?;
+
+        // Allowlisted custody crate legitimately activates custody-seal-gate and uses both symbols.
+        fs::write(
+            custody_dir.join("src/lib.rs"),
+            "pub fn seal() { let _ = AssertedCustodySeal::ASSERTED_SEAL; Sealed::seal_with_assertion(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        // Build artifacts under target/ are ignored.
+        fs::write(
+            consumer_dir.join("target/generated.rs"),
+            "let _ = AssertedCustodySeal::ASSERTED_SEAL;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        // Non-allowlisted consumer mentions the names only in comments, strings, raw strings, and
+        // unrelated compound identifiers.
+        let benign_consumer = r###"
+// Mention ASSERTED_SEAL and seal_with_assertion in a line comment.
+/* Outer /* nested ASSERTED_SEAL and seal_with_assertion */ comment */
+pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, char, u8) {
+    let _a = "ASSERTED_SEAL \"escaped\" seal_with_assertion";
+    let _b = b"ASSERTED_SEAL";
+    let _c = c"seal_with_assertion";
+    let _d = r#"ASSERTED_SEAL and "quotes" and seal_with_assertion"#;
+    let _e = br##"ASSERTED_SEAL"# still inside"##;
+    let _f = cr#"seal_with_assertion"#;
+    let _g = MY_ASSERTED_SEAL;
+    let _h = my_seal_with_assertion_helper();
+    ("ok", b"ok", r"raw", '\'', b'x')
+}
+"###;
+        fs::write(consumer_dir.join("src/lib.rs"), benign_consumer).map_err(|e| e.to_string())?;
+
+        let allow_custody = "[gates.custody_seal_gate]\nallowed_crates = [\"munio-custody\"]\n";
+        let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+        let unified_graph_meta = format!(
+            r#"{{
+                "packages": [
+                    {{"name":"munio-contracts","manifest_path":"{}","features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[]}},
+                    {{"name":"munio-custody","manifest_path":"{}","features":{{}},"dependencies":[{{"name":"munio-contracts","features":["custody-seal-gate"]}}]}},
+                    {{"name":"munio-consumer","manifest_path":"{}","features":{{}},"dependencies":[{{"name":"munio-contracts","features":[]}}]}}
+                ]
+            }}"#,
+            esc(&contracts_dir.join("Cargo.toml")),
+            esc(&custody_dir.join("Cargo.toml")),
+            esc(&consumer_dir.join("Cargo.toml")),
+        );
+
+        // Feature-activation gate passes because only allowlisted munio-custody activates the
+        // feature, and source-usage gate passes while consumer only mentions the names in literals.
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(allow_custody, &unified_graph_meta),
+            Ok(())
+        );
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, &unified_graph_meta),
+            Ok(())
+        );
+
+        // Even though feature-activation still passes under the shared workspace feature graph
+        // (Cargo unifies munio-custody's feature onto munio-contracts), every attempt by
+        // non-allowlisted munio-consumer to construct or invoke the seal is rejected fail-closed.
+        for forbidden_consumer in [
+            "pub fn f() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = AssertedCustodySeal::r#ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = Sealed::seal_with_assertion(env, tok); }\n",
+            "pub fn f() { let _ = Sealed::r#seal_with_assertion(env, tok); }\n",
+            "pub fn f() { let _q = '\"'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _q = b'\"'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _q = '\\\"'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _q = '\\''; let _ = Sealed::seal_with_assertion(env, tok); }\n",
+            "pub fn f() { let _q = '\\x22'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _q = 'é'; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f<'a>(_x: &'a str) { let _s = \"/*\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "// \"\npub fn f() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "/* /* */ */ pub fn f() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = r\"ok\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = r#\"ok\"#; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = br##\"ok\"##; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = cr#\"ok\"#; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = \"a\\\"b\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = b\"ok\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+            "pub fn f() { let _ = c\"ok\"; let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+        ] {
+            fs::write(consumer_dir.join("src/lib.rs"), forbidden_consumer)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                validate_custody_seal_gate_allowlist(allow_custody, &unified_graph_meta),
+                Ok(()),
+                "feature allowlist alone passes when only allowlisted crate enables feature"
+            );
+            assert_eq!(
+                validate_custody_seal_source_usage(allow_custody, &unified_graph_meta),
+                Err("unauthorized-custody-seal-source-usage".to_owned()),
+                "source usage gate must reject {forbidden_consumer:?}"
+            );
+        }
+
+        // Direct scanner edge-case controls (nested comments, raw/escaped strings, lifetimes,
+        // unterminated literals, non-ASCII identifiers, target/ exclusion).
+        assert!(!rust_source_uses_custody_seal_construction(
+            "/* outer /* inner ASSERTED_SEAL */ still comment ASSERTED_SEAL */"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "/* unterminated ASSERTED_SEAL"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "let _ = \"unterminated ASSERTED_SEAL"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "let _ = r#\"unterminated ASSERTED_SEAL"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "let _ = r##\"a\"# ASSERTED_SEAL \"##; let _ = b\"ASSERTED_SEAL\"; let _ = c\"seal_with_assertion\";"
+        ));
+        assert!(!rust_source_uses_custody_seal_construction(
+            "let _ = 'a'; let _ = '\\''; let _ = '\\x22'; let _ = r#type; let _ = éASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = '\\\n'; let _ = ASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = '\\x\n'; let _ = ASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = '\n'; let _ = ASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = ''; let _ = ASSERTED_SEAL;"
+        ));
+        assert!(rust_source_uses_custody_seal_construction(
+            "let _ = r#\"ok\"#; let _ = r#type; let _ = ASSERTED_SEAL;"
+        ));
+
+        // Non-Rust files and files inside `target/` are ignored, while nested `src/` files are scanned.
+        fs::write(consumer_dir.join("src/lib.rs"), benign_consumer).map_err(|e| e.to_string())?;
+        fs::write(
+            consumer_dir.join("README.md"),
+            "Documentation referencing ASSERTED_SEAL.\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::create_dir_all(consumer_dir.join("target/generated")).map_err(|e| e.to_string())?;
+        fs::write(
+            consumer_dir.join("target/generated/out.rs"),
+            "pub fn generated() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, &unified_graph_meta),
+            Ok(())
+        );
+        fs::create_dir_all(consumer_dir.join("src/nested")).map_err(|e| e.to_string())?;
+        fs::write(
+            consumer_dir.join("src/nested/evil.rs"),
+            "pub fn evil() { let _ = AssertedCustodySeal::ASSERTED_SEAL; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, &unified_graph_meta),
+            Err("unauthorized-custody-seal-source-usage".to_owned())
+        );
+        fs::remove_file(consumer_dir.join("src/nested/evil.rs")).map_err(|e| e.to_string())?;
+
+        // Empty manifest_path, missing manifest_path, and bare manifest_path all fail closed.
+        let empty_manifest = r#"{
+            "packages": [
+                {"name":"munio-contracts","manifest_path":"","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, empty_manifest),
+            Err("invalid-cargo-metadata-json".to_owned())
+        );
+        let missing_manifest = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-consumer","features":{},"dependencies":[]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, missing_manifest),
+            Err("missing-package-manifest-path".to_owned())
+        );
+        let bare_manifest = r#"{
+            "packages": [
+                {"name":"munio-contracts","features":{"default":[],"custody-seal-gate":[]},"dependencies":[]},
+                {"name":"munio-consumer","manifest_path":"Cargo.toml","features":{},"dependencies":[]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_custody_seal_source_usage(allow_custody, bare_manifest),
+            Err("invalid-package-manifest-path".to_owned())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }

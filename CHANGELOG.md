@@ -12,6 +12,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `ADR-0001` through `ADR-0006`, and offline positive/negative governance fixtures).
 - Core foundation crates (`munio-contracts`, `munio-crypto`, `munio-kernel`, `munio-cli`, and
   the `munio` binary facade) with bounded Kani proofs and zero-mutant verification gates.
+- Pure envelope framing (`munio-contracts::envelope_frame`), bounded `MNB-1` ustar archive header
+  parsing (`munio-contracts::mnb1_header`), sealed payload protection carriers and feature-gated
+  caller-asserted `Sealed<C>` construction (`AssertedCustodySeal` in `munio-contracts::protection`,
+  with crate allowlist enforcement via `[gates.custody_seal_gate]` in `cargo xtask policy-check`),
+  total authorization gate (`munio-kernel::authz_gate`), payload protection policy
+  (`munio-kernel::protection`), and anchor-first floor commit, reconciliation, and epoch-fenced
+  restore admission (`munio-kernel::trust`) backed by bounded Kani proofs.
 
 ### Changed
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper
@@ -36,3 +43,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ### Removed
 - Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper
   evidence schema (`ADR-0002-A1`).
+- Removed `PayloadClass`, `ClearZeroize`, `Clear`, `PayloadClassification`, `Sealed`,
+  `PublicMetadataMarker`, `BundleAtRestMarker`, `SecretMaterialMarker`, and `EvidenceWithPiiMarker`
+  from `munio_contracts::ids`. Callers must migrate to `munio_contracts::protection`: the removed
+  `ids::Clear<T>` zeroized its payload in `Drop`, whereas `protection::Clear<T>` has no zeroizing
+  `Drop` and accepts only non-secret types implementing the sealed `Unprotected` trait (protected
+  payloads require `Sealed<C>`).
