@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::digest::Sha512Digest;
 use crate::ids::TenantId;
@@ -19,6 +20,60 @@ pub fn is_valid_receipt_id(id: &str) -> bool {
     id.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b'|')
 }
 
+/// Canonical validated receipt identifier (`1..=128` bytes of non-whitespace printable ASCII
+/// `0x21..=0x7E` excluding `|`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReceiptId(String);
+
+/// Error returned when parsing a [`ReceiptId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReceiptIdError {
+    /// Input was empty, exceeded [`MAX_RECEIPT_ID_LEN`], or contained whitespace, control bytes,
+    /// non-ASCII bytes, or `|`.
+    InvalidFormat,
+}
+
+impl fmt::Display for ReceiptIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("receipt id must be 1..=128 non-whitespace printable ASCII bytes excluding `|`")
+    }
+}
+
+impl core::error::Error for ReceiptIdError {}
+
+impl ReceiptId {
+    /// Parse a canonical receipt identifier without trimming or normalization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReceiptIdError::InvalidFormat`] if `raw` does not satisfy [`is_valid_receipt_id`].
+    pub fn parse(raw: &str) -> Result<Self, ReceiptIdError> {
+        if !is_valid_receipt_id(raw) {
+            return Err(ReceiptIdError::InvalidFormat);
+        }
+        Ok(Self(String::from(raw)))
+    }
+
+    /// Return the canonical string representation.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ReceiptId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ReceiptId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Monotonic trust-floor checkpoint record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloorCheckpoint {
@@ -32,16 +87,34 @@ pub struct FloorCheckpoint {
 
 /// Durable execution or import receipt persisted for tenant-scoped idempotent replay deduplication.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReceiptRecord {
-    /// Canonical receipt identifier (`1..=128` bytes of non-whitespace printable ASCII
-    /// `0x21..=0x7E` excluding `|`; validated by [`is_valid_receipt_id`]).
-    pub receipt_id: String,
+    /// Validated canonical receipt identifier.
+    pub receipt_id: ReceiptId,
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
     /// Monotonic floor epoch observed when the receipt was produced.
     pub floor_epoch: u64,
     /// Canonical SHA-512 digest of the receipt payload.
     pub payload_digest: Sha512Digest,
+}
+
+impl ReceiptRecord {
+    /// Construct a [`ReceiptRecord`] from validated domain components.
+    #[must_use]
+    pub const fn new(
+        receipt_id: ReceiptId,
+        tenant_id: TenantId,
+        floor_epoch: u64,
+        payload_digest: Sha512Digest,
+    ) -> Self {
+        Self {
+            receipt_id,
+            tenant_id,
+            floor_epoch,
+            payload_digest,
+        }
+    }
 }
 
 /// Cross-context port for persisting monotonic trust floors (zero IO in `munio-contracts`).
@@ -117,7 +190,7 @@ pub trait DurableReceiptStore {
     /// # Errors
     ///
     /// Returns `Self::Error` if the underlying store cannot be read.
-    fn contains(&self, tenant_id: &TenantId, receipt_id: &str) -> Result<bool, Self::Error>;
+    fn contains(&self, tenant_id: &TenantId, receipt_id: &ReceiptId) -> Result<bool, Self::Error>;
 
     /// Return all durably recorded receipts belonging to `tenant_id` in append order.
     ///
@@ -149,23 +222,56 @@ pub trait FreshnessAnchor {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     #[test]
-    fn receipt_id_grammar_matches_canonical_spec() {
+    fn receipt_id_grammar_matches_canonical_spec() -> Result<(), ReceiptIdError> {
         assert!(is_valid_receipt_id("r"));
         assert!(is_valid_receipt_id("rcpt-001_a.b:c/d"));
         assert!(is_valid_receipt_id(&"x".repeat(MAX_RECEIPT_ID_LEN)));
         assert!(is_valid_receipt_id("!~"));
 
-        assert!(!is_valid_receipt_id(""));
-        assert!(!is_valid_receipt_id(&"x".repeat(MAX_RECEIPT_ID_LEN + 1)));
-        assert!(!is_valid_receipt_id("a|b"));
-        assert!(!is_valid_receipt_id("a b"));
-        assert!(!is_valid_receipt_id("a\tb"));
-        assert!(!is_valid_receipt_id("a\nb"));
-        assert!(!is_valid_receipt_id("a\rb"));
-        assert!(!is_valid_receipt_id("a\x7fb"));
-        assert!(!is_valid_receipt_id("a\u{00e9}b"));
+        let parsed = ReceiptId::parse("rcpt-001_a.b:c/d")?;
+        assert_eq!(parsed.as_str(), "rcpt-001_a.b:c/d");
+        assert_eq!(parsed.as_ref(), "rcpt-001_a.b:c/d");
+        assert_eq!(format!("{parsed}"), "rcpt-001_a.b:c/d");
+
+        let max_raw = "x".repeat(MAX_RECEIPT_ID_LEN);
+        assert_eq!(ReceiptId::parse(&max_raw)?.as_str(), max_raw);
+
+        for invalid in [
+            "",
+            &"x".repeat(MAX_RECEIPT_ID_LEN + 1),
+            "a|b",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\rb",
+            "a\x7fb",
+            "a\u{00e9}b",
+        ] {
+            assert!(!is_valid_receipt_id(invalid));
+            assert_eq!(
+                ReceiptId::parse(invalid),
+                Err(ReceiptIdError::InvalidFormat)
+            );
+        }
+        assert_eq!(
+            format!("{}", ReceiptIdError::InvalidFormat),
+            "receipt id must be 1..=128 non-whitespace printable ASCII bytes excluding `|`"
+        );
+
+        let Ok(tenant_id) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab") else {
+            return Err(ReceiptIdError::InvalidFormat);
+        };
+        let digest = Sha512Digest::from_bytes([0x42; 64]);
+        let record = ReceiptRecord::new(parsed.clone(), tenant_id.clone(), 7, digest);
+        assert_eq!(record.receipt_id, parsed);
+        assert_eq!(record.tenant_id, tenant_id);
+        assert_eq!(record.floor_epoch, 7);
+        assert_eq!(record.payload_digest, digest);
+        Ok(())
     }
 }

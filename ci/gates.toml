@@ -201,7 +201,7 @@ harnesses = [
     "munio_store_local::staging::kani_proofs::kani_split_lf_lines_rejects_cr_and_unterminated",
     "munio_store_local::staging::kani_proofs::kani_validate_confined_file_name_blocks_traversal_and_reserved",
 ]
-cover_exempt_max_count = 35
+cover_exempt_max_count = 26
 cover_exempt_owner = "safety"
 cover_exempt_tracking_issue = "#14"
 cover_exempt_review_date = "2027-03-01"
@@ -232,15 +232,6 @@ cover_exempt_harnesses = [
     "munio_evidence::verifier::kani_proofs::kani_rfc3339_arbitrary_ascii_no_panic",
     "munio_evidence::verifier::kani_proofs::kani_rfc3339_calendar_validity_and_bounds",
     "munio_evidence::verifier::kani_proofs::kani_rfc3339_fractional_seconds_and_truncation",
-    "munio_kernel::authz_gate::kani_proofs::kani_authz_cross_tenant_deny",
-    "munio_kernel::authz_gate::kani_proofs::kani_authz_truth_table",
-    "munio_kernel::protection::kani_proofs::kani_protected_class_requires_sealed",
-    "munio_kernel::quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count",
-    "munio_kernel::trust::kani_proofs::kani_floor_anchor_reconcile",
-    "munio_kernel::trust::kani_proofs::kani_floor_commit_requires_anchor_ack",
-    "munio_kernel::trust::kani_proofs::kani_profile_selection_genesis_only_null",
-    "munio_kernel::trust::kani_proofs::kani_restore_epoch_fence",
-    "munio_kernel::trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest",
 ]
 
 [dependency_updates]

@@ -59,6 +59,19 @@ pub const MAX_PENDING_RECORD_BYTES: u64 = 240;
 /// digest + `\n` (1).
 pub const MAX_FLOOR_RECORD_BYTES: u64 = 190;
 
+/// Maximum encoded byte length of a single canonical `commit.wal` line (`430` bytes):
+/// `wal-v2|` (7) + 36-byte UUID `tenant_id` + `|` + 20-digit `trust_root_id` + `|` +
+/// 20-digit `role_id` + `|` + 20-digit `sequence` + `|` + 128-char hex SHA-512 digest +
+/// `|anchor|` (8) + 36-byte UUID `anchor.tenant_id` + `|` + 20-digit `anchor.epoch` + `|` +
+/// 128-char hex SHA-512 digest + `\n` (1).
+pub const MAX_COMMIT_WAL_RECORD_BYTES: u64 = 430;
+
+/// Dedicated bounded I/O cap (`4 KiB`) for `commit.wal` writes and reads, independent of the
+/// configured journal capacity bound (`max_bytes`) so tight tenant limits such as
+/// `max_bytes == MAX_PENDING_RECORD_BYTES` (`240` bytes) can still commit and recover full
+/// `wal-v2` transitions.
+pub const MAX_COMMIT_WAL_BYTES: u64 = 4_096;
+
 /// Default high-water utilization percentage (`80%`) of `floors.journal` capacity at which
 /// [`LocalFloorStore::journal_status`] recommends proactive compaction via
 /// [`LocalFloorStore::compact_if_needed`] or [`LocalFloorStore::compact_floor_journal`].
@@ -961,35 +974,40 @@ impl LocalFloorStore {
         self.root.join(COMMIT_WAL_FILE)
     }
 
-    fn lock_pending_durability(&self) -> std::sync::MutexGuard<'_, PendingDurability> {
-        self.pending_durability
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock_pending_durability(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, PendingDurability>, LocalStoreError> {
+        self.pending_durability.lock().map_err(|_| {
+            LocalStoreError::PoisonedState("floor store pending durability state mutex is poisoned")
+        })
     }
 
-    fn lock_floor_cache(&self) -> std::sync::MutexGuard<'_, FloorJournalCache> {
-        self.floor_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock_floor_cache(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, FloorJournalCache>, LocalStoreError> {
+        self.floor_cache.lock().map_err(|_| {
+            LocalStoreError::PoisonedState("floor store journal cache mutex is poisoned")
+        })
     }
 
-    fn invalidate_floor_cache(&self) {
-        self.lock_floor_cache().clear();
+    fn invalidate_floor_cache(&self) -> Result<(), LocalStoreError> {
+        self.lock_floor_cache()?.clear();
+        Ok(())
     }
 
     #[cfg(test)]
-    fn last_floor_sync_bytes_read(&self) -> u64 {
-        self.lock_floor_cache().last_sync_bytes_read
+    fn last_floor_sync_bytes_read(&self) -> Result<u64, LocalStoreError> {
+        Ok(self.lock_floor_cache()?.last_sync_bytes_read)
     }
 
     #[cfg(test)]
-    fn floor_sync_stats(&self) -> (usize, usize, usize) {
-        let cache = self.lock_floor_cache();
-        (
+    fn floor_sync_stats(&self) -> Result<(usize, usize, usize), LocalStoreError> {
+        let cache = self.lock_floor_cache()?;
+        Ok((
             cache.noop_syncs,
             cache.incremental_syncs,
             cache.full_reloads,
-        )
+        ))
     }
 
     fn wal_absent_checked(&self) -> Result<bool, LocalStoreError> {
@@ -1001,7 +1019,7 @@ impl LocalFloorStore {
     }
 
     fn refresh_floor_cache_from_disk_locked(&self) -> Result<(), LocalStoreError> {
-        let mut cache = self.lock_floor_cache();
+        let mut cache = self.lock_floor_cache()?;
         cache.clear();
         #[cfg(test)]
         crate::staging::fault_injection::maybe_fail_floor_cache_refresh()?;
@@ -1034,7 +1052,7 @@ impl LocalFloorStore {
         &self,
         tenant_id: &TenantId,
     ) -> Result<Option<FloorCheckpoint>, LocalStoreError> {
-        let mut cache = self.lock_floor_cache();
+        let mut cache = self.lock_floor_cache()?;
         #[cfg(test)]
         {
             cache.last_sync_bytes_read = 0;
@@ -1174,18 +1192,19 @@ impl LocalFloorStore {
         }
     }
 
-    fn invalidate_pending_durability(&self) {
-        let mut dur = self.lock_pending_durability();
+    fn invalidate_pending_durability(&self) -> Result<(), LocalStoreError> {
+        let mut dur = self.lock_pending_durability()?;
         dur.len = None;
         #[cfg(unix)]
         {
             dur.file_id = None;
         }
+        Ok(())
     }
 
     fn mark_pending_durable(&self) -> Result<(), LocalStoreError> {
         let meta = fs::symlink_metadata(self.pending_journal_path())?;
-        let mut dur = self.lock_pending_durability();
+        let mut dur = self.lock_pending_durability()?;
         dur.len = Some(meta.len());
         #[cfg(unix)]
         {
@@ -1196,7 +1215,7 @@ impl LocalFloorStore {
     }
 
     fn is_pending_durably_verified(&self) -> Result<bool, LocalStoreError> {
-        let dur = self.lock_pending_durability();
+        let dur = self.lock_pending_durability()?;
         let Some(expected_len) = dur.len else {
             return Ok(false);
         };
@@ -1222,7 +1241,7 @@ impl LocalFloorStore {
         if entries.is_empty() || self.is_pending_durably_verified()? {
             return Ok(());
         }
-        self.invalidate_pending_durability();
+        self.invalidate_pending_durability()?;
         let pending_path = self.pending_journal_path();
         let Some((file, _fmeta)) = open_regular_file_read(&pending_path)? else {
             return Err(LocalStoreError::CorruptedRecord(
@@ -1446,7 +1465,7 @@ impl LocalFloorStore {
         //    flushed. When the entry is already visible (for example, after an interrupted append
         //    whose fsync failed with EIO), perform a validated atomic rewrite rather than trusting
         //    page-cache visibility or a no-op fsync on the old inode.
-        self.invalidate_floor_cache();
+        self.invalidate_floor_cache()?;
         if latest_journal.as_ref() == Some(&target) {
             self.write_floor_journal_atomic_locked(&journal)?;
         } else {
@@ -1468,7 +1487,7 @@ impl LocalFloorStore {
             Err(err) => return Err(LocalStoreError::Io(err)),
         };
         if pending_exists {
-            self.invalidate_pending_durability();
+            self.invalidate_pending_durability()?;
             self.write_pending_compacted_locked(&remaining)?;
             self.mark_pending_durable()?;
         }
@@ -1481,7 +1500,7 @@ impl LocalFloorStore {
     }
 
     fn recover_wal_locked(&self) -> Result<(), LocalStoreError> {
-        let Some(raw) = read_regular_utf8_bounded(&self.wal_path(), self.max_bytes)? else {
+        let Some(raw) = read_regular_utf8_bounded(&self.wal_path(), MAX_COMMIT_WAL_BYTES)? else {
             return Ok(());
         };
         let wal_entry = decode_wal(&raw)?;
@@ -1606,10 +1625,12 @@ impl LocalFloorStore {
         let root = root.as_ref().to_path_buf();
         let (root_id, _lock) = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
         let wal_path = root.join(COMMIT_WAL_FILE);
-        let Some(raw_bytes) = read_regular_file_bounded(&wal_path, max_bytes)? else {
+        let max_wal_read = max_bytes.max(MAX_COMMIT_WAL_BYTES);
+        let Some(raw_bytes) = read_regular_file_bounded(&wal_path, max_wal_read)? else {
             return Ok(None);
         };
-        if let Ok(text) = std::str::from_utf8(&raw_bytes)
+        if (raw_bytes.len() as u64) <= MAX_COMMIT_WAL_BYTES
+            && let Ok(text) = std::str::from_utf8(&raw_bytes)
             && decode_wal(text).is_ok()
         {
             return Err(LocalStoreError::InvalidInput(
@@ -1667,7 +1688,7 @@ impl LocalFloorStore {
         }
 
         let _ =
-            quarantine_corrupt_wal_bytes_bounded(&root, COMMIT_WAL_FILE, &raw_bytes, max_bytes)?;
+            quarantine_corrupt_wal_bytes_bounded(&root, COMMIT_WAL_FILE, &raw_bytes, max_wal_read)?;
         fs::remove_file(&wal_path)?;
         sync_dir(&root)?;
         Ok(Some(raw_bytes))
@@ -1917,7 +1938,7 @@ impl LocalFloorStore {
             existing_raw.as_bytes(),
             self.max_bytes,
         )?);
-        self.invalidate_floor_cache();
+        self.invalidate_floor_cache()?;
         let _ = atomic_write_raw_unchecked(
             &self.root,
             FLOORS_JOURNAL_FILE,
@@ -2117,7 +2138,7 @@ impl LocalFloorStore {
         }
         let line = encode_pending(pending);
         let was_verified = self.is_pending_durably_verified()?;
-        self.invalidate_pending_durability();
+        self.invalidate_pending_durability()?;
         let per_tenant_pending_bytes = self.max_bytes / (self.max_tenants as u64);
         if tenant_pending_bytes.saturating_add(line.len() as u64) > per_tenant_pending_bytes {
             return Err(LocalStoreError::CapacityExceeded(
@@ -2205,7 +2226,7 @@ impl LocalFloorStore {
             existing_raw.as_bytes(),
             self.max_bytes,
         )?);
-        self.invalidate_pending_durability();
+        self.invalidate_pending_durability()?;
         self.write_pending_compacted_locked(&remaining)?;
         self.mark_pending_durable()?;
         Ok(PendingIntentWithdrawal {
@@ -2332,7 +2353,7 @@ impl LocalFloorStore {
             &self.root,
             COMMIT_WAL_FILE,
             wal_encoded.as_bytes(),
-            self.max_bytes,
+            MAX_COMMIT_WAL_BYTES,
         )?;
         self.apply_wal_locked(&wal_entry)
     }
@@ -4901,12 +4922,12 @@ mod tests {
         assert_eq!(store.current_floor(&tenant)?, latest);
         #[cfg(unix)]
         assert!(
-            store.last_floor_sync_bytes_read() <= crate::staging::VERIFICATION_CHUNK_BYTES,
+            store.last_floor_sync_bytes_read()? <= crate::staging::VERIFICATION_CHUNK_BYTES,
             "unchanged current_floor read {} bytes > 4096",
-            store.last_floor_sync_bytes_read()
+            store.last_floor_sync_bytes_read()?
         );
         #[cfg(not(unix))]
-        assert!(store.last_floor_sync_bytes_read() <= journal_len);
+        assert!(store.last_floor_sync_bytes_read()? <= journal_len);
         assert_eq!(store.read_journal()?.len(), 40);
         let status = store.journal_status()?;
         assert_eq!(status.active_bytes, journal_len);
@@ -4920,7 +4941,7 @@ mod tests {
         assert_eq!(store.current_floor(&tenant)?, Some(cp41.clone()));
         assert_eq!(store.current_floor(&tenant)?, Some(cp41));
         #[cfg(unix)]
-        assert!(store.last_floor_sync_bytes_read() <= crate::staging::VERIFICATION_CHUNK_BYTES);
+        assert!(store.last_floor_sync_bytes_read()? <= crate::staging::VERIFICATION_CHUNK_BYTES);
 
         // In-place corruption in `floors.journal` is detected by rolling chunk verification.
         let mut raw = fs::read(dir.join(FLOORS_JOURNAL_FILE))?;
@@ -5292,21 +5313,21 @@ mod tests {
         store.record_pending_intent(&p1)?;
         store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&cp1))?;
         assert_eq!(reader.current_floor(&t1)?, Some(cp1.clone()));
-        let (noop0, inc0, full0) = reader.floor_sync_stats();
+        let (noop0, inc0, full0) = reader.floor_sync_stats()?;
         assert_eq!((noop0, inc0, full0), (0, 0, 1));
 
         // Unchanged read uses Fast Path 1 (noop sync).
         assert_eq!(reader.current_floor(&t1)?, Some(cp1.clone()));
         #[cfg(unix)]
-        assert_eq!(reader.floor_sync_stats(), (1, 0, 1));
+        assert_eq!(reader.floor_sync_stats()?, (1, 0, 1));
 
         // Explicit `invalidate_floor_cache` clears cached state so the next read reloads fully.
-        reader.invalidate_floor_cache();
-        assert_eq!(reader.lock_floor_cache().synced_len, 0);
-        assert!(reader.lock_floor_cache().latest_by_tenant.is_empty());
+        reader.invalidate_floor_cache()?;
+        assert_eq!(reader.lock_floor_cache()?.synced_len, 0);
+        assert!(reader.lock_floor_cache()?.latest_by_tenant.is_empty());
         assert_eq!(reader.current_floor(&t1)?, Some(cp1.clone()));
         #[cfg(unix)]
-        assert_eq!(reader.floor_sync_stats(), (1, 0, 2));
+        assert_eq!(reader.floor_sync_stats()?, (1, 0, 2));
 
         // Second handle appends epoch 2 on the same inode -> `reader` uses Fast Path 2
         // (incremental sync).
@@ -5315,7 +5336,7 @@ mod tests {
         store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&cp2))?;
         assert_eq!(reader.current_floor(&t1)?, Some(cp2.clone()));
         #[cfg(unix)]
-        assert_eq!(reader.floor_sync_stats(), (1, 1, 2));
+        assert_eq!(reader.floor_sync_stats()?, (1, 1, 2));
 
         // External inode replacement at larger length (rewrite journal to a new inode with a
         // fresh extra entry via staging + rename) MUST fall back to full reload (never
@@ -5327,14 +5348,14 @@ mod tests {
         let _ = atomic_write_raw_unchecked(&dir, FLOORS_JOURNAL_FILE, &journal_bytes, req)?;
         assert_eq!(reader.current_floor(&t1)?, Some(cp3.clone()));
         #[cfg(unix)]
-        assert_eq!(reader.floor_sync_stats(), (1, 1, 3));
+        assert_eq!(reader.floor_sync_stats()?, (1, 1, 3));
 
         // External same-length rewrite on a new inode (stamp changes, length equal) MUST fall
         // back to full reload (neither noop nor incremental).
         let _ = atomic_write_raw_unchecked(&dir, FLOORS_JOURNAL_FILE, &journal_bytes, req)?;
         assert_eq!(reader.current_floor(&t1)?, Some(cp3.clone()));
         #[cfg(unix)]
-        assert_eq!(reader.floor_sync_stats(), (1, 1, 4));
+        assert_eq!(reader.floor_sync_stats()?, (1, 1, 4));
 
         // External same-length in-place rewrite on the SAME inode (mtime changes, `(dev, ino)`
         // and `file_len` stay equal) MUST ALSO fall back to full reload rather than entering
@@ -5348,7 +5369,7 @@ mod tests {
         }
         assert_eq!(reader.current_floor(&t1)?, Some(cp3.clone()));
         #[cfg(unix)]
-        assert_eq!(reader.floor_sync_stats(), (1, 1, 5));
+        assert_eq!(reader.floor_sync_stats()?, (1, 1, 5));
 
         // External same-inode prefix mutation + append MUST reject prefix hash mismatch and fall
         // back to full reload (catching the corrupted prefix).
@@ -5513,18 +5534,23 @@ mod tests {
         );
         assert_eq!(store.read_journal()?.len(), 2);
 
-        // When `reclaimable_bytes == 0` (retained latest checkpoints fill `max_bytes` completely),
-        // `commit_anchored_advance` fails closed with `CapacityExceeded` WITHOUT creating a
-        // spurious generation archive.
+        // When `reclaimable_bytes == 0` (retained latest checkpoints fill `max_bytes` completely,
+        // even when stored in reverse tenant order so compaction would otherwise reorder and
+        // create an archive), `commit_anchored_advance` fails closed with `CapacityExceeded`
+        // WITHOUT creating a spurious generation archive or rewriting `floors.journal`.
         let tight_dir = temp_dir("floor-zero-reclaim-cap");
         let tight_open_max = MAX_PENDING_RECORD_BYTES * 2;
         let mut tight = LocalFloorStore::open_with_tenant_limits(&tight_dir, tight_open_max, 1, 2)?;
         let (pa1, acka1, cpa1) = make_pending_and_ack(&t_noisy, 1, 0x11);
         let (pb1, ackb1, cpb1) = make_pending_and_ack(&t_sibling, 1, 0x22);
-        tight.record_pending_intent(&pa1)?;
-        tight.commit_anchored_advance(&pa1, &acka1, cpa1.clone(), Some(&cpa1))?;
+        // Commit the lexicographically larger tenant (`t_sibling`) first so `floors.journal`
+        // differs in line order from canonical sorted compaction output while having
+        // `reclaimable_bytes == 0`.
         tight.record_pending_intent(&pb1)?;
         tight.commit_anchored_advance(&pb1, &ackb1, cpb1.clone(), Some(&cpb1))?;
+        tight.record_pending_intent(&pa1)?;
+        tight.commit_anchored_advance(&pa1, &acka1, cpa1.clone(), Some(&cpa1))?;
+        let journal_before_tight_fail = fs::read(tight_dir.join(FLOORS_JOURNAL_FILE))?;
         // Record a pending intent for epoch 2 under larger budget, then reopen with
         // `max_bytes == floor_line_len * 2` (exact size of the 2 retained checkpoints, 0 reclaimable).
         let (pa2, acka2, cpa2) = make_pending_and_ack(&t_noisy, 2, 0x33);
@@ -5536,7 +5562,11 @@ mod tests {
             tight_reopened.commit_anchored_advance(&pa2, &acka2, cpa2.clone(), Some(&cpa2)),
             Err(LocalStoreError::CapacityExceeded(_))
         ));
-        assert!(!tight_dir.join("floors.journal.gen.00000001").exists());
+        assert!(list_generation_files(&tight_dir, FLOORS_JOURNAL_FILE)?.is_empty());
+        assert_eq!(
+            fs::read(tight_dir.join(FLOORS_JOURNAL_FILE))?,
+            journal_before_tight_fail
+        );
 
         // Default `LocalFloorStore::open` exposes `max_tenants() == 1_024`.
         let def_dir = temp_dir("floor-default-max-tenants");
@@ -5714,12 +5744,12 @@ mod tests {
         //    `current_floor()` takes the Unix noop fast path without a full reload.
         store.record_pending_intent(&p2)?;
         store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&cp2))?;
-        let (_, _, full_before) = store.floor_sync_stats();
+        let (_, _, full_before) = store.floor_sync_stats()?;
         let _ = store.compact_floor_journal()?;
         assert_eq!(store.current_floor(&t)?, Some(cp2.clone()));
         #[cfg(unix)]
         {
-            let (noops_after, _, full_after) = store.floor_sync_stats();
+            let (noops_after, _, full_after) = store.floor_sync_stats()?;
             assert!(noops_after >= 1);
             assert_eq!(full_after, full_before);
         }
@@ -6234,6 +6264,153 @@ mod tests {
             Some("pending.journal.gen.00000065")
         );
         assert_eq!(withdrawn.removed_entries, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn floor_store_commits_recovers_and_repairs_wal_at_minimum_max_bytes_bound()
+    -> Result<(), LocalStoreError> {
+        // `validate_floor_tenant_limits` permits `max_bytes == MAX_PENDING_RECORD_BYTES` (`240`),
+        // which is smaller than both a `None`-anchor `wal-v2` record (`241` bytes max) and a
+        // `Some(anchor)` `wal-v2` record (`430` bytes max). Verify commit, reopen WAL recovery,
+        // and corrupt-WAL quarantine all succeed with dedicated `MAX_COMMIT_WAL_BYTES` headroom.
+        let dir = temp_dir("floor-min-max-bytes-wal");
+        let t = sample_tenant("e4")?;
+        let mut store =
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES, 1, 1)?;
+
+        let max_epoch = u64::MAX - 1;
+        let max_pending = PendingAdvance {
+            tenant_id: t.clone(),
+            trust_root_id: u64::MAX,
+            role_id: u64::MAX,
+            sequence: max_epoch,
+            checkpoint_digest: digest(0xA1),
+        };
+        let max_cp = FloorCheckpoint {
+            tenant_id: t.clone(),
+            epoch: max_epoch,
+            state_digest: digest(0xA1),
+        };
+        let max_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
+            tenant_id: t.clone(),
+            trust_root_id: u64::MAX,
+            role_id: u64::MAX,
+            sequence: max_epoch,
+            checkpoint_digest: digest(0xA1),
+        });
+        let encoded_max_wal = encode_wal(&CommitWalEntry {
+            pending: max_pending.clone(),
+            anchor: Some(max_cp.clone()),
+        });
+        assert_eq!(encoded_max_wal.len() as u64, MAX_COMMIT_WAL_RECORD_BYTES);
+        assert!(encoded_max_wal.len() as u64 > MAX_PENDING_RECORD_BYTES);
+
+        store.record_pending_intent(&max_pending)?;
+        store.commit_anchored_advance(&max_pending, &max_ack, max_cp.clone(), Some(&max_cp))?;
+        assert_eq!(store.current_floor(&t)?, Some(max_cp.clone()));
+        assert!(!dir.join(COMMIT_WAL_FILE).exists());
+        drop(store);
+
+        // Stage a 430-byte `commit.wal` on a fresh minimum-bound store and verify `open` recovers
+        // it idempotently.
+        let rec_dir = temp_dir("floor-min-max-bytes-wal-recover");
+        let mut rec_store =
+            LocalFloorStore::open_with_tenant_limits(&rec_dir, MAX_PENDING_RECORD_BYTES, 1, 1)?;
+        rec_store.record_pending_intent(&max_pending)?;
+        drop(rec_store);
+        fs::write(rec_dir.join(COMMIT_WAL_FILE), encoded_max_wal.as_bytes())?;
+        let recovered =
+            LocalFloorStore::open_with_tenant_limits(&rec_dir, MAX_PENDING_RECORD_BYTES, 1, 1)?;
+        assert_eq!(recovered.current_floor(&t)?, Some(max_cp));
+        assert!(!rec_dir.join(COMMIT_WAL_FILE).exists());
+        drop(recovered);
+
+        // Verify `repair_corrupt_wal_with_limits` quarantines corrupt WALs larger than
+        // `MAX_PENDING_RECORD_BYTES` at `max_bytes == 240`, AND larger than `MAX_COMMIT_WAL_BYTES`
+        // when `max_bytes > MAX_COMMIT_WAL_BYTES`.
+        let medium_corrupt = vec![b'x'; 512];
+        fs::write(rec_dir.join(COMMIT_WAL_FILE), &medium_corrupt)?;
+        assert_eq!(
+            LocalFloorStore::repair_corrupt_wal_with_limits(
+                &rec_dir,
+                MAX_PENDING_RECORD_BYTES,
+                1,
+                1,
+            )?
+            .as_deref(),
+            Some(medium_corrupt.as_slice())
+        );
+        assert!(!rec_dir.join(COMMIT_WAL_FILE).exists());
+
+        let large_corrupt = vec![b'y'; 5_000];
+        fs::write(rec_dir.join(COMMIT_WAL_FILE), &large_corrupt)?;
+        assert_eq!(
+            LocalFloorStore::repair_corrupt_wal_with_limits(&rec_dir, 8_192, 1, 1)?.as_deref(),
+            Some(large_corrupt.as_slice())
+        );
+        assert!(!rec_dir.join(COMMIT_WAL_FILE).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&rec_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn floor_store_fails_closed_when_internal_mutex_is_poisoned() -> Result<(), LocalStoreError> {
+        let dir = temp_dir("floor-mutex-poison");
+        let t = sample_tenant("e5")?;
+        let mut store = LocalFloorStore::open(&dir)?;
+        let (p1, ack1, cp1) = make_pending_and_ack(&t, 1, 0x11);
+        store.record_pending_intent(&p1)?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&cp1))?;
+
+        // Poison `floor_cache` mutex and verify reads/mutations fail closed with `PoisonedState`.
+        let poison_cache = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.floor_cache.lock();
+            #[expect(
+                clippy::panic,
+                reason = "test intentionally poisons a mutex to verify fail-closed recovery"
+            )]
+            {
+                panic!("simulated panic while holding floor_cache mutex");
+            }
+        }));
+        assert!(poison_cache.is_err());
+        assert!(matches!(
+            store.current_floor(&t),
+            Err(LocalStoreError::PoisonedState(_))
+        ));
+        assert!(matches!(
+            store.invalidate_floor_cache(),
+            Err(LocalStoreError::PoisonedState(_))
+        ));
+
+        // Poison `pending_durability` mutex on a fresh handle and verify pending paths fail closed.
+        let mut store2 = LocalFloorStore::open(&dir)?;
+        let (p2, _, _) = make_pending_and_ack(&t, 2, 0x22);
+        store2.record_pending_intent(&p2)?;
+        let poison_pending = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store2.pending_durability.lock();
+            #[expect(
+                clippy::panic,
+                reason = "test intentionally poisons a mutex to verify fail-closed recovery"
+            )]
+            {
+                panic!("simulated panic while holding pending_durability mutex");
+            }
+        }));
+        assert!(poison_pending.is_err());
+        assert!(matches!(
+            store2.recover_pending(),
+            Err(LocalStoreError::PoisonedState(_))
+        ));
+        assert!(matches!(
+            store2.record_pending_intent(&p2),
+            Err(LocalStoreError::PoisonedState(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -41,6 +41,33 @@ pub const EVIDENCE_OUTER_SIGNING_V1_PROFILE: &str = "munio:evidence:mcj1:outer:v
 /// identity and declared algorithm under the signature while excluding `digest` and `value`.
 pub const DOMAIN_EVIDENCE_OUTER_SIGNING_V1: &[u8] = b"munio:evidence:mcj1:outer:v1\0";
 
+/// Canonical profile identifier for local receipt-journal rotation-WAL active payload SHA-256
+/// digests (domain tag without trailing NUL).
+pub const ROTATION_WAL_ACTIVE_DIGEST_PROFILE: &str = "munio:store:rotation-wal-active:sha256:v1";
+
+/// Domain-separation prefix for local receipt-journal rotation-WAL active payload SHA-256 digests.
+pub const DOMAIN_ROTATION_WAL_ACTIVE_SHA256: &[u8] = b"munio:store:rotation-wal-active:sha256:v1\0";
+
+/// Canonical profile identifier for local receipt-journal rotation-WAL previous sealed-index
+/// SHA-256 digests (domain tag without trailing NUL).
+pub const ROTATION_WAL_SEALED_PREV_DIGEST_PROFILE: &str =
+    "munio:store:rotation-wal-sealed-prev:sha256:v1";
+
+/// Domain-separation prefix for local receipt-journal rotation-WAL previous sealed-index SHA-256
+/// digests.
+pub const DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256: &[u8] =
+    b"munio:store:rotation-wal-sealed-prev:sha256:v1\0";
+
+/// Canonical profile identifier for local receipt-journal rotation-WAL next sealed-index SHA-256
+/// digests (domain tag without trailing NUL).
+pub const ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE: &str =
+    "munio:store:rotation-wal-sealed-next:sha256:v1";
+
+/// Domain-separation prefix for local receipt-journal rotation-WAL next sealed-index SHA-256
+/// digests.
+pub const DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256: &[u8] =
+    b"munio:store:rotation-wal-sealed-next:sha256:v1\0";
+
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -327,6 +354,18 @@ mod tests {
             (
                 EVIDENCE_OUTER_SIGNING_V1_PROFILE,
                 DOMAIN_EVIDENCE_OUTER_SIGNING_V1,
+            ),
+            (
+                ROTATION_WAL_ACTIVE_DIGEST_PROFILE,
+                DOMAIN_ROTATION_WAL_ACTIVE_SHA256,
+            ),
+            (
+                ROTATION_WAL_SEALED_PREV_DIGEST_PROFILE,
+                DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256,
+            ),
+            (
+                ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE,
+                DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
             ),
         ];
 

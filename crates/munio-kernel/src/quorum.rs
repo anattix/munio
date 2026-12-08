@@ -112,6 +112,9 @@ mod kani_proofs {
             assert_eq!(distinct, expected_distinct);
             assert!(distinct < required);
         }
+        kani::cover!(matches!(res, Ok(QuorumDecision::Met { .. })));
+        kani::cover!(matches!(res, Err(KernelError::QuorumNotMet { .. })));
+        kani::cover!(res == Err(KernelError::InvalidQuorumThreshold));
     }
 }
 

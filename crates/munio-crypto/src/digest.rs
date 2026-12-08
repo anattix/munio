@@ -42,13 +42,19 @@ pub fn digest_plan_canonical(canonical_bytes: &[u8]) -> Sha512Digest {
     Sha512Digest::from_bytes(hasher.finalize())
 }
 
+/// Compute a streaming domain-separated SHA-256 digest without allocating a combined buffer.
+#[must_use]
+pub fn sha256_domain(domain: &[u8], bytes: &[u8]) -> Sha256Digest {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(domain);
+    hasher.update(bytes);
+    Sha256Digest::from_bytes(hasher.finalize())
+}
+
 /// Compute the domain-separated SHA-256 digest of a content-addressed storage object.
 #[must_use]
 pub fn digest_cas_object(payload: &[u8]) -> Sha256Digest {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(DOMAIN_CAS_OBJECT_SHA256);
-    hasher.update(payload);
-    Sha256Digest::from_bytes(hasher.finalize())
+    sha256_domain(DOMAIN_CAS_OBJECT_SHA256, payload)
 }
 
 #[cfg(test)]
@@ -117,6 +123,26 @@ mod tests {
             "8717b820fdf2bbc0fed0faf98805b43a9915ea68d45307183e0295de4ec71a3e230d8a80835039d90090d5c71230380dacca82dd0cfd71a6b9882c7fb4b157c8"
         );
         assert_ne!(digest_plan_canonical(payload), sha512(payload));
+        assert_eq!(
+            sha256_domain(DOMAIN_CAS_OBJECT_SHA256, payload),
+            digest_cas_object(payload)
+        );
+        let mut combined =
+            alloc::vec::Vec::with_capacity(DOMAIN_CAS_OBJECT_SHA256.len() + payload.len());
+        combined.extend_from_slice(DOMAIN_CAS_OBJECT_SHA256);
+        combined.extend_from_slice(payload);
+        assert_eq!(
+            sha256_domain(DOMAIN_CAS_OBJECT_SHA256, payload),
+            sha256(&combined)
+        );
+        assert_ne!(
+            sha256_domain(DOMAIN_CAS_OBJECT_SHA256, payload),
+            sha256(payload)
+        );
+        assert_ne!(
+            sha256_domain(b"munio:test:a:sha256:v1\0", payload),
+            sha256_domain(b"munio:test:b:sha256:v1\0", payload)
+        );
 
         assert_eq!(
             digest_cas_object(b"").to_hex(),

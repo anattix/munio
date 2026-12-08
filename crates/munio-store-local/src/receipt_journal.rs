@@ -44,12 +44,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use munio_contracts::digest::{Sha256Digest, Sha512Digest};
+use munio_contracts::digest::{
+    DOMAIN_ROTATION_WAL_ACTIVE_SHA256, DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
+    DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256, Sha256Digest, Sha512Digest,
+};
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::{DurableReceiptStore, ReceiptRecord, is_valid_receipt_id};
-use munio_crypto::digest::sha256;
+use munio_contracts::ports::{DurableReceiptStore, ReceiptId, ReceiptRecord};
+use munio_crypto::digest::sha256_domain;
 
 use crate::LocalStoreError;
 #[cfg(unix)]
@@ -105,12 +108,8 @@ const RECEIPT_RECORD_VERSION: &str = "rcpt-v1";
 const RECEIPTS_JOURNAL_FILE: &str = "receipts.journal";
 const RECEIPTS_SEALED_INDEX_FILE: &str = "receipts.sealed.index";
 const ROTATION_WAL_FILE: &str = "rotation.wal";
-const ROTATION_WAL_VERSION: &str = "rot-v1";
+const ROTATION_WAL_VERSION: &str = "rot-v2";
 const MAX_ROTATION_WAL_BYTES: u64 = 4096;
-const ROTATION_WAL_DOMAIN_ACTIVE: &[u8] = b"munio/rotation-wal/v1/active\0";
-const ROTATION_WAL_DOMAIN_SEALED_PREV: &[u8] = b"munio/rotation-wal/v1/sealed-prev\0";
-const ROTATION_WAL_DOMAIN_SEALED_NEXT: &[u8] = b"munio/rotation-wal/v1/sealed-next\0";
-const MAX_SHARED_DURABILITY_WITNESSES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum JournalFileKind {
@@ -126,13 +125,84 @@ struct DurabilityWitness {
     content_hash: PrefixHash,
 }
 
-static SHARED_DURABILITY_WITNESSES: OnceLock<
-    Mutex<BTreeMap<(DirWitnessKey, JournalFileKind), DurabilityWitness>>,
-> = OnceLock::new();
+#[derive(Debug, Default)]
+struct SharedDirWitnesses {
+    sealed: Option<DurabilityWitness>,
+    active: Option<DurabilityWitness>,
+}
 
-fn shared_witness_map()
--> &'static Mutex<BTreeMap<(DirWitnessKey, JournalFileKind), DurabilityWitness>> {
+impl SharedDirWitnesses {
+    fn slot(&self, kind: JournalFileKind) -> Option<DurabilityWitness> {
+        match kind {
+            JournalFileKind::SealedIndex => self.sealed,
+            JournalFileKind::ActiveJournal => self.active,
+        }
+    }
+
+    fn slot_mut(&mut self, kind: JournalFileKind) -> &mut Option<DurabilityWitness> {
+        match kind {
+            JournalFileKind::SealedIndex => &mut self.sealed,
+            JournalFileKind::ActiveJournal => &mut self.active,
+        }
+    }
+}
+
+type SharedWitnessMap = BTreeMap<DirWitnessKey, Weak<Mutex<SharedDirWitnesses>>>;
+
+static SHARED_DURABILITY_WITNESSES: OnceLock<Mutex<SharedWitnessMap>> = OnceLock::new();
+
+fn shared_witness_registry() -> &'static Mutex<SharedWitnessMap> {
     SHARED_DURABILITY_WITNESSES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn lock_shared_witness_registry()
+-> Result<std::sync::MutexGuard<'static, SharedWitnessMap>, LocalStoreError> {
+    shared_witness_registry().lock().map_err(|_| {
+        LocalStoreError::PoisonedState("receipt journal shared witness registry mutex is poisoned")
+    })
+}
+
+fn lock_dir_witnesses(
+    entry: &Mutex<SharedDirWitnesses>,
+) -> Result<std::sync::MutexGuard<'_, SharedDirWitnesses>, LocalStoreError> {
+    entry.lock().map_err(|_| {
+        LocalStoreError::PoisonedState("receipt journal directory witness mutex is poisoned")
+    })
+}
+
+#[derive(Debug)]
+struct SharedDirWitnessHandle {
+    key: DirWitnessKey,
+    entry: Arc<Mutex<SharedDirWitnesses>>,
+}
+
+impl SharedDirWitnessHandle {
+    fn acquire(root_id: &DirIdentity, root: &Path) -> Result<Self, LocalStoreError> {
+        let key = root_id.witness_key(root);
+        let mut map = lock_shared_witness_registry()?;
+        let entry = if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(Mutex::new(SharedDirWitnesses::default()));
+            map.insert(key.clone(), Arc::downgrade(&fresh));
+            fresh
+        };
+        Ok(Self { key, entry })
+    }
+}
+
+impl Drop for SharedDirWitnessHandle {
+    fn drop(&mut self) {
+        if let Ok(mut map) = shared_witness_registry().lock() {
+            let should_remove = map.get(&self.key).is_some_and(|weak| {
+                Arc::strong_count(&self.entry) == 1
+                    && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.entry))
+            });
+            if should_remove {
+                let _ = map.remove(&self.key);
+            }
+        }
+    }
 }
 
 fn witness_from_meta(meta: &Metadata, content_hash: PrefixHash) -> DurabilityWitness {
@@ -149,16 +219,13 @@ fn witness_from_meta(meta: &Metadata, content_hash: PrefixHash) -> DurabilityWit
     }
 }
 
-fn insert_bounded_witness<K: Ord, V>(
-    map: &mut BTreeMap<K, V>,
-    key: K,
-    value: V,
-    max_entries: usize,
-) {
-    if map.len() >= max_entries && !map.contains_key(&key) {
-        let _ = map.pop_first();
-    }
-    map.insert(key, value);
+fn lookup_live_dir_witnesses(
+    root_id: &DirIdentity,
+    root: &Path,
+) -> Result<Option<Arc<Mutex<SharedDirWitnesses>>>, LocalStoreError> {
+    let key = root_id.witness_key(root);
+    let map = lock_shared_witness_registry()?;
+    Ok(map.get(&key).and_then(Weak::upgrade))
 }
 
 fn record_shared_witness(
@@ -167,21 +234,23 @@ fn record_shared_witness(
     kind: JournalFileKind,
     meta: &Metadata,
     content_hash: PrefixHash,
-) {
-    let key = (root_id.witness_key(root), kind);
-    let witness = witness_from_meta(meta, content_hash);
-    let mut map = shared_witness_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    insert_bounded_witness(&mut map, key, witness, MAX_SHARED_DURABILITY_WITNESSES);
+) -> Result<(), LocalStoreError> {
+    if let Some(entry) = lookup_live_dir_witnesses(root_id, root)? {
+        let witness = witness_from_meta(meta, content_hash);
+        *lock_dir_witnesses(&entry)?.slot_mut(kind) = Some(witness);
+    }
+    Ok(())
 }
 
-fn invalidate_shared_witness(root_id: &DirIdentity, root: &Path, kind: JournalFileKind) {
-    let key = (root_id.witness_key(root), kind);
-    let mut map = shared_witness_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = map.remove(&key);
+fn invalidate_shared_witness(
+    root_id: &DirIdentity,
+    root: &Path,
+    kind: JournalFileKind,
+) -> Result<(), LocalStoreError> {
+    if let Some(entry) = lookup_live_dir_witnesses(root_id, root)? {
+        *lock_dir_witnesses(&entry)?.slot_mut(kind) = None;
+    }
+    Ok(())
 }
 
 fn matches_shared_witness(
@@ -190,28 +259,34 @@ fn matches_shared_witness(
     kind: JournalFileKind,
     meta: &Metadata,
     content_hash: PrefixHash,
-) -> bool {
-    let key = (root_id.witness_key(root), kind);
+) -> Result<bool, LocalStoreError> {
+    let Some(entry) = lookup_live_dir_witnesses(root_id, root)? else {
+        return Ok(false);
+    };
     let expected = witness_from_meta(meta, content_hash);
-    let map = shared_witness_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.get(&key) == Some(&expected)
+    Ok(lock_dir_witnesses(&entry)?.slot(kind) == Some(expected))
 }
 
 #[cfg(test)]
 fn clear_shared_witnesses_for_dir(dir: &Path) -> Result<(), LocalStoreError> {
     let dir_id = crate::staging::capture_dir_identity(dir)?;
-    invalidate_shared_witness(&dir_id, dir, JournalFileKind::SealedIndex);
-    invalidate_shared_witness(&dir_id, dir, JournalFileKind::ActiveJournal);
+    invalidate_shared_witness(&dir_id, dir, JournalFileKind::SealedIndex)?;
+    invalidate_shared_witness(&dir_id, dir, JournalFileKind::ActiveJournal)?;
     Ok(())
 }
 
-fn rotation_wal_digest(domain: &[u8], bytes: &[u8]) -> Sha256Digest {
-    let mut prefixed = Vec::with_capacity(domain.len().saturating_add(bytes.len()));
-    prefixed.extend_from_slice(domain);
-    prefixed.extend_from_slice(bytes);
-    sha256(&prefixed)
+#[cfg(test)]
+fn has_live_shared_witness_for_dir(dir: &Path) -> Result<bool, LocalStoreError> {
+    let dir_id = crate::staging::capture_dir_identity(dir)?;
+    Ok(lookup_live_dir_witnesses(&dir_id, dir)?.is_some())
+}
+
+#[cfg(test)]
+fn has_shared_witness_registry_entry_for_dir(dir: &Path) -> Result<bool, LocalStoreError> {
+    let dir_id = crate::staging::capture_dir_identity(dir)?;
+    let key = dir_id.witness_key(dir);
+    let map = lock_shared_witness_registry()?;
+    Ok(map.contains_key(&key))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,7 +494,7 @@ fn apply_rotation_wal_locked(
 
     if let Some(ref bytes) = gen_bytes
         && ((bytes.len() as u64) != wal.active_len
-            || rotation_wal_digest(ROTATION_WAL_DOMAIN_ACTIVE, bytes) != wal.active_digest)
+            || sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256, bytes) != wal.active_digest)
     {
         return Err(LocalStoreError::CorruptedRecord(
             "archived generation does not match rotation WAL",
@@ -428,7 +503,7 @@ fn apply_rotation_wal_locked(
     if let Some(ref bytes) = active_bytes
         && !bytes.is_empty()
         && ((bytes.len() as u64) != wal.active_len
-            || rotation_wal_digest(ROTATION_WAL_DOMAIN_ACTIVE, bytes) != wal.active_digest)
+            || sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256, bytes) != wal.active_digest)
     {
         return Err(LocalStoreError::CorruptedRecord(
             "active receipt journal does not match rotation WAL",
@@ -455,14 +530,14 @@ fn apply_rotation_wal_locked(
     let cur_sealed_bytes = cur_sealed.as_deref().unwrap_or(&[]);
     let cur_sealed_len = cur_sealed_bytes.len() as u64;
     let matches_prev = cur_sealed_len == wal.sealed_prev_len
-        && rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_PREV, cur_sealed_bytes)
+        && sha256_domain(DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256, cur_sealed_bytes)
             == wal.sealed_prev_digest;
     let matches_next = cur_sealed_len == wal.sealed_next_len
-        && rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_NEXT, cur_sealed_bytes)
+        && sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256, cur_sealed_bytes)
             == wal.sealed_next_digest;
 
     let empty_entries: &[ReceiptRecord] = &[];
-    let empty_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+    let empty_index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
 
     let (combined_sealed, sealed_next_bytes) = if matches_prev {
         let prev_records = if let Some(ref prev_bytes) = cur_sealed {
@@ -501,7 +576,7 @@ fn apply_rotation_wal_locked(
         let encoded = encode_receipt_list(&combined);
         let bytes = encoded.into_bytes();
         if (bytes.len() as u64) != wal.sealed_next_len
-            || rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_NEXT, &bytes)
+            || sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256, &bytes)
                 != wal.sealed_next_digest
         {
             return Err(LocalStoreError::CorruptedRecord(
@@ -551,8 +626,8 @@ fn apply_rotation_wal_locked(
         ));
     };
 
-    invalidate_shared_witness(root_id, root, JournalFileKind::SealedIndex);
-    invalidate_shared_witness(root_id, root, JournalFileKind::ActiveJournal);
+    invalidate_shared_witness(root_id, root, JournalFileKind::SealedIndex)?;
+    invalidate_shared_witness(root_id, root, JournalFileKind::ActiveJournal)?;
     let _ = atomic_write_raw_unchecked(root, &wal.generation, &raw_active, max_active_bytes)?;
     let _ = atomic_write_raw_unchecked(
         root,
@@ -571,14 +646,14 @@ fn apply_rotation_wal_locked(
         JournalFileKind::SealedIndex,
         &sealed_meta,
         ChunkedPrefixDigest::from_bytes(&sealed_next_bytes).full_hash(),
-    );
+    )?;
     record_shared_witness(
         root_id,
         root,
         JournalFileKind::ActiveJournal,
         &active_meta,
         ChunkedPrefixDigest::default().full_hash(),
-    );
+    )?;
 
     Ok(AppliedRotation {
         summary: ReceiptJournalRotation {
@@ -591,7 +666,7 @@ fn apply_rotation_wal_locked(
     })
 }
 
-type IndexedReceipts = (Vec<ReceiptRecord>, BTreeMap<(TenantId, String), usize>);
+type IndexedReceipts = (Vec<ReceiptRecord>, BTreeMap<(TenantId, ReceiptId), usize>);
 
 fn load_archived_generation_records(
     root: &Path,
@@ -602,9 +677,9 @@ fn load_archived_generation_records(
         return Ok(None);
     }
     let empty_entries: &[ReceiptRecord] = &[];
-    let empty_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+    let empty_index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
     let mut entries: Vec<ReceiptRecord> = Vec::new();
-    let mut index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+    let mut index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
     for gen_name in generations {
         let gen_path = root.join(&gen_name);
         let bytes = read_bounded_or_capacity(
@@ -655,15 +730,6 @@ pub struct ReceiptJournalRotation {
     pub total_sealed_records: usize,
 }
 
-fn validate_receipt_id(id: &str) -> Result<(), LocalStoreError> {
-    if !is_valid_receipt_id(id) {
-        return Err(LocalStoreError::InvalidInput(
-            "receipt_id must be 1..=128 bytes of printable ASCII without '|'",
-        ));
-    }
-    Ok(())
-}
-
 fn encode_receipt(record: &ReceiptRecord) -> String {
     format!(
         "{RECEIPT_RECORD_VERSION}|{}|{}|{}|{}\n",
@@ -707,19 +773,19 @@ fn decode_receipt(line: &str) -> Result<ReceiptRecord, LocalStoreError> {
             "trailing fields in receipt record",
         ));
     }
-    validate_receipt_id(receipt_id)
+    let receipt_id = ReceiptId::parse(receipt_id)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid receipt_id in journal"))?;
     let tenant_id = TenantId::parse(tenant_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid tenant_id in journal"))?;
     let floor_epoch = parse_canonical_u64(epoch_raw, "invalid floor_epoch in journal")?;
     let payload_digest = Sha512Digest::from_hex(digest_raw)
         .map_err(|_| LocalStoreError::CorruptedRecord("invalid payload_digest in journal"))?;
-    Ok(ReceiptRecord {
-        receipt_id: String::from(receipt_id),
+    Ok(ReceiptRecord::new(
+        receipt_id,
         tenant_id,
         floor_epoch,
         payload_digest,
-    })
+    ))
 }
 
 #[cfg(any(not(unix), test))]
@@ -744,7 +810,7 @@ impl ContentFingerprint {
 #[derive(Debug, Default)]
 struct JournalState {
     sealed_entries: Vec<ReceiptRecord>,
-    sealed_index: BTreeMap<(TenantId, String), usize>,
+    sealed_index: BTreeMap<(TenantId, ReceiptId), usize>,
     sealed_tenant_counts: BTreeMap<TenantId, usize>,
     sealed_synced_len: u64,
     sealed_digest: ChunkedPrefixDigest,
@@ -757,7 +823,7 @@ struct JournalState {
     sealed_durable_fingerprint: Option<ContentFingerprint>,
 
     active_entries: Vec<ReceiptRecord>,
-    active_index: BTreeMap<(TenantId, String), usize>,
+    active_index: BTreeMap<(TenantId, ReceiptId), usize>,
     active_tenant_counts: BTreeMap<TenantId, usize>,
     active_synced_offset: u64,
     active_digest: ChunkedPrefixDigest,
@@ -791,8 +857,8 @@ fn encode_receipt_list(entries: &[ReceiptRecord]) -> String {
 
 fn parse_receipt_chunk_into(
     chunk: &str,
-    existing_sealed: &(&[ReceiptRecord], &BTreeMap<(TenantId, String), usize>),
-    existing_active: &(&[ReceiptRecord], &BTreeMap<(TenantId, String), usize>),
+    existing_sealed: &(&[ReceiptRecord], &BTreeMap<(TenantId, ReceiptId), usize>),
+    existing_active: &(&[ReceiptRecord], &BTreeMap<(TenantId, ReceiptId), usize>),
 ) -> Result<Vec<ReceiptRecord>, LocalStoreError> {
     if !chunk.is_empty() && !chunk.ends_with('\n') {
         return Err(LocalStoreError::TornJournalTail(
@@ -800,7 +866,7 @@ fn parse_receipt_chunk_into(
         ));
     }
     let mut staged: Vec<ReceiptRecord> = Vec::new();
-    let mut staged_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+    let mut staged_index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
     for line in split_lf_lines(chunk, "non-canonical line ending in receipt journal")? {
         if line.is_empty() {
             return Err(LocalStoreError::CorruptedRecord(
@@ -1137,7 +1203,7 @@ impl JournalState {
         let text = String::from_utf8(buf)
             .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
         let empty_entries: &[ReceiptRecord] = &[];
-        let empty_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+        let empty_index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
         let records = parse_receipt_chunk_into(
             &text,
             &(empty_entries, &empty_index),
@@ -1210,7 +1276,7 @@ impl JournalState {
             JournalFileKind::SealedIndex,
             &fmeta,
             self.sealed_digest.full_hash(),
-        ) {
+        )? {
             self.mark_sealed_durable(&fmeta);
             #[cfg(any(not(unix), test))]
             self.set_sealed_durable_fingerprint(text.as_bytes());
@@ -1255,6 +1321,29 @@ impl JournalState {
         self.sync_active_from_path(root_id, root, &root.join(RECEIPTS_JOURNAL_FILE), max_bytes)
     }
 
+    fn verify_acknowledged_active_preserved(
+        &self,
+        rebuilt_entries: &[ReceiptRecord],
+        rebuilt_index: &BTreeMap<(TenantId, ReceiptId), usize>,
+    ) -> Result<(), LocalStoreError> {
+        for prior in &self.active_entries {
+            let key = (prior.tenant_id.clone(), prior.receipt_id.clone());
+            let in_active = rebuilt_index
+                .get(&key)
+                .is_some_and(|&idx| rebuilt_entries[idx] == *prior);
+            let in_sealed = self
+                .sealed_index
+                .get(&key)
+                .is_some_and(|&idx| self.sealed_entries[idx] == *prior);
+            if !in_active && !in_sealed {
+                return Err(LocalStoreError::CorruptedRecord(
+                    "active receipt journal dropped or modified previously committed receipts",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn sync_active_from_path(
         &mut self,
         root_id: &DirIdentity,
@@ -1263,6 +1352,8 @@ impl JournalState {
         max_bytes: u64,
     ) -> Result<(), LocalStoreError> {
         let Some((mut file, fmeta)) = open_regular_file_read(path)? else {
+            let empty_index = BTreeMap::new();
+            self.verify_acknowledged_active_preserved(&[], &empty_index)?;
             self.clear_active();
             return Ok(());
         };
@@ -1350,7 +1441,7 @@ impl JournalState {
                     JournalFileKind::ActiveJournal,
                     &fmeta,
                     self.active_digest.full_hash(),
-                ) {
+                )? {
                     self.mark_active_durable(&fmeta);
                     #[cfg(any(not(unix), test))]
                     self.set_active_durable_fingerprint(file_len);
@@ -1398,7 +1489,7 @@ impl JournalState {
         let text = String::from_utf8(buf)
             .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
         let empty_entries: &[ReceiptRecord] = &[];
-        let empty_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+        let empty_index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
         let records = parse_receipt_chunk_into(
             &text,
             &(&self.sealed_entries, &self.sealed_index),
@@ -1416,6 +1507,9 @@ impl JournalState {
             rebuilt_index.insert(key, idx);
             rebuilt_entries.push(record);
         }
+        // Fail closed before mutating cached state if previously observed active receipts were
+        // dropped or altered on disk without being folded into `receipts.sealed.index`.
+        self.verify_acknowledged_active_preserved(&rebuilt_entries, &rebuilt_index)?;
         self.active_entries = rebuilt_entries;
         self.active_index = rebuilt_index;
         self.active_tenant_counts = rebuilt_tenant_counts;
@@ -1427,7 +1521,7 @@ impl JournalState {
             JournalFileKind::ActiveJournal,
             &fmeta,
             self.active_digest.full_hash(),
-        ) {
+        )? {
             self.mark_active_durable(&fmeta);
             #[cfg(any(not(unix), test))]
             self.set_active_durable_fingerprint(file_len);
@@ -1508,6 +1602,7 @@ pub struct DurableReceiptJournal {
     max_receipts_per_tenant: usize,
     max_tenants: usize,
     state: Mutex<JournalState>,
+    _shared_witnesses: SharedDirWitnessHandle,
 }
 
 fn derive_max_receipt_tenants(
@@ -1569,6 +1664,7 @@ impl DurableReceiptJournal {
             &["floors", "floors.journal", "pending.journal", "commit.wal"],
         )?;
         let _ = reclaim_orphan_temp_files_verified(&root, &root_id)?;
+        let shared_witnesses = SharedDirWitnessHandle::acquire(&root_id, &root)?;
         let _ = recover_rotation_wal_locked(&root_id, &root, max_active_bytes, max_sealed_bytes)?;
         let mut state = JournalState::default();
         state.sync_from_root(&root_id, &root, max_active_bytes, max_sealed_bytes)?;
@@ -1580,6 +1676,7 @@ impl DurableReceiptJournal {
             max_receipts_per_tenant,
             max_tenants,
             state: Mutex::new(state),
+            _shared_witnesses: shared_witnesses,
         })
     }
 
@@ -1748,7 +1845,7 @@ impl DurableReceiptJournal {
             JournalFileKind::SealedIndex,
             &fmeta,
             digest.full_hash(),
-        ) {
+        )? {
             state.sealed_synced_len = fmeta.len();
             state.sealed_digest = digest;
             state.mark_sealed_durable(&fmeta);
@@ -1763,7 +1860,7 @@ impl DurableReceiptJournal {
         // Unverified sealed index (fresh process reopen or externally replaced file):
         // conservatively move exact validated raw bytes (preserving any redundant evidence lines
         // verbatim) onto a fresh durable inode instead of trusting a no-op fsync.
-        invalidate_shared_witness(&self.root_id, &self.root, JournalFileKind::SealedIndex);
+        invalidate_shared_witness(&self.root_id, &self.root, JournalFileKind::SealedIndex)?;
         let _ = atomic_write_raw_unchecked(
             &self.root,
             RECEIPTS_SEALED_INDEX_FILE,
@@ -1786,7 +1883,7 @@ impl DurableReceiptJournal {
             JournalFileKind::SealedIndex,
             &sealed_meta,
             state.sealed_digest.full_hash(),
-        );
+        )?;
         Ok(())
     }
 
@@ -1817,7 +1914,7 @@ impl DurableReceiptJournal {
             JournalFileKind::ActiveJournal,
             &fmeta,
             digest.full_hash(),
-        ) {
+        )? {
             state.active_synced_offset = fmeta.len();
             state.active_digest = digest;
             state.mark_active_durable(&fmeta);
@@ -1833,7 +1930,7 @@ impl DurableReceiptJournal {
         // writer's failed sync): conservatively move exact validated raw bytes (preserving any
         // redundant evidence lines verbatim) onto a fresh durable inode instead of trusting a
         // no-op fsync on an inode whose prior writeback error may already have been consumed.
-        invalidate_shared_witness(&self.root_id, &self.root, JournalFileKind::ActiveJournal);
+        invalidate_shared_witness(&self.root_id, &self.root, JournalFileKind::ActiveJournal)?;
         let _ = atomic_write_raw_unchecked(
             &self.root,
             RECEIPTS_JOURNAL_FILE,
@@ -1856,13 +1953,13 @@ impl DurableReceiptJournal {
             JournalFileKind::ActiveJournal,
             &meta,
             state.active_digest.full_hash(),
-        );
+        )?;
         Ok(())
     }
 
     #[cfg(test)]
     fn sync_stats(&self) -> (usize, usize, usize, usize) {
-        let guard = self.lock_state();
+        let guard = self.lock_state_for_test();
         (
             guard.sealed_reloads,
             guard.active_noop_syncs,
@@ -1873,7 +1970,7 @@ impl DurableReceiptJournal {
 
     #[cfg(test)]
     fn last_sync_bytes_read(&self) -> u64 {
-        self.lock_state().last_sync_bytes_read
+        self.lock_state_for_test().last_sync_bytes_read
     }
 
     fn update_state_after_rotation(
@@ -1942,7 +2039,7 @@ impl DurableReceiptJournal {
     /// [`LocalStoreError::Io`].
     pub fn rotate_journal(&mut self) -> Result<ReceiptJournalRotation, LocalStoreError> {
         let _lock = lock_existing_store_exclusive(&self.root, RECEIPT_STORE_KIND, &self.root_id)?;
-        let mut state = self.lock_state();
+        let mut state = self.lock_state()?;
         if let Some(applied) = recover_rotation_wal_locked(
             &self.root_id,
             &self.root,
@@ -1993,17 +2090,17 @@ impl DurableReceiptJournal {
         let sealed_prev_bytes = sealed_prev.as_deref().unwrap_or(&[]);
         let sealed_prev_len = sealed_prev_bytes.len() as u64;
         let sealed_prev_digest =
-            rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_PREV, sealed_prev_bytes);
+            sha256_domain(DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256, sealed_prev_bytes);
         let generation = next_generation_file_name(&self.root, RECEIPTS_JOURNAL_FILE)?;
         let wal = RotationWalEntry {
             generation,
             active_len: raw_active.len() as u64,
-            active_digest: rotation_wal_digest(ROTATION_WAL_DOMAIN_ACTIVE, &raw_active),
+            active_digest: sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256, &raw_active),
             sealed_prev_len,
             sealed_prev_digest,
             sealed_next_len: sealed_body.len() as u64,
-            sealed_next_digest: rotation_wal_digest(
-                ROTATION_WAL_DOMAIN_SEALED_NEXT,
+            sealed_next_digest: sha256_domain(
+                DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
                 sealed_body.as_bytes(),
             ),
             rotated_records,
@@ -2078,7 +2175,7 @@ impl DurableReceiptJournal {
         })?;
         probe.ingest_active_lines(prefix_text)?;
 
-        invalidate_shared_witness(&root_id, &root, JournalFileKind::ActiveJournal);
+        invalidate_shared_witness(&root_id, &root, JournalFileKind::ActiveJournal)?;
         let quarantined = quarantine_torn_tail_bytes_bounded(
             &root,
             RECEIPTS_JOURNAL_FILE,
@@ -2093,7 +2190,7 @@ impl DurableReceiptJournal {
             JournalFileKind::ActiveJournal,
             &active_meta,
             ChunkedPrefixDigest::from_bytes(prefix).full_hash(),
-        );
+        )?;
         Ok(Some(quarantined))
     }
 
@@ -2226,7 +2323,7 @@ impl DurableReceiptJournal {
             let active_text = std::str::from_utf8(&active_bytes)
                 .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
             let empty_entries: &[ReceiptRecord] = &[];
-            let empty_index: BTreeMap<(TenantId, String), usize> = BTreeMap::new();
+            let empty_index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
             let _ = parse_receipt_chunk_into(
                 active_text,
                 &(&archive_entries, &archive_index),
@@ -2256,7 +2353,7 @@ impl DurableReceiptJournal {
                 max_sealed_bytes,
             )?;
         }
-        invalidate_shared_witness(root_id, root, JournalFileKind::SealedIndex);
+        invalidate_shared_witness(root_id, root, JournalFileKind::SealedIndex)?;
         let _ = atomic_write_raw_unchecked(
             root,
             RECEIPTS_SEALED_INDEX_FILE,
@@ -2270,7 +2367,7 @@ impl DurableReceiptJournal {
             JournalFileKind::SealedIndex,
             &sealed_meta,
             ChunkedPrefixDigest::from_bytes(encoded.as_bytes()).full_hash(),
-        );
+        )?;
         Ok(())
     }
 
@@ -2450,7 +2547,7 @@ impl DurableReceiptJournal {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        let state = self.lock_state();
+        let state = self.lock_state_for_test();
         state.sealed_entries.len() + state.active_entries.len()
     }
 
@@ -2461,7 +2558,7 @@ impl DurableReceiptJournal {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        let state = self.lock_state();
+        let state = self.lock_state_for_test();
         state.sealed_entries.is_empty() && state.active_entries.is_empty()
     }
 
@@ -2469,10 +2566,20 @@ impl DurableReceiptJournal {
         self.root.join(RECEIPTS_JOURNAL_FILE)
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, JournalState> {
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, JournalState>, LocalStoreError> {
         self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|_| LocalStoreError::PoisonedState("receipt journal state mutex is poisoned"))
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::expect_used,
+        reason = "test helper expects unpoisoned journal state mutex"
+    )]
+    fn lock_state_for_test(&self) -> std::sync::MutexGuard<'_, JournalState> {
+        self.lock_state()
+            .expect("journal state mutex should not be poisoned in test")
     }
 }
 
@@ -2480,10 +2587,9 @@ impl DurableReceiptStore for DurableReceiptJournal {
     type Error = LocalStoreError;
 
     fn append_idempotent(&mut self, receipt: ReceiptRecord) -> Result<bool, Self::Error> {
-        validate_receipt_id(&receipt.receipt_id)?;
         let _lock = lock_existing_store_exclusive(&self.root, RECEIPT_STORE_KIND, &self.root_id)?;
         let path = self.journal_path();
-        let mut state = self.lock_state();
+        let mut state = self.lock_state()?;
         let _ = recover_rotation_wal_locked(
             &self.root_id,
             &self.root,
@@ -2533,7 +2639,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
 
         let was_verified = state.is_active_durable_at(&path)?;
         state.invalidate_active_durability();
-        invalidate_shared_witness(&self.root_id, &self.root, JournalFileKind::ActiveJournal);
+        invalidate_shared_witness(&self.root_id, &self.root, JournalFileKind::ActiveJournal)?;
         let existing_lmeta = preflight_append_target(&path, line_len, self.max_bytes)?;
         if existing_lmeta.is_none() || was_verified {
             append_line_and_sync_bounded(&path, &line, self.max_bytes)?;
@@ -2565,7 +2671,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
             JournalFileKind::ActiveJournal,
             &meta,
             state.active_digest.full_hash(),
-        );
+        )?;
         let idx = state.active_entries.len();
         *state
             .active_tenant_counts
@@ -2576,14 +2682,14 @@ impl DurableReceiptStore for DurableReceiptJournal {
         Ok(true)
     }
 
-    fn contains(&self, tenant_id: &TenantId, receipt_id: &str) -> Result<bool, Self::Error> {
-        let key = (tenant_id.clone(), String::from(receipt_id));
+    fn contains(&self, tenant_id: &TenantId, receipt_id: &ReceiptId) -> Result<bool, Self::Error> {
+        let key = (tenant_id.clone(), receipt_id.clone());
         let sealed_path = self.root.join(RECEIPTS_SEALED_INDEX_FILE);
         let active_path = self.journal_path();
         {
             let _shared =
                 lock_existing_store_shared(&self.root, RECEIPT_STORE_KIND, &self.root_id)?;
-            let mut state = self.lock_state();
+            let mut state = self.lock_state()?;
             if !has_pending_rotation_wal(&self.root)?
                 && state.can_serve_read_shared(&sealed_path, &active_path)?
             {
@@ -2601,7 +2707,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
         }
         // Durability is unverified or rotation WAL recovery is pending; upgrade to exclusive lock.
         let _lock = lock_existing_store_exclusive(&self.root, RECEIPT_STORE_KIND, &self.root_id)?;
-        let mut state = self.lock_state();
+        let mut state = self.lock_state()?;
         let _ = recover_rotation_wal_locked(
             &self.root_id,
             &self.root,
@@ -2631,7 +2737,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
         {
             let _shared =
                 lock_existing_store_shared(&self.root, RECEIPT_STORE_KIND, &self.root_id)?;
-            let mut state = self.lock_state();
+            let mut state = self.lock_state()?;
             if !has_pending_rotation_wal(&self.root)?
                 && state.can_serve_read_shared(&sealed_path, &active_path)?
             {
@@ -2654,7 +2760,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
         }
         // Durability is unverified or rotation WAL recovery is pending; upgrade to exclusive lock.
         let _lock = lock_existing_store_exclusive(&self.root, RECEIPT_STORE_KIND, &self.root_id)?;
-        let mut state = self.lock_state();
+        let mut state = self.lock_state()?;
         let _ = recover_rotation_wal_locked(
             &self.root_id,
             &self.root,
@@ -2718,13 +2824,21 @@ mod tests {
             .map_err(|_| LocalStoreError::InvalidInput("tenant"))
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "test fixture receipt_id is statically validated"
+    )]
+    fn rid(id: &str) -> ReceiptId {
+        ReceiptId::parse(id).expect("valid test receipt_id")
+    }
+
     fn sample_receipt_for(tenant_id: &TenantId, id: &str, epoch: u64, fill: u8) -> ReceiptRecord {
-        ReceiptRecord {
-            receipt_id: String::from(id),
-            tenant_id: tenant_id.clone(),
-            floor_epoch: epoch,
-            payload_digest: Sha512Digest::from_bytes([fill; 64]),
-        }
+        ReceiptRecord::new(
+            rid(id),
+            tenant_id.clone(),
+            epoch,
+            Sha512Digest::from_bytes([fill; 64]),
+        )
     }
 
     #[test]
@@ -2742,9 +2856,9 @@ mod tests {
         let a1 = sample_receipt_for(&tenant_a, "rcpt-shared", 1, 0x11);
         assert!(journal.append_idempotent(a1.clone())?);
         assert!(!journal.append_idempotent(a1.clone())?);
-        assert!(journal.contains(&tenant_a, "rcpt-shared")?);
+        assert!(journal.contains(&tenant_a, &rid("rcpt-shared"))?);
         // Tenant B cannot observe Tenant A's receipt (zero cross-tenant existence oracle).
-        assert!(!journal.contains(&tenant_b, "rcpt-shared")?);
+        assert!(!journal.contains(&tenant_b, &rid("rcpt-shared"))?);
         assert!(journal.list_receipts(&tenant_b)?.is_empty());
 
         // Tenant B can independently record the SAME `receipt_id` with a different payload digest
@@ -2752,7 +2866,7 @@ mod tests {
         let b1 = sample_receipt_for(&tenant_b, "rcpt-shared", 4, 0xBB);
         assert!(journal.append_idempotent(b1.clone())?);
         assert!(!journal.append_idempotent(b1.clone())?);
-        assert!(journal.contains(&tenant_b, "rcpt-shared")?);
+        assert!(journal.contains(&tenant_b, &rid("rcpt-shared"))?);
         assert_eq!(journal.list_receipts(&tenant_a)?, vec![a1.clone()]);
         assert_eq!(journal.list_receipts(&tenant_b)?, vec![b1.clone()]);
         assert_eq!(journal.len(), 2);
@@ -2765,16 +2879,12 @@ mod tests {
             Err(LocalStoreError::ConflictingReceipt)
         ));
 
-        // Exact 128-byte receipt_id succeeds; 129-byte and invalid ids are rejected.
+        // Exact 128-byte receipt_id succeeds; 129-byte and invalid ids are rejected at parse time.
         let max_id = "r".repeat(MAX_RECEIPT_ID_LEN);
         let r_max = sample_receipt_for(&tenant_a, &max_id, 2, 0x30);
         assert!(journal.append_idempotent(r_max.clone())?);
         for bad_id in ["", "a|b", "a b", &"x".repeat(MAX_RECEIPT_ID_LEN + 1)] {
-            let bad = sample_receipt_for(&tenant_a, bad_id, 1, 0x33);
-            assert!(matches!(
-                journal.append_idempotent(bad),
-                Err(LocalStoreError::InvalidInput(_))
-            ));
+            assert!(ReceiptId::parse(bad_id).is_err());
         }
 
         // Cross-handle incremental tail synchronization detects external appends, replays, and conflicts.
@@ -2785,8 +2895,8 @@ mod tests {
         );
         let r_ext = sample_receipt_for(&tenant_a, "rcpt-external", 3, 0x44);
         assert!(second_handle.append_idempotent(r_ext.clone())?);
-        assert!(journal.contains(&tenant_a, "rcpt-external")?);
-        assert!(!journal.contains(&tenant_b, "rcpt-external")?);
+        assert!(journal.contains(&tenant_a, &rid("rcpt-external"))?);
+        assert!(!journal.contains(&tenant_b, &rid("rcpt-external"))?);
         assert_eq!(
             journal.list_receipts(&tenant_a)?,
             vec![a1, r_max, r_ext.clone()]
@@ -2815,7 +2925,7 @@ mod tests {
             assert!(journal.append_idempotent(rec)?);
         }
         assert_eq!(journal.len(), 250);
-        assert!(journal.contains(&t, "rcpt-0249")?);
+        assert!(journal.contains(&t, &rid("rcpt-0249"))?);
         assert_eq!(journal.list_receipts(&t)?.len(), 250);
 
         // Incremental tail sync accepts an identical duplicate of an already-synced receipt and
@@ -2835,41 +2945,81 @@ mod tests {
         f_conflict.write_all(encode_receipt(&dup_conflict).as_bytes())?;
         drop(f_conflict);
         assert!(matches!(
-            journal.contains(&t, "rcpt-0000"),
+            journal.contains(&t, &rid("rcpt-0000")),
             Err(LocalStoreError::ConflictingReceipt)
         ));
         assert_eq!(journal.len(), 250);
 
-        // Replacing the journal file with a new inode (both smaller and larger than the prior
-        // offset) forces a full fail-closed reload rather than an incremental tail seek.
+        // Replacing the journal file with a new inode that drops previously observed active
+        // receipts MUST fail closed without mutating cached state (whether smaller or larger).
         let replacement = sample_receipt_for(&t, "rcpt-fresh", 99, 0x77);
         let tmp = dir.join(".tmp.replace");
         fs::write(&tmp, encode_receipt(&replacement))?;
         fs::rename(&tmp, dir.join(RECEIPTS_JOURNAL_FILE))?;
-        assert!(!journal.contains(&t, "rcpt-0000")?);
-        assert!(journal.contains(&t, "rcpt-fresh")?);
-        assert_eq!(journal.list_receipts(&t)?, vec![replacement]);
+        assert!(matches!(
+            journal.contains(&t, &rid("rcpt-0000")),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal dropped or modified previously committed receipts"
+            ))
+        ));
+        assert!(matches!(
+            journal.list_receipts(&t),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal dropped or modified previously committed receipts"
+            ))
+        ));
+        assert_eq!(journal.len(), 250);
 
-        let larger_a = sample_receipt_for(&t, "rcpt-larger-a", 100, 0x81);
-        let larger_b = sample_receipt_for(&t, "rcpt-larger-b", 101, 0x82);
-        let mut larger_payload = encode_receipt(&larger_a);
-        larger_payload.push_str(&encode_receipt(&larger_b));
-        let tmp_large = dir.join(".tmp.replace-large");
-        fs::write(&tmp_large, &larger_payload)?;
-        fs::rename(&tmp_large, dir.join(RECEIPTS_JOURNAL_FILE))?;
-        assert!(!journal.contains(&t, "rcpt-fresh")?);
-        assert_eq!(journal.list_receipts(&t)?, vec![larger_a.clone(), larger_b]);
+        // Replacing the journal file on a new inode with a superset preserving all 250 committed
+        // active receipts succeeds via full reload.
+        let mut superset_payload = String::new();
+        for idx in 0u64..250 {
+            let rec = sample_receipt_for(&t, &format!("rcpt-{idx:04}"), idx, (idx % 251) as u8);
+            superset_payload.push_str(&encode_receipt(&rec));
+        }
+        let extra_a = sample_receipt_for(&t, "rcpt-superset-a", 250, 0x81);
+        superset_payload.push_str(&encode_receipt(&extra_a));
+        let tmp_superset = dir.join(".tmp.replace-superset");
+        fs::write(&tmp_superset, &superset_payload)?;
+        fs::rename(&tmp_superset, dir.join(RECEIPTS_JOURNAL_FILE))?;
+        assert!(journal.contains(&t, &rid("rcpt-0000"))?);
+        assert!(journal.contains(&t, &rid("rcpt-superset-a"))?);
+        assert_eq!(journal.list_receipts(&t)?.len(), 251);
 
-        // In-place truncation on the same inode triggers a full reload instead of seeking past EOF.
-        fs::write(dir.join(RECEIPTS_JOURNAL_FILE), encode_receipt(&larger_a))?;
-        assert!(!journal.contains(&t, "rcpt-larger-b")?);
-        assert_eq!(journal.list_receipts(&t)?, vec![larger_a]);
+        // In-place truncation on the same inode that drops committed active entries fails closed.
+        fs::write(dir.join(RECEIPTS_JOURNAL_FILE), encode_receipt(&extra_a))?;
+        assert!(matches!(
+            journal.contains(&t, &rid("rcpt-0000")),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal dropped or modified previously committed receipts"
+            ))
+        ));
+        assert_eq!(journal.len(), 251);
 
-        // Removing the backing journal file clears cached in-memory state on the next sync.
+        // Removing the backing journal file while unsealed active receipts exist fails closed
+        // instead of silently clearing cached state.
         fs::remove_file(dir.join(RECEIPTS_JOURNAL_FILE))?;
-        assert!(!journal.contains(&t, "rcpt-larger-a")?);
-        assert!(journal.list_receipts(&t)?.is_empty());
-        assert!(journal.is_empty());
+        assert!(matches!(
+            journal.contains(&t, &rid("rcpt-0000")),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal dropped or modified previously committed receipts"
+            ))
+        ));
+        assert!(matches!(
+            journal.list_receipts(&t),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal dropped or modified previously committed receipts"
+            ))
+        ));
+        assert_eq!(journal.len(), 251);
+
+        // Restoring the superset payload allows rotation to seal all 251 receipts; once active is
+        // empty, removing `receipts.journal` leaves sealed state intact and active empty.
+        fs::write(dir.join(RECEIPTS_JOURNAL_FILE), &superset_payload)?;
+        let _ = journal.rotate_journal()?;
+        fs::remove_file(dir.join(RECEIPTS_JOURNAL_FILE))?;
+        assert!(journal.contains(&t, &rid("rcpt-0000"))?);
+        assert_eq!(journal.list_receipts(&t)?.len(), 251);
 
         // Capacity ceiling fails closed without partial write, and reopening at exact `max_bytes`
         // succeeds while exceeding `max_bytes` by 1 byte fails closed.
@@ -3234,7 +3384,7 @@ mod tests {
             &mixed_append,
         )?;
         assert!(matches!(
-            atomic_journal.contains(&t_atom, "rcpt-new"),
+            atomic_journal.contains(&t_atom, &rid("rcpt-new")),
             Err(LocalStoreError::CorruptedRecord(_))
         ));
         assert_eq!(atomic_journal.len(), 1);
@@ -3264,6 +3414,7 @@ mod tests {
             LocalStoreError::CorruptedRecord("corrupt"),
             LocalStoreError::ConflictingReceipt,
             LocalStoreError::LockContended,
+            LocalStoreError::PoisonedState("state"),
         ] {
             assert!(err.source().is_none());
             assert!(!format!("{err}").is_empty());
@@ -3421,7 +3572,7 @@ mod tests {
         // while file or directory syncs are still failing.
         fault_injection::fail_next_file_syncs(1);
         assert!(matches!(
-            journal.contains(&t, "rcpt-eio-2"),
+            journal.contains(&t, &rid("rcpt-eio-2")),
             Err(LocalStoreError::Io(_))
         ));
         fault_injection::fail_next_dir_syncs(1);
@@ -3434,16 +3585,16 @@ mod tests {
         let reopened_for_read = DurableReceiptJournal::open(&dir)?;
         fault_injection::fail_next_file_syncs(1);
         assert!(matches!(
-            reopened_for_read.contains(&t, "rcpt-eio-2"),
+            reopened_for_read.contains(&t, &rid("rcpt-eio-2")),
             Err(LocalStoreError::Io(_))
         ));
         fault_injection::reset_counts();
-        assert!(reopened_for_read.contains(&t, "rcpt-eio-2")?);
+        assert!(reopened_for_read.contains(&t, &rid("rcpt-eio-2"))?);
         assert!(fault_injection::file_sync_successes() >= 1);
         assert!(fault_injection::dir_sync_successes() >= 1);
         // Verified durable handle returns immediately on subsequent `contains` and `list_receipts`.
         fault_injection::reset_counts();
-        assert!(reopened_for_read.contains(&t, "rcpt-eio-2")?);
+        assert!(reopened_for_read.contains(&t, &rid("rcpt-eio-2"))?);
         assert_eq!(reopened_for_read.list_receipts(&t)?.len(), 2);
         assert_eq!(fault_injection::file_sync_successes(), 0);
         drop(reopened_for_read);
@@ -3502,28 +3653,50 @@ mod tests {
         assert!(!reopened.append_idempotent(r2.clone())?);
         assert!(fault_injection::file_sync_successes() >= 1);
 
-        // Same-inode, same-length in-place rewrite invalidates handle durability on reload so a
-        // subsequent duplicate hit on the rewritten receipt still establishes file + dir sync
-        // instead of trusting stale `(dev, ino, len)` cached durability.
+        // Same-inode, same-length in-place mutation of an already-committed receipt fails closed.
         let r2_in_place = sample_receipt_for(&t, "rcpt-eio-2", 2, 0xCC);
         let rcpt_path = dir.join(RECEIPTS_JOURNAL_FILE);
         let original_len = fs::metadata(&rcpt_path)?.len();
-        let rewritten_body = format!(
+        let mutated_body = format!(
             "{}{}{}",
             encode_receipt(&r1),
             encode_receipt(&r2_in_place),
             encode_receipt(&r3_ext),
         );
-        assert_eq!(rewritten_body.len() as u64, original_len);
+        assert_eq!(mutated_body.len() as u64, original_len);
         let mut rw_file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&rcpt_path)?;
         let _ = rw_file.seek(SeekFrom::Start(0))?;
-        rw_file.write_all(rewritten_body.as_bytes())?;
+        rw_file.write_all(mutated_body.as_bytes())?;
         drop(rw_file);
+        assert!(matches!(
+            reopened.append_idempotent(r2_in_place),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal dropped or modified previously committed receipts"
+            ))
+        ));
+
+        // Same-inode, same-length in-place line-order rewrite preserving every committed receipt
+        // invalidates handle durability on reload so a subsequent duplicate hit establishes
+        // file + dir sync instead of trusting stale `(dev, ino, len)` cached durability.
+        let reordered_body = format!(
+            "{}{}{}",
+            encode_receipt(&r2),
+            encode_receipt(&r1),
+            encode_receipt(&r3_ext),
+        );
+        assert_eq!(reordered_body.len() as u64, original_len);
+        let mut rw_reorder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&rcpt_path)?;
+        let _ = rw_reorder.seek(SeekFrom::Start(0))?;
+        rw_reorder.write_all(reordered_body.as_bytes())?;
+        drop(rw_reorder);
         fault_injection::reset_counts();
-        assert!(!reopened.append_idempotent(r2_in_place)?);
+        assert!(!reopened.append_idempotent(r2)?);
         assert!(fault_injection::file_sync_successes() >= 1);
         assert!(fault_injection::dir_sync_successes() >= 1);
 
@@ -3547,11 +3720,11 @@ mod tests {
         let reopened_sealed_read = DurableReceiptJournal::open(&dir)?;
         fault_injection::fail_next_dir_syncs(1);
         assert!(matches!(
-            reopened_sealed_read.contains(&t, "rcpt-eio-1"),
+            reopened_sealed_read.contains(&t, &rid("rcpt-eio-1")),
             Err(LocalStoreError::Io(_))
         ));
         fault_injection::reset_counts();
-        assert!(reopened_sealed_read.contains(&t, "rcpt-eio-1")?);
+        assert!(reopened_sealed_read.contains(&t, &rid("rcpt-eio-1"))?);
         assert!(fault_injection::file_sync_successes() >= 1);
         assert!(fault_injection::dir_sync_successes() >= 1);
         drop(reopened_sealed_read);
@@ -3635,7 +3808,7 @@ mod tests {
         // Old receipts remain deduplicated and conflict-checked after rotation, and unchanged
         // `receipts.sealed.index` does not trigger redundant reloads.
         let (sealed_reloads_before, _, _, _) = journal.sync_stats();
-        assert!(journal.contains(&t, "rcpt-rot-1")?);
+        assert!(journal.contains(&t, &rid("rcpt-rot-1"))?);
         assert!(!journal.append_idempotent(r1.clone())?);
         let (sealed_reloads_after, _, _, _) = journal.sync_stats();
         assert_eq!(sealed_reloads_before, sealed_reloads_after);
@@ -3646,7 +3819,7 @@ mod tests {
         fs::write(&sealed_swap, &sealed_bytes)?;
         fs::rename(&sealed_swap, dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
         let (sealed_reloads_before_swap, _, _, _) = journal.sync_stats();
-        assert!(journal.contains(&t, "rcpt-rot-1")?);
+        assert!(journal.contains(&t, &rid("rcpt-rot-1"))?);
         let (sealed_reloads_after_swap, _, _, _) = journal.sync_stats();
         assert_eq!(sealed_reloads_after_swap, sealed_reloads_before_swap + 1);
 
@@ -3693,7 +3866,7 @@ mod tests {
         let conflict_with_sealed = sample_receipt_for(&t, "rcpt-rot-1", 1, 0xDD);
         fs::remove_file(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
         assert!(matches!(
-            reopened.contains(&t, "rcpt-rot-1"),
+            reopened.contains(&t, &rid("rcpt-rot-1")),
             Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index is missing despite rotated receipt history"
             ))
@@ -3726,7 +3899,7 @@ mod tests {
         // closed.
         fs::write(dir.join(RECEIPTS_SEALED_INDEX_FILE), b"")?;
         assert!(matches!(
-            reopened.contains(&t, "rcpt-rot-1"),
+            reopened.contains(&t, &rid("rcpt-rot-1")),
             Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index is empty despite rotated receipt history"
             ))
@@ -3742,21 +3915,21 @@ mod tests {
         let gen_backup = fs::read(dir.join("receipts.journal.gen.00000001"))?;
         fs::remove_file(dir.join("receipts.journal.gen.00000001"))?;
         assert!(matches!(
-            reopened.contains(&t, "rcpt-rot-1"),
+            reopened.contains(&t, &rid("rcpt-rot-1")),
             Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index is empty despite rotated receipt history"
             ))
         ));
         fs::remove_file(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
         assert!(matches!(
-            reopened.contains(&t, "rcpt-rot-1"),
+            reopened.contains(&t, &rid("rcpt-rot-1")),
             Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index is missing despite rotated receipt history"
             ))
         ));
         fs::write(dir.join("receipts.journal.gen.00000001"), &gen_backup)?;
         fs::write(dir.join(RECEIPTS_SEALED_INDEX_FILE), &sealed_backup)?;
-        assert!(reopened.contains(&t, "rcpt-rot-1")?);
+        assert!(reopened.contains(&t, &rid("rcpt-rot-1"))?);
 
         // Conversely, an empty `receipts.sealed.index` on a fresh unrotated store (no `.gen.*`
         // archives and no previously loaded sealed entries) opens cleanly.
@@ -3925,7 +4098,7 @@ mod tests {
         assert_eq!(full_after_append, full_before_append);
 
         // 1. Same-length in-place rewrite on the exact same inode (mutating record 1 digest)
-        //    must trigger a full fail-closed reload (never noop).
+        //    must trigger a full reload (never noop) and fail closed without altering cached state.
         let r1_rewritten = sample_receipt_for(&t, "rcpt-01", 1, 0xAA);
         let line1_rewritten = encode_receipt(&r1_rewritten);
         assert_eq!(line1_rewritten.len(), encode_receipt(&r1).len());
@@ -3939,16 +4112,18 @@ mod tests {
         drop(f);
 
         let (_, _, _, full_before_same_rewrite) = journal.sync_stats();
-        assert_eq!(
-            journal.list_receipts(&t)?,
-            vec![r1_rewritten.clone(), r2.clone()]
-        );
+        assert!(matches!(
+            journal.list_receipts(&t),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal dropped or modified previously committed receipts"
+            ))
+        ));
         let (_, _, _, full_after_same_rewrite) = journal.sync_stats();
         assert_eq!(full_after_same_rewrite, full_before_same_rewrite + 1);
 
         // 2. Larger-length in-place rewrite on the same inode: mutate record 1's earlier prefix
         //    AND append a new valid record `r3` at the end. Prefix-hash verification detects the
-        //    earlier prefix rewrite and performs a full reload instead of reading only the tail.
+        //    earlier prefix rewrite, falls back to a full reload, and fails closed.
         let r1_rewritten_2 = sample_receipt_for(&t, "rcpt-01", 1, 0xBB);
         let r3 = sample_receipt_for(&t, "rcpt-03", 3, 0x33);
         let mut f2 = fs::OpenOptions::new()
@@ -3963,23 +4138,25 @@ mod tests {
         drop(f2);
 
         let (_, _, inc_before_lg_rewrite, full_before_lg_rewrite) = journal.sync_stats();
-        assert_eq!(
-            journal.list_receipts(&t)?,
-            vec![r1_rewritten_2.clone(), r2.clone(), r3.clone()]
-        );
+        assert!(matches!(
+            journal.list_receipts(&t),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal dropped or modified previously committed receipts"
+            ))
+        ));
         let (_, _, inc_after_lg_rewrite, full_after_lg_rewrite) = journal.sync_stats();
         assert_eq!(inc_after_lg_rewrite, inc_before_lg_rewrite);
         assert_eq!(full_after_lg_rewrite, full_before_lg_rewrite + 1);
 
-        // 3. Atomic replacement with a larger file on a new inode forces full reload (not
-        //    incremental tail sync) even when prefix matches.
+        // 3. Atomic replacement with a larger superset file on a new inode preserving `r1` and `r2`
+        //    forces full reload (not incremental tail sync) and succeeds.
         let r4 = sample_receipt_for(&t, "rcpt-04", 4, 0x44);
         let swap_lg = dir.join(".swap-larger");
         fs::write(
             &swap_lg,
             format!(
                 "{}{}{}{}",
-                encode_receipt(&r1_rewritten_2),
+                encode_receipt(&r1),
                 encode_receipt(&r2),
                 encode_receipt(&r3),
                 encode_receipt(&r4)
@@ -3987,7 +4164,7 @@ mod tests {
         )?;
         fs::rename(&swap_lg, &journal_path)?;
         let (_, _, inc_before_swap, full_before_swap) = journal.sync_stats();
-        assert_eq!(journal.list_receipts(&t)?, vec![r1_rewritten_2, r2, r3, r4]);
+        assert_eq!(journal.list_receipts(&t)?, vec![r1, r2, r3, r4]);
         let (_, _, inc_after_swap, full_after_swap) = journal.sync_stats();
         assert_eq!(inc_after_swap, inc_before_swap);
         assert_eq!(full_after_swap, full_before_swap + 1);
@@ -4001,14 +4178,14 @@ mod tests {
         assert_ne!(encode_receipt(&r_odd_1).len() % 8, 0);
         assert!(own_journal.append_idempotent(r_odd_1)?);
         let (_, noop_before_own1, _, full_before_own1) = own_journal.sync_stats();
-        assert!(own_journal.contains(&t, "rcpt-a")?);
+        assert!(own_journal.contains(&t, &rid("rcpt-a"))?);
         let (_, noop_after_own1, _, full_after_own1) = own_journal.sync_stats();
         assert_eq!(noop_after_own1, noop_before_own1 + 1);
         assert_eq!(full_after_own1, full_before_own1);
 
         assert!(own_journal.append_idempotent(r_odd_2)?);
         let (_, noop_before_own2, _, full_before_own2) = own_journal.sync_stats();
-        assert!(own_journal.contains(&t, "rcpt-bc")?);
+        assert!(own_journal.contains(&t, &rid("rcpt-bc"))?);
         let (_, noop_after_own2, _, full_after_own2) = own_journal.sync_stats();
         assert_eq!(noop_after_own2, noop_before_own2 + 1);
         assert_eq!(full_after_own2, full_before_own2);
@@ -4312,7 +4489,7 @@ mod tests {
         // `list_receipts` to succeed.
         clear_shared_witnesses_for_dir(&dir)?;
         let exact = DurableReceiptJournal::open_with_limits(&dir, line_len * 2, line_len * 2, 2)?;
-        assert!(exact.contains(&t, &id1)?);
+        assert!(exact.contains(&t, &rid(&id1))?);
         assert_eq!(exact.list_receipts(&t)?, vec![r1.clone(), r2.clone()]);
         assert_eq!(exact.list_receipts(&t2)?, vec![r3.clone()]);
 
@@ -4418,7 +4595,7 @@ mod tests {
 
         let reopened = DurableReceiptJournal::open(&nested_root)?;
         let t = tenant("d3")?;
-        assert!(reopened.contains(&t, "rcpt-retry-dir")?);
+        assert!(reopened.contains(&t, &rid("rcpt-retry-dir"))?);
 
         // Same-process `ensure_dir_durable` deterministically syncs canonical ancestors bottom-up.
         {
@@ -4504,11 +4681,11 @@ mod tests {
         //    with zero extra syncs.
         let mut h_contains = DurableReceiptJournal::open(&dir)?;
         fault_injection::reset_counts();
-        assert!(h_contains.contains(&t, "rcpt-dup-1")?);
+        assert!(h_contains.contains(&t, &rid("rcpt-dup-1"))?);
         assert!(fault_injection::file_sync_successes() >= 1);
         assert!(fault_injection::dir_sync_successes() >= 1);
         fault_injection::reset_counts();
-        assert!(h_contains.contains(&t, "rcpt-sealed-dup-1")?);
+        assert!(h_contains.contains(&t, &rid("rcpt-sealed-dup-1"))?);
         assert!(fault_injection::file_sync_successes() >= 1);
         assert!(fault_injection::dir_sync_successes() >= 1);
         assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
@@ -4525,8 +4702,8 @@ mod tests {
             (aid, sid)
         };
         fault_injection::reset_counts();
-        assert!(h_contains.contains(&t, "rcpt-dup-1")?);
-        assert!(h_contains.contains(&t, "rcpt-sealed-dup-1")?);
+        assert!(h_contains.contains(&t, &rid("rcpt-dup-1"))?);
+        assert!(h_contains.contains(&t, &rid("rcpt-sealed-dup-1"))?);
         assert_eq!(
             h_contains.list_receipts(&t)?,
             vec![
@@ -4550,14 +4727,12 @@ mod tests {
             assert_eq!((am.dev(), am.ino()), active_id_verified);
             assert_eq!((sm.dev(), sm.ino()), sealed_id_verified);
         }
-        drop(h_contains);
-
-        // 1b. Same-process peer handle reuses the verified durability witness with zero syncs and
-        //     zero inode churn.
+        // 1b. Concurrent same-process peer handle reuses the verified durability witness with zero
+        //     syncs and zero inode churn while `h_contains` stays open.
         let h_peer = DurableReceiptJournal::open(&dir)?;
         fault_injection::reset_counts();
-        assert!(h_peer.contains(&t, "rcpt-dup-1")?);
-        assert!(h_peer.contains(&t, "rcpt-sealed-dup-1")?);
+        assert!(h_peer.contains(&t, &rid("rcpt-dup-1"))?);
+        assert!(h_peer.contains(&t, &rid("rcpt-sealed-dup-1"))?);
         assert_eq!(fault_injection::file_sync_successes(), 0);
         assert_eq!(fault_injection::dir_sync_successes(), 0);
         #[cfg(unix)]
@@ -4568,6 +4743,7 @@ mod tests {
             assert_eq!((am.dev(), am.ino()), active_id_verified);
             assert_eq!((sm.dev(), sm.ino()), sealed_id_verified);
         }
+        drop(h_contains);
         drop(h_peer);
 
         // 2. Fresh handle `list_receipts` and duplicate `append_idempotent` after a simulated
@@ -4608,10 +4784,10 @@ mod tests {
         let h_eio = DurableReceiptJournal::open(&dir)?;
         fault_injection::fail_next_file_syncs(1);
         assert!(matches!(
-            h_eio.contains(&t, "rcpt-dup-1"),
+            h_eio.contains(&t, &rid("rcpt-dup-1")),
             Err(LocalStoreError::Io(_))
         ));
-        assert!(h_eio.contains(&t, "rcpt-dup-1")?);
+        assert!(h_eio.contains(&t, &rid("rcpt-dup-1"))?);
         assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
         #[cfg(unix)]
         {
@@ -4622,10 +4798,10 @@ mod tests {
 
         fault_injection::fail_next_file_syncs(1);
         assert!(matches!(
-            h_eio.contains(&t, "rcpt-sealed-dup-1"),
+            h_eio.contains(&t, &rid("rcpt-sealed-dup-1")),
             Err(LocalStoreError::Io(_))
         ));
-        assert!(h_eio.contains(&t, "rcpt-sealed-dup-1")?);
+        assert!(h_eio.contains(&t, &rid("rcpt-sealed-dup-1"))?);
         assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
         #[cfg(unix)]
         {
@@ -4724,7 +4900,7 @@ mod tests {
         let active_path = dir.join(RECEIPTS_JOURNAL_FILE);
         let seed_raw = format!("{}{}", encode_receipt(&r0), encode_receipt(&r0));
         fs::write(&active_path, seed_raw.as_bytes())?;
-        assert!(journal.contains(&t, "rcpt-seed")?);
+        assert!(journal.contains(&t, &rid("rcpt-seed"))?);
 
         #[cfg(unix)]
         let inode_before_a = {
@@ -4797,8 +4973,8 @@ mod tests {
             let m = fs::symlink_metadata(&active_path)?;
             assert_ne!((m.dev(), m.ino()), inode_after_b);
         }
-        assert!(journal.contains(&t, "rcpt-d")?);
-        assert!(!journal.contains(&t, "rcpt-e")?);
+        assert!(journal.contains(&t, &rid("rcpt-d"))?);
+        assert!(!journal.contains(&t, &rid("rcpt-e"))?);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -4822,7 +4998,7 @@ mod tests {
         let mut h1 = DurableReceiptJournal::open(&dir)?;
         let seed_raw = format!("{}{}", encode_receipt(&r0), encode_receipt(&r0));
         fs::write(&active_path, seed_raw.as_bytes())?;
-        assert!(h1.contains(&t, "rcpt-seed")?);
+        assert!(h1.contains(&t, &rid("rcpt-seed"))?);
 
         #[cfg(unix)]
         let inode_of = |path: &Path| -> Result<(u64, u64), LocalStoreError> {
@@ -4844,7 +5020,7 @@ mod tests {
         drop(h1);
 
         let mut h_reopen = DurableReceiptJournal::open(&dir)?;
-        assert!(h_reopen.contains(&t, "rcpt-1")?);
+        assert!(h_reopen.contains(&t, &rid("rcpt-1"))?);
         assert_eq!(fs::read(&active_path)?, expected1.as_bytes());
         #[cfg(unix)]
         let ino2 = {
@@ -4908,7 +5084,7 @@ mod tests {
         let h_sealed_fail = DurableReceiptJournal::open(&dir)?;
         fault_injection::fail_next_file_syncs(1);
         assert!(matches!(
-            h_sealed_fail.contains(&t, "rcpt-seed"),
+            h_sealed_fail.contains(&t, &rid("rcpt-seed")),
             Err(LocalStoreError::Io(_))
         ));
         drop(h_sealed_fail);
@@ -4919,9 +5095,9 @@ mod tests {
 
         // 4. Verify durability state transitions when files are invalidated or removed externally
         //    (NotFound -> Ok(false), never Err(Io(NotFound))):
-        assert!(h_sealed_reopen.contains(&t, "rcpt-5")?);
+        assert!(h_sealed_reopen.contains(&t, &rid("rcpt-5"))?);
         {
-            let mut st = h_sealed_reopen.lock_state();
+            let mut st = h_sealed_reopen.lock_state_for_test();
             assert!(st.is_sealed_durable_at(&sealed_path)?);
             assert!(st.is_active_durable_at(&active_path)?);
             assert!(!st.is_sealed_durable_at(&dir.join("missing.sealed.index"))?);
@@ -5261,7 +5437,7 @@ mod tests {
         let tenant_c = tenant("c3")?;
 
         let assert_counts_match_scan = |journal: &DurableReceiptJournal| {
-            let state = journal.lock_state();
+            let state = journal.lock_state_for_test();
             let mut expected_sealed: BTreeMap<TenantId, usize> = BTreeMap::new();
             for entry in &state.sealed_entries {
                 *expected_sealed.entry(entry.tenant_id.clone()).or_insert(0) += 1;
@@ -5312,7 +5488,7 @@ mod tests {
 
         // 2. Peer observes initial active entry (full reload), then an in-place active append on
         //    the same inode (incremental tail sync through `ingest_active_lines`).
-        assert!(peer.contains(&tenant_a, "cnt-a1")?);
+        assert!(peer.contains(&tenant_a, &rid("cnt-a1"))?);
         assert_counts_match_scan(&peer);
         let mut raw_append = fs::OpenOptions::new()
             .append(true)
@@ -5320,9 +5496,9 @@ mod tests {
         raw_append.write_all(encode_receipt(&a2).as_bytes())?;
         raw_append.sync_data()?;
         drop(raw_append);
-        assert!(peer.contains(&tenant_a, "cnt-a2")?);
+        assert!(peer.contains(&tenant_a, &rid("cnt-a2"))?);
         #[cfg(unix)]
-        assert_eq!(peer.lock_state().active_incremental_syncs, 1);
+        assert_eq!(peer.lock_state_for_test().active_incremental_syncs, 1);
         assert_counts_match_scan(&peer);
 
         // 3. Rotate moves 2 tenant_a entries to sealed and clears active counts.
@@ -5350,15 +5526,28 @@ mod tests {
             Err(LocalStoreError::CapacityExceeded(_))
         ));
 
-        // 6. Removing active `receipts.journal` clears active counts while preserving sealed counts,
-        //    and subsequently removing `receipts.sealed.index` fails closed against rotated history.
+        // 6. Removing active `receipts.journal` while unsealed active entries exist fails closed,
+        //    whereas once rotated to sealed (empty active journal) removing `receipts.journal`
+        //    clears active counts while preserving sealed counts; subsequently removing
+        //    `receipts.sealed.index` fails closed against rotated history.
+        let saved_active = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
         fs::remove_file(dir.join(RECEIPTS_JOURNAL_FILE))?;
-        assert_eq!(peer.list_receipts(&tenant_a)?.len(), 2);
-        assert!(peer.list_receipts(&tenant_b)?.is_empty());
+        assert!(matches!(
+            peer.list_receipts(&tenant_a),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal dropped or modified previously committed receipts"
+            ))
+        ));
+        assert_counts_match_scan(&peer);
+        fs::write(dir.join(RECEIPTS_JOURNAL_FILE), &saved_active)?;
+        let _ = writer.rotate_journal()?;
+        fs::remove_file(dir.join(RECEIPTS_JOURNAL_FILE))?;
+        assert_eq!(peer.list_receipts(&tenant_a)?.len(), 3);
+        assert_eq!(peer.list_receipts(&tenant_b)?.len(), 1);
         assert_counts_match_scan(&peer);
         fs::remove_file(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
         assert!(matches!(
-            peer.contains(&tenant_a, "cnt-a1"),
+            peer.contains(&tenant_a, &rid("cnt-a1")),
             Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index is missing despite rotated receipt history"
             ))
@@ -5782,7 +5971,7 @@ mod tests {
         let mut h1 = PrefixHash::default();
         h1.update(&raw_after_r1);
         {
-            let mut state = journal.lock_state();
+            let mut state = journal.lock_state_for_test();
             let before_noops = state.active_noop_syncs;
             assert!(state.try_retain_durable_active_noop(raw_after_r1.len() as u64, h1));
             assert_eq!(state.active_noop_syncs, before_noops + 1);
@@ -5807,14 +5996,14 @@ mod tests {
         let mut h2 = PrefixHash::default();
         h2.update(&raw_after_failed_r2);
         {
-            let state = journal.lock_state();
+            let state = journal.lock_state_for_test();
             assert!(!state.matches_durable_active_content(raw_after_failed_r2.len() as u64, h2));
         }
 
         // Subsequent verified read re-establishes active content fingerprint.
-        assert!(journal.contains(&t, "rcpt-fp-2")?);
+        assert!(journal.contains(&t, &rid("rcpt-fp-2"))?);
         {
-            let state = journal.lock_state();
+            let state = journal.lock_state_for_test();
             assert!(state.matches_durable_active_content(raw_after_failed_r2.len() as u64, h2));
         }
 
@@ -5826,7 +6015,7 @@ mod tests {
         );
         let raw_sealed = fs::read(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
         {
-            let state = journal.lock_state();
+            let state = journal.lock_state_for_test();
             assert!(state.matches_durable_sealed_content(&raw_sealed));
             assert!(!state.matches_durable_sealed_content(b"tampered"));
             assert!(state.matches_durable_active_content(0, PrefixHash::default()));
@@ -5838,7 +6027,7 @@ mod tests {
         let mut h3 = PrefixHash::default();
         h3.update(&raw_after_r3);
         {
-            let state = journal.lock_state();
+            let state = journal.lock_state_for_test();
             assert!(state.matches_durable_active_content(raw_after_r3.len() as u64, h3));
         }
 
@@ -5846,13 +6035,13 @@ mod tests {
         clear_shared_witnesses_for_dir(&dir)?;
         let reopened = DurableReceiptJournal::open(&dir)?;
         {
-            let state = reopened.lock_state();
+            let state = reopened.lock_state_for_test();
             assert!(!state.matches_durable_sealed_content(&raw_sealed));
             assert!(!state.matches_durable_active_content(raw_after_r3.len() as u64, h3));
         }
-        assert!(reopened.contains(&t, "rcpt-fp-1")?);
+        assert!(reopened.contains(&t, &rid("rcpt-fp-1"))?);
         {
-            let state = reopened.lock_state();
+            let state = reopened.lock_state_for_test();
             assert!(state.matches_durable_sealed_content(&raw_sealed));
         }
 
@@ -5894,7 +6083,7 @@ mod tests {
 
         // Concurrent reader lock (`SharedDirLock`) does NOT block verified `contains`/`list_receipts`.
         let shared = SharedDirLock::acquire(&dir)?;
-        assert!(journal.contains(&t, "rcpt-bulk-0150")?);
+        assert!(journal.contains(&t, &rid("rcpt-bulk-0150"))?);
         #[cfg(unix)]
         assert!(
             journal.last_sync_bytes_read() <= crate::staging::VERIFICATION_CHUNK_BYTES,
@@ -5912,7 +6101,7 @@ mod tests {
             journal.last_sync_bytes_read()
         );
         // Absent lookup also succeeds under `SharedDirLock` with bounded I/O.
-        assert!(!journal.contains(&t, "rcpt-absent")?);
+        assert!(!journal.contains(&t, &rid("rcpt-absent"))?);
         #[cfg(unix)]
         assert!(journal.last_sync_bytes_read() <= crate::staging::VERIFICATION_CHUNK_BYTES);
         drop(shared);
@@ -5928,7 +6117,7 @@ mod tests {
         let mut detected = false;
         for _ in 0..=chunks {
             if matches!(
-                journal.contains(&t, "rcpt-bulk-0001"),
+                journal.contains(&t, &rid("rcpt-bulk-0001")),
                 Err(LocalStoreError::CorruptedRecord(_))
             ) {
                 detected = true;
@@ -5950,12 +6139,12 @@ mod tests {
         let dir = temp_dir("receipt-reserved-tenants");
         let max_id = "r".repeat(MAX_RECEIPT_ID_LEN);
         let probe_tenant = tenant("01")?;
-        let worst_receipt = ReceiptRecord {
-            receipt_id: max_id.clone(),
-            tenant_id: probe_tenant,
-            floor_epoch: u64::MAX,
-            payload_digest: Sha512Digest::from_bytes([0xab; 64]),
-        };
+        let worst_receipt = ReceiptRecord::new(
+            rid(&max_id),
+            probe_tenant,
+            u64::MAX,
+            Sha512Digest::from_bytes([0xab; 64]),
+        );
         assert_eq!(
             encode_receipt(&worst_receipt).len() as u64,
             MAX_RECEIPT_RECORD_BYTES
@@ -6009,12 +6198,12 @@ mod tests {
         for (t_idx, t) in tenants[..3].iter().enumerate() {
             for r_idx in 0..3u64 {
                 let id = format!("{}-{t_idx}-{r_idx}", "x".repeat(MAX_RECEIPT_ID_LEN - 4));
-                let rec = ReceiptRecord {
-                    receipt_id: id,
-                    tenant_id: t.clone(),
-                    floor_epoch: u64::MAX - r_idx,
-                    payload_digest: Sha512Digest::from_bytes([(t_idx as u8) + 1; 64]),
-                };
+                let rec = ReceiptRecord::new(
+                    rid(&id),
+                    t.clone(),
+                    u64::MAX - r_idx,
+                    Sha512Digest::from_bytes([(t_idx as u8) + 1; 64]),
+                );
                 assert!(journal.append_idempotent(rec)?);
             }
         }
@@ -6024,12 +6213,12 @@ mod tests {
         // AND can rotate them cleanly into sealed without sibling-induced exhaustion.
         for r_idx in 0..3u64 {
             let id = format!("{}-3-{r_idx}", "y".repeat(MAX_RECEIPT_ID_LEN - 4));
-            let rec = ReceiptRecord {
-                receipt_id: id,
-                tenant_id: tenants[3].clone(),
-                floor_epoch: u64::MAX - r_idx,
-                payload_digest: Sha512Digest::from_bytes([0x44; 64]),
-            };
+            let rec = ReceiptRecord::new(
+                rid(&id),
+                tenants[3].clone(),
+                u64::MAX - r_idx,
+                Sha512Digest::from_bytes([0x44; 64]),
+            );
             assert!(journal.append_idempotent(rec)?);
         }
         let rot = journal.rotate_journal()?;
@@ -6181,7 +6370,7 @@ mod tests {
         // `SharedDirLock`.
         {
             let _held_shared = SharedDirLock::acquire(&dir)?;
-            assert!(journal.contains(&t1, "r1")?);
+            assert!(journal.contains(&t1, &rid("r1"))?);
             assert_eq!(journal.list_receipts(&t1)?.len(), 2);
         }
 
@@ -6194,7 +6383,7 @@ mod tests {
         {
             let _held_shared = SharedDirLock::acquire(&dir)?;
             assert!(matches!(
-                reopened_active.contains(&t1, "r1"),
+                reopened_active.contains(&t1, &rid("r1")),
                 Err(LocalStoreError::LockContended)
             ));
             assert!(matches!(
@@ -6208,7 +6397,7 @@ mod tests {
         let _ = journal.rotate_journal()?;
         {
             let _held_shared = SharedDirLock::acquire(&dir)?;
-            assert!(journal.contains(&t1, "r1")?);
+            assert!(journal.contains(&t1, &rid("r1"))?);
             assert_eq!(journal.list_receipts(&t1)?.len(), 2);
         }
         clear_shared_witnesses_for_dir(&dir)?;
@@ -6217,7 +6406,7 @@ mod tests {
         {
             let _held_shared = SharedDirLock::acquire(&dir)?;
             assert!(matches!(
-                reopened_sealed.contains(&t1, "r1"),
+                reopened_sealed.contains(&t1, &rid("r1")),
                 Err(LocalStoreError::LockContended)
             ));
             assert!(matches!(
@@ -6242,7 +6431,7 @@ mod tests {
             let suffix = format!("{i:02x}");
             let tid = tenant(&suffix)?;
             assert!(journal.append_idempotent(sample_receipt_for(&tid, "rcpt-1", 1, i))?);
-            assert!(journal.contains(&tid, "rcpt-1")?);
+            assert!(journal.contains(&tid, &rid("rcpt-1"))?);
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -6259,12 +6448,12 @@ mod tests {
         let r2 = sample_receipt_for(&t, "rcpt-2", 2, 0x22);
         let mut journal = DurableReceiptJournal::open(&dir)?;
         assert!(journal.append_idempotent(r1.clone())?);
-        assert!(journal.contains(&t, "rcpt-1")?);
+        assert!(journal.contains(&t, &rid("rcpt-1"))?);
 
         // Tamper `.munio-store-kind` in-place -> StoreKindMismatch on reads, writes, and rotation.
         fs::write(dir.join(".munio-store-kind"), "munio-floor-store-v1\n")?;
         assert!(matches!(
-            journal.contains(&t, "rcpt-1"),
+            journal.contains(&t, &rid("rcpt-1")),
             Err(LocalStoreError::StoreKindMismatch {
                 expected: "munio-receipt-journal-v1",
                 ..
@@ -6295,7 +6484,7 @@ mod tests {
         // Delete root entirely -> StoreNotFound without recreating `dir`.
         fs::remove_dir_all(&dir)?;
         assert!(matches!(
-            journal.contains(&t, "rcpt-1"),
+            journal.contains(&t, &rid("rcpt-1")),
             Err(LocalStoreError::StoreNotFound)
         ));
         assert!(matches!(
@@ -6315,7 +6504,7 @@ mod tests {
         // Replace root with empty dir -> StoreNotFound without dropping `.munio.lock`.
         fs::create_dir_all(&dir)?;
         assert!(matches!(
-            journal.contains(&t, "rcpt-1"),
+            journal.contains(&t, &rid("rcpt-1")),
             Err(LocalStoreError::StoreNotFound)
         ));
         assert!(matches!(
@@ -6330,7 +6519,7 @@ mod tests {
         {
             let _fresh = DurableReceiptJournal::open(&dir)?;
             assert!(matches!(
-                journal.contains(&t, "rcpt-1"),
+                journal.contains(&t, &rid("rcpt-1")),
                 Err(LocalStoreError::StoreNotFound)
             ));
             assert!(matches!(
@@ -6424,7 +6613,7 @@ mod tests {
         assert!(sealed_len > 4096);
 
         // Unchanged reads under verified durability scrub at most one `<= 4 KiB` chunk per call.
-        assert!(journal.contains(&t, "rcpt-seal-00")?);
+        assert!(journal.contains(&t, &rid("rcpt-seal-00"))?);
         #[cfg(unix)]
         {
             let bytes_read = journal.last_sync_bytes_read();
@@ -6449,7 +6638,7 @@ mod tests {
         #[cfg(unix)]
         {
             let meta = fs::symlink_metadata(&sealed_path)?;
-            let mut st = journal.lock_state();
+            let mut st = journal.lock_state_for_test();
             st.sealed_synced_stamp = Some(FileStamp::from_meta(&meta));
             st.mark_sealed_durable(&meta);
         }
@@ -6457,7 +6646,7 @@ mod tests {
         let max_rounds = usize::try_from(sealed_len.div_ceil(4096)).unwrap_or(8);
         let mut saw_corruption = false;
         for _ in 0..max_rounds {
-            match journal.contains(&t, "rcpt-seal-00") {
+            match journal.contains(&t, &rid("rcpt-seal-00")) {
                 Err(LocalStoreError::CorruptedRecord(_)) => {
                     saw_corruption = true;
                     break;
@@ -6476,7 +6665,7 @@ mod tests {
         fs::remove_file(&sealed_path)?;
         fs::remove_file(dir.join("receipts.journal.gen.00000001"))?;
         assert!(matches!(
-            journal.contains(&t, "rcpt-seal-00"),
+            journal.contains(&t, &rid("rcpt-seal-00")),
             Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index is missing despite rotated receipt history"
             ))
@@ -6566,7 +6755,7 @@ mod tests {
                             0 => {
                                 // Recover via reopen.
                                 let reopened = DurableReceiptJournal::open(&dir)?;
-                                assert!(reopened.contains(&t, check_id)?);
+                                assert!(reopened.contains(&t, &rid(check_id))?);
                                 if wal_was_persisted {
                                     assert!(!dir.join(ROTATION_WAL_FILE).exists());
                                     assert!(dir.join(expected_gen).exists());
@@ -6588,7 +6777,7 @@ mod tests {
                                     assert!(dir.join(RECEIPTS_SEALED_INDEX_FILE).exists());
                                 }
                                 let reopened = DurableReceiptJournal::open(&dir)?;
-                                assert!(reopened.contains(&t, check_id)?);
+                                assert!(reopened.contains(&t, &rid(check_id))?);
                             }
                             2 => {
                                 // Recover via rotate_journal retry.
@@ -6613,7 +6802,7 @@ mod tests {
                             }
                             3 => {
                                 // Recover via read (`contains` upgrades from shared lock).
-                                assert!(journal.contains(&t, check_id)?);
+                                assert!(journal.contains(&t, &rid(check_id))?);
                                 if wal_was_persisted {
                                     assert!(!dir.join(ROTATION_WAL_FILE).exists());
                                     assert!(dir.join(RECEIPTS_SEALED_INDEX_FILE).exists());
@@ -6636,7 +6825,7 @@ mod tests {
                                     Err(LocalStoreError::ConflictingReceipt)
                                 ));
                                 assert!(journal.append_idempotent(r_post.clone())?);
-                                assert!(journal.contains(&t, "rcpt-rwal-post")?);
+                                assert!(journal.contains(&t, &rid("rcpt-rwal-post"))?);
                                 if wal_was_persisted {
                                     assert!(!dir.join(ROTATION_WAL_FILE).exists());
                                     assert!(dir.join(RECEIPTS_SEALED_INDEX_FILE).exists());
@@ -6646,11 +6835,11 @@ mod tests {
 
                         // Ensure clean final reopen and intact receipts after every recovery path.
                         let mut final_open = DurableReceiptJournal::open(&dir)?;
-                        assert!(final_open.contains(&t, "rcpt-rwal-1")?);
-                        assert!(final_open.contains(&t, "rcpt-rwal-2")?);
+                        assert!(final_open.contains(&t, &rid("rcpt-rwal-1"))?);
+                        assert!(final_open.contains(&t, &rid("rcpt-rwal-2"))?);
                         if second_rotation {
-                            assert!(final_open.contains(&t, "rcpt-rwal-3")?);
-                            assert!(final_open.contains(&t, "rcpt-rwal-4")?);
+                            assert!(final_open.contains(&t, &rid("rcpt-rwal-3"))?);
+                            assert!(final_open.contains(&t, &rid("rcpt-rwal-4"))?);
                         }
                         assert!(!final_open.append_idempotent(r1.clone())?);
                         assert!(matches!(
@@ -6675,9 +6864,9 @@ mod tests {
         let r3 = sample_receipt_for(&t, "rcpt-wal-err-3", 3, 0x33);
 
         // 1. Canonical decode/encode roundtrip and malformed WAL frame rejection.
-        let active_digest = rotation_wal_digest(ROTATION_WAL_DOMAIN_ACTIVE, b"active");
-        let sealed_prev_digest = rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_PREV, b"");
-        let sealed_next_digest = rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_NEXT, b"active");
+        let active_digest = sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256, b"active");
+        let sealed_prev_digest = sha256_domain(DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256, b"");
+        let sealed_next_digest = sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256, b"active");
         let valid_wal = RotationWalEntry {
             generation: String::from("receipts.journal.gen.00000001"),
             active_len: 120,
@@ -6694,21 +6883,29 @@ mod tests {
 
         let d0 = active_digest.to_hex();
         let d0_upper = d0.to_ascii_uppercase();
+        assert!(matches!(
+            decode_rotation_wal(&format!(
+                "rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\n"
+            )),
+            Err(LocalStoreError::CorruptedRecord(
+                "unexpected rotation WAL version"
+            ))
+        ));
         let bad_frames = [
-            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\r\n"),
-            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1"),
-            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\nextra\n"),
-            format!("rot-v2|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\n"),
-            format!("rot-v1|wrong.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\n"),
-            format!("rot-v1|receipts.journal.gen.00000000|10|{d0}|0|{d0}|10|{d0}|1|1\n"),
-            format!("rot-v1|receipts.journal.gen.00000001|0|{d0}|0|{d0}|10|{d0}|1|1\n"),
-            format!("rot-v1|receipts.journal.gen.00000001|10|{d0_upper}|0|{d0}|10|{d0}|1|1\n"),
-            format!("rot-v1|receipts.journal.gen.00000001|10|abc|0|{d0}|10|{d0}|1|1\n"),
-            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|0|{d0}|1|1\n"),
-            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|0|0\n"),
-            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|2|1\n"),
-            format!("rot-v1|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1|extra\n"),
-            String::from("rot-v1|receipts.journal.gen.00000001\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\r\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\nextra\n"),
+            format!("rot-v3|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v2|wrong.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v2|receipts.journal.gen.00000000|10|{d0}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|0|{d0}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|{d0_upper}|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|abc|0|{d0}|10|{d0}|1|1\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|{d0}|0|{d0}|0|{d0}|1|1\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|0|0\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|2|1\n"),
+            format!("rot-v2|receipts.journal.gen.00000001|10|{d0}|0|{d0}|10|{d0}|1|1|extra\n"),
+            String::from("rot-v2|receipts.journal.gen.00000001\n"),
         ];
         for bad in &bad_frames {
             assert!(
@@ -6773,7 +6970,8 @@ mod tests {
             Err(LocalStoreError::CapacityExceeded(_))
         ));
 
-        // Tampered archive generation fails closed.
+        // Tampered archive generation (both mismatched length AND same-length 1-byte digest flip)
+        // fails closed.
         fs::write(
             dir.join("receipts.journal.gen.00000001"),
             encode_receipt(&r2),
@@ -6784,10 +6982,36 @@ mod tests {
                 "archived generation does not match rotation WAL"
             ))
         ));
+        let mut same_len_tampered_gen = saved_gen.clone();
+        let last_hex_idx = same_len_tampered_gen.len() - 2;
+        same_len_tampered_gen[last_hex_idx] = if same_len_tampered_gen[last_hex_idx] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        assert_eq!(same_len_tampered_gen.len(), saved_gen.len());
+        fs::write(
+            dir.join("receipts.journal.gen.00000001"),
+            &same_len_tampered_gen,
+        )?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "archived generation does not match rotation WAL"
+            ))
+        ));
         fs::write(dir.join("receipts.journal.gen.00000001"), &saved_gen)?;
 
-        // Tampered active journal fails closed.
+        // Tampered active journal (both mismatched length AND same-length 1-byte digest flip)
+        // fails closed.
         fs::write(dir.join(RECEIPTS_JOURNAL_FILE), encode_receipt(&r2))?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "active receipt journal does not match rotation WAL"
+            ))
+        ));
+        fs::write(dir.join(RECEIPTS_JOURNAL_FILE), &same_len_tampered_gen)?;
         assert!(matches!(
             DurableReceiptJournal::open(&dir),
             Err(LocalStoreError::CorruptedRecord(
@@ -6796,8 +7020,16 @@ mod tests {
         ));
         fs::write(dir.join(RECEIPTS_JOURNAL_FILE), &saved_gen)?;
 
-        // Tampered sealed index (neither prev nor next) fails closed.
+        // Tampered sealed index (both mismatched length AND same-length 1-byte digest flip
+        // preserving exact `wal.sealed_next_len`) fails closed.
         fs::write(dir.join(RECEIPTS_SEALED_INDEX_FILE), encode_receipt(&r3))?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "sealed receipt index does not match rotation WAL"
+            ))
+        ));
+        fs::write(dir.join(RECEIPTS_SEALED_INDEX_FILE), &same_len_tampered_gen)?;
         assert!(matches!(
             DurableReceiptJournal::open(&dir),
             Err(LocalStoreError::CorruptedRecord(
@@ -6810,8 +7042,10 @@ mod tests {
         let saved_wal_str = std::str::from_utf8(&saved_wal)
             .map_err(|_| LocalStoreError::CorruptedRecord("saved wal utf8"))?;
         let mut bad_prev_hash_wal = decode_rotation_wal(saved_wal_str)?;
-        bad_prev_hash_wal.sealed_prev_digest =
-            rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_PREV, b"tampered-prev-hash");
+        bad_prev_hash_wal.sealed_prev_digest = sha256_domain(
+            DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256,
+            b"tampered-prev-hash",
+        );
         fs::write(
             dir.join(ROTATION_WAL_FILE),
             encode_rotation_wal(&bad_prev_hash_wal),
@@ -6825,8 +7059,10 @@ mod tests {
 
         // Tampering only `sealed_next_digest` (while `sealed_next_len` still matches) fails closed.
         let mut bad_next_hash_wal = decode_rotation_wal(saved_wal_str)?;
-        bad_next_hash_wal.sealed_next_digest =
-            rotation_wal_digest(ROTATION_WAL_DOMAIN_SEALED_NEXT, b"tampered-next-hash");
+        bad_next_hash_wal.sealed_next_digest = sha256_domain(
+            DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
+            b"tampered-next-hash",
+        );
         fs::write(
             dir.join(ROTATION_WAL_FILE),
             encode_rotation_wal(&bad_next_hash_wal),
@@ -6863,8 +7099,8 @@ mod tests {
         fs::write(dir.join(ROTATION_WAL_FILE), &saved_wal)?;
         fs::write(dir.join("receipts.journal.gen.00000001"), &saved_gen)?;
         let mut recovered = DurableReceiptJournal::open(&dir)?;
-        assert!(recovered.contains(&t, &long_id_1)?);
-        assert!(recovered.contains(&t, &long_id_2)?);
+        assert!(recovered.contains(&t, &rid(&long_id_1))?);
+        assert!(recovered.contains(&t, &rid(&long_id_2))?);
         assert!(!dir.join(ROTATION_WAL_FILE).exists());
 
         // 4. Redundant active receipt already in sealed index (`rotated_records == 0`,
@@ -6884,7 +7120,7 @@ mod tests {
                 total_sealed_records: 2,
             }
         );
-        assert!(recovered.contains(&t, &long_id_1)?);
+        assert!(recovered.contains(&t, &rid(&long_id_1))?);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -6919,7 +7155,7 @@ mod tests {
         for attempt in 0..2 {
             assert!(
                 matches!(
-                    journal.contains(&t, "rcpt-seal-comp-2"),
+                    journal.contains(&t, &rid("rcpt-seal-comp-2")),
                     Err(LocalStoreError::CorruptedRecord(
                         "sealed receipt index dropped or modified previously committed receipts"
                     ))
@@ -6960,7 +7196,7 @@ mod tests {
         ] {
             fs::write(&sealed_path, replaced.as_bytes())?;
             assert!(matches!(
-                journal.contains(&t, "rcpt-seal-comp-1"),
+                journal.contains(&t, &rid("rcpt-seal-comp-1")),
                 Err(LocalStoreError::CorruptedRecord(
                     "sealed receipt index dropped or modified previously committed receipts"
                 ))
@@ -7027,9 +7263,9 @@ mod tests {
         assert_eq!(corrupt_sealed_files.len(), 1);
 
         // Live handle and reopened handle both recover cleanly after explicit rebuild.
-        assert!(journal.contains(&t, "rcpt-seal-comp-1")?);
-        assert!(journal.contains(&t, "rcpt-seal-comp-2")?);
-        assert!(journal.contains(&t, "rcpt-seal-comp-3")?);
+        assert!(journal.contains(&t, &rid("rcpt-seal-comp-1"))?);
+        assert!(journal.contains(&t, &rid("rcpt-seal-comp-2"))?);
+        assert!(journal.contains(&t, &rid("rcpt-seal-comp-3"))?);
         assert!(!journal.append_idempotent(r2.clone())?);
         assert!(matches!(
             journal.append_idempotent(r2_modified),
@@ -7152,7 +7388,7 @@ mod tests {
         let sealed_path = dir.join(RECEIPTS_SEALED_INDEX_FILE);
         let saved_sealed = fs::read(&sealed_path)?;
         fs::write(&sealed_path, encode_receipt(&r1).as_bytes())?;
-        let corrupt_wal_bytes = b"rot-v1|corrupt-truncated-wal";
+        let corrupt_wal_bytes = b"rot-v2|corrupt-truncated-wal";
         fs::write(dir.join(ROTATION_WAL_FILE), corrupt_wal_bytes)?;
         assert!(matches!(
             DurableReceiptJournal::repair_corrupt_rotation_wal(&dir),
@@ -7202,7 +7438,7 @@ mod tests {
         };
 
         // Prime h_b once so subsequent alternating appends take the incremental tail-sync path.
-        assert!(h_b.contains(&t, "rcpt-sw-0")?);
+        assert!(h_b.contains(&t, &rid("rcpt-sw-0"))?);
         let (_, _, _, initial_b_full_reloads) = h_b.sync_stats();
         assert_eq!(initial_b_full_reloads, 1);
 
@@ -7253,7 +7489,7 @@ mod tests {
             (meta.dev(), meta.ino())
         };
         fault_injection::reset_counts();
-        assert!(h_b.contains(&t, "rcpt-sw-0")?);
+        assert!(h_b.contains(&t, &rid("rcpt-sw-0"))?);
         assert_eq!(h_b.list_receipts(&t)?.len(), 9);
         assert_eq!(fault_injection::file_sync_successes(), 0);
         assert_eq!(fault_injection::dir_sync_successes(), 0);
@@ -7273,7 +7509,7 @@ mod tests {
             Err(LocalStoreError::Io(_))
         ));
         fault_injection::reset_counts();
-        assert!(h_b.contains(&t, "rcpt-sw-fail")?);
+        assert!(h_b.contains(&t, &rid("rcpt-sw-fail"))?);
         assert!(fault_injection::file_sync_successes() >= 1);
         assert!(fault_injection::dir_sync_successes() >= 1);
 
@@ -7319,7 +7555,7 @@ mod tests {
         ));
 
         // Corrupt WAL with no archives fails closed.
-        fs::write(dir.join(ROTATION_WAL_FILE), b"rot-v1|corrupt-no-gen")?;
+        fs::write(dir.join(ROTATION_WAL_FILE), b"rot-v2|corrupt-no-gen")?;
         assert!(matches!(
             DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index(&dir),
             Err(LocalStoreError::InvalidInput(_))
@@ -7350,7 +7586,7 @@ mod tests {
         // is undecodable. Both single-purpose repairs MUST fail closed individually.
         let sealed_path = dir.join(RECEIPTS_SEALED_INDEX_FILE);
         fs::write(&sealed_path, encode_receipt(&r1).as_bytes())?;
-        let corrupt_wal = b"rot-v1|corrupt-deadlock-wal";
+        let corrupt_wal = b"rot-v2|corrupt-deadlock-wal";
         fs::write(dir.join(ROTATION_WAL_FILE), corrupt_wal)?;
         assert!(matches!(
             DurableReceiptJournal::repair_corrupt_rotation_wal(&dir),
@@ -7420,23 +7656,90 @@ mod tests {
     }
 
     #[test]
-    fn bounded_witness_cache_evicts_only_on_new_key_at_capacity() {
-        let mut map: BTreeMap<u32, u32> = BTreeMap::new();
-        insert_bounded_witness(&mut map, 1, 10, 2);
-        insert_bounded_witness(&mut map, 2, 20, 2);
-        assert_eq!(map.len(), 2);
+    fn shared_witness_evicts_when_last_handle_drops_and_reestablishes_durability_on_recreate()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let dir = temp_dir("shared-witness-drop-evict");
+        let t = tenant("93")?;
+        let r1 = sample_receipt_for(&t, "rcpt-drop-1", 1, 0x11);
 
-        // Updating an existing key at capacity must NOT evict any peer entry.
-        insert_bounded_witness(&mut map, 2, 25, 2);
-        assert_eq!(map.len(), 2);
-        assert_eq!(map.get(&1), Some(&10));
-        assert_eq!(map.get(&2), Some(&25));
+        let mut h1 = DurableReceiptJournal::open(&dir)?;
+        assert!(h1.append_idempotent(r1)?);
+        assert!(has_live_shared_witness_for_dir(&dir)?);
+        assert!(has_shared_witness_registry_entry_for_dir(&dir)?);
+        let h2 = DurableReceiptJournal::open(&dir)?;
+        assert!(has_live_shared_witness_for_dir(&dir)?);
+        assert!(has_shared_witness_registry_entry_for_dir(&dir)?);
 
-        // Inserting a brand-new key at capacity evicts the oldest entry and preserves the cap.
-        insert_bounded_witness(&mut map, 3, 30, 2);
-        assert_eq!(map.len(), 2);
-        assert_eq!(map.get(&1), None);
-        assert_eq!(map.get(&2), Some(&25));
-        assert_eq!(map.get(&3), Some(&30));
+        // Dropping one handle while a peer remains open retains the shared witness entry.
+        drop(h1);
+        assert!(has_live_shared_witness_for_dir(&dir)?);
+        assert!(has_shared_witness_registry_entry_for_dir(&dir)?);
+
+        // Dropping the last live handle evicts the directory entry automatically without any
+        // manual clear call (leaving no dead Weak entry in the registry map).
+        let saved_active = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
+        let saved_kind = fs::read(dir.join(".munio-store-kind"))?;
+        drop(h2);
+        assert!(!has_live_shared_witness_for_dir(&dir)?);
+        assert!(!has_shared_witness_registry_entry_for_dir(&dir)?);
+
+        // Removing and recreating the directory with identical file bytes (even if the filesystem
+        // reuses the directory or file inode) MUST re-establish durability on fresh open.
+        fs::remove_dir_all(&dir)?;
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(".munio-store-kind"), &saved_kind)?;
+        fs::write(dir.join(RECEIPTS_JOURNAL_FILE), &saved_active)?;
+
+        let reopened = DurableReceiptJournal::open(&dir)?;
+        fault_injection::reset_counts();
+        assert!(reopened.contains(&t, &rid("rcpt-drop-1"))?);
+        assert!(fault_injection::file_sync_successes() >= 1);
+        assert!(fault_injection::dir_sync_successes() >= 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_journal_fails_closed_when_state_mutex_is_poisoned() -> Result<(), LocalStoreError> {
+        let dir = temp_dir("receipt-mutex-poison");
+        let t = tenant("94")?;
+        let r1 = sample_receipt_for(&t, "rcpt-poison-1", 1, 0x11);
+        let r2 = sample_receipt_for(&t, "rcpt-poison-2", 2, 0x22);
+        let mut journal = DurableReceiptJournal::open(&dir)?;
+        assert!(journal.append_idempotent(r1)?);
+
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = journal.state.lock();
+            #[expect(
+                clippy::panic,
+                reason = "test intentionally poisons a mutex to verify fail-closed recovery"
+            )]
+            {
+                panic!("simulated panic while holding receipt journal state mutex");
+            }
+        }));
+        assert!(poisoned.is_err());
+
+        assert!(matches!(
+            journal.contains(&t, &rid("rcpt-poison-1")),
+            Err(LocalStoreError::PoisonedState(_))
+        ));
+        assert!(matches!(
+            journal.list_receipts(&t),
+            Err(LocalStoreError::PoisonedState(_))
+        ));
+        assert!(matches!(
+            journal.append_idempotent(r2),
+            Err(LocalStoreError::PoisonedState(_))
+        ));
+        assert!(matches!(
+            journal.rotate_journal(),
+            Err(LocalStoreError::PoisonedState(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

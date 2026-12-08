@@ -33,10 +33,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   257 catalog capabilities, 13 named support profiles, fail-closed MDM prerequisite evaluation, and
   the `munio self capability resolve` CLI command (`ADR-0008`).
 - Durable tenant-scoped receipt port (`munio-contracts::ports::DurableReceiptStore`,
-  `ReceiptRecord`, `MAX_RECEIPT_ID_LEN`, `is_valid_receipt_id`).
+  `ReceiptRecord`, `ReceiptId`, `ReceiptIdError`, `MAX_RECEIPT_ID_LEN`, `is_valid_receipt_id`),
+  centralized rotation-WAL SHA-256 domain separation constants (`munio-contracts::digest`), and
+  streaming domain-separated SHA-256 hashing (`munio-crypto::sha256_domain`).
 - Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `FloorJournalCompaction`,
   `FloorJournalRepair`, `FloorJournalStatus`, `FloorDirQuarantine`, `PendingIntentWithdrawal`) with
-  write-ahead commit recovery (`commit.wal`) and corrupt-WAL quarantine repair with superseded
+  write-ahead commit recovery (`commit.wal` with dedicated `MAX_COMMIT_WAL_RECORD_BYTES` /
+  `MAX_COMMIT_WAL_BYTES` bounds decoupled from journal capacity) and corrupt-WAL quarantine repair with superseded
   pending-intent compaction (`LocalFloorStore::repair_corrupt_wal`,
   `LocalFloorStore::repair_corrupt_wal_with_limits`), fail-closed `floors/` subdirectory confinement
   with pinned directory identity across open, read, write, repair, and orphan-temp reclamation
@@ -61,15 +64,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `LocalFloorStore::withdraw_pending_intent`).
 - Durable receipt journal adapter (`munio-store-local`: `DurableReceiptJournal`,
   `ReceiptJournalRotation`) with bounded-I/O rolling chunk prefix-verified tail synchronization
-  across both `receipts.journal` and `receipts.sealed.index`, in-process shared content-bound
-  durability witnesses keyed by directory identity to prevent inode churn across peer handles,
-  monotonic live-handle retention and exact archive-union completeness enforcement against
+  across both `receipts.journal` and `receipts.sealed.index`, in-process handle-scoped
+  content-bound durability witnesses keyed by directory identity with automatic drop eviction to
+  prevent inode churn and unbounded registry growth across peer handles, monotonic live-handle
+  retention verifying acknowledged active-journal records are preserved across reloads and exact
+  archive-union completeness enforcement against
   `receipts.journal.gen.*` with explicit rebuild recovery
   (`DurableReceiptJournal::rebuild_sealed_index_from_archives`,
   `DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds`), shared-lock verified
   reads, cross-platform content-fingerprint durability retention across unchanged files,
-  transactional write-ahead (`rotation.wal`) generation-archiving receipt rotation committed with
-  domain-separated SHA-256 digests and automatic crash recovery across open, read, append, rotate,
+  transactional write-ahead (`rotation.wal`, `rot-v2`) generation-archiving receipt rotation
+  committed with centralized domain-separated SHA-256 digests and automatic crash recovery across
+  open, read, append, rotate,
   and torn-tail repair entry points (`DurableReceiptJournal::rotate_journal`), explicit corrupt
   rotation-WAL quarantine recovery (`DurableReceiptJournal::repair_corrupt_rotation_wal`,
   `DurableReceiptJournal::repair_corrupt_rotation_wal_with_bounds`) and combined corrupt-WAL plus
@@ -85,7 +91,8 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   bytes verbatim across process restarts and external mutations, composite-diagnostic
   partial-append rollback to prior length on short write, and explicit torn-tail quarantine repair.
 - Local staging and platform durability foundation (`munio-store-local`: `LocalStagingStore`,
-  `ExclusiveDirLock`, `SharedDirLock`, `LocalStoreError::StoreNotFound`) with OS-backed shared
+  `ExclusiveDirLock`, `SharedDirLock`, `LocalStoreError::StoreNotFound`,
+  `LocalStoreError::PoisonedState`) with OS-backed shared
   (`File::try_lock_shared`) and exclusive (`File::try_lock`) advisory locking, pre-lock foreign
   directory / store-kind preflight preventing stray `.munio.lock` residue on rejected opens,
   store-kind and empty-directory initialization guards with escaped untrusted marker display,
@@ -99,8 +106,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   compile-verified Windows `FILE_FLAG_OPEN_REPARSE_POINT` and reparse-point rejection (native
   Windows runtime execution remains tracked in `ci/matrix.toml`, and Windows directory-handle
   `fsync` / Unix `(dev, ino)` identity checks are unavailable in safe stdlib and documented as
-  platform limitations), cross-platform reserved-name confinement, bounded Kani proofs with
-  enforced mandatory `kani::cover!` reachability, unreachable user-assertion rejection, and
+  platform limitations), cross-platform reserved-name confinement, bounded Kani proofs across
+  `munio-store-local` and `munio-kernel` with enforced mandatory `kani::cover!` reachability,
+  unreachable user-assertion rejection, and
   sunset-governed `cover_exempt` cap/owner/issue/review-date policy (`ci/gates.toml`), and zero
   third-party dependencies.
 

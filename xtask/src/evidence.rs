@@ -175,7 +175,7 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
 
 /// Non-increasing upper bound on Kani proof harnesses exempt from `kani::cover!` reachability
 /// witnesses while existing harnesses are retired under the tracked exemption issue.
-pub(crate) const MAX_KANI_COVER_EXEMPT_HARNESSES: usize = 35;
+pub(crate) const MAX_KANI_COVER_EXEMPT_HARNESSES: usize = 26;
 
 /// Retirement metadata governing `[gates.kani_proofs].cover_exempt_harnesses`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3119,7 +3119,7 @@ solver = "cadical"
 harness_timeout_seconds = 30
 harness_memory_limit_bytes = 1048576
 harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
-cover_exempt_max_count = 35
+cover_exempt_max_count = 26
 cover_exempt_owner = "safety"
 cover_exempt_tracking_issue = "#14"
 cover_exempt_review_date = "2027-03-01"
@@ -3168,7 +3168,7 @@ ignored = true
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::b\"]\n",
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = nope\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 36\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 27\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",

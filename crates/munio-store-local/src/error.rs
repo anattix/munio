@@ -43,6 +43,8 @@ pub enum LocalStoreError {
     ConflictingReceipt,
     /// Exclusive OS file lock is already held by another writer.
     LockContended,
+    /// Internal in-process synchronization state was poisoned by a prior panic.
+    PoisonedState(&'static str),
     /// Underlying filesystem IO failure.
     Io(std::io::Error),
 }
@@ -76,6 +78,12 @@ impl fmt::Display for LocalStoreError {
                 f.write_str("conflicting payload for already recorded tenant receipt_id")
             }
             Self::LockContended => f.write_str("local store exclusive lock is already held"),
+            Self::PoisonedState(msg) => {
+                write!(
+                    f,
+                    "local store internal synchronization state poisoned: {msg}"
+                )
+            }
             Self::Io(err) => write!(f, "local store IO error: {err}"),
         }
     }
@@ -96,7 +104,8 @@ impl std::error::Error for LocalStoreError {
             | Self::TornJournalTail(_)
             | Self::CorruptedRecord(_)
             | Self::ConflictingReceipt
-            | Self::LockContended => None,
+            | Self::LockContended
+            | Self::PoisonedState(_) => None,
         }
     }
 }
