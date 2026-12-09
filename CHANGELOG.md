@@ -202,6 +202,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - **Breaking (`munio-evidence::verifier`):** Hardened `reject_execution_authority_from_evidence` to
   execute full `validate_evidence_schema_bytes` validation before accepting native `0.2` records as
   negative exclusion results.
+- Hardened `munio-store-local` Unix directory and file creation to apply owner-only permissions
+  (`0o700` on newly created directories—including missing parent directories created recursively
+  during store initialization or `ExclusiveDirLock::acquire`/`SharedDirLock::acquire`—via
+  `DirBuilderExt::mode`, and `0o600` on newly created files via `OpenOptionsExt::mode`) directly at
+  creation time without invoking `chmod` or mutating pre-existing operator-provisioned directories
+  or files (existing permissions are preserved under the documented operator-provisioning contract;
+  operators who require shared parent directories should pre-create them), and routed all
+  post-pinning directory fsyncs (`ensure_confined_subdir_durable`, `atomic_write_raw_in_dir`,
+  `append_line_and_sync_in_dir`, `write_unique_tagged_file_in_dir_with_seq`,
+  `reclaim_orphan_init_artifacts_verified`, `prepare_locked_store_root`, `ensure_store_kind`,
+  `open_or_create_lock_file`, and `ExclusiveDirLock`/`SharedDirLock` acquisition) through pinned
+  directory handles (`sync_dir_identity`).
 - Hardened `xtask` process-group supervision (`quality.rs`) to normalize supervisor status
   paths to absolute paths under `std::env::temp_dir()`, open completion metadata with Unix
   nonblocking and no-follow flags (`O_NONBLOCK | O_NOFOLLOW`), verify regular-file handles, cap

@@ -6175,14 +6175,14 @@ mod tests {
             assert_eq!(classify_orphan_init_artifact_bytes(non_init), None);
         }
 
-        // Missing directory returns 0; non-directory returns `Io`.
+        // Missing directory returns 0; non-directory returns `InvalidInput`.
         let missing = temp_dir("orphan-init-missing");
         assert_eq!(reclaim_orphan_init_artifacts(&missing)?, 0);
         let file_not_dir = temp_dir("orphan-init-file");
         fs::write(&file_not_dir, b"not a dir")?;
         assert!(matches!(
             reclaim_orphan_init_artifacts(&file_not_dir),
-            Err(LocalStoreError::Io(_))
+            Err(LocalStoreError::InvalidInput(_))
         ));
         let _ = fs::remove_file(&file_not_dir);
 

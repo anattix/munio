@@ -994,7 +994,7 @@ impl LocalFloorStore {
             ],
         )?;
         let floors_dir = root.join("floors");
-        let floors_id = ensure_confined_subdir_durable(&root, "floors")?;
+        let floors_id = ensure_confined_subdir_durable(&root, &root_id, "floors")?;
         let _ = reclaim_orphan_temp_files_verified(&root, &root_id)?;
         let _ = reclaim_orphan_temp_files_verified(&floors_dir, &floors_id)?;
         let store = Self {
@@ -1849,7 +1849,7 @@ impl LocalFloorStore {
         if wal_exists {
             let floors_id = match existing_floors_id {
                 Some(id) => id,
-                None => ensure_confined_subdir_durable(&root, "floors")?,
+                None => ensure_confined_subdir_durable(&root, &root_id, "floors")?,
             };
             let store = Self {
                 root,
