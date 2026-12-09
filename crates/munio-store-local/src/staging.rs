@@ -44,7 +44,9 @@ pub(crate) const RECEIPT_STORE_KIND: &str = "munio-receipt-journal-v1";
 const RESERVED_INTERNAL_NAMES: &[&str] = &[
     "floors",
     "floors.journal",
+    "floors.generations.meta",
     "pending.journal",
+    "pending.generations.meta",
     "receipts.journal",
     "receipts.sealed.index",
     "receipts.generations.meta",
@@ -1865,12 +1867,9 @@ pub(crate) fn has_generation_archives(
     Ok(!list_generation_files(dir, base_name)?.is_empty())
 }
 
-/// Compute the next sequential generation archive file name `<base_name>.gen.<08u>` in `dir`,
-/// failing closed on any malformed or non-UTF-8 existing `<base_name>.gen.*` entry.
-pub(crate) fn next_generation_file_name(
-    dir: &Path,
-    base_name: &str,
-) -> Result<String, LocalStoreError> {
+/// Return the highest sequential generation number among `<base_name>.gen.<08u>` files in `dir`
+/// (or `0` if none exist), failing closed on any malformed or non-UTF-8 `<base_name>.gen.*` entry.
+pub(crate) fn max_generation_number(dir: &Path, base_name: &str) -> Result<u64, LocalStoreError> {
     let prefix = format!("{base_name}.gen.");
     let mut max_gen: u64 = 0;
     for entry in fs::read_dir(dir)? {
@@ -1883,34 +1882,56 @@ pub(crate) fn next_generation_file_name(
             max_gen = max_gen.max(num);
         }
     }
+    Ok(max_gen)
+}
+
+/// Compute the next sequential generation archive file name `<base_name>.gen.<08u>` and numeric
+/// generation in `dir`, advancing strictly above both on-disk archives and `min_existing_gen`,
+/// failing closed on any malformed or non-UTF-8 existing `<base_name>.gen.*` entry.
+pub(crate) fn next_generation_file_name_with_floor(
+    dir: &Path,
+    base_name: &str,
+    min_existing_gen: u64,
+) -> Result<(String, u64), LocalStoreError> {
+    let max_gen = max_generation_number(dir, base_name)?.max(min_existing_gen);
     let next_gen = max_gen
         .checked_add(1)
         .ok_or(LocalStoreError::CapacityExceeded(
             "generation archive sequence number exhausted",
         ))?;
-    Ok(format!("{prefix}{next_gen:08}"))
+    Ok((format!("{base_name}.gen.{next_gen:08}"), next_gen))
 }
 
-/// Write a durable sequential generation archive `<base_name>.gen.<08u>` atomically via a
-/// staged `.tmp.<gen_name>.<pid>.<seq>` file inside a verified store directory under the store's
-/// [`ExclusiveDirLock`], ensuring abrupt termination never leaves a truncated `.gen.<08u>` archive
-/// on disk and preventing writes if the directory identity has changed.
-pub(crate) fn write_next_generation_file_in_verified_dir(
+/// Compute the next sequential generation archive file name `<base_name>.gen.<08u>` in `dir`,
+/// failing closed on any malformed or non-UTF-8 existing `<base_name>.gen.*` entry.
+pub(crate) fn next_generation_file_name(
+    dir: &Path,
+    base_name: &str,
+) -> Result<String, LocalStoreError> {
+    next_generation_file_name_with_floor(dir, base_name, 0).map(|(name, _)| name)
+}
+
+/// Write a durable sequential generation archive `<base_name>.gen.<08u>` strictly above both
+/// on-disk archives and `min_existing_gen`, atomically via a staged `.tmp.<gen_name>.<pid>.<seq>`
+/// file inside a verified store directory under the store's [`ExclusiveDirLock`].
+pub(crate) fn write_next_generation_file_with_floor_in_verified_dir(
     dir: &Path,
     expected_dir_id: &DirIdentity,
     base_name: &str,
+    min_existing_gen: u64,
     bytes: &[u8],
     max_bytes: u64,
-) -> Result<String, LocalStoreError> {
+) -> Result<(String, u64), LocalStoreError> {
     if (bytes.len() as u64) > max_bytes {
         return Err(LocalStoreError::InvalidInput(
             "staged payload exceeds maximum permitted size",
         ));
     }
     let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
-    let gen_name = next_generation_file_name(dir, base_name)?;
+    let (gen_name, next_gen) =
+        next_generation_file_name_with_floor(dir, base_name, min_existing_gen)?;
     let _ = atomic_write_raw_in_verified_dir(dir, expected_dir_id, &gen_name, bytes, max_bytes)?;
-    Ok(gen_name)
+    Ok((gen_name, next_gen))
 }
 
 #[cfg(test)]
@@ -2329,7 +2350,9 @@ impl LocalStagingStore {
             &[
                 "floors",
                 "floors.journal",
+                "floors.generations.meta",
                 "pending.journal",
+                "pending.generations.meta",
                 "receipts.journal",
                 "receipts.sealed.index",
                 "receipts.generations.meta",
@@ -3085,10 +3108,11 @@ mod tests {
                 Err(LocalStoreError::StoreNotFound)
             ));
             assert!(matches!(
-                write_next_generation_file_in_verified_dir(
+                write_next_generation_file_with_floor_in_verified_dir(
                     &decoy,
                     &pinned,
                     "floors.journal",
+                    0,
                     b"g",
                     1024
                 ),
@@ -3143,6 +3167,10 @@ mod tests {
         let dir = staging_test_dir("staging-reserved-gen-meta");
         let store = LocalStagingStore::open(&dir)?;
         for name in [
+            "floors.generations.meta",
+            "FLOORS.GENERATIONS.META",
+            "pending.generations.meta",
+            "PENDING.GENERATIONS.META",
             "receipts.generations.meta",
             "RECEIPTS.GENERATIONS.META",
             "receipts.generations.meta.corrupt.12.3",

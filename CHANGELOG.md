@@ -34,12 +34,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   the `munio self capability resolve` CLI command (`ADR-0008`).
 - Durable tenant-scoped receipt port (`munio-contracts::ports::DurableReceiptStore`,
   `ReceiptRecord`, `ReceiptId`, `ReceiptIdError`, `MAX_RECEIPT_ID_LEN`, `is_valid_receipt_id`),
-  centralized rotation-WAL SHA-256 domain separation constants (`munio-contracts::digest`), and
-  streaming domain-separated SHA-256 hashing (`munio-crypto::sha256_domain`).
-- Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `FloorJournalCompaction`,
+  release-validated domain separation tags (`munio-contracts::digest::{DomainTag, DomainTagError}`)
+  and centralized rotation-WAL SHA-256 domain separation constants, and streaming domain-separated
+  SHA-256 / SHA-512 hashing (`munio-crypto::digest::{sha256_domain, sha512_domain}`).
+- Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `VerifiedAnchor`,
+  `MAX_ADMITTED_FLOOR_EPOCH`, `MAX_ANCHORED_EPOCH_ADVANCE`, `FloorJournalCompaction`,
   `FloorJournalRepair`, `FloorJournalStatus`, `FloorDirQuarantine`, `PendingIntentWithdrawal`) with
   write-ahead commit recovery (`commit.wal` with dedicated `MAX_COMMIT_WAL_RECORD_BYTES` /
-  `MAX_COMMIT_WAL_BYTES` bounds decoupled from journal capacity) and corrupt-WAL quarantine repair with superseded
+  `MAX_COMMIT_WAL_BYTES` bounds decoupled from journal capacity), verified external-anchor witness
+  typing and reconcilable epoch-ceiling/step bounds enforced across intake, commit, and WAL replay,
+  durable pre-WAL pending-journal verification, monotonic persisted generation metadata
+  (`floors.generations.meta`, `pending.generations.meta`) preventing archive generation reuse across
+  cap-one rotation and full pruning, and corrupt-WAL quarantine repair with superseded
   pending-intent compaction (`LocalFloorStore::repair_corrupt_wal`,
   `LocalFloorStore::repair_corrupt_wal_with_limits`), fail-closed `floors/` subdirectory confinement
   with pinned directory identity across open, read, write, repair, and orphan-temp reclamation

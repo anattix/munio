@@ -68,6 +68,103 @@ pub const ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE: &str =
 pub const DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256: &[u8] =
     b"munio:store:rotation-wal-sealed-next:sha256:v1\0";
 
+/// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DomainTagError {
+    /// Domain tag must contain at least one non-NUL prefix byte followed by a single trailing NUL
+    /// (`0x00`).
+    MissingPrefixOrTrailingNul,
+    /// Domain tag must not contain any interior NUL (`0x00`) byte before the trailing NUL.
+    InteriorNul {
+        /// Byte offset of the first interior NUL byte.
+        index: usize,
+    },
+}
+
+impl fmt::Display for DomainTagError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPrefixOrTrailingNul => {
+                f.write_str("domain tag must be non-empty and end with a trailing NUL byte")
+            }
+            Self::InteriorNul { index } => {
+                write!(
+                    f,
+                    "domain tag contains an interior NUL byte at index {index}"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for DomainTagError {}
+
+/// Validated NUL-terminated, prefix-free cryptographic domain-separation tag.
+///
+/// Enforces in both debug and release builds that the underlying byte slice:
+/// - contains at least one non-NUL prefix byte,
+/// - terminates with a single `0x00` byte, and
+/// - contains no interior `0x00` bytes before the terminal `0x00`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DomainTag<'a>(&'a [u8]);
+
+impl<'a> DomainTag<'a> {
+    /// Validate and construct a [`DomainTag`] from a NUL-terminated domain-separation byte slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainTagError::MissingPrefixOrTrailingNul`] if `bytes` is empty, contains only a
+    /// NUL byte, or does not end with `0x00`, or [`DomainTagError::InteriorNul`] if any byte
+    /// before the terminal `0x00` is `0x00`.
+    pub fn new(bytes: &'a [u8]) -> Result<Self, DomainTagError> {
+        let Some((&last, prefix)) = bytes.split_last() else {
+            return Err(DomainTagError::MissingPrefixOrTrailingNul);
+        };
+        if prefix.is_empty() || last != 0 {
+            return Err(DomainTagError::MissingPrefixOrTrailingNul);
+        }
+        if let Some(index) = prefix.iter().position(|&b| b == 0) {
+            return Err(DomainTagError::InteriorNul { index });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Borrow the validated NUL-terminated domain-separation bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
+/// Validated [`DomainTag`] for canonical MCJ-1 plan SHA-512 digests.
+pub const DOMAIN_PLAN_CANONICAL_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PLAN_CANONICAL_SHA512);
+
+/// Validated [`DomainTag`] for content-addressed storage SHA-256 object digests.
+pub const DOMAIN_CAS_OBJECT_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_OBJECT_SHA256);
+
+/// Validated [`DomainTag`] for canonical logical `record_id` derivation of legacy 0.1 records.
+pub const LEGACY_RECORD_ID_DOMAIN_TAG: DomainTag<'static> = DomainTag(LEGACY_RECORD_ID_DOMAIN);
+
+/// Validated [`DomainTag`] for outer cryptographic signing payloads of Evidence 0.2 records.
+pub const DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_EVIDENCE_OUTER_SIGNING_V1);
+
+/// Validated [`DomainTag`] for local receipt-journal rotation-WAL active payload SHA-256 digests.
+pub const DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_ROTATION_WAL_ACTIVE_SHA256);
+
+/// Validated [`DomainTag`] for local receipt-journal rotation-WAL previous sealed-index SHA-256
+/// digests.
+pub const DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256);
+
+/// Validated [`DomainTag`] for local receipt-journal rotation-WAL next sealed-index SHA-256
+/// digests.
+pub const DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256);
+
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -347,29 +444,47 @@ mod tests {
 
     #[test]
     fn domain_separation_prefixes_match_profile_labels_and_are_prefix_free() {
-        let entries: &[(&str, &[u8])] = &[
-            (PLAN_CANONICAL_DIGEST_PROFILE, DOMAIN_PLAN_CANONICAL_SHA512),
-            (CAS_OBJECT_DIGEST_PROFILE, DOMAIN_CAS_OBJECT_SHA256),
-            (LEGACY_RECORD_ID_DIGEST_PROFILE, LEGACY_RECORD_ID_DOMAIN),
+        let entries: &[(&str, &[u8], DomainTag<'static>)] = &[
+            (
+                PLAN_CANONICAL_DIGEST_PROFILE,
+                DOMAIN_PLAN_CANONICAL_SHA512,
+                DOMAIN_PLAN_CANONICAL_SHA512_TAG,
+            ),
+            (
+                CAS_OBJECT_DIGEST_PROFILE,
+                DOMAIN_CAS_OBJECT_SHA256,
+                DOMAIN_CAS_OBJECT_SHA256_TAG,
+            ),
+            (
+                LEGACY_RECORD_ID_DIGEST_PROFILE,
+                LEGACY_RECORD_ID_DOMAIN,
+                LEGACY_RECORD_ID_DOMAIN_TAG,
+            ),
             (
                 EVIDENCE_OUTER_SIGNING_V1_PROFILE,
                 DOMAIN_EVIDENCE_OUTER_SIGNING_V1,
+                DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG,
             ),
             (
                 ROTATION_WAL_ACTIVE_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_ACTIVE_SHA256,
+                DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG,
             ),
             (
                 ROTATION_WAL_SEALED_PREV_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256,
+                DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
             ),
             (
                 ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
+                DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
             ),
         ];
 
-        for &(profile, prefix) in entries {
+        for &(profile, prefix, tag) in entries {
+            assert_eq!(DomainTag::new(prefix), Ok(tag));
+            assert_eq!(tag.as_bytes(), prefix);
             assert_eq!(prefix, format!("{profile}\0").as_bytes());
             assert_eq!(prefix.last(), Some(&0u8));
             assert!(!profile.as_bytes().contains(&0u8));
@@ -403,8 +518,8 @@ mod tests {
             );
         }
 
-        for (i, &(_, a)) in entries.iter().enumerate() {
-            for (j, &(_, b)) in entries.iter().enumerate() {
+        for (i, &(_, a, _)) in entries.iter().enumerate() {
+            for (j, &(_, b, _)) in entries.iter().enumerate() {
                 if i != j {
                     assert_ne!(a, b, "duplicate domain-separation prefix at {i} and {j}");
                     assert!(
@@ -414,5 +529,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn domain_tag_rejects_empty_unterminated_and_interior_nul_inputs() -> Result<(), DomainTagError>
+    {
+        assert_eq!(
+            DomainTag::new(b""),
+            Err(DomainTagError::MissingPrefixOrTrailingNul)
+        );
+        assert_eq!(
+            DomainTag::new(b"\0"),
+            Err(DomainTagError::MissingPrefixOrTrailingNul)
+        );
+        assert_eq!(
+            DomainTag::new(b"munio:test:sha256:v1"),
+            Err(DomainTagError::MissingPrefixOrTrailingNul)
+        );
+        assert_eq!(
+            DomainTag::new(b"a"),
+            Err(DomainTagError::MissingPrefixOrTrailingNul)
+        );
+        assert_eq!(
+            DomainTag::new(b"\0a\0"),
+            Err(DomainTagError::InteriorNul { index: 0 })
+        );
+        assert_eq!(
+            DomainTag::new(b"munio:a\0b\0"),
+            Err(DomainTagError::InteriorNul { index: 7 })
+        );
+        assert_eq!(
+            DomainTag::new(b"munio:a\0\0"),
+            Err(DomainTagError::InteriorNul { index: 7 })
+        );
+        let minimal = DomainTag::new(b"a\0")?;
+        assert_eq!(minimal.as_bytes(), b"a\0");
+        assert_eq!(
+            format!("{}", DomainTagError::MissingPrefixOrTrailingNul),
+            "domain tag must be non-empty and end with a trailing NUL byte"
+        );
+        assert_eq!(
+            format!("{}", DomainTagError::InteriorNul { index: 7 }),
+            "domain tag contains an interior NUL byte at index 7"
+        );
+        Ok(())
     }
 }
