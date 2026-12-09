@@ -131,6 +131,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `munio-store-local` and `munio-kernel` with enforced mandatory `kani::cover!` reachability,
   unreachable user-assertion rejection, a zero cover-exemption ceiling (`ci/gates.toml`), and zero
   third-party dependencies.
+- Dependency-free deterministic generative parser property targets backed by a shared unpublished
+  test-support crate (`munio-test-support` with strict fail-closed `MUNIO_FUZZ_SEED` /
+  `MUNIO_FUZZ_ITERATIONS` validation, `0x`/`0X` hex seed parsing, documented iteration ceilings,
+  and per-target seed/budget logging) across `munio-contracts` (`MCJ-1` canonicalization
+  idempotence and `MNB-1` header/full-range path admission), `munio-evidence` (`0.2` schema
+  admission and lossless legacy `0.1` read-only adaptation with byte-for-byte original and
+  signing-payload verification), and `munio-store-local` (persisted floor, receipt-journal, and
+  staging record decoders with structured malformed-input rejection), exercised on a bounded
+  varying-seed schedule in `.github/workflows/scheduled.yml`.
 
 ### Changed
 - Retired all remaining Kani `kani::cover!` reachability exemptions across `munio-contracts`

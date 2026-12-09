@@ -13,5 +13,8 @@ munio-contracts = { path = "../munio-contracts", version = "=0.1.0" }
 munio-crypto = { path = "../munio-crypto", version = "=0.1.0" }
 munio-kernel = { path = "../munio-kernel", version = "=0.1.0" }
 
+[dev-dependencies]
+munio-test-support = { version = "=0.1.0", path = "../munio-test-support" }
+
 [lints]
 workspace = true

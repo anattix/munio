@@ -8983,4 +8983,111 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn receipt_persisted_decoders_property_roundtrip_and_no_panic() -> Result<(), String> {
+        let config = munio_test_support::PropRunConfig::from_env(0x5243_5054_5052_4f50, 0x22)
+            .map_err(|err| err.to_string())?;
+        config.announce("receipt_persisted_decoders_property_roundtrip_and_no_panic");
+        let mut rng = config.rng();
+
+        for iter in 0..config.iterations {
+            let mut d512 = [0_u8; 64];
+            for chunk in d512.as_chunks_mut::<8>().0 {
+                chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+            }
+            let tenant = TenantId::parse(&format!(
+                "11111111-2222-3333-4444-{:012x}",
+                rng.next_u64() & 0xffff_ffff_ffff
+            ))
+            .map_err(|err| format!("tenant parse failed: {err}"))?;
+            let record = ReceiptRecord::new(
+                rid(&format!("rcpt-{:016x}-{}", rng.next_u64(), iter)),
+                tenant,
+                rng.next_u64(),
+                Sha512Digest::from_bytes(d512),
+            );
+            let encoded_rcpt = encode_receipt(&record);
+            assert_eq!(
+                decode_receipt(&encoded_rcpt).map_err(|err| err.to_string())?,
+                record
+            );
+
+            let gen_num = (rng.next_u64() % 99_999_999).saturating_add(1);
+            let mut d256_a = [0_u8; 32];
+            let mut d256_b = [0_u8; 32];
+            let mut d256_c = [0_u8; 32];
+            for chunk in d256_a.as_chunks_mut::<8>().0 {
+                chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+            }
+            for chunk in d256_b.as_chunks_mut::<8>().0 {
+                chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+            }
+            for chunk in d256_c.as_chunks_mut::<8>().0 {
+                chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+            }
+            let rotated_records = 1 + rng.next_usize(1_000);
+            let total_sealed = rotated_records + rng.next_usize(1_000);
+            let wal = RotationWalEntry {
+                generation: format!("{RECEIPTS_JOURNAL_FILE}.gen.{gen_num:08}"),
+                generation_number: gen_num,
+                active_len: (rng.next_u64() % 1_000_000).saturating_add(1),
+                active_digest: Sha256Digest::from_bytes(d256_a),
+                sealed_prev_len: rng.next_u64() % 1_000_000,
+                sealed_prev_digest: Sha256Digest::from_bytes(d256_b),
+                sealed_next_len: (rng.next_u64() % 1_000_000).saturating_add(1),
+                sealed_next_digest: Sha256Digest::from_bytes(d256_c),
+                rotated_records,
+                total_sealed_records: total_sealed,
+            };
+            let encoded_wal = encode_rotation_wal(&wal);
+            assert_eq!(
+                decode_rotation_wal(&encoded_wal).map_err(|err| err.to_string())?,
+                wal
+            );
+
+            let encoded_meta = encode_generations_meta(gen_num);
+            assert_eq!(
+                decode_generations_meta(&encoded_meta).map_err(|err| err.to_string())?,
+                gen_num
+            );
+
+            // Mutated and arbitrary strings must never panic; any admitted decode must round-trip.
+            let mut raw = match iter % 3 {
+                0 => encoded_rcpt.into_bytes(),
+                1 => encoded_wal.into_bytes(),
+                _ => encoded_meta.into_bytes(),
+            };
+            if !raw.is_empty() {
+                let flips = 1 + rng.next_usize(5);
+                for _ in 0..flips {
+                    let pos = rng.next_usize(raw.len());
+                    raw[pos] = rng.next_u8();
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            if let Ok(decoded) = decode_receipt(&text) {
+                assert_eq!(
+                    decode_receipt(&encode_receipt(&decoded)).map_err(|err| err.to_string())?,
+                    decoded
+                );
+            }
+            if let Ok(decoded) = decode_rotation_wal(&text) {
+                assert_eq!(
+                    decode_rotation_wal(&encode_rotation_wal(&decoded))
+                        .map_err(|err| err.to_string())?,
+                    decoded
+                );
+            }
+            if let Ok(decoded) = decode_generations_meta(&text) {
+                assert!(decoded > 0);
+                assert_eq!(
+                    decode_generations_meta(&encode_generations_meta(decoded))
+                        .map_err(|err| err.to_string())?,
+                    decoded
+                );
+            }
+        }
+        Ok(())
+    }
 }

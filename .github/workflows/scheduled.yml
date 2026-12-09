@@ -25,3 +25,26 @@ jobs:
           cargo test --workspace --locked
           cargo xtask policy-check
           cargo xtask hygiene
+
+  parser-property-targets:
+    name: Bounded Parser Property Targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      MUNIO_FUZZ_ITERATIONS: "16384"
+      MUNIO_FUZZ_SEED: "${{ github.run_id }}"
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pre-build parser property targets
+        run: |
+          timeout 300 cargo test --locked --no-run -p munio-contracts -p munio-evidence -p munio-store-local
+      - name: Run bounded generative parser property targets
+        run: |
+          echo "Scheduled property-target config: MUNIO_FUZZ_SEED=${MUNIO_FUZZ_SEED} MUNIO_FUZZ_ITERATIONS=${MUNIO_FUZZ_ITERATIONS}"
+          timeout 240 cargo test --locked -p munio-contracts --test parser_properties -- --nocapture
+          timeout 240 cargo test --locked -p munio-evidence --test parser_properties -- --nocapture
+          timeout 240 cargo test --locked -p munio-store-local --lib persisted_decoders_property -- --nocapture
+          timeout 240 cargo test --locked -p munio-store-local --lib staging_persisted_framing_decoders_property -- --nocapture

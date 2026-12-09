@@ -23,6 +23,9 @@ dependencies = [
 [[package]]
 name = "munio-contracts"
 version = "0.1.0"
+dependencies = [
+ "munio-test-support",
+]
 
 [[package]]
 name = "munio-crypto"
@@ -37,6 +40,7 @@ version = "0.1.0"
 dependencies = [
  "munio-contracts",
  "munio-crypto",
+ "munio-test-support",
 ]
 
 [[package]]
@@ -53,6 +57,7 @@ dependencies = [
  "munio-contracts",
  "munio-crypto",
  "munio-kernel",
+ "munio-test-support",
 ]
 
 [[package]]
@@ -61,6 +66,10 @@ version = "0.1.0"
 dependencies = [
  "munio-contracts",
 ]
+
+[[package]]
+name = "munio-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "xtask"
