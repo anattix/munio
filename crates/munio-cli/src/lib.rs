@@ -519,7 +519,7 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         }
     };
 
-    let Ok(action_count) = i64::try_from(compiled.snapshot.actions.len()) else {
+    let Ok(action_count) = i64::try_from(compiled.snapshot().actions.len()) else {
         let _ = writeln!(io.stderr, "error: action count exceeds safe integer range");
         return MunioExitCode::ValidationError;
     };
@@ -531,15 +531,9 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         return MunioExitCode::ValidationError;
     }
 
-    let plan_canonical_sha512 = digest_plan_canonical(&compiled.canonical_bytes);
-    let cas_object_sha256 = digest_cas_object(&compiled.canonical_bytes);
-    let canonical_str = match String::from_utf8(compiled.canonical_bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = writeln!(io.stderr, "error: canonical bytes were not valid UTF-8");
-            return MunioExitCode::GeneralError;
-        }
-    };
+    let plan_canonical_sha512 = digest_plan_canonical(compiled.canonical_bytes());
+    let cas_object_sha256 = digest_cas_object(compiled.canonical_bytes());
+    let (snapshot, canonical_str) = compiled.into_parts();
 
     let envelope_max_string_bytes = MCJ1_MAX_STRING_BYTES
         .saturating_add(canonical_str.len())
@@ -548,16 +542,13 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let mut obj = BTreeMap::new();
     obj.insert(
         "schema_version".to_owned(),
-        JsonValue::Int(compiled.snapshot.schema_version),
+        JsonValue::Int(snapshot.schema_version),
     );
     obj.insert(
         "tenant_id".to_owned(),
-        JsonValue::String(compiled.snapshot.tenant_id.as_str().to_owned()),
+        JsonValue::String(snapshot.tenant_id.as_str().to_owned()),
     );
-    obj.insert(
-        "plan_id".to_owned(),
-        JsonValue::String(compiled.snapshot.plan_id),
-    );
+    obj.insert("plan_id".to_owned(), JsonValue::String(snapshot.plan_id));
     obj.insert("action_count".to_owned(), JsonValue::Int(action_count));
     obj.insert(
         "digest_profile".to_owned(),
@@ -660,7 +651,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         }
     };
 
-    let computed = digest_plan_canonical(&compiled.canonical_bytes);
+    let computed = digest_plan_canonical(compiled.canonical_bytes());
     if let Some(expected) = expected_sha512
         && computed != expected
     {
@@ -673,12 +664,10 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         return MunioExitCode::ValidationError;
     }
 
+    let (snapshot, _) = compiled.into_parts();
     let mut obj = BTreeMap::new();
     obj.insert("status".to_owned(), JsonValue::String("valid".to_owned()));
-    obj.insert(
-        "plan_id".to_owned(),
-        JsonValue::String(compiled.snapshot.plan_id),
-    );
+    obj.insert("plan_id".to_owned(), JsonValue::String(snapshot.plan_id));
     obj.insert(
         "digest_profile".to_owned(),
         JsonValue::String(PLAN_CANONICAL_DIGEST_PROFILE.to_owned()),
