@@ -25,3 +25,21 @@ jobs:
           cargo test --workspace --locked
           cargo xtask policy-check
           cargo xtask hygiene
+
+  parser-property-targets:
+    name: Bounded Parser Property Targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      MUNIO_FUZZ_ITERATIONS: "16384"
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run bounded generative parser property targets
+        run: |
+          timeout 600 cargo test --locked -p munio-contracts --test parser_properties
+          timeout 600 cargo test --locked -p munio-evidence --test parser_properties
+          timeout 600 cargo test --locked -p munio-store-local --lib persisted_decoders_property
+          timeout 600 cargo test --locked -p munio-store-local --lib staging_persisted_framing_decoders_property

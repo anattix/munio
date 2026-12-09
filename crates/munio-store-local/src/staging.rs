@@ -3261,4 +3261,74 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
         Ok(())
     }
+
+    #[test]
+    fn staging_persisted_framing_decoders_property_invariants() -> Result<(), LocalStoreError> {
+        let iterations = std::env::var("MUNIO_FUZZ_ITERATIONS")
+            .ok()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(256);
+        let mut state = std::env::var("MUNIO_FUZZ_SEED")
+            .ok()
+            .and_then(|raw| {
+                raw.strip_prefix("0x").map_or_else(
+                    || raw.parse::<u64>().ok(),
+                    |hex| u64::from_str_radix(hex, 16).ok(),
+                )
+            })
+            .unwrap_or(0x5354_4147_4550_524f)
+            ^ 0x23;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        for _ in 0..iterations {
+            let val = next_u64();
+            let decimal = val.to_string();
+            assert_eq!(parse_canonical_u64(&decimal, "test")?, val);
+
+            let gen_num = (next_u64() % 99_999_999).saturating_add(1);
+            let suffix = format!("{gen_num:08}");
+            assert_eq!(parse_generation_suffix(&suffix)?, gen_num);
+
+            let len = usize::try_from(next_u64() % 256).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                bytes.push(u8::try_from(next_u64() & 0xff).unwrap_or(0));
+            }
+            let text = String::from_utf8_lossy(&bytes);
+
+            if let Ok(parsed) = parse_canonical_u64(&text, "fuzz") {
+                assert_eq!(parsed.to_string(), text.as_ref());
+            }
+            if let Ok(lines) = split_lf_lines(&text, "cr") {
+                assert!(!text.contains('\r'));
+                if !text.is_empty() {
+                    assert!(text.ends_with('\n'));
+                }
+                let reconstructed = if lines.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", lines.join("\n"))
+                };
+                assert_eq!(reconstructed, text.as_ref());
+            }
+            if validate_confined_file_name(&text).is_ok() {
+                assert!(!text.is_empty());
+                assert!(!text.contains('/'));
+                assert!(!text.contains('\\'));
+                assert!(!text.contains('\0'));
+                assert_ne!(text.as_ref(), ".");
+                assert_ne!(text.as_ref(), "..");
+            }
+            let _ = is_munio_orphan_temp_name(&text);
+            let _ = parse_generation_suffix(&text);
+        }
+        Ok(())
+    }
 }
