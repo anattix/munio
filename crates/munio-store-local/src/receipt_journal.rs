@@ -108,6 +108,9 @@ pub const DEFAULT_MAX_RECEIPTS_PER_TENANT: usize = 256;
 const RECEIPT_RECORD_VERSION: &str = "rcpt-v1";
 const RECEIPTS_JOURNAL_FILE: &str = "receipts.journal";
 const RECEIPTS_SEALED_INDEX_FILE: &str = "receipts.sealed.index";
+const RECEIPTS_GENERATIONS_META_FILE: &str = "receipts.generations.meta";
+const RECEIPTS_GENERATIONS_META_VERSION: &str = "gen-meta-v1";
+const MAX_GENERATIONS_META_BYTES: u64 = 128;
 const ROTATION_WAL_FILE: &str = "rotation.wal";
 const ROTATION_WAL_VERSION: &str = "rot-v2";
 const MAX_ROTATION_WAL_BYTES: u64 = 4096;
@@ -293,6 +296,7 @@ fn has_shared_witness_registry_entry_for_dir(dir: &Path) -> Result<bool, LocalSt
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RotationWalEntry {
     generation: String,
+    generation_number: u64,
     active_len: u64,
     active_digest: Sha256Digest,
     sealed_prev_len: u64,
@@ -323,6 +327,69 @@ fn parse_canonical_usize(raw: &str, msg: &'static str) -> Result<usize, LocalSto
     usize::try_from(val).map_err(|_| LocalStoreError::CorruptedRecord(msg))
 }
 
+fn parse_rotation_generation_number(generation: &str) -> Result<u64, LocalStoreError> {
+    let gen_prefix = format!("{RECEIPTS_JOURNAL_FILE}.gen.");
+    let Some(gen_suffix) = generation.strip_prefix(&gen_prefix) else {
+        return Err(LocalStoreError::CorruptedRecord(
+            "invalid generation name in rotation WAL",
+        ));
+    };
+    parse_generation_suffix(gen_suffix)
+}
+
+fn encode_generations_meta(highest_generation: u64) -> String {
+    format!("{RECEIPTS_GENERATIONS_META_VERSION}|{highest_generation}\n")
+}
+
+fn decode_generations_meta(raw: &str) -> Result<u64, LocalStoreError> {
+    let lines = split_lf_lines(raw, "non-canonical generations metadata")?;
+    let [line] = lines.as_slice() else {
+        return Err(LocalStoreError::CorruptedRecord(
+            "generations metadata must contain exactly one line",
+        ));
+    };
+    let mut parts = line.split('|');
+    let (Some(version), Some(gen_str), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(LocalStoreError::CorruptedRecord(
+            "invalid generations metadata format",
+        ));
+    };
+    if version != RECEIPTS_GENERATIONS_META_VERSION {
+        return Err(LocalStoreError::CorruptedRecord(
+            "invalid generations metadata version",
+        ));
+    }
+    let highest_gen = parse_canonical_u64(gen_str, "invalid generations metadata count")?;
+    if highest_gen == 0 {
+        return Err(LocalStoreError::CorruptedRecord(
+            "generations metadata count must be non-zero",
+        ));
+    }
+    Ok(highest_gen)
+}
+
+fn has_generations_meta(root: &Path) -> Result<bool, LocalStoreError> {
+    let meta_path = root.join(RECEIPTS_GENERATIONS_META_FILE);
+    Ok(open_regular_file_read(&meta_path)?.is_some())
+}
+
+fn read_generations_meta_strict(root: &Path) -> Result<Option<u64>, LocalStoreError> {
+    let meta_path = root.join(RECEIPTS_GENERATIONS_META_FILE);
+    let Some((file, _fmeta)) = open_regular_file_read(&meta_path)? else {
+        return Ok(None);
+    };
+    let bytes =
+        read_bounded_from_file(file, MAX_GENERATIONS_META_BYTES).map_err(|err| match err {
+            LocalStoreError::InvalidInput(_) => LocalStoreError::CorruptedRecord(
+                "generations metadata exceeds maximum permitted size",
+            ),
+            other => other,
+        })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
+    decode_generations_meta(&text).map(Some)
+}
+
 fn decode_rotation_wal(raw: &str) -> Result<RotationWalEntry, LocalStoreError> {
     if raw.contains('\r') {
         return Err(LocalStoreError::CorruptedRecord(
@@ -351,13 +418,7 @@ fn decode_rotation_wal(raw: &str) -> Result<RotationWalEntry, LocalStoreError> {
     let generation = parts.next().ok_or(LocalStoreError::CorruptedRecord(
         "missing generation name in rotation WAL",
     ))?;
-    let gen_prefix = format!("{RECEIPTS_JOURNAL_FILE}.gen.");
-    let Some(gen_suffix) = generation.strip_prefix(&gen_prefix) else {
-        return Err(LocalStoreError::CorruptedRecord(
-            "invalid generation name in rotation WAL",
-        ));
-    };
-    let _ = parse_generation_suffix(gen_suffix)?;
+    let generation_number = parse_rotation_generation_number(generation)?;
     let active_len = parse_canonical_u64(
         parts.next().ok_or(LocalStoreError::CorruptedRecord(
             "missing active length in rotation WAL",
@@ -424,6 +485,7 @@ fn decode_rotation_wal(raw: &str) -> Result<RotationWalEntry, LocalStoreError> {
     }
     Ok(RotationWalEntry {
         generation: String::from(generation),
+        generation_number,
         active_len,
         active_digest,
         sealed_prev_len,
@@ -677,6 +739,14 @@ fn apply_rotation_wal_locked(
         b"",
         max_active_bytes,
     )?;
+    let gen_meta_body = encode_generations_meta(wal.generation_number);
+    let _ = atomic_write_raw_in_verified_dir(
+        root,
+        root_id,
+        RECEIPTS_GENERATIONS_META_FILE,
+        gen_meta_body.as_bytes(),
+        MAX_GENERATIONS_META_BYTES,
+    )?;
     let _ = verify_existing_plain_dir_with_identity(root, Some(root_id))?;
     fs::remove_file(root.join(ROTATION_WAL_FILE))?;
     sync_dir_identity(root, root_id)?;
@@ -708,16 +778,46 @@ fn apply_rotation_wal_locked(
     })
 }
 
-type IndexedReceipts = (Vec<ReceiptRecord>, BTreeMap<(TenantId, ReceiptId), usize>);
+type IndexedReceipts = (
+    Vec<ReceiptRecord>,
+    BTreeMap<(TenantId, ReceiptId), usize>,
+    u64,
+);
 
 fn load_archived_generation_records(
     root: &Path,
     max_archive_bytes: u64,
+    strict_meta: bool,
 ) -> Result<Option<IndexedReceipts>, LocalStoreError> {
     let generations = list_contiguous_generation_files(root, RECEIPTS_JOURNAL_FILE)?;
-    if generations.is_empty() {
-        return Ok(None);
+    if strict_meta {
+        let recorded_highest = read_generations_meta_strict(root)?;
+        if generations.is_empty() {
+            if recorded_highest.is_some() {
+                return Err(LocalStoreError::CorruptedRecord(
+                    "generations metadata present without archived receipt generations",
+                ));
+            }
+            return Ok(None);
+        }
+        let Some(highest_gen) = recorded_highest else {
+            return Err(LocalStoreError::CorruptedRecord(
+                "missing generations metadata for archived receipt generations",
+            ));
+        };
+        if highest_gen != generations.len() as u64 {
+            return Err(LocalStoreError::CorruptedRecord(
+                "archived receipt generations do not match recorded highest generation",
+            ));
+        }
+    } else {
+        let meta_path = root.join(RECEIPTS_GENERATIONS_META_FILE);
+        let _ = open_regular_file_read(&meta_path)?;
+        if generations.is_empty() {
+            return Ok(None);
+        }
     }
+    let highest_gen = generations.len() as u64;
     let empty_entries: &[ReceiptRecord] = &[];
     let empty_index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
     let mut entries: Vec<ReceiptRecord> = Vec::new();
@@ -743,7 +843,7 @@ fn load_archived_generation_records(
             entries.push(record);
         }
     }
-    Ok(Some((entries, index)))
+    Ok(Some((entries, index, highest_gen)))
 }
 
 fn recover_rotation_wal_locked(
@@ -760,21 +860,23 @@ fn recover_rotation_wal_locked(
     apply_rotation_wal_locked(root_id, root, &wal, max_active_bytes, max_sealed_bytes).map(Some)
 }
 
-/// Policy governing how sealed-index archive rebuilds handle records that are present in a
-/// decodable existing `receipts.sealed.index` but absent from (or differing from) the surviving
-/// `receipts.journal.gen.*` archive files.
+/// Policy governing how sealed-index archive rebuilds handle generation-metadata mismatches and
+/// existing `receipts.sealed.index` records or undecodable bytes that cannot be proved preserved
+/// by the surviving `receipts.journal.gen.*` archive files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealedIndexRebuildPolicy {
-    /// Fail closed with [`LocalStoreError::CorruptedRecord`] if an existing decodable
-    /// `receipts.sealed.index` contains any record not preserved identically by the surviving
-    /// contiguous `1..=N` archive generations (for example, after tail archive deletion or
-    /// diverging valid-record replacement).
+    /// Fail closed with [`LocalStoreError::CorruptedRecord`] if `receipts.generations.meta` is
+    /// missing, corrupt, or disagrees with the surviving contiguous `1..=N` archive generations,
+    /// if an existing `receipts.sealed.index` contains any recoverable record not preserved
+    /// identically by those archives, or if an existing `receipts.sealed.index` contains
+    /// undecodable/non-canonical bytes that cannot be proved to be a subset of the archives.
     PreserveExisting,
-    /// Explicitly authorize rebuilding `receipts.sealed.index` from the surviving contiguous
-    /// `1..=N` archive generations even when a decodable existing `receipts.sealed.index`
-    /// contains additional or differing receipts (quarantining the existing index before
-    /// replacement). Intended only for explicit operator recovery after acknowledged tail
-    /// archive loss or sealed-index tampering.
+    /// Explicitly authorize rebuilding `receipts.sealed.index` (and reconciling
+    /// `receipts.generations.meta`) from the surviving contiguous `1..=N` archive generations even
+    /// when tail archives were lost or an existing `receipts.sealed.index` contains additional,
+    /// differing, or undecodable bytes (quarantining replaced files before overwrite). Intended
+    /// only for explicit operator recovery after acknowledged tail archive loss or sealed-index
+    /// tampering.
     AcceptReceiptLoss,
 }
 
@@ -1005,6 +1107,14 @@ impl JournalState {
         self.sealed_tenant_counts.len() + extra_active
     }
 
+    fn any_tenant_exceeds_quota(&self, max_receipts_per_tenant: usize) -> bool {
+        self.sealed_tenant_counts
+            .keys()
+            .chain(self.active_tenant_counts.keys())
+            .any(|tenant_id| self.tenant_receipt_count(tenant_id) > max_receipts_per_tenant)
+    }
+
+    #[cfg(test)]
     fn has_sealed_for(&self, tenant_id: &TenantId) -> bool {
         self.sealed_tenant_counts
             .get(tenant_id)
@@ -1013,6 +1123,7 @@ impl JournalState {
             > 0
     }
 
+    #[cfg(test)]
     fn has_active_for(&self, tenant_id: &TenantId) -> bool {
         self.active_tenant_counts
             .get(tenant_id)
@@ -1211,6 +1322,7 @@ impl JournalState {
         let Some((file, fmeta)) = open_regular_file_read(&path)? else {
             if !self.sealed_entries.is_empty()
                 || has_generation_archives(root, RECEIPTS_JOURNAL_FILE)?
+                || has_generations_meta(root)?
             {
                 return Err(LocalStoreError::CorruptedRecord(
                     "sealed receipt index is missing despite rotated receipt history",
@@ -1272,7 +1384,8 @@ impl JournalState {
         )?;
         if records.is_empty()
             && (!self.sealed_entries.is_empty()
-                || has_generation_archives(root, RECEIPTS_JOURNAL_FILE)?)
+                || has_generation_archives(root, RECEIPTS_JOURNAL_FILE)?
+                || has_generations_meta(root)?)
         {
             return Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index is empty despite rotated receipt history",
@@ -1304,10 +1417,11 @@ impl JournalState {
             }
         }
         // On open and on every full sealed reload, cross-check `receipts.sealed.index` against the
-        // exact union of retained `receipts.journal.gen.*` archives so valid-prefix truncation or
-        // valid-record replacement cannot silently erase committed history across reopens.
-        if let Some((archive_entries, _archive_index)) =
-            load_archived_generation_records(root, max_active_bytes.max(max_sealed_bytes))?
+        // exact union of retained `receipts.journal.gen.*` archives and `receipts.generations.meta`
+        // so valid-prefix truncation, valid-record replacement, or tail archive deletion cannot
+        // silently erase committed history across reopens.
+        if let Some((archive_entries, _archive_index, _highest_gen)) =
+            load_archived_generation_records(root, max_active_bytes.max(max_sealed_bytes), true)?
         {
             if rebuilt_entries.len() != archive_entries.len() {
                 return Err(LocalStoreError::CorruptedRecord(
@@ -1744,6 +1858,11 @@ impl DurableReceiptJournal {
                 "existing admitted tenants exceed configured max_tenants limit",
             ));
         }
+        if state.any_tenant_exceeds_quota(max_receipts_per_tenant) {
+            return Err(LocalStoreError::CapacityExceeded(
+                "existing tenant receipts exceed configured max_receipts_per_tenant limit",
+            ));
+        }
         Ok(Self {
             root,
             root_id,
@@ -1764,7 +1883,8 @@ impl DurableReceiptJournal {
     /// `min(max_active_bytes, max_sealed_bytes)`, guaranteeing every admitted tenant a dedicated
     /// reserved byte capacity in both active and sealed storage. Also fails closed with
     /// [`LocalStoreError::CapacityExceeded`] when reopening a store whose already-admitted tenant
-    /// count exceeds `max_tenants`.
+    /// count exceeds `max_tenants` or where any already-admitted tenant holds more retained
+    /// receipts (across sealed and active generations) than `max_receipts_per_tenant`.
     ///
     /// # Errors
     ///
@@ -2038,6 +2158,25 @@ impl DurableReceiptJournal {
         Ok(())
     }
 
+    fn ensure_existing_files_durable_locked(
+        &self,
+        state: &mut JournalState,
+    ) -> Result<(), LocalStoreError> {
+        let sealed_path = self.root.join(RECEIPTS_SEALED_INDEX_FILE);
+        match fs::symlink_metadata(&sealed_path) {
+            Ok(_) => self.ensure_sealed_durable_locked(state)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        }
+        let active_path = self.journal_path();
+        match fs::symlink_metadata(&active_path) {
+            Ok(_) => self.ensure_active_durable_locked(state)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn sync_stats(&self) -> (usize, usize, usize, usize) {
         let guard = self.lock_state_for_test();
@@ -2173,8 +2312,10 @@ impl DurableReceiptJournal {
         let sealed_prev_digest =
             sha256_domain(DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256, sealed_prev_bytes);
         let generation = next_generation_file_name(&self.root, RECEIPTS_JOURNAL_FILE)?;
+        let generation_number = parse_rotation_generation_number(&generation)?;
         let wal = RotationWalEntry {
             generation,
+            generation_number,
             active_len: raw_active.len() as u64,
             active_digest: sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256, &raw_active),
             sealed_prev_len,
@@ -2408,28 +2549,41 @@ impl DurableReceiptJournal {
         else {
             return Ok(());
         };
-        let Ok(existing_text) = std::str::from_utf8(&existing_bytes) else {
+        if existing_bytes.is_empty() {
             return Ok(());
-        };
-        let empty_entries: &[ReceiptRecord] = &[];
-        let empty_index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
-        let Ok(existing_records) = parse_receipt_chunk_into(
-            existing_text,
-            &(empty_entries, &empty_index),
-            &(empty_entries, &empty_index),
-        ) else {
-            return Ok(());
-        };
-        for existing in &existing_records {
+        }
+        let mut saw_unparseable =
+            !existing_bytes.ends_with(b"\n") || existing_bytes.contains(&b'\r');
+        let slice = existing_bytes
+            .strip_suffix(b"\n")
+            .unwrap_or(&existing_bytes);
+        for raw_line in slice.split(|&b| b == b'\n') {
+            if raw_line.is_empty() {
+                saw_unparseable = true;
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(raw_line) else {
+                saw_unparseable = true;
+                continue;
+            };
+            let Ok(existing) = decode_receipt(line) else {
+                saw_unparseable = true;
+                continue;
+            };
             let key = (existing.tenant_id.clone(), existing.receipt_id.clone());
             match archive_index.get(&key) {
-                Some(&idx) if archive_entries.get(idx) == Some(existing) => {}
+                Some(&idx) if archive_entries.get(idx) == Some(&existing) => {}
                 _ => {
                     return Err(LocalStoreError::CorruptedRecord(
                         "existing sealed receipt index contains records not preserved by archived generations",
                     ));
                 }
             }
+        }
+        if saw_unparseable {
+            return Err(LocalStoreError::CorruptedRecord(
+                "existing sealed receipt index contains undecodable bytes; use AcceptReceiptLoss to overwrite",
+            ));
         }
         Ok(())
     }
@@ -2439,15 +2593,19 @@ impl DurableReceiptJournal {
         max_active_bytes: u64,
         max_sealed_bytes: u64,
         policy: SealedIndexRebuildPolicy,
-    ) -> Result<(String, usize), LocalStoreError> {
-        let Some((archive_entries, archive_index)) =
-            load_archived_generation_records(root, max_active_bytes.max(max_sealed_bytes))?
+    ) -> Result<(String, usize, u64), LocalStoreError> {
+        let strict_meta = policy == SealedIndexRebuildPolicy::PreserveExisting;
+        let Some((archive_entries, archive_index, highest_gen)) = load_archived_generation_records(
+            root,
+            max_active_bytes.max(max_sealed_bytes),
+            strict_meta,
+        )?
         else {
             return Err(LocalStoreError::InvalidInput(
                 "no archived receipt generations exist to rebuild sealed index",
             ));
         };
-        if policy == SealedIndexRebuildPolicy::PreserveExisting {
+        if strict_meta {
             Self::verify_existing_sealed_index_preserved(
                 root,
                 max_sealed_bytes,
@@ -2477,13 +2635,14 @@ impl DurableReceiptJournal {
                 &(empty_entries, &empty_index),
             )?;
         }
-        Ok((encoded, archive_entries.len()))
+        Ok((encoded, archive_entries.len(), highest_gen))
     }
 
     fn install_rebuilt_sealed_index_locked(
         root_id: &DirIdentity,
         root: &Path,
         encoded: &str,
+        highest_gen: u64,
         max_sealed_bytes: u64,
     ) -> Result<(), LocalStoreError> {
         let sealed_path = root.join(RECEIPTS_SEALED_INDEX_FILE);
@@ -2501,6 +2660,26 @@ impl DurableReceiptJournal {
                 max_sealed_bytes,
             )?;
         }
+        let meta_path = root.join(RECEIPTS_GENERATIONS_META_FILE);
+        let expected_meta = encode_generations_meta(highest_gen);
+        let max_meta_read = max_sealed_bytes.max(MAX_GENERATIONS_META_BYTES);
+        let existing_meta = read_bounded_or_capacity(
+            &meta_path,
+            max_meta_read,
+            "generations metadata exceeds configured capacity bound",
+        )?;
+        let need_meta_write = existing_meta.as_deref() != Some(expected_meta.as_bytes());
+        if let Some(existing_meta_bytes) = existing_meta
+            && existing_meta_bytes != expected_meta.as_bytes()
+        {
+            let _ = quarantine_corrupt_wal_bytes_in_verified_dir(
+                root,
+                root_id,
+                RECEIPTS_GENERATIONS_META_FILE,
+                &existing_meta_bytes,
+                max_meta_read,
+            )?;
+        }
         invalidate_shared_witness(root_id, root, JournalFileKind::SealedIndex)?;
         let _ = atomic_write_raw_in_verified_dir(
             root,
@@ -2509,6 +2688,15 @@ impl DurableReceiptJournal {
             encoded.as_bytes(),
             max_sealed_bytes,
         )?;
+        if need_meta_write {
+            let _ = atomic_write_raw_in_verified_dir(
+                root,
+                root_id,
+                RECEIPTS_GENERATIONS_META_FILE,
+                expected_meta.as_bytes(),
+                MAX_GENERATIONS_META_BYTES,
+            )?;
+        }
         let sealed_meta = fs::symlink_metadata(&sealed_path)?;
         record_shared_witness(
             root_id,
@@ -2578,7 +2766,7 @@ impl DurableReceiptJournal {
                 Err(err) => return Err(err),
             }
         }
-        let (encoded, rebuilt_count) = Self::validate_and_encode_rebuilt_sealed_index(
+        let (encoded, rebuilt_count, highest_gen) = Self::validate_and_encode_rebuilt_sealed_index(
             &root,
             max_active_bytes,
             max_sealed_bytes,
@@ -2591,7 +2779,13 @@ impl DurableReceiptJournal {
             &raw_wal,
             max_wal_read,
         )?;
-        Self::install_rebuilt_sealed_index_locked(&root_id, &root, &encoded, max_sealed_bytes)?;
+        Self::install_rebuilt_sealed_index_locked(
+            &root_id,
+            &root,
+            &encoded,
+            highest_gen,
+            max_sealed_bytes,
+        )?;
         let _ = verify_existing_plain_dir_with_identity(&root, Some(&root_id))?;
         fs::remove_file(&wal_path)?;
         sync_dir_identity(&root, &root_id)?;
@@ -2682,13 +2876,19 @@ impl DurableReceiptJournal {
                 "cannot rebuild sealed receipt index while rotation WAL is present",
             ));
         }
-        let (encoded, rebuilt_count) = Self::validate_and_encode_rebuilt_sealed_index(
+        let (encoded, rebuilt_count, highest_gen) = Self::validate_and_encode_rebuilt_sealed_index(
             &root,
             max_active_bytes,
             max_sealed_bytes,
             policy,
         )?;
-        Self::install_rebuilt_sealed_index_locked(&root_id, &root, &encoded, max_sealed_bytes)?;
+        Self::install_rebuilt_sealed_index_locked(
+            &root_id,
+            &root,
+            &encoded,
+            highest_gen,
+            max_sealed_bytes,
+        )?;
         Ok(rebuilt_count)
     }
 
@@ -2844,11 +3044,18 @@ impl DurableReceiptStore for DurableReceiptJournal {
             return Ok(false);
         }
 
-        if !state.is_tenant_admitted(&receipt.tenant_id)
-            && state.admitted_tenant_count() >= self.max_tenants
+        if state.admitted_tenant_count() > self.max_tenants
+            || (!state.is_tenant_admitted(&receipt.tenant_id)
+                && state.admitted_tenant_count() >= self.max_tenants)
         {
             return Err(LocalStoreError::CapacityExceeded(
                 "maximum admitted tenant capacity reached",
+            ));
+        }
+
+        if state.any_tenant_exceeds_quota(self.max_receipts_per_tenant) {
+            return Err(LocalStoreError::CapacityExceeded(
+                "existing tenant receipts exceed configured max_receipts_per_tenant limit",
             ));
         }
 
@@ -2951,15 +3158,8 @@ impl DurableReceiptStore for DurableReceiptJournal {
             self.max_bytes,
             self.max_sealed_bytes,
         )?;
-        if state.sealed_index.contains_key(&key) {
-            self.ensure_sealed_durable_locked(&mut state)?;
-            return Ok(true);
-        }
-        if state.active_index.contains_key(&key) {
-            self.ensure_active_durable_locked(&mut state)?;
-            return Ok(true);
-        }
-        Ok(false)
+        self.ensure_existing_files_durable_locked(&mut state)?;
+        Ok(state.sealed_index.contains_key(&key) || state.active_index.contains_key(&key))
     }
 
     fn list_receipts(&self, tenant_id: &TenantId) -> Result<Vec<ReceiptRecord>, Self::Error> {
@@ -3004,14 +3204,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
             self.max_bytes,
             self.max_sealed_bytes,
         )?;
-        let has_sealed = state.has_sealed_for(tenant_id);
-        let has_active = state.has_active_for(tenant_id);
-        if has_sealed {
-            self.ensure_sealed_durable_locked(&mut state)?;
-        }
-        if has_active {
-            self.ensure_active_durable_locked(&mut state)?;
-        }
+        self.ensure_existing_files_durable_locked(&mut state)?;
         Ok(state
             .sealed_entries
             .iter()
@@ -4685,13 +4878,21 @@ mod tests {
         assert!(seed.append_idempotent(r3.clone())?);
         drop(seed);
 
-        // Reopen with a 2-record sealed ceiling (`line_len * 2`, `max_receipts_per_tenant = 1`
-        // so `max_tenants = 2` accommodates both existing tenants). Rotating would exceed
-        // `max_sealed_bytes` (3 records > 2-record ceiling): rotation MUST fail closed with
-        // `CapacityExceeded`, MUST NOT create `receipts.journal.gen.00000002`, and MUST preserve
-        // both `receipts.sealed.index` and `receipts.journal` intact.
+        // Reopening with `max_receipts_per_tenant = 1` fails closed immediately because tenant `t`
+        // already holds 2 sealed receipts.
+        assert!(matches!(
+            DurableReceiptJournal::open_with_limits(&dir, line_len * 2, line_len * 2, 1),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        // Open with `max_receipts_per_tenant = 2, max_tenants = 2` and a 2-record sealed ceiling
+        // (`line_len * 2`) to exercise the defense-in-depth `rotate_journal` sealed-capacity
+        // guard. Rotating would exceed `max_sealed_bytes` (3 records > 2-record ceiling):
+        // rotation MUST fail closed with `CapacityExceeded`, MUST NOT create
+        // `receipts.journal.gen.00000002`, and MUST preserve both `receipts.sealed.index` and
+        // `receipts.journal` intact.
         let mut journal =
-            DurableReceiptJournal::open_with_limits(&dir, line_len * 2, line_len * 2, 1)?;
+            DurableReceiptJournal::open_internal(dir.clone(), line_len * 2, line_len * 2, 2, 2)?;
         assert!(matches!(
             journal.rotate_journal(),
             Err(LocalStoreError::CapacityExceeded(_))
@@ -4720,14 +4921,15 @@ mod tests {
         // simulated process restart MUST allow `ensure_sealed_durable_locked` on `contains` and
         // `list_receipts` to succeed.
         clear_shared_witnesses_for_dir(&dir)?;
-        let exact = DurableReceiptJournal::open_with_limits(&dir, line_len * 2, line_len * 2, 1)?;
+        let exact =
+            DurableReceiptJournal::open_internal(dir.clone(), line_len * 2, line_len * 2, 2, 2)?;
         assert!(exact.contains(&t, &rid(&id1))?);
         assert_eq!(exact.list_receipts(&t)?, vec![r1.clone(), r2.clone()]);
         assert_eq!(exact.list_receipts(&t2)?, vec![r3.clone()]);
 
         // Reopening with a larger sealed bound (`line_len * 4`) allows rotation to succeed cleanly.
         let mut expanded =
-            DurableReceiptJournal::open_with_limits(&dir, line_len * 2, line_len * 4, 1)?;
+            DurableReceiptJournal::open_internal(dir.clone(), line_len * 2, line_len * 4, 2, 2)?;
         let rot2 = expanded.rotate_journal()?;
         assert_eq!(
             rot2.archived_generation.as_deref(),
@@ -4907,19 +5109,20 @@ mod tests {
             ((am.dev(), am.ino()), (sm.dev(), sm.ino()))
         };
 
-        // 1. Fresh handle `contains` on active and sealed conservatively establishes fresh-inode
-        //    durability while preserving exact raw bytes (including duplicate lines) verbatim;
-        //    subsequent reads and duplicate appends on that verified handle keep the fresh inode
-        //    with zero extra syncs.
+        // 1. Fresh handle `contains` conservatively establishes fresh-inode durability for all
+        //    existing journal files (`receipts.journal` and `receipts.sealed.index`) in a single
+        //    exclusive upgrade while preserving exact raw bytes (including duplicate lines)
+        //    verbatim; subsequent reads and duplicate appends on that verified handle keep the
+        //    fresh inodes with zero extra syncs.
         let mut h_contains = DurableReceiptJournal::open(&dir)?;
         fault_injection::reset_counts();
         assert!(h_contains.contains(&t, &rid("rcpt-dup-1"))?);
-        assert!(fault_injection::file_sync_successes() >= 1);
-        assert!(fault_injection::dir_sync_successes() >= 1);
+        assert!(fault_injection::file_sync_successes() >= 2);
+        assert!(fault_injection::dir_sync_successes() >= 2);
         fault_injection::reset_counts();
         assert!(h_contains.contains(&t, &rid("rcpt-sealed-dup-1"))?);
-        assert!(fault_injection::file_sync_successes() >= 1);
-        assert!(fault_injection::dir_sync_successes() >= 1);
+        assert_eq!(fault_injection::file_sync_successes(), 0);
+        assert_eq!(fault_injection::dir_sync_successes(), 0);
         assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
         assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
         #[cfg(unix)]
@@ -5009,9 +5212,9 @@ mod tests {
         };
         drop(h_list);
 
-        // 3. After a simulated process restart and file-sync EIO on a handle, retry recovers via a
-        //    fresh inode while STILL preserving the exact duplicate-bearing raw bytes verbatim for
-        //    both active and sealed.
+        // 3. After a simulated process restart and file-sync EIO on either the sealed or active
+        //    file, retry recovers via a fresh inode while STILL preserving the exact
+        //    duplicate-bearing raw bytes verbatim for both active and sealed.
         clear_shared_witnesses_for_dir(&dir)?;
         let h_eio = DurableReceiptJournal::open(&dir)?;
         fault_injection::fail_next_file_syncs(1);
@@ -5021,25 +5224,37 @@ mod tests {
         ));
         assert!(h_eio.contains(&t, &rid("rcpt-dup-1"))?);
         assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
+        assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
         #[cfg(unix)]
-        {
+        let (active_id_after_eio1, sealed_id_after_eio1) = {
             use std::os::unix::fs::MetadataExt;
             let am = fs::symlink_metadata(&active_path)?;
-            assert_ne!((am.dev(), am.ino()), active_id_after_list);
-        }
+            let sm = fs::symlink_metadata(&sealed_path)?;
+            let aid = (am.dev(), am.ino());
+            let sid = (sm.dev(), sm.ino());
+            assert_ne!(aid, active_id_after_list);
+            assert_ne!(sid, sealed_id_after_list);
+            (aid, sid)
+        };
+        drop(h_eio);
 
-        fault_injection::fail_next_file_syncs(1);
+        clear_shared_witnesses_for_dir(&dir)?;
+        let h_eio2 = DurableReceiptJournal::open(&dir)?;
+        fault_injection::fail_file_sync_after(1);
         assert!(matches!(
-            h_eio.contains(&t, &rid("rcpt-sealed-dup-1")),
+            h_eio2.contains(&t, &rid("rcpt-sealed-dup-1")),
             Err(LocalStoreError::Io(_))
         ));
-        assert!(h_eio.contains(&t, &rid("rcpt-sealed-dup-1"))?);
+        assert!(h_eio2.contains(&t, &rid("rcpt-sealed-dup-1"))?);
+        assert_eq!(fs::read(&active_path)?, active_raw.as_bytes());
         assert_eq!(fs::read(&sealed_path)?, sealed_raw.as_bytes());
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            let am = fs::symlink_metadata(&active_path)?;
             let sm = fs::symlink_metadata(&sealed_path)?;
-            assert_ne!((sm.dev(), sm.ino()), sealed_id_after_list);
+            assert_ne!((am.dev(), am.ino()), active_id_after_eio1);
+            assert_ne!((sm.dev(), sm.ino()), sealed_id_after_eio1);
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -5640,19 +5855,29 @@ mod tests {
         );
         assert_eq!(raised.list_receipts(&tenant_b)?, vec![r_b1]);
 
-        // Reopening with a lower limit than already retained never drops historical receipts:
-        // reads and replays still work while new unique appends fail closed.
+        // Reopening with a lower limit than already retained fails closed without dropping
+        // historical receipts; reopening at a sufficient limit preserves every retained receipt
+        // verbatim and keeps duplicate replay protection active.
         drop(raised);
-        let mut tightened = DurableReceiptJournal::open_with_limits(
+        assert!(matches!(
+            DurableReceiptJournal::open_with_limits(
+                &dir,
+                MAX_STAGED_FILE_BYTES,
+                DEFAULT_MAX_SEALED_INDEX_BYTES,
+                2,
+            ),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        let mut reopened = DurableReceiptJournal::open_with_limits(
             &dir,
             MAX_STAGED_FILE_BYTES,
             DEFAULT_MAX_SEALED_INDEX_BYTES,
-            2,
+            5,
         )?;
-        assert_eq!(tightened.list_receipts(&tenant_a)?.len(), 5);
-        assert!(!tightened.append_idempotent(r_a1)?);
+        assert_eq!(reopened.list_receipts(&tenant_a)?.len(), 5);
+        assert!(!reopened.append_idempotent(r_a1)?);
         assert!(matches!(
-            tightened.append_idempotent(r_a6),
+            reopened.append_idempotent(r_a6),
             Err(LocalStoreError::CapacityExceeded(_))
         ));
 
@@ -6925,7 +7150,7 @@ mod tests {
         // across all 6 entry points: reopen, torn-tail repair, rotate retry, contains,
         // list_receipts, and append_idempotent.
         for second_rotation in [false, true] {
-            for (kind, max_skip) in [("file", 4usize), ("dir", 5usize)] {
+            for (kind, max_skip) in [("file", 5usize), ("dir", 6usize)] {
                 for skip in 0..max_skip {
                     for mode in 0..6usize {
                         let dir = temp_dir(&format!(
@@ -7014,7 +7239,7 @@ mod tests {
                             2 => {
                                 // Recover via rotate_journal retry.
                                 let rot = journal.rotate_journal()?;
-                                let expected_rot = if kind == "dir" && skip == 4 {
+                                let expected_rot = if kind == "dir" && skip == 5 {
                                     // `rotation.wal` was already unlinked and `receipts.journal`
                                     // was already emptied before the final root dir sync failed.
                                     ReceiptJournalRotation {
@@ -7101,6 +7326,7 @@ mod tests {
         let sealed_next_digest = sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256, b"active");
         let valid_wal = RotationWalEntry {
             generation: String::from("receipts.journal.gen.00000001"),
+            generation_number: 1,
             active_len: 120,
             active_digest,
             sealed_prev_len: 0,
@@ -8052,22 +8278,48 @@ mod tests {
         ));
         fs::write(&gen2_path, &saved_gen2)?;
 
-        // 2. Tail archive loss (`gen.00000003` deleted while `receipts.sealed.index` still holds
-        //    `{r1, r2, r3}`): default `PreserveExisting` refuses BOTH direct rebuild and combined
-        //    corrupt-WAL+rebuild, while explicit `AcceptReceiptLoss` succeeds and quarantines the
-        //    superset sealed index.
+        // 2. Tail archive loss (`gen.00000003` deleted while `receipts.generations.meta` records 3
+        //    and `receipts.sealed.index` still holds `{r1, r2, r3}` — OR even when
+        //    `receipts.sealed.index` is missing or undecodable): default `PreserveExisting`
+        //    refuses BOTH direct rebuild and combined corrupt-WAL+rebuild, while explicit
+        //    `AcceptReceiptLoss` succeeds, reconciles `receipts.generations.meta` to 2, and
+        //    quarantines the replaced metadata and index files.
         fs::remove_file(&gen3_path)?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "archived receipt generations do not match recorded highest generation"
+            ))
+        ));
         assert!(matches!(
             DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir),
             Err(LocalStoreError::CorruptedRecord(
-                "existing sealed receipt index contains records not preserved by archived generations"
+                "archived receipt generations do not match recorded highest generation"
             ))
         ));
+        // Even if `receipts.sealed.index` is simultaneously corrupted with non-UTF-8 bytes or
+        // deleted, tail archive loss is still rejected by `PreserveExisting`.
+        let saved_sealed = fs::read(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
+        fs::write(dir.join(RECEIPTS_SEALED_INDEX_FILE), [0xFF, 0xFE, b'\n'])?;
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "archived receipt generations do not match recorded highest generation"
+            ))
+        ));
+        fs::remove_file(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "archived receipt generations do not match recorded highest generation"
+            ))
+        ));
+        fs::write(dir.join(RECEIPTS_SEALED_INDEX_FILE), &saved_sealed)?;
         fs::write(dir.join(ROTATION_WAL_FILE), b"rot-v2|corrupt-tail-loss")?;
         assert!(matches!(
             DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index(&dir),
             Err(LocalStoreError::CorruptedRecord(
-                "existing sealed receipt index contains records not preserved by archived generations"
+                "archived receipt generations do not match recorded highest generation"
             ))
         ));
         let (quarantined_wal, rebuilt_lossy) =
@@ -8079,22 +8331,169 @@ mod tests {
             )?;
         assert_eq!(quarantined_wal, b"rot-v2|corrupt-tail-loss");
         assert_eq!(rebuilt_lossy, 2);
+        assert_eq!(
+            fs::read_to_string(dir.join(RECEIPTS_GENERATIONS_META_FILE))?,
+            "gen-meta-v1|2\n"
+        );
+        let meta_quarantines: Vec<String> = fs::read_dir(&dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("receipts.generations.meta.corrupt."))
+            .collect();
+        assert_eq!(meta_quarantines.len(), 1);
         let reopened = DurableReceiptJournal::open(&dir)?;
         assert_eq!(reopened.list_receipts(&t)?, vec![r1.clone(), r2.clone()]);
         drop(reopened);
 
-        // 3. Undecodable/non-UTF-8 `receipts.sealed.index` is still recovered by default
-        //    `PreserveExisting` (restoring `gen3` first to verify all 3 return).
+        // 3. Restoring `gen3` and `receipts.generations.meta` (= 3), then placing undecodable,
+        //    non-UTF-8, CR-corrupted, blank-line, or partially damaged bytes into
+        //    `receipts.sealed.index`: `PreserveExisting` MUST fail closed (checking every
+        //    recoverable line first for unpreserved records, then rejecting undecodable bytes),
+        //    while `AcceptReceiptLoss` recovers cleanly.
         fs::write(&gen3_path, &saved_gen3)?;
-        fs::write(dir.join(RECEIPTS_SEALED_INDEX_FILE), [0xFF, 0xFE, b'\n'])?;
+        fs::write(
+            dir.join(RECEIPTS_GENERATIONS_META_FILE),
+            encode_generations_meta(3),
+        )?;
+        let divergent = sample_receipt_for(&t, "rcpt-divergent-extra", 9, 0x99);
+        let mut partial_with_divergent = encode_receipt(&divergent).into_bytes();
+        partial_with_divergent.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        fs::write(
+            dir.join(RECEIPTS_SEALED_INDEX_FILE),
+            &partial_with_divergent,
+        )?;
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "existing sealed receipt index contains records not preserved by archived generations"
+            ))
+        ));
+        for bad_sealed in [
+            vec![0xFF, 0xFE, b'\n'],
+            b"not-a-valid-receipt\n".to_vec(),
+            format!("{}\n", encode_receipt(&r1)).into_bytes(),
+            format!("{}\r\n", encode_receipt(&r1).trim_end_matches('\n')).into_bytes(),
+            encode_receipt(&r1)
+                .trim_end_matches('\n')
+                .as_bytes()
+                .to_vec(),
+        ] {
+            fs::write(dir.join(RECEIPTS_SEALED_INDEX_FILE), &bad_sealed)?;
+            assert!(matches!(
+                DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir),
+                Err(LocalStoreError::CorruptedRecord(
+                    "existing sealed receipt index contains undecodable bytes; use AcceptReceiptLoss to overwrite"
+                ))
+            ));
+        }
         assert_eq!(
-            DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir)?,
+            DurableReceiptJournal::rebuild_sealed_index_from_archives_with_policy(
+                &dir,
+                MAX_STAGED_FILE_BYTES,
+                DEFAULT_MAX_SEALED_INDEX_BYTES,
+                SealedIndexRebuildPolicy::AcceptReceiptLoss,
+            )?,
             3
         );
         let reopened_all = DurableReceiptJournal::open(&dir)?;
         assert_eq!(reopened_all.list_receipts(&t)?, vec![r1, r2, r3]);
+        drop(reopened_all);
+
+        // 4. Missing, malformed, zero, or oversized `receipts.generations.meta` fails closed on
+        //    `open` and `PreserveExisting`, and recovers under `AcceptReceiptLoss`.
+        for bad_meta in [
+            b"".to_vec(),
+            b"gen-meta-v1|3".to_vec(),
+            b"gen-meta-v1|3\nextra\n".to_vec(),
+            b"gen-meta-v2|3\n".to_vec(),
+            b"gen-meta-v1|0\n".to_vec(),
+            b"gen-meta-v1|3|extra\n".to_vec(),
+            b"gen-meta-v1|abc\n".to_vec(),
+            vec![0xFF, b'\n'],
+            vec![b'x'; (MAX_GENERATIONS_META_BYTES as usize) + 16],
+        ] {
+            fs::write(dir.join(RECEIPTS_GENERATIONS_META_FILE), &bad_meta)?;
+            assert!(matches!(
+                DurableReceiptJournal::open(&dir),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+            assert!(matches!(
+                DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir),
+                Err(LocalStoreError::CorruptedRecord(_))
+            ));
+        }
+        fs::remove_file(dir.join(RECEIPTS_GENERATIONS_META_FILE))?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "missing generations metadata for archived receipt generations"
+            ))
+        ));
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "missing generations metadata for archived receipt generations"
+            ))
+        ));
+        assert_eq!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives_with_policy(
+                &dir,
+                MAX_STAGED_FILE_BYTES,
+                DEFAULT_MAX_SEALED_INDEX_BYTES,
+                SealedIndexRebuildPolicy::AcceptReceiptLoss,
+            )?,
+            3
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(RECEIPTS_GENERATIONS_META_FILE))?,
+            "gen-meta-v1|3\n"
+        );
+
+        // 5. Orphan `receipts.generations.meta` with all archive generations removed fails closed
+        //    even when `receipts.sealed.index` is empty or missing.
+        let orphan_meta_dir = temp_dir("sealed-rebuild-orphan-meta");
+        let _orphan_init = DurableReceiptJournal::open(&orphan_meta_dir)?;
+        fs::write(
+            orphan_meta_dir.join(RECEIPTS_GENERATIONS_META_FILE),
+            encode_generations_meta(1),
+        )?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&orphan_meta_dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "sealed receipt index is missing despite rotated receipt history"
+            ))
+        ));
+        fs::write(orphan_meta_dir.join(RECEIPTS_SEALED_INDEX_FILE), b"")?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&orphan_meta_dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "sealed receipt index is empty despite rotated receipt history"
+            ))
+        ));
+        fs::write(
+            orphan_meta_dir.join(RECEIPTS_SEALED_INDEX_FILE),
+            encode_receipt(&sample_receipt_for(&t, "rcpt-orphan-1", 1, 0x55)),
+        )?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&orphan_meta_dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "generations metadata present without archived receipt generations"
+            ))
+        ));
+        assert!(matches!(
+            DurableReceiptJournal::rebuild_sealed_index_from_archives_with_policy(
+                &orphan_meta_dir,
+                MAX_STAGED_FILE_BYTES,
+                DEFAULT_MAX_SEALED_INDEX_BYTES,
+                SealedIndexRebuildPolicy::AcceptReceiptLoss,
+            ),
+            Err(LocalStoreError::InvalidInput(
+                "no archived receipt generations exist to rebuild sealed index"
+            ))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&orphan_meta_dir);
         Ok(())
     }
 
@@ -8303,6 +8702,221 @@ mod tests {
                 2,
             ),
             Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_and_peer_writes_fail_closed_when_existing_tenant_exceeds_receipt_quota()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("receipt-reopen-over-quota");
+        let t1 = tenant("97")?;
+        let t2 = tenant("98")?;
+        let t3 = tenant("99")?;
+
+        // 1. Active-only over-quota reopen fails closed on both `open_with_tenant_limits` and
+        //    `open_with_limits` while preserving all existing receipts.
+        let mut wide = DurableReceiptJournal::open_with_tenant_limits(
+            &dir,
+            MAX_RECEIPT_RECORD_BYTES * 6,
+            MAX_RECEIPT_RECORD_BYTES * 6,
+            3,
+            2,
+        )?;
+        let mut narrow = DurableReceiptJournal::open_with_tenant_limits(
+            &dir,
+            MAX_RECEIPT_RECORD_BYTES * 6,
+            MAX_RECEIPT_RECORD_BYTES * 6,
+            1,
+            2,
+        )?;
+        let r1 = sample_receipt_for(&t1, "rcpt-oq-1", 1, 0x01);
+        let r2 = sample_receipt_for(&t1, "rcpt-oq-2", 2, 0x02);
+        assert!(wide.append_idempotent(r1.clone())?);
+        assert!(wide.append_idempotent(r2.clone())?);
+        assert!(matches!(
+            DurableReceiptJournal::open_with_tenant_limits(
+                &dir,
+                MAX_RECEIPT_RECORD_BYTES * 6,
+                MAX_RECEIPT_RECORD_BYTES * 6,
+                1,
+                2,
+            ),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        assert!(matches!(
+            DurableReceiptJournal::open_with_limits(
+                &dir,
+                MAX_RECEIPT_RECORD_BYTES * 2,
+                MAX_RECEIPT_RECORD_BYTES * 2,
+                1,
+            ),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        // Peer handle opened earlier with tighter `max_receipts_per_tenant = 1` rejects new writes
+        // for sibling tenant `t2` once `t1` has exceeded quota, while idempotent replay of `r1`
+        // still succeeds.
+        assert!(!narrow.append_idempotent(r1.clone())?);
+        assert!(matches!(
+            narrow.append_idempotent(sample_receipt_for(&t2, "rcpt-oq-t2", 1, 0x10)),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        // 2. Rotate `r1` and `r2` into sealed index, then add `r3` to active (mixed sealed + active
+        //    over-quota): `max_receipts_per_tenant = 2` fails closed, while compatible reopen with
+        //    `max_receipts_per_tenant = 3` succeeds and lets `t2` fill its full 3-receipt budget.
+        let _ = wide.rotate_journal()?;
+        let r3 = sample_receipt_for(&t1, "rcpt-oq-3", 3, 0x03);
+        assert!(wide.append_idempotent(r3.clone())?);
+        drop(wide);
+        drop(narrow);
+
+        assert!(matches!(
+            DurableReceiptJournal::open_with_tenant_limits(
+                &dir,
+                MAX_RECEIPT_RECORD_BYTES * 6,
+                MAX_RECEIPT_RECORD_BYTES * 6,
+                2,
+                2,
+            ),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        let mut compat = DurableReceiptJournal::open_with_tenant_limits(
+            &dir,
+            MAX_RECEIPT_RECORD_BYTES * 6,
+            MAX_RECEIPT_RECORD_BYTES * 6,
+            3,
+            2,
+        )?;
+        assert_eq!(compat.list_receipts(&t1)?, vec![r1, r2, r3]);
+        for seq in 1..=3u64 {
+            assert!(compat.append_idempotent(sample_receipt_for(
+                &t2,
+                &format!("rcpt-oq-t2-{seq}"),
+                seq,
+                seq as u8,
+            ))?);
+        }
+
+        // 3. Peer handle whose `max_tenants` is exceeded by a wider peer fails closed on new
+        //    writes even for an already-admitted tenant.
+        let mut wide3 = DurableReceiptJournal::open_with_tenant_limits(
+            &dir,
+            MAX_RECEIPT_RECORD_BYTES * 12,
+            MAX_RECEIPT_RECORD_BYTES * 12,
+            4,
+            3,
+        )?;
+        assert!(wide3.append_idempotent(sample_receipt_for(&t3, "rcpt-oq-t3", 1, 0x30))?);
+        let mut narrow_tenants = DurableReceiptJournal::open_with_tenant_limits(
+            &dir,
+            MAX_RECEIPT_RECORD_BYTES * 12,
+            MAX_RECEIPT_RECORD_BYTES * 12,
+            4,
+            3,
+        )?;
+        narrow_tenants.max_tenants = 2;
+        assert!(matches!(
+            narrow_tenants.append_idempotent(sample_receipt_for(&t1, "rcpt-oq-4", 4, 0x04)),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn contains_and_list_receipts_misses_establish_durability_for_subsequent_shared_reads()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let dir = temp_dir("receipt-miss-establishes-durability");
+        let t_owner = tenant("9a")?;
+        let t_other = tenant("9b")?;
+        let r1 = sample_receipt_for(&t_owner, "rcpt-miss-1", 1, 0x11);
+        let r2 = sample_receipt_for(&t_owner, "rcpt-miss-2", 2, 0x22);
+
+        let mut writer = DurableReceiptJournal::open(&dir)?;
+        assert!(writer.append_idempotent(r1)?);
+        let _ = writer.rotate_journal()?;
+        assert!(writer.append_idempotent(r2)?);
+        drop(writer);
+
+        // Simulate process restart so neither sealed nor active file is durably witnessed yet.
+        clear_shared_witnesses_for_dir(&dir)?;
+        let reader_contains = DurableReceiptJournal::open(&dir)?;
+        fault_injection::reset_counts();
+        // First lookup miss upgrades to exclusive lock and establishes durability for both
+        // `receipts.sealed.index` and `receipts.journal`.
+        assert!(!reader_contains.contains(&t_other, &rid("rcpt-absent"))?);
+        assert!(fault_injection::file_sync_successes() >= 2);
+        assert!(fault_injection::dir_sync_successes() >= 2);
+
+        // Subsequent miss runs under a shared lock with zero file/dir syncs even while another
+        // reader holds a `SharedDirLock` on the store root.
+        fault_injection::reset_counts();
+        let _held_shared = crate::staging::SharedDirLock::acquire(&dir)?;
+        assert!(!reader_contains.contains(&t_other, &rid("rcpt-absent-2"))?);
+        assert!(reader_contains.list_receipts(&t_other)?.is_empty());
+        assert_eq!(fault_injection::file_sync_successes(), 0);
+        assert_eq!(fault_injection::dir_sync_successes(), 0);
+        drop(_held_shared);
+        drop(reader_contains);
+
+        // Same behavior when the first post-restart read is an empty `list_receipts` miss.
+        clear_shared_witnesses_for_dir(&dir)?;
+        let reader_list = DurableReceiptJournal::open(&dir)?;
+        fault_injection::reset_counts();
+        assert!(reader_list.list_receipts(&t_other)?.is_empty());
+        assert!(fault_injection::file_sync_successes() >= 2);
+        assert!(fault_injection::dir_sync_successes() >= 2);
+
+        fault_injection::reset_counts();
+        let _held_shared2 = crate::staging::SharedDirLock::acquire(&dir)?;
+        assert!(reader_list.list_receipts(&t_other)?.is_empty());
+        assert!(!reader_list.contains(&t_other, &rid("rcpt-absent-3"))?);
+        assert_eq!(fault_injection::file_sync_successes(), 0);
+        assert_eq!(fault_injection::dir_sync_successes(), 0);
+        drop(_held_shared2);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_sealed_index_fails_closed_when_only_archive_or_cached_sealed_history_remains()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("empty-sealed-index-disjuncts");
+        let t = tenant("9c")?;
+        let r1 = sample_receipt_for(&t, "rcpt-empty-disj-1", 1, 0x31);
+
+        let mut journal = DurableReceiptJournal::open(&dir)?;
+        assert!(journal.append_idempotent(r1)?);
+        let _ = journal.rotate_journal()?;
+
+        // Remove `receipts.generations.meta` and truncate `receipts.sealed.index` to 0 bytes while
+        // `receipts.journal.gen.00000001` remains: a fresh handle (empty in-memory cache) MUST
+        // still fail closed on reopen via the archive-presence guard.
+        fs::remove_file(dir.join(RECEIPTS_GENERATIONS_META_FILE))?;
+        fs::write(dir.join(RECEIPTS_SEALED_INDEX_FILE), b"")?;
+        assert!(matches!(
+            DurableReceiptJournal::open(&dir),
+            Err(LocalStoreError::CorruptedRecord(
+                "sealed receipt index is empty despite rotated receipt history"
+            ))
+        ));
+
+        // Now also remove the archive so neither `receipts.generations.meta` nor any archive file
+        // remains on disk: the existing handle with populated in-memory `sealed_entries` MUST
+        // still fail closed on reload when `receipts.sealed.index` is empty.
+        fs::remove_file(dir.join("receipts.journal.gen.00000001"))?;
+        assert!(matches!(
+            journal.contains(&t, &rid("rcpt-empty-disj-1")),
+            Err(LocalStoreError::CorruptedRecord(
+                "sealed receipt index is empty despite rotated receipt history"
+            ))
         ));
 
         let _ = fs::remove_dir_all(&dir);

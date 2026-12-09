@@ -65,16 +65,23 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   (`LocalFloorStore::open_with_limits`, `LocalFloorStore::open_with_tenant_limits`,
   `LocalFloorStore::max_tenants`, `DEFAULT_MAX_PENDING_INTENTS_PER_TENANT`,
   `MAX_FLOOR_RECORD_BYTES`, `MAX_PENDING_RECORD_BYTES`,
-  `LocalFloorStore::withdraw_pending_intent`).
+  `LocalFloorStore::withdraw_pending_intent`) reserving both pending capacity and
+  `(max_tenants + 1) * MAX_FLOOR_RECORD_BYTES` floor-journal headroom, strict per-`.floor` file
+  read bounds (`MAX_FLOOR_RECORD_BYTES`), fail-closed reopen and peer-handle per-tenant quota
+  checks, Unix hard-link (`nlink != 1`) rejection across regular-file and lock opens, and
+  `O_NOFOLLOW | O_NONBLOCK` directory-sync verification.
 - Durable receipt journal adapter (`munio-store-local`: `DurableReceiptJournal`,
   `ReceiptJournalRotation`, `SealedIndexRebuildPolicy`) with bounded-I/O rolling chunk
   prefix-verified tail synchronization and fail-closed cache invalidation on mismatch across both
   `receipts.journal` and `receipts.sealed.index`, in-process handle-scoped
   content-bound durability witnesses keyed by directory identity with automatic drop eviction to
-  prevent inode churn and unbounded registry growth across peer handles, monotonic live-handle
-  retention verifying acknowledged active-journal records are preserved across reloads and exact
-  contiguous archive-union completeness enforcement against
-  `receipts.journal.gen.*` with policy-controlled explicit rebuild recovery
+  prevent inode churn and unbounded registry growth across peer handles, unconditional durability
+  establishment on post-restart exclusive fallback reads (`contains` / `list_receipts`) so
+  subsequent lookup misses run on the shared-lock fast path, monotonic live-handle
+  retention verifying acknowledged active-journal records are preserved across reloads, durable
+  highest-generation metadata (`receipts.generations.meta`) paired with exact contiguous
+  archive-union completeness enforcement against `receipts.journal.gen.*` and fail-closed
+  policy-controlled explicit rebuild recovery
   (`DurableReceiptJournal::rebuild_sealed_index_from_archives`,
   `DurableReceiptJournal::rebuild_sealed_index_from_archives_with_bounds`,
   `DurableReceiptJournal::rebuild_sealed_index_from_archives_with_policy`), shared-lock verified
@@ -91,7 +98,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index_with_bounds`,
   `DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index_with_policy`),
   configurable fail-closed active, sealed-index, tenant-count, and per-tenant non-oversubscribed
-  receipt capacity bounds (`DurableReceiptJournal::open_with_bounds`,
+  receipt capacity bounds verified on open and peer writes (`DurableReceiptJournal::open_with_bounds`,
   `DurableReceiptJournal::open_with_limits`, `DurableReceiptJournal::open_with_tenant_limits`,
   `DurableReceiptJournal::max_tenants`, `DEFAULT_MAX_SEALED_INDEX_BYTES`,
   `DEFAULT_MAX_RECEIPTS_PER_TENANT`, `MAX_RECEIPT_RECORD_BYTES`,

@@ -651,21 +651,23 @@ fn validate_floor_tenant_limits(
             "floor store capacity bounds must be non-zero",
         ));
     }
-    let required_pending = u64::try_from(max_tenants)
+    let max_tenants_u64 = u64::try_from(max_tenants)
+        .map_err(|_| LocalStoreError::InvalidInput("tenant pending reservation overflows u64"))?;
+    let required_pending = u64::try_from(max_pending_intents_per_tenant)
         .ok()
-        .and_then(|t| {
-            u64::try_from(max_pending_intents_per_tenant)
-                .ok()
-                .and_then(|p| t.checked_mul(p))
-        })
+        .and_then(|p| max_tenants_u64.checked_mul(p))
         .and_then(|n| n.checked_mul(MAX_PENDING_RECORD_BYTES))
         .ok_or(LocalStoreError::InvalidInput(
             "tenant pending reservation overflows u64",
         ))?;
-    // Because `MAX_PENDING_RECORD_BYTES >= MAX_FLOOR_RECORD_BYTES` and
-    // `max_pending_intents_per_tenant >= 1`, `required_pending <= max_bytes` mathematically
-    // guarantees `max_tenants * MAX_FLOOR_RECORD_BYTES <= max_bytes` as well.
-    if required_pending > max_bytes {
+    // `floors.journal` must hold both the retained latest checkpoint snapshot for all admitted
+    // tenants (`max_tenants * MAX_FLOOR_RECORD_BYTES`) and at least one additional worst-case
+    // floor checkpoint record (`+ MAX_FLOOR_RECORD_BYTES`) so any admitted tenant can advance
+    // without stalling before or after compaction.
+    let required_floor = max_tenants_u64
+        .saturating_add(1)
+        .saturating_mul(MAX_FLOOR_RECORD_BYTES);
+    if required_pending > max_bytes || required_floor > max_bytes {
         return Err(LocalStoreError::InvalidInput(
             "configured tenant limits exceed reserved floor or pending byte capacity",
         ));
@@ -728,8 +730,9 @@ fn derive_max_floor_tenants(
         .ok_or(LocalStoreError::InvalidInput(
             "floor store pending reservation overflows u64",
         ))?;
-    let per_tenant_bytes = per_tenant_pending.max(MAX_FLOOR_RECORD_BYTES);
-    let count = max_bytes / per_tenant_bytes;
+    let pending_tenants = max_bytes / per_tenant_pending;
+    let floor_tenants = (max_bytes / MAX_FLOOR_RECORD_BYTES).saturating_sub(1);
+    let count = pending_tenants.min(floor_tenants);
     if count == 0 {
         return Err(LocalStoreError::InvalidInput(
             "floor store byte capacity cannot fit a single tenant's worst-case reservation",
@@ -832,7 +835,12 @@ impl LocalFloorStore {
         let (root_id, _lock) = open_and_initialize_store_root(
             &root,
             FLOOR_STORE_KIND,
-            &["receipts.journal", "receipts.sealed.index", "rotation.wal"],
+            &[
+                "receipts.journal",
+                "receipts.sealed.index",
+                "receipts.generations.meta",
+                "rotation.wal",
+            ],
         )?;
         let floors_dir = root.join("floors");
         let floors_id = ensure_confined_subdir_durable(&root, "floors")?;
@@ -857,12 +865,25 @@ impl LocalFloorStore {
         store.refresh_floor_cache_from_disk_locked()?;
         let pending_entries = store.read_pending_unlocked()?;
         let mut admitted_tenants: BTreeSet<TenantId> = active_floors.keys().cloned().collect();
+        let mut pending_sequences_by_tenant: BTreeMap<TenantId, BTreeSet<u64>> = BTreeMap::new();
         for item in &pending_entries {
             let _ = admitted_tenants.insert(item.tenant_id.clone());
+            let _ = pending_sequences_by_tenant
+                .entry(item.tenant_id.clone())
+                .or_default()
+                .insert(item.sequence);
         }
         if admitted_tenants.len() > max_tenants {
             return Err(LocalStoreError::CapacityExceeded(
                 "existing admitted tenants exceed configured max_tenants limit",
+            ));
+        }
+        if pending_sequences_by_tenant
+            .values()
+            .any(|seqs| seqs.len() > max_pending_intents_per_tenant)
+        {
+            return Err(LocalStoreError::CapacityExceeded(
+                "existing tenant pending intents exceed configured per-tenant limit",
             ));
         }
         Ok(store)
@@ -873,11 +894,13 @@ impl LocalFloorStore {
     ///
     /// Fails closed with [`LocalStoreError::InvalidInput`] if any bound is zero or if
     /// `max_tenants * max_pending_intents_per_tenant * MAX_PENDING_RECORD_BYTES` or
-    /// `max_tenants * MAX_FLOOR_RECORD_BYTES` exceeds `max_bytes`, guaranteeing every admitted
-    /// tenant a dedicated reserved byte budget in `pending.journal` and guaranteed retention space
-    /// in compacted `floors.journal`. Also fails closed with [`LocalStoreError::CapacityExceeded`]
-    /// if the existing store on disk already contains more distinct admitted tenants (across
-    /// active floors and pending intents) than `max_tenants`.
+    /// `(max_tenants + 1) * MAX_FLOOR_RECORD_BYTES` exceeds `max_bytes`, guaranteeing every
+    /// admitted tenant a dedicated reserved byte budget in `pending.journal` plus retained
+    /// snapshot space and at least one additional worst-case checkpoint record in `floors.journal`
+    /// so advances can always progress and compact cleanly. Also fails closed with
+    /// [`LocalStoreError::CapacityExceeded`] if the existing store on disk already contains more
+    /// distinct admitted tenants than `max_tenants` or any tenant with more pending intents than
+    /// `max_pending_intents_per_tenant`.
     ///
     /// # Errors
     ///
@@ -902,14 +925,17 @@ impl LocalFloorStore {
 
     /// Open or initialize a local floor store rooted at `root` with explicit file byte and
     /// per-tenant pending-intent capacity bounds, automatically bounding the admitted tenant
-    /// population to `min(max_bytes / max(max_pending_intents_per_tenant * MAX_PENDING_RECORD_BYTES, MAX_FLOOR_RECORD_BYTES), 1024)`
+    /// population to
+    /// `min(max_bytes / (max_pending_intents_per_tenant * MAX_PENDING_RECORD_BYTES), (max_bytes / MAX_FLOOR_RECORD_BYTES).saturating_sub(1), 1024)`
     /// (inspectable via [`Self::max_tenants`]) so each admitted tenant has guaranteed worst-case
-    /// byte capacity.
+    /// pending-intent byte capacity and `floors.journal` always has room for the retained snapshot
+    /// plus at least one next worst-case floor advance.
     ///
     /// Fails closed with [`LocalStoreError::InvalidInput`] if either bound is zero, if the
     /// per-tenant reservation overflows `u64`, or if `max_bytes` cannot fit at least one tenant's
     /// worst-case reservation, and with [`LocalStoreError::CapacityExceeded`] if existing
-    /// admitted tenants on disk exceed the derived `max_tenants`.
+    /// admitted tenants on disk exceed the derived `max_tenants` or any existing tenant exceeds
+    /// `max_pending_intents_per_tenant`.
     ///
     /// # Errors
     ///
@@ -1402,7 +1428,7 @@ impl LocalFloorStore {
             &self.floors_dir(),
             &self.floors_id,
             &file_name,
-            self.max_bytes,
+            MAX_FLOOR_RECORD_BYTES,
         )?
         else {
             return Ok(None);
@@ -2247,12 +2273,15 @@ impl LocalFloorStore {
         let active_floors = self.read_all_active_floors_unlocked()?;
         let mut admitted_tenants: BTreeSet<TenantId> = active_floors.keys().cloned().collect();
         let mut exact_match = false;
-        let mut tenant_distinct_sequences = BTreeSet::new();
+        let mut pending_sequences_by_tenant: BTreeMap<TenantId, BTreeSet<u64>> = BTreeMap::new();
         let mut tenant_pending_bytes = 0u64;
         for item in &existing {
             let _ = admitted_tenants.insert(item.tenant_id.clone());
+            let _ = pending_sequences_by_tenant
+                .entry(item.tenant_id.clone())
+                .or_default()
+                .insert(item.sequence);
             if item.tenant_id == pending.tenant_id {
-                let _ = tenant_distinct_sequences.insert(item.sequence);
                 tenant_pending_bytes =
                     tenant_pending_bytes.saturating_add(encode_pending(item).len() as u64);
             }
@@ -2270,14 +2299,27 @@ impl LocalFloorStore {
             self.ensure_pending_durable_locked(&existing)?;
             return Ok(());
         }
-        if !admitted_tenants.contains(&pending.tenant_id)
-            && admitted_tenants.len() >= self.max_tenants
+        if admitted_tenants.len() > self.max_tenants
+            || (!admitted_tenants.contains(&pending.tenant_id)
+                && admitted_tenants.len() >= self.max_tenants)
         {
             return Err(LocalStoreError::CapacityExceeded(
                 "maximum admitted tenant capacity reached",
             ));
         }
-        if tenant_distinct_sequences.len() >= self.max_pending_intents_per_tenant {
+        if pending_sequences_by_tenant
+            .values()
+            .any(|seqs| seqs.len() > self.max_pending_intents_per_tenant)
+        {
+            return Err(LocalStoreError::CapacityExceeded(
+                "existing tenant pending intents exceed configured per-tenant limit",
+            ));
+        }
+        if pending_sequences_by_tenant
+            .get(&pending.tenant_id)
+            .map_or(0, BTreeSet::len)
+            >= self.max_pending_intents_per_tenant
+        {
             return Err(LocalStoreError::CapacityExceeded(
                 "tenant exceeded maximum outstanding pending advance intents",
             ));
@@ -4601,7 +4643,8 @@ mod tests {
             ));
         }
 
-        // Active `.floor` file rejects CRLF and multi-line content.
+        // Active `.floor` file rejects CRLF, multi-line content within `MAX_FLOOR_RECORD_BYTES`,
+        // and oversized files exceeding `MAX_FLOOR_RECORD_BYTES`.
         let dir = temp_dir("floor-non-canonical");
         let _init = LocalFloorStore::open(&dir)?;
         let floor_path = dir.join("floors").join(floor_file_name(&tenant));
@@ -4611,10 +4654,17 @@ mod tests {
             LocalFloorStore::open(&dir),
             Err(LocalStoreError::CorruptedRecord(_))
         ));
-        fs::write(&floor_path, format!("{good_line}{good_line}").as_bytes())?;
+        fs::write(&floor_path, format!("{good_line}x\n").as_bytes())?;
         assert!(matches!(
             LocalFloorStore::open(&dir),
             Err(LocalStoreError::CorruptedRecord(_))
+        ));
+        fs::write(&floor_path, format!("{good_line}{good_line}").as_bytes())?;
+        assert!(matches!(
+            LocalFloorStore::open(&dir),
+            Err(LocalStoreError::InvalidInput(
+                "file exceeds maximum permitted size"
+            ))
         ));
 
         let _ = fs::remove_dir_all(&dir);
@@ -5381,7 +5431,9 @@ mod tests {
         // `retained_exceeds_high_water` is `true` while `compaction_recommended` stays `false` so
         // `compact_if_needed` does not churn empty archives.
         let tight_dir = temp_dir("floor-retained-high-water");
-        let tight_max = (MAX_PENDING_RECORD_BYTES * 2).max(floor_line_len * 2);
+        let tight_max = (MAX_PENDING_RECORD_BYTES * 2)
+            .max(MAX_FLOOR_RECORD_BYTES * 3)
+            .max(floor_line_len * 2);
         let mut tight = LocalFloorStore::open_with_tenant_limits(&tight_dir, tight_max, 1, 2)?;
         let (ta_p, ta_ack, ta_cp) = make_pending_and_ack(&t1, 1, 0x01);
         let (tb_p, tb_ack, tb_cp) = make_pending_and_ack(&t2, 1, 0x02);
@@ -5432,6 +5484,16 @@ mod tests {
             derive_max_floor_tenants(MAX_PENDING_RECORD_BYTES * 2, 2)?,
             1
         );
+        assert!(matches!(
+            derive_max_floor_tenants(MAX_FLOOR_RECORD_BYTES * 2 - 1, 1),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert_eq!(derive_max_floor_tenants(MAX_FLOOR_RECORD_BYTES * 2, 1)?, 1);
+        assert_eq!(
+            derive_max_floor_tenants(MAX_FLOOR_RECORD_BYTES * 3 - 1, 1)?,
+            1
+        );
+        assert_eq!(derive_max_floor_tenants(MAX_FLOOR_RECORD_BYTES * 3, 1)?, 2);
         assert!(matches!(
             derive_max_floor_tenants(0, 2),
             Err(LocalStoreError::InvalidInput(_))
@@ -5716,7 +5778,7 @@ mod tests {
         // create an archive), `commit_anchored_advance` fails closed with `CapacityExceeded`
         // WITHOUT creating a spurious generation archive or rewriting `floors.journal`.
         let tight_dir = temp_dir("floor-zero-reclaim-cap");
-        let tight_open_max = MAX_PENDING_RECORD_BYTES * 2;
+        let tight_open_max = (MAX_PENDING_RECORD_BYTES * 2).max(MAX_FLOOR_RECORD_BYTES * 3);
         let mut tight = LocalFloorStore::open_with_tenant_limits(&tight_dir, tight_open_max, 1, 2)?;
         let (pa1, acka1, cpa1) = make_pending_and_ack(&t_noisy, 1, 0x11);
         let (pb1, ackb1, cpb1) = make_pending_and_ack(&t_sibling, 1, 0x22);
@@ -5734,7 +5796,7 @@ mod tests {
         tight.record_pending_intent(&pa2)?;
         // Reopening a 2-tenant store with `max_tenants = 1` fails closed immediately.
         assert!(matches!(
-            LocalFloorStore::open_with_tenant_limits(&tight_dir, floor_line_len * 2, 1, 1),
+            LocalFloorStore::open_with_tenant_limits(&tight_dir, MAX_FLOOR_RECORD_BYTES * 2, 1, 1),
             Err(LocalStoreError::CapacityExceeded(_))
         ));
         let mut tight_reopened =
@@ -6480,14 +6542,14 @@ mod tests {
     #[test]
     fn floor_store_commits_recovers_and_repairs_wal_at_minimum_max_bytes_bound()
     -> Result<(), LocalStoreError> {
-        // `validate_floor_tenant_limits` permits `max_bytes == MAX_PENDING_RECORD_BYTES` (`240`),
-        // which is smaller than both a `None`-anchor `wal-v2` record (`241` bytes max) and a
-        // `Some(anchor)` `wal-v2` record (`430` bytes max). Verify commit, reopen WAL recovery,
-        // and corrupt-WAL quarantine all succeed with dedicated `MAX_COMMIT_WAL_BYTES` headroom.
+        // `validate_floor_tenant_limits` permits `max_bytes == MAX_FLOOR_RECORD_BYTES * 2` (`380`),
+        // which is smaller than a `Some(anchor)` `wal-v2` record (`430` bytes max). Verify commit,
+        // reopen WAL recovery, and corrupt-WAL quarantine all succeed with dedicated
+        // `MAX_COMMIT_WAL_RECORD_BYTES` headroom.
         let dir = temp_dir("floor-min-max-bytes-wal");
         let t = sample_tenant("e4")?;
         let mut store =
-            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES, 1, 1)?;
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 2, 1, 1)?;
 
         let max_epoch = u64::MAX - 1;
         let max_pending = PendingAdvance {
@@ -6514,7 +6576,7 @@ mod tests {
             anchor: Some(max_cp.clone()),
         });
         assert_eq!(encoded_max_wal.len() as u64, MAX_COMMIT_WAL_RECORD_BYTES);
-        assert!(encoded_max_wal.len() as u64 > MAX_PENDING_RECORD_BYTES);
+        assert!(encoded_max_wal.len() as u64 > MAX_FLOOR_RECORD_BYTES * 2);
 
         store.record_pending_intent(&max_pending)?;
         store.commit_anchored_advance(&max_pending, &max_ack, max_cp.clone(), Some(&max_cp))?;
@@ -6526,25 +6588,25 @@ mod tests {
         // it idempotently.
         let rec_dir = temp_dir("floor-min-max-bytes-wal-recover");
         let mut rec_store =
-            LocalFloorStore::open_with_tenant_limits(&rec_dir, MAX_PENDING_RECORD_BYTES, 1, 1)?;
+            LocalFloorStore::open_with_tenant_limits(&rec_dir, MAX_FLOOR_RECORD_BYTES * 2, 1, 1)?;
         rec_store.record_pending_intent(&max_pending)?;
         drop(rec_store);
         fs::write(rec_dir.join(COMMIT_WAL_FILE), encoded_max_wal.as_bytes())?;
         let recovered =
-            LocalFloorStore::open_with_tenant_limits(&rec_dir, MAX_PENDING_RECORD_BYTES, 1, 1)?;
+            LocalFloorStore::open_with_tenant_limits(&rec_dir, MAX_FLOOR_RECORD_BYTES * 2, 1, 1)?;
         assert_eq!(recovered.current_floor(&t)?, Some(max_cp));
         assert!(!rec_dir.join(COMMIT_WAL_FILE).exists());
         drop(recovered);
 
         // Verify `repair_corrupt_wal_with_limits` quarantines corrupt WALs larger than
-        // `MAX_PENDING_RECORD_BYTES` at `max_bytes == 240`, AND larger than `MAX_COMMIT_WAL_BYTES`
+        // `MAX_FLOOR_RECORD_BYTES * 2` at `max_bytes == 380`, AND larger than `MAX_COMMIT_WAL_BYTES`
         // when `max_bytes > MAX_COMMIT_WAL_BYTES`.
         let medium_corrupt = vec![b'x'; 512];
         fs::write(rec_dir.join(COMMIT_WAL_FILE), &medium_corrupt)?;
         assert_eq!(
             LocalFloorStore::repair_corrupt_wal_with_limits(
                 &rec_dir,
-                MAX_PENDING_RECORD_BYTES,
+                MAX_FLOOR_RECORD_BYTES * 2,
                 1,
                 1,
             )?
@@ -6633,8 +6695,9 @@ mod tests {
         let (sample_p, _, sample_cp) = make_pending_and_ack(&t_noisy, 1, 0x01);
         let floor_line_len = encode_checkpoint(&sample_cp).len() as u64;
         let _ = sample_p;
-        // Budget fits 2 tenants' pending intents and 3 floor journal lines (2 retained + 1 spare).
-        let max_bytes = (MAX_PENDING_RECORD_BYTES * 2).max(floor_line_len * 3);
+        // Budget fits 2 tenants' pending intents and 3 worst-case floor journal lines (2 retained + 1 spare).
+        let max_bytes = (MAX_PENDING_RECORD_BYTES * 2).max(MAX_FLOOR_RECORD_BYTES * 3);
+        let _ = floor_line_len;
         let store = LocalFloorStore::open_with_tenant_limits(&dir, max_bytes, 1, 2)?;
         assert_eq!(
             store.max_floor_generation_archives(),
@@ -6764,16 +6827,16 @@ mod tests {
         // Two admitted tenants (one active, one pending-only): `max_tenants == 2` succeeds,
         // `max_tenants == 1` fails closed on reopen.
         let reopened_ok =
-            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES * 2, 1, 2)?;
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 3, 1, 2)?;
         assert_eq!(reopened_ok.max_tenants(), 2);
         drop(reopened_ok);
 
         assert!(matches!(
-            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES * 2, 1, 1),
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 3, 1, 1),
             Err(LocalStoreError::CapacityExceeded(_))
         ));
         assert!(matches!(
-            LocalFloorStore::open_with_limits(&dir, MAX_PENDING_RECORD_BYTES, 1),
+            LocalFloorStore::open_with_limits(&dir, MAX_FLOOR_RECORD_BYTES * 2, 1),
             Err(LocalStoreError::CapacityExceeded(_))
         ));
 
@@ -6783,7 +6846,7 @@ mod tests {
         store.record_pending_intent(&p3)?;
         drop(store);
         assert!(matches!(
-            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES * 2, 1, 2),
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 3, 1, 2),
             Err(LocalStoreError::CapacityExceeded(_))
         ));
 
@@ -6839,6 +6902,148 @@ mod tests {
         assert!(matches!(
             store.current_floor(&t),
             Err(LocalStoreError::CorruptedRecord(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn floor_journal_capacity_reserves_snapshot_plus_next_advance_and_bounds_floor_files()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("floor-snapshot-plus-one-and-file-bound");
+        let t1 = sample_tenant("e1")?;
+        let t2 = sample_tenant("e2")?;
+
+        // 1. `max_bytes` below `(max_tenants + 1) * MAX_FLOOR_RECORD_BYTES` fails closed on both
+        //    `open_with_tenant_limits` and `open_with_limits`, even when `max_bytes` fits
+        //    `max_tenants * MAX_PENDING_RECORD_BYTES` (240 < 380).
+        assert!(matches!(
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES, 1, 1),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 2 - 1, 1, 1),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 3 - 1, 1, 2),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::open_with_limits(&dir, MAX_FLOOR_RECORD_BYTES * 2 - 1, 1),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+
+        // 2. Exact boundary `2 * MAX_FLOOR_RECORD_BYTES` (`380`) for `max_tenants = 1, max_pending = 1`
+        //    allows advancing worst-case 190-byte floor records through epochs 1 -> 2 -> 3
+        //    (triggering automatic compaction at epoch 3) without stalling.
+        let mut store =
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 2, 1, 1)?;
+        for epoch in [1u64, 2, u64::MAX - 1] {
+            let (pending, ack, cp) = make_pending_and_ack(&t1, epoch, 0xAB);
+            assert_eq!(
+                encode_checkpoint(&cp).len() as u64,
+                if epoch == u64::MAX - 1 {
+                    MAX_FLOOR_RECORD_BYTES
+                } else {
+                    171
+                }
+            );
+            store.record_pending_intent(&pending)?;
+            store.commit_anchored_advance(&pending, &ack, cp.clone(), Some(&cp))?;
+        }
+        assert_eq!(
+            store.current_floor(&t1)?.map(|c| c.epoch),
+            Some(u64::MAX - 1)
+        );
+        assert!(dir.join("floors.journal.gen.00000001").exists());
+        drop(store);
+
+        // 3. Oversized `.floor` file (> MAX_FLOOR_RECORD_BYTES) fails closed even when smaller
+        //    than `self.max_bytes`.
+        let oversize_dir = temp_dir("floor-oversized-file-bound");
+        let mut oversize_store = LocalFloorStore::open(&oversize_dir)?;
+        let (p1, ack1, cp1) = make_pending_and_ack(&t2, 1, 0x22);
+        oversize_store.record_pending_intent(&p1)?;
+        oversize_store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&cp1))?;
+        let floor_path = oversize_dir.join("floors").join(floor_file_name(&t2));
+        fs::write(
+            &floor_path,
+            vec![b'a'; (MAX_FLOOR_RECORD_BYTES as usize) + 64],
+        )?;
+        assert!(matches!(
+            oversize_store.current_floor(&t2),
+            Err(LocalStoreError::InvalidInput(
+                "file exceeds maximum permitted size"
+            ))
+        ));
+        assert!(matches!(
+            LocalFloorStore::open(&oversize_dir),
+            Err(LocalStoreError::InvalidInput(
+                "file exceeds maximum permitted size"
+            ))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&oversize_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn floor_store_rejects_reopen_and_peer_writes_when_existing_pending_exceeds_quota()
+    -> Result<(), LocalStoreError> {
+        let dir = temp_dir("floor-reopen-over-pending-quota");
+        let t1 = sample_tenant("f1")?;
+        let t2 = sample_tenant("f2")?;
+        let t3 = sample_tenant("f3")?;
+
+        let mut wide =
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES * 6, 3, 2)?;
+        let mut narrow =
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES * 6, 1, 2)?;
+
+        let (p1, _, _) = make_pending_and_ack(&t1, 1, 0x01);
+        let (p2, _, _) = make_pending_and_ack(&t1, 2, 0x02);
+        wide.record_pending_intent(&p1)?;
+        wide.record_pending_intent(&p2)?;
+
+        // Reopening with `max_pending_intents_per_tenant = 1` fails closed immediately because `t1`
+        // already holds 2 pending intents.
+        assert!(matches!(
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES * 6, 1, 2),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+        assert!(matches!(
+            LocalFloorStore::open_with_limits(&dir, MAX_PENDING_RECORD_BYTES * 6, 1),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        // Peer handle opened earlier with tighter `max_pending_intents_per_tenant = 1` also fails
+        // closed on new pending writes for sibling tenant `t2` once `t1` exceeds quota, while
+        // idempotent replay of an existing pending intent still succeeds.
+        narrow.record_pending_intent(&p1)?;
+        let (p_t2, _, _) = make_pending_and_ack(&t2, 1, 0x10);
+        assert!(matches!(
+            narrow.record_pending_intent(&p_t2),
+            Err(LocalStoreError::CapacityExceeded(_))
+        ));
+
+        // Similarly, if a wider peer handle admits `t2` and `t3` (3 admitted tenants total)
+        // beyond `narrow_tenants.max_tenants = 2`, `narrow_tenants` fails closed on new writes
+        // even for an already-admitted tenant.
+        let mut wide3 =
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES * 9, 3, 3)?;
+        wide3.record_pending_intent(&p_t2)?;
+        let (p_t3, _, _) = make_pending_and_ack(&t3, 1, 0x20);
+        wide3.record_pending_intent(&p_t3)?;
+        let mut narrow_tenants =
+            LocalFloorStore::open_with_tenant_limits(&dir, MAX_PENDING_RECORD_BYTES * 9, 3, 3)?;
+        narrow_tenants.max_tenants = 2;
+        let (p1_3, _, _) = make_pending_and_ack(&t1, 3, 0x03);
+        assert!(matches!(
+            narrow_tenants.record_pending_intent(&p1_3),
+            Err(LocalStoreError::CapacityExceeded(_))
         ));
 
         let _ = fs::remove_dir_all(&dir);

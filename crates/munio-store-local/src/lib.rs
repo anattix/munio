@@ -80,8 +80,9 @@
 //!   parser, confinement, temp-name, and WAL framing helpers (`staging::kani_proofs` and
 //!   `floor_store::kani_proofs`) in CI. Filesystem syscalls and crash-durability paths are
 //!   verified by runtime, fault-injection, and mutation tests rather than Kani.
-//! - `x86_64-pc-windows-msvc`: verified via cross-target compile checks (`cargo check
-//!   --all-targets`) in CI; native Windows runtime execution (including junction/reparse-point
+//! - `x86_64-pc-windows-msvc`: verified via cross-target compile and lint checks (`cargo check
+//!   --all-targets` and `cargo clippy --all-targets -- -D warnings`, both default and
+//!   `--all-features`) in CI; native Windows runtime execution (including junction/reparse-point
 //!   tests) and `aarch64-unknown-linux-gnu` / `aarch64-apple-darwin` runtime runners are tracked
 //!   as planned targets in `ci/matrix.toml`.
 

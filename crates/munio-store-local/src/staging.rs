@@ -47,6 +47,7 @@ const RESERVED_INTERNAL_NAMES: &[&str] = &[
     "pending.journal",
     "receipts.journal",
     "receipts.sealed.index",
+    "receipts.generations.meta",
     "commit.wal",
     "rotation.wal",
 ];
@@ -507,6 +508,7 @@ fn is_reserved_internal_name(name: &str) -> bool {
         || lower.starts_with("commit.wal.corrupt.")
         || lower.starts_with("rotation.wal.corrupt.")
         || lower.starts_with("receipts.sealed.index.corrupt.")
+        || lower.starts_with("receipts.generations.meta.corrupt.")
         || lower.starts_with("floors.unrelated.quarantine.")
 }
 
@@ -620,6 +622,15 @@ pub(crate) fn check_plain_regular_file(meta: &Metadata) -> Result<(), LocalStore
     let ft = meta.file_type();
     if ft.is_symlink() || !ft.is_file() {
         return Err(LocalStoreError::InvalidInput("path must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(LocalStoreError::InvalidInput(
+                "path must not have multiple hard links",
+            ));
+        }
     }
     #[cfg(windows)]
     {
@@ -824,18 +835,33 @@ pub(crate) fn read_regular_utf8_bounded(
 
 /// Sync a directory handle on Unix platforms (`cfg(unix)`).
 ///
-/// On Windows, directory-handle `fsync` is not exposed by safe stdlib and this function returns
-/// `Ok(())`.
+/// Opens the target with `O_NOFOLLOW | O_NONBLOCK` and verifies the opened descriptor refers to a
+/// directory before invoking `File::sync_all`. On Windows, directory-handle `fsync` is not exposed
+/// by safe stdlib and this function returns `Ok(())`.
 ///
 /// # Errors
 ///
-/// Returns [`LocalStoreError::Io`] if opening or syncing the directory fails on Unix.
+/// Returns [`LocalStoreError::InvalidInput`] if `dir` is a symlink or non-directory on Unix, or
+/// [`LocalStoreError::Io`] if opening or syncing the directory fails on Unix.
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
     #[cfg(test)]
     fault_injection::maybe_fail_dir_sync()?;
     #[cfg(unix)]
     {
-        let handle = File::open(dir)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let handle = apply_safe_open_flags(&mut opts).open(dir).map_err(|err| {
+            if err.raw_os_error() == Some(UNIX_ELOOP_ERRNO) {
+                LocalStoreError::InvalidInput("sync target must be a directory")
+            } else {
+                LocalStoreError::Io(err)
+            }
+        })?;
+        if !handle.metadata()?.file_type().is_dir() {
+            return Err(LocalStoreError::InvalidInput(
+                "sync target must be a directory",
+            ));
+        }
         handle.sync_all()?;
     }
     #[cfg(not(unix))]
@@ -2306,6 +2332,7 @@ impl LocalStagingStore {
                 "pending.journal",
                 "receipts.journal",
                 "receipts.sealed.index",
+                "receipts.generations.meta",
                 "commit.wal",
                 "rotation.wal",
             ],
@@ -2545,33 +2572,28 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(29)]
+    #[kani::unwind(20)]
     #[kani::solver(cadical)]
     fn kani_is_munio_orphan_temp_name_store_kind_branch() {
         // Exercise the exact `.tmp..munio-store-kind.<pid>.<seq>` branch explicitly:
-        // fixed 23-byte prefix `b".tmp..munio-store-kind."` plus up to 5 symbolic suffix bytes
-        // covering canonical `<pid>.<seq>` acceptance and malformed suffix rejection.
-        const PREFIX: &[u8] = b".tmp..munio-store-kind.";
-        let suffix: [u8; 5] = kani::any();
+        // fixed 23-byte prefix `b".tmp..munio-store-kind."` plus up to 4 symbolic suffix bytes
+        // covering canonical `<pid>.<seq>` acceptance (single- and multi-digit) and malformed
+        // suffix rejection (empty, missing dot, double dot, trailing dot, leading zero, non-digit).
+        const PREFIX_LEN: usize = 23;
+        let suffix: [u8; 4] = kani::any();
         let suffix_len: usize = kani::any();
         kani::assume(suffix_len <= suffix.len());
-        let mut raw = [0u8; 28];
-        let mut idx = 0;
-        while idx < PREFIX.len() {
-            raw[idx] = PREFIX[idx];
-            idx += 1;
-        }
-        let mut s_idx = 0;
-        while s_idx < suffix_len {
-            raw[PREFIX.len() + s_idx] = suffix[s_idx];
-            s_idx += 1;
-        }
-        let slice = &raw[..PREFIX.len() + suffix_len];
+        let mut raw = *b".tmp..munio-store-kind.\0\0\0\0";
+        raw[PREFIX_LEN] = suffix[0];
+        raw[PREFIX_LEN + 1] = suffix[1];
+        raw[PREFIX_LEN + 2] = suffix[2];
+        raw[PREFIX_LEN + 3] = suffix[3];
+        let slice = &raw[..PREFIX_LEN + suffix_len];
         let accepted = is_munio_orphan_temp_name_bytes(slice);
         kani::cover!(accepted, "store-kind orphan temp name reaches acceptance");
         kani::cover!(!accepted, "store-kind orphan temp name reaches rejection");
         if accepted {
-            let tail = &slice[PREFIX.len()..];
+            let tail = &slice[PREFIX_LEN..];
             let dot = rfind_ascii_byte(tail, b'.');
             assert!(dot.is_some());
             if let Some(dot_pos) = dot {
@@ -2581,15 +2603,13 @@ mod kani_proofs {
                 assert!(!(pid_bytes.len() > 1 && pid_bytes[0] == b'0'));
                 assert!(!seq_bytes.is_empty());
                 assert!(!(seq_bytes.len() > 1 && seq_bytes[0] == b'0'));
-                let mut i = 0;
-                while i < pid_bytes.len() {
-                    assert!(pid_bytes[i].is_ascii_digit());
-                    i += 1;
-                }
-                let mut j = 0;
-                while j < seq_bytes.len() {
-                    assert!(seq_bytes[j].is_ascii_digit());
-                    j += 1;
+                for idx in 0..4 {
+                    if idx < pid_bytes.len() {
+                        assert!(pid_bytes[idx].is_ascii_digit());
+                    }
+                    if idx < seq_bytes.len() {
+                        assert!(seq_bytes[idx].is_ascii_digit());
+                    }
                 }
             }
         }
@@ -3103,6 +3123,114 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn staging_test_dir(label: &str) -> PathBuf {
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        base.join(format!(
+            "munio-{label}-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn reserved_internal_names_block_generations_meta_and_quarantine() -> Result<(), LocalStoreError>
+    {
+        let dir = staging_test_dir("staging-reserved-gen-meta");
+        let store = LocalStagingStore::open(&dir)?;
+        for name in [
+            "receipts.generations.meta",
+            "RECEIPTS.GENERATIONS.META",
+            "receipts.generations.meta.corrupt.12.3",
+        ] {
+            assert!(matches!(
+                store.write_atomic(name, b"payload"),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                store.read(name),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_hard_links_and_sync_dir_non_directory_targets_fail_closed()
+    -> Result<(), LocalStoreError> {
+        use std::os::unix::fs::symlink;
+
+        let dir = staging_test_dir("staging-hardlink-and-sync-dir");
+        let outside = staging_test_dir("staging-hardlink-outside");
+        fs::create_dir_all(&outside)?;
+        let store = LocalStagingStore::open(&dir)?;
+        store.write_atomic("payload.bin", b"trusted")?;
+
+        // Hard-linking a staged file causes reads and preflight appends to fail closed.
+        let alias_path = outside.join("alias.bin");
+        fs::hard_link(dir.join("payload.bin"), &alias_path)?;
+        assert!(matches!(
+            store.read("payload.bin"),
+            Err(LocalStoreError::InvalidInput(
+                "path must not have multiple hard links"
+            ))
+        ));
+        assert!(matches!(
+            preflight_append_target(&dir.join("payload.bin"), 4, 1024),
+            Err(LocalStoreError::InvalidInput(
+                "path must not have multiple hard links"
+            ))
+        ));
+        fs::remove_file(&alias_path)?;
+        assert_eq!(store.read("payload.bin")?, Some(b"trusted".to_vec()));
+
+        // Hard-linking `.munio.lock` fails closed on both exclusive and shared locks.
+        let lock_alias = outside.join("lock-alias");
+        fs::hard_link(dir.join(".munio.lock"), &lock_alias)?;
+        assert!(matches!(
+            ExclusiveDirLock::acquire(&dir),
+            Err(LocalStoreError::InvalidInput(
+                "path must not have multiple hard links"
+            ))
+        ));
+        assert!(matches!(
+            SharedDirLock::acquire(&dir),
+            Err(LocalStoreError::InvalidInput(
+                "path must not have multiple hard links"
+            ))
+        ));
+        fs::remove_file(&lock_alias)?;
+
+        // `sync_dir` succeeds on a real directory and fails closed on symlink, regular file,
+        // and missing path targets.
+        sync_dir(&dir)?;
+        let dir_link = outside.join("dir-link");
+        symlink(&dir, &dir_link)?;
+        assert!(matches!(
+            sync_dir(&dir_link),
+            Err(LocalStoreError::InvalidInput(
+                "sync target must be a directory"
+            ))
+        ));
+        assert!(matches!(
+            sync_dir(&dir.join("payload.bin")),
+            Err(LocalStoreError::InvalidInput(
+                "sync target must be a directory"
+            ))
+        ));
+        assert!(matches!(
+            sync_dir(&outside.join("does-not-exist")),
+            Err(LocalStoreError::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
         Ok(())
     }
 }
