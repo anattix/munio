@@ -3099,6 +3099,13 @@ impl KeyedTestBackend {
 }
 
 impl SignatureVerificationBackend for KeyedTestBackend {
+    fn canonical_key_identity<'a>(
+        &self,
+        key: &'a PinnedSignerKey,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, SignaturePolicyError> {
+        Ok(std::borrow::Cow::Borrowed(key.public_key()))
+    }
+
     fn verify(
         &self,
         context: SignatureContext,
@@ -3517,6 +3524,19 @@ fn pinned_signature_policy_enforces_namespace_isolation_and_config_validation()
         "norm-hist-owner",
         PinnedSignerKey::new("ed25519", b"\x00hist-logical-key".to_vec())?,
     )?;
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "norm-hist-same-context-alias",
+            PinnedSignerKey::new("ed25519", b"\x01hist-logical-key".to_vec())?,
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "norm-hist-owner".to_owned(),
+            attempted_context: SignatureContext::LegacyOuterRecord,
+            attempted_signer: "norm-hist-same-context-alias".to_owned(),
+        })
+    );
     assert_eq!(
         norm_policy.register(
             SignatureContext::EmbeddedLegacyOriginal,

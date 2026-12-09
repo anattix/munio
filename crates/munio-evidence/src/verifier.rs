@@ -437,17 +437,46 @@ impl core::error::Error for SignaturePolicyError {}
 /// Caller-supplied low-level verification backend invoked by [`PinnedSignaturePolicy`] after
 /// resolving a `(SignatureContext, signer)` policy binding and enforcing algorithm pinning and
 /// inline signature digest consistency.
+///
+/// Every backend **must** explicitly define both [`canonical_key_identity`](Self::canonical_key_identity)
+/// and [`verify`](Self::verify); there is no default key-identity implementation, so a backend
+/// cannot silently inherit byte-exact comparison when its verifier accepts alternate encodings of
+/// the same cryptographic key:
+///
+/// ```compile_fail
+/// use munio_evidence::{
+///     EvidenceError, PinnedSignerKey, SignatureContext, SignatureEnvelope,
+///     SignatureVerificationBackend,
+/// };
+///
+/// struct MissingIdentityContract;
+///
+/// impl SignatureVerificationBackend for MissingIdentityContract {
+///     fn verify(
+///         &self,
+///         context: SignatureContext,
+///         _signing_payload: &[u8],
+///         _signature: &SignatureEnvelope,
+///         _inline_signature_bytes: Option<&[u8]>,
+///         _pinned: &PinnedSignerKey,
+///     ) -> Result<(), EvidenceError> {
+///         Err(EvidenceError::SignatureVerificationFailed { context })
+///     }
+/// }
+/// ```
 pub trait SignatureVerificationBackend {
     /// Return a canonical non-empty byte identity for `key` used by [`PinnedSignaturePolicy`] to
     /// enforce cross-namespace isolation and historical signer-key uniqueness at registration
     /// time.
     ///
-    /// The default implementation returns `Ok(Cow::Borrowed(key.public_key()))`, performing
-    /// byte-exact comparison across registered public keys. Backends whose cryptographic verifier
-    /// accepts multiple byte encodings for the same key (for example compressed versus
-    /// uncompressed points or alternate DER/raw forms) **must** override this method to normalize
-    /// equivalent encodings to a single canonical byte sequence, or reject non-canonical encodings
-    /// with [`SignaturePolicyError::InvalidPublicKey`].
+    /// This method is required so every backend makes an explicit key-identity decision:
+    /// - Backends whose verifier accepts only a single canonical wire encoding per public key may
+    ///   validate the encoding (rejecting malformed or non-canonical keys with
+    ///   [`SignaturePolicyError::InvalidPublicKey`]) and return `Ok(Cow::Borrowed(key.public_key()))`.
+    /// - Backends whose cryptographic verifier accepts multiple byte encodings for the same key
+    ///   (for example compressed versus uncompressed points or alternate DER/raw forms) must
+    ///   normalize equivalent encodings to a single canonical byte sequence, or reject
+    ///   non-canonical encodings with [`SignaturePolicyError::InvalidPublicKey`].
     ///
     /// # Errors
     ///
@@ -456,12 +485,14 @@ pub trait SignatureVerificationBackend {
     fn canonical_key_identity<'a>(
         &self,
         key: &'a PinnedSignerKey,
-    ) -> Result<Cow<'a, [u8]>, SignaturePolicyError> {
-        Ok(Cow::Borrowed(key.public_key()))
-    }
+    ) -> Result<Cow<'a, [u8]>, SignaturePolicyError>;
 
     /// Verify `signature` over `signing_payload` using the policy-pinned `pinned` algorithm and
     /// public key.
+    ///
+    /// `verify` must remain consistent with [`canonical_key_identity`](Self::canonical_key_identity):
+    /// two keys that verify the same signatures under this backend must map to the same canonical
+    /// identity (or the non-canonical encoding must be rejected at registration time).
     ///
     /// When `signature.value` is present, [`PinnedSignaturePolicy`] decodes and digest-checks it
     /// beforehand and passes the raw bytes in `inline_signature_bytes`. Detached signatures pass
@@ -498,9 +529,10 @@ pub trait SignatureVerificationBackend {
 ///   non-empty body prefixed by [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`], whereas legacy `0.1`
 ///   contexts require a non-empty payload that does not start with
 ///   [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`].
-/// - Key identity comparisons use [`SignatureVerificationBackend::canonical_key_identity`]
-///   (byte-exact by default; backends accepting alternate encodings of the same key must override
-///   it so equivalent encodings map to one canonical identity).
+/// - Key identity comparisons use the required
+///   [`SignatureVerificationBackend::canonical_key_identity`] contract so every backend must
+///   explicitly declare or normalize canonical public-key identities (mapping equivalent encodings
+///   of the same key to one canonical identity or rejecting non-canonical encodings).
 /// - Keys registered in `Current02` can never be registered in `Historical01` (and vice versa),
 ///   rejecting cross-protocol key reuse at configuration time with
 ///   [`SignaturePolicyError::CrossNamespaceKeyReuse`].
