@@ -23,7 +23,7 @@ pub(crate) trait GitRunner {
 pub(crate) enum MutationMode {
     /// Run `cargo mutants` across all declared workspace mutation targets.
     Full,
-    /// Run `cargo mutants` across only the changed declared non-`xtask` target files.
+    /// Run `cargo mutants` across all declared targets of every changed non-`xtask` package.
     Scoped,
     /// Skip mutation shard execution when only explicitly allowlisted inert files changed.
     Skip,
@@ -141,12 +141,86 @@ pub(crate) fn is_inert_path(path: &str) -> bool {
             && path.ends_with(".md"))
 }
 
-/// Return `true` when `path` is a declared mutation target outside `xtask/`.
+/// Parse and validate explicit repository-relative Cargo workspace member directories from the
+/// root `Cargo.toml` `[workspace].members` array.
+///
+/// Missing sections, empty arrays, glob patterns (`*`, `?`, `[`, `]`), unsafe paths, and
+/// duplicate entries fail closed.
+pub(crate) fn parse_workspace_package_roots(
+    workspace_cargo_toml: &str,
+) -> Result<Vec<String>, String> {
+    let Some(array_body) =
+        crate::policy::extract_toml_array(workspace_cargo_toml, "workspace", "members")
+    else {
+        return Err("missing-workspace-members".to_owned());
+    };
+    let members = crate::policy::parse_string_list(&array_body);
+    validate_package_roots(&members)?;
+    Ok(members)
+}
+
+fn validate_package_roots(package_roots: &[String]) -> Result<(), String> {
+    if package_roots.is_empty() {
+        return Err("empty-workspace-members".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for root in package_roots {
+        if !is_safe_repo_path(root)
+            || root.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b']'))
+            || !seen.insert(root.as_str())
+        {
+            return Err("invalid-workspace-members".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the owning Cargo workspace package root for a repository-relative file path by
+/// selecting the longest component-delimited prefix match in `package_roots`.
+pub(crate) fn owning_package_root<'a>(path: &str, package_roots: &'a [String]) -> Option<&'a str> {
+    package_roots
+        .iter()
+        .filter(|root| {
+            path.strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|root| root.len())
+        .map(String::as_str)
+}
+
+/// Return `true` when `path` is a declared mutation target owned by a workspace package outside
+/// `xtask/`.
 ///
 /// Edits to `xtask/` always fail closed to a full-workspace mutation sweep because `xtask` owns
 /// the governance and quality gate harness itself.
-pub(crate) fn is_scoped_mutation_target(path: &str, declared_targets: &[String]) -> bool {
-    !matches_dir_prefix(path, "xtask") && declared_targets.iter().any(|target| target == path)
+pub(crate) fn is_scoped_mutation_target(
+    path: &str,
+    declared_targets: &[String],
+    package_roots: &[String],
+) -> bool {
+    owning_package_root(path, package_roots)
+        .is_some_and(|pkg_root| !matches_dir_prefix(pkg_root, "xtask"))
+        && declared_targets.iter().any(|target| target == path)
+}
+
+fn expand_package_targets(
+    seed_paths: &[String],
+    declared_targets: &[String],
+    package_roots: &[String],
+) -> Vec<String> {
+    let selected_packages: BTreeSet<&str> = seed_paths
+        .iter()
+        .filter(|path| is_scoped_mutation_target(path, declared_targets, package_roots))
+        .filter_map(|path| owning_package_root(path, package_roots))
+        .collect();
+    declared_targets
+        .iter()
+        .filter(|target| {
+            owning_package_root(target, package_roots)
+                .is_some_and(|pkg_root| selected_packages.contains(pkg_root))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Build deterministic round-robin shard specifications (`0/N .. (N-1)/N`).
@@ -157,14 +231,21 @@ pub(crate) fn build_shard_specs(count: u32) -> Result<Vec<String>, String> {
     Ok((0..count).map(|idx| format!("{idx}/{count}")).collect())
 }
 
-fn validate_declared_targets(declared_targets: &[String]) -> Result<(), String> {
+fn validate_declared_targets(
+    declared_targets: &[String],
+    package_roots: &[String],
+) -> Result<(), String> {
     if declared_targets.is_empty() {
         return Err("empty-mutation-targets".to_owned());
     }
+    validate_package_roots(package_roots)?;
     let mut seen = BTreeSet::new();
     for path in declared_targets {
         if !is_safe_repo_path(path) || !seen.insert(path.as_str()) {
             return Err("invalid-mutation-targets".to_owned());
+        }
+        if owning_package_root(path, package_roots).is_none() {
+            return Err("unmapped-mutation-target".to_owned());
         }
     }
     Ok(())
@@ -326,16 +407,18 @@ fn build_signed_plan(
 /// - Any dirty tree, Git failure, empty diff, or changed path outside the explicit opt-in inert
 ///   allowlist and declared non-`xtask` mutation targets fails closed to a full-workspace sweep.
 /// - When only declared non-`xtask` mutation target files (and optional inert files) change,
-///   selects `Scoped` mode targeting the entire changed target files across `pr_shards`.
+///   selects `Scoped` mode targeting every declared mutation target owned by each changed
+///   Cargo package in canonical `declared_targets` order across `pr_shards`.
 /// - When only explicitly allowlisted inert files change, selects `Skip` mode with zero shards.
 pub(crate) fn plan_mutations(
     git: &dyn GitRunner,
     diff_base: Option<&str>,
     declared_targets: &[String],
+    package_roots: &[String],
     pr_shards: u32,
     full_shards: u32,
 ) -> Result<MutationPlan, String> {
-    validate_declared_targets(declared_targets)?;
+    validate_declared_targets(declared_targets, package_roots)?;
     let pr_shard_specs = build_shard_specs(pr_shards)?;
     let full_shard_specs = build_shard_specs(full_shards)?;
     if pr_shards > full_shards {
@@ -405,9 +488,9 @@ pub(crate) fn plan_mutations(
         ));
     }
 
-    let has_non_inert_non_target = changed_paths
-        .iter()
-        .any(|path| !is_scoped_mutation_target(path, declared_targets) && !is_inert_path(path));
+    let has_non_inert_non_target = changed_paths.iter().any(|path| {
+        !is_scoped_mutation_target(path, declared_targets, package_roots) && !is_inert_path(path)
+    });
     if has_non_inert_non_target {
         return Ok(build_signed_plan(
             head_oid,
@@ -419,11 +502,7 @@ pub(crate) fn plan_mutations(
         ));
     }
 
-    let scoped_targets: Vec<String> = declared_targets
-        .iter()
-        .filter(|target| changed_paths.iter().any(|changed| changed == *target))
-        .cloned()
-        .collect();
+    let scoped_targets = expand_package_targets(&changed_paths, declared_targets, package_roots);
     if scoped_targets.is_empty() {
         Ok(build_signed_plan(
             head_oid,
@@ -482,8 +561,9 @@ pub(crate) fn parse_and_verify_worker_plan(
     expected_digest: &str,
     requested_shard: &str,
     declared_targets: &[String],
+    package_roots: &[String],
 ) -> Result<MutationPlan, String> {
-    validate_declared_targets(declared_targets)?;
+    validate_declared_targets(declared_targets, package_roots)?;
     validate_plan_digest(expected_digest)?;
     validate_mutant_shard(requested_shard)?;
 
@@ -562,20 +642,8 @@ pub(crate) fn parse_and_verify_worker_plan(
             }
         }
         ExecutableMutationMode::Scoped => {
-            let expected_scoped: Vec<&String> = declared_targets
-                .iter()
-                .filter(|target| {
-                    is_scoped_mutation_target(target, declared_targets)
-                        && targets.iter().any(|plan_target| plan_target == *target)
-                })
-                .collect();
-            if targets.is_empty()
-                || targets.len() != expected_scoped.len()
-                || !targets
-                    .iter()
-                    .zip(expected_scoped.iter())
-                    .all(|(plan_target, expected)| plan_target == *expected)
-            {
+            let expected_scoped = expand_package_targets(&targets, declared_targets, package_roots);
+            if targets.is_empty() || targets != expected_scoped {
                 return Err("mutation-plan-targets-mismatch".to_owned());
             }
         }
@@ -821,24 +889,119 @@ mod tests {
 
         let targets = vec_s(&[
             "xtask/src/cli.rs",
+            "xtask/sub/src/lib.rs",
             "crates/munio-kernel/src/trust.rs",
             "crates/munio-contracts/src/digest.rs",
             "xtask-extra/src/lib.rs",
         ]);
-        assert!(!is_scoped_mutation_target("xtask/src/cli.rs", &targets));
-        assert!(!is_scoped_mutation_target("xtask", &targets));
+        let packages = vec_s(&[
+            "xtask",
+            "xtask/sub",
+            "crates/munio-kernel",
+            "crates/munio-contracts",
+            "xtask-extra",
+        ]);
+        assert!(!is_scoped_mutation_target(
+            "xtask/src/cli.rs",
+            &targets,
+            &packages
+        ));
+        assert!(!is_scoped_mutation_target(
+            "xtask/sub/src/lib.rs",
+            &targets,
+            &packages
+        ));
+        assert!(!is_scoped_mutation_target("xtask", &targets, &packages));
         assert!(is_scoped_mutation_target(
             "crates/munio-kernel/src/trust.rs",
-            &targets
+            &targets,
+            &packages
         ));
         assert!(is_scoped_mutation_target(
             "xtask-extra/src/lib.rs",
-            &targets
+            &targets,
+            &packages
         ));
         assert!(!is_scoped_mutation_target(
             "crates/munio-kernel/src/lib.rs",
-            &targets
+            &targets,
+            &packages
         ));
+        assert!(!is_scoped_mutation_target(
+            "crates/unlisted/src/lib.rs",
+            &targets,
+            &packages
+        ));
+    }
+
+    #[test]
+    fn parse_workspace_package_roots_and_owning_package_root_enforce_boundaries() {
+        let valid_toml = r#"
+[workspace]
+members = [
+    "crates/munio",
+    "crates/munio-contracts",
+    "crates/munio-kernel",
+    "xtask",
+]
+"#;
+        assert_eq!(
+            parse_workspace_package_roots(valid_toml),
+            Ok(vec_s(&[
+                "crates/munio",
+                "crates/munio-contracts",
+                "crates/munio-kernel",
+                "xtask",
+            ]))
+        );
+        assert_eq!(
+            parse_workspace_package_roots("[package]\nname = \"x\"\n"),
+            Err("missing-workspace-members".to_owned())
+        );
+        assert_eq!(
+            parse_workspace_package_roots("[workspace]\nmembers = []\n"),
+            Err("empty-workspace-members".to_owned())
+        );
+        for invalid in [
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+            "[workspace]\nmembers = [\"crates/a?\"]\n",
+            "[workspace]\nmembers = [\"crates/[ab]\"]\n",
+            "[workspace]\nmembers = [\"crates/ab]\"]\n",
+            "[workspace]\nmembers = [\"../escape\"]\n",
+            "[workspace]\nmembers = [\"crates/a/\"]\n",
+            "[workspace]\nmembers = [\"crates/a\", \"crates/a\"]\n",
+        ] {
+            assert_eq!(
+                parse_workspace_package_roots(invalid),
+                Err("invalid-workspace-members".to_owned()),
+                "invalid={invalid}"
+            );
+        }
+
+        let roots = vec_s(&[
+            "crates/munio",
+            "crates/munio-contracts",
+            "crates/outer",
+            "crates/outer/inner",
+        ]);
+        assert_eq!(
+            owning_package_root("crates/munio-contracts/src/plan.rs", &roots),
+            Some("crates/munio-contracts")
+        );
+        assert_eq!(
+            owning_package_root("crates/munio/src/main.rs", &roots),
+            Some("crates/munio")
+        );
+        assert_eq!(
+            owning_package_root("crates/outer/inner/src/lib.rs", &roots),
+            Some("crates/outer/inner")
+        );
+        assert_eq!(
+            owning_package_root("crates/outer/src/lib.rs", &roots),
+            Some("crates/outer")
+        );
+        assert_eq!(owning_package_root("crates/munio", &roots), None);
+        assert_eq!(owning_package_root("README.md", &roots), None);
     }
 
     #[test]
@@ -867,28 +1030,55 @@ mod tests {
         let targets = vec_s(&[
             "xtask/src/cli.rs",
             "crates/munio-contracts/src/digest.rs",
+            "crates/munio-contracts/src/mcj1.rs",
+            "crates/munio-contracts/src/plan.rs",
+            "crates/munio-kernel/src/planner.rs",
             "crates/munio-kernel/src/trust.rs",
         ]);
+        let packages = vec_s(&["xtask", "crates/munio-contracts", "crates/munio-kernel"]);
         let git = MockGit::clean_with_diff(b"crates/munio-kernel/src/trust.rs\0");
 
-        // Invalid targets or shard bounds fail closed.
+        // Invalid targets, workspace member lists, or shard bounds fail closed.
         assert_eq!(
-            plan_mutations(&git, None, &[], 2, 4),
+            plan_mutations(&git, None, &[], &packages, 2, 4),
             Err("empty-mutation-targets".to_owned())
         );
         assert_eq!(
-            plan_mutations(&git, None, &vec_s(&["../bad.rs"]), 2, 4),
+            plan_mutations(&git, None, &targets, &[], 2, 4),
+            Err("empty-workspace-members".to_owned())
+        );
+        assert_eq!(
+            plan_mutations(&git, None, &targets, &vec_s(&["crates/*"]), 2, 4),
+            Err("invalid-workspace-members".to_owned())
+        );
+        assert_eq!(
+            plan_mutations(&git, None, &vec_s(&["../bad.rs"]), &packages, 2, 4),
             Err("invalid-mutation-targets".to_owned())
         );
         assert_eq!(
             plan_mutations(
                 &git,
                 None,
-                &vec_s(&["crates/a/src/lib.rs", "crates/a/src/lib.rs"]),
+                &vec_s(&[
+                    "crates/munio-kernel/src/trust.rs",
+                    "crates/munio-kernel/src/trust.rs"
+                ]),
+                &packages,
                 2,
                 4,
             ),
             Err("invalid-mutation-targets".to_owned())
+        );
+        assert_eq!(
+            plan_mutations(
+                &git,
+                None,
+                &vec_s(&["crates/unlisted/src/lib.rs"]),
+                &packages,
+                2,
+                4,
+            ),
+            Err("unmapped-mutation-target".to_owned())
         );
         for (pr, full) in [
             (0, 4),
@@ -899,14 +1089,14 @@ mod tests {
         ] {
             for diff_base in [Some("origin/main"), None] {
                 assert_eq!(
-                    plan_mutations(&git, diff_base, &targets, pr, full),
+                    plan_mutations(&git, diff_base, &targets, &packages, pr, full),
                     Err("invalid-shard-count".to_owned()),
                     "bounds ({pr}, {full}, {diff_base:?})"
                 );
             }
         }
         assert_eq!(
-            plan_mutations(&git, Some("-bad"), &targets, 2, 4),
+            plan_mutations(&git, Some("-bad"), &targets, &packages, 2, 4),
             Err("invalid-diff-base-argument".to_owned())
         );
 
@@ -916,7 +1106,7 @@ mod tests {
             ..MockGit::clean_with_diff(b"")
         };
         assert_eq!(
-            plan_mutations(&bad_head_git, None, &targets, 2, 4),
+            plan_mutations(&bad_head_git, None, &targets, &packages, 2, 4),
             Err("git-head-resolution-failed".to_owned())
         );
         let non_utf8_head_git = MockGit {
@@ -924,12 +1114,19 @@ mod tests {
             ..MockGit::clean_with_diff(b"")
         };
         assert_eq!(
-            plan_mutations(&non_utf8_head_git, None, &targets, 2, 4),
+            plan_mutations(&non_utf8_head_git, None, &targets, &packages, 2, 4),
             Err("git-head-resolution-failed".to_owned())
         );
 
         // Direct full-workspace request (push to main / nightly schedule) with pr == full == MAX.
-        let full_max = plan_mutations(&git, None, &targets, MAX_MUTANT_SHARDS, MAX_MUTANT_SHARDS);
+        let full_max = plan_mutations(
+            &git,
+            None,
+            &targets,
+            &packages,
+            MAX_MUTANT_SHARDS,
+            MAX_MUTANT_SHARDS,
+        );
         assert!(full_max.is_ok());
         if let Ok(plan) = full_max {
             assert_eq!(plan.mode, MutationMode::Full);
@@ -945,7 +1142,7 @@ mod tests {
             status: Ok(b" M crates/munio-kernel/src/trust.rs\0".to_vec()),
             ..MockGit::clean_with_diff(b"crates/munio-kernel/src/trust.rs\0")
         };
-        let dirty_plan = plan_mutations(&dirty_git, Some("origin/main"), &targets, 2, 3);
+        let dirty_plan = plan_mutations(&dirty_git, Some("origin/main"), &targets, &packages, 2, 3);
         assert!(dirty_plan.is_ok());
         if let Ok(plan) = dirty_plan {
             assert_eq!(plan.mode, MutationMode::Full);
@@ -980,7 +1177,7 @@ mod tests {
             },
             MockGit::clean_with_diff(b"../escape.rs\0"),
         ] {
-            let res = plan_mutations(&bad_git, Some("origin/main"), &targets, 2, 3);
+            let res = plan_mutations(&bad_git, Some("origin/main"), &targets, &packages, 2, 3);
             assert!(res.is_ok());
             if let Ok(plan) = res {
                 assert_eq!(plan.mode, MutationMode::Full);
@@ -993,7 +1190,7 @@ mod tests {
 
         // Empty diff fails closed to Full.
         let empty_git = MockGit::clean_with_diff(b"");
-        let empty_plan = plan_mutations(&empty_git, Some("origin/main"), &targets, 2, 3);
+        let empty_plan = plan_mutations(&empty_git, Some("origin/main"), &targets, &packages, 2, 3);
         assert!(empty_plan.is_ok());
         if let Ok(plan) = empty_plan {
             assert_eq!(plan.mode, MutationMode::Full);
@@ -1019,7 +1216,7 @@ mod tests {
         ] {
             let diff = format!("crates/munio-kernel/src/trust.rs\0{path}\0");
             let g = MockGit::clean_with_diff(diff.as_bytes());
-            let res = plan_mutations(&g, Some("origin/main"), &targets, 2, 3);
+            let res = plan_mutations(&g, Some("origin/main"), &targets, &packages, 2, 3);
             assert!(res.is_ok(), "path={path}");
             if let Ok(plan) = res {
                 assert_eq!(plan.mode, MutationMode::Full, "path={path}");
@@ -1030,12 +1227,43 @@ mod tests {
             }
         }
 
-        // Changed non-xtask declared target files (even with only inline test edits) plus optional
-        // inert files select Scoped mode targeting those full target files in canonical order.
-        let scoped_git = MockGit::clean_with_diff(
-            b"crates/munio-kernel/src/trust.rs\0CHANGELOG.md\0crates/munio-contracts/src/digest.rs\0",
+        // Touching a single declared target (`crates/munio-contracts/src/plan.rs`) expands to
+        // every declared mutation target of `crates/munio-contracts` in canonical order, while
+        // excluding untouched packages (`crates/munio-kernel`) and `xtask`.
+        let single_pkg_git = MockGit::clean_with_diff(b"crates/munio-contracts/src/plan.rs\0");
+        let single_pkg_plan = plan_mutations(
+            &single_pkg_git,
+            Some("origin/main"),
+            &targets,
+            &packages,
+            2,
+            4,
         );
-        let scoped_plan = plan_mutations(&scoped_git, Some("origin/main"), &targets, 2, 4);
+        assert!(single_pkg_plan.is_ok());
+        if let Ok(plan) = single_pkg_plan {
+            assert_eq!(plan.mode, MutationMode::Scoped);
+            assert_eq!(plan.reason, "target-files-scoped");
+            assert_eq!(plan.head_oid, HEAD_OID);
+            assert_eq!(plan.base_oid.as_deref(), Some(MERGE_BASE_OID));
+            assert_eq!(
+                plan.targets,
+                vec_s(&[
+                    "crates/munio-contracts/src/digest.rs",
+                    "crates/munio-contracts/src/mcj1.rs",
+                    "crates/munio-contracts/src/plan.rs",
+                ])
+            );
+            assert_eq!(plan.shards, vec_s(&["0/2", "1/2"]));
+            assert_eq!(validate_plan_digest(&plan.plan_digest), Ok(()));
+        }
+
+        // Changed declared targets across multiple packages plus optional inert files expand to
+        // every declared target of all changed packages in canonical order.
+        let scoped_git = MockGit::clean_with_diff(
+            b"crates/munio-kernel/src/trust.rs\0CHANGELOG.md\0crates/munio-contracts/src/plan.rs\0",
+        );
+        let scoped_plan =
+            plan_mutations(&scoped_git, Some("origin/main"), &targets, &packages, 2, 4);
         assert!(scoped_plan.is_ok());
         if let Ok(plan) = scoped_plan {
             assert_eq!(plan.mode, MutationMode::Scoped);
@@ -1046,6 +1274,9 @@ mod tests {
                 plan.targets,
                 vec_s(&[
                     "crates/munio-contracts/src/digest.rs",
+                    "crates/munio-contracts/src/mcj1.rs",
+                    "crates/munio-contracts/src/plan.rs",
+                    "crates/munio-kernel/src/planner.rs",
                     "crates/munio-kernel/src/trust.rs",
                 ])
             );
@@ -1055,7 +1286,7 @@ mod tests {
 
         // Inert-only PR selects explicit Skip mode with zero targets and zero shards.
         let inert_git = MockGit::clean_with_diff(b"CHANGELOG.md\0docs/rfcs/template.md\0");
-        let inert_plan = plan_mutations(&inert_git, Some("origin/main"), &targets, 2, 4);
+        let inert_plan = plan_mutations(&inert_git, Some("origin/main"), &targets, &packages, 2, 4);
         assert!(inert_plan.is_ok());
         if let Ok(plan) = inert_plan {
             assert_eq!(plan.mode, MutationMode::Skip);
@@ -1073,17 +1304,22 @@ mod tests {
         let targets = vec_s(&[
             "xtask/src/cli.rs",
             "crates/munio-contracts/src/digest.rs",
+            "crates/munio-contracts/src/mcj1.rs",
+            "crates/munio-contracts/src/plan.rs",
+            "crates/munio-kernel/src/planner.rs",
             "crates/munio-kernel/src/trust.rs",
         ]);
+        let packages = vec_s(&["xtask", "crates/munio-contracts", "crates/munio-kernel"]);
         let scoped_git = MockGit::clean_with_diff(b"crates/munio-kernel/src/trust.rs\0");
-        let scoped_plan = plan_mutations(&scoped_git, Some("origin/main"), &targets, 2, 4);
+        let scoped_plan =
+            plan_mutations(&scoped_git, Some("origin/main"), &targets, &packages, 2, 4);
         assert!(scoped_plan.is_ok());
         let Ok(scoped_plan) = scoped_plan else {
             return;
         };
         let scoped_json = render_mutation_plan_json(&scoped_plan);
 
-        // Happy path: Scoped worker plan verification succeeds.
+        // Happy path: Package-complete Scoped worker plan verification succeeds.
         assert_eq!(
             parse_and_verify_worker_plan(
                 &scoped_git,
@@ -1091,12 +1327,13 @@ mod tests {
                 &scoped_plan.plan_digest,
                 "1/2",
                 &targets,
+                &packages,
             ),
             Ok(scoped_plan.clone())
         );
 
         // Happy path: Full worker plan verification succeeds.
-        let full_plan = plan_mutations(&scoped_git, None, &targets, 2, 3);
+        let full_plan = plan_mutations(&scoped_git, None, &targets, &packages, 2, 3);
         assert!(full_plan.is_ok());
         let Ok(full_plan) = full_plan else {
             return;
@@ -1109,6 +1346,7 @@ mod tests {
                 &full_plan.plan_digest,
                 "0/3",
                 &targets,
+                &packages,
             ),
             Ok(full_plan.clone())
         );
@@ -1120,12 +1358,31 @@ mod tests {
                 &scoped_json,
                 &scoped_plan.plan_digest,
                 "0/2",
-                &[]
+                &[],
+                &packages,
             ),
             Err("empty-mutation-targets".to_owned())
         );
         assert_eq!(
-            parse_and_verify_worker_plan(&scoped_git, &scoped_json, "bad-digest", "0/2", &targets),
+            parse_and_verify_worker_plan(
+                &scoped_git,
+                &scoped_json,
+                &scoped_plan.plan_digest,
+                "0/2",
+                &targets,
+                &[],
+            ),
+            Err("empty-workspace-members".to_owned())
+        );
+        assert_eq!(
+            parse_and_verify_worker_plan(
+                &scoped_git,
+                &scoped_json,
+                "bad-digest",
+                "0/2",
+                &targets,
+                &packages,
+            ),
             Err("invalid-plan-digest".to_owned())
         );
         assert_eq!(
@@ -1135,6 +1392,7 @@ mod tests {
                 &scoped_plan.plan_digest,
                 "2/2",
                 &targets,
+                &packages,
             ),
             Err("invalid-mutant-shard".to_owned())
         );
@@ -1181,6 +1439,7 @@ mod tests {
                     &scoped_plan.plan_digest,
                     "0/2",
                     &targets,
+                    &packages,
                 ),
                 Err(expected_err.to_owned()),
                 "payload={payload}"
@@ -1197,11 +1456,19 @@ mod tests {
                 &scoped_plan.plan_digest,
                 "0/2",
                 &targets,
+                &packages,
             ),
             Err("mutation-plan-digest-mismatch".to_owned())
         );
         assert_eq!(
-            parse_and_verify_worker_plan(&scoped_git, &scoped_json, &other_digest, "0/2", &targets,),
+            parse_and_verify_worker_plan(
+                &scoped_git,
+                &scoped_json,
+                &other_digest,
+                "0/2",
+                &targets,
+                &packages,
+            ),
             Err("mutation-plan-digest-mismatch".to_owned())
         );
 
@@ -1221,6 +1488,7 @@ mod tests {
                 &skip_plan.plan_digest,
                 "0/1",
                 &targets,
+                &packages,
             ),
             Err("skip-plan-cannot-run-worker".to_owned())
         );
@@ -1241,6 +1509,7 @@ mod tests {
                 &bad_shards_plan.plan_digest,
                 "0/2",
                 &targets,
+                &packages,
             ),
             Err("invalid-mutation-plan-shards".to_owned())
         );
@@ -1259,6 +1528,7 @@ mod tests {
                 &empty_shards_plan.plan_digest,
                 "0/1",
                 &targets,
+                &packages,
             ),
             Err("invalid-mutation-plan-shards".to_owned())
         );
@@ -1269,6 +1539,7 @@ mod tests {
                 &scoped_plan.plan_digest,
                 "0/4",
                 &targets,
+                &packages,
             ),
             Err("unscheduled-mutation-shard".to_owned())
         );
@@ -1293,6 +1564,28 @@ mod tests {
                 Vec::new(),
                 vec_s(&["0/2", "1/2"]),
             ),
+            // Scoped plan incomplete for its package (missing sibling targets in munio-contracts).
+            build_signed_plan(
+                HEAD_OID.to_owned(),
+                Some(MERGE_BASE_OID.to_owned()),
+                MutationMode::Scoped,
+                "target-files-scoped",
+                vec_s(&["crates/munio-contracts/src/plan.rs"]),
+                vec_s(&["0/2", "1/2"]),
+            ),
+            // Scoped plan incomplete across two packages (munio-kernel complete, munio-contracts partial).
+            build_signed_plan(
+                HEAD_OID.to_owned(),
+                Some(MERGE_BASE_OID.to_owned()),
+                MutationMode::Scoped,
+                "target-files-scoped",
+                vec_s(&[
+                    "crates/munio-contracts/src/plan.rs",
+                    "crates/munio-kernel/src/planner.rs",
+                    "crates/munio-kernel/src/trust.rs",
+                ]),
+                vec_s(&["0/2", "1/2"]),
+            ),
             // Scoped plan including an xtask target.
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1302,6 +1595,19 @@ mod tests {
                 vec_s(&["xtask/src/cli.rs"]),
                 vec_s(&["0/2", "1/2"]),
             ),
+            // Scoped plan with package-complete targets plus an extra xtask target.
+            build_signed_plan(
+                HEAD_OID.to_owned(),
+                Some(MERGE_BASE_OID.to_owned()),
+                MutationMode::Scoped,
+                "target-files-scoped",
+                vec_s(&[
+                    "xtask/src/cli.rs",
+                    "crates/munio-kernel/src/planner.rs",
+                    "crates/munio-kernel/src/trust.rs",
+                ]),
+                vec_s(&["0/2", "1/2"]),
+            ),
             // Scoped plan including duplicate target.
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1309,6 +1615,7 @@ mod tests {
                 MutationMode::Scoped,
                 "target-files-scoped",
                 vec_s(&[
+                    "crates/munio-kernel/src/planner.rs",
                     "crates/munio-kernel/src/trust.rs",
                     "crates/munio-kernel/src/trust.rs",
                 ]),
@@ -1322,7 +1629,7 @@ mod tests {
                 "target-files-scoped",
                 vec_s(&[
                     "crates/munio-kernel/src/trust.rs",
-                    "crates/munio-contracts/src/digest.rs",
+                    "crates/munio-kernel/src/planner.rs",
                 ]),
                 vec_s(&["0/2", "1/2"]),
             ),
@@ -1343,6 +1650,7 @@ mod tests {
                     &bad_plan.plan_digest,
                     "0/2",
                     &targets,
+                    &packages,
                 ),
                 Err("mutation-plan-targets-mismatch".to_owned()),
                 "bad targets plan={bad_plan:?}"
@@ -1361,6 +1669,7 @@ mod tests {
                 &scoped_plan.plan_digest,
                 "0/2",
                 &targets,
+                &packages,
             ),
             Err("dirty-working-tree".to_owned())
         );
@@ -1376,6 +1685,7 @@ mod tests {
                 &scoped_plan.plan_digest,
                 "0/2",
                 &targets,
+                &packages,
             ),
             Err("git-status-failed".to_owned())
         );
@@ -1391,6 +1701,7 @@ mod tests {
                 &scoped_plan.plan_digest,
                 "0/2",
                 &targets,
+                &packages,
             ),
             Err("git-head-resolution-failed".to_owned())
         );
@@ -1406,6 +1717,7 @@ mod tests {
                 &scoped_plan.plan_digest,
                 "0/2",
                 &targets,
+                &packages,
             ),
             Err("mutation-plan-head-mismatch".to_owned())
         );

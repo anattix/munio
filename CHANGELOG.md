@@ -140,6 +140,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `emergency_sec_deadline_hours = 72`, and distinct opaque commit-bound `reviews` attestations,
   `ADR-0002-A1`), and added automated hygiene, commit-identity, and DCO checks for tracked files,
   commits, and pull request metadata.
+- Expanded `xtask verify-mutants --plan` scoped pull-request selection (`xtask/src/mutants.rs`,
+  `xtask/src/quality.rs`, `ADR-0006`) from changed files to package-complete target selection using
+  root `Cargo.toml` `[workspace].members`, including all declared `ci/gates.toml` mutation targets
+  in every touched non-`xtask` workspace package and rejecting incomplete scoped plans in shard
+  workers.
 - Hardened `xtask` process-group supervision (`quality.rs`) to normalize supervisor status
   paths to absolute paths under `std::env::temp_dir()`, open completion metadata with Unix
   nonblocking and no-follow flags (`O_NONBLOCK | O_NOFOLLOW`), verify regular-file handles, cap

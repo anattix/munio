@@ -19,8 +19,8 @@ use crate::evidence::{
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
-    GitRunner, build_cargo_mutants_args, parse_and_verify_worker_plan, plan_mutations,
-    render_mutation_plan_json,
+    GitRunner, build_cargo_mutants_args, parse_and_verify_worker_plan,
+    parse_workspace_package_roots, plan_mutations, render_mutation_plan_json,
 };
 use crate::policy::run_policy_check;
 #[cfg(target_os = "linux")]
@@ -606,6 +606,20 @@ fn load_declared_mutation_targets(repo_root: &Path) -> Result<Vec<String>, Strin
     Ok(mutation_paths)
 }
 
+fn load_workspace_package_roots(repo_root: &Path) -> Result<Vec<String>, String> {
+    let cargo_toml = fs::read_to_string(repo_root.join("Cargo.toml"))
+        .map_err(|e| format!("failed to read Cargo.toml: {e}"))?;
+    let package_roots = parse_workspace_package_roots(&cargo_toml)?;
+    for pkg_root in &package_roots {
+        if !repo_root.join(pkg_root).join("Cargo.toml").is_file() {
+            return Err(format!(
+                "blocked: workspace member `{pkg_root}` declared in Cargo.toml has no Cargo.toml manifest"
+            ));
+        }
+    }
+    Ok(package_roots)
+}
+
 fn execute_cargo_mutants(
     repo_root: &Path,
     shard: Option<&str>,
@@ -631,8 +645,16 @@ pub(crate) fn run_plan_mutants(
     full_shards: u32,
 ) -> Result<(), String> {
     let mutation_paths = load_declared_mutation_targets(repo_root)?;
+    let package_roots = load_workspace_package_roots(repo_root)?;
     let git = SystemGitRunner { repo_root };
-    let plan = plan_mutations(&git, diff_base, &mutation_paths, pr_shards, full_shards)?;
+    let plan = plan_mutations(
+        &git,
+        diff_base,
+        &mutation_paths,
+        &package_roots,
+        pr_shards,
+        full_shards,
+    )?;
     println!("{}", render_mutation_plan_json(&plan));
     Ok(())
 }
@@ -646,6 +668,7 @@ pub(crate) fn run_verify_mutants_from_plan(
     shard: &str,
 ) -> Result<(), String> {
     let mutation_paths = load_declared_mutation_targets(repo_root)?;
+    let package_roots = load_workspace_package_roots(repo_root)?;
     let plan_path = resolve_input_path(repo_root, plan_file);
     let plan_json = fs::read_to_string(&plan_path).map_err(|e| {
         format!(
@@ -654,8 +677,14 @@ pub(crate) fn run_verify_mutants_from_plan(
         )
     })?;
     let git = SystemGitRunner { repo_root };
-    let plan =
-        parse_and_verify_worker_plan(&git, &plan_json, expected_digest, shard, &mutation_paths)?;
+    let plan = parse_and_verify_worker_plan(
+        &git,
+        &plan_json,
+        expected_digest,
+        shard,
+        &mutation_paths,
+        &package_roots,
+    )?;
     execute_cargo_mutants(repo_root, Some(shard), &plan.targets)
 }
 

@@ -3065,16 +3065,34 @@ fn verify_mutants_plan_and_ci_diff_scoping_fail_closed() -> Result<(), String> {
     fs::create_dir_all(repo_dir.join("ci")).map_err(|e| e.to_string())?;
     fs::create_dir_all(repo_dir.join("xtask/src")).map_err(|e| e.to_string())?;
     fs::create_dir_all(repo_dir.join("crates/sample/src")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(repo_dir.join("crates/other/src")).map_err(|e| e.to_string())?;
     fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     fs::write(
+        repo_dir.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"xtask\", \"crates/sample\", \"crates/other\"]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    for (member, name) in [
+        ("xtask", "xtask"),
+        ("crates/sample", "sample"),
+        ("crates/other", "other"),
+    ] {
+        fs::write(
+            repo_dir.join(member).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    fs::write(
         repo_dir.join("ci/gates.toml"),
-        "schema_version = 1\n\n[coverage.xtask_decisions]\npaths = [\"xtask/src/cli.rs\"]\nminimum_line_percent_per_file = 95\nmaximum_surviving_viable_non_equivalent_mutants_per_file = 0\n\n[coverage.core_decisions]\npaths = [\"crates/sample/src/a.rs\", \"crates/sample/src/b.rs\"]\nminimum_line_percent_per_file = 95\nmaximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+        "schema_version = 1\n\n[coverage.xtask_decisions]\npaths = [\"xtask/src/cli.rs\"]\nminimum_line_percent_per_file = 95\nmaximum_surviving_viable_non_equivalent_mutants_per_file = 0\n\n[coverage.core_decisions]\npaths = [\"crates/sample/src/a.rs\", \"crates/sample/src/b.rs\", \"crates/other/src/c.rs\"]\nminimum_line_percent_per_file = 95\nmaximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
     )
     .map_err(|e| e.to_string())?;
     for rel in [
         "xtask/src/cli.rs",
         "crates/sample/src/a.rs",
         "crates/sample/src/b.rs",
+        "crates/other/src/c.rs",
     ] {
         fs::write(repo_dir.join(rel), "pub fn ok() -> bool { true }\n")
             .map_err(|e| e.to_string())?;
@@ -3207,8 +3225,9 @@ exit 2
         "unexpected hermetic full plan JSON: {hermetic_full_json}"
     );
 
-    // 1. Clean PR touching one declared core target + inert file -> Scoped plan; worker runs
-    //    full-file `-f crates/sample/src/a.rs` with zero `--in-diff`.
+    // 1. Clean PR touching one declared core target + inert file -> package-complete Scoped plan;
+    //    worker runs full-file `-f crates/sample/src/a.rs -f crates/sample/src/b.rs` with zero
+    //    `--in-diff`, while excluding untouched packages (`crates/other/src/c.rs`) and `xtask`.
     let scoped_out = Command::new(xtask_bin)
         .args([
             "verify-mutants",
@@ -3244,7 +3263,10 @@ exit 2
     assert!(
         scoped_json.contains(r#""mode":"scoped""#)
             && scoped_json.contains(r#""reason":"target-files-scoped""#)
-            && scoped_json.contains(r#""targets":["crates/sample/src/a.rs"]"#)
+            && scoped_json
+                .contains(r#""targets":["crates/sample/src/a.rs","crates/sample/src/b.rs"]"#)
+            && !scoped_json.contains("crates/other/src/c.rs")
+            && !scoped_json.contains("xtask/src/cli.rs")
             && scoped_json.contains(r#""shards":["0/2","1/2"]"#),
         "unexpected scoped plan JSON: {scoped_json}"
     );
@@ -3281,25 +3303,38 @@ exit 2
     assert!(
         logged.contains("mutants --no-times --timeout 60")
             && logged.contains("--shard 0/2 --sharding round-robin")
-            && logged.contains("-f crates/sample/src/a.rs")
-            && !logged.contains("crates/sample/src/b.rs")
+            && logged.contains("-f crates/sample/src/a.rs -f crates/sample/src/b.rs")
+            && !logged.contains("crates/other/src/c.rs")
             && !logged.contains("xtask/src/cli.rs")
             && !logged.contains("--in-diff"),
-        "scoped worker must mutate full changed target file without --in-diff: {logged}"
+        "scoped worker must mutate all declared targets in the touched package without --in-diff: {logged}"
     );
 
-    // 2. Worker failure-injection tests (tampered plan, wrong digest, drifted HEAD, dirty tree,
-    //    unscheduled shard): all must fail closed without invoking cargo mutants.
+    // 2. Worker failure-injection tests (tampered plan, incomplete-package scoped plan with
+    //    matching digest, wrong digest, drifted HEAD, dirty tree, unscheduled shard): all must
+    //    fail closed without invoking cargo mutants.
     let _ = fs::remove_file(&cargo_log);
     let tampered_file = tmp.join("tampered-plan.json");
     fs::write(
         &tampered_file,
-        scoped_json.replacen("crates/sample/src/a.rs", "crates/sample/src/b.rs", 1),
+        scoped_json.replacen("crates/sample/src/a.rs", "crates/other/src/c.rs", 1),
     )
     .map_err(|e| e.to_string())?;
     let tampered_str = tampered_file
         .to_str()
         .ok_or_else(|| "non-utf8-tampered-file".to_owned())?;
+    let incomplete_body = format!(
+        r#"{{"schema_version":1,"head_oid":"{head_oid}","base_oid":"{merge_base_oid}","mode":"scoped","reason":"target-files-scoped","targets":["crates/sample/src/a.rs"],"shards":["0/2","1/2"]}}"#
+    );
+    let incomplete_digest = munio_crypto::digest::sha256(incomplete_body.as_bytes()).to_hex();
+    let incomplete_json = format!(
+        r#"{{"schema_version":1,"head_oid":"{head_oid}","base_oid":"{merge_base_oid}","mode":"scoped","reason":"target-files-scoped","targets":["crates/sample/src/a.rs"],"shards":["0/2","1/2"],"plan_digest":"{incomplete_digest}"}}"#
+    );
+    let incomplete_file = tmp.join("incomplete-plan.json");
+    fs::write(&incomplete_file, &incomplete_json).map_err(|e| e.to_string())?;
+    let incomplete_str = incomplete_file
+        .to_str()
+        .ok_or_else(|| "non-utf8-incomplete-file".to_owned())?;
     let wrong_digest = "0".repeat(64);
     for (label, pf, dig, shard, head, status, expected_err) in [
         (
@@ -3310,6 +3345,15 @@ exit 2
             head_oid,
             "",
             "mutation-plan-digest-mismatch",
+        ),
+        (
+            "incomplete-package-scoped",
+            incomplete_str,
+            incomplete_digest.as_str(),
+            "0/2",
+            head_oid,
+            "",
+            "mutation-plan-targets-mismatch",
         ),
         (
             "wrong-digest",
