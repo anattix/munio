@@ -187,6 +187,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   updates on `ChunkedPrefixDigest` errors while preserving bounded streaming prefix verification,
   the `4096`-byte unchanged-read rolling check, persisted `rotation.wal` commitments, and non-Unix
   invalidation.
+- **Breaking (`munio-contracts::digest`, `munio-evidence::verifier`):** Renamed
+  `LEGACY_RECORD_ID_DOMAIN` and `LEGACY_RECORD_ID_DOMAIN_TAG` to
+  `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256` and `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG`
+  with unchanged domain bytes, enforced the `DOMAIN_` naming convention across the digest registry
+  test, hardened `reject_execution_authority_from_evidence` to execute full
+  `validate_evidence_schema_bytes` validation before accepting native `0.2` records as negative
+  exclusion results, and added the executable `PinnedSignaturePolicy` reference policy
+  (`SignatureKeyNamespace`, `PinnedSignerKey`, `SignaturePolicyError`,
+  `SignatureVerificationBackend`).
 - Hardened `xtask` process-group supervision (`quality.rs`) to normalize supervisor status
   paths to absolute paths under `std::env::temp_dir()`, open completion metadata with Unix
   nonblocking and no-follow flags (`O_NONBLOCK | O_NOFOLLOW`), verify regular-file handles, cap

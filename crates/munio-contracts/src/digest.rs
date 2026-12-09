@@ -22,12 +22,13 @@ pub const LEGACY_RECORD_ID_DIGEST_PROFILE: &str = "munio:evidence:legacy01:recor
 
 /// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
 ///
-/// The derived `legacy-sha256:<hex>` logical identifier hashes `LEGACY_RECORD_ID_DOMAIN`
-/// concatenated with the canonical MCJ-1 JSON of the legacy 0.1 signed content (with the
-/// unsigned `"signature"` object removed), so admitted representations of the same signed
-/// legacy content share a stable logical ID while raw input bytes remain tracked separately
-/// via `raw_sha256` / `legacy_source.original_sha256`.
-pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio:evidence:legacy01:record-id:sha256:v1\0";
+/// The derived `legacy-sha256:<hex>` logical identifier hashes
+/// [`DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256`] concatenated with the canonical MCJ-1 JSON of
+/// the legacy 0.1 signed content (with the unsigned `"signature"` object removed), so admitted
+/// representations of the same signed legacy content share a stable logical ID while raw input
+/// bytes remain tracked separately via `raw_sha256` / `legacy_source.original_sha256`.
+pub const DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256: &[u8] =
+    b"munio:evidence:legacy01:record-id:sha256:v1\0";
 
 /// Canonical profile identifier for outer cryptographic signing payloads of Evidence 0.2 records
 /// (domain tag without trailing NUL).
@@ -163,7 +164,8 @@ pub const DOMAIN_PLAN_CANONICAL_SHA512_TAG: DomainTag<'static> =
 pub const DOMAIN_CAS_OBJECT_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_OBJECT_SHA256);
 
 /// Validated [`DomainTag`] for canonical logical `record_id` derivation of legacy 0.1 records.
-pub const LEGACY_RECORD_ID_DOMAIN_TAG: DomainTag<'static> = DomainTag(LEGACY_RECORD_ID_DOMAIN);
+pub const DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256);
 
 /// Validated [`DomainTag`] for outer cryptographic signing payloads of Evidence 0.2 records.
 pub const DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG: DomainTag<'static> =
@@ -476,55 +478,76 @@ mod tests {
 
     #[test]
     fn domain_separation_prefixes_match_profile_labels_and_are_prefix_free() {
-        let entries: &[(&str, &[u8], DomainTag<'static>)] = &[
-            (
+        macro_rules! domain_entry {
+            ($profile:ident, $prefix:ident, $tag:ident) => {
+                (
+                    stringify!($prefix),
+                    stringify!($tag),
+                    $profile,
+                    $prefix,
+                    $tag,
+                )
+            };
+        }
+
+        let entries: &[(&str, &str, &str, &[u8], DomainTag<'static>)] = &[
+            domain_entry!(
                 PLAN_CANONICAL_DIGEST_PROFILE,
                 DOMAIN_PLAN_CANONICAL_SHA512,
-                DOMAIN_PLAN_CANONICAL_SHA512_TAG,
+                DOMAIN_PLAN_CANONICAL_SHA512_TAG
             ),
-            (
+            domain_entry!(
                 CAS_OBJECT_DIGEST_PROFILE,
                 DOMAIN_CAS_OBJECT_SHA256,
-                DOMAIN_CAS_OBJECT_SHA256_TAG,
+                DOMAIN_CAS_OBJECT_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 LEGACY_RECORD_ID_DIGEST_PROFILE,
-                LEGACY_RECORD_ID_DOMAIN,
-                LEGACY_RECORD_ID_DOMAIN_TAG,
+                DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256,
+                DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 EVIDENCE_OUTER_SIGNING_V1_PROFILE,
                 DOMAIN_EVIDENCE_OUTER_SIGNING_V1,
-                DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG,
+                DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG
             ),
-            (
+            domain_entry!(
                 ROTATION_WAL_ACTIVE_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_ACTIVE_SHA256,
-                DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG,
+                DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 ROTATION_WAL_SEALED_PREV_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256,
-                DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
+                DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
-                DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
+                DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 JOURNAL_PREFIX_FINGERPRINT_DIGEST_PROFILE,
                 DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256,
-                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 JOURNAL_CHUNK_FINGERPRINT_DIGEST_PROFILE,
                 DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256,
-                DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG,
+                DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG
             ),
         ];
 
-        for &(profile, prefix, tag) in entries {
+        for &(prefix_name, tag_name, profile, prefix, tag) in entries {
+            assert!(
+                prefix_name.starts_with("DOMAIN_"),
+                "domain constant `{prefix_name}` must start with `DOMAIN_`"
+            );
+            assert_eq!(
+                tag_name,
+                format!("{prefix_name}_TAG"),
+                "domain tag constant `{tag_name}` must match `{prefix_name}_TAG`"
+            );
             assert_eq!(DomainTag::new(prefix), Ok(tag));
             assert_eq!(tag.as_bytes(), prefix);
             assert_eq!(prefix, format!("{profile}\0").as_bytes());
@@ -560,8 +583,62 @@ mod tests {
             );
         }
 
-        for (i, &(_, a, _)) in entries.iter().enumerate() {
-            for (j, &(_, b, _)) in entries.iter().enumerate() {
+        // Verify every public `&[u8]` and `DomainTag<'static>` constant in this module follows
+        // the `DOMAIN_` naming convention and is registered in `entries` (whitespace-normalized so
+        // multi-line `pub const` signatures are scanned deterministically).
+        let src = include_str!("digest.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let code_only: alloc::string::String = prod_src
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<alloc::vec::Vec<_>>()
+            .join(" ");
+        let mut cursor = code_only.as_str();
+        let mut discovered_prefixes = 0usize;
+        let mut discovered_tags = 0usize;
+        while let Some(pos) = cursor.find("pub const ") {
+            let after_kw = &cursor[pos + "pub const ".len()..];
+            cursor = after_kw;
+            let Some((raw_name, after_colon)) = after_kw.split_once(':') else {
+                continue;
+            };
+            let name = raw_name.trim();
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                continue;
+            }
+            let ty_compact: alloc::string::String = after_colon
+                .split_once('=')
+                .map_or(after_colon, |(ty, _)| ty)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if ty_compact == "&[u8]" || ty_compact == "&'static[u8]" {
+                discovered_prefixes += 1;
+                assert!(
+                    name.starts_with("DOMAIN_"),
+                    "public byte-slice domain constant `{name}` must start with `DOMAIN_`"
+                );
+                assert!(
+                    entries.iter().any(|&(p, _, _, _, _)| p == name),
+                    "public domain constant `{name}` must be registered in the registry test"
+                );
+            } else if ty_compact.starts_with("DomainTag<") {
+                discovered_tags += 1;
+                assert!(
+                    name.starts_with("DOMAIN_") && name.ends_with("_TAG"),
+                    "public DomainTag constant `{name}` must use `DOMAIN_*_TAG` naming"
+                );
+                assert!(
+                    entries.iter().any(|&(_, t, _, _, _)| t == name),
+                    "public DomainTag constant `{name}` must be registered in the registry test"
+                );
+            }
+        }
+        assert_eq!(discovered_prefixes, entries.len());
+        assert_eq!(discovered_tags, entries.len());
+
+        for (i, &(_, _, _, a, _)) in entries.iter().enumerate() {
+            for (j, &(_, _, _, b, _)) in entries.iter().enumerate() {
                 if i != j {
                     assert_ne!(a, b, "duplicate domain-separation prefix at {i} and {j}");
                     assert!(

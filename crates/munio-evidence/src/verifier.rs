@@ -17,7 +17,10 @@ use crate::base64::{decode_standard, encode_standard};
 use crate::ocsf::eligible_ocsf_class_uid;
 use crate::{EVIDENCE_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION};
 
-pub use munio_contracts::digest::{DOMAIN_EVIDENCE_OUTER_SIGNING_V1, LEGACY_RECORD_ID_DOMAIN};
+pub use munio_contracts::digest::{
+    DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256, DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG,
+    DOMAIN_EVIDENCE_OUTER_SIGNING_V1,
+};
 
 /// Maximum byte length for bounded identifier, provenance, version, and digest tokens.
 const MAX_TOKEN_BYTES: usize = 256;
@@ -232,7 +235,7 @@ impl SignatureVerificationState {
 }
 
 /// Context distinguishing which signature envelope is being authenticated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum SignatureContext {
     /// Outer signature on an Evidence 0.2 record ([`DispatchBranch::Current02`]).
@@ -264,6 +267,320 @@ impl SignatureContext {
             Self::LegacyOuterRecord => "legacy_outer_record",
             Self::EmbeddedLegacyOriginal => "embedded_legacy_original",
         }
+    }
+
+    /// Trust-root key namespace isolating current `0.2` keys from historical `0.1` keys.
+    #[must_use]
+    pub const fn key_namespace(self) -> SignatureKeyNamespace {
+        match self {
+            Self::OuterRecord => SignatureKeyNamespace::Current02,
+            Self::LegacyOuterRecord | Self::EmbeddedLegacyOriginal => {
+                SignatureKeyNamespace::Historical01
+            }
+        }
+    }
+}
+
+/// Isolated trust-root key namespace separating current `0.2` and historical `0.1` signing keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignatureKeyNamespace {
+    /// Dedicated current `0.2` outer-record signing keys ([`SignatureContext::OuterRecord`]).
+    Current02,
+    /// Dedicated historical `0.1` signing keys ([`SignatureContext::LegacyOuterRecord`] and
+    /// [`SignatureContext::EmbeddedLegacyOriginal`]).
+    Historical01,
+}
+
+impl SignatureKeyNamespace {
+    /// Stable diagnostic label for the namespace.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current02 => "current_02",
+            Self::Historical01 => "historical_01",
+        }
+    }
+}
+
+/// Policy-pinned signature algorithm and public key bytes bound to a `(SignatureContext, signer)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedSignerKey {
+    algorithm: String,
+    public_key: Vec<u8>,
+}
+
+impl PinnedSignerKey {
+    /// Construct a validated pinned signer key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignaturePolicyError::InvalidAlgorithm`] if `algorithm` is empty or fails token
+    /// validation, or [`SignaturePolicyError::EmptyPublicKey`] if `public_key` is empty.
+    pub fn new(
+        algorithm: impl Into<String>,
+        public_key: impl Into<Vec<u8>>,
+    ) -> Result<Self, SignaturePolicyError> {
+        let algorithm = algorithm.into();
+        let public_key = public_key.into();
+        validate_token_value(&algorithm, "signature.algorithm")
+            .map_err(|_| SignaturePolicyError::InvalidAlgorithm)?;
+        if public_key.is_empty() {
+            return Err(SignaturePolicyError::EmptyPublicKey);
+        }
+        Ok(Self {
+            algorithm,
+            public_key,
+        })
+    }
+
+    /// Pinned signature algorithm identifier required for this signer.
+    #[must_use]
+    pub fn algorithm(&self) -> &str {
+        &self.algorithm
+    }
+
+    /// Pinned public key bytes bound to this signer.
+    #[must_use]
+    pub fn public_key(&self) -> &[u8] {
+        &self.public_key
+    }
+}
+
+/// Configuration error returned when building a [`PinnedSignaturePolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignaturePolicyError {
+    /// Signer identifier is empty or malformed.
+    InvalidSigner,
+    /// Algorithm identifier is empty or malformed.
+    InvalidAlgorithm,
+    /// Public key byte slice is empty.
+    EmptyPublicKey,
+    /// Attempted to register a duplicate `(context, signer)` binding.
+    DuplicateBinding {
+        /// Signature context where the duplicate occurred.
+        context: SignatureContext,
+        /// Signer identifier that was already bound.
+        signer: String,
+    },
+    /// Attempted to reuse public key material across isolated `0.2` and historical `0.1`
+    /// namespaces.
+    CrossNamespaceKeyReuse {
+        /// Namespace where the public key is already registered.
+        existing: SignatureKeyNamespace,
+        /// Namespace where reuse was attempted.
+        attempted: SignatureKeyNamespace,
+    },
+}
+
+impl fmt::Display for SignaturePolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSigner => f.write_str("signature policy signer identifier is invalid"),
+            Self::InvalidAlgorithm => {
+                f.write_str("signature policy algorithm identifier is invalid")
+            }
+            Self::EmptyPublicKey => f.write_str("signature policy public key must not be empty"),
+            Self::DuplicateBinding { context, signer } => write!(
+                f,
+                "duplicate signature policy binding for context `{}` and signer `{}`",
+                context.as_str(),
+                format_escaped_bounded(signer, MAX_DIAG_CHARS)
+            ),
+            Self::CrossNamespaceKeyReuse {
+                existing,
+                attempted,
+            } => write!(
+                f,
+                "cross-namespace key reuse forbidden: key already registered in `{}` cannot be registered in `{}`",
+                existing.as_str(),
+                attempted.as_str()
+            ),
+        }
+    }
+}
+
+impl core::error::Error for SignaturePolicyError {}
+
+/// Caller-supplied low-level verification backend invoked by [`PinnedSignaturePolicy`] after
+/// resolving a `(SignatureContext, signer)` policy binding and enforcing algorithm pinning and
+/// inline signature digest consistency.
+pub trait SignatureVerificationBackend {
+    /// Verify `signature` over `signing_payload` using the policy-pinned `pinned` algorithm and
+    /// public key.
+    ///
+    /// When `signature.value` is present, [`PinnedSignaturePolicy`] decodes and digest-checks it
+    /// beforehand and passes the raw bytes in `inline_signature_bytes`. Detached signatures pass
+    /// `None` so backends with an external signature store can resolve by `signature.digest` (or
+    /// fail closed if detached lookup is unsupported).
+    ///
+    /// # Errors
+    ///
+    /// Return any [`EvidenceError`] when cryptographic verification fails or detached signature
+    /// resolution is unavailable.
+    fn verify(
+        &self,
+        context: SignatureContext,
+        signing_payload: &[u8],
+        signature: &SignatureEnvelope,
+        inline_signature_bytes: Option<&[u8]>,
+        pinned: &PinnedSignerKey,
+    ) -> Result<(), EvidenceError>;
+}
+
+/// Reference [`EvidenceSignatureVerifier`] policy keyed by `(SignatureContext, signer)` that pins
+/// each signer's allowed algorithm and public key across physically isolated current (`0.2`) and
+/// historical (`0.1`) key namespaces.
+///
+/// For legacy `0.1` records (`LegacyOuterRecord` and `EmbeddedLegacyOriginal`), the untagged wire
+/// signing payload omits `"signature"`, so the wire format itself does not cryptographically bind
+/// `signature.signer` or `signature.algorithm`. Instead, this reference policy enforces
+/// verifier-side pinning:
+/// - Every `(SignatureContext, signer)` lookup resolves strictly within its namespace
+///   (`Current02` for `OuterRecord`; `Historical01` for `LegacyOuterRecord` and
+///   `EmbeddedLegacyOriginal`), rejecting unknown signers and cross-context reuse.
+/// - Domain-tag framing is enforced directly on `signing_payload`: `OuterRecord` requires a
+///   non-empty body prefixed by [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`], whereas legacy `0.1`
+///   contexts require a non-empty payload that does not start with
+///   [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`].
+/// - Public keys registered in `Current02` can never be registered in `Historical01` (and vice
+///   versa), rejecting cross-protocol key reuse at configuration time with
+///   [`SignaturePolicyError::CrossNamespaceKeyReuse`].
+/// - `signature.algorithm` must exactly match the pinned algorithm for `(context, signer)`,
+///   rejecting algorithm relabelling with [`EvidenceError::SignatureVerificationFailed`].
+/// - Signer relabelling to another registered signer fails cryptographic verification against the
+///   relabelled signer's distinct pinned key (or fails algorithm pinning if pinned algorithms
+///   differ).
+#[derive(Debug, Clone)]
+pub struct PinnedSignaturePolicy<B> {
+    backend: B,
+    current_bindings: BTreeMap<(SignatureContext, String), PinnedSignerKey>,
+    historical_bindings: BTreeMap<(SignatureContext, String), PinnedSignerKey>,
+}
+
+impl<B> PinnedSignaturePolicy<B> {
+    /// Create an empty fail-closed signature policy backed by `backend`.
+    #[must_use]
+    pub const fn new(backend: B) -> Self {
+        Self {
+            backend,
+            current_bindings: BTreeMap::new(),
+            historical_bindings: BTreeMap::new(),
+        }
+    }
+
+    /// Register a pinned `(algorithm, public_key)` binding for `(context, signer)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignaturePolicyError::InvalidSigner`] for invalid signer tokens,
+    /// [`SignaturePolicyError::CrossNamespaceKeyReuse`] if `key.public_key()` is already bound in
+    /// the opposite namespace (`Current02` vs `Historical01`), or
+    /// [`SignaturePolicyError::DuplicateBinding`] if `(context, signer)` is already registered.
+    pub fn register(
+        &mut self,
+        context: SignatureContext,
+        signer: impl Into<String>,
+        key: PinnedSignerKey,
+    ) -> Result<(), SignaturePolicyError> {
+        let signer = signer.into();
+        validate_token_value(&signer, "signature.signer")
+            .map_err(|_| SignaturePolicyError::InvalidSigner)?;
+
+        let namespace = context.key_namespace();
+        let (target, opposite, opposite_ns) = match namespace {
+            SignatureKeyNamespace::Current02 => (
+                &mut self.current_bindings,
+                &self.historical_bindings,
+                SignatureKeyNamespace::Historical01,
+            ),
+            SignatureKeyNamespace::Historical01 => (
+                &mut self.historical_bindings,
+                &self.current_bindings,
+                SignatureKeyNamespace::Current02,
+            ),
+        };
+
+        if opposite
+            .values()
+            .any(|existing| existing.public_key == key.public_key)
+        {
+            return Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+                existing: opposite_ns,
+                attempted: namespace,
+            });
+        }
+
+        let entry_key = (context, signer);
+        if target.contains_key(&entry_key) {
+            return Err(SignaturePolicyError::DuplicateBinding {
+                context: entry_key.0,
+                signer: entry_key.1,
+            });
+        }
+        target.insert(entry_key, key);
+        Ok(())
+    }
+
+    /// Look up the pinned key for `(context, signer)` within `context`'s isolated namespace.
+    #[must_use]
+    pub fn lookup(&self, context: SignatureContext, signer: &str) -> Option<&PinnedSignerKey> {
+        let table = match context.key_namespace() {
+            SignatureKeyNamespace::Current02 => &self.current_bindings,
+            SignatureKeyNamespace::Historical01 => &self.historical_bindings,
+        };
+        table.get(&(context, signer.to_string()))
+    }
+}
+
+impl<B: SignatureVerificationBackend> EvidenceSignatureVerifier for PinnedSignaturePolicy<B> {
+    fn verify_signature(
+        &self,
+        context: SignatureContext,
+        signing_payload: &[u8],
+        signature: &SignatureEnvelope,
+    ) -> Result<(), EvidenceError> {
+        let fail = || EvidenceError::SignatureVerificationFailed { context };
+        match context {
+            SignatureContext::OuterRecord => {
+                if !signing_payload.starts_with(DOMAIN_EVIDENCE_OUTER_SIGNING_V1)
+                    || signing_payload.len() == DOMAIN_EVIDENCE_OUTER_SIGNING_V1.len()
+                {
+                    return Err(fail());
+                }
+            }
+            SignatureContext::LegacyOuterRecord | SignatureContext::EmbeddedLegacyOriginal => {
+                if signing_payload.is_empty()
+                    || signing_payload.starts_with(DOMAIN_EVIDENCE_OUTER_SIGNING_V1)
+                {
+                    return Err(fail());
+                }
+            }
+        }
+        let pinned = self.lookup(context, &signature.signer).ok_or_else(fail)?;
+        if signature.algorithm != pinned.algorithm() {
+            return Err(fail());
+        }
+        validate_prefixed_digest(&signature.digest, "signature.digest").map_err(|_| fail())?;
+        let inline_bytes = match signature.value {
+            Some(ref b64) => {
+                let decoded =
+                    validate_signature_value(b64, "signature.value").map_err(|_| fail())?;
+                validate_inline_signature_digest(&signature.digest, &decoded, "signature.digest")
+                    .map_err(|_| fail())?;
+                Some(decoded)
+            }
+            None => None,
+        };
+        self.backend
+            .verify(
+                context,
+                signing_payload,
+                signature,
+                inline_bytes.as_deref(),
+                pinned,
+            )
+            .map_err(|_| fail())
     }
 }
 
@@ -935,7 +1252,7 @@ pub const fn status_from_status_id(status_id: i64) -> Option<&'static str> {
 /// (truncated to milliseconds), and leap-second `60` excluded.
 ///
 /// Deterministic legacy record identifiers (`legacy-sha256:<hex>`) hash
-/// [`LEGACY_RECORD_ID_DOMAIN`] concatenated with the MCJ-1 canonical JSON of the unsigned legacy
+/// [`DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256`] concatenated with the MCJ-1 canonical JSON of the unsigned legacy
 /// content (`"signature"` removed) using the built-in FIPS 180-4 SHA-256 implementation
 /// (`munio_crypto::digest::sha256`), without semantic timestamp normalization: admitted
 /// representations of the same signed legacy content share a stable logical identifier regardless
@@ -955,12 +1272,19 @@ pub fn validate_evidence_schema_bytes(
     let JsonValue::Object(ref obj) = value else {
         return Err(EvidenceError::NotAnObject);
     };
+    validate_evidence_schema_parsed(raw, &value, obj)
+}
 
+fn validate_evidence_schema_parsed(
+    raw: &[u8],
+    value: &JsonValue,
+    obj: &BTreeMap<String, JsonValue>,
+) -> Result<SchemaValidatedEvidence, EvidenceError> {
     // Exact schema_version dispatch BEFORE any schema or semantic validation.
     if let Some(ver_val) = obj.get("schema_version") {
         match ver_val {
             JsonValue::String(s) if s == EVIDENCE_SCHEMA_VERSION => {
-                return verify_v02(obj, &value);
+                return verify_v02(obj, value);
             }
             JsonValue::String(other) => {
                 return Err(EvidenceError::UnsupportedVersion {
@@ -974,7 +1298,7 @@ pub fn validate_evidence_schema_bytes(
     }
 
     // Absent schema_version: admit read-only 0.1 branch through unified admission helper.
-    verify_legacy_01(raw, obj, &value)
+    verify_legacy_01(raw, obj, value)
 }
 
 /// Schema-validate AND cryptographically authenticate raw evidence JSON bytes.
@@ -1130,11 +1454,11 @@ pub fn verify_evidence_authenticated(
 
 /// Fail-closed negative exclusion guard at an execution boundary (EC-07).
 ///
-/// Rejects any payload that is not a valid `0.2` JSON object carrying explicit
-/// `authority.origin == "native"` without `legacy_source`. Direct legacy `0.1` records (absent
-/// `schema_version` matching the legacy 0.1 key set), imported `0.2` records, `legacy_source`
-/// payloads, unsupported schema versions, and malformed or missing `authority.origin` objects are
-/// all rejected.
+/// Performs full schema and semantic validation via [`validate_evidence_schema_bytes`] and rejects
+/// any payload that is not a valid `0.2` native evidence record (`authority.origin == "native"`,
+/// no `legacy_source`, no `import_provenance`, and no reserved `legacy-sha256:` `record_id`).
+/// Direct legacy `0.1` records, imported `0.2` records, `legacy_source`-bearing payloads,
+/// unsupported schema versions, and malformed native `0.2` records are all rejected.
 ///
 /// Returning `Ok(())` is solely a negative exclusion guard proving the payload is not imported or
 /// legacy evidence. It is **not** a positive grant of execution authority; callers must still
@@ -1146,7 +1470,8 @@ pub fn verify_evidence_authenticated(
 /// `legacy_source`-bearing payloads, or direct legacy `0.1` records; returns
 /// [`EvidenceError::UnsupportedVersion`], [`EvidenceError::SchemaViolation`],
 /// [`EvidenceError::InvalidUtf8`], [`EvidenceError::InvalidJson`], or
-/// [`EvidenceError::NotAnObject`] for malformed or non-`0.2` payloads.
+/// [`EvidenceError::NotAnObject`] (or other validation errors from
+/// [`validate_evidence_schema_bytes`]) for malformed or non-`0.2` payloads.
 pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), EvidenceError> {
     let text = core::str::from_utf8(raw).map_err(|_| EvidenceError::InvalidUtf8)?;
     let value = mcj1::parse(text).map_err(EvidenceError::InvalidJson)?;
@@ -1156,30 +1481,17 @@ pub fn reject_execution_authority_from_evidence(raw: &[u8]) -> Result<(), Eviden
     if obj.contains_key("legacy_source") {
         return Err(EvidenceError::ImportedExecutionAuthorityForbidden);
     }
-    match obj.get("schema_version") {
-        Some(JsonValue::String(ver)) if ver == EVIDENCE_SCHEMA_VERSION => {}
-        Some(JsonValue::String(other)) => {
-            return Err(EvidenceError::UnsupportedVersion {
-                found: Some(other.clone()),
-            });
-        }
-        Some(_) => {
-            return Err(EvidenceError::UnsupportedVersion { found: None });
-        }
-        None => {
-            admit_legacy_01_object(obj)?;
-            return Err(EvidenceError::ImportedExecutionAuthorityForbidden);
-        }
+    if let Some(JsonValue::Object(auth)) = obj.get("authority")
+        && let Some(JsonValue::String(origin)) = auth.get("origin")
+        && origin == "imported"
+    {
+        return Err(EvidenceError::ImportedExecutionAuthorityForbidden);
     }
-    let auth = require_obj(obj, "authority")?;
-    match require_str(auth, "authority.origin", "origin")? {
-        "native" => Ok(()),
-        "imported" => Err(EvidenceError::ImportedExecutionAuthorityForbidden),
-        _ => Err(EvidenceError::SchemaViolation {
-            field: "authority.origin",
-            detail: "must be \"native\" or \"imported\"",
-        }),
+    let validated = validate_evidence_schema_parsed(raw, &value, obj)?;
+    if validated.origin() != AuthorityOrigin::Native {
+        return Err(EvidenceError::ImportedExecutionAuthorityForbidden);
     }
+    Ok(())
 }
 
 /// Losslessly adapt verified legacy 0.1 compliance record bytes into a 0.2 `compliance-assessment` record.
@@ -2030,9 +2342,10 @@ fn verify_legacy_01(
     // Canonical domain-separated logical record_id over signed content (without "signature"),
     // keeping raw-byte identity separate in raw_sha256.
     let canonical_unsigned = canonical_legacy_signing_payload(obj)?;
-    let mut domain_input =
-        Vec::with_capacity(LEGACY_RECORD_ID_DOMAIN.len() + canonical_unsigned.len());
-    domain_input.extend_from_slice(LEGACY_RECORD_ID_DOMAIN);
+    let mut domain_input = Vec::with_capacity(
+        DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256.len() + canonical_unsigned.len(),
+    );
+    domain_input.extend_from_slice(DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256);
     domain_input.extend_from_slice(&canonical_unsigned);
     let canonical_id_hex = sha256(&domain_input).to_hex();
     let raw_digest_hex = sha256(raw).to_hex();

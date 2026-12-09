@@ -68,6 +68,15 @@ versus historical untagged 0.1 records based solely on `SignatureContext`.
   from 0.2 signing keys. Verifiers must reject historical 0.1 keys under
   `SignatureContext::OuterRecord` and reject 0.2 keys under legacy 0.1 contexts so an untagged 0.1
   signature can never be replayed across protocol versions.
+- **Reference signature policy (`PinnedSignaturePolicy`):** `munio_evidence::verifier` provides
+  `PinnedSignaturePolicy` (backed by a caller-supplied `SignatureVerificationBackend`), keyed by
+  `(SignatureContext, signer)`, which pins each signer's allowed algorithm and public key inside
+  physically isolated `SignatureKeyNamespace::Current02` (`OuterRecord`) and
+  `SignatureKeyNamespace::Historical01` (`LegacyOuterRecord`, `EmbeddedLegacyOriginal`) tables.
+  Because legacy `0.1` wire signing payloads omit `"signature"`, integrations should follow this
+  reference policy so cross-namespace key reuse is rejected at configuration time and independent
+  `signature.algorithm` or `signature.signer` relabelling fails closed with
+  `SignatureVerificationFailed`.
 - **Compatibility risk review date:** `2027-06-01` — re-evaluate retiring untagged legacy 0.1
   signature acceptance once historical 0.1 evidence archives have been migrated to signed 0.2
   envelopes.
