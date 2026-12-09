@@ -3624,3 +3624,135 @@ fn policy_check_enforces_custody_seal_gate_allowlist_via_cargo_metadata() -> Res
 
     Ok(())
 }
+
+#[test]
+fn policy_check_rejects_kani_proofs_child_tables_and_metadata_drift() -> Result<(), String> {
+    let seed = make_temp_seed("kani-proofs-child-tables-e2e")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+    let gates_path = seed.join("ci/gates.toml");
+    let baseline_gates = fs::read_to_string(&gates_path).map_err(|e| e.to_string())?;
+
+    xtask::run(["policy-check", "--root", seed_str]).map_err(|e| e.to_string())?;
+
+    let appendix_cases = [
+        (
+            "retired-owner-child",
+            "\n[gates.kani_proofs.cover_exempt_owner]\nnetwork = \"none\"\nvalue = \"safety\"\n",
+            "child table `[gates.kani_proofs.cover_exempt_owner]` is forbidden",
+        ),
+        (
+            "retired-issue-child",
+            "\n[gates.kani_proofs.cover_exempt_tracking_issue]\nnetwork = \"none\"\nvalue = \"#14\"\n",
+            "child table `[gates.kani_proofs.cover_exempt_tracking_issue]` is forbidden",
+        ),
+        (
+            "retired-date-child",
+            "\n[gates.kani_proofs.cover_exempt_review_date]\nnetwork = \"none\"\nvalue = \"2027-03-01\"\n",
+            "child table `[gates.kani_proofs.cover_exempt_review_date]` is forbidden",
+        ),
+        (
+            "unknown-bare-child",
+            "\n[gates.kani_proofs.unknown_child]\nnetwork = \"none\"\n",
+            "child table `[gates.kani_proofs.unknown_child]` is forbidden",
+        ),
+        (
+            "unknown-double-quoted-child",
+            "\n[gates.kani_proofs.\"unknown_child\"]\nnetwork = \"none\"\n",
+            "child table `[gates.kani_proofs.\"unknown_child\"]` is forbidden",
+        ),
+        (
+            "unknown-single-quoted-child",
+            "\n[gates.kani_proofs.'unknown_child']\nnetwork = \"none\"\n",
+            "child table `[gates.kani_proofs.'unknown_child']` is forbidden",
+        ),
+        (
+            "array-of-tables-child",
+            "\n[[gates.kani_proofs.cover_exempt_owner]]\nnetwork = \"none\"\nvalue = \"safety\"\n",
+            "child table `[[gates.kani_proofs.cover_exempt_owner]]` is forbidden",
+        ),
+        (
+            "gates-parent-dotted-key",
+            "\n[gates]\nkani_proofs.unknown_child = true\n",
+            "dotted or inline table definition `kani_proofs.unknown_child` is forbidden",
+        ),
+    ];
+
+    for (case_name, snippet, expected_substr) in appendix_cases {
+        fs::write(&gates_path, format!("{baseline_gates}{snippet}")).map_err(|e| e.to_string())?;
+        match xtask::run(["policy-check", "--root", seed_str]) {
+            Err(err) => assert!(
+                err.reason().contains(expected_substr),
+                "case `{case_name}`: expected error containing `{expected_substr}`, got `{}`",
+                err.reason()
+            ),
+            Ok(()) => {
+                return Err(format!(
+                    "case `{case_name}`: expected policy-check rejection containing `{expected_substr}`"
+                ));
+            }
+        }
+    }
+
+    let kani_section_start = baseline_gates
+        .find("[gates.kani_proofs]")
+        .ok_or_else(|| "baseline ci/gates.toml missing [gates.kani_proofs]".to_owned())?;
+    let (before_kani, from_kani) = baseline_gates.split_at(kani_section_start);
+
+    for (case_name, from, to, expected_substr) in [
+        (
+            "command-drift",
+            "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+            "command = [\"cargo\", \"xtask\", \"policy-check\"]",
+            "`command` must be",
+        ),
+        (
+            "expected-exit-drift",
+            "expected_exit = 0",
+            "expected_exit = 2",
+            "`expected_exit` must be `0`",
+        ),
+        (
+            "required-at-drift",
+            "required_at = [\"every-change\", \"release\"]",
+            "required_at = [\"release\"]",
+            "`required_at` must include `\"every-change\"`",
+        ),
+        (
+            "precondition-drift",
+            "precondition = \"locked-toolchain-and-kani-verifier-provisioned\"",
+            "precondition = \"none\"",
+            "`precondition` must be",
+        ),
+        (
+            "missing-input-result-drift",
+            "missing_input_result = \"blocked\"",
+            "missing_input_result = \"skip\"",
+            "`missing_input_result` must be `\"blocked\"`",
+        ),
+    ] {
+        let mutated_kani = from_kani.replacen(from, to, 1);
+        assert_ne!(
+            mutated_kani, from_kani,
+            "case `{case_name}` failed to mutate [gates.kani_proofs] in baseline ci/gates.toml"
+        );
+        let mutated = format!("{before_kani}{mutated_kani}");
+        fs::write(&gates_path, mutated).map_err(|e| e.to_string())?;
+        match xtask::run(["policy-check", "--root", seed_str]) {
+            Err(err) => assert!(
+                err.reason().contains(expected_substr),
+                "case `{case_name}`: expected error containing `{expected_substr}`, got `{}`",
+                err.reason()
+            ),
+            Ok(()) => {
+                return Err(format!(
+                    "case `{case_name}`: expected policy-check rejection containing `{expected_substr}`"
+                ));
+            }
+        }
+    }
+
+    fs::write(&gates_path, &baseline_gates).map_err(|e| e.to_string())?;
+    xtask::run(["policy-check", "--root", seed_str]).map_err(|e| e.to_string())?;
+    Ok(())
+}

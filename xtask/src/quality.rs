@@ -759,7 +759,7 @@ pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
                     target.harness
                 )
             })?;
-            verify_kani_log_output(&target.harness, target.require_cover, &log_text)?;
+            verify_kani_log_output(&target.harness, &log_text)?;
         }
         Ok(())
     })();

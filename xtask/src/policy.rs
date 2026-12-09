@@ -5248,6 +5248,13 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
     fn kani_gate_policy_enforces_retired_zero_exemption_ceiling() {
         let no_exemptions = "\
 [gates.kani_proofs]
+command = [\"cargo\", \"xtask\", \"verify-kani\"]
+network = \"none\"
+provisioning_network = \"declared-mirror\"
+precondition = \"locked-toolchain-and-kani-verifier-provisioned\"
+required_at = [\"every-change\", \"release\"]
+expected_exit = 0
+missing_input_result = \"blocked\"
 solver = \"cadical\"
 harness_timeout_seconds = 120
 harness_memory_limit_bytes = 1048576
@@ -5255,31 +5262,21 @@ harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
 ";
         assert_eq!(validate_kani_gate_policy(no_exemptions), Ok(()));
 
-        let retired_zero_ceiling = "\
-[gates.kani_proofs]
-solver = \"cadical\"
-harness_timeout_seconds = 120
-harness_memory_limit_bytes = 1048576
-harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
-cover_exempt_max_count = 0
-cover_exempt_harnesses = []
-";
-        assert_eq!(validate_kani_gate_policy(retired_zero_ceiling), Ok(()));
+        let retired_zero_ceiling =
+            format!("{no_exemptions}cover_exempt_max_count = 0\ncover_exempt_harnesses = []\n");
+        assert_eq!(validate_kani_gate_policy(&retired_zero_ceiling), Ok(()));
 
-        let retired_triple = "\
-[gates.kani_proofs]
-solver = \"cadical\"
-harness_timeout_seconds = 120
-harness_memory_limit_bytes = 1048576
-harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
+        let retired_triple = format!(
+            "{no_exemptions}\
 cover_exempt_max_count = 0
 cover_exempt_owner = \"safety\"
 cover_exempt_tracking_issue = \"#14\"
 cover_exempt_review_date = \"2027-03-01\"
 cover_exempt_harnesses = []
-";
+"
+        );
         for (bad, expected_err) in [
-            (retired_triple, "retired key `cover_exempt_owner`"),
+            (retired_triple.as_str(), "retired key `cover_exempt_owner`"),
             (
                 &format!("{retired_zero_ceiling}cover_exempt_owner = \"\"\n"),
                 "retired key `cover_exempt_owner`",
@@ -5345,6 +5342,50 @@ cover_exempt_harnesses = []
             (
                 &format!("{no_exemptions}[gates.\"kani_proofs\"]\ncover_exempt_max_count = 0\n"),
                 "non-canonical table header",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}[gates.kani_proofs.cover_exempt_owner]\nnetwork = \"none\"\nvalue = \"safety\"\n"
+                ),
+                "child table `[gates.kani_proofs.cover_exempt_owner]` is forbidden",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}[[gates.kani_proofs.cover_exempt_owner]]\nnetwork = \"none\"\nvalue = \"safety\"\n"
+                ),
+                "child table `[[gates.kani_proofs.cover_exempt_owner]]` is forbidden",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}[gates.kani_proofs.\"unknown_child\"]\nnetwork = \"none\"\n"
+                ),
+                "child table `[gates.kani_proofs.\"unknown_child\"]` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}[gates]\nkani_proofs.unknown = true\n"),
+                "dotted or inline table definition `kani_proofs.unknown` is forbidden",
+            ),
+            (
+                &no_exemptions.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\", \"xtask\", \"noop\"]",
+                ),
+                "`command` must be",
+            ),
+            (
+                &no_exemptions.replace("expected_exit = 0", "expected_exit = 1"),
+                "`expected_exit` must be `0`",
+            ),
+            (
+                &no_exemptions.replace("network = \"none\"", "network = \"online\""),
+                "`network` must be `\"none\"`",
+            ),
+            (
+                &no_exemptions.replace(
+                    "required_at = [\"every-change\", \"release\"]",
+                    "required_at = [\"release\"]",
+                ),
+                "`required_at` must include `\"every-change\"`",
             ),
         ] {
             let result = validate_kani_gate_policy(bad);
