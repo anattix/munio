@@ -537,6 +537,17 @@ fn io_write_and_read_failures_return_general_error() {
         &["help"][..],
         &["version"][..],
         &["version", "--output=json"][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "server",
+            "--profile",
+            "SP-LNX-PKG-X64",
+        ][..],
     ] {
         let mut ok_in = Cursor::new(b"".as_slice());
         let mut bad_out = FailingIo;
@@ -1167,26 +1178,90 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
     assert_eq!(code, MunioExitCode::UsageError);
     assert!(err.contains("unexpected option"), "stderr: {err}");
 
-    // Missing value followed by another `--flag` reports `missing value`, never misparsing the next flag.
-    let (code, _out, err) = invoke(
-        &[
-            "self",
-            "capability",
-            "resolve",
+    // Missing value or `--`-prefixed value reports identical `missing value` usage error
+    // across both separated (`--flag --other`) and inline (`--flag=--other`) forms.
+    for (flag, inline_args, separated_args) in [
+        (
             "--capability",
+            vec![
+                "self",
+                "capability",
+                "resolve",
+                "--capability=--mode",
+                "--mode",
+                "server",
+                "--profile",
+                "SP-LNX-PKG-X64",
+            ],
+            vec![
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "--mode",
+                "server",
+                "--profile",
+                "SP-LNX-PKG-X64",
+            ],
+        ),
+        (
             "--mode",
-            "server",
+            vec![
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "MOD-011",
+                "--mode=--x",
+                "--profile",
+                "SP-LNX-PKG-X64",
+            ],
+            vec![
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "MOD-011",
+                "--mode",
+                "--x",
+                "--profile",
+                "SP-LNX-PKG-X64",
+            ],
+        ),
+        (
             "--profile",
-            "SP-LNX-PKG-X64",
-        ],
-        b"",
-        &[],
-    );
-    assert_eq!(code, MunioExitCode::UsageError);
-    assert!(
-        err.contains("missing value for `--capability`"),
-        "stderr: {err}"
-    );
+            vec![
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "MOD-011",
+                "--mode",
+                "server",
+                "--profile=--other",
+            ],
+            vec![
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "MOD-011",
+                "--mode",
+                "server",
+                "--profile",
+                "--other",
+            ],
+        ),
+    ] {
+        let (code_inline, out_inline, err_inline) = invoke(&inline_args, b"", &[]);
+        let (code_sep, out_sep, err_sep) = invoke(&separated_args, b"", &[]);
+        assert_eq!(code_inline, MunioExitCode::UsageError);
+        assert_eq!(code_sep, MunioExitCode::UsageError);
+        assert!(out_inline.is_empty());
+        assert!(out_sep.is_empty());
+        assert_eq!(err_inline, err_sep);
+        assert_eq!(err_inline, format!("error: missing value for `{flag}`\n"));
+    }
 
     // Omitting --mdm-state for INT-007 in self mode on SP-MAC-ARM64 fails closed.
     let (code, _out, err) = invoke(
@@ -1472,6 +1547,32 @@ fn self_capability_resolve_handles_profiles_targets_and_errors() {
             "SP-LNX-PKG-X64",
             "--os-family",
             "linux",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+            "--release",
+            "ubuntu-24.04",
+        ][..],
+        &[
+            "self",
+            "capability",
+            "resolve",
+            "--capability",
+            "MOD-011",
+            "--mode",
+            "self",
+            "--profile",
+            "SP-LNX-PKG-X64",
+            "--edition",
+            "pkg",
         ][..],
         &[
             "self",
