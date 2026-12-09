@@ -145,6 +145,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   root `Cargo.toml` `[workspace].members`, including all declared `ci/gates.toml` mutation targets
   in every touched non-`xtask` workspace package and rejecting incomplete scoped plans in shard
   workers.
+- **Breaking (`munio-contracts::plan`):** Encapsulated `CompiledPlan`'s `snapshot` and
+  `canonical_bytes` fields behind borrowed and consuming accessors (`snapshot`, `canonical_bytes`,
+  `canonical_json`, `into_parts`, `into_canonical_json`) and the sole validating constructor
+  `CompiledPlan::from_snapshot` backed by `PlanSnapshot::normalize`, enforcing
+  `PLAN_SCHEMA_VERSION` (`PlanCodecError::UnsupportedSchemaVersion`), canonical identifiers,
+  non-empty actions (`PlanCodecError::EmptyActionList`), unique `action_id`
+  (`PlanCodecError::DuplicateActionId`), non-conflicting `converge` targets
+  (`PlanCodecError::ConflictingConvergeTarget`), deterministic `(priority, action_id)` ordering,
+  and invariant binding to canonical MCJ-1 UTF-8 bytes across `munio-contracts`, `munio-kernel`,
+  and `munio-cli`.
 - Hardened `xtask` process-group supervision (`quality.rs`) to normalize supervisor status
   paths to absolute paths under `std::env::temp_dir()`, open completion metadata with Unix
   nonblocking and no-follow flags (`O_NONBLOCK | O_NOFOLLOW`), verify regular-file handles, cap

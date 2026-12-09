@@ -1,6 +1,6 @@
 //! Canonical Plan document models with lossless unknown-field preservation.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
@@ -83,15 +83,81 @@ pub struct PlanSnapshot {
 }
 
 /// Output of the pure planning kernel: normalized plan plus canonical MCJ-1 bytes.
+///
+/// Both fields are private so a [`CompiledPlan`] cannot be constructed or mutated with bytes that
+/// diverge from [`Self::snapshot`]'s normalized canonical MCJ-1 serialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledPlan {
-    /// Normalized plan snapshot (actions deterministically ordered).
-    pub snapshot: PlanSnapshot,
-    /// Canonical MCJ-1 UTF-8 bytes ready for hashing by `munio-crypto`.
-    pub canonical_bytes: Vec<u8>,
+    snapshot: PlanSnapshot,
+    canonical_json: String,
 }
 
-/// Error returned when converting between [`JsonValue`] and [`PlanSnapshot`].
+impl CompiledPlan {
+    /// Construct a normalized [`CompiledPlan`] by validating `snapshot`, sorting its actions
+    /// deterministically by `(priority, action_id)`, and deriving canonical MCJ-1 UTF-8 bytes.
+    ///
+    /// This is the sole constructor for [`CompiledPlan`], guaranteeing that:
+    /// - `snapshot.schema_version == PLAN_SCHEMA_VERSION`,
+    /// - all required identifiers (`plan_id`, `action_id`, `target`) are canonical,
+    /// - `actions` is non-empty, every `action_id` is unique, and no two `converge` actions target
+    ///   the same resource,
+    /// - `actions` are sorted deterministically by `(priority, action_id)`, and
+    /// - [`Self::canonical_bytes`] and [`Self::canonical_json`] always equal the exact MCJ-1
+    ///   canonical encoding of [`Self::snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanCodecError`] if `snapshot.schema_version` is unsupported, required
+    /// identifiers are non-canonical, `actions` is empty or contains duplicate `action_id` or
+    /// conflicting `converge` targets, `extra_fields` contains a reserved key, or MCJ-1
+    /// canonicalization fails.
+    pub fn from_snapshot(snapshot: PlanSnapshot) -> Result<Self, PlanCodecError> {
+        let snapshot = snapshot.normalize()?;
+        let canonical_json = snapshot
+            .to_json_value()?
+            .to_canonical_string()
+            .map_err(PlanCodecError::Mcj1)?;
+        Ok(Self {
+            snapshot,
+            canonical_json,
+        })
+    }
+
+    /// Borrow the normalized [`PlanSnapshot`].
+    #[must_use]
+    pub fn snapshot(&self) -> &PlanSnapshot {
+        &self.snapshot
+    }
+
+    /// Borrow the canonical MCJ-1 UTF-8 bytes derived from [`Self::snapshot`].
+    #[must_use]
+    pub fn canonical_bytes(&self) -> &[u8] {
+        self.canonical_json.as_bytes()
+    }
+
+    /// Borrow the canonical MCJ-1 UTF-8 JSON representation derived from [`Self::snapshot`].
+    #[must_use]
+    pub fn canonical_json(&self) -> &str {
+        &self.canonical_json
+    }
+
+    /// Consume this [`CompiledPlan`] and return its owned normalized [`PlanSnapshot`] and
+    /// canonical MCJ-1 UTF-8 JSON string without cloning.
+    #[must_use]
+    pub fn into_parts(self) -> (PlanSnapshot, String) {
+        (self.snapshot, self.canonical_json)
+    }
+
+    /// Consume this [`CompiledPlan`] and return its owned canonical MCJ-1 UTF-8 JSON string
+    /// without cloning.
+    #[must_use]
+    pub fn into_canonical_json(self) -> String {
+        self.canonical_json
+    }
+}
+
+/// Error returned when converting between [`JsonValue`] and [`PlanSnapshot`], or normalizing a
+/// [`CompiledPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PlanCodecError {
@@ -101,10 +167,21 @@ pub enum PlanCodecError {
     ExpectedObject,
     /// Required field missing or of wrong type.
     InvalidField(&'static str),
+    /// Plan `schema_version` was not [`PLAN_SCHEMA_VERSION`].
+    UnsupportedSchemaVersion {
+        /// Unsupported schema version integer observed in the plan.
+        found: i64,
+    },
     /// Tenant identifier did not match canonical UUID format.
     InvalidTenantId,
     /// Reserved canonical field name appeared inside `extra_fields`.
     ReservedExtraField(&'static str),
+    /// Plan contained zero actions.
+    EmptyActionList,
+    /// Two actions in the same plan shared the same `action_id`.
+    DuplicateActionId(String),
+    /// Two `converge` actions targeted the same resource.
+    ConflictingConvergeTarget(String),
 }
 
 impl fmt::Display for PlanCodecError {
@@ -113,6 +190,10 @@ impl fmt::Display for PlanCodecError {
             Self::Mcj1(err) => write!(f, "{err}"),
             Self::ExpectedObject => f.write_str("plan root must be a JSON object"),
             Self::InvalidField(name) => write!(f, "plan field `{name}` is missing or invalid"),
+            Self::UnsupportedSchemaVersion { found } => write!(
+                f,
+                "unsupported plan schema_version {found}; expected {PLAN_SCHEMA_VERSION}"
+            ),
             Self::InvalidTenantId => {
                 f.write_str("plan `tenant_id` must be a canonical lowercase UUID")
             }
@@ -121,6 +202,11 @@ impl fmt::Display for PlanCodecError {
                     f,
                     "plan `extra_fields` must not contain reserved key `{name}`"
                 )
+            }
+            Self::EmptyActionList => f.write_str("plan must contain at least one action"),
+            Self::DuplicateActionId(id) => write!(f, "duplicate action_id `{id}`"),
+            Self::ConflictingConvergeTarget(target) => {
+                write!(f, "conflicting converge actions on target `{target}`")
             }
         }
     }
@@ -132,8 +218,12 @@ impl core::error::Error for PlanCodecError {
             Self::Mcj1(err) => Some(err),
             Self::ExpectedObject
             | Self::InvalidField(_)
+            | Self::UnsupportedSchemaVersion { .. }
             | Self::InvalidTenantId
-            | Self::ReservedExtraField(_) => None,
+            | Self::ReservedExtraField(_)
+            | Self::EmptyActionList
+            | Self::DuplicateActionId(_)
+            | Self::ConflictingConvergeTarget(_) => None,
         }
     }
 }
@@ -210,14 +300,77 @@ impl PlanAction {
 }
 
 impl PlanSnapshot {
+    /// Validate plan and action invariants and sort `actions` deterministically by
+    /// `(priority, action_id)`.
+    ///
+    /// Pure, IO-free, and hash-free normalization shared by [`CompiledPlan::from_snapshot`] and
+    /// kernel compilation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanCodecError`] if `schema_version` is unsupported, identifiers are
+    /// non-canonical, `actions` is empty, an `action_id` is duplicated, or two `converge` actions
+    /// target the same resource.
+    pub fn normalize(mut self) -> Result<Self, PlanCodecError> {
+        if self.schema_version != PLAN_SCHEMA_VERSION {
+            return Err(PlanCodecError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+            });
+        }
+        if !is_canonical_identifier(&self.plan_id) {
+            return Err(PlanCodecError::InvalidField("plan_id"));
+        }
+        if self.actions.is_empty() {
+            return Err(PlanCodecError::EmptyActionList);
+        }
+
+        {
+            let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+            let mut converge_targets: BTreeSet<&str> = BTreeSet::new();
+            for action in &self.actions {
+                if !is_canonical_identifier(&action.action_id) {
+                    return Err(PlanCodecError::InvalidField("action_id"));
+                }
+                if !is_canonical_identifier(&action.target) {
+                    return Err(PlanCodecError::InvalidField("target"));
+                }
+                if !seen_ids.insert(action.action_id.as_str()) {
+                    return Err(PlanCodecError::DuplicateActionId(action.action_id.clone()));
+                }
+                if action.kind == ActionKind::Converge
+                    && !converge_targets.insert(action.target.as_str())
+                {
+                    return Err(PlanCodecError::ConflictingConvergeTarget(
+                        action.target.clone(),
+                    ));
+                }
+            }
+        }
+
+        self.actions.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.action_id.cmp(&b.action_id))
+        });
+
+        Ok(self)
+    }
+
     /// Convert this plan snapshot into an MCJ-1 [`JsonValue`] preserving all unknown fields.
     ///
     /// # Errors
     ///
-    /// Returns [`PlanCodecError::InvalidField`] if `plan_id` or any action `action_id`/`target`
-    /// is not a canonical identifier, or [`PlanCodecError::ReservedExtraField`] if top-level or
-    /// action `extra_fields` contains any reserved schema key.
+    /// Returns [`PlanCodecError::UnsupportedSchemaVersion`] if `schema_version` is not
+    /// [`PLAN_SCHEMA_VERSION`], [`PlanCodecError::InvalidField`] if `plan_id` or any action
+    /// `action_id`/`target` is not a canonical identifier, or
+    /// [`PlanCodecError::ReservedExtraField`] if top-level or action `extra_fields` contains any
+    /// reserved schema key.
     pub fn to_json_value(&self) -> Result<JsonValue, PlanCodecError> {
+        if self.schema_version != PLAN_SCHEMA_VERSION {
+            return Err(PlanCodecError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+            });
+        }
         if !is_canonical_identifier(&self.plan_id) {
             return Err(PlanCodecError::InvalidField("plan_id"));
         }
@@ -261,6 +414,11 @@ impl PlanSnapshot {
             Some(JsonValue::Int(v)) => v,
             _ => return Err(PlanCodecError::InvalidField("schema_version")),
         };
+        if schema_version != PLAN_SCHEMA_VERSION {
+            return Err(PlanCodecError::UnsupportedSchemaVersion {
+                found: schema_version,
+            });
+        }
         let tenant_id = match map.remove("tenant_id") {
             Some(JsonValue::String(s)) => {
                 TenantId::parse(&s).map_err(|_| PlanCodecError::InvalidTenantId)?
@@ -457,12 +615,225 @@ mod tests {
         for err in [
             PlanCodecError::ExpectedObject,
             PlanCodecError::InvalidField("plan_id"),
+            PlanCodecError::UnsupportedSchemaVersion { found: 2 },
             PlanCodecError::InvalidTenantId,
             PlanCodecError::ReservedExtraField("tenant_id"),
+            PlanCodecError::EmptyActionList,
+            PlanCodecError::DuplicateActionId("a1".to_string()),
+            PlanCodecError::ConflictingConvergeTarget("pkg:curl".to_string()),
         ] {
             assert!(!format!("{err}").is_empty());
             assert!(core::error::Error::source(&err).is_none());
         }
+        assert!(format!("{}", PlanCodecError::UnsupportedSchemaVersion { found: 2 }).contains("2"));
+        assert!(format!("{}", PlanCodecError::DuplicateActionId("a1".to_string())).contains("a1"));
+        assert!(
+            format!(
+                "{}",
+                PlanCodecError::ConflictingConvergeTarget("pkg:curl".to_string())
+            )
+            .contains("pkg:curl")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn from_json_str_and_to_json_value_reject_unsupported_schema_versions()
+    -> Result<(), PlanCodecError> {
+        for bad_version in [0i64, -1, 2, 99] {
+            let raw = format!(
+                r#"{{"schema_version":{bad_version},"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","plan_id":"plan-001","actions":[]}}"#
+            );
+            assert_eq!(
+                PlanSnapshot::from_json_str(&raw),
+                Err(PlanCodecError::UnsupportedSchemaVersion { found: bad_version })
+            );
+        }
+
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| PlanCodecError::InvalidTenantId)?;
+        let bad_snap = PlanSnapshot {
+            schema_version: 2,
+            tenant_id: tenant,
+            plan_id: "plan-001".to_string(),
+            actions: Vec::new(),
+            extra_fields: BTreeMap::new(),
+        };
+        assert_eq!(
+            bad_snap.to_json_value(),
+            Err(PlanCodecError::UnsupportedSchemaVersion { found: 2 })
+        );
+        assert_eq!(
+            CompiledPlan::from_snapshot(bad_snap),
+            Err(PlanCodecError::UnsupportedSchemaVersion { found: 2 })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compiled_plan_from_snapshot_normalizes_and_binds_canonical_bytes()
+    -> Result<(), PlanCodecError> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| PlanCodecError::InvalidTenantId)?;
+
+        // Empty actions rejected.
+        let empty = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: "plan-empty".to_string(),
+            actions: Vec::new(),
+            extra_fields: BTreeMap::new(),
+        };
+        assert_eq!(
+            CompiledPlan::from_snapshot(empty),
+            Err(PlanCodecError::EmptyActionList)
+        );
+
+        // Non-canonical plan_id, action_id, and target rejected directly.
+        let base_action = PlanAction {
+            action_id: "act-a".to_string(),
+            target: "svc:sshd".to_string(),
+            kind: ActionKind::Converge,
+            priority: 10,
+            extra_fields: BTreeMap::new(),
+        };
+        assert_eq!(
+            CompiledPlan::from_snapshot(PlanSnapshot {
+                schema_version: PLAN_SCHEMA_VERSION,
+                tenant_id: tenant.clone(),
+                plan_id: "BAD".to_string(),
+                actions: alloc::vec![base_action.clone()],
+                extra_fields: BTreeMap::new(),
+            }),
+            Err(PlanCodecError::InvalidField("plan_id"))
+        );
+        assert_eq!(
+            CompiledPlan::from_snapshot(PlanSnapshot {
+                schema_version: PLAN_SCHEMA_VERSION,
+                tenant_id: tenant.clone(),
+                plan_id: "plan-bad-aid".to_string(),
+                actions: alloc::vec![PlanAction {
+                    action_id: "BAD".to_string(),
+                    ..base_action.clone()
+                }],
+                extra_fields: BTreeMap::new(),
+            }),
+            Err(PlanCodecError::InvalidField("action_id"))
+        );
+        assert_eq!(
+            CompiledPlan::from_snapshot(PlanSnapshot {
+                schema_version: PLAN_SCHEMA_VERSION,
+                tenant_id: tenant.clone(),
+                plan_id: "plan-bad-target".to_string(),
+                actions: alloc::vec![PlanAction {
+                    target: "BAD".to_string(),
+                    ..base_action.clone()
+                }],
+                extra_fields: BTreeMap::new(),
+            }),
+            Err(PlanCodecError::InvalidField("target"))
+        );
+
+        // Duplicate action_id rejected.
+        let dup_action = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: "plan-dup".to_string(),
+            actions: alloc::vec![
+                base_action.clone(),
+                PlanAction {
+                    target: "svc:nginx".to_string(),
+                    kind: ActionKind::Observe,
+                    priority: 20,
+                    ..base_action.clone()
+                },
+            ],
+            extra_fields: BTreeMap::new(),
+        };
+        assert_eq!(
+            CompiledPlan::from_snapshot(dup_action),
+            Err(PlanCodecError::DuplicateActionId("act-a".to_string()))
+        );
+
+        // Conflicting converge targets rejected.
+        let conflict = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: "plan-conflict".to_string(),
+            actions: alloc::vec![
+                base_action.clone(),
+                PlanAction {
+                    action_id: "act-b".to_string(),
+                    priority: 20,
+                    ..base_action.clone()
+                },
+            ],
+            extra_fields: BTreeMap::new(),
+        };
+        assert_eq!(
+            CompiledPlan::from_snapshot(conflict),
+            Err(PlanCodecError::ConflictingConvergeTarget(
+                "svc:sshd".to_string()
+            ))
+        );
+
+        // Unsorted actions (including observe + converge + verify on the same target) normalize
+        // identically across permutations and round-trip losslessly.
+        let raw_unsorted = r#"{
+            "schema_version": 1,
+            "tenant_id": "0193a8b2-7c4d-7e01-8a9b-0123456789ab",
+            "plan_id": "plan-bind",
+            "x_ext": {"k": "v"},
+            "actions": [
+                {"action_id": "act-b", "target": "pkg:curl", "kind": "observe", "priority": 20},
+                {"action_id": "act-c", "target": "svc:sshd", "kind": "verify", "priority": 10},
+                {"action_id": "act-a", "target": "svc:sshd", "kind": "converge", "priority": 10},
+                {"action_id": "act-d", "target": "svc:sshd", "kind": "observe", "priority": 5}
+            ]
+        }"#;
+        let raw_permuted = r#"{
+            "schema_version": 1,
+            "tenant_id": "0193a8b2-7c4d-7e01-8a9b-0123456789ab",
+            "plan_id": "plan-bind",
+            "x_ext": {"k": "v"},
+            "actions": [
+                {"action_id": "act-a", "target": "svc:sshd", "kind": "converge", "priority": 10},
+                {"action_id": "act-d", "target": "svc:sshd", "kind": "observe", "priority": 5},
+                {"action_id": "act-b", "target": "pkg:curl", "kind": "observe", "priority": 20},
+                {"action_id": "act-c", "target": "svc:sshd", "kind": "verify", "priority": 10}
+            ]
+        }"#;
+        let compiled_a = CompiledPlan::from_snapshot(PlanSnapshot::from_json_str(raw_unsorted)?)?;
+        let compiled_b = CompiledPlan::from_snapshot(PlanSnapshot::from_json_str(raw_permuted)?)?;
+        assert_eq!(compiled_a, compiled_b);
+
+        let ordered_ids: Vec<&str> = compiled_a
+            .snapshot()
+            .actions
+            .iter()
+            .map(|a| a.action_id.as_str())
+            .collect();
+        assert_eq!(ordered_ids, alloc::vec!["act-d", "act-a", "act-c", "act-b"]);
+
+        let expected_json = compiled_a
+            .snapshot()
+            .to_json_value()?
+            .to_canonical_string()
+            .map_err(PlanCodecError::Mcj1)?;
+        assert_eq!(compiled_a.canonical_json(), expected_json);
+        assert_eq!(compiled_a.canonical_bytes(), expected_json.as_bytes());
+
+        // Round-trip canonical bytes back into CompiledPlan produces an identical value.
+        let roundtrip =
+            CompiledPlan::from_snapshot(PlanSnapshot::from_json_str(compiled_a.canonical_json())?)?;
+        assert_eq!(roundtrip, compiled_a);
+
+        // Consuming accessors return owned snapshot and canonical JSON without altering content.
+        let expected_snap = compiled_a.snapshot().clone();
+        let (owned_snap, owned_json) = compiled_a.into_parts();
+        assert_eq!(owned_snap, expected_snap);
+        assert_eq!(owned_json, expected_json);
+        assert_eq!(compiled_b.into_canonical_json(), expected_json);
         Ok(())
     }
 }
