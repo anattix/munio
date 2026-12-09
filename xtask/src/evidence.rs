@@ -174,17 +174,9 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
 }
 
 /// Non-increasing upper bound on Kani proof harnesses exempt from `kani::cover!` reachability
-/// witnesses while existing harnesses are retired under the tracked exemption issue.
-pub(crate) const MAX_KANI_COVER_EXEMPT_HARNESSES: usize = 26;
-
-/// Retirement metadata governing `[gates.kani_proofs].cover_exempt_harnesses`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KaniCoverExemptionPolicy {
-    pub(crate) max_count: usize,
-    pub(crate) owner: String,
-    pub(crate) tracking_issue: String,
-    pub(crate) review_date: String,
-}
+/// witnesses. Retired to zero so every declared proof harness must satisfy at least one
+/// `kani::cover!` witness.
+pub(crate) const MAX_KANI_COVER_EXEMPT_HARNESSES: usize = 0;
 
 /// Parsed `[gates.kani_proofs]` configuration from `ci/gates.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,14 +185,6 @@ pub(crate) struct KaniGateConfig {
     pub(crate) harness_timeout_seconds: u64,
     pub(crate) harness_memory_limit_bytes: u64,
     pub(crate) harnesses: Vec<KaniHarnessTarget>,
-    pub(crate) cover_exemption_policy: Option<KaniCoverExemptionPolicy>,
-}
-
-fn is_valid_tracking_issue_ref(raw: &str) -> bool {
-    let Some(digits) = raw.strip_prefix('#') else {
-        return false;
-    };
-    !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A single bounded Kani proof target mapped to its Cargo package.
@@ -208,141 +192,558 @@ fn is_valid_tracking_issue_ref(raw: &str) -> bool {
 pub(crate) struct KaniHarnessTarget {
     pub(crate) package: String,
     pub(crate) harness: String,
-    pub(crate) require_cover: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KaniArrayField {
     Harnesses,
     CoverExemptHarnesses,
+    Command,
+    RequiredAt,
+}
+
+impl KaniArrayField {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Harnesses => "harnesses",
+            Self::CoverExemptHarnesses => "cover_exempt_harnesses",
+            Self::Command => "command",
+            Self::RequiredAt => "required_at",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KaniSection {
+    Root,
+    GatesParent,
+    KaniProofs,
+    Other,
+}
+
+fn parse_single_toml_string(val: &str) -> Result<String, String> {
+    let trimmed = val.trim();
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Err(format!("expected quoted TOML string, found `{val}`"));
+    };
+    if inner.contains('"') || inner.contains('\\') {
+        return Err(format!("unsupported TOML string syntax: `{val}`"));
+    }
+    Ok(inner.to_owned())
+}
+
+fn parse_toml_key_path_segments(raw: &str) -> Result<Vec<String>, String> {
+    let mut rest = raw;
+    let mut segments = Vec::new();
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        let seg = if let Some(after_open) = rest.strip_prefix('"') {
+            let mut decoded = String::new();
+            let mut chars = after_open.chars();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    closed = true;
+                    break;
+                }
+                if ch == '\\' {
+                    let esc = chars
+                        .next()
+                        .ok_or_else(|| format!("unterminated escape in TOML key `{raw}`"))?;
+                    match esc {
+                        '"' => decoded.push('"'),
+                        '\\' => decoded.push('\\'),
+                        'u' => {
+                            let mut hex = String::with_capacity(4);
+                            for _ in 0..4 {
+                                let digit = chars.next().ok_or_else(|| {
+                                    format!("truncated unicode escape in TOML key `{raw}`")
+                                })?;
+                                hex.push(digit);
+                            }
+                            let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                                format!("invalid unicode escape `\\u{hex}` in TOML key `{raw}`")
+                            })?;
+                            let scalar = char::from_u32(code).ok_or_else(|| {
+                                format!("invalid unicode scalar `\\u{hex}` in TOML key `{raw}`")
+                            })?;
+                            decoded.push(scalar);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "unsupported escape `\\{esc}` in TOML key `{raw}`"
+                            ));
+                        }
+                    }
+                } else {
+                    decoded.push(ch);
+                }
+            }
+            if !closed {
+                return Err(format!("unterminated quoted TOML key `{raw}`"));
+            }
+            rest = chars.as_str();
+            decoded
+        } else if let Some(after_open) = rest.strip_prefix('\'') {
+            let Some((inner, after_close)) = after_open.split_once('\'') else {
+                return Err(format!("unterminated literal TOML key `{raw}`"));
+            };
+            rest = after_close;
+            inner.to_owned()
+        } else {
+            let bare_len = rest
+                .bytes()
+                .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                .count();
+            if bare_len == 0 {
+                return Err(format!("invalid TOML key path `{raw}`"));
+            }
+            let bare = rest[..bare_len].to_owned();
+            rest = &rest[bare_len..];
+            bare
+        };
+        segments.push(seg);
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return Ok(segments);
+        }
+        let Some(after_dot) = rest.strip_prefix('.') else {
+            return Err(format!("invalid TOML key path `{raw}`"));
+        };
+        rest = after_dot;
+    }
+}
+
+fn parse_toml_table_header(line: &str) -> Option<Result<(bool, &str), String>> {
+    if let Some(after_open) = line.strip_prefix("[[") {
+        let Some(inner) = after_open.strip_suffix("]]") else {
+            return Some(Err(format!("malformed TOML table header `{line}`")));
+        };
+        Some(Ok((true, inner.trim())))
+    } else if let Some(after_open) = line.strip_prefix('[') {
+        let Some(inner) = after_open.strip_suffix(']') else {
+            return Some(Err(format!("malformed TOML table header `{line}`")));
+        };
+        Some(Ok((false, inner.trim())))
+    } else {
+        None
+    }
+}
+
+fn split_toml_assignment_lhs(line: &str) -> Option<&str> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, b) in line.bytes().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'=' {
+            return Some(line[..idx].trim());
+        }
+    }
+    None
+}
+
+#[derive(Debug)]
+struct FlatStringArrayParser {
+    items: Vec<String>,
+    expect_item_or_close: bool,
+    closed: bool,
+}
+
+impl FlatStringArrayParser {
+    fn start(val: &str, field: KaniArrayField) -> Result<Self, String> {
+        let Some(rest) = val.strip_prefix('[') else {
+            return Err(format!(
+                "[gates.kani_proofs] expected `[` for `{}` array: `{val}`",
+                field.label()
+            ));
+        };
+        let mut parser = Self {
+            items: Vec::new(),
+            expect_item_or_close: true,
+            closed: false,
+        };
+        parser.feed_fragment(rest, field)?;
+        Ok(parser)
+    }
+
+    fn feed_fragment(&mut self, fragment: &str, field: KaniArrayField) -> Result<(), String> {
+        let mut chars = fragment.chars();
+        while let Some(ch) = chars.next() {
+            if matches!(ch, ' ' | '\t') {
+                continue;
+            }
+            if self.closed {
+                return Err(format!(
+                    "[gates.kani_proofs] trailing tokens after closing `]` in `{}` array: `{fragment}`",
+                    field.label()
+                ));
+            }
+            match ch {
+                ']' => {
+                    self.closed = true;
+                }
+                ',' => {
+                    if self.expect_item_or_close {
+                        return Err(format!(
+                            "[gates.kani_proofs] unexpected comma in `{}` array: `{fragment}`",
+                            field.label()
+                        ));
+                    }
+                    self.expect_item_or_close = true;
+                }
+                '"' => {
+                    if !self.expect_item_or_close {
+                        return Err(format!(
+                            "[gates.kani_proofs] missing comma between elements in `{}` array: `{fragment}`",
+                            field.label()
+                        ));
+                    }
+                    let mut item = String::new();
+                    let mut item_closed = false;
+                    for inner in chars.by_ref() {
+                        if inner == '\\' {
+                            return Err(format!("unsupported escape in TOML string: `{fragment}`"));
+                        }
+                        if inner == '"' {
+                            item_closed = true;
+                            break;
+                        }
+                        item.push(inner);
+                    }
+                    if !item_closed {
+                        return Err(format!("unterminated TOML string: `{fragment}`"));
+                    }
+                    self.items.push(item);
+                    self.expect_item_or_close = false;
+                }
+                '[' => {
+                    return Err(format!(
+                        "[gates.kani_proofs] nested array is forbidden in `{}`: `{fragment}`",
+                        field.label()
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "[gates.kani_proofs] unsupported TOML string syntax in `{}` array: `{fragment}`",
+                        field.label()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn reject_multiline_toml_string(line: &str) -> Result<(), String> {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if bytes[idx..].starts_with(b"\"\"\"") || bytes[idx..].starts_with(b"'''") {
+            return Err(format!(
+                "[gates.kani_proofs] multiline TOML strings are unsupported: `{line}`"
+            ));
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        }
+    }
+    Ok(())
+}
+
+fn update_toml_nesting_depth(line: &str, depth: &mut usize) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for b in line.bytes() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'[' || b == b'{' {
+            *depth = depth.saturating_add(1);
+        } else if b == b']' || b == b'}' {
+            *depth = depth.saturating_sub(1);
+        }
+    }
 }
 
 /// Parse `[gates.kani_proofs]` from `ci/gates.toml`, failing closed on missing or invalid fields.
 pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig, String> {
-    let mut in_section = false;
-    let mut active_array: Option<KaniArrayField> = None;
+    let mut section = KaniSection::Root;
+    let mut other_nesting_depth: usize = 0;
+    let mut seen_section = false;
+    let mut active_array: Option<(KaniArrayField, FlatStringArrayParser)> = None;
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut solver: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut memory_limit_bytes: Option<u64> = None;
     let mut raw_harnesses: Vec<String> = Vec::new();
     let mut raw_cover_exempt: Vec<String> = Vec::new();
     let mut cover_exempt_max_count: Option<usize> = None;
-    let mut cover_exempt_owner: Option<String> = None;
-    let mut cover_exempt_tracking_issue: Option<String> = None;
-    let mut cover_exempt_review_date: Option<String> = None;
+    let mut command: Option<Vec<String>> = None;
+    let mut required_at: Option<Vec<String>> = None;
+    let mut network: Option<String> = None;
+    let mut provisioning_network: Option<String> = None;
+    let mut precondition: Option<String> = None;
+    let mut expected_exit: Option<u64> = None;
+    let mut missing_input_result: Option<String> = None;
 
     for raw_line in gates_toml.lines() {
         let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
-        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if let Some(field) = active_array {
-                let name = match field {
-                    KaniArrayField::Harnesses => "harnesses",
-                    KaniArrayField::CoverExemptHarnesses => "cover_exempt_harnesses",
-                };
-                return Err(format!(
-                    "[gates.kani_proofs] unterminated `{name}` array before section [{header}]"
-                ));
+        reject_multiline_toml_string(line)?;
+        if other_nesting_depth == 0
+            && let Some(header_res) = parse_toml_table_header(line)
+        {
+            if let Some((field, _)) = active_array.as_ref() {
+                if header_res.is_ok() {
+                    return Err(format!(
+                        "[gates.kani_proofs] unterminated `{}` array before section {line}",
+                        field.label()
+                    ));
+                }
+            } else {
+                let (is_array_table, trimmed_header) = header_res?;
+                let segments = parse_toml_key_path_segments(trimmed_header)?;
+                match segments.as_slice() {
+                    [first, second] if first == "gates" && second == "kani_proofs" => {
+                        if is_array_table || line != "[gates.kani_proofs]" {
+                            return Err(format!(
+                                "[gates.kani_proofs] non-canonical table header `{line}` is forbidden"
+                            ));
+                        }
+                        if seen_section {
+                            return Err(
+                                "[gates.kani_proofs] duplicate section is forbidden".to_owned()
+                            );
+                        }
+                        seen_section = true;
+                        section = KaniSection::KaniProofs;
+                    }
+                    [first, second, ..] if first == "gates" && second == "kani_proofs" => {
+                        return Err(format!(
+                            "[gates.kani_proofs] child table `{line}` is forbidden"
+                        ));
+                    }
+                    [first] if first == "gates" => {
+                        section = KaniSection::GatesParent;
+                    }
+                    _ => {
+                        section = KaniSection::Other;
+                    }
+                }
+                continue;
             }
-            in_section = header.trim() == "gates.kani_proofs";
+        }
+        match section {
+            KaniSection::Root => {
+                if other_nesting_depth == 0
+                    && let Some(lhs) = split_toml_assignment_lhs(line)
+                    && let Ok(segs) = parse_toml_key_path_segments(lhs)
+                    && segs.first().map(String::as_str) == Some("gates")
+                    && (segs.len() == 1 || segs.get(1).map(String::as_str) == Some("kani_proofs"))
+                {
+                    return Err(format!(
+                        "[gates.kani_proofs] dotted or inline table definition `{lhs}` is forbidden"
+                    ));
+                }
+                update_toml_nesting_depth(line, &mut other_nesting_depth);
+                continue;
+            }
+            KaniSection::GatesParent => {
+                if other_nesting_depth == 0
+                    && let Some(lhs) = split_toml_assignment_lhs(line)
+                    && let Ok(segs) = parse_toml_key_path_segments(lhs)
+                    && segs.first().map(String::as_str) == Some("kani_proofs")
+                {
+                    return Err(format!(
+                        "[gates.kani_proofs] dotted or inline table definition `{lhs}` is forbidden"
+                    ));
+                }
+                update_toml_nesting_depth(line, &mut other_nesting_depth);
+                continue;
+            }
+            KaniSection::Other => {
+                update_toml_nesting_depth(line, &mut other_nesting_depth);
+                continue;
+            }
+            KaniSection::KaniProofs => {}
+        }
+        if let Some((field, mut parser)) = active_array.take() {
+            parser.feed_fragment(line, field)?;
+            if parser.closed {
+                match field {
+                    KaniArrayField::Harnesses => raw_harnesses = parser.items,
+                    KaniArrayField::CoverExemptHarnesses => raw_cover_exempt = parser.items,
+                    KaniArrayField::Command => command = Some(parser.items),
+                    KaniArrayField::RequiredAt => required_at = Some(parser.items),
+                }
+            } else {
+                active_array = Some((field, parser));
+            }
             continue;
         }
-        if !in_section {
-            continue;
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            return Err(format!(
+                "[gates.kani_proofs] expected `key = value` entry, found `{line}`"
+            ));
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.is_empty() {
+            return Err(format!("[gates.kani_proofs] empty key in entry `{line}`"));
         }
-        if let Some(field) = active_array {
-            let dest = match field {
-                KaniArrayField::Harnesses => &mut raw_harnesses,
-                KaniArrayField::CoverExemptHarnesses => &mut raw_cover_exempt,
-            };
-            dest.extend(parse_quoted_strings(line)?);
-            if line.contains(']') {
-                active_array = None;
+        if key.contains('"') || key.contains('\'') {
+            return Err(format!(
+                "[gates.kani_proofs] quoted key `{key}` is forbidden"
+            ));
+        }
+        if key.contains('.') {
+            return Err(format!(
+                "[gates.kani_proofs] dotted key `{key}` is forbidden"
+            ));
+        }
+        if !seen_keys.insert(key.to_owned()) {
+            return Err(format!(
+                "[gates.kani_proofs] duplicate key `{key}` is forbidden"
+            ));
+        }
+        match key {
+            "harnesses" => {
+                let parser = FlatStringArrayParser::start(val, KaniArrayField::Harnesses)?;
+                if parser.closed {
+                    raw_harnesses = parser.items;
+                } else {
+                    active_array = Some((KaniArrayField::Harnesses, parser));
+                }
             }
-            continue;
-        }
-        if let Some(rhs) = line.strip_prefix("harnesses")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let val = val.trim();
-            if !val.starts_with('[') {
+            "cover_exempt_harnesses" => {
+                let parser =
+                    FlatStringArrayParser::start(val, KaniArrayField::CoverExemptHarnesses)?;
+                if parser.closed {
+                    raw_cover_exempt = parser.items;
+                } else {
+                    active_array = Some((KaniArrayField::CoverExemptHarnesses, parser));
+                }
+            }
+            "cover_exempt_max_count" => {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid cover_exempt_max_count `{val}`: {e}"))?;
+                cover_exempt_max_count = Some(parsed);
+            }
+            "cover_exempt_owner" | "cover_exempt_tracking_issue" | "cover_exempt_review_date" => {
                 return Err(format!(
-                    "[gates.kani_proofs] expected `[` for `harnesses` array: `{val}`"
+                    "[gates.kani_proofs] retired key `{key}` is forbidden (cover-witness exemptions are retired)"
                 ));
             }
-            raw_harnesses.extend(parse_quoted_strings(val)?);
-            if !val.contains(']') {
-                active_array = Some(KaniArrayField::Harnesses);
+            "solver" => {
+                let parsed = parse_single_toml_string(val)?;
+                solver = (!parsed.is_empty()).then_some(parsed);
             }
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_harnesses")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let val = val.trim();
-            if !val.starts_with('[') {
+            "harness_timeout_seconds" => {
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid harness_timeout_seconds `{val}`: {e}"))?;
+                timeout_secs = Some(parsed);
+            }
+            "harness_memory_limit_bytes" => {
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid harness_memory_limit_bytes `{val}`: {e}"))?;
+                memory_limit_bytes = Some(parsed);
+            }
+            "command" => {
+                let parser = FlatStringArrayParser::start(val, KaniArrayField::Command)?;
+                if parser.closed {
+                    command = Some(parser.items);
+                } else {
+                    active_array = Some((KaniArrayField::Command, parser));
+                }
+            }
+            "required_at" => {
+                let parser = FlatStringArrayParser::start(val, KaniArrayField::RequiredAt)?;
+                if parser.closed {
+                    required_at = Some(parser.items);
+                } else {
+                    active_array = Some((KaniArrayField::RequiredAt, parser));
+                }
+            }
+            "network" => {
+                network = Some(parse_single_toml_string(val)?);
+            }
+            "provisioning_network" => {
+                provisioning_network = Some(parse_single_toml_string(val)?);
+            }
+            "precondition" => {
+                precondition = Some(parse_single_toml_string(val)?);
+            }
+            "expected_exit" => {
+                let parsed = val.parse::<u64>().map_err(|e| {
+                    format!("[gates.kani_proofs] invalid expected_exit `{val}`: {e}")
+                })?;
+                expected_exit = Some(parsed);
+            }
+            "missing_input_result" => {
+                missing_input_result = Some(parse_single_toml_string(val)?);
+            }
+            other => {
                 return Err(format!(
-                    "[gates.kani_proofs] expected `[` for `cover_exempt_harnesses` array: `{val}`"
+                    "[gates.kani_proofs] unknown key `{other}` is forbidden"
                 ));
             }
-            raw_cover_exempt.extend(parse_quoted_strings(val)?);
-            if !val.contains(']') {
-                active_array = Some(KaniArrayField::CoverExemptHarnesses);
-            }
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_max_count")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = val
-                .trim()
-                .parse::<usize>()
-                .map_err(|e| format!("invalid cover_exempt_max_count `{val}`: {e}"))?;
-            cover_exempt_max_count = Some(parsed);
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_owner")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
-            cover_exempt_owner = parsed.filter(|s| !s.is_empty());
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_tracking_issue")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
-            cover_exempt_tracking_issue = parsed.filter(|s| !s.is_empty());
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_review_date")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
-            cover_exempt_review_date = parsed.filter(|s| !s.is_empty());
-        } else if let Some(rhs) = line.strip_prefix("solver")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
-            solver = parsed.filter(|s| !s.is_empty());
-        } else if let Some(rhs) = line.strip_prefix("harness_timeout_seconds")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = val
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| format!("invalid harness_timeout_seconds `{val}`: {e}"))?;
-            timeout_secs = Some(parsed);
-        } else if let Some(rhs) = line.strip_prefix("harness_memory_limit_bytes")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = val
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| format!("invalid harness_memory_limit_bytes `{val}`: {e}"))?;
-            memory_limit_bytes = Some(parsed);
         }
     }
 
-    if let Some(field) = active_array {
-        let name = match field {
-            KaniArrayField::Harnesses => "harnesses",
-            KaniArrayField::CoverExemptHarnesses => "cover_exempt_harnesses",
-        };
+    if let Some((field, _)) = active_array {
         return Err(format!(
-            "[gates.kani_proofs] unterminated `{name}` array at EOF"
+            "[gates.kani_proofs] unterminated `{}` array at EOF",
+            field.label()
         ));
     }
 
@@ -354,6 +755,60 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
     let harness_memory_limit_bytes = memory_limit_bytes.filter(|&v| v > 0).ok_or_else(|| {
         "[gates.kani_proofs] missing positive `harness_memory_limit_bytes`".to_owned()
     })?;
+    if command.as_deref()
+        != Some(&[
+            "cargo".to_owned(),
+            "xtask".to_owned(),
+            "verify-kani".to_owned(),
+        ])
+    {
+        return Err(
+            "[gates.kani_proofs] `command` must be `[\"cargo\", \"xtask\", \"verify-kani\"]`"
+                .to_owned(),
+        );
+    }
+    if expected_exit != Some(0) {
+        return Err("[gates.kani_proofs] `expected_exit` must be `0`".to_owned());
+    }
+    let required_at_entries =
+        required_at.ok_or_else(|| "[gates.kani_proofs] missing `required_at`".to_owned())?;
+    let mut seen_required_at = BTreeSet::new();
+    for stage in &required_at_entries {
+        if !matches!(stage.as_str(), "bootstrap" | "every-change" | "release") {
+            return Err(format!(
+                "[gates.kani_proofs] invalid `required_at` value `{stage}`"
+            ));
+        }
+        if !seen_required_at.insert(stage.as_str()) {
+            return Err(format!(
+                "[gates.kani_proofs] duplicate `required_at` value `{stage}`"
+            ));
+        }
+    }
+    if !seen_required_at.contains("every-change") {
+        return Err("[gates.kani_proofs] `required_at` must include `\"every-change\"`".to_owned());
+    }
+    if network.as_deref() != Some("none") {
+        return Err("[gates.kani_proofs] `network` must be `\"none\"`".to_owned());
+    }
+    if !matches!(
+        provisioning_network.as_deref(),
+        Some("none" | "declared-mirror")
+    ) {
+        return Err(
+            "[gates.kani_proofs] `provisioning_network` must be `\"none\"` or `\"declared-mirror\"`"
+                .to_owned(),
+        );
+    }
+    if precondition.as_deref() != Some("locked-toolchain-and-kani-verifier-provisioned") {
+        return Err(
+            "[gates.kani_proofs] `precondition` must be `\"locked-toolchain-and-kani-verifier-provisioned\"`"
+                .to_owned(),
+        );
+    }
+    if missing_input_result.as_deref() != Some("blocked") {
+        return Err("[gates.kani_proofs] `missing_input_result` must be `\"blocked\"`".to_owned());
+    }
     if raw_harnesses.is_empty() {
         return Err("[gates.kani_proofs] declared zero harnesses".to_owned());
     }
@@ -375,68 +830,19 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         }
     }
 
-    let mut cover_exempt = BTreeSet::new();
-    for exempt in raw_cover_exempt {
-        if !seen.contains(&exempt) {
-            return Err(format!(
-                "[gates.kani_proofs] unknown cover-exempt harness `{exempt}`"
-            ));
-        }
-        if !cover_exempt.insert(exempt.clone()) {
-            return Err(format!(
-                "[gates.kani_proofs] duplicate cover-exempt harness `{exempt}`"
-            ));
-        }
+    if let Some(max_count) = cover_exempt_max_count
+        && max_count > MAX_KANI_COVER_EXEMPT_HARNESSES
+    {
+        return Err(format!(
+            "[gates.kani_proofs] `cover_exempt_max_count` ({max_count}) exceeds ceiling ({MAX_KANI_COVER_EXEMPT_HARNESSES})"
+        ));
     }
-
-    let any_policy_field = cover_exempt_max_count.is_some()
-        || cover_exempt_owner.is_some()
-        || cover_exempt_tracking_issue.is_some()
-        || cover_exempt_review_date.is_some();
-    let cover_exemption_policy = if !cover_exempt.is_empty() || any_policy_field {
-        let max_count = cover_exempt_max_count.ok_or_else(|| {
-            "[gates.kani_proofs] missing `cover_exempt_max_count` for cover-exempt harnesses"
-                .to_owned()
-        })?;
-        if max_count > MAX_KANI_COVER_EXEMPT_HARNESSES {
-            return Err(format!(
-                "[gates.kani_proofs] `cover_exempt_max_count` ({max_count}) exceeds ceiling ({MAX_KANI_COVER_EXEMPT_HARNESSES})"
-            ));
-        }
-        if cover_exempt.len() > max_count {
-            return Err(format!(
-                "[gates.kani_proofs] `cover_exempt_harnesses` count ({}) exceeds `cover_exempt_max_count` ({max_count})",
-                cover_exempt.len()
-            ));
-        }
-        let owner = cover_exempt_owner.ok_or_else(|| {
-            "[gates.kani_proofs] missing non-empty `cover_exempt_owner`".to_owned()
-        })?;
-        let tracking_issue = cover_exempt_tracking_issue.ok_or_else(|| {
-            "[gates.kani_proofs] missing non-empty `cover_exempt_tracking_issue`".to_owned()
-        })?;
-        if !is_valid_tracking_issue_ref(&tracking_issue) {
-            return Err(format!(
-                "[gates.kani_proofs] invalid `cover_exempt_tracking_issue` `{tracking_issue}` (expected `#<issue-number>`)"
-            ));
-        }
-        let review_date = cover_exempt_review_date.ok_or_else(|| {
-            "[gates.kani_proofs] missing non-empty `cover_exempt_review_date`".to_owned()
-        })?;
-        let _ = crate::policy::parse_iso_date_ymd(&review_date).map_err(|_| {
-            format!(
-                "[gates.kani_proofs] invalid `cover_exempt_review_date` `{review_date}` (expected `YYYY-MM-DD`)"
-            )
-        })?;
-        Some(KaniCoverExemptionPolicy {
-            max_count,
-            owner,
-            tracking_issue,
-            review_date,
-        })
-    } else {
-        None
-    };
+    if !raw_cover_exempt.is_empty() {
+        return Err(format!(
+            "[gates.kani_proofs] cover-witness exemptions are retired; `cover_exempt_harnesses` must be empty (found {})",
+            raw_cover_exempt.len()
+        ));
+    }
 
     let mut harnesses = Vec::with_capacity(raw_harnesses.len());
     for harness in raw_harnesses {
@@ -448,7 +854,6 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         harnesses.push(KaniHarnessTarget {
             package: crate_ident.replace('_', "-"),
             harness: rest.to_owned(),
-            require_cover: !cover_exempt.contains(&harness),
         });
     }
 
@@ -457,7 +862,6 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         harness_timeout_seconds,
         harness_memory_limit_bytes,
         harnesses,
-        cover_exemption_policy,
     })
 }
 
@@ -537,12 +941,8 @@ fn flush_pending_kani_check(
 
 /// Verify Kani `--output-format regular --log-file` output for a single harness, rejecting
 /// missing verification success, unsatisfied/unreachable/mismatched `kani::cover!` properties,
-/// missing required cover properties, and unreachable harness user assertions.
-pub(crate) fn verify_kani_log_output(
-    harness: &str,
-    require_cover: bool,
-    log_text: &str,
-) -> Result<(), String> {
+/// missing `kani::cover!` properties, and unreachable harness user assertions.
+pub(crate) fn verify_kani_log_output(harness: &str, log_text: &str) -> Result<(), String> {
     let mut in_summary = false;
     let mut pending_check: Option<PendingKaniCheck> = None;
     let mut satisfied_covers: usize = 0;
@@ -653,7 +1053,7 @@ pub(crate) fn verify_kani_log_output(
             "kani harness `{harness}` log did not confirm a single `VERIFICATION:- SUCCESSFUL` verdict"
         ));
     }
-    if require_cover && satisfied_covers == 0 {
+    if satisfied_covers == 0 {
         return Err(format!(
             "kani harness `{harness}` requires at least one satisfied `kani::cover!` property"
         ));
@@ -662,10 +1062,10 @@ pub(crate) fn verify_kani_log_output(
         Some((_, total)) if total != satisfied_covers => Err(format!(
             "kani harness `{harness}` cover summary total ({total}) disagreed with satisfied cover checks ({satisfied_covers})"
         )),
-        None if satisfied_covers > 0 => Err(format!(
+        None => Err(format!(
             "kani harness `{harness}` reported {satisfied_covers} cover check(s) without a cover summary line"
         )),
-        _ => Ok(()),
+        Some(_) => Ok(()),
     }
 }
 
@@ -3049,24 +3449,32 @@ mutation_requirement = "none"
 
     #[test]
     fn parse_kani_gate_config_enforces_solver_timeout_and_unique_harnesses() {
-        let valid = r##"
+        const META: &str = "\
+command = [\"cargo\", \"xtask\", \"verify-kani\"]
+network = \"none\"
+provisioning_network = \"declared-mirror\"
+precondition = \"locked-toolchain-and-kani-verifier-provisioned\"
+required_at = [\"every-change\", \"release\"]
+expected_exit = 0
+missing_input_result = \"blocked\"
+";
+
+        let valid = format!(
+            "\
 [gates.kani_proofs]
-solver = "cadical"
+{META}solver = \"cadical\"
 harness_timeout_seconds = 120
 harness_memory_limit_bytes = 12884901888
 harnesses = [
-    "munio_contracts::digest::kani_proofs::a",
-    "munio_kernel::quorum::kani_proofs::b",
+    \"munio_contracts::digest::kani_proofs::a\",
+    \"munio_kernel::quorum::kani_proofs::b\",
 ]
-cover_exempt_max_count = 1
-cover_exempt_owner = "safety"
-cover_exempt_tracking_issue = "#14"
-cover_exempt_review_date = "2027-03-01"
+cover_exempt_max_count = 0
 cover_exempt_harnesses = [
-    "munio_contracts::digest::kani_proofs::a",
 ]
-"##;
-        let parsed = parse_kani_gate_config(valid);
+"
+        );
+        let parsed = parse_kani_gate_config(&valid);
         assert_eq!(
             parsed,
             Ok(KaniGateConfig {
@@ -3077,116 +3485,720 @@ cover_exempt_harnesses = [
                     KaniHarnessTarget {
                         package: "munio-contracts".to_owned(),
                         harness: "digest::kani_proofs::a".to_owned(),
-                        require_cover: false,
                     },
                     KaniHarnessTarget {
                         package: "munio-kernel".to_owned(),
                         harness: "quorum::kani_proofs::b".to_owned(),
-                        require_cover: true,
                     },
                 ],
-                cover_exemption_policy: Some(KaniCoverExemptionPolicy {
-                    max_count: 1,
-                    owner: "safety".to_owned(),
-                    tracking_issue: "#14".to_owned(),
-                    review_date: "2027-03-01".to_owned(),
-                }),
             })
         );
 
-        let no_exemptions = r#"
+        let no_exemptions = format!(
+            "\
+schema_version = 1
+[gates]
+other_key = \"ok\"
 [gates.kani_proofs]
+{META}solver = \"cadical\"
+harness_timeout_seconds = 30
+harness_memory_limit_bytes = 1048576
+harnesses = [\"munio_contracts::mcj1::kani_proofs::c\"]
+[other]
+ignored = true
+"
+        );
+        assert_eq!(
+            parse_kani_gate_config(&no_exemptions),
+            Ok(KaniGateConfig {
+                solver: "cadical".to_owned(),
+                harness_timeout_seconds: 30,
+                harness_memory_limit_bytes: 1_048_576,
+                harnesses: vec![KaniHarnessTarget {
+                    package: "munio-contracts".to_owned(),
+                    harness: "mcj1::kani_proofs::c".to_owned(),
+                }],
+            })
+        );
+
+        let retired_zero_ceiling = r#"
+[gates.kani_proofs]
+command = [
+    "cargo",
+    "xtask",
+    "verify-kani",
+]
+network = "none"
+provisioning_network = "none"
+precondition = "locked-toolchain-and-kani-verifier-provisioned"
+required_at = [
+    "bootstrap",
+    "every-change",
+]
+expected_exit = 0
+missing_input_result = "blocked"
 solver = "cadical"
 harness_timeout_seconds = 30
 harness_memory_limit_bytes = 1048576
 harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
-[other]
+cover_exempt_max_count = 0
+cover_exempt_harnesses = []
+[other.kani_proofs]
+ignored = true
+[gates.other]
+ignored = true
+[[other.items]]
 ignored = true
 "#;
-        let no_exempt_parsed = parse_kani_gate_config(no_exemptions);
-        assert!(no_exempt_parsed.is_ok());
         assert_eq!(
-            no_exempt_parsed
-                .as_ref()
-                .ok()
-                .and_then(|cfg| cfg.cover_exemption_policy.as_ref()),
-            None
+            parse_kani_gate_config(retired_zero_ceiling),
+            Ok(KaniGateConfig {
+                solver: "cadical".to_owned(),
+                harness_timeout_seconds: 30,
+                harness_memory_limit_bytes: 1_048_576,
+                harnesses: vec![KaniHarnessTarget {
+                    package: "munio-contracts".to_owned(),
+                    harness: "mcj1::kani_proofs::c".to_owned(),
+                }],
+            })
         );
 
-        let inline_at_ceiling = r##"
-[gates.kani_proofs]
-solver = "cadical"
-harness_timeout_seconds = 30
-harness_memory_limit_bytes = 1048576
-harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
-cover_exempt_max_count = 26
-cover_exempt_owner = "safety"
-cover_exempt_tracking_issue = "#14"
-cover_exempt_review_date = "2027-03-01"
-cover_exempt_harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
-[other]
-ignored = true
-"##;
-        let inline_parsed = parse_kani_gate_config(inline_at_ceiling);
-        assert!(inline_parsed.is_ok());
+        // Verify quoted/escaped TOML key path decoding and assignment LHS splitting directly.
         assert_eq!(
-            inline_parsed.ok().map(|cfg| cfg
-                .harnesses
-                .into_iter()
-                .map(|h| h.require_cover)
-                .collect::<Vec<_>>()),
-            Some(vec![false])
+            parse_toml_key_path_segments("gates.\"\\u006bani_proofs\".'sub'"),
+            Ok(vec![
+                "gates".to_owned(),
+                "kani_proofs".to_owned(),
+                "sub".to_owned()
+            ])
         );
-
-        for bad in [
+        assert_eq!(
+            parse_toml_key_path_segments("\"a\\\"b\\\\c\""),
+            Ok(vec!["a\"b\\c".to_owned()])
+        );
+        assert_eq!(
+            split_toml_assignment_lhs("\"a=b\\\"=c\" . 'd=e' = 1"),
+            Some("\"a=b\\\"=c\" . 'd=e'")
+        );
+        assert_eq!(split_toml_assignment_lhs("no_equals_here"), None);
+        for bad_path in [
             "",
-            "[gates.kani_proofs]\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 0\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = nope\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 0\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = nope\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = []\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"no_separator\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"::empty_crate\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", \"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", 'c::d']\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\\b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"unterminated]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [bareword]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = \"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = \"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\n  \"a::b\",\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::unknown\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::b\", \"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = nope\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 27\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#0\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14a\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-02-29\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_owner = \"safety\"\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_tracking_issue = \"#14\"\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_review_date = \"2027-03-01\"\n",
+            ".gates",
+            "gates.",
+            "gates kani_proofs",
+            "gates.\"unclosed",
+            "gates.'unclosed",
+            "gates.\"bad\\\"",
+            "gates.\"bad\\n\"",
+            "gates.\"bad\\u12\"",
+            "gates.\"bad\\uzzzz\"",
+            "gates.\"bad\\uD800\"",
         ] {
             assert!(
-                parse_kani_gate_config(bad).is_err(),
-                "expected error for:\n{bad}"
+                parse_toml_key_path_segments(bad_path).is_err(),
+                "expected invalid TOML key path error for `{bad_path}`"
             );
         }
+
+        let base = format!(
+            "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
+        );
+        let negative_cases: Vec<(String, &str)> = vec![
+            (String::new(), "missing non-empty `solver`"),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}harness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
+                ),
+                "missing non-empty `solver`",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
+                ),
+                "missing non-empty `solver`",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = [\"cadical\"]\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
+                ),
+                "expected quoted TOML string",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"a\", \"b\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
+                ),
+                "unsupported TOML string syntax",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cad\\ical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
+                ),
+                "unsupported TOML string syntax",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
+                ),
+                "missing positive `harness_timeout_seconds`",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 0\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
+                ),
+                "missing positive `harness_timeout_seconds`",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = nope\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
+                ),
+                "invalid harness_timeout_seconds",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"a::b\"]\n"
+                ),
+                "missing positive `harness_memory_limit_bytes`",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 0\nharnesses = [\"a::b\"]\n"
+                ),
+                "missing positive `harness_memory_limit_bytes`",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = nope\nharnesses = [\"a::b\"]\n"
+                ),
+                "invalid harness_memory_limit_bytes",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = []\n"
+                ),
+                "declared zero harnesses",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"no_separator\"]\n"
+                ),
+                "invalid harness path",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"::empty_crate\"]\n"
+                ),
+                "empty crate or symbol",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\"]\n"
+                ),
+                "empty crate or symbol",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", \"a::b\"]\n"
+                ),
+                "duplicate harness",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", 'c::d']\n"
+                ),
+                "unsupported TOML string syntax",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\\b\"]\n"
+                ),
+                "unsupported escape in TOML string",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"unterminated]\n"
+                ),
+                "unterminated TOML string",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [bareword]\n"
+                ),
+                "unsupported TOML string syntax",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = \"a::b\"]\n"
+                ),
+                "expected `[` for `harnesses` array",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n"
+                ),
+                "unterminated `harnesses` array at EOF",
+            ),
+            (
+                format!(
+                    "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n"
+                ),
+                "unterminated `harnesses` array before section [other]",
+            ),
+            (
+                format!("{base}cover_exempt_harnesses = \"a::b\"]\n"),
+                "expected `[` for `cover_exempt_harnesses` array",
+            ),
+            (
+                format!("{base}cover_exempt_harnesses = [\n  \"a::b\",\n"),
+                "unterminated `cover_exempt_harnesses` array at EOF",
+            ),
+            (
+                format!("{base}cover_exempt_harnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n"),
+                "unterminated `cover_exempt_harnesses` array before section [other]",
+            ),
+            (
+                format!("{base}cover_exempt_harnesses = [\n  \"a::b\",\n]\n"),
+                "cover-witness exemptions are retired",
+            ),
+            (
+                format!("{base}cover_exempt_harnesses = [\"a::unknown\"]\n"),
+                "cover-witness exemptions are retired",
+            ),
+            (
+                format!("{base}cover_exempt_harnesses = [\"a::b\", \"a::b\"]\n"),
+                "cover-witness exemptions are retired",
+            ),
+            (
+                format!("{base}cover_exempt_max_count = 0\ncover_exempt_harnesses = [\"a::b\"]\n"),
+                "cover-witness exemptions are retired",
+            ),
+            (
+                format!("{base}cover_exempt_max_count = nope\ncover_exempt_harnesses = []\n"),
+                "invalid cover_exempt_max_count",
+            ),
+            (
+                format!("{base}cover_exempt_max_count = 1\ncover_exempt_harnesses = []\n"),
+                "exceeds ceiling",
+            ),
+            (
+                format!("{base}cover_exempt_max_count = 1\n"),
+                "exceeds ceiling",
+            ),
+            (
+                format!(
+                    "{base}cover_exempt_max_count = 0\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = []\n"
+                ),
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                format!(
+                    "{base}cover_exempt_max_count = 0\ncover_exempt_owner = \"\"\ncover_exempt_harnesses = []\n"
+                ),
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                format!(
+                    "{base}cover_exempt_max_count = 0\ncover_exempt_tracking_issue = \"\"\ncover_exempt_harnesses = []\n"
+                ),
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                format!(
+                    "{base}cover_exempt_max_count = 0\ncover_exempt_review_date = \"\"\ncover_exempt_harnesses = []\n"
+                ),
+                "retired key `cover_exempt_review_date`",
+            ),
+            (
+                format!("{base}cover_exempt_owner = \"safety\"\n"),
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                format!("{base}cover_exempt_tracking_issue = \"#14\"\n"),
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                format!("{base}cover_exempt_review_date = \"2027-03-01\"\n"),
+                "retired key `cover_exempt_review_date`",
+            ),
+            (
+                format!("{base}\"cover_exempt_owner\" = \"\"\n"),
+                "quoted key `\"cover_exempt_owner\"` is forbidden",
+            ),
+            (
+                format!("{base}'cover_exempt_owner' = ''\n"),
+                "quoted key `'cover_exempt_owner'` is forbidden",
+            ),
+            (
+                format!("{base}cover_exempt.owner = \"\"\n"),
+                "dotted key `cover_exempt.owner` is forbidden",
+            ),
+            (
+                format!("{base}unexpected_key = 1\n"),
+                "unknown key `unexpected_key` is forbidden",
+            ),
+            (
+                format!("{base}bare_line_without_equals\n"),
+                "expected `key = value` entry",
+            ),
+            (format!("{base}= 1\n"), "empty key in entry"),
+            (
+                format!("{base}solver = \"cadical\"\n"),
+                "duplicate key `solver` is forbidden",
+            ),
+            // Execution metadata pinning and array syntax failures.
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]\n",
+                    "command = \"cargo\"\n",
+                ),
+                "expected `[` for `command` array",
+            ),
+            (
+                format!(
+                    "{}command = [\n  \"cargo\",\n",
+                    base.replace("command = [\"cargo\", \"xtask\", \"verify-kani\"]\n", "")
+                ),
+                "unterminated `command` array at EOF",
+            ),
+            (
+                format!(
+                    "{}command = [\n  \"cargo\",\n[other]\nfoo = 1\n",
+                    base.replace("command = [\"cargo\", \"xtask\", \"verify-kani\"]\n", "")
+                ),
+                "unterminated `command` array before section [other]",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]\n",
+                    "command = [\"true\"]\n",
+                ),
+                "`command` must be",
+            ),
+            (
+                base.replace("command = [\"cargo\", \"xtask\", \"verify-kani\"]\n", ""),
+                "`command` must be",
+            ),
+            (
+                base.replace(
+                    "required_at = [\"every-change\", \"release\"]\n",
+                    "required_at = \"every-change\"\n",
+                ),
+                "expected `[` for `required_at` array",
+            ),
+            (
+                format!(
+                    "{}required_at = [\n  \"every-change\",\n",
+                    base.replace("required_at = [\"every-change\", \"release\"]\n", "")
+                ),
+                "unterminated `required_at` array at EOF",
+            ),
+            (
+                base.replace(
+                    "required_at = [\"every-change\", \"release\"]\n",
+                    "required_at = [\"never\"]\n",
+                ),
+                "invalid `required_at` value `never`",
+            ),
+            (
+                base.replace(
+                    "required_at = [\"every-change\", \"release\"]\n",
+                    "required_at = [\"every-change\", \"every-change\"]\n",
+                ),
+                "duplicate `required_at` value `every-change`",
+            ),
+            (
+                base.replace(
+                    "required_at = [\"every-change\", \"release\"]\n",
+                    "required_at = [\"release\"]\n",
+                ),
+                "`required_at` must include `\"every-change\"`",
+            ),
+            (
+                base.replace("required_at = [\"every-change\", \"release\"]\n", ""),
+                "missing `required_at`",
+            ),
+            (
+                base.replace("expected_exit = 0\n", "expected_exit = 1\n"),
+                "`expected_exit` must be `0`",
+            ),
+            (
+                base.replace("expected_exit = 0\n", "expected_exit = nope\n"),
+                "invalid expected_exit",
+            ),
+            (
+                base.replace("expected_exit = 0\n", ""),
+                "`expected_exit` must be `0`",
+            ),
+            (
+                base.replace(
+                    "precondition = \"locked-toolchain-and-kani-verifier-provisioned\"\n",
+                    "precondition = \"whatever\"\n",
+                ),
+                "`precondition` must be",
+            ),
+            (
+                base.replace(
+                    "precondition = \"locked-toolchain-and-kani-verifier-provisioned\"\n",
+                    "",
+                ),
+                "`precondition` must be",
+            ),
+            (
+                base.replace(
+                    "missing_input_result = \"blocked\"\n",
+                    "missing_input_result = \"whatever\"\n",
+                ),
+                "`missing_input_result` must be `\"blocked\"`",
+            ),
+            (
+                base.replace("missing_input_result = \"blocked\"\n", ""),
+                "`missing_input_result` must be `\"blocked\"`",
+            ),
+            (
+                base.replace("network = \"none\"\n", "network = \"open\"\n"),
+                "`network` must be `\"none\"`",
+            ),
+            (
+                base.replace("network = \"none\"\n", ""),
+                "`network` must be `\"none\"`",
+            ),
+            (
+                base.replace(
+                    "provisioning_network = \"declared-mirror\"\n",
+                    "provisioning_network = \"open\"\n",
+                ),
+                "`provisioning_network` must be",
+            ),
+            (
+                base.replace("provisioning_network = \"declared-mirror\"\n", ""),
+                "`provisioning_network` must be",
+            ),
+            // Non-canonical, duplicate, array-table, child-table, and dotted/inline headers.
+            (
+                base.replace("[gates.kani_proofs]", "[gates.\"kani_proofs\"]"),
+                "non-canonical table header",
+            ),
+            (
+                base.replace("[gates.kani_proofs]", "['gates'.kani_proofs]"),
+                "non-canonical table header",
+            ),
+            (
+                base.replace("[gates.kani_proofs]", "[gates . kani_proofs]"),
+                "non-canonical table header",
+            ),
+            (
+                base.replace("[gates.kani_proofs]", "[ gates.kani_proofs ]"),
+                "non-canonical table header",
+            ),
+            (
+                base.replace("[gates.kani_proofs]", "[[gates.kani_proofs]]"),
+                "non-canonical table header",
+            ),
+            (
+                base.replace("[gates.kani_proofs]", "[gates.\"\\u006bani_proofs\"]"),
+                "non-canonical table header",
+            ),
+            (
+                format!("{base}[gates.kani_proofs]\ncover_exempt_max_count = 0\n"),
+                "duplicate section is forbidden",
+            ),
+            (
+                format!(
+                    "{base}[gates.kani_proofs.cover_exempt_owner]\nnetwork = \"none\"\nname = \"safety\"\n"
+                ),
+                "child table `[gates.kani_proofs.cover_exempt_owner]` is forbidden",
+            ),
+            (
+                format!(
+                    "{base}[gates.kani_proofs.cover_exempt_tracking_issue]\nnetwork = \"none\"\n"
+                ),
+                "child table `[gates.kani_proofs.cover_exempt_tracking_issue]` is forbidden",
+            ),
+            (
+                format!("{base}[gates.kani_proofs.cover_exempt_review_date]\nnetwork = \"none\"\n"),
+                "child table `[gates.kani_proofs.cover_exempt_review_date]` is forbidden",
+            ),
+            (
+                format!("{base}[gates.kani_proofs.unknown_child]\nnetwork = \"none\"\n"),
+                "child table `[gates.kani_proofs.unknown_child]` is forbidden",
+            ),
+            (
+                format!("{base}[gates.kani_proofs.\"unknown_child\"]\nnetwork = \"none\"\n"),
+                "child table `[gates.kani_proofs.\"unknown_child\"]` is forbidden",
+            ),
+            (
+                format!("{base}[gates.kani_proofs.'unknown_child']\nnetwork = \"none\"\n"),
+                "child table `[gates.kani_proofs.'unknown_child']` is forbidden",
+            ),
+            (
+                format!("{base}[[gates.kani_proofs.cover_exempt_owner]]\nnetwork = \"none\"\n"),
+                "child table `[[gates.kani_proofs.cover_exempt_owner]]` is forbidden",
+            ),
+            (
+                format!(
+                    "{base}[gates.\"\\u006bani_proofs\".cover_exempt_owner]\nnetwork = \"none\"\n"
+                ),
+                "child table",
+            ),
+            (
+                format!("gates.kani_proofs.cover_exempt_owner = \"safety\"\n{base}"),
+                "dotted or inline table definition",
+            ),
+            (
+                format!("[gates]\nkani_proofs.cover_exempt_owner = \"safety\"\n{base}"),
+                "dotted or inline table definition",
+            ),
+            (
+                format!("[gates]\n\"kani_proofs\" = {{ solver = \"cadical\" }}\n{base}"),
+                "dotted or inline table definition",
+            ),
+            (
+                format!("gates = {{ kani_proofs = {{ solver = \"x\" }} }}\n{base}"),
+                "dotted or inline table definition",
+            ),
+            (
+                format!("note = \"\"\"\n[\n\"\"\"\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                format!("note = '''\n[\n'''\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                format!("pair = [\"a\", \"\"\"\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                format!("pair = [\"ok\\\\\", \"\"\"\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                format!("pair = ['ok', '''\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [[\"cargo\"], [\"xtask\", \"verify-kani\"]]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
+                base.replace(
+                    "required_at = [\"every-change\", \"release\"]",
+                    "required_at = [[\"every-change\"], [\"release\"]]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\" \"xtask\", \"verify-kani\"]",
+                ),
+                "missing comma between elements",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\",, \"xtask\", \"verify-kani\"]",
+                ),
+                "unexpected comma",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [, \"cargo\", \"xtask\", \"verify-kani\"]",
+                ),
+                "unexpected comma",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"] trailing",
+                ),
+                "trailing tokens after closing `]`",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\n    \"cargo\",\n    [\"xtask\"],\n    \"verify-kani\",\n]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\", 123, \"verify-kani\"]",
+                ),
+                "unsupported TOML string syntax",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\\n\", \"xtask\", \"verify-kani\"]",
+                ),
+                "unsupported escape",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo",
+                ),
+                "unterminated TOML string",
+            ),
+            (
+                format!("{base}cover_exempt_harnesses = [[\"munio_contracts::foo\"]]\n"),
+                "nested array is forbidden",
+            ),
+            (
+                format!("{base}[unterminated_header\n"),
+                "malformed TOML table header",
+            ),
+            (
+                format!("{base}[[unterminated_array_header]\n"),
+                "malformed TOML table header",
+            ),
+        ];
+
+        for (bad, expected_err) in negative_cases {
+            let result = parse_kani_gate_config(&bad);
+            assert!(
+                matches!(result, Err(ref err) if err.contains(expected_err)),
+                "expected error containing `{expected_err}`, got `{result:?}` for:\n{bad}"
+            );
+        }
+
+        // Valid multiline arrays, comments containing triple quotes, single-line strings with
+        // escaped/literal triple quotes, and unrelated root `gates.other` keys must succeed.
+        let with_multiline_and_safe_quotes = format!(
+            "# \"\"\" comment with triple quotes\nnote_basic = \"not \\\"\\\"\\\" multiline\"\nnote_single_in_double = \"a'''\"\nnote_lit = 'a\"\"\"'\ngates.other = 1\n{}",
+            base.replace(
+                "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                "command = [\n    \"cargo\",\n    \"xtask\",\n    \"verify-kani\",\n]"
+            )
+            .replace(
+                "required_at = [\"every-change\", \"release\"]",
+                "required_at = [\n    \"every-change\",\n    \"release\",\n]"
+            )
+        );
+        assert!(parse_kani_gate_config(&with_multiline_and_safe_quotes).is_ok());
+
+        // Multi-line nested arrays and inline tables (including unbalanced quoted brackets/braces
+        // and escaped quotes) in preceding sections must not be misparsed as table headers and
+        // must return nesting depth to 0 so `[gates.kani_proofs]` and subsequent headers parse.
+        let with_other_nested = format!(
+            "[gates.supply_chain]\ncommands = [\n    [\"cargo\", \"deny\", \"\\\"[\"],\n    ['cargo', 'vet', '{{'],\n]\ninline_meta = {{ note = \"[\" }}\n{base}"
+        );
+        assert!(parse_kani_gate_config(&with_other_nested).is_ok());
+        // Unrelated single-segment tables containing a `kani_proofs` key must not be misclassified
+        // as `[gates]`.
+        let with_other_single_segment = format!("[other]\nkani_proofs = true\n{base}");
+        assert!(parse_kani_gate_config(&with_other_single_segment).is_ok());
+        let with_other_nested_and_child =
+            format!("{with_other_nested}[gates.kani_proofs.unknown_child]\nnetwork = \"none\"\n");
+        assert!(matches!(
+            parse_kani_gate_config(&with_other_nested_and_child),
+            Err(ref err) if err.contains("child table `[gates.kani_proofs.unknown_child]` is forbidden")
+        ));
     }
 
     #[test]
@@ -4116,9 +5128,10 @@ name = \"third\"
 
     #[test]
     fn verify_kani_log_output_enforces_success_and_cover_satisfiability() {
-        // Exempt harness without cover checks succeeds even when solver prints internal UNSATISFIABLE
-        // and non-harness or compiler-generated checks are UNREACHABLE.
-        let no_cover_ok = "\
+        // Every harness unconditionally requires at least one satisfied `kani::cover!` witness;
+        // compiler-generated unreachable checks and non-harness checks are allowed only when a
+        // satisfied cover witness is also present.
+        let compiler_checks_prefix = "\
 SAT checker: instance is UNSATISFIABLE
 Check 1: foo::bar.assertion.1
 \t - Status: SUCCESS
@@ -4162,14 +5175,23 @@ Check 14: foo::bar.assertion.8
 Check 15: foo::bar.assertion.9
 \t - Status: UNREACHABLE
 \t - Description: \"unsafe precondition(s) violated: ptr::read requires alignment\"
-SUMMARY:
- ** 0 of 15 failed (12 unreachable)
-
-VERIFICATION:- SUCCESSFUL
 ";
-        assert!(verify_kani_log_output("foo::bar", false, no_cover_ok).is_ok());
-        // Requiring cover rejects a harness with zero cover properties.
-        assert!(verify_kani_log_output("foo::bar", true, no_cover_ok).is_err());
+        let no_cover = format!(
+            "{compiler_checks_prefix}SUMMARY:\n ** 0 of 15 failed (12 unreachable)\n\nVERIFICATION:- SUCCESSFUL\n"
+        );
+        let no_cover_err = verify_kani_log_output("foo::bar", &no_cover);
+        assert!(
+            matches!(no_cover_err, Err(ref err) if err.contains("requires at least one satisfied `kani::cover!`")),
+            "expected unconditional no-cover rejection, got {no_cover_err:?}"
+        );
+
+        let compiler_checks_with_cover = format!(
+            "{compiler_checks_prefix}Check 16: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 0 of 15 failed (12 unreachable)\n ** 1 of 1 cover property satisfied\n\nVERIFICATION:- SUCCESSFUL\n"
+        );
+        assert_eq!(
+            verify_kani_log_output("foo::bar", &compiler_checks_with_cover),
+            Ok(())
+        );
 
         // Harness with satisfied cover checks (plural and singular summary lines) succeeds.
         let two_covers_ok = "\
@@ -4184,7 +5206,7 @@ SUMMARY:
 
 VERIFICATION:- SUCCESSFUL
 ";
-        assert!(verify_kani_log_output("foo::bar", true, two_covers_ok).is_ok());
+        assert!(verify_kani_log_output("foo::bar", two_covers_ok).is_ok());
 
         let one_cover_ok = "\
 Check 1: foo::bar.cover.1
@@ -4196,57 +5218,108 @@ SUMMARY:
 
 VERIFICATION:- SUCCESSFUL
 ";
-        assert!(verify_kani_log_output("foo::bar", true, one_cover_ok).is_ok());
+        assert!(verify_kani_log_output("foo::bar", one_cover_ok).is_ok());
 
-        // Unsatisfiable, unreachable, missing-status, malformed, or mismatched logs fail closed.
-        for bad in [
-            // Missing VERIFICATION:- SUCCESSFUL
-            "SUMMARY:\n ** 0 of 1 failed\n",
-            // Unsatisfiable cover check
-            "Check 1: foo::bar.cover.1\n\t - Status: UNSATISFIABLE\nSUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            // Unreachable cover check
-            "Check 1: foo::bar.cover.1\n\t - Status: UNREACHABLE\nSUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            // Missing status before next Check
-            "Check 1: foo::bar.cover.1\nCheck 2: foo::bar.assertion.1\n\t - Status: SUCCESS\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-            // Missing status before SUMMARY
-            "Check 1: foo::bar.cover.1\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-            // Summary reports fewer satisfied covers than total
-            "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            // Malformed cover summary lines (missing ` of `, bad satisfied, bad total)
-            "SUMMARY:\n ** 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            "SUMMARY:\n ** x of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            "SUMMARY:\n ** 1 of y cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            // Cover summary total disagrees with satisfied cover checks count
-            "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 2 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            // Cover check reported without cover summary line
-            "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 0 of 5 failed\nVERIFICATION:- SUCCESSFUL\n",
-            // Unreachable user assertion in harness (vacuous proof)
-            "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"assertion failed: parsed.is_ok()\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            // Unreachable user assertion with crate prefix
-            "Check 1: my_crate::foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"assertion `left == right` failed\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            // Unreachable harness assertion missing description before next Check
-            "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
-            // Unreachable harness assertion missing description before SUMMARY
-            "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-            // Unreachable harness assertion with unquoted description
-            "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: attempt to add with overflow\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-            // Non-SUCCESS non-UNREACHABLE harness assertion status
-            "Check 1: foo::bar.assertion.1\n\t - Status: FAILURE\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-            // Explicit VERIFICATION:- FAILED
-            "SUMMARY:\n ** 1 of 1 failed\nVERIFICATION:- FAILED\n",
-            // Conflicting VERIFICATION:- FAILED alongside VERIFICATION:- SUCCESSFUL
-            "SUMMARY:\nVERIFICATION:- FAILED\nVERIFICATION:- SUCCESSFUL\n",
-            "SUMMARY:\nVERIFICATION:- SUCCESSFUL\nVERIFICATION:- FAILED\n",
-            // Duplicate VERIFICATION:- SUCCESSFUL lines
-            "SUMMARY:\nVERIFICATION:- SUCCESSFUL\nVERIFICATION:- SUCCESSFUL\n",
-            // Unknown VERIFICATION:- verdict
-            "SUMMARY:\nVERIFICATION:- UNKNOWN\n",
-            // Unexpected verdict before SUMMARY
-            "VERIFICATION:- FAILED\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+        // Unsatisfiable, unreachable, missing-status, malformed, or mismatched logs fail closed
+        // for their specific error condition.
+        for (bad, expected_err) in [
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 0 of 1 failed\n ** 1 of 1 cover property satisfied\n",
+                "VERIFICATION:- SUCCESSFUL",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: UNSATISFIABLE\nSUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "UNSATISFIABLE",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: UNREACHABLE\nSUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "UNREACHABLE",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\nCheck 2: foo::bar.assertion.1\n\t - Status: SUCCESS\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+                "missing status before next check",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+                "missing status before SUMMARY",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "satisfied only 1 of 2",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "malformed kani cover summary",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** x of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "malformed kani cover summary",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of y cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "malformed kani cover summary",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 2 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "disagreed with satisfied cover checks",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 0 of 5 failed\nVERIFICATION:- SUCCESSFUL\n",
+                "without a cover summary line",
+            ),
+            (
+                "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"assertion failed: parsed.is_ok()\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "user assertion `foo::bar.assertion.1` is UNREACHABLE",
+            ),
+            (
+                "Check 1: my_crate::foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"assertion `left == right` failed\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "user assertion `my_crate::foo::bar.assertion.1` is UNREACHABLE",
+            ),
+            (
+                "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "without description before next check",
+            ),
+            (
+                "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+                "without description before SUMMARY",
+            ),
+            (
+                "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: attempt to add with overflow\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+                "unquoted description",
+            ),
+            (
+                "Check 1: foo::bar.assertion.1\n\t - Status: FAILURE\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+                "reported `FAILURE`",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 failed\n ** 1 of 1 cover property satisfied\nVERIFICATION:- FAILED\n",
+                "non-successful verdict",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\nVERIFICATION:- FAILED\nVERIFICATION:- SUCCESSFUL\n",
+                "non-successful verdict",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\nVERIFICATION:- FAILED\n",
+                "non-successful verdict",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\nVERIFICATION:- SUCCESSFUL\n",
+                "VERIFICATION:- SUCCESSFUL",
+            ),
+            (
+                "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\nVERIFICATION:- UNKNOWN\n",
+                "non-successful verdict",
+            ),
+            (
+                "VERIFICATION:- FAILED\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+                "unexpected verdict before `SUMMARY:`",
+            ),
         ] {
+            let result = verify_kani_log_output("foo::bar", bad);
             assert!(
-                verify_kani_log_output("foo::bar", false, bad).is_err(),
-                "expected kani log verification to fail closed for:\n{bad}"
+                matches!(result, Err(ref err) if err.contains(expected_err)),
+                "expected kani log verification error containing `{expected_err}`, got `{result:?}` for:\n{bad}"
             );
         }
     }

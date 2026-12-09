@@ -727,6 +727,10 @@ mod kani_proofs {
             max_entry_bytes,
             max_entries,
         };
+        let mut admitted_file = false;
+        let mut admitted_dir = false;
+        let mut rejected_bounds = false;
+        let mut rejected_octal = false;
         if let Ok(size) = parse_octal_u64(&octal) {
             let res = validate_entry_bounds(mode, size, typeflag, limits, entry_index);
             // Independent post-condition invariants on every admitted entry.
@@ -737,7 +741,12 @@ mod kani_proofs {
                 assert!(typeflag == b'0' || typeflag == 0 || typeflag == b'5');
                 if typeflag == b'5' {
                     assert_eq!(size, 0);
+                    admitted_dir = true;
+                } else {
+                    admitted_file = true;
                 }
+            } else {
+                rejected_bounds = true;
             }
             // Independent rejection guarantees (no bypass of any bound).
             if entry_index >= max_entries || mode > 0o777 || size > max_entry_bytes {
@@ -759,7 +768,13 @@ mod kani_proofs {
             } else {
                 assert_eq!(res, Ok(()));
             }
+        } else {
+            rejected_octal = true;
         }
+        kani::cover!(admitted_file);
+        kani::cover!(admitted_dir);
+        kani::cover!(rejected_bounds);
+        kani::cover!(rejected_octal);
     }
 
     /// Bounded path-to-segment confinement proof over unconstrained symbolic paths of length
@@ -796,7 +811,9 @@ mod kani_proofs {
             i += 1;
         }
         let slice = &buf[..len];
-        if validate_confined_path_bytes(slice).is_ok() {
+        let res = validate_confined_path_bytes(slice);
+        let mut admitted_multi_segment = false;
+        if res.is_ok() {
             assert!(!slice.is_empty());
             assert!(slice.len() <= MAX_USTAR_PATH_LEN);
             assert_ne!(slice[0], b'/');
@@ -844,7 +861,10 @@ mod kani_proofs {
             assert_ne!(last, b' ');
             assert!(!tilde_state.is_short_name());
             assert!(validate_segment(seg, trimmed_len, tilde_state.is_short_name()).is_ok());
+            admitted_multi_segment = seg_start > 0;
         }
+        kani::cover!(admitted_multi_segment);
+        kani::cover!(res.is_err());
     }
 
     /// Complementary segment-level bidirectional proof over unconstrained 10-byte single segments
@@ -933,6 +953,9 @@ mod kani_proofs {
             assert!(!is_reserved);
             assert!(!is_tilde_short);
         }
+        kani::cover!(is_reserved && seg_res.is_err());
+        kani::cover!(is_tilde_short && seg_res.is_err());
+        kani::cover!(path_res.is_ok());
     }
 
     /// Independent length-fence proof spanning empty (`0`) and over-length
@@ -957,6 +980,9 @@ mod kani_proofs {
             validate_confined_path_bytes(&buf[..bad_len]),
             Err(Mnb1HeaderError::InvalidPath)
         );
+        kani::cover!(bad_len == 0);
+        kani::cover!(bad_len == MAX_USTAR_PATH_LEN + 1);
+        kani::cover!(bad_len == 512);
     }
 }
 
