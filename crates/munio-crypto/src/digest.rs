@@ -35,6 +35,83 @@ impl fmt::Display for DigestError {
 
 impl core::error::Error for DigestError {}
 
+/// Checked streaming domain-separated SHA-256 hasher (FIPS 180-4 algorithm; not CMVP-validated).
+///
+/// Feeds the validated NUL-terminated [`DomainTag`] prefix upon initialization and propagates
+/// [`DigestError::InputTooLong`] whenever the cumulative byte count (including the domain tag)
+/// exceeds `(2^64 - 1) / 8` bytes. Overflow latches permanently so callers never observe an
+/// all-zero sentinel digest.
+///
+/// # Debug & Input-Sensitivity Limitations
+///
+/// [`core::fmt::Debug`] is intentionally opaque (`Sha256DomainHasher { .. }`) so formatting never
+/// discloses internal chaining state or buffered input bytes, and completed 64-byte blocks are
+/// cleared from the internal staging buffer immediately after compression. Because `munio-crypto`
+/// forbids `unsafe` code (`#![forbid(unsafe_code)]`), [`Clone`] and [`Self::try_finalize_snapshot`]
+/// duplicate internal chaining state and pending bytes in ordinary memory without compiler-barrier
+/// volatile zeroization on drop; callers hashing high-sensitivity secrets must manage secret
+/// lifetime and scrubbing outside this public digest wrapper.
+#[derive(Clone)]
+pub struct Sha256DomainHasher {
+    inner: Sha256Hasher,
+}
+
+impl core::fmt::Debug for Sha256DomainHasher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Sha256DomainHasher").finish_non_exhaustive()
+    }
+}
+
+impl Sha256DomainHasher {
+    /// Construct a streaming SHA-256 hasher initialized with `domain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DigestError::InputTooLong`] if `domain.as_bytes()` exceeds `(2^64 - 1) / 8`
+    /// bytes.
+    pub fn try_new(domain: DomainTag<'_>) -> Result<Self, DigestError> {
+        Self::try_with_max_bytes(domain, MAX_SHA256_BYTES)
+    }
+
+    fn try_with_max_bytes(domain: DomainTag<'_>, max_bytes: u64) -> Result<Self, DigestError> {
+        let mut inner = Sha256Hasher::with_max_bytes(max_bytes);
+        inner.try_update(domain.as_bytes())?;
+        Ok(Self { inner })
+    }
+
+    /// Feed `bytes` into the running domain-separated SHA-256 state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DigestError::InputTooLong`] if the cumulative byte count (including the domain
+    /// prefix) exceeds `(2^64 - 1) / 8` bytes, or if an earlier update already overflowed.
+    pub fn try_update(&mut self, bytes: &[u8]) -> Result<(), DigestError> {
+        self.inner.try_update(bytes)
+    }
+
+    /// Finalize and return the [`Sha256Digest`], consuming this hasher.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DigestError::InputTooLong`] if any update overflowed the FIPS 180-4 length bound.
+    pub fn try_finalize(self) -> Result<Sha256Digest, DigestError> {
+        self.inner.try_finalize().map(Sha256Digest::from_bytes)
+    }
+
+    /// Compute the [`Sha256Digest`] of all bytes fed so far without consuming or mutating the
+    /// streaming state, allowing subsequent [`Self::try_update`] calls to continue incrementally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DigestError::InputTooLong`] if any update overflowed the FIPS 180-4 length bound.
+    pub fn try_finalize_snapshot(&self) -> Result<Sha256Digest, DigestError> {
+        self.inner
+            .clone()
+            .try_finalize()
+            .map(Sha256Digest::from_bytes)
+    }
+}
+
 fn try_sha256_with_max_bytes(bytes: &[u8], max_bytes: u64) -> Result<Sha256Digest, DigestError> {
     let mut hasher = Sha256Hasher::with_max_bytes(max_bytes);
     hasher.try_update(bytes)?;
@@ -46,10 +123,9 @@ fn try_sha256_domain_with_max_bytes(
     bytes: &[u8],
     max_bytes: u64,
 ) -> Result<Sha256Digest, DigestError> {
-    let mut hasher = Sha256Hasher::with_max_bytes(max_bytes);
-    hasher.try_update(domain.as_bytes())?;
+    let mut hasher = Sha256DomainHasher::try_with_max_bytes(domain, max_bytes)?;
     hasher.try_update(bytes)?;
-    hasher.try_finalize().map(Sha256Digest::from_bytes)
+    hasher.try_finalize()
 }
 
 fn try_sha512_with_max_bytes(bytes: &[u8], max_bytes: u128) -> Result<Sha512Digest, DigestError> {
@@ -983,5 +1059,109 @@ mod tests {
             ),
             Err(DigestError::InputTooLong)
         );
+    }
+
+    #[test]
+    fn streaming_sha256_domain_hasher_matches_single_shot_and_enforces_length_bounds()
+    -> Result<(), DigestError> {
+        let payload: alloc::vec::Vec<u8> = (0..517usize)
+            .map(|i| u8::try_from((i * 41 + 9) & 0xff).unwrap_or(0))
+            .collect();
+        let expected_empty = try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, b"")?;
+        let expected_full = try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, &payload)?;
+
+        for chunk_size in [1usize, 7, 13, 55, 56, 63, 64, 65, 128, 257] {
+            let mut hasher = Sha256DomainHasher::try_new(DOMAIN_CAS_OBJECT_SHA256_TAG)?;
+            assert_eq!(hasher.try_finalize_snapshot()?, expected_empty);
+            hasher.try_update(b"")?;
+            assert_eq!(hasher.try_finalize_snapshot()?, expected_empty);
+
+            let mut fed = 0usize;
+            for chunk in payload.chunks(chunk_size) {
+                hasher.try_update(chunk)?;
+                fed += chunk.len();
+                assert_eq!(
+                    hasher.try_finalize_snapshot()?,
+                    try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, &payload[..fed])?
+                );
+            }
+            assert_eq!(hasher.try_finalize()?, expected_full);
+        }
+
+        // Distinct domain tags isolate identical streamed payloads.
+        let alt_tag = DomainTag::new(b"munio:test:stream-alt:sha256:v1\0");
+        assert!(alt_tag.is_ok());
+        if let Ok(tag) = alt_tag {
+            let mut alt = Sha256DomainHasher::try_new(tag)?;
+            alt.try_update(&payload)?;
+            assert_ne!(alt.try_finalize()?, expected_full);
+        }
+
+        // Controllable length ceiling counts domain prefix bytes and latches overflow permanently.
+        let tag_len = DOMAIN_CAS_OBJECT_SHA256_TAG.as_bytes().len() as u64;
+        assert_eq!(
+            Sha256DomainHasher::try_with_max_bytes(DOMAIN_CAS_OBJECT_SHA256_TAG, tag_len - 1).err(),
+            Some(DigestError::InputTooLong)
+        );
+        let mut exact =
+            Sha256DomainHasher::try_with_max_bytes(DOMAIN_CAS_OBJECT_SHA256_TAG, tag_len + 4)?;
+        exact.try_update(b"ab")?;
+        exact.try_update(b"cd")?;
+        assert_eq!(
+            exact.try_finalize_snapshot()?,
+            try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, b"abcd")?
+        );
+        assert_eq!(exact.try_update(b"e"), Err(DigestError::InputTooLong));
+        assert_eq!(exact.try_update(b""), Err(DigestError::InputTooLong));
+        assert_eq!(
+            exact.try_finalize_snapshot(),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(exact.try_finalize(), Err(DigestError::InputTooLong));
+
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_sha256_hashers_redact_debug_output_and_clear_compressed_blocks()
+    -> Result<(), DigestError> {
+        let mut raw = Sha256Hasher::new();
+        assert_eq!(alloc::format!("{raw:?}"), "Sha256Hasher { .. }");
+        assert_eq!(alloc::format!("{raw:#?}"), "Sha256Hasher { .. }");
+
+        // Pending input bytes (< 64 bytes) must not appear in Debug output.
+        let pending = b"pending-secret-marker-219-243";
+        raw.try_update(pending)?;
+        for formatted in [alloc::format!("{raw:?}"), alloc::format!("{raw:#?}")] {
+            assert_eq!(formatted, "Sha256Hasher { .. }");
+            assert!(!formatted.contains("219"));
+            assert!(!formatted.contains("pending"));
+        }
+
+        // Filling and compressing a full 64-byte block clears the internal staging buffer and
+        // retains no bytes from the already-compressed block.
+        let rest_to_block = [0xA5u8; 64];
+        raw.try_update(&rest_to_block[..64 - pending.len()])?;
+        assert_eq!(alloc::format!("{raw:?}"), "Sha256Hasher { .. }");
+        assert_eq!(alloc::format!("{raw:#?}"), "Sha256Hasher { .. }");
+
+        // Feed a short trailing byte and verify Debug remains opaque for both the pending byte
+        // and the previously compressed block.
+        raw.try_update(&[0x5Au8])?;
+        assert_eq!(alloc::format!("{raw:?}"), "Sha256Hasher { .. }");
+        assert_eq!(alloc::format!("{raw:#?}"), "Sha256Hasher { .. }");
+
+        let mut domain = Sha256DomainHasher::try_new(DOMAIN_CAS_OBJECT_SHA256_TAG)?;
+        assert_eq!(alloc::format!("{domain:?}"), "Sha256DomainHasher { .. }");
+        assert_eq!(alloc::format!("{domain:#?}"), "Sha256DomainHasher { .. }");
+        domain.try_update(b"short-pending-bytes")?;
+        assert_eq!(alloc::format!("{domain:?}"), "Sha256DomainHasher { .. }");
+        assert_eq!(alloc::format!("{domain:#?}"), "Sha256DomainHasher { .. }");
+        domain.try_update(&[0xEFu8; 96])?;
+        assert_eq!(alloc::format!("{domain:?}"), "Sha256DomainHasher { .. }");
+        assert_eq!(alloc::format!("{domain:#?}"), "Sha256DomainHasher { .. }");
+        let _ = domain.try_finalize()?;
+
+        Ok(())
     }
 }

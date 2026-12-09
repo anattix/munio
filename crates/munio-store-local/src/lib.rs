@@ -48,11 +48,12 @@
 //!   `symlink_metadata` against symlinks and reparse points, open with
 //!   `FILE_FLAG_OPEN_REPARSE_POINT`, and validate the opened handle as a non-reparse regular file;
 //!   steady-state receipt journal handles retain verified durability across unchanged files via
-//!   length + 128-bit content-fingerprint checks (avoiding full-file rewrites on unchanged reads
-//!   and appends). However, directory-handle `fsync` (`sync_dir` / `sync_dir_identity`) and Unix
-//!   `(dev, ino)` inode identity checks are no-ops in `#![forbid(unsafe_code)]` Rust stdlib, so
-//!   directory-flush rename power-loss durability is **not** guaranteed on Windows and stronger
-//!   Windows durability requires a reviewed OS-specific implementation and native crash testing.
+//!   length + domain-separated SHA-256 content-fingerprint checks (avoiding full-file rewrites on
+//!   unchanged reads and appends). However, directory-handle `fsync` (`sync_dir` /
+//!   `sync_dir_identity`) and Unix `(dev, ino)` inode identity checks are no-ops in
+//!   `#![forbid(unsafe_code)]` Rust stdlib, so directory-flush rename power-loss durability is
+//!   **not** guaranteed on Windows and stronger Windows durability requires a reviewed
+//!   OS-specific implementation and native crash testing.
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
 //!
@@ -66,10 +67,12 @@
 //!   root the process can open).
 //! - Store directories and their parent directories must **not** be writable by untrusted
 //!   principals. Open handles pin the store root's directory identity immediately after creation
-//!   and re-verify it across locking and initialization, and `rotation.wal` state transitions use
-//!   domain-separated SHA-256 commitments (`munio-crypto`); however, rolling chunk digests on
-//!   cached journal files use a fast non-cryptographic checksum for accidental-change detection
-//!   only and are not a substitute for OS filesystem access controls.
+//!   and re-verify it across locking and initialization; `rotation.wal` state transitions as well
+//!   as cached journal whole-prefix and `4 KiB` rolling-chunk fingerprints use domain-separated
+//!   SHA-256 digests (`munio-crypto`) for defense in depth against same-length rewrites. Even with
+//!   cryptographic fingerprints, rolling chunk verification checks one `4 KiB` chunk per unchanged
+//!   read and is not a substitute for OS filesystem access controls on the store directory and its
+//!   ancestors.
 //!
 //! # CI Platform Verification Scope
 //!
@@ -106,6 +109,7 @@ pub use floor_store::{
 };
 pub use receipt_journal::{
     DEFAULT_MAX_RECEIPTS_PER_TENANT, DEFAULT_MAX_SEALED_INDEX_BYTES, DurableReceiptJournal,
-    MAX_RECEIPT_RECORD_BYTES, ReceiptJournalRotation, SealedIndexRebuildPolicy,
+    MAX_JOURNAL_FILE_BYTES, MAX_RECEIPT_RECORD_BYTES, ReceiptJournalRotation,
+    SealedIndexRebuildPolicy,
 };
 pub use staging::{ExclusiveDirLock, LocalStagingStore, SharedDirLock};

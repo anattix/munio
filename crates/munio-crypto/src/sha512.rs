@@ -164,6 +164,7 @@ impl Sha512Hasher {
             if self.buffer_len == 128 {
                 let block = self.buffer;
                 compress(&mut self.state, &block);
+                self.buffer.fill(0);
                 self.buffer_len = 0;
             }
         }
@@ -322,5 +323,21 @@ mod tests {
         let mut bit_overflow = Sha512Hasher::new();
         bit_overflow.total_bytes = max_bytes + 1;
         assert_eq!(bit_overflow.try_finalize(), Err(DigestError::InputTooLong));
+    }
+
+    #[test]
+    fn sha512_clears_staging_buffer_after_compressing_filled_block() -> Result<(), DigestError> {
+        let mut hasher = Sha512Hasher::new();
+        hasher.try_update(&[0xABu8; 50])?;
+        assert_eq!(hasher.buffer_len, 50);
+        hasher.try_update(&[0xCDu8; 78])?;
+        assert_eq!(hasher.buffer_len, 0);
+        assert_eq!(hasher.buffer, [0u8; 128]);
+
+        hasher.try_update(&[0x5Au8; 7])?;
+        assert_eq!(hasher.buffer_len, 7);
+        assert_eq!(&hasher.buffer[..7], &[0x5Au8; 7]);
+        assert_eq!(&hasher.buffer[7..], &[0u8; 121]);
+        Ok(())
     }
 }

@@ -31,10 +31,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, OnceLock};
 
+use munio_contracts::digest::{
+    DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG, DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256,
+    DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, Sha256Digest,
+};
+use munio_crypto::digest::{DigestError, Sha256DomainHasher, try_sha256_domain};
+
 use crate::LocalStoreError;
 
 /// Maximum permitted byte length when reading or writing a staged file or local journal (`16 MiB`).
 pub const MAX_STAGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum configurable journal or sealed-index byte capacity supported by domain-separated
+/// FIPS 180-4 SHA-256 prefix fingerprinting (`(2^64 - 1) / 8` minus the
+/// [`DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256`] prefix tag length).
+pub const MAX_JOURNAL_FILE_BYTES: u64 =
+    (u64::MAX / 8) - (DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256.len() as u64);
 
 pub(crate) const STORE_KIND_FILE: &str = ".munio-store-kind";
 pub(crate) const STAGING_STORE_KIND: &str = "munio-staging-store-v1";
@@ -2040,42 +2052,14 @@ pub(crate) fn quarantine_unrelated_floor_bytes_in_verified_dir(
     )
 }
 
-/// Non-cryptographic 128-bit streaming checksum used to detect accidental in-place prefix or
-/// chunk modifications independently of chunk/read boundaries. Not intended for cryptographic
-/// authentication.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PrefixHash {
-    pub(crate) h1: u64,
-    pub(crate) h2: u64,
-}
-
-impl Default for PrefixHash {
-    fn default() -> Self {
-        Self {
-            h1: 0xcbf2_9ce4_8422_2325,
-            h2: 0x9e37_79b9_7f4a_7c15,
-        }
-    }
-}
-
-impl PrefixHash {
-    pub(crate) fn update(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            let v = u64::from(b);
-            self.h1 ^= v;
-            self.h1 = self.h1.wrapping_mul(0x0100_0000_01b3);
-            self.h2 = self.h2.rotate_left(7) ^ v.wrapping_mul(0xff51_afd7_ed55_8ccd);
-            self.h2 = self.h2.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        }
-    }
-}
-
+/// Stream the first `len` bytes of `file` through domain-separated SHA-256 without allocating the
+/// full prefix, returning `Ok(None)` if EOF is reached before `len` bytes.
 pub(crate) fn hash_file_prefix(
     file: &File,
     len: u64,
-) -> Result<Option<PrefixHash>, LocalStoreError> {
+) -> Result<Option<Sha256Digest>, LocalStoreError> {
     let mut reader = file.take(len);
-    let mut hash = PrefixHash::default();
+    let mut hasher = Sha256DomainHasher::try_new(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG)?;
     let mut scratch = [0u8; 4096];
     let mut remaining = len;
     while remaining > 0 {
@@ -2083,57 +2067,143 @@ pub(crate) fn hash_file_prefix(
         if n == 0 {
             return Ok(None);
         }
-        hash.update(&scratch[..n]);
+        hasher.try_update(&scratch[..n])?;
         remaining = remaining.saturating_sub(n as u64);
     }
-    Ok(Some(hash))
+    Ok(Some(hasher.try_finalize()?))
 }
 
-/// Streaming whole-prefix checksum plus fixed-size (`4 KiB`) chunk checksums enabling `O(1)`
-/// bounded rolling verification (`<= 4 KiB` per unchanged read) while preserving deterministic
-/// detection of accidental same-length in-place rewrites even within coarse timestamp ticks.
-#[derive(Debug, Clone, Default)]
+/// Streaming whole-prefix domain-separated SHA-256 digest plus fixed-size (`4 KiB`) chunk
+/// domain-separated SHA-256 digests enabling `O(1)` bounded rolling verification (`<= 4 KiB` per
+/// unchanged read) without allocating the full prefix.
+#[derive(Debug, Clone)]
 pub(crate) struct ChunkedPrefixDigest {
     total_len: u64,
-    full_hash: PrefixHash,
-    chunk_hashes: Vec<PrefixHash>,
+    max_full_bytes: u64,
+    full_hasher: Option<Sha256DomainHasher>,
+    completed_chunks: Vec<Sha256Digest>,
+    open_chunk: Option<Sha256DomainHasher>,
     #[cfg(any(unix, test))]
     verify_cursor: usize,
 }
 
+impl Default for ChunkedPrefixDigest {
+    fn default() -> Self {
+        Self {
+            total_len: 0,
+            max_full_bytes: MAX_JOURNAL_FILE_BYTES,
+            full_hasher: None,
+            completed_chunks: Vec::new(),
+            open_chunk: None,
+            #[cfg(any(unix, test))]
+            verify_cursor: 0,
+        }
+    }
+}
+
 impl ChunkedPrefixDigest {
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
-        let mut digest = Self::default();
-        digest.update(bytes);
-        digest
+    #[cfg(test)]
+    pub(crate) fn with_max_full_bytes_for_test(max_full_bytes: u64) -> Self {
+        Self {
+            max_full_bytes: max_full_bytes.min(MAX_JOURNAL_FILE_BYTES),
+            ..Self::default()
+        }
     }
 
-    pub(crate) fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn try_from_bytes(bytes: &[u8]) -> Result<Self, LocalStoreError> {
+        let mut digest = Self::default();
+        digest.try_update(bytes)?;
+        Ok(digest)
+    }
+
+    pub(crate) fn try_update(&mut self, bytes: &[u8]) -> Result<(), LocalStoreError> {
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
-        self.full_hash.update(bytes);
+        let next_total = self
+            .total_len
+            .checked_add(bytes.len() as u64)
+            .ok_or(LocalStoreError::Digest(DigestError::InputTooLong))?;
+        if next_total > self.max_full_bytes {
+            return Err(LocalStoreError::Digest(DigestError::InputTooLong));
+        }
+
+        // Compute all state transitions on O(1) cloned hashers and a staged completed-chunk
+        // delta before mutating `self`, keeping `ChunkedPrefixDigest` atomic on error.
+        let mut next_full = match &self.full_hasher {
+            Some(hasher) => hasher.clone(),
+            None => Sha256DomainHasher::try_new(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG)?,
+        };
+        next_full.try_update(bytes)?;
+
+        let mut next_open = self.open_chunk.clone();
+        let mut new_completed = Vec::new();
+
         let mut rest = bytes;
         let offset_in_chunk = (self.total_len % VERIFICATION_CHUNK_BYTES) as usize;
         if offset_in_chunk != 0 {
             let space = (VERIFICATION_CHUNK_BYTES as usize) - offset_in_chunk;
             let take = rest.len().min(space);
-            if let Some(last) = self.chunk_hashes.last_mut() {
-                last.update(&rest[..take]);
+            if let Some(open) = &mut next_open {
+                open.try_update(&rest[..take])?;
             }
-            self.total_len = self.total_len.saturating_add(take as u64);
+            if offset_in_chunk + take == VERIFICATION_CHUNK_BYTES as usize
+                && let Some(open) = next_open.take()
+            {
+                new_completed.push(open.try_finalize()?);
+            }
             rest = &rest[take..];
         }
         for chunk in rest.chunks(VERIFICATION_CHUNK_BYTES as usize) {
-            let mut hash = PrefixHash::default();
-            hash.update(chunk);
-            self.chunk_hashes.push(hash);
-            self.total_len = self.total_len.saturating_add(chunk.len() as u64);
+            if chunk.len() == VERIFICATION_CHUNK_BYTES as usize {
+                new_completed.push(try_sha256_domain(
+                    DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG,
+                    chunk,
+                )?);
+            } else {
+                let mut open =
+                    Sha256DomainHasher::try_new(DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG)?;
+                open.try_update(chunk)?;
+                next_open = Some(open);
+            }
+        }
+
+        self.full_hasher = Some(next_full);
+        self.completed_chunks.extend(new_completed);
+        self.open_chunk = next_open;
+        self.total_len = next_total;
+        Ok(())
+    }
+
+    pub(crate) fn try_full_hash(&self) -> Result<Sha256Digest, LocalStoreError> {
+        match &self.full_hasher {
+            Some(hasher) => Ok(hasher.try_finalize_snapshot()?),
+            None => Ok(try_sha256_domain(
+                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+                b"",
+            )?),
         }
     }
 
-    pub(crate) fn full_hash(&self) -> PrefixHash {
-        self.full_hash
+    #[cfg(any(unix, test))]
+    fn chunk_count(&self) -> usize {
+        self.completed_chunks.len() + usize::from(self.open_chunk.is_some())
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) fn try_chunk_digest(
+        &self,
+        idx: usize,
+    ) -> Result<Option<Sha256Digest>, LocalStoreError> {
+        if let Some(&digest) = self.completed_chunks.get(idx) {
+            return Ok(Some(digest));
+        }
+        if idx == self.completed_chunks.len()
+            && let Some(open) = &self.open_chunk
+        {
+            return Ok(Some(open.try_finalize_snapshot()?));
+        }
+        Ok(None)
     }
 
     /// Verify the next `<= 4 KiB` chunk in round-robin order and return `(matched, bytes_read)`.
@@ -2146,11 +2216,12 @@ impl ChunkedPrefixDigest {
         &mut self,
         file: &mut File,
     ) -> Result<(bool, u64), LocalStoreError> {
-        if self.chunk_hashes.is_empty() {
+        let count = self.chunk_count();
+        if count == 0 {
             return Ok((true, 0));
         }
-        let idx = self.verify_cursor;
-        self.verify_cursor = (idx + 1) % self.chunk_hashes.len();
+        let idx = self.verify_cursor % count;
+        self.verify_cursor = (idx + 1) % count;
         let start = (idx as u64) * VERIFICATION_CHUNK_BYTES;
         let expected_len = (self.total_len - start).min(VERIFICATION_CHUNK_BYTES);
         let _ = file.seek(SeekFrom::Start(start))?;
@@ -2164,9 +2235,12 @@ impl ChunkedPrefixDigest {
             }
             read_total += n;
         }
-        let mut actual = PrefixHash::default();
-        actual.update(&buf[..read_total]);
-        Ok((actual == self.chunk_hashes[idx], read_total as u64))
+        let actual = try_sha256_domain(
+            DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG,
+            &buf[..read_total],
+        )?;
+        let expected = self.try_chunk_digest(idx)?;
+        Ok((expected == Some(actual), read_total as u64))
     }
 }
 
@@ -2685,24 +2759,42 @@ mod tests {
         for i in 0..9000usize {
             payload.push(((i * 31 + 7) & 0xff) as u8);
         }
-        let whole = ChunkedPrefixDigest::from_bytes(&payload);
+        let whole = ChunkedPrefixDigest::try_from_bytes(&payload)?;
         let mut split = ChunkedPrefixDigest::default();
-        split.update(&payload[..1000]);
-        split.update(&payload[1000..4096]);
-        split.update(&payload[4096..4097]);
-        split.update(&payload[4097..8192]);
-        split.update(&payload[8192..]);
-        assert_eq!(whole.full_hash(), split.full_hash());
+        split.try_update(&payload[..1000])?;
+        split.try_update(&payload[1000..4096])?;
+        split.try_update(&payload[4096..4097])?;
+        split.try_update(&payload[4097..8192])?;
+        split.try_update(&payload[8192..])?;
+        assert_eq!(whole.try_full_hash()?, split.try_full_hash()?);
+        assert_eq!(
+            whole.try_full_hash()?,
+            try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &payload)?
+        );
         assert_eq!(whole.total_len, payload.len() as u64);
-        assert_eq!(whole.chunk_hashes, split.chunk_hashes);
+        assert_eq!(whole.chunk_count(), 3);
+        assert_eq!(split.chunk_count(), 3);
+        for idx in 0..3 {
+            assert_eq!(whole.try_chunk_digest(idx)?, split.try_chunk_digest(idx)?);
+        }
         let mut cross = ChunkedPrefixDigest::default();
-        cross.update(&payload[..1000]);
-        cross.update(&payload[1000..6000]);
-        cross.update(&payload[6000..]);
-        assert_eq!(whole.full_hash(), cross.full_hash());
+        cross.try_update(&payload[..1000])?;
+        cross.try_update(&payload[1000..6000])?;
+        cross.try_update(&payload[6000..])?;
+        assert_eq!(whole.try_full_hash()?, cross.try_full_hash()?);
         assert_eq!(whole.total_len, cross.total_len);
-        assert_eq!(whole.chunk_hashes, cross.chunk_hashes);
-        assert_eq!(whole.chunk_hashes.len(), 3);
+        assert_eq!(cross.chunk_count(), 3);
+        for idx in 0..3 {
+            assert_eq!(whole.try_chunk_digest(idx)?, cross.try_chunk_digest(idx)?);
+        }
+        assert_eq!(whole.try_chunk_digest(3)?, None);
+        // Whole-prefix and single-chunk digests use distinct registered domains even on identical
+        // payloads (<= 4096 bytes).
+        let short_digest = ChunkedPrefixDigest::try_from_bytes(&payload[..512])?;
+        assert_ne!(
+            Some(short_digest.try_full_hash()?),
+            short_digest.try_chunk_digest(0)?
+        );
 
         let base = std::env::var_os("MUNIO_TEST_TMPDIR")
             .filter(|v| !v.is_empty())
@@ -2721,12 +2813,16 @@ mod tests {
         let mut empty_file = File::open(&path)?;
         assert_eq!(empty_digest.verify_next_chunk(&mut empty_file)?, (true, 0));
 
-        // Rolling chunk checks cover chunks 0, 1, 2 in bounded <= 4096-byte reads.
+        // Rolling chunk checks cover chunks 0, 1, 2 in bounded <= 4096-byte reads and keep the
+        // cursor strictly wrapped within `0..chunk_count`.
         let mut digest = whole;
         let mut reader = File::open(&path)?;
         assert_eq!(digest.verify_next_chunk(&mut reader)?, (true, 4096));
+        assert_eq!(digest.verify_cursor, 1);
         assert_eq!(digest.verify_next_chunk(&mut reader)?, (true, 4096));
+        assert_eq!(digest.verify_cursor, 2);
         assert_eq!(digest.verify_next_chunk(&mut reader)?, (true, 9000 - 8192));
+        assert_eq!(digest.verify_cursor, 0);
 
         // Mutate 1 byte inside chunk 1 (offset 5000): chunk 0 passes, chunk 1 fails immediately.
         let mut corrupted = payload.clone();
@@ -2789,33 +2885,34 @@ mod tests {
     #[test]
     fn prefix_hash_and_file_prefix_detect_bit_flips_and_short_reads() -> Result<(), LocalStoreError>
     {
-        // Exercise both `h1` and `h2` under 0x00/0xFF inputs so bitwise operator mutations cannot
-        // collapse either accumulator.
-        let mut a = PrefixHash::default();
-        a.update(&[0xff, 0x01, 0xaa]);
-        let mut b = PrefixHash::default();
-        b.update(&[0xff, 0x02, 0xaa]);
-        assert_ne!(a.h1, b.h1);
-        assert_ne!(a.h2, b.h2);
+        // Domain-separated SHA-256 prefix fingerprints detect single-bit changes and match
+        // single-shot `try_sha256_domain`.
+        let a = try_sha256_domain(
+            DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            &[0xff, 0x01, 0xaa],
+        )?;
+        let b = try_sha256_domain(
+            DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            &[0xff, 0x02, 0xaa],
+        )?;
+        assert_ne!(a, b);
 
-        let mut c = PrefixHash::default();
-        c.update(&[0x00, 0x00, 0x55]);
-        let mut d = PrefixHash::default();
-        d.update(&[0x00, 0x01, 0x55]);
-        assert_ne!(c.h1, d.h1);
-        assert_ne!(c.h2, d.h2);
-
-        let mut exact = PrefixHash::default();
-        exact.update(&[0x12]);
-        let mut expected_h1 = PrefixHash::default().h1;
-        let mut expected_h2 = PrefixHash::default().h2;
-        let v = u64::from(0x12u8);
-        expected_h1 ^= v;
-        expected_h1 = expected_h1.wrapping_mul(0x0100_0000_01b3);
-        expected_h2 = expected_h2.rotate_left(7) ^ v.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        expected_h2 = expected_h2.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        assert_eq!(exact.h1, expected_h1);
-        assert_eq!(exact.h2, expected_h2);
+        let c = try_sha256_domain(
+            DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            &[0x00, 0x00, 0x55],
+        )?;
+        let d = try_sha256_domain(
+            DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            &[0x00, 0x01, 0x55],
+        )?;
+        assert_ne!(c, d);
+        assert_ne!(
+            a,
+            try_sha256_domain(
+                DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG,
+                &[0xff, 0x01, 0xaa]
+            )?
+        );
 
         assert!(is_reserved_internal_name("floors.unrelated.quarantine.1.0"));
         assert!(!is_reserved_internal_name("regular.data"));
@@ -2836,12 +2933,15 @@ mod tests {
         let zero_file = File::open(&path)?;
         assert_eq!(
             hash_file_prefix(&zero_file, 0)?,
-            Some(PrefixHash::default())
+            Some(try_sha256_domain(
+                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+                b"",
+            )?)
         );
 
         let exact_file = File::open(&path)?;
-        let mut expected_full = PrefixHash::default();
-        expected_full.update(&payload);
+        let expected_full =
+            try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &payload)?;
         assert_eq!(
             hash_file_prefix(&exact_file, payload.len() as u64)?,
             Some(expected_full)
@@ -2852,6 +2952,56 @@ mod tests {
             hash_file_prefix(&short_file, (payload.len() as u64) + 1)?,
             None
         );
+
+        // Multi-chunk streaming prefix verification (`> 4096` bytes) matches single-shot SHA-256.
+        let large_payload: Vec<u8> = (0..10_000usize)
+            .map(|i| u8::try_from((i * 29 + 7) & 0xff).unwrap_or(0))
+            .collect();
+        let large_path = dir.join("large.bin");
+        fs::write(&large_path, &large_payload)?;
+        let large_file = File::open(&large_path)?;
+        assert_eq!(
+            hash_file_prefix(&large_file, large_payload.len() as u64)?,
+            Some(try_sha256_domain(
+                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+                &large_payload,
+            )?)
+        );
+
+        // Empty default digest, empty update no-op, exact 4096-byte boundary completion, and
+        // checked length overflow propagation.
+        let mut exact_boundary = ChunkedPrefixDigest::default();
+        assert_eq!(
+            exact_boundary.try_full_hash()?,
+            try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, b"")?
+        );
+        exact_boundary.try_update(b"")?;
+        assert_eq!(exact_boundary.total_len, 0);
+        assert_eq!(exact_boundary.chunk_count(), 0);
+        exact_boundary.try_update(&large_payload[..1_000])?;
+        assert!(exact_boundary.open_chunk.is_some());
+        exact_boundary.try_update(&large_payload[1_000..4_096])?;
+        assert!(exact_boundary.open_chunk.is_none());
+        assert_eq!(exact_boundary.completed_chunks.len(), 1);
+        exact_boundary.try_update(&large_payload[4_096..8_192])?;
+        assert!(exact_boundary.open_chunk.is_none());
+        assert_eq!(exact_boundary.completed_chunks.len(), 2);
+        exact_boundary.try_update(&large_payload[8_192..])?;
+        assert!(exact_boundary.open_chunk.is_some());
+        assert_eq!(exact_boundary.chunk_count(), 3);
+        assert_eq!(
+            exact_boundary.try_full_hash()?,
+            try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &large_payload)?
+        );
+
+        let mut overflowing = ChunkedPrefixDigest {
+            total_len: u64::MAX,
+            ..ChunkedPrefixDigest::default()
+        };
+        assert!(matches!(
+            overflowing.try_update(b"x"),
+            Err(LocalStoreError::Digest(DigestError::InputTooLong))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -3422,6 +3572,71 @@ mod tests {
             let _ = is_munio_orphan_temp_name(&text);
             let _ = parse_generation_suffix(&text);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_prefix_digest_preserves_prior_state_on_rejected_update()
+    -> Result<(), LocalStoreError> {
+        let mut digest = ChunkedPrefixDigest::with_max_full_bytes_for_test(5_000);
+        let initial = vec![0x33u8; 4_200];
+        digest.try_update(&initial)?;
+
+        let expected_before = ChunkedPrefixDigest::try_from_bytes(&initial)?;
+        assert_eq!(digest.total_len, 4_200);
+        assert_eq!(digest.chunk_count(), 2);
+        assert_eq!(digest.try_full_hash()?, expected_before.try_full_hash()?);
+        assert_eq!(
+            digest.try_chunk_digest(0)?,
+            expected_before.try_chunk_digest(0)?
+        );
+        assert_eq!(
+            digest.try_chunk_digest(1)?,
+            expected_before.try_chunk_digest(1)?
+        );
+
+        // An update exceeding the configured ceiling must fail closed without mutating
+        // `total_len`, `full_hasher`, `completed_chunks`, or `open_chunk`.
+        let oversized = vec![0x77u8; 801];
+        assert!(matches!(
+            digest.try_update(&oversized),
+            Err(LocalStoreError::Digest(DigestError::InputTooLong))
+        ));
+        assert_eq!(digest.total_len, 4_200);
+        assert_eq!(digest.chunk_count(), 2);
+        assert_eq!(digest.try_full_hash()?, expected_before.try_full_hash()?);
+        assert_eq!(
+            digest.try_chunk_digest(0)?,
+            expected_before.try_chunk_digest(0)?
+        );
+        assert_eq!(
+            digest.try_chunk_digest(1)?,
+            expected_before.try_chunk_digest(1)?
+        );
+
+        // Subsequent in-bounds updates continue cleanly from the exact prior state.
+        let tail = vec![0x99u8; 800];
+        digest.try_update(&tail)?;
+        let mut combined = initial;
+        combined.extend_from_slice(&tail);
+        let expected_after = ChunkedPrefixDigest::try_from_bytes(&combined)?;
+        assert_eq!(digest.total_len, 5_000);
+        assert_eq!(digest.chunk_count(), 2);
+        assert_eq!(digest.try_full_hash()?, expected_after.try_full_hash()?);
+        assert_eq!(
+            digest.try_chunk_digest(0)?,
+            expected_after.try_chunk_digest(0)?
+        );
+        assert_eq!(
+            digest.try_chunk_digest(1)?,
+            expected_after.try_chunk_digest(1)?
+        );
+        // Pin exact FIPS 180-4 SHA-256 max-message headroom minus the prefix domain tag length.
+        assert_eq!(
+            MAX_JOURNAL_FILE_BYTES
+                .checked_add(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256.len() as u64),
+            Some(u64::MAX / 8)
+        );
         Ok(())
     }
 }

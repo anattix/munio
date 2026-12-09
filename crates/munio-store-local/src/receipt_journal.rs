@@ -47,19 +47,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use munio_contracts::digest::{
-    DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG, DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
-    DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG, Sha256Digest, Sha512Digest,
+    DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG,
+    DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG, DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
+    Sha256Digest, Sha512Digest,
 };
 use munio_contracts::ids::TenantId;
 use munio_contracts::ports::{DurableReceiptStore, ReceiptId, ReceiptRecord};
-use munio_crypto::digest::sha256_domain;
+use munio_crypto::digest::try_sha256_domain;
 
 use crate::LocalStoreError;
 #[cfg(unix)]
 use crate::staging::FileStamp;
+pub use crate::staging::MAX_JOURNAL_FILE_BYTES;
 use crate::staging::{
-    ChunkedPrefixDigest, DirIdentity, DirWitnessKey, MAX_STAGED_FILE_BYTES, PrefixHash,
-    RECEIPT_STORE_KIND, append_line_and_sync_in_verified_dir, atomic_write_raw_in_verified_dir,
+    ChunkedPrefixDigest, DirIdentity, DirWitnessKey, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND,
+    append_line_and_sync_in_verified_dir, atomic_write_raw_in_verified_dir,
     has_generation_archives, hash_file_prefix, list_contiguous_generation_files,
     lock_existing_store_exclusive, lock_existing_store_shared, next_generation_file_name,
     open_and_initialize_store_root, open_regular_file_read, parse_canonical_u64,
@@ -126,7 +128,7 @@ struct DurabilityWitness {
     #[cfg(unix)]
     file_id: (u64, u64),
     len: u64,
-    content_hash: PrefixHash,
+    content_hash: Sha256Digest,
 }
 
 #[derive(Debug, Default)]
@@ -209,7 +211,7 @@ impl Drop for SharedDirWitnessHandle {
     }
 }
 
-fn witness_from_meta(meta: &Metadata, content_hash: PrefixHash) -> DurabilityWitness {
+fn witness_from_meta(meta: &Metadata, content_hash: Sha256Digest) -> DurabilityWitness {
     #[cfg(unix)]
     let file_id = {
         use std::os::unix::fs::MetadataExt;
@@ -237,7 +239,7 @@ fn record_shared_witness(
     root: &Path,
     kind: JournalFileKind,
     meta: &Metadata,
-    content_hash: PrefixHash,
+    content_hash: Sha256Digest,
 ) -> Result<(), LocalStoreError> {
     if let Some(entry) = lookup_live_dir_witnesses(root_id, root)? {
         let witness = witness_from_meta(meta, content_hash);
@@ -262,7 +264,7 @@ fn matches_shared_witness(
     root: &Path,
     kind: JournalFileKind,
     meta: &Metadata,
-    content_hash: PrefixHash,
+    content_hash: Sha256Digest,
 ) -> Result<bool, LocalStoreError> {
     let Some(entry) = lookup_live_dir_witnesses(root_id, root)? else {
         return Ok(false);
@@ -562,7 +564,8 @@ fn validate_rotation_wal_locked(
 
     if let Some(ref bytes) = gen_bytes
         && ((bytes.len() as u64) != wal.active_len
-            || sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG, bytes) != wal.active_digest)
+            || try_sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG, bytes)?
+                != wal.active_digest)
     {
         return Err(LocalStoreError::CorruptedRecord(
             "archived generation does not match rotation WAL",
@@ -571,7 +574,8 @@ fn validate_rotation_wal_locked(
     if let Some(ref bytes) = active_bytes
         && !bytes.is_empty()
         && ((bytes.len() as u64) != wal.active_len
-            || sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG, bytes) != wal.active_digest)
+            || try_sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG, bytes)?
+                != wal.active_digest)
     {
         return Err(LocalStoreError::CorruptedRecord(
             "active receipt journal does not match rotation WAL",
@@ -598,10 +602,10 @@ fn validate_rotation_wal_locked(
     let cur_sealed_bytes = cur_sealed.as_deref().unwrap_or(&[]);
     let cur_sealed_len = cur_sealed_bytes.len() as u64;
     let matches_prev = cur_sealed_len == wal.sealed_prev_len
-        && sha256_domain(DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG, cur_sealed_bytes)
+        && try_sha256_domain(DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG, cur_sealed_bytes)?
             == wal.sealed_prev_digest;
     let matches_next = cur_sealed_len == wal.sealed_next_len
-        && sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG, cur_sealed_bytes)
+        && try_sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG, cur_sealed_bytes)?
             == wal.sealed_next_digest;
 
     let empty_entries: &[ReceiptRecord] = &[];
@@ -644,7 +648,7 @@ fn validate_rotation_wal_locked(
         let encoded = encode_receipt_list(&combined);
         let bytes = encoded.into_bytes();
         if (bytes.len() as u64) != wal.sealed_next_len
-            || sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG, &bytes)
+            || try_sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG, &bytes)?
                 != wal.sealed_next_digest
         {
             return Err(LocalStoreError::CorruptedRecord(
@@ -757,14 +761,17 @@ fn apply_rotation_wal_locked(
         root,
         JournalFileKind::SealedIndex,
         &sealed_meta,
-        ChunkedPrefixDigest::from_bytes(&sealed_next_bytes).full_hash(),
+        try_sha256_domain(
+            DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            &sealed_next_bytes,
+        )?,
     )?;
     record_shared_witness(
         root_id,
         root,
         JournalFileKind::ActiveJournal,
         &active_meta,
-        ChunkedPrefixDigest::default().full_hash(),
+        try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, b"")?,
     )?;
 
     Ok(AppliedRotation {
@@ -954,18 +961,17 @@ fn decode_receipt(line: &str) -> Result<ReceiptRecord, LocalStoreError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ContentFingerprint {
     len: u64,
-    hash: PrefixHash,
+    hash: Sha256Digest,
 }
 
 #[cfg(any(not(unix), test))]
 impl ContentFingerprint {
-    fn of_bytes(bytes: &[u8]) -> Self {
-        let mut hash = PrefixHash::default();
-        hash.update(bytes);
-        Self {
+    fn try_of_bytes(bytes: &[u8]) -> Result<Self, LocalStoreError> {
+        let hash = try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, bytes)?;
+        Ok(Self {
             len: bytes.len() as u64,
             hash,
-        }
+        })
     }
 }
 
@@ -1154,13 +1160,14 @@ impl JournalState {
     }
 
     #[cfg(any(not(unix), test))]
-    fn set_sealed_durable_fingerprint(&mut self, bytes: &[u8]) {
-        self.sealed_durable_fingerprint = Some(ContentFingerprint::of_bytes(bytes));
+    fn set_sealed_durable_fingerprint(&mut self, bytes: &[u8]) -> Result<(), LocalStoreError> {
+        self.sealed_durable_fingerprint = Some(ContentFingerprint::try_of_bytes(bytes)?);
+        Ok(())
     }
 
     #[cfg(any(not(unix), test))]
-    fn matches_durable_sealed_content(&self, bytes: &[u8]) -> bool {
-        self.sealed_durable_fingerprint == Some(ContentFingerprint::of_bytes(bytes))
+    fn matches_durable_sealed_content(&self, bytes: &[u8]) -> Result<bool, LocalStoreError> {
+        Ok(self.sealed_durable_fingerprint == Some(ContentFingerprint::try_of_bytes(bytes)?))
     }
 
     fn is_sealed_durable_at(&self, path: &Path) -> Result<bool, LocalStoreError> {
@@ -1204,20 +1211,21 @@ impl JournalState {
     }
 
     #[cfg(any(not(unix), test))]
-    fn set_active_durable_fingerprint(&mut self, len: u64) {
+    fn set_active_durable_fingerprint(&mut self, len: u64) -> Result<(), LocalStoreError> {
         self.active_durable_fingerprint = Some(ContentFingerprint {
             len,
-            hash: self.active_digest.full_hash(),
+            hash: self.active_digest.try_full_hash()?,
         });
+        Ok(())
     }
 
     #[cfg(any(not(unix), test))]
-    fn matches_durable_active_content(&self, len: u64, hash: PrefixHash) -> bool {
+    fn matches_durable_active_content(&self, len: u64, hash: Sha256Digest) -> bool {
         self.active_durable_fingerprint == Some(ContentFingerprint { len, hash })
     }
 
     #[cfg(any(not(unix), test))]
-    fn try_retain_durable_active_noop(&mut self, len: u64, hash: PrefixHash) -> bool {
+    fn try_retain_durable_active_noop(&mut self, len: u64, hash: Sha256Digest) -> bool {
         let matched = self.matches_durable_active_content(len, hash);
         #[cfg(test)]
         if matched {
@@ -1369,10 +1377,10 @@ impl JournalState {
             self.last_sync_bytes_read = self.last_sync_bytes_read.saturating_add(buf.len() as u64);
         }
         #[cfg(not(unix))]
-        if self.matches_durable_sealed_content(&buf) {
+        if self.matches_durable_sealed_content(&buf)? {
             return Ok(false);
         }
-        let digest = ChunkedPrefixDigest::from_bytes(&buf);
+        let digest = ChunkedPrefixDigest::try_from_bytes(&buf)?;
         let text = String::from_utf8(buf)
             .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
         let empty_entries: &[ReceiptRecord] = &[];
@@ -1450,11 +1458,11 @@ impl JournalState {
             root,
             JournalFileKind::SealedIndex,
             &fmeta,
-            self.sealed_digest.full_hash(),
+            self.sealed_digest.try_full_hash()?,
         )? {
             self.mark_sealed_durable(&fmeta);
             #[cfg(any(not(unix), test))]
-            self.set_sealed_durable_fingerprint(text.as_bytes());
+            self.set_sealed_durable_fingerprint(text.as_bytes())?;
         } else {
             self.invalidate_sealed_durability();
         }
@@ -1571,8 +1579,9 @@ impl JournalState {
         }
 
         // Fast path 2: same inode and strictly larger length with non-empty prior prefix.
-        // Verify full 128-bit prefix hash over `0..active_synced_offset` before trusting the
-        // incremental tail; any in-place rewrite or inode reuse falls back to a full reload.
+        // Verify full domain-separated SHA-256 prefix hash over `0..active_synced_offset` before
+        // trusting the incremental tail; any in-place rewrite or inode reuse falls back to a full
+        // reload.
         #[cfg(unix)]
         let try_incremental = self.active_synced_offset > 0
             && file_len > self.active_synced_offset
@@ -1584,7 +1593,7 @@ impl JournalState {
 
         if try_incremental {
             if hash_file_prefix(&file, self.active_synced_offset)?
-                == Some(self.active_digest.full_hash())
+                == Some(self.active_digest.try_full_hash()?)
             {
                 #[cfg(test)]
                 {
@@ -1612,18 +1621,18 @@ impl JournalState {
                     LocalStoreError::CorruptedRecord("stored file is not valid utf-8")
                 })?;
                 self.ingest_active_lines(&text)?;
-                self.active_digest.update(text.as_bytes());
+                self.active_digest.try_update(text.as_bytes())?;
                 self.active_synced_offset = file_len;
                 if matches_shared_witness(
                     root_id,
                     root,
                     JournalFileKind::ActiveJournal,
                     &fmeta,
-                    self.active_digest.full_hash(),
+                    self.active_digest.try_full_hash()?,
                 )? {
                     self.mark_active_durable(&fmeta);
                     #[cfg(any(not(unix), test))]
-                    self.set_active_durable_fingerprint(file_len);
+                    self.set_active_durable_fingerprint(file_len)?;
                 } else {
                     self.invalidate_active_durability();
                 }
@@ -1659,9 +1668,9 @@ impl JournalState {
                 "active receipt journal exceeds configured capacity bound",
             ));
         }
-        let digest = ChunkedPrefixDigest::from_bytes(&buf);
+        let digest = ChunkedPrefixDigest::try_from_bytes(&buf)?;
         #[cfg(not(unix))]
-        if self.try_retain_durable_active_noop(buf.len() as u64, digest.full_hash()) {
+        if self.try_retain_durable_active_noop(buf.len() as u64, digest.try_full_hash()?) {
             return Ok(());
         }
         // Full fail-closed reload (first open, file replacement/new inode, metadata rewrite at
@@ -1705,11 +1714,11 @@ impl JournalState {
             root,
             JournalFileKind::ActiveJournal,
             &fmeta,
-            self.active_digest.full_hash(),
+            self.active_digest.try_full_hash()?,
         )? {
             self.mark_active_durable(&fmeta);
             #[cfg(any(not(unix), test))]
-            self.set_active_durable_fingerprint(file_len);
+            self.set_active_durable_fingerprint(file_len)?;
         } else {
             self.invalidate_active_durability();
         }
@@ -1735,8 +1744,8 @@ impl JournalState {
 ///
 /// # Cache Invalidation and Integrity Contract
 ///
-/// Maintains a `(dev, ino, mtime, ctime)` + byte-offset + streaming `4 KiB` chunked 128-bit
-/// checksum cache on Unix:
+/// Maintains a `(dev, ino, mtime, ctime)` + byte-offset + streaming `4 KiB` chunked
+/// domain-separated SHA-256 fingerprint cache on Unix:
 /// - **Unchanged reads (`contains`, `list_receipts`)** with verified durability acquire a
 ///   non-blocking [`crate::SharedDirLock`] (allowing concurrent readers without contention) and
 ///   verify one rolling `<= 4 KiB` chunk per call on both `receipts.sealed.index` and
@@ -1744,8 +1753,8 @@ impl JournalState {
 ///   their bytes on every read; larger files scrub all chunks within `ceil(len / 4096)` reads,
 ///   preserving accidental same-length in-place rewrite detection even within coarse timestamp
 ///   ticks.
-/// - **External appends** on the same inode verify the full prior 128-bit prefix hash before
-///   parsing only newly appended bytes.
+/// - **External appends** on the same inode verify the full prior domain-separated SHA-256 prefix
+///   digest before parsing only newly appended bytes.
 /// - **In-process shared durability witnesses:** verified handles publish content-bound durability
 ///   witnesses keyed by directory identity into a bounded process-local registry (invalidated
 ///   immediately prior to every write, rotation, or repair), so peer handles in the same process
@@ -1760,11 +1769,12 @@ impl JournalState {
 ///   [`DurableReceiptJournal::rebuild_sealed_index_from_archives`] (or
 ///   [`DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index`] when a
 ///   corrupt `rotation.wal` is also present).
-/// - **Non-cryptographic cache aid vs cryptographic WAL**: the rolling 128-bit prefix/chunk
-///   digests detect accidental in-place changes and cache staleness, whereas `rotation.wal`
-///   commits active and sealed payloads with domain-separated SHA-256 digests. Adversaries with
-///   direct write permissions on the store root or its parent directory are outside the local
-///   filesystem trust boundary.
+/// - **Cryptographic cache fingerprints and filesystem trust boundary**: both the rolling prefix
+///   and `4 KiB` chunk fingerprints and `rotation.wal` commitments use domain-separated SHA-256
+///   digests with dedicated registered domain tags, preventing stale cached state from being
+///   reused across distinct rewritten bytes when checked. Adversaries with direct write
+///   permissions on the store root or its parent directory remain outside the local filesystem
+///   trust boundary; OS filesystem access controls are still required.
 /// - **Durability re-establishment** (when an external writer or process restart left unverified
 ///   bytes on disk) drops the shared lock and upgrades to [`crate::ExclusiveDirLock`] before
 ///   performing any fresh-inode rewrite, so read locks never mutate files.
@@ -1790,6 +1800,23 @@ pub struct DurableReceiptJournal {
     _shared_witnesses: SharedDirWitnessHandle,
 }
 
+fn validate_journal_byte_bounds(
+    max_active_bytes: u64,
+    max_sealed_bytes: u64,
+) -> Result<(), LocalStoreError> {
+    if max_active_bytes == 0 || max_sealed_bytes == 0 {
+        return Err(LocalStoreError::InvalidInput(
+            "journal byte bounds must be non-zero",
+        ));
+    }
+    if max_active_bytes > MAX_JOURNAL_FILE_BYTES || max_sealed_bytes > MAX_JOURNAL_FILE_BYTES {
+        return Err(LocalStoreError::InvalidInput(
+            "journal byte bounds exceed MAX_JOURNAL_FILE_BYTES",
+        ));
+    }
+    Ok(())
+}
+
 fn derive_max_receipt_tenants(
     max_active_bytes: u64,
     max_sealed_bytes: u64,
@@ -1800,6 +1827,7 @@ fn derive_max_receipt_tenants(
             "journal capacity bounds must be non-zero",
         ));
     }
+    validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
     let worst_per_tenant = u64::try_from(max_receipts_per_tenant)
         .ok()
         .and_then(|r| r.checked_mul(MAX_RECEIPT_RECORD_BYTES))
@@ -1822,11 +1850,7 @@ impl DurableReceiptJournal {
         root: impl Into<PathBuf>,
         max_bytes: u64,
     ) -> Result<Self, LocalStoreError> {
-        if max_bytes == 0 {
-            return Err(LocalStoreError::InvalidInput(
-                "journal capacity bounds must be non-zero",
-            ));
-        }
+        validate_journal_byte_bounds(max_bytes, DEFAULT_MAX_SEALED_INDEX_BYTES)?;
         Self::open_internal(
             root.into(),
             max_bytes,
@@ -1843,6 +1867,7 @@ impl DurableReceiptJournal {
         max_receipts_per_tenant: usize,
         max_tenants: usize,
     ) -> Result<Self, LocalStoreError> {
+        validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
         let (root_id, _lock) = open_and_initialize_store_root(
             &root,
             RECEIPT_STORE_KIND,
@@ -1885,7 +1910,8 @@ impl DurableReceiptJournal {
     /// Open or initialize a durable receipt journal rooted at `root` with explicit active byte,
     /// sealed-index byte, per-tenant receipt quota, and admitted-tenant population bounds.
     ///
-    /// Fails closed with [`LocalStoreError::InvalidInput`] if any bound is zero or if
+    /// Fails closed with [`LocalStoreError::InvalidInput`] if any bound is zero, if either byte
+    /// bound exceeds [`MAX_JOURNAL_FILE_BYTES`], or if
     /// `max_tenants * max_receipts_per_tenant * MAX_RECEIPT_RECORD_BYTES` exceeds
     /// `min(max_active_bytes, max_sealed_bytes)`, guaranteeing every admitted tenant a dedicated
     /// reserved byte capacity in both active and sealed storage. Also fails closed with
@@ -1915,6 +1941,7 @@ impl DurableReceiptJournal {
                 "journal capacity bounds must be non-zero",
             ));
         }
+        validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
         let required_bytes = u64::try_from(max_tenants)
             .ok()
             .and_then(|t| {
@@ -1947,7 +1974,8 @@ impl DurableReceiptJournal {
     /// so each admitted tenant has guaranteed worst-case byte capacity (inspectable via
     /// [`Self::max_tenants`]).
     ///
-    /// Fails closed with [`LocalStoreError::InvalidInput`] if any bound is zero or if
+    /// Fails closed with [`LocalStoreError::InvalidInput`] if any bound is zero, if either byte
+    /// bound exceeds [`MAX_JOURNAL_FILE_BYTES`], or if
     /// `max_receipts_per_tenant * MAX_RECEIPT_RECORD_BYTES` overflows `u64` or exceeds
     /// `min(max_active_bytes, max_sealed_bytes)` (meaning not even a single tenant's worst-case
     /// quota could fit), and fails closed with [`LocalStoreError::CapacityExceeded`] if existing
@@ -2044,19 +2072,19 @@ impl DurableReceiptJournal {
                 ),
                 other => other,
             })?;
-        let digest = ChunkedPrefixDigest::from_bytes(&raw_bytes);
+        let digest = ChunkedPrefixDigest::try_from_bytes(&raw_bytes)?;
         if matches_shared_witness(
             &self.root_id,
             &self.root,
             JournalFileKind::SealedIndex,
             &fmeta,
-            digest.full_hash(),
+            digest.try_full_hash()?,
         )? {
             state.sealed_synced_len = fmeta.len();
             state.sealed_digest = digest;
             state.mark_sealed_durable(&fmeta);
             #[cfg(any(not(unix), test))]
-            state.set_sealed_durable_fingerprint(&raw_bytes);
+            state.set_sealed_durable_fingerprint(&raw_bytes)?;
             #[cfg(unix)]
             {
                 state.sealed_synced_stamp = Some(FileStamp::from_meta(&fmeta));
@@ -2079,7 +2107,7 @@ impl DurableReceiptJournal {
         state.sealed_digest = digest;
         state.mark_sealed_durable(&sealed_meta);
         #[cfg(any(not(unix), test))]
-        state.set_sealed_durable_fingerprint(&raw_bytes);
+        state.set_sealed_durable_fingerprint(&raw_bytes)?;
         #[cfg(unix)]
         {
             state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
@@ -2089,7 +2117,7 @@ impl DurableReceiptJournal {
             &self.root,
             JournalFileKind::SealedIndex,
             &sealed_meta,
-            state.sealed_digest.full_hash(),
+            state.sealed_digest.try_full_hash()?,
         )?;
         Ok(())
     }
@@ -2114,19 +2142,19 @@ impl DurableReceiptJournal {
             ),
             other => other,
         })?;
-        let digest = ChunkedPrefixDigest::from_bytes(&raw_bytes);
+        let digest = ChunkedPrefixDigest::try_from_bytes(&raw_bytes)?;
         if matches_shared_witness(
             &self.root_id,
             &self.root,
             JournalFileKind::ActiveJournal,
             &fmeta,
-            digest.full_hash(),
+            digest.try_full_hash()?,
         )? {
             state.active_synced_offset = fmeta.len();
             state.active_digest = digest;
             state.mark_active_durable(&fmeta);
             #[cfg(any(not(unix), test))]
-            state.set_active_durable_fingerprint(fmeta.len());
+            state.set_active_durable_fingerprint(fmeta.len())?;
             #[cfg(unix)]
             {
                 state.active_synced_stamp = Some(FileStamp::from_meta(&fmeta));
@@ -2150,7 +2178,7 @@ impl DurableReceiptJournal {
         state.active_digest = digest;
         state.mark_active_durable(&meta);
         #[cfg(any(not(unix), test))]
-        state.set_active_durable_fingerprint(meta.len());
+        state.set_active_durable_fingerprint(meta.len())?;
         #[cfg(unix)]
         {
             state.active_synced_stamp = Some(FileStamp::from_meta(&meta));
@@ -2160,7 +2188,7 @@ impl DurableReceiptJournal {
             &self.root,
             JournalFileKind::ActiveJournal,
             &meta,
-            state.active_digest.full_hash(),
+            state.active_digest.try_full_hash()?,
         )?;
         Ok(())
     }
@@ -2221,10 +2249,10 @@ impl DurableReceiptJournal {
         state.sealed_index = new_sealed_index;
         state.sealed_tenant_counts = new_sealed_tenant_counts;
         state.sealed_synced_len = sealed_meta.len();
-        state.sealed_digest = ChunkedPrefixDigest::from_bytes(sealed_bytes);
+        state.sealed_digest = ChunkedPrefixDigest::try_from_bytes(sealed_bytes)?;
         state.mark_sealed_durable(&sealed_meta);
         #[cfg(any(not(unix), test))]
-        state.set_sealed_durable_fingerprint(sealed_bytes);
+        state.set_sealed_durable_fingerprint(sealed_bytes)?;
         #[cfg(unix)]
         {
             state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
@@ -2233,7 +2261,7 @@ impl DurableReceiptJournal {
         state.clear_active();
         state.mark_active_durable(&active_meta);
         #[cfg(any(not(unix), test))]
-        state.set_active_durable_fingerprint(active_meta.len());
+        state.set_active_durable_fingerprint(active_meta.len())?;
         #[cfg(unix)]
         {
             state.active_synced_stamp = Some(FileStamp::from_meta(&active_meta));
@@ -2316,24 +2344,24 @@ impl DurableReceiptJournal {
         )?;
         let sealed_prev_bytes = sealed_prev.as_deref().unwrap_or(&[]);
         let sealed_prev_len = sealed_prev_bytes.len() as u64;
-        let sealed_prev_digest = sha256_domain(
+        let sealed_prev_digest = try_sha256_domain(
             DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
             sealed_prev_bytes,
-        );
+        )?;
         let generation = next_generation_file_name(&self.root, RECEIPTS_JOURNAL_FILE)?;
         let generation_number = parse_rotation_generation_number(&generation)?;
         let wal = RotationWalEntry {
             generation,
             generation_number,
             active_len: raw_active.len() as u64,
-            active_digest: sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG, &raw_active),
+            active_digest: try_sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG, &raw_active)?,
             sealed_prev_len,
             sealed_prev_digest,
             sealed_next_len: sealed_body.len() as u64,
-            sealed_next_digest: sha256_domain(
+            sealed_next_digest: try_sha256_domain(
                 DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
                 sealed_body.as_bytes(),
-            ),
+            )?,
             rotated_records,
             total_sealed_records: combined_sealed.len(),
         };
@@ -2375,11 +2403,7 @@ impl DurableReceiptJournal {
         max_active_bytes: u64,
         max_sealed_bytes: u64,
     ) -> Result<Option<Vec<u8>>, LocalStoreError> {
-        if max_active_bytes == 0 || max_sealed_bytes == 0 {
-            return Err(LocalStoreError::InvalidInput(
-                "journal byte bounds must be non-zero",
-            ));
-        }
+        validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
         let root = root.as_ref().to_path_buf();
         let (root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
         let _ = recover_rotation_wal_locked(&root_id, &root, max_active_bytes, max_sealed_bytes)?;
@@ -2422,7 +2446,7 @@ impl DurableReceiptJournal {
             &root,
             JournalFileKind::ActiveJournal,
             &active_meta,
-            ChunkedPrefixDigest::from_bytes(prefix).full_hash(),
+            ChunkedPrefixDigest::try_from_bytes(prefix)?.try_full_hash()?,
         )?;
         Ok(Some(quarantined))
     }
@@ -2476,11 +2500,7 @@ impl DurableReceiptJournal {
         max_active_bytes: u64,
         max_sealed_bytes: u64,
     ) -> Result<Option<Vec<u8>>, LocalStoreError> {
-        if max_active_bytes == 0 || max_sealed_bytes == 0 {
-            return Err(LocalStoreError::InvalidInput(
-                "journal byte bounds must be non-zero",
-            ));
-        }
+        validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
         let root = root.as_ref().to_path_buf();
         let (root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
         let wal_path = root.join(ROTATION_WAL_FILE);
@@ -2712,7 +2732,7 @@ impl DurableReceiptJournal {
             root,
             JournalFileKind::SealedIndex,
             &sealed_meta,
-            ChunkedPrefixDigest::from_bytes(encoded.as_bytes()).full_hash(),
+            ChunkedPrefixDigest::try_from_bytes(encoded.as_bytes())?.try_full_hash()?,
         )?;
         Ok(())
     }
@@ -2742,11 +2762,7 @@ impl DurableReceiptJournal {
         max_sealed_bytes: u64,
         policy: SealedIndexRebuildPolicy,
     ) -> Result<(Vec<u8>, usize), LocalStoreError> {
-        if max_active_bytes == 0 || max_sealed_bytes == 0 {
-            return Err(LocalStoreError::InvalidInput(
-                "journal byte bounds must be non-zero",
-            ));
-        }
+        validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
         let root = root.as_ref().to_path_buf();
         let (root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
         let wal_path = root.join(ROTATION_WAL_FILE);
@@ -2873,11 +2889,7 @@ impl DurableReceiptJournal {
         max_sealed_bytes: u64,
         policy: SealedIndexRebuildPolicy,
     ) -> Result<usize, LocalStoreError> {
-        if max_active_bytes == 0 || max_sealed_bytes == 0 {
-            return Err(LocalStoreError::InvalidInput(
-                "journal byte bounds must be non-zero",
-            ));
-        }
+        validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
         let root = root.as_ref().to_path_buf();
         let (root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
         if has_pending_rotation_wal(&root)? {
@@ -3103,11 +3115,11 @@ impl DurableReceiptStore for DurableReceiptJournal {
         }
 
         let meta = fs::symlink_metadata(&path)?;
+        state.active_digest.try_update(line.as_bytes())?;
         state.active_synced_offset = meta.len();
-        state.active_digest.update(line.as_bytes());
         state.mark_active_durable(&meta);
         #[cfg(any(not(unix), test))]
-        state.set_active_durable_fingerprint(meta.len());
+        state.set_active_durable_fingerprint(meta.len())?;
         #[cfg(unix)]
         {
             state.active_synced_stamp = Some(FileStamp::from_meta(&meta));
@@ -3117,7 +3129,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
             &self.root,
             JournalFileKind::ActiveJournal,
             &meta,
-            state.active_digest.full_hash(),
+            state.active_digest.try_full_hash()?,
         )?;
         let idx = state.active_entries.len();
         *state
@@ -3832,6 +3844,10 @@ mod tests {
         assert!(kernel_err.source().is_some());
         assert!(!format!("{kernel_err}").is_empty());
 
+        let digest_err = LocalStoreError::from(munio_crypto::digest::DigestError::InputTooLong);
+        assert!(digest_err.source().is_some());
+        assert!(format!("{digest_err}").contains("digest"));
+
         for err in [
             LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending),
             LocalStoreError::UnsupportedOperation("unanchored"),
@@ -4390,61 +4406,54 @@ mod tests {
     #[test]
     fn incremental_receipt_sync_detects_in_place_prefix_rewrite_at_same_and_larger_length()
     -> Result<(), LocalStoreError> {
-        // Direct PrefixHash sensitivity, golden vector, and strict chunk-boundary independence
-        // across every possible split point, plus exact `hash_file_prefix` boundary checks.
+        // Direct domain-separated SHA-256 prefix fingerprint sensitivity, update-boundary
+        // equivalence across every possible split point, chunk-boundary independence, and exact
+        // `hash_file_prefix` boundary checks without allocating the full prefix.
         let sample = b"munio-prefix!";
-        let mut h_base = PrefixHash::default();
-        h_base.update(sample);
-        assert_eq!(
-            h_base,
-            PrefixHash {
-                h1: 0x58fa_18f8_ed9f_5a05,
-                h2: 0x04a4_9d90_dbd5_26dc,
-            }
-        );
+        let h_base = try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, sample)?;
         for split in 0..=sample.len() {
-            let mut h_split = PrefixHash::default();
-            h_split.update(&sample[..split]);
-            h_split.update(&sample[split..]);
-            assert_eq!(h_split, h_base);
+            let mut d_split = ChunkedPrefixDigest::default();
+            d_split.try_update(&sample[..split])?;
+            d_split.try_update(&sample[split..])?;
+            assert_eq!(d_split.try_full_hash()?, h_base);
         }
         let multi_sample = b"rcpt-v1|rcpt-non-multiple-of-eight-length|11111111-2222-3333-4444-5555555555e9|1|00\n";
         assert_ne!(multi_sample.len() % 8, 0);
-        let mut h_whole = PrefixHash::default();
-        h_whole.update(multi_sample);
+        let d_whole = ChunkedPrefixDigest::try_from_bytes(multi_sample)?;
+        let h_whole = d_whole.try_full_hash()?;
         for step in [1usize, 2, 3, 5, 7, 8, 13, 29] {
-            let mut h_chunked = PrefixHash::default();
+            let mut d_chunked = ChunkedPrefixDigest::default();
             for chunk in multi_sample.chunks(step) {
-                h_chunked.update(chunk);
+                d_chunked.try_update(chunk)?;
             }
-            assert_eq!(h_chunked, h_whole);
+            assert_eq!(d_chunked.try_full_hash()?, h_whole);
         }
-        let mut h_chunk_flip = PrefixHash::default();
-        h_chunk_flip.update(b"nunio-prefix!");
-        assert_ne!(h_base.h1, h_chunk_flip.h1);
-        assert_ne!(h_base.h2, h_chunk_flip.h2);
-        let mut h_rem_flip = PrefixHash::default();
-        h_rem_flip.update(b"munio-prefix?");
-        assert_ne!(h_base.h1, h_rem_flip.h1);
-        assert_ne!(h_base.h2, h_rem_flip.h2);
-        let mut h_zero_mask = PrefixHash::default();
-        h_zero_mask.update(&[0xFFu8; 13]);
-        let mut h_ones_flip = PrefixHash::default();
+        let h_chunk_flip = try_sha256_domain(
+            DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            b"nunio-prefix!",
+        )?;
+        assert_ne!(h_base, h_chunk_flip);
+        let h_rem_flip = try_sha256_domain(
+            DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            b"munio-prefix?",
+        )?;
+        assert_ne!(h_base, h_rem_flip);
+        let h_zero_mask =
+            try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &[0xFFu8; 13])?;
         let mut almost_ff = [0xFFu8; 13];
         almost_ff[0] = 0xFE;
         almost_ff[12] = 0xFE;
-        h_ones_flip.update(&almost_ff);
-        assert_ne!(h_zero_mask.h1, h_ones_flip.h1);
-        assert_ne!(h_zero_mask.h2, h_ones_flip.h2);
-        let mut h_all_zero = PrefixHash::default();
-        h_all_zero.update(&[0x00u8; 13]);
-        let mut h_low_flip = PrefixHash::default();
+        let h_ones_flip =
+            try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &almost_ff)?;
+        assert_ne!(h_zero_mask, h_ones_flip);
+        let h_all_zero =
+            try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &[0x00u8; 13])?;
         let mut almost_zero = [0x00u8; 13];
         almost_zero[0] = 0x01;
         almost_zero[12] = 0x01;
-        h_low_flip.update(&almost_zero);
-        assert_ne!(h_all_zero.h1, h_low_flip.h1);
-        assert_ne!(h_all_zero.h2, h_low_flip.h2);
+        let h_low_flip =
+            try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &almost_zero)?;
+        assert_ne!(h_all_zero, h_low_flip);
 
         let dir = temp_dir("receipt-prefix-rewrite");
         let t = tenant("e9")?;
@@ -4452,8 +4461,9 @@ mod tests {
 
         let sample_file_path = dir.join("prefix-probe.bin");
         fs::write(&sample_file_path, b"munio-prefix!")?;
+        let empty_digest = try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, b"")?;
         let probe = fs::File::open(&sample_file_path)?;
-        assert_eq!(hash_file_prefix(&probe, 0)?, Some(PrefixHash::default()));
+        assert_eq!(hash_file_prefix(&probe, 0)?, Some(empty_digest));
         let probe2 = fs::File::open(&sample_file_path)?;
         assert_eq!(hash_file_prefix(&probe2, 13)?, Some(h_base));
         let probe3 = fs::File::open(&sample_file_path)?;
@@ -6434,8 +6444,7 @@ mod tests {
         let mut journal = DurableReceiptJournal::open(&dir)?;
         assert!(journal.append_idempotent(r1.clone())?);
         let raw_after_r1 = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
-        let mut h1 = PrefixHash::default();
-        h1.update(&raw_after_r1);
+        let h1 = try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &raw_after_r1)?;
         {
             let mut state = journal.lock_state_for_test();
             let before_noops = state.active_noop_syncs;
@@ -6445,8 +6454,7 @@ mod tests {
             assert_eq!(state.active_noop_syncs, before_noops + 2);
             let mut altered = raw_after_r1.clone();
             altered[0] ^= 0xff;
-            let mut h_alt = PrefixHash::default();
-            h_alt.update(&altered);
+            let h_alt = try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &altered)?;
             assert!(!state.try_retain_durable_active_noop(altered.len() as u64, h_alt));
             assert!(!state.try_retain_durable_active_noop(raw_after_r1.len() as u64 + 1, h1));
             assert_eq!(state.active_noop_syncs, before_noops + 2);
@@ -6459,8 +6467,10 @@ mod tests {
             Err(LocalStoreError::Io(_))
         ));
         let raw_after_failed_r2 = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
-        let mut h2 = PrefixHash::default();
-        h2.update(&raw_after_failed_r2);
+        let h2 = try_sha256_domain(
+            DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            &raw_after_failed_r2,
+        )?;
         {
             let state = journal.lock_state_for_test();
             assert!(!state.matches_durable_active_content(raw_after_failed_r2.len() as u64, h2));
@@ -6480,18 +6490,18 @@ mod tests {
             Some("receipts.journal.gen.00000001")
         );
         let raw_sealed = fs::read(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
+        let empty_digest = try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, b"")?;
         {
             let state = journal.lock_state_for_test();
-            assert!(state.matches_durable_sealed_content(&raw_sealed));
-            assert!(!state.matches_durable_sealed_content(b"tampered"));
-            assert!(state.matches_durable_active_content(0, PrefixHash::default()));
+            assert!(state.matches_durable_sealed_content(&raw_sealed)?);
+            assert!(!state.matches_durable_sealed_content(b"tampered")?);
+            assert!(state.matches_durable_active_content(0, empty_digest));
         }
 
         // Appending after rotation advances the active fingerprint cleanly.
         assert!(journal.append_idempotent(r3)?);
         let raw_after_r3 = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
-        let mut h3 = PrefixHash::default();
-        h3.update(&raw_after_r3);
+        let h3 = try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, &raw_after_r3)?;
         {
             let state = journal.lock_state_for_test();
             assert!(state.matches_durable_active_content(raw_after_r3.len() as u64, h3));
@@ -6502,13 +6512,13 @@ mod tests {
         let reopened = DurableReceiptJournal::open(&dir)?;
         {
             let state = reopened.lock_state_for_test();
-            assert!(!state.matches_durable_sealed_content(&raw_sealed));
+            assert!(!state.matches_durable_sealed_content(&raw_sealed)?);
             assert!(!state.matches_durable_active_content(raw_after_r3.len() as u64, h3));
         }
         assert!(reopened.contains(&t, &rid("rcpt-fp-1"))?);
         {
             let state = reopened.lock_state_for_test();
-            assert!(state.matches_durable_sealed_content(&raw_sealed));
+            assert!(state.matches_durable_sealed_content(&raw_sealed)?);
         }
 
         // Failed `sync_file` during receipt rotation archival leaves no truncated `.gen.00000002`.
@@ -7330,10 +7340,11 @@ mod tests {
         let r3 = sample_receipt_for(&t, "rcpt-wal-err-3", 3, 0x33);
 
         // 1. Canonical decode/encode roundtrip and malformed WAL frame rejection.
-        let active_digest = sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG, b"active");
-        let sealed_prev_digest = sha256_domain(DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG, b"");
+        let active_digest = try_sha256_domain(DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG, b"active")?;
+        let sealed_prev_digest =
+            try_sha256_domain(DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG, b"")?;
         let sealed_next_digest =
-            sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG, b"active");
+            try_sha256_domain(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG, b"active")?;
         let valid_wal = RotationWalEntry {
             generation: String::from("receipts.journal.gen.00000001"),
             generation_number: 1,
@@ -7510,10 +7521,10 @@ mod tests {
         let saved_wal_str = std::str::from_utf8(&saved_wal)
             .map_err(|_| LocalStoreError::CorruptedRecord("saved wal utf8"))?;
         let mut bad_prev_hash_wal = decode_rotation_wal(saved_wal_str)?;
-        bad_prev_hash_wal.sealed_prev_digest = sha256_domain(
+        bad_prev_hash_wal.sealed_prev_digest = try_sha256_domain(
             DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
             b"tampered-prev-hash",
-        );
+        )?;
         fs::write(
             dir.join(ROTATION_WAL_FILE),
             encode_rotation_wal(&bad_prev_hash_wal),
@@ -7527,10 +7538,10 @@ mod tests {
 
         // Tampering only `sealed_next_digest` (while `sealed_next_len` still matches) fails closed.
         let mut bad_next_hash_wal = decode_rotation_wal(saved_wal_str)?;
-        bad_next_hash_wal.sealed_next_digest = sha256_domain(
+        bad_next_hash_wal.sealed_next_digest = try_sha256_domain(
             DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
             b"tampered-next-hash",
-        );
+        )?;
         fs::write(
             dir.join(ROTATION_WAL_FILE),
             encode_rotation_wal(&bad_next_hash_wal),
@@ -8536,10 +8547,10 @@ mod tests {
         assert!(!dir.join(ROTATION_WAL_FILE).exists());
 
         // Write a decodable `rotation.wal` whose digest fails replay validation against disk state.
-        unreplayable_wal.sealed_next_digest = sha256_domain(
+        unreplayable_wal.sealed_next_digest = try_sha256_domain(
             DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
             b"mismatched-digest-payload",
-        );
+        )?;
         let unreplayable_raw = encode_rotation_wal(&unreplayable_wal);
         fs::write(dir.join(ROTATION_WAL_FILE), unreplayable_raw.as_bytes())?;
 
@@ -8606,7 +8617,7 @@ mod tests {
         {
             let mut st = journal.lock_state_for_test();
             st.active_synced_stamp = Some(FileStamp::from_meta(&active_meta));
-            st.active_digest = ChunkedPrefixDigest::from_bytes(&orig_active);
+            st.active_digest = ChunkedPrefixDigest::try_from_bytes(&orig_active)?;
         }
         // BOTH 1st and 2nd reads MUST fail closed (never advance rolling cursor to clean chunk 1).
         assert!(matches!(
@@ -8639,7 +8650,7 @@ mod tests {
         {
             let mut st = journal.lock_state_for_test();
             st.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
-            st.sealed_digest = ChunkedPrefixDigest::from_bytes(&orig_sealed);
+            st.sealed_digest = ChunkedPrefixDigest::try_from_bytes(&orig_sealed)?;
         }
         assert!(matches!(
             journal.contains(&t, &rid("rcpt-cc-active-001")),
@@ -9089,5 +9100,187 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sha256_fingerprints_invalidate_cache_on_same_length_rewrite_and_external_append()
+    -> Result<(), LocalStoreError> {
+        // Prove that rewriting a single hex nibble in-place (preserving exact file length and
+        // valid receipt syntax) invalidates cached journal state once the modified chunk is
+        // checked under the rolling-check model and immediately invalidates incremental prefix
+        // verification when an external append follows the rewritten prefix.
+        let dir = temp_dir("receipt-sha256-rewrite-invalidation");
+        let t = tenant("9e")?;
+        let mut journal = DurableReceiptJournal::open(&dir)?;
+
+        // Populate > 8 KiB (3 chunks of 4 KiB) so the rolling-check model visits chunk 0 on read 1
+        // and chunk 1 on read 2, preserving the bounded 4096-byte unchanged-read budget.
+        for i in 0..45u64 {
+            let rec = sample_receipt_for(&t, &format!("rcpt-col-{i:03}"), i + 1, (i as u8) + 1);
+            assert!(journal.append_idempotent(rec)?);
+        }
+        let active_path = dir.join(RECEIPTS_JOURNAL_FILE);
+        let orig_bytes = fs::read(&active_path)?;
+        assert!(orig_bytes.len() > 8_192);
+
+        // Locate a complete receipt line strictly inside chunk 1 (offset >= 4096) and rewrite its
+        // payload digest hex in-place to a distinct valid same-length receipt line.
+        let orig_text = std::str::from_utf8(&orig_bytes)
+            .map_err(|_| LocalStoreError::CorruptedRecord("test journal not utf-8"))?;
+        let mut target_offset = None;
+        let mut offset = 0usize;
+        for line in orig_text.split_inclusive('\n') {
+            if offset >= 4_096 && offset + line.len() <= 8_192 {
+                target_offset = Some((offset, line.len()));
+                break;
+            }
+            offset += line.len();
+        }
+        let Some((line_start, line_len)) = target_offset else {
+            return Err(LocalStoreError::CorruptedRecord(
+                "expected a receipt line inside chunk 1",
+            ));
+        };
+        let mut rewritten_bytes = orig_bytes.clone();
+        // Flip the final hex nibble before `\n` (valid lowercase hex) so the rewritten file is
+        // syntactically valid and identical in byte length.
+        let flip_idx = line_start + line_len - 2;
+        rewritten_bytes[flip_idx] = if rewritten_bytes[flip_idx] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        assert_eq!(orig_bytes.len(), rewritten_bytes.len());
+        assert_ne!(orig_bytes, rewritten_bytes);
+
+        let orig_digest = ChunkedPrefixDigest::try_from_bytes(&orig_bytes)?;
+        let rewritten_digest = ChunkedPrefixDigest::try_from_bytes(&rewritten_bytes)?;
+        assert_eq!(
+            orig_digest.try_chunk_digest(0)?,
+            rewritten_digest.try_chunk_digest(0)?
+        );
+        assert_ne!(
+            orig_digest.try_chunk_digest(1)?,
+            rewritten_digest.try_chunk_digest(1)?
+        );
+        assert_ne!(
+            orig_digest.try_full_hash()?,
+            rewritten_digest.try_full_hash()?
+        );
+
+        // Rewrite `receipts.journal` in-place with identical length and pin the cached FileStamp
+        // to the post-rewrite metadata (simulating coarse-tick rewrite with same inode & length).
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().write(true).open(&active_path)?;
+            f.write_all(&rewritten_bytes)?;
+            f.sync_all()?;
+        }
+        let rewritten_meta = fs::symlink_metadata(&active_path)?;
+        {
+            let mut st = journal.lock_state_for_test();
+            st.active_synced_stamp = Some(FileStamp::from_meta(&rewritten_meta));
+            st.active_digest = ChunkedPrefixDigest::try_from_bytes(&orig_bytes)?;
+        }
+
+        // Read 1 checks chunk 0 (unchanged, <= 4096 bytes read — rolling-check model preserved).
+        assert!(journal.contains(&t, &rid("rcpt-col-000"))?);
+        assert!(journal.last_sync_bytes_read() <= 4_096);
+
+        // Read 2 checks chunk 1 -> domain-separated SHA-256 mismatch invalidates the cache and
+        // triggers a fail-closed reload that rejects the altered committed receipt.
+        assert!(matches!(
+            journal.contains(&t, &rid("rcpt-col-000")),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+
+        // Incremental append path: appending a valid receipt after the rewritten prefix MUST NOT
+        // trust the prefix; `hash_file_prefix` detects the SHA-256 prefix mismatch immediately on
+        // the very next read.
+        let extra = sample_receipt_for(&t, "rcpt-col-extra", 99, 0x77);
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&active_path)?;
+            f.write_all(encode_receipt(&extra).as_bytes())?;
+            f.sync_all()?;
+        }
+        {
+            let mut st = journal.lock_state_for_test();
+            st.active_synced_stamp = Some(FileStamp::from_meta(&rewritten_meta));
+            st.active_synced_offset = orig_bytes.len() as u64;
+            st.active_digest = ChunkedPrefixDigest::try_from_bytes(&orig_bytes)?;
+        }
+        assert!(matches!(
+            journal.contains(&t, &rid("rcpt-col-extra")),
+            Err(LocalStoreError::CorruptedRecord(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn journal_byte_bounds_reject_values_exceeding_max_journal_file_bytes() {
+        let dir = temp_dir("receipt-max-journal-file-bytes");
+        let over = MAX_JOURNAL_FILE_BYTES + 1;
+        let valid = MAX_STAGED_FILE_BYTES;
+
+        assert!(
+            validate_journal_byte_bounds(MAX_JOURNAL_FILE_BYTES, MAX_JOURNAL_FILE_BYTES).is_ok()
+        );
+        assert!(matches!(
+            validate_journal_byte_bounds(over, valid),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_journal_byte_bounds(valid, over),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+
+        for (active, sealed) in [(over, valid), (valid, over)] {
+            assert!(matches!(
+                DurableReceiptJournal::open_with_tenant_limits(&dir, active, sealed, 1, 1),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                DurableReceiptJournal::open_with_limits(&dir, active, sealed, 1),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                DurableReceiptJournal::open_with_bounds(&dir, active, sealed),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                DurableReceiptJournal::repair_torn_journal_tail_with_bounds(&dir, active, sealed),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                DurableReceiptJournal::repair_corrupt_rotation_wal_with_bounds(
+                    &dir, active, sealed
+                ),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                DurableReceiptJournal::repair_corrupt_rotation_wal_and_rebuild_sealed_index_with_policy(
+                    &dir,
+                    active,
+                    sealed,
+                    SealedIndexRebuildPolicy::PreserveExisting,
+                ),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                DurableReceiptJournal::rebuild_sealed_index_from_archives_with_policy(
+                    &dir,
+                    active,
+                    sealed,
+                    SealedIndexRebuildPolicy::PreserveExisting,
+                ),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

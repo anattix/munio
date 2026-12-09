@@ -1306,7 +1306,7 @@ impl LocalFloorStore {
         fold_monotonic_floor_entries(&mut latest, &entries)?;
         cache.latest_by_tenant = latest;
         cache.synced_len = file_len;
-        cache.digest = ChunkedPrefixDigest::from_bytes(&buf);
+        cache.digest = ChunkedPrefixDigest::try_from_bytes(&buf)?;
         #[cfg(unix)]
         {
             cache.synced_stamp = Some(FileStamp::from_meta(&fmeta));
@@ -1368,7 +1368,7 @@ impl LocalFloorStore {
         let try_incremental = false;
 
         if try_incremental {
-            if hash_file_prefix(&file, cache.synced_len)? == Some(cache.digest.full_hash()) {
+            if hash_file_prefix(&file, cache.synced_len)? == Some(cache.digest.try_full_hash()?) {
                 let delta = file_len - cache.synced_len;
                 let mut buf =
                     Vec::with_capacity(usize::try_from(delta).unwrap_or(0).min(64 * 1024));
@@ -1391,7 +1391,7 @@ impl LocalFloorStore {
                 let mut staged = cache.latest_by_tenant.clone();
                 fold_monotonic_floor_entries(&mut staged, &delta_entries)?;
                 cache.latest_by_tenant = staged;
-                cache.digest.update(text.as_bytes());
+                cache.digest.try_update(text.as_bytes())?;
                 cache.synced_len = file_len;
                 #[cfg(unix)]
                 {
@@ -1420,7 +1420,7 @@ impl LocalFloorStore {
         fold_monotonic_floor_entries(&mut rebuilt, &entries)?;
         cache.latest_by_tenant = rebuilt;
         cache.synced_len = file_len;
-        cache.digest = ChunkedPrefixDigest::from_bytes(&buf);
+        cache.digest = ChunkedPrefixDigest::try_from_bytes(&buf)?;
         #[cfg(unix)]
         {
             cache.synced_stamp = Some(current_stamp);
@@ -7248,7 +7248,7 @@ mod tests {
         {
             let mut cache = store.lock_floor_cache()?;
             cache.synced_stamp = Some(FileStamp::from_meta(&new_meta));
-            cache.digest = ChunkedPrefixDigest::from_bytes(&original);
+            cache.digest = ChunkedPrefixDigest::try_from_bytes(&original)?;
         }
 
         // First read detects chunk-0 mismatch, clears cache, reloads, and fails closed.
