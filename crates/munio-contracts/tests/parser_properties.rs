@@ -14,61 +14,15 @@ use munio_contracts::mnb1_header::{
     self, MAX_USTAR_PATH_LEN, Mnb1ArchivePathError, Mnb1EntryHeader, Mnb1Limits, Mnb1PathSet,
     USTAR_HEADER_LEN,
 };
+use munio_test_support::{DeterministicRng, PropRunConfig};
 
-const DEFAULT_ITERATIONS: usize = 256;
 const DEFAULT_SEED: u64 = 0x4d55_4e49_4f50_524f;
 
-struct DeterministicRng {
-    state: u64,
-}
-
-impl DeterministicRng {
-    fn from_env(domain_salt: u64) -> Self {
-        let base_seed = std::env::var("MUNIO_FUZZ_SEED")
-            .ok()
-            .and_then(|raw| {
-                raw.strip_prefix("0x").map_or_else(
-                    || raw.parse::<u64>().ok(),
-                    |hex| u64::from_str_radix(hex, 16).ok(),
-                )
-            })
-            .unwrap_or(DEFAULT_SEED);
-        Self {
-            state: base_seed ^ domain_salt,
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_usize(&mut self, upper_exclusive: usize) -> usize {
-        if upper_exclusive <= 1 {
-            return 0;
-        }
-        let bound = u64::try_from(upper_exclusive).unwrap_or(u64::MAX);
-        usize::try_from(self.next_u64() % bound).unwrap_or(0)
-    }
-
-    fn next_bool(&mut self) -> bool {
-        (self.next_u64() & 1) == 1
-    }
-
-    fn next_u8(&mut self) -> u8 {
-        u8::try_from(self.next_u64() & 0xff).unwrap_or(0)
-    }
-}
-
-fn iterations_from_env() -> usize {
-    std::env::var("MUNIO_FUZZ_ITERATIONS")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_ITERATIONS)
+fn load_config(target: &str, domain_salt: u64) -> Result<PropRunConfig, String> {
+    let config = PropRunConfig::from_env(DEFAULT_SEED, domain_salt)
+        .map_err(|err| format!("{target}: {err}"))?;
+    config.announce(target);
+    Ok(config)
 }
 
 fn gen_unicode_string(rng: &mut DeterministicRng, max_chars: usize) -> String {
@@ -256,10 +210,10 @@ fn check_mcj1_roundtrip_and_idempotence(value: &JsonValue, context: &str) -> Res
 
 #[test]
 fn mcj1_generated_values_roundtrip_and_are_idempotent() -> Result<(), String> {
-    let iterations = iterations_from_env();
-    let mut rng = DeterministicRng::from_env(0x01);
+    let config = load_config("mcj1_generated_values_roundtrip_and_are_idempotent", 0x01)?;
+    let mut rng = config.rng();
 
-    for iter in 0..iterations {
+    for iter in 0..config.iterations {
         let mut budget = 64;
         let value = gen_json_value(&mut rng, 0, &mut budget);
         check_mcj1_roundtrip_and_idempotence(&value, &format!("gen_value iter={iter}"))?;
@@ -276,10 +230,26 @@ fn mcj1_generated_values_roundtrip_and_are_idempotent() -> Result<(), String> {
     let canonical = value
         .to_canonical_string()
         .map_err(|err| format!("UTF-16 edge object canonicalization failed: {err}"))?;
-    let pos_d7ff = canonical.find('\u{d7ff}');
-    let pos_10000 = canonical.find('\u{10000}');
-    let pos_e000 = canonical.find('\u{e000}');
-    let pos_ffff = canonical.find('\u{ffff}');
+    let Some(pos_d7ff) = canonical.find('\u{d7ff}') else {
+        return Err(format!(
+            "missing U+D7FF key in canonical output: {canonical:?}"
+        ));
+    };
+    let Some(pos_10000) = canonical.find('\u{10000}') else {
+        return Err(format!(
+            "missing U+10000 key in canonical output: {canonical:?}"
+        ));
+    };
+    let Some(pos_e000) = canonical.find('\u{e000}') else {
+        return Err(format!(
+            "missing U+E000 key in canonical output: {canonical:?}"
+        ));
+    };
+    let Some(pos_ffff) = canonical.find('\u{ffff}') else {
+        return Err(format!(
+            "missing U+FFFF key in canonical output: {canonical:?}"
+        ));
+    };
     assert!(
         pos_d7ff < pos_10000 && pos_10000 < pos_e000 && pos_e000 < pos_ffff,
         "RFC 8785 UTF-16 code-unit key order violated: {canonical:?}"
@@ -290,10 +260,13 @@ fn mcj1_generated_values_roundtrip_and_are_idempotent() -> Result<(), String> {
 
 #[test]
 fn mcj1_arbitrary_and_mutated_inputs_never_panic_and_satisfy_idempotence() -> Result<(), String> {
-    let iterations = iterations_from_env();
-    let mut rng = DeterministicRng::from_env(0x02);
+    let config = load_config(
+        "mcj1_arbitrary_and_mutated_inputs_never_panic_and_satisfy_idempotence",
+        0x02,
+    )?;
+    let mut rng = config.rng();
 
-    for iter in 0..iterations {
+    for iter in 0..config.iterations {
         let text = if iter % 3 == 0 {
             let mut budget = 32;
             let value = gen_json_value(&mut rng, 0, &mut budget);
@@ -460,15 +433,18 @@ fn assert_mnb1_entry_postconditions(entry: &Mnb1EntryHeader, limits: Mnb1Limits)
 }
 
 #[test]
-fn mnb1_header_full_range_and_arbitrary_blocks_never_panic() {
-    let iterations = iterations_from_env();
-    let mut rng = DeterministicRng::from_env(0x03);
+fn mnb1_header_full_range_and_arbitrary_blocks_never_panic() -> Result<(), String> {
+    let config = load_config(
+        "mnb1_header_full_range_and_arbitrary_blocks_never_panic",
+        0x03,
+    )?;
+    let mut rng = config.rng();
     let limits = Mnb1Limits {
         max_entry_bytes: 1_048_576,
         max_entries: 4_096,
     };
 
-    for iter in 0..iterations {
+    for iter in 0..config.iterations {
         let mut block = if iter % 4 == 0 {
             let mut raw = [0_u8; USTAR_HEADER_LEN];
             for byte in &mut raw {
@@ -572,15 +548,22 @@ fn mnb1_header_full_range_and_arbitrary_blocks_never_panic() {
             assert!(mnb1_header::parse(&over_block, limits, 0).is_err());
         }
     }
+    Ok(())
 }
 
 #[test]
-fn mnb1_path_set_enforces_full_range_uniqueness_and_prefix_invariants() {
-    let iterations = iterations_from_env();
-    let mut rng = DeterministicRng::from_env(0x04);
+fn mnb1_path_set_enforces_full_range_uniqueness_and_prefix_invariants() -> Result<(), String> {
+    let config = load_config(
+        "mnb1_path_set_enforces_full_range_uniqueness_and_prefix_invariants",
+        0x04,
+    )?;
+    let mut rng = config.rng();
 
-    for _ in 0..iterations {
-        let mut set = Mnb1PathSet::with_budgets(64, 256, 8_192);
+    for _ in 0..config.iterations {
+        // Budgets comfortably exceed the 13-entry batch worst case (<= 13 entries, <= 13*128 nodes,
+        // <= 13*255 bytes) so re-admission checks strictly establish DuplicatePath and
+        // CaseFoldCollision rather than failing due to budget exhaustion.
+        let mut set = Mnb1PathSet::with_budgets(64, 4_096, 16_384);
         let mut admitted: Vec<Mnb1EntryHeader> = Vec::new();
         let batch = 2 + rng.next_usize(12);
 
@@ -608,16 +591,14 @@ fn mnb1_path_set_enforces_full_range_uniqueness_and_prefix_invariants() {
             }
         }
 
-        // Every admitted entry must reject exact duplicate and flipped-ASCII-case variants.
+        // Every admitted entry must reject exact duplicate and flipped-ASCII-case variants with
+        // their specific collision error variants.
         for entry in &admitted {
             let dup = set.admit(entry);
-            assert!(
-                matches!(
-                    dup,
-                    Err(Mnb1ArchivePathError::DuplicatePath
-                        | Mnb1ArchivePathError::EntryCountExceeded)
-                ),
-                "re-admitting {entry:?} returned unexpected {dup:?}"
+            assert_eq!(
+                dup,
+                Err(Mnb1ArchivePathError::DuplicatePath),
+                "re-admitting {entry:?} must fail with DuplicatePath"
             );
 
             let flipped_path: String = entry
@@ -642,12 +623,14 @@ fn mnb1_path_set_enforces_full_range_uniqueness_and_prefix_invariants() {
                     typeflag: entry.typeflag,
                 };
                 let res = set.admit(&flipped);
-                assert!(
-                    res.is_err(),
-                    "case-folded sibling of {:?} must be rejected",
+                assert_eq!(
+                    res,
+                    Err(Mnb1ArchivePathError::CaseFoldCollision),
+                    "case-folded sibling of {:?} must fail with CaseFoldCollision",
                     entry.path
                 );
             }
         }
     }
+    Ok(())
 }

@@ -15,61 +15,15 @@ use munio_evidence::verifier::{
     legacy_signing_payload, reject_execution_authority_from_evidence,
     validate_evidence_schema_bytes, verify_evidence_authenticated,
 };
+use munio_test_support::{DeterministicRng, PropRunConfig};
 
-const DEFAULT_ITERATIONS: usize = 256;
 const DEFAULT_SEED: u64 = 0x4556_4944_454e_4345;
 
-struct DeterministicRng {
-    state: u64,
-}
-
-impl DeterministicRng {
-    fn from_env(domain_salt: u64) -> Self {
-        let base_seed = std::env::var("MUNIO_FUZZ_SEED")
-            .ok()
-            .and_then(|raw| {
-                raw.strip_prefix("0x").map_or_else(
-                    || raw.parse::<u64>().ok(),
-                    |hex| u64::from_str_radix(hex, 16).ok(),
-                )
-            })
-            .unwrap_or(DEFAULT_SEED);
-        Self {
-            state: base_seed ^ domain_salt,
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_usize(&mut self, upper_exclusive: usize) -> usize {
-        if upper_exclusive <= 1 {
-            return 0;
-        }
-        let bound = u64::try_from(upper_exclusive).unwrap_or(u64::MAX);
-        usize::try_from(self.next_u64() % bound).unwrap_or(0)
-    }
-
-    fn next_bool(&mut self) -> bool {
-        (self.next_u64() & 1) == 1
-    }
-
-    fn next_u8(&mut self) -> u8 {
-        u8::try_from(self.next_u64() & 0xff).unwrap_or(0)
-    }
-}
-
-fn iterations_from_env() -> usize {
-    std::env::var("MUNIO_FUZZ_ITERATIONS")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_ITERATIONS)
+fn load_config(target: &str, domain_salt: u64) -> Result<PropRunConfig, String> {
+    let config = PropRunConfig::from_env(DEFAULT_SEED, domain_salt)
+        .map_err(|err| format!("{target}: {err}"))?;
+    config.announce(target);
+    Ok(config)
 }
 
 struct RejectAllVerifier;
@@ -104,7 +58,37 @@ fn gen_hex_digest(rng: &mut DeterministicRng) -> String {
     out
 }
 
-fn gen_valid_legacy_01(rng: &mut DeterministicRng) -> Vec<u8> {
+fn format_noncanonical_object(
+    obj: &BTreeMap<String, JsonValue>,
+    rng: &mut DeterministicRng,
+) -> Result<Vec<u8>, String> {
+    let entries: Vec<(&String, &JsonValue)> = obj.iter().rev().collect();
+    let indent = if rng.next_bool() { "  " } else { "\t" };
+    let mut out = String::from("{\n");
+    for (idx, (key, value)) in entries.iter().enumerate() {
+        let key_json = JsonValue::String((*key).clone())
+            .to_canonical_string()
+            .map_err(|err| format!("failed to encode legacy key {key:?}: {err}"))?;
+        let val_json = value
+            .to_canonical_string()
+            .map_err(|err| format!("failed to encode legacy value for {key:?}: {err}"))?;
+        out.push_str(indent);
+        out.push_str(&key_json);
+        out.push_str(" : ");
+        out.push_str(&val_json);
+        if idx + 1 < entries.len() {
+            out.push_str(" ,\n");
+        } else {
+            out.push('\n');
+        }
+    }
+    out.push_str("}\n");
+    Ok(out.into_bytes())
+}
+
+fn gen_valid_legacy_01(
+    rng: &mut DeterministicRng,
+) -> Result<(Vec<u8>, BTreeMap<String, String>), String> {
     let mut obj = BTreeMap::new();
     obj.insert(
         "tenant_id".to_owned(),
@@ -169,16 +153,19 @@ fn gen_valid_legacy_01(rng: &mut DeterministicRng) -> Vec<u8> {
     sig.insert("digest".to_owned(), JsonValue::String(gen_hex_digest(rng)));
     obj.insert("signature".to_owned(), JsonValue::Object(sig));
 
+    let mut expected_extras = BTreeMap::new();
     let extra_count = rng.next_usize(4);
     for idx in 0..extra_count {
         let key = format!("x_extra_{idx}_{}", gen_token(rng, 8));
-        obj.insert(key, JsonValue::String(gen_token(rng, 64)));
+        let val = gen_token(rng, 64);
+        obj.insert(key.clone(), JsonValue::String(val.clone()));
+        expected_extras.insert(key, val);
     }
 
-    JsonValue::Object(obj)
-        .to_canonical_string()
-        .unwrap_or_default()
-        .into_bytes()
+    // Emit noncanonical whitespace and reversed top-level member order so byte-for-byte
+    // preservation checks distinguish exact raw preservation from semantic equivalence.
+    let raw = format_noncanonical_object(&obj, rng)?;
+    Ok((raw, expected_extras))
 }
 
 fn gen_valid_native_02(rng: &mut DeterministicRng) -> Vec<u8> {
@@ -280,12 +267,15 @@ fn default_import_ctx() -> LegacyImportContext {
 
 #[test]
 fn evidence_legacy_adaptation_preserves_schema_and_execution_exclusion() -> Result<(), String> {
-    let iterations = iterations_from_env();
-    let mut rng = DeterministicRng::from_env(0x11);
+    let config = load_config(
+        "evidence_legacy_adaptation_preserves_schema_and_execution_exclusion",
+        0x11,
+    )?;
+    let mut rng = config.rng();
     let ctx = default_import_ctx();
 
-    for iter in 0..iterations {
-        let raw_legacy = gen_valid_legacy_01(&mut rng);
+    for iter in 0..config.iterations {
+        let (raw_legacy, expected_extras) = gen_valid_legacy_01(&mut rng)?;
 
         // Valid legacy 0.1 must validate as Legacy01 and be rejected at execution boundary.
         let validated = validate_evidence_schema_bytes(&raw_legacy)
@@ -299,21 +289,124 @@ fn evidence_legacy_adaptation_preserves_schema_and_execution_exclusion() -> Resu
         let proj_legacy = project_to_ocsf(&validated);
         assert!(proj_legacy.to_json_object().to_canonical_string().is_ok());
 
-        // Legacy signing payload must be deterministic and exclude `signature`.
-        if let Ok(text) = std::str::from_utf8(&raw_legacy)
-            && let Ok(parsed) = mcj1::parse(text)
-        {
-            let sig_payload = legacy_signing_payload(&parsed);
-            assert!(
-                sig_payload.is_ok(),
-                "iter={iter}: legacy_signing_payload failed"
-            );
-        }
+        // Legacy signing payload must parse cleanly, be byte-deterministic, equal the MCJ-1
+        // canonical bytes of the object without `signature`, and re-parse without `signature`.
+        let text = std::str::from_utf8(&raw_legacy)
+            .map_err(|err| format!("iter={iter}: generated legacy payload is not UTF-8: {err}"))?;
+        let parsed = mcj1::parse(text)
+            .map_err(|err| format!("iter={iter}: generated legacy payload failed parse: {err}"))?;
+        let canonical_full = parsed
+            .to_canonical_string()
+            .map_err(|err| format!("iter={iter}: canonicalization failed: {err}"))?;
+        assert_ne!(
+            raw_legacy.as_slice(),
+            canonical_full.as_bytes(),
+            "iter={iter}: generated legacy input must carry noncanonical formatting"
+        );
 
-        // Adaptation to 0.2 must succeed, pass 0.2 schema validation as Imported, and fail
-        // execution-authority exclusion fail-closed.
+        let sig_payload_first = legacy_signing_payload(&parsed).map_err(|err| {
+            format!("iter={iter}: legacy_signing_payload first call failed: {err}")
+        })?;
+        let sig_payload_second = legacy_signing_payload(&parsed).map_err(|err| {
+            format!("iter={iter}: legacy_signing_payload second call failed: {err}")
+        })?;
+        assert_eq!(
+            sig_payload_first, sig_payload_second,
+            "iter={iter}: legacy_signing_payload must be byte-deterministic"
+        );
+        let JsonValue::Object(mut without_signature) = parsed else {
+            return Err(format!(
+                "iter={iter}: parsed legacy record is not an object"
+            ));
+        };
+        assert!(
+            without_signature.remove("signature").is_some(),
+            "iter={iter}: generated legacy record must contain a signature member"
+        );
+        let expected_sig_payload = JsonValue::Object(without_signature)
+            .to_canonical_string()
+            .map_err(|err| format!("iter={iter}: expected signing payload failed: {err}"))?;
+        assert_eq!(
+            sig_payload_first.as_slice(),
+            expected_sig_payload.as_bytes(),
+            "iter={iter}: legacy_signing_payload must match MCJ-1 canonical bytes without signature"
+        );
+        let sig_payload_text = std::str::from_utf8(&sig_payload_first).map_err(|err| {
+            format!("iter={iter}: legacy_signing_payload output is not UTF-8: {err}")
+        })?;
+        let JsonValue::Object(reparsed_sig_payload) = mcj1::parse(sig_payload_text)
+            .map_err(|err| format!("iter={iter}: legacy_signing_payload failed re-parse: {err}"))?
+        else {
+            return Err(format!(
+                "iter={iter}: re-parsed legacy signing payload is not an object"
+            ));
+        };
+        assert!(
+            !reparsed_sig_payload.contains_key("signature"),
+            "iter={iter}: legacy_signing_payload must exclude signature member"
+        );
+
+        // Adaptation to 0.2 must succeed, preserve exact raw noncanonical legacy bytes and
+        // unmapped `x_extra_*` extension members, pass 0.2 schema validation as Imported, and
+        // fail execution-authority exclusion fail-closed.
         let adapted = adapt_legacy_01_to_02(&raw_legacy, &ctx, None)
             .map_err(|err| format!("iter={iter}: adapt_legacy_01_to_02 failed: {err}"))?;
+        let JsonValue::Object(ref adapted_obj) = adapted else {
+            return Err(format!("iter={iter}: adapted record is not an object"));
+        };
+        let Some(JsonValue::Object(legacy_source)) = adapted_obj.get("legacy_source") else {
+            return Err(format!(
+                "iter={iter}: adapted record missing legacy_source object"
+            ));
+        };
+        let Some(JsonValue::String(original_b64)) = legacy_source.get("original_bytes_b64") else {
+            return Err(format!(
+                "iter={iter}: legacy_source missing original_bytes_b64 string"
+            ));
+        };
+        let decoded_original = decode_standard(original_b64)
+            .map_err(|err| format!("iter={iter}: failed to decode original_bytes_b64: {err}"))?;
+        assert_eq!(
+            decoded_original, raw_legacy,
+            "iter={iter}: decoded original_bytes_b64 must match exact noncanonical input bytes"
+        );
+        let decoded_text = std::str::from_utf8(&decoded_original)
+            .map_err(|err| format!("iter={iter}: decoded original bytes are not UTF-8: {err}"))?;
+        let JsonValue::Object(decoded_obj) = mcj1::parse(decoded_text)
+            .map_err(|err| format!("iter={iter}: decoded original bytes failed parse: {err}"))?
+        else {
+            return Err(format!(
+                "iter={iter}: decoded original bytes are not an object"
+            ));
+        };
+        for (extra_key, extra_val) in &expected_extras {
+            assert_eq!(
+                decoded_obj.get(extra_key),
+                Some(&JsonValue::String(extra_val.clone())),
+                "iter={iter}: decoded original legacy object must preserve {extra_key}"
+            );
+        }
+        let Some(JsonValue::Array(unmapped_arr)) = legacy_source.get("unmapped_fields") else {
+            return Err(format!(
+                "iter={iter}: legacy_source missing unmapped_fields array"
+            ));
+        };
+        let mut unmapped_names = Vec::with_capacity(unmapped_arr.len());
+        for entry in unmapped_arr {
+            let JsonValue::String(name) = entry else {
+                return Err(format!(
+                    "iter={iter}: legacy_source.unmapped_fields contains non-string element"
+                ));
+            };
+            unmapped_names.push(name.clone());
+        }
+        unmapped_names.sort();
+        let expected_extra_keys: Vec<String> = expected_extras.keys().cloned().collect();
+        assert_eq!(
+            unmapped_names, expected_extra_keys,
+            "iter={iter}: legacy_source.unmapped_fields must match generated x_extra_* keys"
+        );
+
         let adapted_bytes = adapted
             .to_canonical_string()
             .map_err(|err| format!("iter={iter}: adapted canonical string failed: {err}"))?
@@ -338,13 +431,13 @@ fn evidence_legacy_adaptation_preserves_schema_and_execution_exclusion() -> Resu
 }
 
 #[test]
-fn evidence_arbitrary_and_mutated_inputs_never_panic() {
-    let iterations = iterations_from_env();
-    let mut rng = DeterministicRng::from_env(0x12);
+fn evidence_arbitrary_and_mutated_inputs_never_panic() -> Result<(), String> {
+    let config = load_config("evidence_arbitrary_and_mutated_inputs_never_panic", 0x12)?;
+    let mut rng = config.rng();
     let ctx = default_import_ctx();
     let verifier = RejectAllVerifier;
 
-    for iter in 0..iterations {
+    for iter in 0..config.iterations {
         let mut bytes = match iter % 4 {
             0 => {
                 let len = rng.next_usize(512);
@@ -355,9 +448,9 @@ fn evidence_arbitrary_and_mutated_inputs_never_panic() {
                 buf
             }
             1 => gen_valid_native_02(&mut rng),
-            2 => gen_valid_legacy_01(&mut rng),
+            2 => gen_valid_legacy_01(&mut rng)?.0,
             _ => {
-                let raw = gen_valid_legacy_01(&mut rng);
+                let raw = gen_valid_legacy_01(&mut rng)?.0;
                 adapt_legacy_01_to_02(&raw, &ctx, None)
                     .and_then(|v| v.to_canonical_string().map_err(EvidenceError::InvalidJson))
                     .map(String::into_bytes)
@@ -400,4 +493,5 @@ fn evidence_arbitrary_and_mutated_inputs_never_panic() {
         assert_eq!(decoded.as_deref(), Ok(raw_b64.as_slice()));
         let _ = decode_standard(&String::from_utf8_lossy(&bytes));
     }
+    Ok(())
 }

@@ -12,5 +12,8 @@ publish.workspace = true
 munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
 munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
 
+[dev-dependencies]
+munio-test-support = { version = "=0.1.0", path = "../munio-test-support" }
+
 [lints]
 workspace = true

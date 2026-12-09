@@ -7880,42 +7880,24 @@ mod tests {
     }
 
     #[test]
-    fn floor_persisted_decoders_property_roundtrip_and_no_panic() -> Result<(), LocalStoreError> {
-        let iterations = std::env::var("MUNIO_FUZZ_ITERATIONS")
-            .ok()
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(256);
-        let mut state = std::env::var("MUNIO_FUZZ_SEED")
-            .ok()
-            .and_then(|raw| {
-                raw.strip_prefix("0x").map_or_else(
-                    || raw.parse::<u64>().ok(),
-                    |hex| u64::from_str_radix(hex, 16).ok(),
-                )
-            })
-            .unwrap_or(0x464c_4f4f_5250_524f)
-            ^ 0x21;
-        let mut next_u64 = || {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
+    fn floor_persisted_decoders_property_roundtrip_and_no_panic() -> Result<(), String> {
+        let config = munio_test_support::PropRunConfig::from_env(0x464c_4f4f_5250_524f, 0x21)
+            .map_err(|err| err.to_string())?;
+        config.announce("floor_persisted_decoders_property_roundtrip_and_no_panic");
+        let mut rng = config.rng();
 
-        for iter in 0..iterations {
+        for iter in 0..config.iterations {
             let mut digest_bytes = [0_u8; 64];
             for chunk in digest_bytes.as_chunks_mut::<8>().0 {
-                chunk.copy_from_slice(&next_u64().to_le_bytes());
+                chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
             }
             let digest = Sha512Digest::from_bytes(digest_bytes);
             let tenant = TenantId::parse(&format!(
                 "11111111-2222-3333-4444-{:012x}",
-                next_u64() & 0xffff_ffff_ffff
+                rng.next_u64() & 0xffff_ffff_ffff
             ))
-            .map_err(|_| LocalStoreError::InvalidInput("tenant"))?;
-            let epoch = next_u64();
+            .map_err(|err| format!("tenant parse failed: {err}"))?;
+            let epoch = rng.next_u64();
 
             let cp = FloorCheckpoint {
                 tenant_id: tenant.clone(),
@@ -7923,32 +7905,40 @@ mod tests {
                 state_digest: digest,
             };
             let encoded_cp = encode_checkpoint(&cp);
-            assert_eq!(decode_checkpoint(&encoded_cp)?, cp);
+            assert_eq!(
+                decode_checkpoint(&encoded_cp).map_err(|err| err.to_string())?,
+                cp
+            );
 
             let pending = PendingAdvance {
                 tenant_id: tenant,
-                trust_root_id: next_u64(),
-                role_id: next_u64(),
-                sequence: next_u64(),
+                trust_root_id: rng.next_u64(),
+                role_id: rng.next_u64(),
+                sequence: rng.next_u64(),
                 checkpoint_digest: digest,
             };
             let encoded_pending = encode_pending(&pending);
-            assert_eq!(decode_pending(&encoded_pending)?, pending);
+            assert_eq!(
+                decode_pending(&encoded_pending).map_err(|err| err.to_string())?,
+                pending
+            );
 
             let wal = CommitWalEntry {
                 pending,
-                anchor: if (next_u64() & 1) == 0 {
-                    Some(cp)
-                } else {
-                    None
-                },
+                anchor: if rng.next_bool() { Some(cp) } else { None },
             };
             let encoded_wal = encode_wal(&wal);
-            assert_eq!(decode_wal(&encoded_wal)?, wal);
+            assert_eq!(
+                decode_wal(&encoded_wal).map_err(|err| err.to_string())?,
+                wal
+            );
 
-            let gen_num = (next_u64() % u64::MAX).saturating_add(1);
+            let gen_num = (rng.next_u64() % u64::MAX).saturating_add(1);
             let encoded_meta = encode_floor_generations_meta(gen_num);
-            assert_eq!(decode_floor_generations_meta(&encoded_meta)?, gen_num);
+            assert_eq!(
+                decode_floor_generations_meta(&encoded_meta).map_err(|err| err.to_string())?,
+                gen_num
+            );
 
             // Mutated and arbitrary strings must never panic; any admitted decode must round-trip.
             let mut raw = match iter % 4 {
@@ -7958,26 +7948,37 @@ mod tests {
                 _ => encoded_meta.into_bytes(),
             };
             if !raw.is_empty() {
-                let flips = 1 + usize::try_from(next_u64() % 4).unwrap_or(0);
+                let flips = 1 + rng.next_usize(4);
                 for _ in 0..flips {
-                    let pos = usize::try_from(next_u64()).unwrap_or(0) % raw.len();
-                    raw[pos] = u8::try_from(next_u64() & 0xff).unwrap_or(0);
+                    let pos = rng.next_usize(raw.len());
+                    raw[pos] = rng.next_u8();
                 }
             }
             let text = String::from_utf8_lossy(&raw);
             if let Ok(decoded) = decode_checkpoint(&text) {
-                assert_eq!(decode_checkpoint(&encode_checkpoint(&decoded))?, decoded);
+                assert_eq!(
+                    decode_checkpoint(&encode_checkpoint(&decoded))
+                        .map_err(|err| err.to_string())?,
+                    decoded
+                );
             }
             if let Ok(decoded) = decode_pending(&text) {
-                assert_eq!(decode_pending(&encode_pending(&decoded))?, decoded);
+                assert_eq!(
+                    decode_pending(&encode_pending(&decoded)).map_err(|err| err.to_string())?,
+                    decoded
+                );
             }
             if let Ok(decoded) = decode_wal(&text) {
-                assert_eq!(decode_wal(&encode_wal(&decoded))?, decoded);
+                assert_eq!(
+                    decode_wal(&encode_wal(&decoded)).map_err(|err| err.to_string())?,
+                    decoded
+                );
             }
             if let Ok(decoded) = decode_floor_generations_meta(&text) {
                 assert!(decoded > 0);
                 assert_eq!(
-                    decode_floor_generations_meta(&encode_floor_generations_meta(decoded))?,
+                    decode_floor_generations_meta(&encode_floor_generations_meta(decoded))
+                        .map_err(|err| err.to_string())?,
                     decoded
                 );
             }

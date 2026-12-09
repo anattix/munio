@@ -8,6 +8,7 @@ members = [
     "crates/munio-kernel",
     "crates/munio-store-local",
     "crates/munio-support-profiles",
+    "crates/munio-test-support",
     "xtask",
 ]
 resolver = "3"

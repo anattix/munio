@@ -132,11 +132,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   unreachable user-assertion rejection, and
   sunset-governed `cover_exempt` cap/owner/issue/review-date policy (`ci/gates.toml`), and zero
   third-party dependencies.
-- Dependency-free deterministic generative parser property targets across `munio-contracts`
-  (`MCJ-1` canonicalization idempotence and `MNB-1` header/full-range path admission),
-  `munio-evidence` (`0.2` schema admission and legacy `0.1` read-only adaptation), and
-  `munio-store-local` (persisted floor, receipt-journal, and staging record decoders), exercised on
-  a bounded schedule in `.github/workflows/scheduled.yml`.
+- Dependency-free deterministic generative parser property targets backed by a shared unpublished
+  test-support crate (`munio-test-support` with strict fail-closed `MUNIO_FUZZ_SEED` /
+  `MUNIO_FUZZ_ITERATIONS` validation, `0x`/`0X` hex seed parsing, documented iteration ceilings,
+  and per-target seed/budget logging) across `munio-contracts` (`MCJ-1` canonicalization
+  idempotence and `MNB-1` header/full-range path admission), `munio-evidence` (`0.2` schema
+  admission and lossless legacy `0.1` read-only adaptation with byte-for-byte original and
+  signing-payload verification), and `munio-store-local` (persisted floor, receipt-journal, and
+  staging record decoders with structured malformed-input rejection), exercised on a bounded
+  varying-seed schedule in `.github/workflows/scheduled.yml`.
 
 ### Changed
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper

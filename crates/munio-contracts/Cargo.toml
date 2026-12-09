@@ -13,5 +13,8 @@ default = []
 # Opt-in API-surface feature gate exposing `AssertedCustodySeal::ASSERTED_SEAL` for caller-asserted sealing.
 custody-seal-gate = []
 
+[dev-dependencies]
+munio-test-support = { version = "=0.1.0", path = "../munio-test-support" }
+
 [lints]
 workspace = true

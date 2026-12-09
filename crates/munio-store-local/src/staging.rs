@@ -3263,43 +3263,136 @@ mod tests {
     }
 
     #[test]
-    fn staging_persisted_framing_decoders_property_invariants() -> Result<(), LocalStoreError> {
-        let iterations = std::env::var("MUNIO_FUZZ_ITERATIONS")
-            .ok()
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(256);
-        let mut state = std::env::var("MUNIO_FUZZ_SEED")
-            .ok()
-            .and_then(|raw| {
-                raw.strip_prefix("0x").map_or_else(
-                    || raw.parse::<u64>().ok(),
-                    |hex| u64::from_str_radix(hex, 16).ok(),
-                )
-            })
-            .unwrap_or(0x5354_4147_4550_524f)
-            ^ 0x23;
-        let mut next_u64 = || {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
+    fn staging_persisted_framing_decoders_property_invariants() -> Result<(), String> {
+        let config = munio_test_support::PropRunConfig::from_env(0x5354_4147_4550_524f, 0x23)
+            .map_err(|err| err.to_string())?;
+        config.announce("staging_persisted_framing_decoders_property_invariants");
+        let mut rng = config.rng();
 
-        for _ in 0..iterations {
-            let val = next_u64();
+        // Structured malformed decimal strings (leading zeros, signs, whitespace, overflow) must
+        // always fail closed.
+        for malformed_dec in [
+            "",
+            "00",
+            "01",
+            "000",
+            "+0",
+            "+1",
+            "-0",
+            "-1",
+            " 1",
+            "1 ",
+            "1\n",
+            "0x1",
+            "1a",
+            "18446744073709551616",
+            "99999999999999999999999999999",
+        ] {
+            assert!(
+                parse_canonical_u64(malformed_dec, "malformed").is_err(),
+                "expected malformed decimal {malformed_dec:?} to be rejected"
+            );
+        }
+
+        // Structured malformed LF-framed payloads (CR bytes or missing trailing LF) must always
+        // fail closed.
+        for malformed_frame in [
+            "\r",
+            "\r\n",
+            "abc\r\n",
+            "a\rb\n",
+            "line1\nline2\r\n",
+            "a",
+            "abc",
+            "line1\nline2",
+            "\nline2",
+        ] {
+            assert!(
+                split_lf_lines(malformed_frame, "cr").is_err(),
+                "expected malformed LF frame {malformed_frame:?} to be rejected"
+            );
+        }
+
+        // Deliberate valid empty-line and multi-line LF-framed payloads must parse to exact lines
+        // and reconstruct byte-for-byte.
+        let valid_frames: &[(&str, &[&str])] = &[
+            ("", &[]),
+            ("\n", &[""]),
+            ("\n\n", &["", ""]),
+            ("alpha\n", &["alpha"]),
+            ("alpha\n\nbeta\n", &["alpha", "", "beta"]),
+            ("\nalpha\nbeta\n\n", &["", "alpha", "beta", ""]),
+        ];
+        for &(payload, expected) in valid_frames {
+            let parsed = split_lf_lines(payload, "cr").map_err(|err| err.to_string())?;
+            assert_eq!(parsed.as_slice(), expected);
+            let reconstructed = if parsed.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", parsed.join("\n"))
+            };
+            assert_eq!(reconstructed, payload);
+        }
+
+        for _ in 0..config.iterations {
+            let val = rng.next_u64();
             let decimal = val.to_string();
-            assert_eq!(parse_canonical_u64(&decimal, "test")?, val);
+            assert_eq!(
+                parse_canonical_u64(&decimal, "test").map_err(|err| err.to_string())?,
+                val
+            );
 
-            let gen_num = (next_u64() % 99_999_999).saturating_add(1);
+            // Generated structured invalid decimals derived from `val`.
+            let leading_zero = format!("0{decimal}");
+            assert!(parse_canonical_u64(&leading_zero, "leading-zero").is_err());
+            let plus_prefixed = format!("+{decimal}");
+            assert!(parse_canonical_u64(&plus_prefixed, "plus-prefix").is_err());
+            let overflowed = format!("{}0{}", u64::MAX, val % 10);
+            assert!(parse_canonical_u64(&overflowed, "overflow").is_err());
+
+            let gen_num = (rng.next_u64() % 99_999_999).saturating_add(1);
             let suffix = format!("{gen_num:08}");
-            assert_eq!(parse_generation_suffix(&suffix)?, gen_num);
+            assert_eq!(
+                parse_generation_suffix(&suffix).map_err(|err| err.to_string())?,
+                gen_num
+            );
 
-            let len = usize::try_from(next_u64() % 256).unwrap_or(0);
+            // Generated valid multi-line (with deliberate empty lines) and structured invalid
+            // (CR-injected and missing-final-LF) framed strings.
+            let line_count = 1 + rng.next_usize(6);
+            let mut expected_lines = Vec::with_capacity(line_count);
+            for _ in 0..line_count {
+                if rng.next_usize(3) == 0 {
+                    expected_lines.push(String::new());
+                } else {
+                    let seg_len = 1 + rng.next_usize(16);
+                    let mut line = String::with_capacity(seg_len);
+                    for _ in 0..seg_len {
+                        let ch = char::from(b'a' + u8::try_from(rng.next_usize(26)).unwrap_or(0));
+                        line.push(ch);
+                    }
+                    expected_lines.push(line);
+                }
+            }
+            let valid_framed = format!("{}\n", expected_lines.join("\n"));
+            let parsed_lines =
+                split_lf_lines(&valid_framed, "cr").map_err(|err| err.to_string())?;
+            let expected_refs: Vec<&str> = expected_lines.iter().map(String::as_str).collect();
+            assert_eq!(parsed_lines, expected_refs);
+            assert_eq!(format!("{}\n", parsed_lines.join("\n")), valid_framed);
+
+            let cr_framed = format!("{}\r\n", expected_lines.join("\n"));
+            assert!(split_lf_lines(&cr_framed, "cr").is_err());
+            let mut unterminated = expected_lines.join("\n");
+            if unterminated.is_empty() || unterminated.ends_with('\n') {
+                unterminated.push('x');
+            }
+            assert!(split_lf_lines(&unterminated, "cr").is_err());
+
+            let len = rng.next_usize(256);
             let mut bytes = Vec::with_capacity(len);
             for _ in 0..len {
-                bytes.push(u8::try_from(next_u64() & 0xff).unwrap_or(0));
+                bytes.push(rng.next_u8());
             }
             let text = String::from_utf8_lossy(&bytes);
 
