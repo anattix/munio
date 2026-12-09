@@ -178,6 +178,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - Removed machine-speed-dependent wall-clock duration assertions from `xtask`'s hygiene work-budget
   unit test (`bounded_reads_hash_memoization_and_standards_citations_enforce_budgets`), retaining
   deterministic repeated-token acceptance and adversarial work-budget fail-closed assertions.
+- Added a checked streaming domain-separated SHA-256 hasher (`munio_crypto::digest::Sha256DomainHasher`,
+  with opaque `Debug` formatting and internal block-buffer clearing after compression) and replaced
+  cached `munio-store-local` receipt-journal and floor-store prefix and rolling `4 KiB` chunk
+  fingerprints with domain-separated SHA-256 using dedicated registered tags
+  (`DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256`, `DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256`), enforcing
+  `MAX_JOURNAL_FILE_BYTES` across configurable receipt-journal byte bounds and state-preserving
+  updates on `ChunkedPrefixDigest` errors while preserving bounded streaming prefix verification,
+  the `4096`-byte unchanged-read rolling check, persisted `rotation.wal` commitments, and non-Unix
+  invalidation.
 - Hardened `xtask` process-group supervision (`quality.rs`) to normalize supervisor status
   paths to absolute paths under `std::env::temp_dir()`, open completion metadata with Unix
   nonblocking and no-follow flags (`O_NONBLOCK | O_NOFOLLOW`), verify regular-file handles, cap

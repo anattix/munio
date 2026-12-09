@@ -100,6 +100,7 @@ pub(crate) fn checked_sha256_length_within(
 }
 
 /// Streaming FIPS 180-4 SHA-256 hasher.
+#[derive(Clone)]
 pub(crate) struct Sha256Hasher {
     state: [u32; 8],
     buffer: [u8; 64],
@@ -107,6 +108,12 @@ pub(crate) struct Sha256Hasher {
     total_bytes: u64,
     max_bytes: u64,
     overflowed: bool,
+}
+
+impl core::fmt::Debug for Sha256Hasher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Sha256Hasher").finish_non_exhaustive()
+    }
 }
 
 impl Sha256Hasher {
@@ -148,6 +155,7 @@ impl Sha256Hasher {
             if self.buffer_len == 64 {
                 let block = self.buffer;
                 compress(&mut self.state, &block);
+                self.buffer.fill(0);
                 self.buffer_len = 0;
             }
         }
@@ -195,6 +203,8 @@ impl Sha256Hasher {
         self.buffer[56..64].copy_from_slice(&total_bits.to_be_bytes());
         let block = self.buffer;
         compress(&mut self.state, &block);
+        self.buffer.fill(0);
+        self.buffer_len = 0;
 
         let mut out = [0u8; 32];
         for (idx, word) in self.state.iter().enumerate() {
@@ -297,5 +307,21 @@ mod tests {
         let mut bit_overflow = Sha256Hasher::new();
         bit_overflow.total_bytes = max_bytes + 1;
         assert_eq!(bit_overflow.try_finalize(), Err(DigestError::InputTooLong));
+    }
+
+    #[test]
+    fn sha256_clears_staging_buffer_after_compressing_filled_block() -> Result<(), DigestError> {
+        let mut hasher = Sha256Hasher::new();
+        hasher.try_update(&[0xABu8; 30])?;
+        assert_eq!(hasher.buffer_len, 30);
+        hasher.try_update(&[0xCDu8; 34])?;
+        assert_eq!(hasher.buffer_len, 0);
+        assert_eq!(hasher.buffer, [0u8; 64]);
+
+        hasher.try_update(&[0x5Au8; 5])?;
+        assert_eq!(hasher.buffer_len, 5);
+        assert_eq!(&hasher.buffer[..5], &[0x5Au8; 5]);
+        assert_eq!(&hasher.buffer[5..], &[0u8; 59]);
+        Ok(())
     }
 }

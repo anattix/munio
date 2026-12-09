@@ -68,6 +68,24 @@ pub const ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE: &str =
 pub const DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256: &[u8] =
     b"munio:store:rotation-wal-sealed-next:sha256:v1\0";
 
+/// Canonical profile identifier for local store cached journal whole-prefix SHA-256 fingerprints
+/// (domain tag without trailing NUL).
+pub const JOURNAL_PREFIX_FINGERPRINT_DIGEST_PROFILE: &str =
+    "munio:store:journal-prefix-fingerprint:sha256:v1";
+
+/// Domain-separation prefix for local store cached journal whole-prefix SHA-256 fingerprints.
+pub const DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256: &[u8] =
+    b"munio:store:journal-prefix-fingerprint:sha256:v1\0";
+
+/// Canonical profile identifier for local store cached journal rolling-chunk SHA-256 fingerprints
+/// (domain tag without trailing NUL).
+pub const JOURNAL_CHUNK_FINGERPRINT_DIGEST_PROFILE: &str =
+    "munio:store:journal-chunk-fingerprint:sha256:v1";
+
+/// Domain-separation prefix for local store cached journal rolling-chunk SHA-256 fingerprints.
+pub const DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256: &[u8] =
+    b"munio:store:journal-chunk-fingerprint:sha256:v1\0";
+
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -164,6 +182,14 @@ pub const DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG: DomainTag<'static> =
 /// digests.
 pub const DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256);
+
+/// Validated [`DomainTag`] for local store cached journal whole-prefix SHA-256 fingerprints.
+pub const DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256);
+
+/// Validated [`DomainTag`] for local store cached journal rolling-chunk SHA-256 fingerprints.
+pub const DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256);
 
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,6 +511,16 @@ mod tests {
                 ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
                 DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
+            ),
+            (
+                JOURNAL_PREFIX_FINGERPRINT_DIGEST_PROFILE,
+                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256,
+                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            ),
+            (
+                JOURNAL_CHUNK_FINGERPRINT_DIGEST_PROFILE,
+                DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256,
+                DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG,
             ),
         ];
 

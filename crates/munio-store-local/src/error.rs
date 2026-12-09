@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use munio_crypto::digest::DigestError;
 use munio_kernel::KernelError;
 use munio_kernel::trust::AdvanceOutcome;
 
@@ -45,6 +46,8 @@ pub enum LocalStoreError {
     LockContended,
     /// Internal in-process synchronization state was poisoned by a prior panic.
     PoisonedState(&'static str),
+    /// Cryptographic digest computation rejected an input violating algorithm bounds.
+    Digest(DigestError),
     /// Underlying filesystem IO failure.
     Io(std::io::Error),
 }
@@ -84,6 +87,7 @@ impl fmt::Display for LocalStoreError {
                     "local store internal synchronization state poisoned: {msg}"
                 )
             }
+            Self::Digest(err) => write!(f, "local store digest error: {err}"),
             Self::Io(err) => write!(f, "local store IO error: {err}"),
         }
     }
@@ -93,6 +97,7 @@ impl std::error::Error for LocalStoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Kernel(err) => Some(err),
+            Self::Digest(err) => Some(err),
             Self::Io(err) => Some(err),
             Self::AnchorNotCommitted(_)
             | Self::UnsupportedOperation(_)
@@ -113,6 +118,12 @@ impl std::error::Error for LocalStoreError {
 impl From<KernelError> for LocalStoreError {
     fn from(err: KernelError) -> Self {
         Self::Kernel(err)
+    }
+}
+
+impl From<DigestError> for LocalStoreError {
+    fn from(err: DigestError) -> Self {
+        Self::Digest(err)
     }
 }
 
