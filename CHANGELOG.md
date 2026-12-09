@@ -37,7 +37,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   release-validated domain separation tags (`munio-contracts::digest::{DomainTag, DomainTagError}`)
   and centralized rotation-WAL SHA-256 domain separation constants, and streaming domain-separated
   SHA-256 / SHA-512 hashing (`munio-crypto::digest::{sha256_domain, sha512_domain}`).
-- Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `VerifiedAnchor`,
+- Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `AssertedAnchor`,
   `MAX_ADMITTED_FLOOR_EPOCH`, `MAX_ANCHORED_EPOCH_ADVANCE`, `FloorJournalCompaction`,
   `FloorJournalRepair`, `FloorJournalStatus`, `FloorDirQuarantine`, `PendingIntentWithdrawal`) with
   write-ahead commit recovery (`commit.wal` with dedicated `MAX_COMMIT_WAL_RECORD_BYTES` /
