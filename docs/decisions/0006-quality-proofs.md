@@ -49,6 +49,15 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   full-workspace sweep. Shard workers verify the plan digest, schema, `HEAD`, clean tree, shard
   membership, and `ci/gates.toml` targets without local fallback. Pushes to `main` and nightly
   scheduled CI runs unconditionally execute the full-workspace mutation sweep.
+- **2026-12-09:** Expanded scoped pull-request mutation planning from changed files to
+  package-complete target selection. When a pull request touches only declared non-`xtask`
+  mutation target files (plus explicitly allowlisted inert paths), `xtask/src/mutants.rs` resolves
+  each changed target to its owning workspace package from root `Cargo.toml` (`[workspace].members`)
+  and includes every declared mutation target file in each touched package in canonical
+  `ci/gates.toml` order. This closes intra-package test-edit gaps where tests in one declared file
+  kill mutants in a sibling file of the same crate; shard workers enforce the same package-complete
+  invariant before executing `cargo mutants`. Cross-package test coupling remains covered by the
+  unconditional full-workspace mutation sweep on `main` pushes and nightly scheduled CI runs.
 
 ## Alternatives Considered
 
