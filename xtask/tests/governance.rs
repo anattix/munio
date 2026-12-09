@@ -723,6 +723,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_surrogate_pair_unicode_escape_decoding --solver cadical",
             "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_utf16_code_unit_order_char_pairs --solver cadical",
             "kani -p munio-kernel --exact --harness quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count --solver cadical",
+            "kani -p munio-kernel --exact --harness trust::kani_proofs::kani_evaluate_trust_floor_typed_mapping --solver cadical",
             "kani -p munio-kernel --exact --harness trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest --solver cadical",
             "kani -p munio-store-local --exact --harness floor_store::kani_proofs::kani_wal_frame_roundtrip_and_framing_rejection --solver cadical",
             "kani -p munio-store-local --exact --harness floor_store::kani_proofs::kani_wal_frame_arbitrary_input_strict_grammar --solver cadical",

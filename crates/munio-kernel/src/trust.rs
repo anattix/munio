@@ -1044,6 +1044,160 @@ mod kani_proofs {
         kani::cover!(decision == RestoreDecision::DigestMismatch);
         kani::cover!(decision == RestoreDecision::Refused);
     }
+
+    /// Bounded typed wrapper proof verifying `evaluate_trust_floor` against
+    /// `evaluate_trust_floor_core`.
+    ///
+    /// Scope:
+    /// - Tenant identity selects between two fixed valid `TenantId` values differing in their
+    ///   final character (`candidate` uses `t0`; `current` and `anchor` independently choose `t0`
+    ///   or `t1`).
+    /// - Anchor/candidate digest equality uses one symbolic 64-byte anchor `Sha512Digest`, with
+    ///   `candidate` either matching it or flipping the least-significant bit (`^= 1u8`) at one
+    ///   symbolic byte index `< 64`.
+    #[kani::proof]
+    #[kani::unwind(66)]
+    #[kani::solver(cadical)]
+    fn kani_evaluate_trust_floor_typed_mapping() {
+        let Ok(t0) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab") else {
+            unreachable!();
+        };
+        let Ok(t1) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac") else {
+            unreachable!();
+        };
+        let current_present: bool = kani::any();
+        let current_same_tenant: bool = kani::any();
+        let current_cp = current_present.then(|| FloorCheckpoint {
+            tenant_id: if current_same_tenant {
+                t0.clone()
+            } else {
+                t1.clone()
+            },
+            epoch: kani::any(),
+            state_digest: Sha512Digest::from_bytes([0u8; 64]),
+        });
+
+        let anchor_present: bool = kani::any();
+        let anchor_same_tenant: bool = kani::any();
+        let anchor_digest_bytes: [u8; 64] = kani::any();
+        let mut candidate_digest_bytes = anchor_digest_bytes;
+        let anchor_same_digest: bool = kani::any();
+        if !anchor_same_digest {
+            let diff_byte_idx: usize = kani::any();
+            kani::assume(diff_byte_idx < 64);
+            candidate_digest_bytes[diff_byte_idx] ^= 1u8;
+        }
+        let anchor_cp = anchor_present.then(|| FloorCheckpoint {
+            tenant_id: if anchor_same_tenant { t0.clone() } else { t1 },
+            epoch: kani::any(),
+            state_digest: Sha512Digest::from_bytes(anchor_digest_bytes),
+        });
+
+        let candidate = FloorCheckpoint {
+            tenant_id: t0,
+            epoch: kani::any(),
+            state_digest: Sha512Digest::from_bytes(candidate_digest_bytes),
+        };
+
+        let current = current_cp.as_ref();
+        let anchor = anchor_cp.as_ref();
+        let result = evaluate_trust_floor(current, anchor, &candidate);
+
+        let expected = evaluate_trust_floor_core(
+            current.map(|c| (current_same_tenant, c.epoch)),
+            anchor.map(|a| (anchor_same_tenant, a.epoch, anchor_same_digest)),
+            candidate.epoch,
+        );
+        // Compare exact trust-floor variants directly instead of invoking derived
+        // `PartialEq`/`Debug` across unrelated `KernelError` string-bearing variants.
+        let outcomes_equal = match (&result, &expected) {
+            (
+                Ok(FloorAdmission::Accepted { new_epoch: a }),
+                Ok(FloorAdmission::Accepted { new_epoch: b }),
+            ) => a == b,
+            (Err(KernelError::EpochExhausted), Err(KernelError::EpochExhausted))
+            | (Err(KernelError::TenantMismatch), Err(KernelError::TenantMismatch))
+            | (Err(KernelError::AnchorDigestMismatch), Err(KernelError::AnchorDigestMismatch)) => {
+                true
+            }
+            (
+                Err(KernelError::TrustFloorDowngrade {
+                    current: c1,
+                    candidate: k1,
+                }),
+                Err(KernelError::TrustFloorDowngrade {
+                    current: c2,
+                    candidate: k2,
+                }),
+            ) => c1 == c2 && k1 == k2,
+            (
+                Err(KernelError::AnchorEpochAhead {
+                    anchor: a1,
+                    candidate: k1,
+                }),
+                Err(KernelError::AnchorEpochAhead {
+                    anchor: a2,
+                    candidate: k2,
+                }),
+            ) => a1 == a2 && k1 == k2,
+            (
+                Err(KernelError::EpochJumpNotPermitted {
+                    expected: e1,
+                    candidate: k1,
+                }),
+                Err(KernelError::EpochJumpNotPermitted {
+                    expected: e2,
+                    candidate: k2,
+                }),
+            ) => e1 == e2 && k1 == k2,
+            _ => false,
+        };
+        assert!(outcomes_equal);
+
+        // Independent typed post-conditions on every accepted checkpoint.
+        if let Ok(FloorAdmission::Accepted { new_epoch }) = result {
+            assert!(new_epoch == candidate.epoch);
+            assert!(new_epoch >= 1 && new_epoch < u64::MAX);
+            if let Some(c) = current {
+                assert!(current_same_tenant);
+                assert!(candidate.epoch > c.epoch);
+            }
+            if let Some(a) = anchor {
+                assert!(anchor_same_tenant);
+                assert!(candidate.epoch >= a.epoch);
+                if candidate.epoch == a.epoch {
+                    assert!(anchor_same_digest);
+                }
+            }
+        }
+        // Independent typed rejection invariants for cross-tenant and equal-epoch digest mismatch.
+        let exhausted = candidate.epoch == u64::MAX
+            || current.is_some_and(|c| c.epoch == u64::MAX)
+            || anchor.is_some_and(|a| a.epoch == u64::MAX);
+        if !exhausted {
+            if current.is_some() && !current_same_tenant {
+                assert!(matches!(result, Err(KernelError::TenantMismatch)));
+            }
+            if let Some(a) = anchor
+                && current.is_none_or(|c| current_same_tenant && candidate.epoch > c.epoch)
+            {
+                if !anchor_same_tenant {
+                    assert!(matches!(result, Err(KernelError::TenantMismatch)));
+                } else if candidate.epoch == a.epoch && candidate.epoch > 0 && !anchor_same_digest {
+                    assert!(matches!(result, Err(KernelError::AnchorDigestMismatch)));
+                }
+            }
+        }
+
+        kani::cover!(matches!(result, Ok(FloorAdmission::Accepted { .. })));
+        kani::cover!(
+            matches!(result, Ok(FloorAdmission::Accepted { .. }))
+                && anchor.is_some_and(|a| a.epoch == candidate.epoch)
+        );
+        kani::cover!(matches!(result, Err(KernelError::TenantMismatch)));
+        kani::cover!(matches!(result, Err(KernelError::AnchorDigestMismatch)));
+        kani::cover!(matches!(result, Err(KernelError::AnchorEpochAhead { .. })));
+    }
 }
 
 #[cfg(test)]

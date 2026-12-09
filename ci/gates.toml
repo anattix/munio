@@ -191,6 +191,7 @@ harnesses = [
     "munio_kernel::authz_gate::kani_proofs::kani_authz_truth_table",
     "munio_kernel::protection::kani_proofs::kani_protected_class_requires_sealed",
     "munio_kernel::quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count",
+    "munio_kernel::trust::kani_proofs::kani_evaluate_trust_floor_typed_mapping",
     "munio_kernel::trust::kani_proofs::kani_floor_anchor_reconcile",
     "munio_kernel::trust::kani_proofs::kani_floor_commit_requires_anchor_ack",
     "munio_kernel::trust::kani_proofs::kani_profile_selection_genesis_only_null",
