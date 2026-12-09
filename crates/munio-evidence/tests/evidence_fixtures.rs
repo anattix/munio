@@ -3298,7 +3298,9 @@ fn pinned_signature_policy_enforces_namespace_isolation_and_config_validation()
         })
     );
 
-    // Register historical 0.1 key; duplicate and Historical01 -> Current02 reuse rejected.
+    // Register historical 0.1 key; duplicate, same-context/cross-context alias, and
+    // Historical01 -> Current02 reuse rejected while same-identity registration in the other
+    // historical context succeeds.
     let historical_key = PinnedSignerKey::new("ed25519", b"historical-key-01".to_vec())?;
     policy.register(
         SignatureContext::LegacyOuterRecord,
@@ -3325,11 +3327,220 @@ fn pinned_signature_policy_enforces_namespace_isolation_and_config_validation()
             signer: "legacy-signer".to_owned(),
         })
     );
+    // Same-context alias (LegacyOuterRecord -> LegacyOuterRecord) rejected with same or different
+    // algorithm.
+    assert_eq!(
+        policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "legacy-alias",
+            historical_key.clone(),
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "legacy-signer".to_owned(),
+            attempted_context: SignatureContext::LegacyOuterRecord,
+            attempted_signer: "legacy-alias".to_owned(),
+        })
+    );
+    assert_eq!(
+        policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "legacy-alias-diff-alg",
+            PinnedSignerKey::new("legacy-alt-alg", b"historical-key-01".to_vec())?,
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "legacy-signer".to_owned(),
+            attempted_context: SignatureContext::LegacyOuterRecord,
+            attempted_signer: "legacy-alias-diff-alg".to_owned(),
+        })
+    );
+    // Cross-context alias (LegacyOuterRecord -> EmbeddedLegacyOriginal) rejected.
+    assert_eq!(
+        policy.register(
+            SignatureContext::EmbeddedLegacyOriginal,
+            "legacy-embed-alias",
+            historical_key.clone(),
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "legacy-signer".to_owned(),
+            attempted_context: SignatureContext::EmbeddedLegacyOriginal,
+            attempted_signer: "legacy-embed-alias".to_owned(),
+        })
+    );
+    assert!(
+        policy
+            .lookup(
+                SignatureContext::EmbeddedLegacyOriginal,
+                "legacy-embed-alias"
+            )
+            .is_none()
+    );
+    // Same signer identity registering the same key in EmbeddedLegacyOriginal succeeds.
+    policy.register(
+        SignatureContext::EmbeddedLegacyOriginal,
+        "legacy-signer",
+        historical_key.clone(),
+    )?;
+    assert_eq!(
+        policy.lookup(SignatureContext::EmbeddedLegacyOriginal, "legacy-signer"),
+        Some(&historical_key)
+    );
+    // Reverse registration order: EmbeddedLegacyOriginal first, then aliases in both contexts
+    // rejected and same-signer LegacyOuterRecord registration succeeds.
+    let historical_key_2 = PinnedSignerKey::new("ed25519", b"historical-key-02".to_vec())?;
+    policy.register(
+        SignatureContext::EmbeddedLegacyOriginal,
+        "legacy-embed-first",
+        historical_key_2.clone(),
+    )?;
+    assert_eq!(
+        policy.register(
+            SignatureContext::EmbeddedLegacyOriginal,
+            "legacy-embed-second",
+            historical_key_2.clone(),
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::EmbeddedLegacyOriginal,
+            existing_signer: "legacy-embed-first".to_owned(),
+            attempted_context: SignatureContext::EmbeddedLegacyOriginal,
+            attempted_signer: "legacy-embed-second".to_owned(),
+        })
+    );
+    assert_eq!(
+        policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "legacy-direct-alias",
+            historical_key_2.clone(),
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::EmbeddedLegacyOriginal,
+            existing_signer: "legacy-embed-first".to_owned(),
+            attempted_context: SignatureContext::LegacyOuterRecord,
+            attempted_signer: "legacy-direct-alias".to_owned(),
+        })
+    );
+    policy.register(
+        SignatureContext::LegacyOuterRecord,
+        "legacy-embed-first",
+        historical_key_2.clone(),
+    )?;
+    assert_eq!(
+        policy.lookup(SignatureContext::LegacyOuterRecord, "legacy-embed-first"),
+        Some(&historical_key_2)
+    );
     assert_eq!(
         policy.register(
             SignatureContext::OuterRecord,
             "promoted-legacy",
             historical_key,
+        ),
+        Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+            existing: SignatureKeyNamespace::Historical01,
+            attempted: SignatureKeyNamespace::Current02,
+        })
+    );
+
+    // Backend canonical_key_identity normalization: alternate byte encodings of the same logical
+    // key (prefix byte 0x00 vs 0x01) are rejected across namespaces and across historical signer
+    // aliases, while empty or invalid canonical identities fail closed.
+    struct PrefixNormalizingBackend;
+    impl SignatureVerificationBackend for PrefixNormalizingBackend {
+        fn canonical_key_identity<'a>(
+            &self,
+            key: &'a PinnedSignerKey,
+        ) -> Result<std::borrow::Cow<'a, [u8]>, SignaturePolicyError> {
+            match key.public_key() {
+                [0x00 | 0x01, rest @ ..] => Ok(std::borrow::Cow::Borrowed(rest)),
+                [0xFF, ..] => Err(SignaturePolicyError::InvalidPublicKey),
+                _ => Ok(std::borrow::Cow::Borrowed(key.public_key())),
+            }
+        }
+
+        fn verify(
+            &self,
+            context: SignatureContext,
+            _signing_payload: &[u8],
+            _signature: &SignatureEnvelope,
+            _inline_signature_bytes: Option<&[u8]>,
+            _pinned: &PinnedSignerKey,
+        ) -> Result<(), EvidenceError> {
+            Err(EvidenceError::SignatureVerificationFailed { context })
+        }
+    }
+
+    let mut norm_policy = PinnedSignaturePolicy::new(PrefixNormalizingBackend);
+    // Backend returning empty canonical identity fails closed with EmptyPublicKey.
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::OuterRecord,
+            "empty-canonical",
+            PinnedSignerKey::new("ml-dsa-65", vec![0x00])?,
+        ),
+        Err(SignaturePolicyError::EmptyPublicKey)
+    );
+    // Backend returning InvalidPublicKey fails closed without mutating policy state.
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::OuterRecord,
+            "invalid-encoding",
+            PinnedSignerKey::new("ml-dsa-65", vec![0xFF, 0x01])?,
+        ),
+        Err(SignaturePolicyError::InvalidPublicKey)
+    );
+    assert!(
+        norm_policy
+            .lookup(SignatureContext::OuterRecord, "invalid-encoding")
+            .is_none()
+    );
+    // Alternate encodings [0x00, ...] vs [0x01, ...] collide across Current02 <-> Historical01.
+    norm_policy.register(
+        SignatureContext::OuterRecord,
+        "norm-current",
+        PinnedSignerKey::new("ml-dsa-65", b"\x00shared-logical-key".to_vec())?,
+    )?;
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "norm-legacy-reuse",
+            PinnedSignerKey::new("ed25519", b"\x01shared-logical-key".to_vec())?,
+        ),
+        Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+            existing: SignatureKeyNamespace::Current02,
+            attempted: SignatureKeyNamespace::Historical01,
+        })
+    );
+    // Alternate encodings collide across historical signer aliases and across Historical01 -> Current02.
+    norm_policy.register(
+        SignatureContext::LegacyOuterRecord,
+        "norm-hist-owner",
+        PinnedSignerKey::new("ed25519", b"\x00hist-logical-key".to_vec())?,
+    )?;
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::EmbeddedLegacyOriginal,
+            "norm-hist-alias",
+            PinnedSignerKey::new("ed25519", b"\x01hist-logical-key".to_vec())?,
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "norm-hist-owner".to_owned(),
+            attempted_context: SignatureContext::EmbeddedLegacyOriginal,
+            attempted_signer: "norm-hist-alias".to_owned(),
+        })
+    );
+    // Same signer may register alternate encoding in the second historical context.
+    norm_policy.register(
+        SignatureContext::EmbeddedLegacyOriginal,
+        "norm-hist-owner",
+        PinnedSignerKey::new("ed25519", b"\x01hist-logical-key".to_vec())?,
+    )?;
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::OuterRecord,
+            "norm-promoted",
+            PinnedSignerKey::new("ml-dsa-65", b"\x01hist-logical-key".to_vec())?,
         ),
         Err(SignaturePolicyError::CrossNamespaceKeyReuse {
             existing: SignatureKeyNamespace::Historical01,
@@ -3343,13 +3554,20 @@ fn pinned_signature_policy_enforces_namespace_isolation_and_config_validation()
         SignaturePolicyError::InvalidSigner,
         SignaturePolicyError::InvalidAlgorithm,
         SignaturePolicyError::EmptyPublicKey,
+        SignaturePolicyError::InvalidPublicKey,
         SignaturePolicyError::DuplicateBinding {
             context: SignatureContext::OuterRecord,
-            signer: hostile,
+            signer: hostile.clone(),
         },
         SignaturePolicyError::CrossNamespaceKeyReuse {
             existing: SignatureKeyNamespace::Current02,
             attempted: SignatureKeyNamespace::Historical01,
+        },
+        SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: hostile.clone(),
+            attempted_context: SignatureContext::EmbeddedLegacyOriginal,
+            attempted_signer: hostile,
         },
     ] {
         let rendered = format!("{err}");

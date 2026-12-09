@@ -194,8 +194,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   test, hardened `reject_execution_authority_from_evidence` to execute full
   `validate_evidence_schema_bytes` validation before accepting native `0.2` records as negative
   exclusion results, and added the executable `PinnedSignaturePolicy` reference policy
-  (`SignatureKeyNamespace`, `PinnedSignerKey`, `SignaturePolicyError`,
-  `SignatureVerificationBackend`).
+  (`#[non_exhaustive] SignatureKeyNamespace`, `PinnedSignerKey`, `SignaturePolicyError`,
+  `SignatureVerificationBackend` with `canonical_key_identity`, zero-allocation policy lookups,
+  cross-namespace key isolation, and historical `0.1` signer-key uniqueness across both legacy
+  contexts).
 - Hardened `xtask` process-group supervision (`quality.rs`) to normalize supervisor status
   paths to absolute paths under `std::env::temp_dir()`, open completion metadata with Unix
   nonblocking and no-follow flags (`O_NONBLOCK | O_NOFOLLOW`), verify regular-file handles, cap

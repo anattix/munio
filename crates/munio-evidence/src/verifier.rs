@@ -1,6 +1,7 @@
 //! Evidence 0.2 five-profile schema validator, authenticated signature verifier,
 //! exact `schema_version` dispatcher, and lossless legacy 0.1 adapter.
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -283,6 +284,7 @@ impl SignatureContext {
 
 /// Isolated trust-root key namespace separating current `0.2` and historical `0.1` signing keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum SignatureKeyNamespace {
     /// Dedicated current `0.2` outer-record signing keys ([`SignatureContext::OuterRecord`]).
     Current02,
@@ -354,8 +356,10 @@ pub enum SignaturePolicyError {
     InvalidSigner,
     /// Algorithm identifier is empty or malformed.
     InvalidAlgorithm,
-    /// Public key byte slice is empty.
+    /// Public key byte slice is empty, or the backend returned an empty canonical key identity.
     EmptyPublicKey,
+    /// Backend rejected the public key encoding as invalid or non-canonical.
+    InvalidPublicKey,
     /// Attempted to register a duplicate `(context, signer)` binding.
     DuplicateBinding {
         /// Signature context where the duplicate occurred.
@@ -371,6 +375,18 @@ pub enum SignaturePolicyError {
         /// Namespace where reuse was attempted.
         attempted: SignatureKeyNamespace,
     },
+    /// Attempted to bind a historical `0.1` key to a different signer identity than the one it is
+    /// already bound to within [`SignatureKeyNamespace::Historical01`].
+    HistoricalKeyAlreadyBound {
+        /// Historical context where the key is already registered.
+        existing_context: SignatureContext,
+        /// Signer identifier that already owns this historical key.
+        existing_signer: String,
+        /// Historical context where the conflicting alias registration was attempted.
+        attempted_context: SignatureContext,
+        /// Conflicting signer identifier attempted for the same key.
+        attempted_signer: String,
+    },
 }
 
 impl fmt::Display for SignaturePolicyError {
@@ -381,6 +397,9 @@ impl fmt::Display for SignaturePolicyError {
                 f.write_str("signature policy algorithm identifier is invalid")
             }
             Self::EmptyPublicKey => f.write_str("signature policy public key must not be empty"),
+            Self::InvalidPublicKey => {
+                f.write_str("signature policy public key encoding is invalid")
+            }
             Self::DuplicateBinding { context, signer } => write!(
                 f,
                 "duplicate signature policy binding for context `{}` and signer `{}`",
@@ -396,6 +415,19 @@ impl fmt::Display for SignaturePolicyError {
                 existing.as_str(),
                 attempted.as_str()
             ),
+            Self::HistoricalKeyAlreadyBound {
+                existing_context,
+                existing_signer,
+                attempted_context,
+                attempted_signer,
+            } => write!(
+                f,
+                "historical key already bound to signer `{}` in `{}` cannot be aliased to `{}` in `{}`",
+                format_escaped_bounded(existing_signer, MAX_DIAG_CHARS),
+                existing_context.as_str(),
+                format_escaped_bounded(attempted_signer, MAX_DIAG_CHARS),
+                attempted_context.as_str()
+            ),
         }
     }
 }
@@ -406,6 +438,28 @@ impl core::error::Error for SignaturePolicyError {}
 /// resolving a `(SignatureContext, signer)` policy binding and enforcing algorithm pinning and
 /// inline signature digest consistency.
 pub trait SignatureVerificationBackend {
+    /// Return a canonical non-empty byte identity for `key` used by [`PinnedSignaturePolicy`] to
+    /// enforce cross-namespace isolation and historical signer-key uniqueness at registration
+    /// time.
+    ///
+    /// The default implementation returns `Ok(Cow::Borrowed(key.public_key()))`, performing
+    /// byte-exact comparison across registered public keys. Backends whose cryptographic verifier
+    /// accepts multiple byte encodings for the same key (for example compressed versus
+    /// uncompressed points or alternate DER/raw forms) **must** override this method to normalize
+    /// equivalent encodings to a single canonical byte sequence, or reject non-canonical encodings
+    /// with [`SignaturePolicyError::InvalidPublicKey`].
+    ///
+    /// # Errors
+    ///
+    /// Return [`SignaturePolicyError`] (such as [`SignaturePolicyError::InvalidPublicKey`] or
+    /// [`SignaturePolicyError::EmptyPublicKey`]) when a canonical identity cannot be derived.
+    fn canonical_key_identity<'a>(
+        &self,
+        key: &'a PinnedSignerKey,
+    ) -> Result<Cow<'a, [u8]>, SignaturePolicyError> {
+        Ok(Cow::Borrowed(key.public_key()))
+    }
+
     /// Verify `signature` over `signing_payload` using the policy-pinned `pinned` algorithm and
     /// public key.
     ///
@@ -438,24 +492,35 @@ pub trait SignatureVerificationBackend {
 /// verifier-side pinning:
 /// - Every `(SignatureContext, signer)` lookup resolves strictly within its namespace
 ///   (`Current02` for `OuterRecord`; `Historical01` for `LegacyOuterRecord` and
-///   `EmbeddedLegacyOriginal`), rejecting unknown signers and cross-context reuse.
+///   `EmbeddedLegacyOriginal`) without allocating on lookup, rejecting unknown signers and
+///   cross-context reuse.
 /// - Domain-tag framing is enforced directly on `signing_payload`: `OuterRecord` requires a
 ///   non-empty body prefixed by [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`], whereas legacy `0.1`
 ///   contexts require a non-empty payload that does not start with
 ///   [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`].
-/// - Public keys registered in `Current02` can never be registered in `Historical01` (and vice
-///   versa), rejecting cross-protocol key reuse at configuration time with
+/// - Key identity comparisons use [`SignatureVerificationBackend::canonical_key_identity`]
+///   (byte-exact by default; backends accepting alternate encodings of the same key must override
+///   it so equivalent encodings map to one canonical identity).
+/// - Keys registered in `Current02` can never be registered in `Historical01` (and vice versa),
+///   rejecting cross-protocol key reuse at configuration time with
 ///   [`SignaturePolicyError::CrossNamespaceKeyReuse`].
+/// - Within `Historical01` (across both [`SignatureContext::LegacyOuterRecord`] and
+///   [`SignatureContext::EmbeddedLegacyOriginal`]), each canonical key identity is uniquely bound
+///   to a single signer identity: registering the same key under a different signer fails closed
+///   at configuration time with [`SignaturePolicyError::HistoricalKeyAlreadyBound`], while the
+///   same signer identity may register its key in both historical contexts.
 /// - `signature.algorithm` must exactly match the pinned algorithm for `(context, signer)`,
 ///   rejecting algorithm relabelling with [`EvidenceError::SignatureVerificationFailed`].
-/// - Signer relabelling to another registered signer fails cryptographic verification against the
-///   relabelled signer's distinct pinned key (or fails algorithm pinning if pinned algorithms
-///   differ).
+/// - Because each historical key belongs to at most one signer identity, signer relabelling to
+///   another registered signer fails cryptographic verification against that signer's distinct
+///   pinned key (or fails algorithm pinning if pinned algorithms differ).
 #[derive(Debug, Clone)]
 pub struct PinnedSignaturePolicy<B> {
     backend: B,
-    current_bindings: BTreeMap<(SignatureContext, String), PinnedSignerKey>,
-    historical_bindings: BTreeMap<(SignatureContext, String), PinnedSignerKey>,
+    current_bindings: BTreeMap<SignatureContext, BTreeMap<String, PinnedSignerKey>>,
+    historical_bindings: BTreeMap<SignatureContext, BTreeMap<String, PinnedSignerKey>>,
+    current_canonical_keys: BTreeSet<Vec<u8>>,
+    historical_canonical_keys: BTreeMap<Vec<u8>, (SignatureContext, String)>,
 }
 
 impl<B> PinnedSignaturePolicy<B> {
@@ -466,17 +531,44 @@ impl<B> PinnedSignaturePolicy<B> {
             backend,
             current_bindings: BTreeMap::new(),
             historical_bindings: BTreeMap::new(),
+            current_canonical_keys: BTreeSet::new(),
+            historical_canonical_keys: BTreeMap::new(),
         }
     }
 
+    /// Look up the pinned key for `(context, signer)` within `context`'s isolated namespace
+    /// without allocating.
+    #[must_use]
+    pub fn lookup(&self, context: SignatureContext, signer: &str) -> Option<&PinnedSignerKey> {
+        let table = match context.key_namespace() {
+            SignatureKeyNamespace::Current02 => &self.current_bindings,
+            SignatureKeyNamespace::Historical01 => &self.historical_bindings,
+        };
+        table
+            .get(&context)
+            .and_then(|bindings| bindings.get(signer))
+    }
+}
+
+impl<B: SignatureVerificationBackend> PinnedSignaturePolicy<B> {
     /// Register a pinned `(algorithm, public_key)` binding for `(context, signer)`.
+    ///
+    /// Canonical key identities are derived through
+    /// [`SignatureVerificationBackend::canonical_key_identity`] and enforced for both
+    /// cross-namespace isolation (`Current02` vs `Historical01`) and historical signer-key
+    /// uniqueness across [`SignatureContext::LegacyOuterRecord`] and
+    /// [`SignatureContext::EmbeddedLegacyOriginal`].
     ///
     /// # Errors
     ///
     /// Returns [`SignaturePolicyError::InvalidSigner`] for invalid signer tokens,
-    /// [`SignaturePolicyError::CrossNamespaceKeyReuse`] if `key.public_key()` is already bound in
-    /// the opposite namespace (`Current02` vs `Historical01`), or
-    /// [`SignaturePolicyError::DuplicateBinding`] if `(context, signer)` is already registered.
+    /// [`SignaturePolicyError::InvalidPublicKey`] or [`SignaturePolicyError::EmptyPublicKey`] if
+    /// the backend rejects the key or returns an empty canonical identity,
+    /// [`SignaturePolicyError::CrossNamespaceKeyReuse`] if the canonical key identity is already
+    /// bound in the opposite namespace (`Current02` vs `Historical01`),
+    /// [`SignaturePolicyError::DuplicateBinding`] if `(context, signer)` is already registered, or
+    /// [`SignaturePolicyError::HistoricalKeyAlreadyBound`] if a historical `0.1` key is already
+    /// bound to a different signer in either legacy context.
     pub fn register(
         &mut self,
         context: SignatureContext,
@@ -487,49 +579,77 @@ impl<B> PinnedSignaturePolicy<B> {
         validate_token_value(&signer, "signature.signer")
             .map_err(|_| SignaturePolicyError::InvalidSigner)?;
 
+        let canonical_key_id = self.backend.canonical_key_identity(&key)?;
+        if canonical_key_id.is_empty() {
+            return Err(SignaturePolicyError::EmptyPublicKey);
+        }
+
         let namespace = context.key_namespace();
-        let (target, opposite, opposite_ns) = match namespace {
-            SignatureKeyNamespace::Current02 => (
-                &mut self.current_bindings,
-                &self.historical_bindings,
-                SignatureKeyNamespace::Historical01,
-            ),
-            SignatureKeyNamespace::Historical01 => (
-                &mut self.historical_bindings,
-                &self.current_bindings,
-                SignatureKeyNamespace::Current02,
-            ),
-        };
-
-        if opposite
-            .values()
-            .any(|existing| existing.public_key == key.public_key)
-        {
-            return Err(SignaturePolicyError::CrossNamespaceKeyReuse {
-                existing: opposite_ns,
-                attempted: namespace,
-            });
+        match namespace {
+            SignatureKeyNamespace::Current02 => {
+                if self
+                    .historical_canonical_keys
+                    .contains_key(canonical_key_id.as_ref())
+                {
+                    return Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+                        existing: SignatureKeyNamespace::Historical01,
+                        attempted: SignatureKeyNamespace::Current02,
+                    });
+                }
+                if self
+                    .current_bindings
+                    .get(&context)
+                    .is_some_and(|bindings| bindings.contains_key(&signer))
+                {
+                    return Err(SignaturePolicyError::DuplicateBinding { context, signer });
+                }
+                let canonical_key_id = canonical_key_id.into_owned();
+                self.current_bindings
+                    .entry(context)
+                    .or_default()
+                    .insert(signer, key);
+                self.current_canonical_keys.insert(canonical_key_id);
+            }
+            SignatureKeyNamespace::Historical01 => {
+                if self
+                    .current_canonical_keys
+                    .contains(canonical_key_id.as_ref())
+                {
+                    return Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+                        existing: SignatureKeyNamespace::Current02,
+                        attempted: SignatureKeyNamespace::Historical01,
+                    });
+                }
+                if self
+                    .historical_bindings
+                    .get(&context)
+                    .is_some_and(|bindings| bindings.contains_key(&signer))
+                {
+                    return Err(SignaturePolicyError::DuplicateBinding { context, signer });
+                }
+                if let Some((existing_context, existing_signer)) = self
+                    .historical_canonical_keys
+                    .get(canonical_key_id.as_ref())
+                    && existing_signer != &signer
+                {
+                    return Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+                        existing_context: *existing_context,
+                        existing_signer: existing_signer.clone(),
+                        attempted_context: context,
+                        attempted_signer: signer,
+                    });
+                }
+                let canonical_key_id = canonical_key_id.into_owned();
+                self.historical_bindings
+                    .entry(context)
+                    .or_default()
+                    .insert(signer.clone(), key);
+                self.historical_canonical_keys
+                    .entry(canonical_key_id)
+                    .or_insert((context, signer));
+            }
         }
-
-        let entry_key = (context, signer);
-        if target.contains_key(&entry_key) {
-            return Err(SignaturePolicyError::DuplicateBinding {
-                context: entry_key.0,
-                signer: entry_key.1,
-            });
-        }
-        target.insert(entry_key, key);
         Ok(())
-    }
-
-    /// Look up the pinned key for `(context, signer)` within `context`'s isolated namespace.
-    #[must_use]
-    pub fn lookup(&self, context: SignatureContext, signer: &str) -> Option<&PinnedSignerKey> {
-        let table = match context.key_namespace() {
-            SignatureKeyNamespace::Current02 => &self.current_bindings,
-            SignatureKeyNamespace::Historical01 => &self.historical_bindings,
-        };
-        table.get(&(context, signer.to_string()))
     }
 }
 

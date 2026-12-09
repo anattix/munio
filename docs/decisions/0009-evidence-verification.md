@@ -72,11 +72,26 @@ versus historical untagged 0.1 records based solely on `SignatureContext`.
   `PinnedSignaturePolicy` (backed by a caller-supplied `SignatureVerificationBackend`), keyed by
   `(SignatureContext, signer)`, which pins each signer's allowed algorithm and public key inside
   physically isolated `SignatureKeyNamespace::Current02` (`OuterRecord`) and
-  `SignatureKeyNamespace::Historical01` (`LegacyOuterRecord`, `EmbeddedLegacyOriginal`) tables.
-  Because legacy `0.1` wire signing payloads omit `"signature"`, integrations should follow this
-  reference policy so cross-namespace key reuse is rejected at configuration time and independent
-  `signature.algorithm` or `signature.signer` relabelling fails closed with
-  `SignatureVerificationFailed`.
+  `SignatureKeyNamespace::Historical01` (`LegacyOuterRecord`, `EmbeddedLegacyOriginal`) tables
+  (`SignatureKeyNamespace` is `#[non_exhaustive]`). Because legacy `0.1` wire signing payloads omit
+  `"signature"`, `PinnedSignaturePolicy::register` enforces two configuration-time uniqueness rules
+  over `SignatureVerificationBackend::canonical_key_identity`:
+  1. **Cross-namespace isolation:** a canonical key identity bound in `Current02` can never be
+     bound in `Historical01` (or vice versa), failing closed with `CrossNamespaceKeyReuse`.
+  2. **Historical signer-key uniqueness:** within `Historical01` (across both `LegacyOuterRecord`
+     and `EmbeddedLegacyOriginal`), a canonical key identity may belong to at most one signer
+     identity. Registering the same historical key under a different signer fails closed with
+     `HistoricalKeyAlreadyBound`, while registering the same signer identity and key across both
+     historical contexts remains permitted.
+
+  `SignatureVerificationBackend::canonical_key_identity` defaults to byte-exact comparison of
+  `PinnedSignerKey::public_key()`. Integrations whose underlying cryptographic backend accepts
+  multiple byte encodings for the same key (for example compressed versus uncompressed points or
+  alternate DER/raw forms) must override `canonical_key_identity` to normalize equivalent encodings
+  to one canonical byte sequence (or reject non-canonical encodings) so configuration-time
+  cross-namespace isolation and historical signer uniqueness hold across all accepted encodings.
+  With these invariants enforced, independent `signature.algorithm` or `signature.signer`
+  relabelling fails closed with `SignatureVerificationFailed`.
 - **Compatibility risk review date:** `2027-06-01` — re-evaluate retiring untagged legacy 0.1
   signature acceptance once historical 0.1 evidence archives have been migrated to signed 0.2
   envelopes.
