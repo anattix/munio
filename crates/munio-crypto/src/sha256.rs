@@ -1,5 +1,10 @@
 //! Pure-Rust FIPS 180-4 SHA-256 implementation.
 
+use crate::digest::DigestError;
+
+/// Maximum input byte length permitted by FIPS 180-4 SHA-256 (`(2^64 - 1) / 8` bytes).
+pub(crate) const MAX_SHA256_BYTES: u64 = u64::MAX / 8;
+
 const INITIAL_STATE: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -78,10 +83,18 @@ const ROUND_CONSTANTS: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Compute the next cumulative byte count and FIPS 180-4 64-bit bit length, returning `None`
-/// if either addition or conversion to bits would overflow `u64` (`>= 2^61` bytes).
-pub(crate) fn checked_sha256_length(total_bytes: u64, added_bytes: u64) -> Option<(u64, u64)> {
+/// Compute the next cumulative byte count and FIPS 180-4 64-bit bit length within `max_bytes`,
+/// returning `None` if adding `added_bytes` overflows `u64`, exceeds `max_bytes`, or overflows
+/// `u64` when converted to bits (`>= 2^61` bytes).
+pub(crate) fn checked_sha256_length_within(
+    total_bytes: u64,
+    added_bytes: u64,
+    max_bytes: u64,
+) -> Option<(u64, u64)> {
     let next_bytes = total_bytes.checked_add(added_bytes)?;
+    if next_bytes > max_bytes {
+        return None;
+    }
     let total_bits = next_bytes.checked_mul(8)?;
     Some((next_bytes, total_bits))
 }
@@ -92,30 +105,37 @@ pub(crate) struct Sha256Hasher {
     buffer: [u8; 64],
     buffer_len: usize,
     total_bytes: u64,
+    max_bytes: u64,
     overflowed: bool,
 }
 
 impl Sha256Hasher {
     #[must_use]
     pub(crate) const fn new() -> Self {
+        Self::with_max_bytes(MAX_SHA256_BYTES)
+    }
+
+    #[must_use]
+    pub(crate) const fn with_max_bytes(max_bytes: u64) -> Self {
         Self {
             state: INITIAL_STATE,
             buffer: [0u8; 64],
             buffer_len: 0,
             total_bytes: 0,
+            max_bytes,
             overflowed: false,
         }
     }
 
-    pub(crate) fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn try_update(&mut self, mut data: &[u8]) -> Result<(), DigestError> {
         if self.overflowed {
-            return;
+            return Err(DigestError::InputTooLong);
         }
-        match checked_sha256_length(self.total_bytes, data.len() as u64) {
+        match checked_sha256_length_within(self.total_bytes, data.len() as u64, self.max_bytes) {
             Some((next_bytes, _)) => self.total_bytes = next_bytes,
             None => {
                 self.overflowed = true;
-                return;
+                return Err(DigestError::InputTooLong);
             }
         }
 
@@ -143,14 +163,21 @@ impl Sha256Hasher {
             self.buffer[..data.len()].copy_from_slice(data);
             self.buffer_len = data.len();
         }
+        Ok(())
     }
 
-    pub(crate) fn try_finalize(mut self) -> Result<[u8; 32], ()> {
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        let _ = self.try_update(data);
+    }
+
+    pub(crate) fn try_finalize(mut self) -> Result<[u8; 32], DigestError> {
         if self.overflowed {
-            return Err(());
+            return Err(DigestError::InputTooLong);
         }
-        let Some((_, total_bits)) = checked_sha256_length(self.total_bytes, 0) else {
-            return Err(());
+        let Some((_, total_bits)) =
+            checked_sha256_length_within(self.total_bytes, 0, self.max_bytes)
+        else {
+            return Err(DigestError::InputTooLong);
         };
         self.buffer[self.buffer_len] = 0x80;
         self.buffer_len += 1;
@@ -236,24 +263,32 @@ mod tests {
 
     #[test]
     fn checked_sha256_length_enforces_fips_180_4_bit_length_ceiling() {
-        let max_bytes = u64::MAX / 8;
-        assert_eq!(checked_sha256_length(0, 0), Some((0, 0)));
-        assert_eq!(checked_sha256_length(3, 5), Some((8, 64)));
+        let max_bytes = MAX_SHA256_BYTES;
+        assert_eq!(checked_sha256_length_within(0, 0, max_bytes), Some((0, 0)));
+        assert_eq!(checked_sha256_length_within(3, 5, 8), Some((8, 64)));
+        assert_eq!(checked_sha256_length_within(3, 6, 8), None);
         assert_eq!(
-            checked_sha256_length(max_bytes, 0),
+            checked_sha256_length_within(max_bytes, 0, max_bytes),
             Some((max_bytes, max_bytes * 8))
         );
-        assert_eq!(checked_sha256_length(max_bytes, 1), None);
-        assert_eq!(checked_sha256_length(u64::MAX, 1), None);
+        assert_eq!(checked_sha256_length_within(max_bytes, 1, max_bytes), None);
+        assert_eq!(checked_sha256_length_within(max_bytes, 1, u64::MAX), None);
+        assert_eq!(checked_sha256_length_within(u64::MAX, 1, u64::MAX), None);
 
-        let mut hasher = Sha256Hasher::new();
-        hasher.total_bytes = max_bytes;
-        hasher.update(b"a");
+        let mut hasher = Sha256Hasher::with_max_bytes(4);
+        assert_eq!(hasher.try_update(b"12345"), Err(DigestError::InputTooLong));
         assert!(hasher.overflowed);
-        // Subsequent updates after overflow stay latched and do not mutate state.
-        hasher.update(b"b");
-        assert_eq!(hasher.total_bytes, max_bytes);
-        assert_eq!(hasher.try_finalize(), Err(()));
+        // Subsequent updates after overflow stay latched even when smaller than the ceiling.
+        assert_eq!(hasher.try_update(b"a"), Err(DigestError::InputTooLong));
+        assert_eq!(hasher.total_bytes, 0);
+        assert_eq!(hasher.try_finalize(), Err(DigestError::InputTooLong));
+
+        let mut at_ceiling = Sha256Hasher::new();
+        at_ceiling.total_bytes = max_bytes;
+        assert_eq!(at_ceiling.try_update(b"a"), Err(DigestError::InputTooLong));
+        assert!(at_ceiling.overflowed);
+        assert_eq!(at_ceiling.total_bytes, max_bytes);
+        assert_eq!(at_ceiling.try_finalize(), Err(DigestError::InputTooLong));
 
         let mut latched = Sha256Hasher::new();
         latched.overflowed = true;
@@ -261,6 +296,6 @@ mod tests {
 
         let mut bit_overflow = Sha256Hasher::new();
         bit_overflow.total_bytes = max_bytes + 1;
-        assert_eq!(bit_overflow.try_finalize(), Err(()));
+        assert_eq!(bit_overflow.try_finalize(), Err(DigestError::InputTooLong));
     }
 }

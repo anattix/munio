@@ -8,15 +8,18 @@
 //! # Example
 //!
 //! ```
-//! use munio_crypto::digest::{digest_cas_object, sha256};
+//! use munio_crypto::digest::{DigestError, try_digest_cas_object, try_sha256};
 //!
-//! let empty = sha256(b"");
+//! # fn main() -> Result<(), DigestError> {
+//! let empty = try_sha256(b"")?;
 //! assert_eq!(
 //!     empty.to_hex(),
 //!     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 //! );
-//! let cas = digest_cas_object(b"hello");
-//! assert_ne!(cas, sha256(b"hello"));
+//! let cas = try_digest_cas_object(b"hello")?;
+//! assert_ne!(cas, try_sha256(b"hello")?);
+//! # Ok(())
+//! # }
 //! ```
 
 #![no_std]

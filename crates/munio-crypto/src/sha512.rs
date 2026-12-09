@@ -1,5 +1,10 @@
 //! Pure-Rust FIPS 180-4 SHA-512 implementation.
 
+use crate::digest::DigestError;
+
+/// Maximum input byte length permitted by FIPS 180-4 SHA-512 (`(2^128 - 1) / 8` bytes).
+pub(crate) const MAX_SHA512_BYTES: u128 = u128::MAX / 8;
+
 const INITIAL_STATE: [u64; 8] = [
     0x6a09_e667_f3bc_c908,
     0xbb67_ae85_84ca_a73b,
@@ -94,27 +99,61 @@ const ROUND_CONSTANTS: [u64; 80] = [
     0x6c44_198c_4a47_5817,
 ];
 
+/// Compute the next cumulative byte count and FIPS 180-4 128-bit bit length within `max_bytes`,
+/// returning `None` if adding `added_bytes` overflows `u128`, exceeds `max_bytes`, or overflows
+/// `u128` when converted to bits (`>= 2^125` bytes).
+pub(crate) fn checked_sha512_length_within(
+    total_bytes: u128,
+    added_bytes: u128,
+    max_bytes: u128,
+) -> Option<(u128, u128)> {
+    let next_bytes = total_bytes.checked_add(added_bytes)?;
+    if next_bytes > max_bytes {
+        return None;
+    }
+    let total_bits = next_bytes.checked_mul(8)?;
+    Some((next_bytes, total_bits))
+}
+
 /// Streaming FIPS 180-4 SHA-512 hasher.
 pub(crate) struct Sha512Hasher {
     state: [u64; 8],
     buffer: [u8; 128],
     buffer_len: usize,
     total_bytes: u128,
+    max_bytes: u128,
+    overflowed: bool,
 }
 
 impl Sha512Hasher {
     #[must_use]
     pub(crate) const fn new() -> Self {
+        Self::with_max_bytes(MAX_SHA512_BYTES)
+    }
+
+    #[must_use]
+    pub(crate) const fn with_max_bytes(max_bytes: u128) -> Self {
         Self {
             state: INITIAL_STATE,
             buffer: [0u8; 128],
             buffer_len: 0,
             total_bytes: 0,
+            max_bytes,
+            overflowed: false,
         }
     }
 
-    pub(crate) fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
+    pub(crate) fn try_update(&mut self, mut data: &[u8]) -> Result<(), DigestError> {
+        if self.overflowed {
+            return Err(DigestError::InputTooLong);
+        }
+        match checked_sha512_length_within(self.total_bytes, data.len() as u128, self.max_bytes) {
+            Some((next_bytes, _)) => self.total_bytes = next_bytes,
+            None => {
+                self.overflowed = true;
+                return Err(DigestError::InputTooLong);
+            }
+        }
 
         if self.buffer_len != 0 {
             let take = (128 - self.buffer_len).min(data.len());
@@ -140,11 +179,22 @@ impl Sha512Hasher {
             self.buffer[..data.len()].copy_from_slice(data);
             self.buffer_len = data.len();
         }
+        Ok(())
     }
 
-    #[must_use]
-    pub(crate) fn finalize(mut self) -> [u8; 64] {
-        let total_bits = self.total_bytes.wrapping_mul(8);
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        let _ = self.try_update(data);
+    }
+
+    pub(crate) fn try_finalize(mut self) -> Result<[u8; 64], DigestError> {
+        if self.overflowed {
+            return Err(DigestError::InputTooLong);
+        }
+        let Some((_, total_bits)) =
+            checked_sha512_length_within(self.total_bytes, 0, self.max_bytes)
+        else {
+            return Err(DigestError::InputTooLong);
+        };
         self.buffer[self.buffer_len] = 0x80;
         self.buffer_len += 1;
 
@@ -166,7 +216,12 @@ impl Sha512Hasher {
         for (idx, word) in self.state.iter().enumerate() {
             out[idx * 8..idx * 8 + 8].copy_from_slice(&word.to_be_bytes());
         }
-        out
+        Ok(out)
+    }
+
+    #[must_use]
+    pub(crate) fn finalize(self) -> [u8; 64] {
+        self.try_finalize().unwrap_or([0u8; 64])
     }
 }
 
@@ -225,4 +280,47 @@ fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_sha512_length_enforces_fips_180_4_bit_length_ceiling() {
+        let max_bytes = MAX_SHA512_BYTES;
+        assert_eq!(checked_sha512_length_within(0, 0, max_bytes), Some((0, 0)));
+        assert_eq!(checked_sha512_length_within(3, 5, 8), Some((8, 64)));
+        assert_eq!(checked_sha512_length_within(3, 6, 8), None);
+        assert_eq!(
+            checked_sha512_length_within(max_bytes, 0, max_bytes),
+            Some((max_bytes, max_bytes * 8))
+        );
+        assert_eq!(checked_sha512_length_within(max_bytes, 1, max_bytes), None);
+        assert_eq!(checked_sha512_length_within(max_bytes, 1, u128::MAX), None);
+        assert_eq!(checked_sha512_length_within(u128::MAX, 1, u128::MAX), None);
+
+        let mut hasher = Sha512Hasher::with_max_bytes(4);
+        assert_eq!(hasher.try_update(b"12345"), Err(DigestError::InputTooLong));
+        assert!(hasher.overflowed);
+        // Subsequent updates after overflow stay latched even when smaller than the ceiling.
+        assert_eq!(hasher.try_update(b"a"), Err(DigestError::InputTooLong));
+        assert_eq!(hasher.total_bytes, 0);
+        assert_eq!(hasher.try_finalize(), Err(DigestError::InputTooLong));
+
+        let mut at_ceiling = Sha512Hasher::new();
+        at_ceiling.total_bytes = max_bytes;
+        assert_eq!(at_ceiling.try_update(b"a"), Err(DigestError::InputTooLong));
+        assert!(at_ceiling.overflowed);
+        assert_eq!(at_ceiling.total_bytes, max_bytes);
+        assert_eq!(at_ceiling.try_finalize(), Err(DigestError::InputTooLong));
+
+        let mut latched = Sha512Hasher::new();
+        latched.overflowed = true;
+        assert_eq!(latched.finalize(), [0u8; 64]);
+
+        let mut bit_overflow = Sha512Hasher::new();
+        bit_overflow.total_bytes = max_bytes + 1;
+        assert_eq!(bit_overflow.try_finalize(), Err(DigestError::InputTooLong));
+    }
 }
