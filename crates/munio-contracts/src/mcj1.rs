@@ -1,7 +1,6 @@
 //! MCJ-1 (RFC 8785 JCS integer-safe subset) canonical JSON parser, validator, and serializer.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -260,24 +259,47 @@ pub fn cmp_utf16_code_units(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-fn write_canonical_string(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
+trait CanonicalStringWriter {
+    fn push_char(&mut self, ch: char);
+    fn push_str(&mut self, s: &str);
+}
+
+impl CanonicalStringWriter for String {
+    fn push_char(&mut self, ch: char) {
+        self.push(ch);
     }
-    out.push('"');
+
+    fn push_str(&mut self, s: &str) {
+        Self::push_str(self, s);
+    }
+}
+
+fn write_canonical_char<W: CanonicalStringWriter>(ch: char, out: &mut W) {
+    match ch {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\u{0008}' => out.push_str("\\b"),
+        '\u{000C}' => out.push_str("\\f"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if (c as u32) < 0x20 => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let code = c as u8;
+            out.push_str("\\u00");
+            out.push_char(char::from(HEX[usize::from(code >> 4)]));
+            out.push_char(char::from(HEX[usize::from(code & 0x0f)]));
+        }
+        c => out.push_char(c),
+    }
+}
+
+fn write_canonical_string<W: CanonicalStringWriter>(s: &str, out: &mut W) {
+    out.push_char('"');
+    for ch in s.chars() {
+        write_canonical_char(ch, out);
+    }
+    out.push_char('"');
 }
 
 /// Parse a JSON document under strict MCJ-1 rules.
@@ -611,40 +633,7 @@ impl<'a> Parser<'a> {
                 }
                 b'\\' => {
                     self.pos += 1;
-                    let esc = self.peek().ok_or(Mcj1Error::UnexpectedEof)?;
-                    self.pos += 1;
-                    let ch = match esc {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{0008}',
-                        b'f' => '\u{000C}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err(Mcj1Error::InvalidEscape);
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(Mcj1Error::InvalidEscape);
-                                }
-                                let combined = 0x10000
-                                    + ((u32::from(code) - 0xD800) << 10)
-                                    + (u32::from(low) - 0xDC00);
-                                char::from_u32(combined).ok_or(Mcj1Error::InvalidEscape)?
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(Mcj1Error::InvalidEscape);
-                            } else {
-                                char::from_u32(u32::from(code)).ok_or(Mcj1Error::InvalidEscape)?
-                            }
-                        }
-                        _ => return Err(Mcj1Error::InvalidEscape),
-                    };
+                    let ch = parse_escape_bytes(self.bytes, &mut self.pos)?;
                     self.budget.account_string_bytes(ch.len_utf8())?;
                     on_char(ch);
                 }
@@ -663,28 +652,61 @@ impl<'a> Parser<'a> {
         }
         Err(Mcj1Error::UnexpectedEof)
     }
+}
 
-    fn parse_hex4(&mut self) -> Result<u16, Mcj1Error> {
-        let hex_nibble = |b: u8| -> Result<u16, Mcj1Error> {
-            match b {
-                b'0'..=b'9' => Ok(u16::from(b - b'0')),
-                b'a'..=b'f' => Ok(u16::from(b - b'a' + 10)),
-                b'A'..=b'F' => Ok(u16::from(b - b'A' + 10)),
-                _ => Err(Mcj1Error::InvalidEscape),
+fn parse_escape_bytes(bytes: &[u8], pos: &mut usize) -> Result<char, Mcj1Error> {
+    let esc = bytes.get(*pos).copied().ok_or(Mcj1Error::UnexpectedEof)?;
+    *pos += 1;
+    match esc {
+        b'"' => Ok('"'),
+        b'\\' => Ok('\\'),
+        b'/' => Ok('/'),
+        b'b' => Ok('\u{0008}'),
+        b'f' => Ok('\u{000C}'),
+        b'n' => Ok('\n'),
+        b'r' => Ok('\r'),
+        b't' => Ok('\t'),
+        b'u' => {
+            let code = parse_hex4_bytes(bytes, pos)?;
+            if (0xD800..=0xDBFF).contains(&code) {
+                if bytes.get(*pos..*pos + 2) != Some(b"\\u") {
+                    return Err(Mcj1Error::InvalidEscape);
+                }
+                *pos += 2;
+                let low = parse_hex4_bytes(bytes, pos)?;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err(Mcj1Error::InvalidEscape);
+                }
+                let combined =
+                    0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                char::from_u32(combined).ok_or(Mcj1Error::InvalidEscape)
+            } else if (0xDC00..=0xDFFF).contains(&code) {
+                Err(Mcj1Error::InvalidEscape)
+            } else {
+                char::from_u32(u32::from(code)).ok_or(Mcj1Error::InvalidEscape)
             }
-        };
-        let end = self.pos.checked_add(4).ok_or(Mcj1Error::InvalidEscape)?;
-        let bytes = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or(Mcj1Error::InvalidEscape)?;
-        let n0 = hex_nibble(bytes[0])?;
-        let n1 = hex_nibble(bytes[1])?;
-        let n2 = hex_nibble(bytes[2])?;
-        let n3 = hex_nibble(bytes[3])?;
-        self.pos = end;
-        Ok((((n0 * 16) + n1) * 16 + n2) * 16 + n3)
+        }
+        _ => Err(Mcj1Error::InvalidEscape),
     }
+}
+
+fn parse_hex4_bytes(bytes: &[u8], pos: &mut usize) -> Result<u16, Mcj1Error> {
+    let hex_nibble = |b: u8| -> Result<u16, Mcj1Error> {
+        match b {
+            b'0'..=b'9' => Ok(u16::from(b - b'0')),
+            b'a'..=b'f' => Ok(u16::from(b - b'a' + 10)),
+            b'A'..=b'F' => Ok(u16::from(b - b'A' + 10)),
+            _ => Err(Mcj1Error::InvalidEscape),
+        }
+    };
+    let end = pos.checked_add(4).ok_or(Mcj1Error::InvalidEscape)?;
+    let slice = bytes.get(*pos..end).ok_or(Mcj1Error::InvalidEscape)?;
+    let n0 = hex_nibble(slice[0])?;
+    let n1 = hex_nibble(slice[1])?;
+    let n2 = hex_nibble(slice[2])?;
+    let n3 = hex_nibble(slice[3])?;
+    *pos = end;
+    Ok((((n0 * 16) + n1) * 16 + n2) * 16 + n3)
 }
 
 #[cfg(kani)]
@@ -885,10 +907,13 @@ mod kani_proofs {
         let mut accepted = false;
         let mut rejected = false;
         if let Ok(s) = core::str::from_utf8(&raw) {
-            let mut parser = Parser::new(s);
-            let res = parser.parse_hex4();
+            let mut pos = 0usize;
+            let res = parse_hex4_bytes(s.as_bytes(), &mut pos);
             let all_hex = raw.iter().all(u8::is_ascii_hexdigit);
             assert_eq!(res.is_ok(), all_hex);
+            if res.is_ok() {
+                assert_eq!(pos, 4);
+            }
             accepted = res.is_ok();
             rejected = res.is_err();
         }
@@ -961,11 +986,302 @@ mod kani_proofs {
         kani::cover!(res.is_ok());
         kani::cover!(matches!(res, Err(Mcj1Error::MaxDepthExceeded)));
     }
+
+    fn independent_utf16_units(ch: char) -> ([u16; 2], usize) {
+        let cp = ch as u32;
+        if cp <= 0xFFFF {
+            ([cp as u16, 0], 1)
+        } else {
+            let adj = cp - 0x10000;
+            let high = 0xD800 + ((adj >> 10) as u16);
+            let low = 0xDC00 + ((adj & 0x3FF) as u16);
+            ([high, low], 2)
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    fn mcj1_utf16_code_unit_order_char_pairs() {
+        let a: char = kani::any();
+        let b: char = kani::any();
+        let mut buf_a = [0u8; 4];
+        let mut buf_b = [0u8; 4];
+        let sa = a.encode_utf8(&mut buf_a);
+        let sb = b.encode_utf8(&mut buf_b);
+
+        let (units_a, len_a) = independent_utf16_units(a);
+        let (units_b, len_b) = independent_utf16_units(b);
+        let expected = units_a[..len_a].cmp(&units_b[..len_b]);
+
+        let ord = cmp_utf16_code_units(sa, sb);
+        assert_eq!(ord, expected);
+        assert_eq!(cmp_utf16_code_units(sb, sa), expected.reverse());
+        // RFC 8785 §3.2.3 supplementary vs high-BMP ordering inversion:
+        // U+10000..=U+10FFFF (leading surrogate 0xD800..=0xDBFF) sorts BEFORE U+E000..=U+FFFF.
+        if (a as u32) >= 0x10000 && (b as u32) >= 0xE000 && (b as u32) <= 0xFFFF {
+            assert_eq!(ord, Ordering::Less);
+        }
+
+        kani::cover!(
+            ord == Ordering::Less
+                && (a as u32) >= 0x10000
+                && (b as u32) >= 0xE000
+                && (b as u32) <= 0xFFFF
+        );
+        kani::cover!(ord == Ordering::Less && (a as u32) < 0xD800 && (b as u32) >= 0x10000);
+        kani::cover!(ord == Ordering::Equal);
+        kani::cover!(ord == Ordering::Greater);
+    }
+
+    struct StackString<const N: usize> {
+        buf: [u8; N],
+        len: usize,
+    }
+
+    impl<const N: usize> StackString<N> {
+        const fn new() -> Self {
+            Self {
+                buf: [0u8; N],
+                len: 0,
+            }
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            &self.buf[..self.len]
+        }
+    }
+
+    impl<const N: usize> CanonicalStringWriter for StackString<N> {
+        fn push_char(&mut self, ch: char) {
+            let mut tmp = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut tmp);
+            self.push_str(encoded);
+        }
+
+        fn push_str(&mut self, s: &str) {
+            let bytes = s.as_bytes();
+            assert!(self.len + bytes.len() <= N);
+            match bytes.len() {
+                1 => {
+                    self.buf[self.len] = bytes[0];
+                }
+                2 => {
+                    self.buf[self.len] = bytes[0];
+                    self.buf[self.len + 1] = bytes[1];
+                }
+                3 => {
+                    self.buf[self.len] = bytes[0];
+                    self.buf[self.len + 1] = bytes[1];
+                    self.buf[self.len + 2] = bytes[2];
+                }
+                4 => {
+                    self.buf[self.len] = bytes[0];
+                    self.buf[self.len + 1] = bytes[1];
+                    self.buf[self.len + 2] = bytes[2];
+                    self.buf[self.len + 3] = bytes[3];
+                }
+                _ => unreachable!(),
+            }
+            self.len += bytes.len();
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    fn mcj1_canonical_string_escape_roundtrip_arbitrary_scalar() {
+        let ch: char = kani::any();
+        let mut encoded = StackString::<6>::new();
+        write_canonical_char(ch, &mut encoded);
+
+        let enc_bytes = encoded.as_bytes();
+        assert!(!enc_bytes.is_empty() && enc_bytes.len() <= 6);
+        if enc_bytes.len() > 0 {
+            assert!(enc_bytes[0] >= 0x20);
+        }
+        if enc_bytes.len() > 1 {
+            assert!(enc_bytes[1] >= 0x20);
+        }
+        if enc_bytes.len() > 2 {
+            assert!(enc_bytes[2] >= 0x20);
+        }
+        if enc_bytes.len() > 3 {
+            assert!(enc_bytes[3] >= 0x20);
+        }
+        if enc_bytes.len() > 4 {
+            assert!(enc_bytes[4] >= 0x20);
+        }
+        if enc_bytes.len() > 5 {
+            assert!(enc_bytes[5] >= 0x20);
+        }
+
+        let must_escape = (ch as u32) < 0x20 || ch == '"' || ch == '\\';
+        if must_escape {
+            assert_eq!(enc_bytes[0], b'\\');
+            let mut pos = 1usize;
+            let decoded = parse_escape_bytes(enc_bytes, &mut pos);
+            assert_eq!(decoded, Ok(ch));
+            assert_eq!(pos, enc_bytes.len());
+        } else {
+            assert!(enc_bytes.len() <= 4);
+            assert_ne!(enc_bytes[0], b'"');
+            assert_ne!(enc_bytes[0], b'\\');
+            let encoded_str = core::str::from_utf8(enc_bytes);
+            assert!(encoded_str.is_ok());
+            if let Ok(text) = encoded_str {
+                assert_eq!(text.chars().next(), Some(ch));
+                assert_eq!(ch.len_utf8(), enc_bytes.len());
+            }
+        }
+
+        kani::cover!(ch == '"' || ch == '\\');
+        kani::cover!(matches!(ch, '\u{0008}' | '\u{000C}' | '\n' | '\r' | '\t'));
+        kani::cover!(
+            (ch as u32) < 0x20 && !matches!(ch, '\u{0008}' | '\u{000C}' | '\n' | '\r' | '\t')
+        );
+        kani::cover!((ch as u32) >= 0x10000);
+    }
+
+    fn write_hex4(code: u16, uppercase: bool, out: &mut [u8]) {
+        let alphabet = if uppercase {
+            b"0123456789ABCDEF"
+        } else {
+            b"0123456789abcdef"
+        };
+        out[0] = alphabet[usize::from((code >> 12) & 0xF)];
+        out[1] = alphabet[usize::from((code >> 8) & 0xF)];
+        out[2] = alphabet[usize::from((code >> 4) & 0xF)];
+        out[3] = alphabet[usize::from(code & 0xF)];
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::solver(cadical)]
+    fn mcj1_surrogate_pair_unicode_escape_decoding() {
+        let first: u16 = kani::any();
+        let second: u16 = kani::any();
+        let has_second: bool = kani::any();
+        let upper_first: bool = kani::any();
+        let upper_second: bool = kani::any();
+
+        let mut buf = [0u8; 12];
+        buf[0] = b'\\';
+        buf[1] = b'u';
+        write_hex4(first, upper_first, &mut buf[2..6]);
+        let len = if has_second {
+            buf[6] = b'\\';
+            buf[7] = b'u';
+            write_hex4(second, upper_second, &mut buf[8..12]);
+            12
+        } else {
+            6
+        };
+
+        let slice = &buf[..len];
+        let mut pos = 1usize; // skip leading '\\'
+        let mut decoded = ['\0'; 2];
+        let mut count = 0usize;
+        let res = match parse_escape_bytes(slice, &mut pos) {
+            Ok(ch0) => {
+                decoded[0] = ch0;
+                count = 1;
+                if pos < len {
+                    assert_eq!(slice[pos], b'\\');
+                    pos += 1;
+                    match parse_escape_bytes(slice, &mut pos) {
+                        Ok(ch1) => {
+                            decoded[1] = ch1;
+                            count = 2;
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+        let is_high = |u: u16| (0xD800..=0xDBFF).contains(&u);
+        let is_low = |u: u16| (0xDC00..=0xDFFF).contains(&u);
+
+        if is_high(first) {
+            if has_second && is_low(second) {
+                let expected_cp =
+                    0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00);
+                let Some(expected_ch) = char::from_u32(expected_cp) else {
+                    unreachable!();
+                };
+                assert_eq!(res, Ok(()));
+                assert_eq!(count, 1);
+                assert_eq!(decoded[0], expected_ch);
+                assert_eq!(pos, len);
+            } else {
+                assert_eq!(res, Err(Mcj1Error::InvalidEscape));
+            }
+        } else if is_low(first) {
+            assert_eq!(res, Err(Mcj1Error::InvalidEscape));
+        } else if !has_second {
+            let Some(expected_ch) = char::from_u32(u32::from(first)) else {
+                unreachable!();
+            };
+            assert_eq!(res, Ok(()));
+            assert_eq!(count, 1);
+            assert_eq!(decoded[0], expected_ch);
+            assert_eq!(pos, len);
+        } else if is_high(second) || is_low(second) {
+            assert_eq!(res, Err(Mcj1Error::InvalidEscape));
+        } else {
+            let Some(c0) = char::from_u32(u32::from(first)) else {
+                unreachable!();
+            };
+            let Some(c1) = char::from_u32(u32::from(second)) else {
+                unreachable!();
+            };
+            assert_eq!(res, Ok(()));
+            assert_eq!(count, 2);
+            assert_eq!(decoded[0], c0);
+            assert_eq!(decoded[1], c1);
+            assert_eq!(pos, len);
+        }
+
+        kani::cover!(res.is_ok() && is_high(first) && has_second && is_low(second));
+        kani::cover!(res == Err(Mcj1Error::InvalidEscape) && is_high(first) && !has_second);
+        kani::cover!(
+            res == Err(Mcj1Error::InvalidEscape) && is_high(first) && has_second && !is_low(second)
+        );
+        kani::cover!(res == Err(Mcj1Error::InvalidEscape) && is_low(first));
+        kani::cover!(res.is_ok() && !is_high(first) && !is_low(first) && !has_second);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::borrow::ToOwned;
+    use alloc::format;
+
+    #[test]
+    fn canonical_string_escapes_all_ascii_control_chars_and_roundtrips() {
+        for code in 0u8..0x20 {
+            let ch = char::from(code);
+            let mut input = String::new();
+            input.push(ch);
+            let encoded = JsonValue::String(input.clone()).to_canonical_string();
+            let expected = match ch {
+                '\u{0008}' => "\"\\b\"".to_owned(),
+                '\u{000C}' => "\"\\f\"".to_owned(),
+                '\n' => "\"\\n\"".to_owned(),
+                '\r' => "\"\\r\"".to_owned(),
+                '\t' => "\"\\t\"".to_owned(),
+                _ => format!("\"\\u{:04x}\"", u32::from(code)),
+            };
+            assert_eq!(encoded.as_deref(), Ok(expected.as_str()));
+            assert_eq!(parse(expected.as_str()), Ok(JsonValue::String(input)));
+        }
+    }
 
     #[test]
     fn canonicalizes_object_keys_in_utf16_code_unit_order() {

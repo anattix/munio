@@ -226,6 +226,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   mathematical lowercase suffixes, all-caps bare `-S` plurals remain allowed, and mixed-case
   uppercase, non-plural all-caps (`-D`/`-R`/`-Y`), and confusable/small-capital/modifier folded
   suffixes fail closed.
+- Added bounded `Kani` proofs in `munio_contracts::mcj1::kani_proofs` for RFC 8785 §3.2.3 UTF-16
+  code-unit ordering across symbolic Unicode scalar pairs (`mcj1_utf16_code_unit_order_char_pairs`),
+  canonical string escape round-trips across all Unicode scalars
+  (`mcj1_canonical_string_escape_roundtrip_arbitrary_scalar`), and valid/invalid `\uXXXX` surrogate
+  pair decoding (`mcj1_surrogate_pair_unicode_escape_decoding`), registered in `[gates.kani_proofs]`
+  and documented in `ADR-0006`; replaced `format!` control-character escaping in
+  `write_canonical_string` with a direct lowercase hex nibble emitter.
 
 ### Removed
 - Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper
