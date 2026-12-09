@@ -129,11 +129,14 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `fsync` / Unix `(dev, ino)` identity checks are unavailable in safe stdlib and documented as
   platform limitations), cross-platform reserved-name confinement, bounded Kani proofs across
   `munio-store-local` and `munio-kernel` with enforced mandatory `kani::cover!` reachability,
-  unreachable user-assertion rejection, and
-  sunset-governed `cover_exempt` cap/owner/issue/review-date policy (`ci/gates.toml`), and zero
+  unreachable user-assertion rejection, a zero cover-exemption ceiling (`ci/gates.toml`), and zero
   third-party dependencies.
 
 ### Changed
+- Retired all remaining Kani `kani::cover!` reachability exemptions across `munio-contracts`
+  (20 harnesses) and `munio-evidence` (6 harnesses), and lowered the `cover_exempt_max_count`
+  ceiling in `ci/gates.toml` and `xtask` to `0` so every declared Kani proof harness must satisfy
+  explicit reachability witnesses.
 - Consolidated repository gatekeeper evidence validation around a single global gatekeeper
   authority (`munio-gatekeeper`) with machine-readable quorum and `EMERGENCY-SEC` policy
   enforcement (`minimum_independent_reviews = 2`, `emergency_pre_merge_reviews = 1`,

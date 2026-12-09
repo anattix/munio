@@ -2440,30 +2440,9 @@ pub(crate) fn validate_custody_seal_source_usage(
     Ok(())
 }
 
-/// Validate `[gates.kani_proofs]` schema and its cover-witness exemption retirement policy
-/// (registered owner role and non-overdue review date).
-pub(crate) fn validate_kani_gate_policy(
-    gates_toml: &str,
-    identities_toml: &str,
-    today_utc: (u32, u32, u32),
-) -> Result<(), String> {
-    let kani_cfg = crate::evidence::parse_kani_gate_config(gates_toml)?;
-    let Some(exemption) = kani_cfg.cover_exemption_policy else {
-        return Ok(());
-    };
-    let registered_roles: BTreeSet<String> =
-        extract_toml_array(identities_toml, "roles", "registered")
-            .map(|arr| parse_string_list(&arr))
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-    if !registered_roles.contains(&exemption.owner) {
-        return Err("unregistered-kani-cover-exempt-owner".to_owned());
-    }
-    let review_by = parse_iso_date_ymd(&exemption.review_date)?;
-    if review_by < today_utc {
-        return Err("overdue-kani-cover-exempt-review-date".to_owned());
-    }
+/// Validate `[gates.kani_proofs]` schema and its retired zero cover-witness exemption policy.
+pub(crate) fn validate_kani_gate_policy(gates_toml: &str) -> Result<(), String> {
+    let _ = crate::evidence::parse_kani_gate_config(gates_toml)?;
     Ok(())
 }
 
@@ -2486,7 +2465,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let identity_registry = crate::evidence::parse_identity_registry(&identities_toml)?;
     let today_utc = current_utc_date()?;
     validate_registered_roles(&gates_toml, &identities_toml)?;
-    validate_kani_gate_policy(&gates_toml, &identities_toml, today_utc)?;
+    validate_kani_gate_policy(&gates_toml)?;
     validate_pr_hygiene_gates_for_policy(
         &gates_toml,
         &ruleset_json,
@@ -5266,8 +5245,7 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
     }
 
     #[test]
-    fn kani_gate_policy_enforces_registered_owner_and_non_overdue_review_date() {
-        let identities = "[roles]\nregistered = [\"safety\", \"architecture\"]\n";
+    fn kani_gate_policy_enforces_retired_zero_exemption_ceiling() {
         let no_exemptions = "\
 [gates.kani_proofs]
 solver = \"cadical\"
@@ -5275,39 +5253,105 @@ harness_timeout_seconds = 120
 harness_memory_limit_bytes = 1048576
 harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
 ";
-        assert_eq!(
-            validate_kani_gate_policy(no_exemptions, identities, (2027, 3, 1)),
-            Ok(())
-        );
+        assert_eq!(validate_kani_gate_policy(no_exemptions), Ok(()));
 
-        let valid = "\
+        let retired_zero_ceiling = "\
 [gates.kani_proofs]
 solver = \"cadical\"
 harness_timeout_seconds = 120
 harness_memory_limit_bytes = 1048576
 harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
-cover_exempt_max_count = 1
+cover_exempt_max_count = 0
+cover_exempt_harnesses = []
+";
+        assert_eq!(validate_kani_gate_policy(retired_zero_ceiling), Ok(()));
+
+        let retired_triple = "\
+[gates.kani_proofs]
+solver = \"cadical\"
+harness_timeout_seconds = 120
+harness_memory_limit_bytes = 1048576
+harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
+cover_exempt_max_count = 0
 cover_exempt_owner = \"safety\"
 cover_exempt_tracking_issue = \"#14\"
 cover_exempt_review_date = \"2027-03-01\"
-cover_exempt_harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
+cover_exempt_harnesses = []
 ";
-        assert_eq!(
-            validate_kani_gate_policy(valid, identities, (2027, 3, 1)),
-            Ok(())
-        );
-        assert_eq!(
-            validate_kani_gate_policy(valid, identities, (2027, 3, 2)),
-            Err("overdue-kani-cover-exempt-review-date".to_owned())
-        );
-
-        let bad_owner = valid.replace(
-            "cover_exempt_owner = \"safety\"",
-            "cover_exempt_owner = \"unknown\"",
-        );
-        assert_eq!(
-            validate_kani_gate_policy(&bad_owner, identities, (2027, 3, 1)),
-            Err("unregistered-kani-cover-exempt-owner".to_owned())
-        );
+        for (bad, expected_err) in [
+            (retired_triple, "retired key `cover_exempt_owner`"),
+            (
+                &format!("{retired_zero_ceiling}cover_exempt_owner = \"\"\n"),
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                &format!("{retired_zero_ceiling}cover_exempt_tracking_issue = \"\"\n"),
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                &format!("{retired_zero_ceiling}cover_exempt_review_date = \"\"\n"),
+                "retired key `cover_exempt_review_date`",
+            ),
+            (
+                &format!("{no_exemptions}cover_exempt_owner = \"safety\"\n"),
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                &format!("{no_exemptions}cover_exempt_tracking_issue = \"#14\"\n"),
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                &format!("{no_exemptions}cover_exempt_review_date = \"2027-03-01\"\n"),
+                "retired key `cover_exempt_review_date`",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}cover_exempt_max_count = 1\ncover_exempt_harnesses = []\n"
+                ),
+                "exceeds ceiling",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}cover_exempt_max_count = 0\ncover_exempt_harnesses = [\"munio_contracts::digest::kani_proofs::a\"]\n"
+                ),
+                "cover-witness exemptions are retired",
+            ),
+            (
+                &format!("{retired_zero_ceiling}\"cover_exempt_owner\" = \"\"\n"),
+                "quoted key `\"cover_exempt_owner\"` is forbidden",
+            ),
+            (
+                &format!("{retired_zero_ceiling}'cover_exempt_owner' = ''\n"),
+                "quoted key `'cover_exempt_owner'` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}\"cover_exempt_max_count\" = 1\n"),
+                "quoted key `\"cover_exempt_max_count\"` is forbidden",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}\"cover_exempt_harnesses\" = [\"munio_contracts::digest::kani_proofs::a\"]\n"
+                ),
+                "quoted key `\"cover_exempt_harnesses\"` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}cover_exempt.owner = \"\"\n"),
+                "dotted key `cover_exempt.owner` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}unknown_key = true\n"),
+                "unknown key `unknown_key` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}[gates.\"kani_proofs\"]\ncover_exempt_max_count = 0\n"),
+                "non-canonical table header",
+            ),
+        ] {
+            let result = validate_kani_gate_policy(bad);
+            assert!(
+                matches!(result, Err(ref err) if err.contains(expected_err)),
+                "expected error containing `{expected_err}`, got `{result:?}` for:\n{bad}"
+            );
+        }
     }
 }

@@ -218,6 +218,8 @@ mod kani_proofs {
         let len: usize = kani::any();
         kani::assume(len <= raw.len());
         let slice = &raw[..len];
+        let mut accepted = false;
+        let mut rejected = false;
         if let Ok(s) = core::str::from_utf8(slice) {
             let is_canonical = !slice.is_empty()
                 && slice.len() <= MAX_PRINCIPAL_ID_LEN
@@ -228,14 +230,18 @@ mod kani_proofs {
                 });
             match PrincipalId::parse(s) {
                 Ok(parsed) => {
+                    accepted = true;
                     assert!(is_canonical);
                     assert_eq!(parsed.as_str(), s);
                 }
                 Err(PrincipalIdError::InvalidFormat) => {
+                    rejected = true;
                     assert!(!is_canonical);
                 }
             }
         }
+        kani::cover!(accepted);
+        kani::cover!(rejected);
     }
 }
 

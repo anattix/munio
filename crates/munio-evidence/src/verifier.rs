@@ -2612,6 +2612,10 @@ mod kani_proofs {
                 actual + 1
             );
         }
+        kani::cover!(is_leap && month == 2 && day == 29);
+        kani::cover!(!is_leap && month == 2 && day == 28);
+        kani::cover!(month == 12 && day == 31 && year < 9999);
+        kani::cover!(year == 9999 && month == 12 && day == 31);
     }
 
     #[kani::proof]
@@ -2716,6 +2720,10 @@ mod kani_proofs {
                 assert_eq!(res, Some(ref_secs * 1000));
             }
         }
+        kani::cover!(calendar_valid && !has_offset && res.is_some());
+        kani::cover!(calendar_valid && has_offset && res.is_some());
+        kani::cover!(calendar_valid && res.is_none());
+        kani::cover!(!calendar_valid && res.is_none());
     }
 
     #[kani::proof]
@@ -2793,6 +2801,11 @@ mod kani_proofs {
             };
             assert_eq!(res, Some((base_secs - off_secs) * 1000 + ref_millis));
         }
+        kani::cover!(frac_mode == 0 && res.is_some());
+        kani::cover!(frac_mode == 3 && has_offset && res.is_some());
+        kani::cover!(frac_mode == 9 && res.is_some());
+        kani::cover!(frac_mode == 10 && res.is_none());
+        kani::cover!(frac_mode == 11 && res.is_none());
     }
 
     #[kani::proof]
@@ -2808,6 +2821,9 @@ mod kani_proofs {
         } else if let Some(ms) = res {
             assert!(ms >= 0);
         }
+        kani::cover!(len < 20 && res.is_none());
+        kani::cover!(len >= 20 && res.is_none());
+        kani::cover!(len >= 20 && res.is_some());
     }
 }
 

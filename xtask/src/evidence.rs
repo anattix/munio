@@ -174,17 +174,9 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
 }
 
 /// Non-increasing upper bound on Kani proof harnesses exempt from `kani::cover!` reachability
-/// witnesses while existing harnesses are retired under the tracked exemption issue.
-pub(crate) const MAX_KANI_COVER_EXEMPT_HARNESSES: usize = 26;
-
-/// Retirement metadata governing `[gates.kani_proofs].cover_exempt_harnesses`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KaniCoverExemptionPolicy {
-    pub(crate) max_count: usize,
-    pub(crate) owner: String,
-    pub(crate) tracking_issue: String,
-    pub(crate) review_date: String,
-}
+/// witnesses. Retired to zero so every declared proof harness must satisfy at least one
+/// `kani::cover!` witness.
+pub(crate) const MAX_KANI_COVER_EXEMPT_HARNESSES: usize = 0;
 
 /// Parsed `[gates.kani_proofs]` configuration from `ci/gates.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,14 +185,6 @@ pub(crate) struct KaniGateConfig {
     pub(crate) harness_timeout_seconds: u64,
     pub(crate) harness_memory_limit_bytes: u64,
     pub(crate) harnesses: Vec<KaniHarnessTarget>,
-    pub(crate) cover_exemption_policy: Option<KaniCoverExemptionPolicy>,
-}
-
-fn is_valid_tracking_issue_ref(raw: &str) -> bool {
-    let Some(digits) = raw.strip_prefix('#') else {
-        return false;
-    };
-    !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A single bounded Kani proof target mapped to its Cargo package.
@@ -215,21 +199,54 @@ pub(crate) struct KaniHarnessTarget {
 enum KaniArrayField {
     Harnesses,
     CoverExemptHarnesses,
+    Metadata,
+}
+
+impl KaniArrayField {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Harnesses => "harnesses",
+            Self::CoverExemptHarnesses => "cover_exempt_harnesses",
+            Self::Metadata => "metadata",
+        }
+    }
+}
+
+fn unquote_toml_key_segment(segment: &str) -> &str {
+    let trimmed = segment.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner
+    } else if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        inner
+    } else {
+        trimmed
+    }
+}
+
+fn header_targets_kani_proofs(header: &str) -> bool {
+    let mut segments = header.split('.');
+    let (Some(first), Some(second), None) = (segments.next(), segments.next(), segments.next())
+    else {
+        return false;
+    };
+    unquote_toml_key_segment(first) == "gates" && unquote_toml_key_segment(second) == "kani_proofs"
 }
 
 /// Parse `[gates.kani_proofs]` from `ci/gates.toml`, failing closed on missing or invalid fields.
 pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig, String> {
     let mut in_section = false;
+    let mut seen_section = false;
     let mut active_array: Option<KaniArrayField> = None;
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut solver: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut memory_limit_bytes: Option<u64> = None;
     let mut raw_harnesses: Vec<String> = Vec::new();
     let mut raw_cover_exempt: Vec<String> = Vec::new();
     let mut cover_exempt_max_count: Option<usize> = None;
-    let mut cover_exempt_owner: Option<String> = None;
-    let mut cover_exempt_tracking_issue: Option<String> = None;
-    let mut cover_exempt_review_date: Option<String> = None;
 
     for raw_line in gates_toml.lines() {
         let line = strip_toml_comment(raw_line).trim();
@@ -238,111 +255,145 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         }
         if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             if let Some(field) = active_array {
-                let name = match field {
-                    KaniArrayField::Harnesses => "harnesses",
-                    KaniArrayField::CoverExemptHarnesses => "cover_exempt_harnesses",
-                };
                 return Err(format!(
-                    "[gates.kani_proofs] unterminated `{name}` array before section [{header}]"
+                    "[gates.kani_proofs] unterminated `{}` array before section [{header}]",
+                    field.label()
                 ));
             }
-            in_section = header.trim() == "gates.kani_proofs";
+            let trimmed_header = header.trim();
+            if trimmed_header == "gates.kani_proofs" {
+                if seen_section {
+                    return Err("[gates.kani_proofs] duplicate section is forbidden".to_owned());
+                }
+                seen_section = true;
+                in_section = true;
+            } else if header_targets_kani_proofs(trimmed_header) {
+                return Err(format!(
+                    "[gates.kani_proofs] non-canonical table header `[{trimmed_header}]` is forbidden"
+                ));
+            } else {
+                in_section = false;
+            }
             continue;
         }
         if !in_section {
             continue;
         }
         if let Some(field) = active_array {
-            let dest = match field {
-                KaniArrayField::Harnesses => &mut raw_harnesses,
-                KaniArrayField::CoverExemptHarnesses => &mut raw_cover_exempt,
-            };
-            dest.extend(parse_quoted_strings(line)?);
+            let parsed = parse_quoted_strings(line)?;
+            match field {
+                KaniArrayField::Harnesses => raw_harnesses.extend(parsed),
+                KaniArrayField::CoverExemptHarnesses => raw_cover_exempt.extend(parsed),
+                KaniArrayField::Metadata => {}
+            }
             if line.contains(']') {
                 active_array = None;
             }
             continue;
         }
-        if let Some(rhs) = line.strip_prefix("harnesses")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let val = val.trim();
-            if !val.starts_with('[') {
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            return Err(format!(
+                "[gates.kani_proofs] expected `key = value` entry, found `{line}`"
+            ));
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.is_empty() {
+            return Err(format!("[gates.kani_proofs] empty key in entry `{line}`"));
+        }
+        if key.contains('"') || key.contains('\'') {
+            return Err(format!(
+                "[gates.kani_proofs] quoted key `{key}` is forbidden"
+            ));
+        }
+        if key.contains('.') {
+            return Err(format!(
+                "[gates.kani_proofs] dotted key `{key}` is forbidden"
+            ));
+        }
+        if !seen_keys.insert(key.to_owned()) {
+            return Err(format!(
+                "[gates.kani_proofs] duplicate key `{key}` is forbidden"
+            ));
+        }
+        match key {
+            "harnesses" => {
+                if !val.starts_with('[') {
+                    return Err(format!(
+                        "[gates.kani_proofs] expected `[` for `harnesses` array: `{val}`"
+                    ));
+                }
+                raw_harnesses.extend(parse_quoted_strings(val)?);
+                if !val.contains(']') {
+                    active_array = Some(KaniArrayField::Harnesses);
+                }
+            }
+            "cover_exempt_harnesses" => {
+                if !val.starts_with('[') {
+                    return Err(format!(
+                        "[gates.kani_proofs] expected `[` for `cover_exempt_harnesses` array: `{val}`"
+                    ));
+                }
+                raw_cover_exempt.extend(parse_quoted_strings(val)?);
+                if !val.contains(']') {
+                    active_array = Some(KaniArrayField::CoverExemptHarnesses);
+                }
+            }
+            "cover_exempt_max_count" => {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid cover_exempt_max_count `{val}`: {e}"))?;
+                cover_exempt_max_count = Some(parsed);
+            }
+            "cover_exempt_owner" | "cover_exempt_tracking_issue" | "cover_exempt_review_date" => {
                 return Err(format!(
-                    "[gates.kani_proofs] expected `[` for `harnesses` array: `{val}`"
+                    "[gates.kani_proofs] retired key `{key}` is forbidden (cover-witness exemptions are retired)"
                 ));
             }
-            raw_harnesses.extend(parse_quoted_strings(val)?);
-            if !val.contains(']') {
-                active_array = Some(KaniArrayField::Harnesses);
+            "solver" => {
+                let parsed = parse_quoted_strings(val)?.into_iter().next();
+                solver = parsed.filter(|s| !s.is_empty());
             }
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_harnesses")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let val = val.trim();
-            if !val.starts_with('[') {
+            "harness_timeout_seconds" => {
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid harness_timeout_seconds `{val}`: {e}"))?;
+                timeout_secs = Some(parsed);
+            }
+            "harness_memory_limit_bytes" => {
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid harness_memory_limit_bytes `{val}`: {e}"))?;
+                memory_limit_bytes = Some(parsed);
+            }
+            "command" | "required_at" => {
+                if !val.starts_with('[') {
+                    return Err(format!(
+                        "[gates.kani_proofs] expected `[` for `{key}` array: `{val}`"
+                    ));
+                }
+                let _ = parse_quoted_strings(val)?;
+                if !val.contains(']') {
+                    active_array = Some(KaniArrayField::Metadata);
+                }
+            }
+            "network"
+            | "provisioning_network"
+            | "precondition"
+            | "expected_exit"
+            | "missing_input_result" => {}
+            other => {
                 return Err(format!(
-                    "[gates.kani_proofs] expected `[` for `cover_exempt_harnesses` array: `{val}`"
+                    "[gates.kani_proofs] unknown key `{other}` is forbidden"
                 ));
             }
-            raw_cover_exempt.extend(parse_quoted_strings(val)?);
-            if !val.contains(']') {
-                active_array = Some(KaniArrayField::CoverExemptHarnesses);
-            }
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_max_count")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = val
-                .trim()
-                .parse::<usize>()
-                .map_err(|e| format!("invalid cover_exempt_max_count `{val}`: {e}"))?;
-            cover_exempt_max_count = Some(parsed);
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_owner")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
-            cover_exempt_owner = parsed.filter(|s| !s.is_empty());
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_tracking_issue")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
-            cover_exempt_tracking_issue = parsed.filter(|s| !s.is_empty());
-        } else if let Some(rhs) = line.strip_prefix("cover_exempt_review_date")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
-            cover_exempt_review_date = parsed.filter(|s| !s.is_empty());
-        } else if let Some(rhs) = line.strip_prefix("solver")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
-            solver = parsed.filter(|s| !s.is_empty());
-        } else if let Some(rhs) = line.strip_prefix("harness_timeout_seconds")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = val
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| format!("invalid harness_timeout_seconds `{val}`: {e}"))?;
-            timeout_secs = Some(parsed);
-        } else if let Some(rhs) = line.strip_prefix("harness_memory_limit_bytes")
-            && let Some(val) = rhs.trim_start().strip_prefix('=')
-        {
-            let parsed = val
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| format!("invalid harness_memory_limit_bytes `{val}`: {e}"))?;
-            memory_limit_bytes = Some(parsed);
         }
     }
 
     if let Some(field) = active_array {
-        let name = match field {
-            KaniArrayField::Harnesses => "harnesses",
-            KaniArrayField::CoverExemptHarnesses => "cover_exempt_harnesses",
-        };
         return Err(format!(
-            "[gates.kani_proofs] unterminated `{name}` array at EOF"
+            "[gates.kani_proofs] unterminated `{}` array at EOF",
+            field.label()
         ));
     }
 
@@ -375,68 +426,19 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         }
     }
 
-    let mut cover_exempt = BTreeSet::new();
-    for exempt in raw_cover_exempt {
-        if !seen.contains(&exempt) {
-            return Err(format!(
-                "[gates.kani_proofs] unknown cover-exempt harness `{exempt}`"
-            ));
-        }
-        if !cover_exempt.insert(exempt.clone()) {
-            return Err(format!(
-                "[gates.kani_proofs] duplicate cover-exempt harness `{exempt}`"
-            ));
-        }
+    if let Some(max_count) = cover_exempt_max_count
+        && max_count > MAX_KANI_COVER_EXEMPT_HARNESSES
+    {
+        return Err(format!(
+            "[gates.kani_proofs] `cover_exempt_max_count` ({max_count}) exceeds ceiling ({MAX_KANI_COVER_EXEMPT_HARNESSES})"
+        ));
     }
-
-    let any_policy_field = cover_exempt_max_count.is_some()
-        || cover_exempt_owner.is_some()
-        || cover_exempt_tracking_issue.is_some()
-        || cover_exempt_review_date.is_some();
-    let cover_exemption_policy = if !cover_exempt.is_empty() || any_policy_field {
-        let max_count = cover_exempt_max_count.ok_or_else(|| {
-            "[gates.kani_proofs] missing `cover_exempt_max_count` for cover-exempt harnesses"
-                .to_owned()
-        })?;
-        if max_count > MAX_KANI_COVER_EXEMPT_HARNESSES {
-            return Err(format!(
-                "[gates.kani_proofs] `cover_exempt_max_count` ({max_count}) exceeds ceiling ({MAX_KANI_COVER_EXEMPT_HARNESSES})"
-            ));
-        }
-        if cover_exempt.len() > max_count {
-            return Err(format!(
-                "[gates.kani_proofs] `cover_exempt_harnesses` count ({}) exceeds `cover_exempt_max_count` ({max_count})",
-                cover_exempt.len()
-            ));
-        }
-        let owner = cover_exempt_owner.ok_or_else(|| {
-            "[gates.kani_proofs] missing non-empty `cover_exempt_owner`".to_owned()
-        })?;
-        let tracking_issue = cover_exempt_tracking_issue.ok_or_else(|| {
-            "[gates.kani_proofs] missing non-empty `cover_exempt_tracking_issue`".to_owned()
-        })?;
-        if !is_valid_tracking_issue_ref(&tracking_issue) {
-            return Err(format!(
-                "[gates.kani_proofs] invalid `cover_exempt_tracking_issue` `{tracking_issue}` (expected `#<issue-number>`)"
-            ));
-        }
-        let review_date = cover_exempt_review_date.ok_or_else(|| {
-            "[gates.kani_proofs] missing non-empty `cover_exempt_review_date`".to_owned()
-        })?;
-        let _ = crate::policy::parse_iso_date_ymd(&review_date).map_err(|_| {
-            format!(
-                "[gates.kani_proofs] invalid `cover_exempt_review_date` `{review_date}` (expected `YYYY-MM-DD`)"
-            )
-        })?;
-        Some(KaniCoverExemptionPolicy {
-            max_count,
-            owner,
-            tracking_issue,
-            review_date,
-        })
-    } else {
-        None
-    };
+    if !raw_cover_exempt.is_empty() {
+        return Err(format!(
+            "[gates.kani_proofs] cover-witness exemptions are retired; `cover_exempt_harnesses` must be empty (found {})",
+            raw_cover_exempt.len()
+        ));
+    }
 
     let mut harnesses = Vec::with_capacity(raw_harnesses.len());
     for harness in raw_harnesses {
@@ -448,7 +450,7 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         harnesses.push(KaniHarnessTarget {
             package: crate_ident.replace('_', "-"),
             harness: rest.to_owned(),
-            require_cover: !cover_exempt.contains(&harness),
+            require_cover: true,
         });
     }
 
@@ -457,7 +459,6 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         harness_timeout_seconds,
         harness_memory_limit_bytes,
         harnesses,
-        cover_exemption_policy,
     })
 }
 
@@ -3058,12 +3059,8 @@ harnesses = [
     "munio_contracts::digest::kani_proofs::a",
     "munio_kernel::quorum::kani_proofs::b",
 ]
-cover_exempt_max_count = 1
-cover_exempt_owner = "safety"
-cover_exempt_tracking_issue = "#14"
-cover_exempt_review_date = "2027-03-01"
+cover_exempt_max_count = 0
 cover_exempt_harnesses = [
-    "munio_contracts::digest::kani_proofs::a",
 ]
 "##;
         let parsed = parse_kani_gate_config(valid);
@@ -3077,7 +3074,7 @@ cover_exempt_harnesses = [
                     KaniHarnessTarget {
                         package: "munio-contracts".to_owned(),
                         harness: "digest::kani_proofs::a".to_owned(),
-                        require_cover: false,
+                        require_cover: true,
                     },
                     KaniHarnessTarget {
                         package: "munio-kernel".to_owned(),
@@ -3085,12 +3082,6 @@ cover_exempt_harnesses = [
                         require_cover: true,
                     },
                 ],
-                cover_exemption_policy: Some(KaniCoverExemptionPolicy {
-                    max_count: 1,
-                    owner: "safety".to_owned(),
-                    tracking_issue: "#14".to_owned(),
-                    review_date: "2027-03-01".to_owned(),
-                }),
             })
         );
 
@@ -3103,88 +3094,301 @@ harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
 [other]
 ignored = true
 "#;
-        let no_exempt_parsed = parse_kani_gate_config(no_exemptions);
-        assert!(no_exempt_parsed.is_ok());
         assert_eq!(
-            no_exempt_parsed
-                .as_ref()
-                .ok()
-                .and_then(|cfg| cfg.cover_exemption_policy.as_ref()),
-            None
+            parse_kani_gate_config(no_exemptions),
+            Ok(KaniGateConfig {
+                solver: "cadical".to_owned(),
+                harness_timeout_seconds: 30,
+                harness_memory_limit_bytes: 1_048_576,
+                harnesses: vec![KaniHarnessTarget {
+                    package: "munio-contracts".to_owned(),
+                    harness: "mcj1::kani_proofs::c".to_owned(),
+                    require_cover: true,
+                }],
+            })
         );
 
-        let inline_at_ceiling = r##"
+        let retired_zero_ceiling = r#"
 [gates.kani_proofs]
+command = [
+    "cargo",
+    "xtask",
+    "verify-kani",
+]
+network = "none"
+provisioning_network = "declared-mirror"
+precondition = "locked"
+required_at = ["every-change"]
+expected_exit = 0
+missing_input_result = "blocked"
 solver = "cadical"
 harness_timeout_seconds = 30
 harness_memory_limit_bytes = 1048576
 harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
-cover_exempt_max_count = 26
-cover_exempt_owner = "safety"
-cover_exempt_tracking_issue = "#14"
-cover_exempt_review_date = "2027-03-01"
-cover_exempt_harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
-[other]
+cover_exempt_max_count = 0
+cover_exempt_harnesses = []
+[other.kani_proofs]
 ignored = true
-"##;
-        let inline_parsed = parse_kani_gate_config(inline_at_ceiling);
-        assert!(inline_parsed.is_ok());
+[gates.other]
+ignored = true
+"#;
         assert_eq!(
-            inline_parsed.ok().map(|cfg| cfg
-                .harnesses
-                .into_iter()
-                .map(|h| h.require_cover)
-                .collect::<Vec<_>>()),
-            Some(vec![false])
+            parse_kani_gate_config(retired_zero_ceiling),
+            Ok(KaniGateConfig {
+                solver: "cadical".to_owned(),
+                harness_timeout_seconds: 30,
+                harness_memory_limit_bytes: 1_048_576,
+                harnesses: vec![KaniHarnessTarget {
+                    package: "munio-contracts".to_owned(),
+                    harness: "mcj1::kani_proofs::c".to_owned(),
+                    require_cover: true,
+                }],
+            })
         );
 
-        for bad in [
-            "",
-            "[gates.kani_proofs]\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 0\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = nope\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 0\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = nope\nharnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = []\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"no_separator\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"::empty_crate\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", \"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", 'c::d']\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\\b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"unterminated]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [bareword]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = \"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = \"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\n  \"a::b\",\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::unknown\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::b\", \"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = nope\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 27\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#0\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14a\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-02-29\"\ncover_exempt_harnesses = [\"a::b\"]\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_owner = \"safety\"\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_tracking_issue = \"#14\"\n",
-            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_review_date = \"2027-03-01\"\n",
+        for (bad, expected_err) in [
+            ("", "missing non-empty `solver`"),
+            (
+                "[gates.kani_proofs]\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+                "missing non-empty `solver`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+                "missing non-empty `solver`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+                "missing positive `harness_timeout_seconds`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 0\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+                "missing positive `harness_timeout_seconds`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = nope\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+                "invalid harness_timeout_seconds",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharnesses = [\"a::b\"]\n",
+                "missing positive `harness_memory_limit_bytes`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 0\nharnesses = [\"a::b\"]\n",
+                "missing positive `harness_memory_limit_bytes`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = nope\nharnesses = [\"a::b\"]\n",
+                "invalid harness_memory_limit_bytes",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = []\n",
+                "declared zero harnesses",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"no_separator\"]\n",
+                "invalid harness path",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"::empty_crate\"]\n",
+                "empty crate or symbol",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\"]\n",
+                "empty crate or symbol",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", \"a::b\"]\n",
+                "duplicate harness",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\", 'c::d']\n",
+                "unsupported TOML string syntax",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::\\b\"]\n",
+                "unsupported escape in TOML string",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"unterminated]\n",
+                "unterminated TOML string",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [bareword]\n",
+                "unsupported TOML string syntax",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = \"a::b\"]\n",
+                "expected `[` for `harnesses` array",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n",
+                "unterminated `harnesses` array at EOF",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n",
+                "unterminated `harnesses` array before section [other]",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = \"a::b\"]\n",
+                "expected `[` for `cover_exempt_harnesses` array",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\n  \"a::b\",\n",
+                "unterminated `cover_exempt_harnesses` array at EOF",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n",
+                "unterminated `cover_exempt_harnesses` array before section [other]",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\n  \"a::b\",\n]\n",
+                "cover-witness exemptions are retired",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::unknown\"]\n",
+                "cover-witness exemptions are retired",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::b\", \"a::b\"]\n",
+                "cover-witness exemptions are retired",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_harnesses = [\"a::b\"]\n",
+                "cover-witness exemptions are retired",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = nope\ncover_exempt_harnesses = []\n",
+                "invalid cover_exempt_max_count",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_harnesses = []\n",
+                "exceeds ceiling",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\n",
+                "exceeds ceiling",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = []\n",
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_owner = \"\"\ncover_exempt_harnesses = []\n",
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_tracking_issue = \"\"\ncover_exempt_harnesses = []\n",
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_review_date = \"\"\ncover_exempt_harnesses = []\n",
+                "retired key `cover_exempt_review_date`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_owner = \"safety\"\n",
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_tracking_issue = \"#14\"\n",
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_review_date = \"2027-03-01\"\n",
+                "retired key `cover_exempt_review_date`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_owner = \"safety\"\n",
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_owner = \"\"\n",
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_tracking_issue = \"#14\"\n",
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_tracking_issue = \"\"\n",
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_review_date = \"2027-03-01\"\n",
+                "retired key `cover_exempt_review_date`",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_review_date = \"\"\n",
+                "retired key `cover_exempt_review_date` is forbidden (cover-witness exemptions are retired)",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n\"cover_exempt_owner\" = \"\"\n",
+                "quoted key `\"cover_exempt_owner\"` is forbidden",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n'cover_exempt_owner' = ''\n",
+                "quoted key `'cover_exempt_owner'` is forbidden",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n\"cover_exempt_max_count\" = 1\n",
+                "quoted key `\"cover_exempt_max_count\"` is forbidden",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n\"cover_exempt_harnesses\" = [\"a::b\"]\n",
+                "quoted key `\"cover_exempt_harnesses\"` is forbidden",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt.owner = \"\"\n",
+                "dotted key `cover_exempt.owner` is forbidden",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\nunexpected_key = 1\n",
+                "unknown key `unexpected_key` is forbidden",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\nbare_line_without_equals\n",
+                "expected `key = value` entry",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n= 1\n",
+                "empty key in entry",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+                "duplicate key `solver` is forbidden",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncommand = \"cargo\"\n",
+                "expected `[` for `command` array",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncommand = [\n  \"cargo\",\n",
+                "unterminated `metadata` array at EOF",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncommand = [\n  \"cargo\",\n[other]\nfoo = 1\n",
+                "unterminated `metadata` array before section [other]",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncommand = [\n  bareword,\n]\n",
+                "unsupported TOML string syntax",
+            ),
+            (
+                "[gates.\"kani_proofs\"]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+                "non-canonical table header",
+            ),
+            (
+                "['gates'.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n",
+                "non-canonical table header",
+            ),
+            (
+                "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n[gates.kani_proofs]\ncover_exempt_max_count = 0\n",
+                "duplicate section is forbidden",
+            ),
         ] {
+            let result = parse_kani_gate_config(bad);
             assert!(
-                parse_kani_gate_config(bad).is_err(),
-                "expected error for:\n{bad}"
+                matches!(result, Err(ref err) if err.contains(expected_err)),
+                "expected error containing `{expected_err}`, got `{result:?}` for:\n{bad}"
             );
         }
     }

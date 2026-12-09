@@ -702,6 +702,9 @@ mod kani_proofs {
         } else {
             assert_eq!(checked, Err(Mcj1Error::IntegerOutOfRange));
         }
+        kani::cover!(checked.is_ok() && n < 0);
+        kani::cover!(checked.is_ok() && n > 0);
+        kani::cover!(checked == Err(Mcj1Error::IntegerOutOfRange));
     }
 
     #[kani::proof]
@@ -716,6 +719,8 @@ mod kani_proofs {
         } else {
             assert_eq!(res, Ok(()));
         }
+        kani::cover!(res.is_ok() && depth == MCJ1_MAX_DEPTH);
+        kani::cover!(res == Err(Mcj1Error::MaxDepthExceeded));
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -812,18 +817,31 @@ mod kani_proofs {
         let len: usize = kani::any();
         kani::assume(len <= 3);
         kani::assume(raw[0] < 0x80 && raw[1] < 0x80 && raw[2] < 0x80);
+        let mut parsed_neg = false;
+        let mut parsed_pos = false;
+        let mut rejected = false;
         if let Ok(s) = core::str::from_utf8(&raw[..len]) {
             let mut parser = Parser::new(s);
             if let Ok(n) = parser.parse_int_value() {
                 assert!((MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(&n));
                 assert!((-99..=999).contains(&n));
+                if n < 0 {
+                    parsed_neg = true;
+                } else if n > 0 {
+                    parsed_pos = true;
+                }
                 let mut buf = [0u8; 4];
                 let canon = format_small_int(n, &mut buf);
                 let mut reparsed = Parser::new(canon);
                 assert_eq!(reparsed.parse_int_value(), Ok(n));
                 assert_eq!(reparsed.pos, canon.len());
+            } else {
+                rejected = true;
             }
         }
+        kani::cover!(parsed_neg);
+        kani::cover!(parsed_pos);
+        kani::cover!(rejected);
     }
 
     #[kani::proof]
@@ -834,6 +852,8 @@ mod kani_proofs {
         let len: usize = kani::any();
         kani::assume((1..=4).contains(&len));
         kani::assume(raw[0] == b'"' && raw[1] < 0x80 && raw[2] < 0x80 && raw[3] < 0x80);
+        let mut accepted_non_empty = false;
+        let mut rejected = false;
         if let Ok(s) = core::str::from_utf8(&raw[..len]) {
             let mut parser = Parser::new(s);
             let mut count = 0usize;
@@ -845,8 +865,15 @@ mod kani_proofs {
                 .is_ok()
             {
                 assert!(count <= 2);
+                if count > 0 {
+                    accepted_non_empty = true;
+                }
+            } else {
+                rejected = true;
             }
         }
+        kani::cover!(accepted_non_empty);
+        kani::cover!(rejected);
     }
 
     #[kani::proof]
@@ -855,61 +882,84 @@ mod kani_proofs {
     fn mcj1_parse_hex4_accepts_only_valid_hex() {
         let raw: [u8; 4] = kani::any();
         kani::assume(raw[0] < 0x80 && raw[1] < 0x80 && raw[2] < 0x80 && raw[3] < 0x80);
+        let mut accepted = false;
+        let mut rejected = false;
         if let Ok(s) = core::str::from_utf8(&raw) {
             let mut parser = Parser::new(s);
             let res = parser.parse_hex4();
             let all_hex = raw.iter().all(u8::is_ascii_hexdigit);
             assert_eq!(res.is_ok(), all_hex);
+            accepted = res.is_ok();
+            rejected = res.is_err();
         }
+        kani::cover!(accepted);
+        kani::cover!(rejected);
     }
 
     #[kani::proof]
     #[kani::unwind(5)]
     #[kani::solver(cadical)]
     fn mcj1_parse_enforces_depth_limit_one() {
-        assert!(
-            Parser::with_max_depth("0", 1)
-                .parse_root_with(&mut VerifySink)
-                .is_ok()
-        );
-        assert!(
-            Parser::with_max_depth("[0]", 1)
-                .parse_root_with(&mut VerifySink)
-                .is_ok()
-        );
-        assert_eq!(
-            Parser::with_max_depth("[[0]]", 1).parse_root_with(&mut VerifySink),
-            Err(Mcj1Error::MaxDepthExceeded)
-        );
-        assert_eq!(
-            Parser::with_max_depth("[[[0]]]", 1).parse_root_with(&mut VerifySink),
-            Err(Mcj1Error::MaxDepthExceeded)
-        );
+        let idx: u8 = kani::any();
+        kani::assume(idx < 4);
+        let (res, expect_ok) = match idx {
+            0 => (
+                Parser::with_max_depth("0", 1).parse_root_with(&mut VerifySink),
+                true,
+            ),
+            1 => (
+                Parser::with_max_depth("[0]", 1).parse_root_with(&mut VerifySink),
+                true,
+            ),
+            2 => (
+                Parser::with_max_depth("[[0]]", 1).parse_root_with(&mut VerifySink),
+                false,
+            ),
+            _ => (
+                Parser::with_max_depth("[[[0]]]", 1).parse_root_with(&mut VerifySink),
+                false,
+            ),
+        };
+        if expect_ok {
+            assert!(res.is_ok());
+        } else {
+            assert_eq!(res, Err(Mcj1Error::MaxDepthExceeded));
+        }
+        kani::cover!(res.is_ok());
+        kani::cover!(matches!(res, Err(Mcj1Error::MaxDepthExceeded)));
     }
 
     #[kani::proof]
     #[kani::unwind(5)]
     #[kani::solver(cadical)]
     fn mcj1_parse_enforces_depth_limit_two() {
-        assert!(
-            Parser::with_max_depth("0", 2)
-                .parse_root_with(&mut VerifySink)
-                .is_ok()
-        );
-        assert!(
-            Parser::with_max_depth("[0]", 2)
-                .parse_root_with(&mut VerifySink)
-                .is_ok()
-        );
-        assert!(
-            Parser::with_max_depth("[[0]]", 2)
-                .parse_root_with(&mut VerifySink)
-                .is_ok()
-        );
-        assert_eq!(
-            Parser::with_max_depth("[[[0]]]", 2).parse_root_with(&mut VerifySink),
-            Err(Mcj1Error::MaxDepthExceeded)
-        );
+        let idx: u8 = kani::any();
+        kani::assume(idx < 4);
+        let (res, expect_ok) = match idx {
+            0 => (
+                Parser::with_max_depth("0", 2).parse_root_with(&mut VerifySink),
+                true,
+            ),
+            1 => (
+                Parser::with_max_depth("[0]", 2).parse_root_with(&mut VerifySink),
+                true,
+            ),
+            2 => (
+                Parser::with_max_depth("[[0]]", 2).parse_root_with(&mut VerifySink),
+                true,
+            ),
+            _ => (
+                Parser::with_max_depth("[[[0]]]", 2).parse_root_with(&mut VerifySink),
+                false,
+            ),
+        };
+        if expect_ok {
+            assert!(res.is_ok());
+        } else {
+            assert_eq!(res, Err(Mcj1Error::MaxDepthExceeded));
+        }
+        kani::cover!(res.is_ok());
+        kani::cover!(matches!(res, Err(Mcj1Error::MaxDepthExceeded)));
     }
 }
 

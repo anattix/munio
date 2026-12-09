@@ -185,6 +185,11 @@ mod kani_proofs {
             assert_eq!(dec, Ok(len));
             assert_eq!(&dec_buf[..len], slice);
         }
+        kani::cover!(len == 0 && enc_len == Some(0));
+        kani::cover!(len == 1 && enc_len == Some(4));
+        kani::cover!(len == 2 && enc_len == Some(4));
+        kani::cover!(len == 3 && enc_len == Some(4));
+        kani::cover!(len == 6 && enc_len == Some(8));
     }
 
     #[kani::proof]
@@ -205,6 +210,10 @@ mod kani_proofs {
             assert_eq!(reenc_len, Some(len));
             assert_eq!(&reenc_buf[..len], input);
         }
+        kani::cover!(res.is_ok() && len == 4);
+        kani::cover!(res.is_ok() && len == 8);
+        kani::cover!(res == Err(Base64Error::InvalidLength));
+        kani::cover!(res.is_err() && len.is_multiple_of(4));
     }
 }
 

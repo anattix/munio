@@ -366,6 +366,8 @@ mod kani_proofs {
         let hex = encode_lower_hex(&bytes);
         let decoded = decode_lower_hex::<1>(&hex);
         assert_eq!(decoded, Ok([b]));
+        kani::cover!(b == 0x00 && decoded == Ok([0x00]));
+        kani::cover!(b == 0xaf && decoded == Ok([0xaf]));
     }
 
     #[kani::proof]
@@ -379,6 +381,10 @@ mod kani_proofs {
         } else {
             assert_eq!(res, Err(DigestParseError::InvalidHexByte { index: 0 }));
         }
+        kani::cover!(res.is_ok() && b.is_ascii_digit());
+        kani::cover!(res.is_ok() && (b'a'..=b'f').contains(&b));
+        kani::cover!(res.is_err() && (b'A'..=b'F').contains(&b));
+        kani::cover!(res.is_err() && !b.is_ascii_hexdigit());
     }
 }
 

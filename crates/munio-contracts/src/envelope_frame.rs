@@ -371,6 +371,8 @@ mod kani_proofs {
         assert_eq!(encoded.len(), 4 + len);
         let decoded = read_lp_exact(&encoded);
         assert_eq!(decoded, Ok(payload));
+        kani::cover!(len == 0 && decoded == Ok(payload));
+        kani::cover!(len == 16 && decoded == Ok(payload));
     }
 
     #[kani::proof]
@@ -397,6 +399,9 @@ mod kani_proofs {
                 assert_eq!(res, Ok(&slice[4..]));
             }
         }
+        kani::cover!(res.is_ok() && len >= 4);
+        kani::cover!(res.is_err() && len < 4);
+        kani::cover!(res.is_err() && len >= 4);
     }
 
     #[kani::proof]
@@ -438,6 +443,9 @@ mod kani_proofs {
                 }
             }
         }
+        kani::cover!(i >= MAX_CHUNKS);
+        kani::cover!(i < MAX_CHUNKS && j < MAX_CHUNKS && k1 != k2);
+        kani::cover!(i < MAX_CHUNKS && j < MAX_CHUNKS && i == j && k1 == k2);
     }
 
     #[kani::proof]
@@ -451,6 +459,7 @@ mod kani_proofs {
 
         let mut expected_count: u64 = 0;
         let mut saw_final = false;
+        let mut saw_rejected_step = false;
         let mut round = 0u8;
         while round < 3 {
             let idx: u64 = kani::any();
@@ -462,6 +471,7 @@ mod kani_proofs {
             let res = tracker.advance_chunk(idx, kind);
             if saw_final || idx != expected_count || idx >= MAX_CHUNKS {
                 assert_eq!(res, Err(EnvelopeFrameError::Integrity));
+                saw_rejected_step = true;
             } else {
                 assert_eq!(res, chunk_nonce(prefix, idx, kind));
                 expected_count += 1;
@@ -476,6 +486,9 @@ mod kani_proofs {
             }
             round += 1;
         }
+        kani::cover!(saw_final && expected_count >= 2 && !saw_rejected_step);
+        kani::cover!(saw_final && saw_rejected_step);
+        kani::cover!(!saw_final);
     }
 
     #[kani::proof]
@@ -495,6 +508,8 @@ mod kani_proofs {
         } else {
             assert_eq!(res, Err(EnvelopeFrameError::Integrity));
         }
+        kani::cover!(res.is_ok());
+        kani::cover!(res.is_err());
     }
 
     #[kani::proof]
@@ -543,15 +558,20 @@ mod kani_proofs {
 
         let mut out1 = [0u8; 10];
         let mut out2 = [0u8; 10];
-        if let (Ok(n1), Ok(n2)) = (
-            write_direction_label_into(&s1_buf[..s1_len], &r1_buf[..r1_len], &mut out1),
-            write_direction_label_into(&s2_buf[..s2_len], &r2_buf[..r2_len], &mut out2),
-        ) && n1 == n2
+        let r1 = write_direction_label_into(&s1_buf[..s1_len], &r1_buf[..r1_len], &mut out1);
+        let r2 = write_direction_label_into(&s2_buf[..s2_len], &r2_buf[..r2_len], &mut out2);
+        let mut equal_labels = false;
+        if let (Ok(n1), Ok(n2)) = (r1, r2)
+            && n1 == n2
             && out1[..n1] == out2[..n2]
         {
+            equal_labels = true;
             assert_eq!(&s1_buf[..s1_len], &s2_buf[..s2_len]);
             assert_eq!(&r1_buf[..r1_len], &r2_buf[..r2_len]);
         }
+        kani::cover!(equal_labels && s1_len > 0 && r1_len > 0);
+        kani::cover!(r1.is_ok() && r2.is_ok() && !equal_labels);
+        kani::cover!(r1.is_err());
     }
 }
 
