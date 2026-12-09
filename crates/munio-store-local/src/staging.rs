@@ -94,6 +94,8 @@ pub(crate) mod fault_injection {
         fail_append_rollback: bool,
         file_sync_successes: usize,
         dir_sync_successes: usize,
+        path_dir_sync_successes: usize,
+        pinned_dir_sync_successes: usize,
         synced_dirs: Vec<PathBuf>,
     }
 
@@ -178,6 +180,8 @@ pub(crate) mod fault_injection {
             let mut st = cell.borrow_mut();
             st.file_sync_successes = 0;
             st.dir_sync_successes = 0;
+            st.path_dir_sync_successes = 0;
+            st.pinned_dir_sync_successes = 0;
             st.synced_dirs.clear();
         });
     }
@@ -188,6 +192,14 @@ pub(crate) mod fault_injection {
 
     pub(crate) fn dir_sync_successes() -> usize {
         STATE.with(|cell| cell.borrow().dir_sync_successes)
+    }
+
+    pub(crate) fn path_dir_sync_successes() -> usize {
+        STATE.with(|cell| cell.borrow().path_dir_sync_successes)
+    }
+
+    pub(crate) fn pinned_dir_sync_successes() -> usize {
+        STATE.with(|cell| cell.borrow().pinned_dir_sync_successes)
     }
 
     pub(crate) fn synced_dirs() -> Vec<PathBuf> {
@@ -244,10 +256,20 @@ pub(crate) mod fault_injection {
         })
     }
 
-    pub(crate) fn record_dir_sync_success(dir: &Path) {
+    pub(crate) fn record_path_dir_sync_success(dir: &Path) {
         STATE.with(|cell| {
             let mut st = cell.borrow_mut();
             st.dir_sync_successes += 1;
+            st.path_dir_sync_successes += 1;
+            st.synced_dirs.push(dir.to_path_buf());
+        });
+    }
+
+    pub(crate) fn record_pinned_dir_sync_success(dir: &Path) {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.dir_sync_successes += 1;
+            st.pinned_dir_sync_successes += 1;
             st.synced_dirs.push(dir.to_path_buf());
         });
     }
@@ -401,10 +423,9 @@ pub(crate) fn verify_unix_nofollow_with(
         target: target.clone(),
     };
 
-    let _target_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&target)?;
+    let mut target_opts = OpenOptions::new();
+    target_opts.write(true).create_new(true);
+    let _target_file = apply_owner_only_file_mode(&mut target_opts).open(&target)?;
     std::os::unix::fs::symlink(&target, &link)?;
 
     let mut opts = OpenOptions::new();
@@ -437,10 +458,53 @@ pub(crate) use crate::windows_probe::verify_nofollow_runtime_capability;
 
 /// Verify runtime no-follow capability and reclaim any orphaned initialization-probe or
 /// store-kind staging residue inside a locked store root before store-kind validation.
-pub(crate) fn prepare_locked_store_root(dir: &Path) -> Result<(), LocalStoreError> {
+pub(crate) fn prepare_locked_store_root(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+) -> Result<(), LocalStoreError> {
     verify_nofollow_runtime_capability(dir)?;
-    let _ = reclaim_orphan_init_artifacts(dir)?;
+    let _ = reclaim_orphan_init_artifacts_verified(dir, expected_dir_id)?;
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) const UNIX_STORE_DIR_MODE: u32 = 0o700;
+
+#[cfg(unix)]
+pub(crate) const UNIX_STORE_FILE_MODE: u32 = 0o600;
+
+pub(crate) fn create_dir_all_owner_only(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(UNIX_STORE_DIR_MODE);
+    }
+    builder.create(dir)
+}
+
+pub(crate) fn create_dir_owner_only(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(UNIX_STORE_DIR_MODE);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)
+    }
+}
+
+pub(crate) fn apply_owner_only_file_mode(opts: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(UNIX_STORE_FILE_MODE);
+    }
+    opts
 }
 
 #[cfg(any(windows, test))]
@@ -883,7 +947,7 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<(), LocalStoreError> {
         let _ = dir;
     }
     #[cfg(test)]
-    fault_injection::record_dir_sync_success(dir);
+    fault_injection::record_path_dir_sync_success(dir);
     Ok(())
 }
 
@@ -901,7 +965,7 @@ pub(crate) fn sync_dir_identity(dir: &Path, dir_id: &DirIdentity) -> Result<(), 
         let _ = (dir, dir_id);
     }
     #[cfg(test)]
-    fault_injection::record_dir_sync_success(dir);
+    fault_injection::record_pinned_dir_sync_success(dir);
     Ok(())
 }
 
@@ -935,7 +999,7 @@ pub(crate) fn create_dir_all_synced(dir: &Path) -> Result<(), LocalStoreError> {
         return Ok(());
     }
     let to_sync = plan_dirs_to_sync(dir, Path::exists);
-    fs::create_dir_all(dir)?;
+    create_dir_all_owner_only(dir)?;
     for path in &to_sync {
         sync_dir(path)?;
     }
@@ -948,13 +1012,14 @@ pub(crate) fn create_dir_all_synced(dir: &Path) -> Result<(), LocalStoreError> {
 /// Walking the canonicalized ancestor chain without relying on process-local memory guarantees
 /// that newly created nested store directories remain durably synced even after a crash or
 /// process restart interrupts an earlier initialization attempt before ancestor flushes finished.
-/// On Unix, the walk stops at a filesystem mount boundary (`dev()` change) so parent mount points
-/// outside the store's filesystem are never touched.
+/// On Unix, newly created directories use mode `0o700` without modifying pre-existing paths, and
+/// the walk stops at a filesystem mount boundary (`dev()` change) so parent mount points outside
+/// the store's filesystem are never touched.
 pub(crate) fn ensure_dir_durable(dir: &Path) -> Result<(), LocalStoreError> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    fs::create_dir_all(dir)?;
+    create_dir_all_owner_only(dir)?;
     let canonical = fs::canonicalize(dir)?;
     #[cfg(unix)]
     let root_dev = {
@@ -993,13 +1058,15 @@ pub(crate) fn ensure_store_root_not_symlink(dir: &Path) -> Result<(), LocalStore
 
 /// Ensure a direct child subdirectory `parent/subdir_name` exists as a real, non-symlink,
 /// non-reparse directory without following a symlinked entry, then pin its identity and flush both
-/// the subdirectory and `parent`.
+/// the subdirectory and `parent` via their pinned directory identities.
 pub(crate) fn ensure_confined_subdir_durable(
     parent: &Path,
+    parent_id: &DirIdentity,
     subdir_name: &str,
 ) -> Result<DirIdentity, LocalStoreError> {
+    let _ = verify_existing_plain_dir_with_identity(parent, Some(parent_id))?;
     let sub = parent.join(subdir_name);
-    let created = match fs::create_dir(&sub) {
+    let created = match create_dir_owner_only(&sub) {
         Ok(()) => true,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = verify_existing_plain_dir(&sub)?;
@@ -1010,7 +1077,7 @@ pub(crate) fn ensure_confined_subdir_durable(
     let sub_id = capture_dir_identity(&sub)?;
     sync_dir_identity(&sub, &sub_id)?;
     if created {
-        sync_dir(parent)?;
+        sync_dir_identity(parent, parent_id)?;
     }
     Ok(sub_id)
 }
@@ -1032,7 +1099,7 @@ pub(crate) fn verify_optional_plain_subdir(
 
 fn atomic_write_raw_in_dir(
     dir: &Path,
-    expected_dir_id: Option<&DirIdentity>,
+    expected_dir_id: &DirIdentity,
     file_name: &str,
     bytes: &[u8],
     max_bytes: u64,
@@ -1042,26 +1109,19 @@ fn atomic_write_raw_in_dir(
             "staged payload exceeds maximum permitted size",
         ));
     }
-    if let Some(dir_id) = expected_dir_id {
-        let _ = verify_existing_plain_dir_with_identity(dir, Some(dir_id))?;
-    } else {
-        create_dir_all_synced(dir)?;
-    }
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!(".tmp.{file_name}.{}.{seq}", std::process::id()));
     let final_path = dir.join(file_name);
 
-    let mut tmp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
+    let mut tmp_opts = OpenOptions::new();
+    tmp_opts.write(true).create_new(true);
+    let mut tmp_file = apply_owner_only_file_mode(&mut tmp_opts).open(&tmp_path)?;
     let write_and_rename = || -> Result<(), LocalStoreError> {
         tmp_file.write_all(bytes)?;
         sync_file(&tmp_file)?;
         drop(tmp_file);
-        if let Some(dir_id) = expected_dir_id {
-            let _ = verify_existing_plain_dir_with_identity(dir, Some(dir_id))?;
-        }
+        let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
         fs::rename(&tmp_path, &final_path)?;
         Ok(())
     };
@@ -1069,21 +1129,25 @@ fn atomic_write_raw_in_dir(
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if let Some(dir_id) = expected_dir_id {
-        sync_dir_identity(dir, dir_id)?;
-    } else {
-        sync_dir(dir)?;
-    }
+    sync_dir_identity(dir, expected_dir_id)?;
     Ok(final_path)
 }
 
+#[cfg(test)]
 pub(crate) fn atomic_write_raw_unchecked(
     dir: &Path,
     file_name: &str,
     bytes: &[u8],
     max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
-    atomic_write_raw_in_dir(dir, None, file_name, bytes, max_bytes)
+    if (bytes.len() as u64) > max_bytes {
+        return Err(LocalStoreError::InvalidInput(
+            "staged payload exceeds maximum permitted size",
+        ));
+    }
+    create_dir_all_synced(dir)?;
+    let dir_id = capture_dir_identity(dir)?;
+    atomic_write_raw_in_dir(dir, &dir_id, file_name, bytes, max_bytes)
 }
 
 pub(crate) fn atomic_write_raw_in_verified_dir(
@@ -1093,7 +1157,7 @@ pub(crate) fn atomic_write_raw_in_verified_dir(
     bytes: &[u8],
     max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
-    atomic_write_raw_in_dir(dir, Some(expected_dir_id), file_name, bytes, max_bytes)
+    atomic_write_raw_in_dir(dir, expected_dir_id, file_name, bytes, max_bytes)
 }
 
 pub(crate) fn atomic_write_in_verified_dir(
@@ -1104,7 +1168,7 @@ pub(crate) fn atomic_write_in_verified_dir(
     max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
     validate_confined_file_name(file_name)?;
-    atomic_write_raw_in_dir(dir, Some(expected_dir_id), file_name, bytes, max_bytes)
+    atomic_write_raw_in_dir(dir, expected_dir_id, file_name, bytes, max_bytes)
 }
 
 #[cfg(test)]
@@ -1191,17 +1255,13 @@ fn rollback_partial_append(file: &File, previous_len: u64) -> Result<(), std::io
 
 fn append_line_and_sync_in_dir(
     dir: &Path,
-    expected_dir_id: Option<&DirIdentity>,
+    expected_dir_id: &DirIdentity,
     file_name: &str,
     line: &str,
     max_bytes: u64,
 ) -> Result<(), LocalStoreError> {
     let add_bytes = line.len() as u64;
-    if let Some(dir_id) = expected_dir_id {
-        let _ = verify_existing_plain_dir_with_identity(dir, Some(dir_id))?;
-    } else {
-        create_dir_all_synced(dir)?;
-    }
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
     let path = dir.join(file_name);
     let existing_lmeta = preflight_append_target(&path, add_bytes, max_bytes)?;
     let (mut file, previous_len) = if let Some(lmeta) = existing_lmeta {
@@ -1217,7 +1277,7 @@ fn append_line_and_sync_in_dir(
     } else {
         let mut opts = OpenOptions::new();
         opts.create_new(true).append(true);
-        let file = apply_safe_open_flags(&mut opts)
+        let file = apply_owner_only_file_mode(apply_safe_open_flags(&mut opts))
             .open(&path)
             .map_err(map_open_error)?;
         (file, 0)
@@ -1232,11 +1292,7 @@ fn append_line_and_sync_in_dir(
         return Err(LocalStoreError::Io(err));
     }
     sync_file(&file)?;
-    if let Some(dir_id) = expected_dir_id {
-        sync_dir_identity(dir, dir_id)?;
-    } else {
-        sync_dir(dir)?;
-    }
+    sync_dir_identity(dir, expected_dir_id)?;
     Ok(())
 }
 
@@ -1247,7 +1303,7 @@ pub(crate) fn append_line_and_sync_in_verified_dir(
     line: &str,
     max_bytes: u64,
 ) -> Result<(), LocalStoreError> {
-    append_line_and_sync_in_dir(dir, Some(expected_dir_id), file_name, line, max_bytes)
+    append_line_and_sync_in_dir(dir, expected_dir_id, file_name, line, max_bytes)
 }
 
 #[cfg(test)]
@@ -1261,7 +1317,9 @@ pub(crate) fn append_line_and_sync_bounded(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or(LocalStoreError::InvalidInput("invalid append target path"))?;
-    append_line_and_sync_in_dir(dir, None, file_name, line, max_bytes)
+    create_dir_all_synced(dir)?;
+    let dir_id = capture_dir_identity(dir)?;
+    append_line_and_sync_in_dir(dir, &dir_id, file_name, line, max_bytes)
 }
 
 /// Append `line` to regular file `path` with `O_APPEND`, enforcing [`MAX_STAGED_FILE_BYTES`],
@@ -1287,12 +1345,12 @@ pub(crate) fn append_line_and_sync(path: &Path, line: &str) -> Result<(), LocalS
 /// - `.tmp..munio-store-kind.<u32 pid>.<u64 seq>` when it is a plain regular file.
 ///
 /// Unrelated files, unrelated symlinks, mismatched file types, and directories are never modified.
-pub(crate) fn reclaim_orphan_init_artifacts(dir: &Path) -> Result<usize, LocalStoreError> {
-    let entries = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(LocalStoreError::Io(err)),
-    };
+pub(crate) fn reclaim_orphan_init_artifacts_verified(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+) -> Result<usize, LocalStoreError> {
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
+    let entries = fs::read_dir(dir)?;
     let mut reclaimed = 0usize;
     for entry in entries {
         let entry = entry?;
@@ -1300,6 +1358,7 @@ pub(crate) fn reclaim_orphan_init_artifacts(dir: &Path) -> Result<usize, LocalSt
         let Some(kind) = classify_orphan_init_artifact_bytes(name.as_encoded_bytes()) else {
             continue;
         };
+        let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
         let path = entry.path();
         let lmeta = fs::symlink_metadata(&path)?;
         let should_remove = match kind {
@@ -1314,9 +1373,17 @@ pub(crate) fn reclaim_orphan_init_artifacts(dir: &Path) -> Result<usize, LocalSt
         }
     }
     if reclaimed > 0 {
-        sync_dir(dir)?;
+        sync_dir_identity(dir, expected_dir_id)?;
     }
     Ok(reclaimed)
+}
+
+#[cfg(test)]
+pub(crate) fn reclaim_orphan_init_artifacts(dir: &Path) -> Result<usize, LocalStoreError> {
+    let Some(dir_id) = verify_optional_plain_subdir(dir)? else {
+        return Ok(0);
+    };
+    reclaim_orphan_init_artifacts_verified(dir, &dir_id)
 }
 
 /// Reclaim orphaned Munio staging temporary files in `dir` while holding an [`ExclusiveDirLock`],
@@ -1544,7 +1611,7 @@ pub(crate) fn lock_existing_store_exclusive(
     expected_root_id: &DirIdentity,
 ) -> Result<ExclusiveDirLock, LocalStoreError> {
     preflight_existing_store_root(dir, Some(expected_root_id))?;
-    let lock = ExclusiveDirLock::acquire_in_existing_dir(dir)?;
+    let lock = ExclusiveDirLock::acquire_in_existing_dir(dir, expected_root_id)?;
     verify_locked_store_root(dir, expected_kind, Some(expected_root_id))?;
     Ok(lock)
 }
@@ -1558,7 +1625,7 @@ pub(crate) fn lock_existing_store_shared(
     expected_root_id: &DirIdentity,
 ) -> Result<SharedDirLock, LocalStoreError> {
     preflight_existing_store_root(dir, Some(expected_root_id))?;
-    let lock = SharedDirLock::acquire_in_existing_dir(dir)?;
+    let lock = SharedDirLock::acquire_in_existing_dir(dir, expected_root_id)?;
     verify_locked_store_root(dir, expected_kind, Some(expected_root_id))?;
     Ok(lock)
 }
@@ -1622,10 +1689,10 @@ pub(crate) fn open_and_initialize_store_root(
     let root_id = capture_dir_identity(dir)?;
     preflight_uninitialized_dir_before_lock(dir, expected_kind, forbidden_existing_entries)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
-    let lock = ExclusiveDirLock::acquire_in_existing_dir(dir)?;
+    let lock = ExclusiveDirLock::acquire_in_existing_dir(dir, &root_id)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
-    prepare_locked_store_root(dir)?;
-    ensure_store_kind(dir, expected_kind, forbidden_existing_entries)?;
+    prepare_locked_store_root(dir, &root_id)?;
+    ensure_store_kind(dir, &root_id, expected_kind, forbidden_existing_entries)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
     Ok((root_id, lock))
 }
@@ -1640,9 +1707,9 @@ pub(crate) fn prepare_existing_store_for_repair(
 ) -> Result<(DirIdentity, ExclusiveDirLock), LocalStoreError> {
     preflight_existing_store_root(dir, None)?;
     let root_id = capture_dir_identity(dir)?;
-    let lock = ExclusiveDirLock::acquire_in_existing_dir(dir)?;
+    let lock = ExclusiveDirLock::acquire_in_existing_dir(dir, &root_id)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
-    prepare_locked_store_root(dir)?;
+    prepare_locked_store_root(dir, &root_id)?;
     verify_locked_store_root(dir, expected_kind, Some(&root_id))?;
     Ok((root_id, lock))
 }
@@ -1653,6 +1720,7 @@ pub(crate) fn prepare_existing_store_for_repair(
 /// `.munio.lock`) before first-time initialization.
 pub(crate) fn ensure_store_kind(
     dir: &Path,
+    expected_dir_id: &DirIdentity,
     expected_kind: &'static str,
     forbidden_existing_entries: &[&str],
 ) -> Result<(), LocalStoreError> {
@@ -1685,7 +1753,13 @@ pub(crate) fn ensure_store_kind(
     }
 
     let marker_body = format!("{expected_kind}\n");
-    let _ = atomic_write_raw_unchecked(dir, STORE_KIND_FILE, marker_body.as_bytes(), 128)?;
+    let _ = atomic_write_raw_in_verified_dir(
+        dir,
+        expected_dir_id,
+        STORE_KIND_FILE,
+        marker_body.as_bytes(),
+        128,
+    )?;
     Ok(())
 }
 
@@ -1708,7 +1782,7 @@ fn write_and_sync_new_file(
 }
 
 fn write_unique_tagged_file_in_dir_with_seq(
-    dir_target: (&Path, Option<&DirIdentity>),
+    dir_target: (&Path, &DirIdentity),
     base_name: &str,
     tag: &str,
     bytes: &[u8],
@@ -1722,21 +1796,15 @@ fn write_unique_tagged_file_in_dir_with_seq(
             "staged payload exceeds maximum permitted size",
         ));
     }
-    if let Some(dir_id) = expected_dir_id {
-        let _ = verify_existing_plain_dir_with_identity(dir, Some(dir_id))?;
-    } else {
-        create_dir_all_synced(dir)?;
-    }
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
     let pid = std::process::id();
     let mut opened = None;
     for _ in 0..max_attempts {
         let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!("{base_name}.{tag}.{pid}.{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        match apply_owner_only_file_mode(&mut opts).open(&candidate) {
             Ok(file) => {
                 opened = Some((candidate, file));
                 break;
@@ -1752,11 +1820,7 @@ fn write_unique_tagged_file_in_dir_with_seq(
         )));
     };
     write_and_sync_new_file(&out_path, out_file, bytes)?;
-    if let Some(dir_id) = expected_dir_id {
-        sync_dir_identity(dir, dir_id)?;
-    } else {
-        sync_dir(dir)?;
-    }
+    sync_dir_identity(dir, expected_dir_id)?;
     Ok(out_path)
 }
 
@@ -1770,8 +1834,15 @@ pub(crate) fn write_unique_tagged_file_with_seq(
     seq_counter: &AtomicU64,
     max_attempts: u32,
 ) -> Result<PathBuf, LocalStoreError> {
+    if (bytes.len() as u64) > max_bytes {
+        return Err(LocalStoreError::InvalidInput(
+            "staged payload exceeds maximum permitted size",
+        ));
+    }
+    create_dir_all_synced(dir)?;
+    let dir_id = capture_dir_identity(dir)?;
     write_unique_tagged_file_in_dir_with_seq(
-        (dir, None),
+        (dir, &dir_id),
         base_name,
         tag,
         bytes,
@@ -1999,7 +2070,7 @@ pub(crate) fn quarantine_torn_tail_bytes_in_verified_dir(
     max_bytes: u64,
 ) -> Result<Vec<u8>, LocalStoreError> {
     let _ = write_unique_tagged_file_in_dir_with_seq(
-        (dir, Some(expected_dir_id)),
+        (dir, expected_dir_id),
         journal_file_name,
         "torn",
         torn_tail,
@@ -2025,7 +2096,7 @@ pub(crate) fn quarantine_corrupt_wal_bytes_in_verified_dir(
     max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
     write_unique_tagged_file_in_dir_with_seq(
-        (dir, Some(expected_dir_id)),
+        (dir, expected_dir_id),
         wal_file_name,
         "corrupt",
         corrupt_bytes,
@@ -2042,7 +2113,7 @@ pub(crate) fn quarantine_unrelated_floor_bytes_in_verified_dir(
     max_bytes: u64,
 ) -> Result<PathBuf, LocalStoreError> {
     write_unique_tagged_file_in_dir_with_seq(
-        (dir, Some(expected_dir_id)),
+        (dir, expected_dir_id),
         "floors.unrelated",
         "quarantine",
         bytes,
@@ -2282,13 +2353,13 @@ fn open_existing_lock_file(lock_path: &Path, lmeta: &Metadata) -> Result<File, L
     Ok(file)
 }
 
-fn open_or_create_lock_file(dir: &Path) -> Result<File, LocalStoreError> {
+fn open_or_create_lock_file(dir: &Path, dir_id: &DirIdentity) -> Result<File, LocalStoreError> {
     let lock_path = dir.join(".munio.lock");
     let mut create_opts = OpenOptions::new();
     create_opts.read(true).write(true).create_new(true);
-    match apply_safe_open_flags(&mut create_opts).open(&lock_path) {
+    match apply_owner_only_file_mode(apply_safe_open_flags(&mut create_opts)).open(&lock_path) {
         Ok(created) => {
-            sync_dir(dir)?;
+            sync_dir_identity(dir, dir_id)?;
             Ok(created)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -2314,6 +2385,11 @@ pub struct ExclusiveDirLock {
 impl ExclusiveDirLock {
     /// Acquire a non-blocking exclusive OS lock on `dir/.munio.lock`.
     ///
+    /// On Unix, any missing directory components along `dir` are created recursively with
+    /// owner-only mode `0o700` and a newly created `.munio.lock` file receives mode `0o600`.
+    /// Pre-existing directories and files retain their existing permissions; operators who want
+    /// shared parent directories should pre-create them before calling `acquire`.
+    ///
     /// Rejects non-regular lock targets (such as symlinks or directories) and maps OS lock
     /// contention directly to [`LocalStoreError::LockContended`].
     ///
@@ -2324,11 +2400,15 @@ impl ExclusiveDirLock {
     /// [`LocalStoreError::Io`] on other filesystem failures.
     pub fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
         create_dir_all_synced(dir)?;
-        Self::acquire_in_existing_dir(dir)
+        let dir_id = capture_dir_identity(dir)?;
+        Self::acquire_in_existing_dir(dir, &dir_id)
     }
 
-    pub(crate) fn acquire_in_existing_dir(dir: &Path) -> Result<Self, LocalStoreError> {
-        let file = open_or_create_lock_file(dir)?;
+    pub(crate) fn acquire_in_existing_dir(
+        dir: &Path,
+        dir_id: &DirIdentity,
+    ) -> Result<Self, LocalStoreError> {
+        let file = open_or_create_lock_file(dir, dir_id)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => Err(LocalStoreError::LockContended),
@@ -2357,6 +2437,11 @@ pub struct SharedDirLock {
 impl SharedDirLock {
     /// Acquire a non-blocking shared OS lock on `dir/.munio.lock`.
     ///
+    /// On Unix, any missing directory components along `dir` are created recursively with
+    /// owner-only mode `0o700` and a newly created `.munio.lock` file receives mode `0o600`.
+    /// Pre-existing directories and files retain their existing permissions; operators who want
+    /// shared parent directories should pre-create them before calling `acquire`.
+    ///
     /// Rejects non-regular lock targets (such as symlinks, FIFOs, or directories) and maps OS lock
     /// contention directly to [`LocalStoreError::LockContended`].
     ///
@@ -2367,11 +2452,15 @@ impl SharedDirLock {
     /// [`LocalStoreError::Io`] on other filesystem failures.
     pub fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
         create_dir_all_synced(dir)?;
-        Self::acquire_in_existing_dir(dir)
+        let dir_id = capture_dir_identity(dir)?;
+        Self::acquire_in_existing_dir(dir, &dir_id)
     }
 
-    pub(crate) fn acquire_in_existing_dir(dir: &Path) -> Result<Self, LocalStoreError> {
-        let file = open_or_create_lock_file(dir)?;
+    pub(crate) fn acquire_in_existing_dir(
+        dir: &Path,
+        dir_id: &DirIdentity,
+    ) -> Result<Self, LocalStoreError> {
+        let file = open_or_create_lock_file(dir, dir_id)?;
         match file.try_lock_shared() {
             Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => Err(LocalStoreError::LockContended),
@@ -3019,11 +3108,23 @@ mod tests {
         ));
         fs::create_dir_all(&dir)?;
 
-        // 1. `ensure_confined_subdir_durable` fails with `Io` when the parent directory is absent.
+        // 1. `ensure_confined_subdir_durable` fails closed when the pinned parent is replaced or
+        //    missing on disk.
         let missing_parent = dir.join("does-not-exist");
+        let pinned_parent = dir.join("pinned-parent");
+        fs::create_dir(&pinned_parent)?;
+        let pinned_id = capture_dir_identity(&pinned_parent)?;
         assert!(matches!(
-            ensure_confined_subdir_durable(&missing_parent, "floors"),
-            Err(LocalStoreError::Io(_))
+            ensure_confined_subdir_durable(&missing_parent, &pinned_id, "floors"),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+        let swapped_parent = dir.join("swapped-parent");
+        fs::rename(&pinned_parent, &swapped_parent)?;
+        fs::create_dir(&pinned_parent)?;
+        #[cfg(unix)]
+        assert!(matches!(
+            ensure_confined_subdir_durable(&pinned_parent, &pinned_id, "floors"),
+            Err(LocalStoreError::StoreNotFound)
         ));
 
         // 2. `capture_dir_identity` maps missing -> `StoreNotFound`, regular file -> `InvalidInput`,
@@ -3637,6 +3738,342 @@ mod tests {
                 .checked_add(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256.len() as u64),
             Some(u64::MAX / 8)
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_store_creation_modes_are_owner_only_under_permissive_umask()
+    -> Result<(), LocalStoreError> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        const CHILD_ENV: &str = "MUNIO_TEST_PERMISSIVE_UMASK_CHILD";
+        const TEST_NAME: &str =
+            "staging::tests::unix_store_creation_modes_are_owner_only_under_permissive_umask";
+
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe()?;
+            let output = Command::new("sh")
+                .args([
+                    "-c",
+                    "umask 0000 && exec \"$1\" \"$2\" --exact --nocapture",
+                    "sh",
+                ])
+                .arg(&exe)
+                .arg(TEST_NAME)
+                .env(CHILD_ENV, "1")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "permissive-umask child test failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let mode_bits = |p: &Path| -> Result<u32, LocalStoreError> {
+            Ok(fs::symlink_metadata(p)?.permissions().mode() & 0o777)
+        };
+
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let work = base.join(format!(
+            "munio-umask-modes-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work)?;
+
+        // Control: verify that `umask 0000` is genuinely active in this subprocess so assertions
+        // below cannot pass vacuously under a restrictive ambient umask.
+        let control_dir = work.join("control-dir");
+        fs::create_dir(&control_dir)?;
+        let control_file = work.join("control-file");
+        let _ = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&control_file)?;
+        assert_eq!(mode_bits(&control_dir)?, 0o777);
+        assert_eq!(mode_bits(&control_file)?, 0o666);
+
+        // 1. Fresh nested `LocalStagingStore`: newly created dirs are `0o700`, files are `0o600`.
+        let staging_parent = work.join("staging-parent");
+        let staging_root = staging_parent.join("store");
+        let staging = LocalStagingStore::open(&staging_root)?;
+        let staged_path = staging.write_atomic("payload.bin", b"secret-staging-data")?;
+        assert_eq!(mode_bits(&staging_parent)?, UNIX_STORE_DIR_MODE);
+        assert_eq!(mode_bits(&staging_root)?, UNIX_STORE_DIR_MODE);
+        assert_eq!(
+            mode_bits(&staging_root.join(".munio.lock"))?,
+            UNIX_STORE_FILE_MODE
+        );
+        assert_eq!(
+            mode_bits(&staging_root.join(STORE_KIND_FILE))?,
+            UNIX_STORE_FILE_MODE
+        );
+        assert_eq!(mode_bits(&staged_path)?, UNIX_STORE_FILE_MODE);
+
+        // 2. Pre-existing store root keeps its provisioned mode (never silently `chmod`ed),
+        //    while newly created internal files inside it are still `0o600`.
+        let preexisting_root = work.join("preexisting-root");
+        fs::create_dir(&preexisting_root)?;
+        assert_eq!(mode_bits(&preexisting_root)?, 0o777);
+        let pre_staging = LocalStagingStore::open(&preexisting_root)?;
+        let pre_file = pre_staging.write_atomic("artifact.bin", b"ok")?;
+        assert_eq!(mode_bits(&preexisting_root)?, 0o777);
+        assert_eq!(
+            mode_bits(&preexisting_root.join(".munio.lock"))?,
+            UNIX_STORE_FILE_MODE
+        );
+        assert_eq!(
+            mode_bits(&preexisting_root.join(STORE_KIND_FILE))?,
+            UNIX_STORE_FILE_MODE
+        );
+        assert_eq!(mode_bits(&pre_file)?, UNIX_STORE_FILE_MODE);
+
+        // 3. Fresh nested `ExclusiveDirLock::acquire`: newly created dirs are `0o700`, lock is `0o600`.
+        let lock_parent = work.join("lock-parent");
+        let lock_dir = lock_parent.join("locked");
+        let lock = ExclusiveDirLock::acquire(&lock_dir)?;
+        assert_eq!(mode_bits(&lock_parent)?, UNIX_STORE_DIR_MODE);
+        assert_eq!(mode_bits(&lock_dir)?, UNIX_STORE_DIR_MODE);
+        assert_eq!(
+            mode_bits(&lock_dir.join(".munio.lock"))?,
+            UNIX_STORE_FILE_MODE
+        );
+        drop(lock);
+
+        // 4. Fresh `LocalFloorStore`: root + `floors/` are `0o700`; lock, marker, journals,
+        //    per-tenant floor file, generation archive, generation metadata, and torn-tail
+        //    quarantine files are all `0o600`.
+        let floor_root = work.join("floor-parent").join("floors-store");
+        let mut floor_store = crate::LocalFloorStore::open(&floor_root)?;
+        let tenant_id =
+            munio_contracts::ids::TenantId::parse("11111111-2222-3333-4444-555555555501")
+                .map_err(|_| LocalStoreError::InvalidInput("tenant"))?;
+        let mk_advance = |seq: u64, byte: u8| {
+            let d = munio_contracts::digest::Sha512Digest::from_bytes([byte; 64]);
+            let pending = munio_kernel::trust::PendingAdvance {
+                tenant_id: tenant_id.clone(),
+                trust_root_id: 1,
+                role_id: 1,
+                sequence: seq,
+                checkpoint_digest: d,
+            };
+            let ack = munio_kernel::trust::AnchorAckState::AssertedVerified(
+                munio_kernel::trust::AnchorAckRecord {
+                    tenant_id: tenant_id.clone(),
+                    trust_root_id: 1,
+                    role_id: 1,
+                    sequence: seq,
+                    checkpoint_digest: d,
+                },
+            );
+            let cp = munio_contracts::ports::FloorCheckpoint {
+                tenant_id: tenant_id.clone(),
+                epoch: seq,
+                state_digest: d,
+            };
+            (pending, ack, cp)
+        };
+        let (p1, ack1, cp1) = mk_advance(1, 0x11);
+        let (p2, ack2, cp2) = mk_advance(2, 0x22);
+        let (p3, _ack3, _cp3) = mk_advance(3, 0x33);
+        floor_store.record_pending_intent(&p1)?;
+        floor_store.commit_anchored_advance(&p1, &ack1, cp1, None)?;
+        floor_store.record_pending_intent(&p2)?;
+        floor_store.commit_anchored_advance(&p2, &ack2, cp2, None)?;
+        floor_store.record_pending_intent(&p3)?;
+        let _ = floor_store.compact_floor_journal()?;
+        drop(floor_store);
+
+        // Append a torn tail to `floors.journal` and repair it to exercise quarantine file mode.
+        {
+            let mut jf = OpenOptions::new()
+                .append(true)
+                .open(floor_root.join("floors.journal"))?;
+            jf.write_all(b"partial-unterminated-tail")?;
+        }
+        let repair = crate::LocalFloorStore::repair_torn_journal_tail(&floor_root)?;
+        assert!(
+            repair
+                .floors_torn_bytes
+                .as_ref()
+                .is_some_and(|b| !b.is_empty())
+        );
+
+        assert_eq!(mode_bits(&floor_root)?, UNIX_STORE_DIR_MODE);
+        assert_eq!(mode_bits(&floor_root.join("floors"))?, UNIX_STORE_DIR_MODE);
+        let mut saw_floor_archive = false;
+        let mut saw_floor_quarantine = false;
+        for entry in fs::read_dir(&floor_root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if entry.file_type()?.is_dir() {
+                assert_eq!(mode_bits(&path)?, UNIX_STORE_DIR_MODE, "dir {name_str}");
+            } else {
+                assert_eq!(mode_bits(&path)?, UNIX_STORE_FILE_MODE, "file {name_str}");
+                if name_str.starts_with("floors.journal.gen.") {
+                    saw_floor_archive = true;
+                }
+                if name_str.starts_with("floors.journal.torn.") {
+                    saw_floor_quarantine = true;
+                }
+            }
+        }
+        assert!(saw_floor_archive);
+        assert!(saw_floor_quarantine);
+        for entry in fs::read_dir(floor_root.join("floors"))? {
+            let entry = entry?;
+            assert_eq!(mode_bits(&entry.path())?, UNIX_STORE_FILE_MODE);
+        }
+
+        // 5. Fresh `DurableReceiptJournal`: root is `0o700`; lock, marker, journal, sealed index,
+        //    generation metadata, and generation archive files are all `0o600`.
+        let receipt_root = work.join("receipt-parent").join("receipts-store");
+        let mut journal = crate::DurableReceiptJournal::open(&receipt_root)?;
+        let rid = munio_contracts::ports::ReceiptId::parse("rcpt-mode-check-01")
+            .map_err(|_| LocalStoreError::InvalidInput("receipt id"))?;
+        let rec = munio_contracts::ports::ReceiptRecord::new(
+            rid,
+            tenant_id,
+            1,
+            munio_contracts::digest::Sha512Digest::from_bytes([0x44; 64]),
+        );
+        let _ = munio_contracts::ports::DurableReceiptStore::append_idempotent(&mut journal, rec)?;
+        let _ = journal.rotate_journal()?;
+        drop(journal);
+
+        assert_eq!(mode_bits(&receipt_root)?, UNIX_STORE_DIR_MODE);
+        let mut saw_receipt_archive = false;
+        for entry in fs::read_dir(&receipt_root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            assert_eq!(mode_bits(&path)?, UNIX_STORE_FILE_MODE, "file {name_str}");
+            if name_str.starts_with("receipts.journal.gen.") {
+                saw_receipt_archive = true;
+            }
+        }
+        assert!(saw_receipt_archive);
+
+        let _ = fs::remove_dir_all(&work);
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_dir_sync_uses_pinned_handle_and_handles_post_pin_replacement()
+    -> Result<(), LocalStoreError> {
+        let _guard = fault_injection::arm();
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let work = base.join(format!(
+            "munio-pinned-sync-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work)?;
+
+        // 1. After pinning a directory identity, replacing the path on disk with a regular file or
+        //    symlink causes path-based `sync_dir` to fail closed, while `sync_dir_identity` still
+        //    flushes the originally pinned directory descriptor directly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let dir = work.join("pinned-target");
+            let displaced = work.join("displaced-target");
+            fs::create_dir(&dir)?;
+            let dir_id = capture_dir_identity(&dir)?;
+
+            fs::rename(&dir, &displaced)?;
+            fs::write(&dir, b"replacement-regular-file")?;
+            assert!(matches!(
+                sync_dir(&dir),
+                Err(LocalStoreError::InvalidInput(
+                    "sync target must be a directory"
+                ))
+            ));
+            fault_injection::reset_counts();
+            sync_dir_identity(&dir, &dir_id)?;
+            assert_eq!(fault_injection::pinned_dir_sync_successes(), 1);
+            assert_eq!(fault_injection::path_dir_sync_successes(), 0);
+
+            fs::remove_file(&dir)?;
+            symlink(&displaced, &dir)?;
+            assert!(matches!(
+                sync_dir(&dir),
+                Err(LocalStoreError::InvalidInput(
+                    "sync target must be a directory"
+                ))
+            ));
+            fault_injection::reset_counts();
+            sync_dir_identity(&dir, &dir_id)?;
+            assert_eq!(fault_injection::pinned_dir_sync_successes(), 1);
+            assert_eq!(fault_injection::path_dir_sync_successes(), 0);
+
+            // Production helpers with a pinned identity fail closed when the path was replaced.
+            assert!(matches!(
+                reclaim_orphan_init_artifacts_verified(&dir, &dir_id),
+                Err(LocalStoreError::InvalidInput(_))
+            ));
+        }
+
+        // 2. Production operations after pinning (`ensure_confined_subdir_durable`,
+        //    `open_or_create_lock_file`, `reclaim_orphan_init_artifacts_verified`,
+        //    `ensure_store_kind`, and `LocalStagingStore::write_atomic`) flush strictly through
+        //    pinned handles (`pinned_dir_sync_successes > 0`, `path_dir_sync_successes == 0`).
+        let root = work.join("store-root");
+        fs::create_dir(&root)?;
+        let root_id = capture_dir_identity(&root)?;
+
+        fault_injection::reset_counts();
+        let lock = ExclusiveDirLock::acquire_in_existing_dir(&root, &root_id)?;
+        assert_eq!(fault_injection::pinned_dir_sync_successes(), 1);
+        assert_eq!(fault_injection::path_dir_sync_successes(), 0);
+
+        fs::write(root.join(".tmp.nofollow-probe-target.42.1"), b"")?;
+        fault_injection::reset_counts();
+        assert_eq!(reclaim_orphan_init_artifacts_verified(&root, &root_id)?, 1);
+        assert_eq!(fault_injection::pinned_dir_sync_successes(), 1);
+        assert_eq!(fault_injection::path_dir_sync_successes(), 0);
+
+        fault_injection::reset_counts();
+        ensure_store_kind(&root, &root_id, STAGING_STORE_KIND, &[])?;
+        assert_eq!(fault_injection::pinned_dir_sync_successes(), 1);
+        assert_eq!(fault_injection::path_dir_sync_successes(), 0);
+
+        fault_injection::reset_counts();
+        let _sub_id = ensure_confined_subdir_durable(&root, &root_id, "sub")?;
+        assert_eq!(fault_injection::pinned_dir_sync_successes(), 2);
+        assert_eq!(fault_injection::path_dir_sync_successes(), 0);
+
+        // Idempotent reopen of existing subdir syncs only the subdir handle (not parent again).
+        fault_injection::reset_counts();
+        let _sub_id2 = ensure_confined_subdir_durable(&root, &root_id, "sub")?;
+        assert_eq!(fault_injection::pinned_dir_sync_successes(), 1);
+        assert_eq!(fault_injection::path_dir_sync_successes(), 0);
+        drop(lock);
+
+        // Steady-state staging writes use pinned handle syncs exclusively.
+        let staging_dir = work.join("staging-steady");
+        let staging = LocalStagingStore::open(&staging_dir)?;
+        fault_injection::reset_counts();
+        let _ = staging.write_atomic("item.bin", b"hello")?;
+        assert_eq!(fault_injection::pinned_dir_sync_successes(), 1);
+        assert_eq!(fault_injection::path_dir_sync_successes(), 0);
+
+        let _ = fs::remove_dir_all(&work);
         Ok(())
     }
 }

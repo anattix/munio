@@ -33,8 +33,15 @@
 //!   Unix (subject to underlying filesystem and storage-device flush semantics). Store opens
 //!   verify once per process that `O_NOFOLLOW | O_NONBLOCK` rejects a temporary symlink with
 //!   `ELOOP`, walk and flush the canonicalized same-filesystem ancestor chain bottom-up via
-//!   `File::sync_all` (stopping at mount boundaries), and mutations flush parent directories after
-//!   atomic renames and creations; file opens use `O_NOFOLLOW | O_NONBLOCK`; file-identity checks
+//!   `File::sync_all` (stopping at mount boundaries), and pin the store root (and `floors/`
+//!   subdirectory for floor stores) via open `O_NOFOLLOW | O_NONBLOCK` directory descriptors.
+//!   Once a directory identity is pinned, all steady-state and initialization-in-root directory
+//!   flushes (`sync_dir_identity`) sync that pinned descriptor directly rather than reopening the
+//!   path; only pre-pinning initialization ancestor flushes (`sync_dir`) open directories by path
+//!   with `O_NOFOLLOW | O_NONBLOCK` and directory-type validation. Newly created Unix store
+//!   directories are created with mode `0o700` and newly created mutable, temporary, marker, lock,
+//!   journal, archive, and quarantine files are created with mode `0o600` (masked by process
+//!   umask); file opens use `O_NOFOLLOW | O_NONBLOCK`; file-identity checks
 //!   verify `(dev, ino)` equality between `symlink_metadata` and open file descriptors (as well as
 //!   active journal prefix continuity); verified in-process handles share content-bound durability
 //!   witnesses keyed by directory identity so peer handles reuse verified files without inode
@@ -66,13 +73,23 @@
 //!   filesystem mount point (or mount the store directory on a dedicated filesystem whose mount
 //!   root the process can open).
 //! - Store directories and their parent directories must **not** be writable by untrusted
-//!   principals. Open handles pin the store root's directory identity immediately after creation
+//!   principals; pinned directory handles harden identity continuity after pinning and do not
+//!   defend against arbitrary hostile ancestor replacement. Open handles pin the store root's
+//!   directory identity immediately after creation
 //!   and re-verify it across locking and initialization; `rotation.wal` state transitions as well
 //!   as cached journal whole-prefix and `4 KiB` rolling-chunk fingerprints use domain-separated
 //!   SHA-256 digests (`munio-crypto`) for defense in depth against same-length rewrites. Even with
 //!   cryptographic fingerprints, rolling chunk verification checks one `4 KiB` chunk per unchanged
 //!   read and is not a substitute for OS filesystem access controls on the store directory and its
 //!   ancestors.
+//! - **Unix permissions and pre-existing roots:** Munio creates newly created store directories
+//!   (including missing directories created along the store root path and `floors/`) with Unix
+//!   mode `0o700` and newly created store files (`.munio.lock`, `.munio-store-kind`, temporary
+//!   staging files, journals, sealed indexes, generation archives, WAL files, and quarantine
+//!   artifacts) with Unix mode `0o600`. Munio intentionally never calls `chmod` on pre-existing
+//!   directories or unrelated ancestor paths; when an operator pre-provisions an existing store
+//!   root directory before opening a store, the operator is responsible for provisioning it with
+//!   owner-only `0o700` permissions and restricting access to its parent directories.
 //!
 //! # CI Platform Verification Scope
 //!
