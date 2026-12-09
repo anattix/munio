@@ -58,6 +58,23 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   kill mutants in a sibling file of the same crate; shard workers enforce the same package-complete
   invariant before executing `cargo mutants`. Cross-package test coupling remains covered by the
   unconditional full-workspace mutation sweep on `main` pushes and nightly scheduled CI runs.
+- **2026-12-09 (MCJ-1 Unicode proof bounds):** Added bounded `Kani` harnesses in
+  `munio_contracts::mcj1::kani_proofs` covering canonicalization-critical Unicode behavior without
+  altering MCJ-1 depth (`MCJ1_MAX_DEPTH`), node (`MCJ1_MAX_NODES`), or string-byte
+  (`MCJ1_MAX_STRING_BYTES`) limits:
+  - `mcj1_utf16_code_unit_order_char_pairs` (`#[kani::unwind(6)]`): all symbolic Unicode scalar
+    pairs `(char, char)` across BMP and supplementary planes, verified against an independent
+    UTF-16 code-unit encoder and RFC 8785 §3.2.3 ordering inversion (`U+10000..=U+10FFFF` before
+    `U+E000..=U+FFFF`).
+  - `mcj1_canonical_string_escape_roundtrip_arbitrary_scalar` (`#[kani::unwind(5)]`): every
+    symbolic Unicode scalar `char` encoded via `write_canonical_char` (emitting zero raw control
+    bytes `< 0x20`) and round-tripped back through `parse_escape_bytes` (for escaped scalars) or
+    UTF-8 scalar decoding (for unescaped scalars).
+  - `mcj1_surrogate_pair_unicode_escape_decoding` (`#[kani::unwind(4)]`): one- or two-escape
+    `\uXXXX` / `\uXXXX\uYYYY` sequences over all symbolic `(u16, u16)` code-unit pairs and
+    upper/lowercase hex encodings decoded via `parse_escape_bytes`, verifying exact supplementary
+    scalar decoding for valid surrogate pairs and fail-closed `Mcj1Error::InvalidEscape` rejection
+    of lone high, lone low, and mismatched surrogate sequences.
 
 ## Alternatives Considered
 
