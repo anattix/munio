@@ -1,5 +1,7 @@
 //! Public digest functions and domain-separated hashing helpers.
 
+use core::fmt;
+
 pub use munio_contracts::digest::{DomainTag, DomainTagError};
 
 use munio_contracts::digest::{
@@ -8,10 +10,141 @@ use munio_contracts::digest::{
 };
 
 use crate::sha3::Sha3_512Hasher;
-use crate::sha256::Sha256Hasher;
-use crate::sha512::Sha512Hasher;
+use crate::sha256::{MAX_SHA256_BYTES, Sha256Hasher};
+use crate::sha512::{MAX_SHA512_BYTES, Sha512Hasher};
+
+/// Error returned when a digest input violates the algorithm's FIPS 180-4 length contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DigestError {
+    /// The cumulative byte length (including any domain-separation prefix) exceeds the
+    /// algorithm's maximum supported input length (`< 2^61` bytes for SHA-256; `< 2^125` bytes
+    /// for SHA-512).
+    InputTooLong,
+}
+
+impl fmt::Display for DigestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InputTooLong => {
+                f.write_str("digest input exceeds the algorithm's maximum supported byte length")
+            }
+        }
+    }
+}
+
+impl core::error::Error for DigestError {}
+
+fn try_sha256_with_max_bytes(bytes: &[u8], max_bytes: u64) -> Result<Sha256Digest, DigestError> {
+    let mut hasher = Sha256Hasher::with_max_bytes(max_bytes);
+    hasher.try_update(bytes)?;
+    hasher.try_finalize().map(Sha256Digest::from_bytes)
+}
+
+fn try_sha256_domain_with_max_bytes(
+    domain: DomainTag<'_>,
+    bytes: &[u8],
+    max_bytes: u64,
+) -> Result<Sha256Digest, DigestError> {
+    let mut hasher = Sha256Hasher::with_max_bytes(max_bytes);
+    hasher.try_update(domain.as_bytes())?;
+    hasher.try_update(bytes)?;
+    hasher.try_finalize().map(Sha256Digest::from_bytes)
+}
+
+fn try_sha512_with_max_bytes(bytes: &[u8], max_bytes: u128) -> Result<Sha512Digest, DigestError> {
+    let mut hasher = Sha512Hasher::with_max_bytes(max_bytes);
+    hasher.try_update(bytes)?;
+    hasher.try_finalize().map(Sha512Digest::from_bytes)
+}
+
+fn try_sha512_domain_with_max_bytes(
+    domain: DomainTag<'_>,
+    bytes: &[u8],
+    max_bytes: u128,
+) -> Result<Sha512Digest, DigestError> {
+    let mut hasher = Sha512Hasher::with_max_bytes(max_bytes);
+    hasher.try_update(domain.as_bytes())?;
+    hasher.try_update(bytes)?;
+    hasher.try_finalize().map(Sha512Digest::from_bytes)
+}
+
+/// Compute the SHA-256 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated), returning
+/// an error instead of a sentinel digest if `bytes` exceeds the FIPS 180-4 length bound.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if `bytes.len()` exceeds `(2^64 - 1) / 8` bytes.
+pub fn try_sha256(bytes: &[u8]) -> Result<Sha256Digest, DigestError> {
+    try_sha256_with_max_bytes(bytes, MAX_SHA256_BYTES)
+}
+
+/// Compute a streaming domain-separated SHA-256 digest over a validated NUL-terminated
+/// [`DomainTag`] without allocating a combined buffer, counting the domain-prefix bytes toward
+/// the FIPS 180-4 length bound.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if `domain.as_bytes().len() + bytes.len()` exceeds
+/// `(2^64 - 1) / 8` bytes.
+pub fn try_sha256_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Result<Sha256Digest, DigestError> {
+    try_sha256_domain_with_max_bytes(domain, bytes, MAX_SHA256_BYTES)
+}
+
+/// Compute the domain-separated SHA-256 digest of a content-addressed storage object, preserving
+/// length-overflow errors.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the domain prefix plus `payload` exceeds
+/// `(2^64 - 1) / 8` bytes.
+pub fn try_digest_cas_object(payload: &[u8]) -> Result<Sha256Digest, DigestError> {
+    try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload)
+}
+
+/// Compute the SHA-512 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated), returning
+/// an error instead of a sentinel digest if `bytes` exceeds the FIPS 180-4 128-bit bit-length
+/// bound.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if `bytes.len()` exceeds `(2^128 - 1) / 8` bytes.
+pub fn try_sha512(bytes: &[u8]) -> Result<Sha512Digest, DigestError> {
+    try_sha512_with_max_bytes(bytes, MAX_SHA512_BYTES)
+}
+
+/// Compute a streaming domain-separated SHA-512 digest over a validated NUL-terminated
+/// [`DomainTag`] without allocating a combined buffer, counting the domain-prefix bytes toward
+/// the FIPS 180-4 128-bit bit-length bound.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if `domain.as_bytes().len() + bytes.len()` exceeds
+/// `(2^128 - 1) / 8` bytes.
+pub fn try_sha512_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Result<Sha512Digest, DigestError> {
+    try_sha512_domain_with_max_bytes(domain, bytes, MAX_SHA512_BYTES)
+}
+
+/// Compute the domain-separated SHA-512 digest of canonical MCJ-1 plan bytes, preserving
+/// length-overflow errors.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the domain prefix plus `canonical_bytes` exceeds
+/// `(2^128 - 1) / 8` bytes.
+pub fn try_digest_plan_canonical(canonical_bytes: &[u8]) -> Result<Sha512Digest, DigestError> {
+    try_sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, canonical_bytes)
+}
 
 /// Compute the SHA-256 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated).
+///
+/// # Bounded-Use Compatibility Note
+///
+/// This infallible entry point is retained for source compatibility with size-capped in-memory
+/// callers only. If the input length ever exceeds the FIPS 180-4 limit (`(2^64 - 1) / 8` bytes),
+/// finalization falls back to an all-zero sentinel digest rather than reporting an error.
+/// Prefer [`try_sha256`] for new callers and any unrestricted or streaming interface; downstream
+/// caller migration is tracked separately.
 #[must_use]
 pub fn sha256(bytes: &[u8]) -> Sha256Digest {
     let mut hasher = Sha256Hasher::new();
@@ -20,6 +153,15 @@ pub fn sha256(bytes: &[u8]) -> Sha256Digest {
 }
 
 /// Compute the SHA-512 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated).
+///
+/// # Bounded-Use Compatibility Note
+///
+/// This infallible entry point is retained for source compatibility with size-capped in-memory
+/// callers. On 64-bit platforms a single in-memory slice cannot reach the FIPS 180-4 SHA-512
+/// ceiling (`(2^128 - 1) / 8` bytes), and the underlying hasher uses checked arithmetic that
+/// falls back to an all-zero sentinel digest only on overflow. Prefer [`try_sha512`] for new
+/// callers and any unrestricted or streaming interface; downstream caller migration is tracked
+/// separately.
 #[must_use]
 pub fn sha512(bytes: &[u8]) -> Sha512Digest {
     let mut hasher = Sha512Hasher::new();
@@ -37,6 +179,14 @@ pub fn sha3_512(bytes: &[u8]) -> Sha3_512Digest {
 
 /// Compute a streaming domain-separated SHA-512 digest over a validated NUL-terminated
 /// [`DomainTag`] without allocating a combined buffer.
+///
+/// # Bounded-Use Compatibility Note
+///
+/// This infallible entry point is retained for source compatibility with size-capped in-memory
+/// callers. On 64-bit platforms two in-memory slices cannot reach the FIPS 180-4 SHA-512 ceiling
+/// (`(2^128 - 1) / 8` bytes), and the underlying hasher uses checked arithmetic that falls back
+/// to an all-zero sentinel digest only on overflow. Prefer [`try_sha512_domain`] for new callers
+/// and any unrestricted or streaming interface; downstream caller migration is tracked separately.
 #[must_use]
 pub fn sha512_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Sha512Digest {
     let mut hasher = Sha512Hasher::new();
@@ -46,6 +196,11 @@ pub fn sha512_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Sha512Digest {
 }
 
 /// Compute the domain-separated SHA-512 digest of canonical MCJ-1 plan bytes.
+///
+/// # Bounded-Use Compatibility Note
+///
+/// Retained for source compatibility with size-capped plan payloads; see [`sha512_domain`] and
+/// prefer [`try_digest_plan_canonical`] for new callers.
 #[must_use]
 pub fn digest_plan_canonical(canonical_bytes: &[u8]) -> Sha512Digest {
     sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, canonical_bytes)
@@ -53,6 +208,14 @@ pub fn digest_plan_canonical(canonical_bytes: &[u8]) -> Sha512Digest {
 
 /// Compute a streaming domain-separated SHA-256 digest over a validated NUL-terminated
 /// [`DomainTag`] without allocating a combined buffer.
+///
+/// # Bounded-Use Compatibility Note
+///
+/// This infallible entry point is retained for source compatibility with size-capped in-memory
+/// callers only. If the combined domain prefix and payload length ever exceeds the FIPS 180-4
+/// limit (`(2^64 - 1) / 8` bytes), finalization falls back to an all-zero sentinel digest rather
+/// than reporting an error. Prefer [`try_sha256_domain`] for new callers and any unrestricted or
+/// streaming interface; downstream caller migration is tracked separately.
 #[must_use]
 pub fn sha256_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Sha256Digest {
     let mut hasher = Sha256Hasher::new();
@@ -62,6 +225,11 @@ pub fn sha256_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Sha256Digest {
 }
 
 /// Compute the domain-separated SHA-256 digest of a content-addressed storage object.
+///
+/// # Bounded-Use Compatibility Note
+///
+/// Retained for source compatibility with size-capped object payloads; see [`sha256_domain`] and
+/// prefer [`try_digest_cas_object`] for new callers.
 #[must_use]
 pub fn digest_cas_object(payload: &[u8]) -> Sha256Digest {
     sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload)
@@ -717,5 +885,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn checked_digest_helpers_match_kats_and_reject_length_overflow_without_sentinel() {
+        let payload = b"{\"schema_version\":1}";
+        assert_eq!(try_sha256(b""), Ok(sha256(b"")));
+        assert_eq!(try_sha256(b"abc"), Ok(sha256(b"abc")));
+        assert_eq!(
+            try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload),
+            Ok(sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload))
+        );
+        assert_eq!(
+            try_digest_cas_object(payload),
+            Ok(digest_cas_object(payload))
+        );
+        assert_eq!(try_sha512(b""), Ok(sha512(b"")));
+        assert_eq!(try_sha512(b"abc"), Ok(sha512(b"abc")));
+        assert_eq!(
+            try_sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, payload),
+            Ok(sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, payload))
+        );
+        assert_eq!(
+            try_digest_plan_canonical(payload),
+            Ok(digest_plan_canonical(payload))
+        );
+
+        assert_eq!(
+            alloc::format!("{}", DigestError::InputTooLong),
+            "digest input exceeds the algorithm's maximum supported byte length"
+        );
+
+        // Controllable length boundary tests for SHA-256 (plain and domain-separated).
+        assert_eq!(try_sha256_with_max_bytes(b"abc", 3), Ok(sha256(b"abc")));
+        let sha256_overflow = try_sha256_with_max_bytes(b"abc", 2);
+        assert_eq!(sha256_overflow, Err(DigestError::InputTooLong));
+        assert_ne!(sha256_overflow, Ok(Sha256Digest::from_bytes([0u8; 32])));
+
+        let cas_tag_len = DOMAIN_CAS_OBJECT_SHA256_TAG.as_bytes().len() as u64;
+        let cas_combined_len = cas_tag_len + payload.len() as u64;
+        assert_eq!(
+            try_sha256_domain_with_max_bytes(
+                DOMAIN_CAS_OBJECT_SHA256_TAG,
+                payload,
+                cas_combined_len,
+            ),
+            Ok(digest_cas_object(payload))
+        );
+        // Domain-prefix bytes count toward the bound (payload alone fits, combined overflows).
+        assert_eq!(
+            try_sha256_domain_with_max_bytes(
+                DOMAIN_CAS_OBJECT_SHA256_TAG,
+                payload,
+                cas_combined_len - 1,
+            ),
+            Err(DigestError::InputTooLong)
+        );
+        // Domain prefix alone exceeding the bound fails immediately.
+        assert_eq!(
+            try_sha256_domain_with_max_bytes(
+                DOMAIN_CAS_OBJECT_SHA256_TAG,
+                payload,
+                cas_tag_len - 1,
+            ),
+            Err(DigestError::InputTooLong)
+        );
+
+        // Controllable length boundary tests for SHA-512 (plain and domain-separated).
+        assert_eq!(try_sha512_with_max_bytes(b"abc", 3), Ok(sha512(b"abc")));
+        let sha512_overflow = try_sha512_with_max_bytes(b"abc", 2);
+        assert_eq!(sha512_overflow, Err(DigestError::InputTooLong));
+        assert_ne!(sha512_overflow, Ok(Sha512Digest::from_bytes([0u8; 64])));
+
+        let plan_tag_len = DOMAIN_PLAN_CANONICAL_SHA512_TAG.as_bytes().len() as u128;
+        let plan_combined_len = plan_tag_len + payload.len() as u128;
+        assert_eq!(
+            try_sha512_domain_with_max_bytes(
+                DOMAIN_PLAN_CANONICAL_SHA512_TAG,
+                payload,
+                plan_combined_len,
+            ),
+            Ok(digest_plan_canonical(payload))
+        );
+        assert_eq!(
+            try_sha512_domain_with_max_bytes(
+                DOMAIN_PLAN_CANONICAL_SHA512_TAG,
+                payload,
+                plan_combined_len - 1,
+            ),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(
+            try_sha512_domain_with_max_bytes(
+                DOMAIN_PLAN_CANONICAL_SHA512_TAG,
+                payload,
+                plan_tag_len - 1,
+            ),
+            Err(DigestError::InputTooLong)
+        );
     }
 }
