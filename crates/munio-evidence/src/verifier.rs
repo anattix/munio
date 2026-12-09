@@ -441,10 +441,47 @@ impl core::error::Error for SignaturePolicyError {}
 /// Every backend **must** explicitly define both [`canonical_key_identity`](Self::canonical_key_identity)
 /// and [`verify`](Self::verify); there is no default key-identity implementation, so a backend
 /// cannot silently inherit byte-exact comparison when its verifier accepts alternate encodings of
-/// the same cryptographic key:
+/// the same cryptographic key.
 ///
-/// ```compile_fail
-/// use munio_evidence::{
+/// Implementing both methods compiles cleanly:
+///
+/// ```
+/// use std::borrow::Cow;
+///
+/// use munio_evidence::verifier::{
+///     EvidenceError, PinnedSignerKey, SignatureContext, SignatureEnvelope, SignaturePolicyError,
+///     SignatureVerificationBackend,
+/// };
+///
+/// struct ExplicitIdentityContract;
+///
+/// impl SignatureVerificationBackend for ExplicitIdentityContract {
+///     fn canonical_key_identity<'a>(
+///         &self,
+///         key: &'a PinnedSignerKey,
+///     ) -> Result<Cow<'a, [u8]>, SignaturePolicyError> {
+///         Ok(Cow::Borrowed(key.public_key()))
+///     }
+///
+///     fn verify(
+///         &self,
+///         context: SignatureContext,
+///         _signing_payload: &[u8],
+///         _signature: &SignatureEnvelope,
+///         _inline_signature_bytes: Option<&[u8]>,
+///         _pinned: &PinnedSignerKey,
+///     ) -> Result<(), EvidenceError> {
+///         Err(EvidenceError::SignatureVerificationFailed { context })
+///     }
+/// }
+///
+/// let _ = ExplicitIdentityContract;
+/// ```
+///
+/// Omitting [`canonical_key_identity`](Self::canonical_key_identity) fails to compile (`E0046`):
+///
+/// ```compile_fail,E0046
+/// use munio_evidence::verifier::{
 ///     EvidenceError, PinnedSignerKey, SignatureContext, SignatureEnvelope,
 ///     SignatureVerificationBackend,
 /// };

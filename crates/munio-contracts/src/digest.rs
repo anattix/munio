@@ -583,21 +583,21 @@ mod tests {
             );
         }
 
-        // Verify every public constant in this module is exhaustively classified, follows the
-        // `DOMAIN_` / `*_PROFILE` naming conventions, and is registered in `entries`. Any
-        // fixed-size byte-array reference (`&[u8; N]`, `&'static [u8; N]`, `[u8; N]`) or
-        // unrecognized type (including type aliases) is caught fail-closed.
+        // Verify every visibility-qualified item in this module's production code is exhaustively
+        // classified: public constants must follow the `DOMAIN_` / `*_PROFILE` naming conventions
+        // and be registered in `entries`, fixed-size byte-array references and unrecognized types
+        // fail closed, and unclassified `pub`/`pub(...)` `static`, `const`, or `use` items fail
+        // closed.
         let src = include_str!("digest.rs");
-        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
         let registered_prefixes: alloc::vec::Vec<&str> =
             entries.iter().map(|&(p, _, _, _, _)| p).collect();
         let registered_tags: alloc::vec::Vec<&str> =
             entries.iter().map(|&(_, t, _, _, _)| t).collect();
-        let scanned =
-            scan_domain_module_pub_consts(prod_src, &registered_prefixes, &registered_tags);
+        let scanned = scan_domain_module_pub_consts(src, &registered_prefixes, &registered_tags);
         assert_eq!(scanned, Ok((entries.len(), entries.len(), entries.len())));
 
-        // Regression checks: byte-array reference types and aliased byte types cannot bypass the
+        // Regression checks: byte-array reference types, aliased byte types, `pub static`,
+        // `pub(crate) const`, `pub use`, and comments mentioning `#[cfg(test)]` cannot bypass the
         // registry check.
         assert!(matches!(
             scan_domain_module_pub_consts(
@@ -631,6 +631,38 @@ mod tests {
             ),
             Err(ref msg) if msg.contains("unrecognized public constant type")
         ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub static DOMAIN_STATIC: &[u8] = b\"abc\\0\";",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("unclassified `static` item")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub(crate) const DOMAIN_CRATE_LOCAL: &[u8] = b\"abc\\0\";",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("visibility-restricted `const` item")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub use other::DOMAIN_REEXPORTED;",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("unclassified `use` re-export")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "// #[cfg(test)]\npub const DOMAIN_AFTER_COMMENT: &[u8] = b\"abc\\0\";\n#[cfg(test)]\nmod tests {}\n",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("DOMAIN_AFTER_COMMENT") && msg.contains("must be registered")
+        ));
 
         for (i, &(_, _, _, a, _)) in entries.iter().enumerate() {
             for (j, &(_, _, _, b, _)) in entries.iter().enumerate() {
@@ -657,82 +689,205 @@ mod tests {
         }
     }
 
+    fn strip_trailing_line_comment(line: &str) -> &str {
+        let bytes = line.as_bytes();
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                return &line[..i];
+            }
+            i += 1;
+        }
+        line
+    }
+
+    fn extract_prod_source(src: &str) -> alloc::string::String {
+        let cleaned_lines: alloc::vec::Vec<&str> =
+            src.lines().map(strip_trailing_line_comment).collect();
+        let mut prod_lines = alloc::vec::Vec::new();
+        for (idx, &line) in cleaned_lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "#[cfg(test)]"
+                && cleaned_lines[idx + 1..]
+                    .iter()
+                    .map(|next| next.trim())
+                    .find(|next| !next.is_empty())
+                    .is_some_and(|next| {
+                        next.strip_prefix("mod tests").is_some_and(|rest| {
+                            rest.is_empty()
+                                || rest.starts_with(|c: char| {
+                                    c.is_whitespace() || c == '{' || c == ';'
+                                })
+                        })
+                    })
+            {
+                break;
+            }
+            prod_lines.push(trimmed);
+        }
+        prod_lines.join(" ")
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn next_keyword(s: &str) -> (&str, &str) {
+        let trimmed = s.trim_start();
+        let end = trimmed
+            .bytes()
+            .position(|b| !is_ident_byte(b))
+            .unwrap_or(trimmed.len());
+        (&trimmed[..end], &trimmed[end..])
+    }
+
     fn scan_domain_module_pub_consts(
-        prod_src: &str,
+        src: &str,
         registered_prefixes: &[&str],
         registered_tags: &[&str],
     ) -> Result<(usize, usize, usize), alloc::string::String> {
-        let code_only: alloc::string::String = prod_src
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<alloc::vec::Vec<_>>()
-            .join(" ");
-        let mut cursor = code_only.as_str();
+        let code_only = extract_prod_source(src);
+        let bytes = code_only.as_bytes();
+        let mut offset = 0usize;
         let mut discovered_profiles = 0usize;
         let mut discovered_prefixes = 0usize;
         let mut discovered_tags = 0usize;
-        while let Some(pos) = cursor.find("pub const ") {
-            let after_kw = &cursor[pos + "pub const ".len()..];
-            cursor = after_kw;
-            if after_kw.starts_with("fn ") {
+        while let Some(rel_pos) = code_only[offset..].find("pub") {
+            let pos = offset + rel_pos;
+            offset = pos + 3;
+            let prev_is_ident = pos > 0 && is_ident_byte(bytes[pos - 1]);
+            let next_byte = bytes.get(pos + 3).copied();
+            let valid_follow = next_byte.is_some_and(|b| b.is_ascii_whitespace() || b == b'(');
+            if prev_is_ident || !valid_follow {
                 continue;
             }
-            let Some((raw_name, after_colon)) = after_kw.split_once(':') else {
-                return Err(alloc::format!(
-                    "malformed `pub const` declaration without type annotation near `{}`",
-                    &after_kw[..after_kw.len().min(48)]
-                ));
-            };
-            let name = raw_name.trim();
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return Err(alloc::format!(
-                    "invalid `pub const` identifier `{name}` in digest module"
-                ));
+
+            let mut rest = code_only[pos + 3..].trim_start();
+            let mut restricted = false;
+            if let Some(after_lparen) = rest.strip_prefix('(') {
+                let Some((_, after_rparen)) = after_lparen.split_once(')') else {
+                    return Err(alloc::format!(
+                        "malformed restricted visibility near `{}`",
+                        &rest[..rest.len().min(48)]
+                    ));
+                };
+                restricted = true;
+                rest = after_rparen.trim_start();
             }
-            let ty_compact: alloc::string::String = after_colon
-                .split_once('=')
-                .map_or(after_colon, |(ty, _)| ty)
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            if ty_compact == "&str" || ty_compact == "&'staticstr" {
-                if !name.ends_with("_PROFILE") {
+
+            let (kw, after_kw) = next_keyword(rest);
+            match kw {
+                "const" => {
+                    let (maybe_fn, _) = next_keyword(after_kw);
+                    if maybe_fn == "fn" {
+                        continue;
+                    }
+                    if restricted {
+                        return Err(alloc::format!(
+                            "visibility-restricted `const` item near `{}` is not permitted in digest module",
+                            &after_kw.trim_start()[..after_kw.trim_start().len().min(48)]
+                        ));
+                    }
+                    let after_const = after_kw.trim_start();
+                    let Some((raw_name, after_colon)) = after_const.split_once(':') else {
+                        return Err(alloc::format!(
+                            "malformed `pub const` declaration without type annotation near `{}`",
+                            &after_const[..after_const.len().min(48)]
+                        ));
+                    };
+                    let name = raw_name.trim();
+                    if name.is_empty() || !name.bytes().all(is_ident_byte) {
+                        return Err(alloc::format!(
+                            "invalid `pub const` identifier `{name}` in digest module"
+                        ));
+                    }
+                    let ty_compact: alloc::string::String = after_colon
+                        .split_once('=')
+                        .map_or(after_colon, |(ty, _)| ty)
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    if ty_compact == "&str" || ty_compact == "&'staticstr" {
+                        if !name.ends_with("_PROFILE") {
+                            return Err(alloc::format!(
+                                "public string constant `{name}` must end with `_PROFILE`"
+                            ));
+                        }
+                        discovered_profiles += 1;
+                    } else if ty_compact == "&[u8]"
+                        || ty_compact == "&'static[u8]"
+                        || is_byte_array_type(&ty_compact)
+                    {
+                        if !name.starts_with("DOMAIN_") {
+                            return Err(alloc::format!(
+                                "public byte domain constant `{name}` must start with `DOMAIN_`"
+                            ));
+                        }
+                        if !registered_prefixes.contains(&name) {
+                            return Err(alloc::format!(
+                                "public domain constant `{name}` must be registered in the registry test"
+                            ));
+                        }
+                        discovered_prefixes += 1;
+                    } else if ty_compact.starts_with("DomainTag<") {
+                        if !(name.starts_with("DOMAIN_") && name.ends_with("_TAG")) {
+                            return Err(alloc::format!(
+                                "public DomainTag constant `{name}` must use `DOMAIN_*_TAG` naming"
+                            ));
+                        }
+                        if !registered_tags.contains(&name) {
+                            return Err(alloc::format!(
+                                "public DomainTag constant `{name}` must be registered in the registry test"
+                            ));
+                        }
+                        discovered_tags += 1;
+                    } else {
+                        return Err(alloc::format!(
+                            "unrecognized public constant type `{ty_compact}` on `{name}` in digest module"
+                        ));
+                    }
+                }
+                "static" => {
                     return Err(alloc::format!(
-                        "public string constant `{name}` must end with `_PROFILE`"
+                        "unclassified `static` item near `{}` is not permitted in digest module",
+                        &after_kw.trim_start()[..after_kw.trim_start().len().min(48)]
                     ));
                 }
-                discovered_profiles += 1;
-            } else if ty_compact == "&[u8]"
-                || ty_compact == "&'static[u8]"
-                || is_byte_array_type(&ty_compact)
-            {
-                if !name.starts_with("DOMAIN_") {
+                "use" => {
                     return Err(alloc::format!(
-                        "public byte domain constant `{name}` must start with `DOMAIN_`"
+                        "unclassified `use` re-export near `{}` is not permitted in digest module",
+                        &after_kw.trim_start()[..after_kw.trim_start().len().min(48)]
                     ));
                 }
-                if !registered_prefixes.contains(&name) {
+                "fn" | "struct" | "enum" => {}
+                _ => {
                     return Err(alloc::format!(
-                        "public domain constant `{name}` must be registered in the registry test"
+                        "unclassified visibility-qualified item `{kw}` near `{}` in digest module",
+                        &rest[..rest.len().min(48)]
                     ));
                 }
-                discovered_prefixes += 1;
-            } else if ty_compact.starts_with("DomainTag<") {
-                if !(name.starts_with("DOMAIN_") && name.ends_with("_TAG")) {
-                    return Err(alloc::format!(
-                        "public DomainTag constant `{name}` must use `DOMAIN_*_TAG` naming"
-                    ));
-                }
-                if !registered_tags.contains(&name) {
-                    return Err(alloc::format!(
-                        "public DomainTag constant `{name}` must be registered in the registry test"
-                    ));
-                }
-                discovered_tags += 1;
-            } else {
-                return Err(alloc::format!(
-                    "unrecognized public constant type `{ty_compact}` on `{name}` in digest module"
-                ));
             }
         }
         Ok((discovered_profiles, discovered_prefixes, discovered_tags))

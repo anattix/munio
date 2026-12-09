@@ -84,12 +84,16 @@ versus historical untagged 0.1 records based solely on `SignatureContext`.
      `HistoricalKeyAlreadyBound`, while registering the same signer identity and key across both
      historical contexts remains permitted.
 
-  `SignatureVerificationBackend::canonical_key_identity` defaults to byte-exact comparison of
-  `PinnedSignerKey::public_key()`. Integrations whose underlying cryptographic backend accepts
-  multiple byte encodings for the same key (for example compressed versus uncompressed points or
-  alternate DER/raw forms) must override `canonical_key_identity` to normalize equivalent encodings
-  to one canonical byte sequence (or reject non-canonical encodings) so configuration-time
-  cross-namespace isolation and historical signer uniqueness hold across all accepted encodings.
+  `SignatureVerificationBackend::canonical_key_identity` is a required trait method with no
+  default implementation so every backend makes an explicit key-identity decision:
+  - Backends whose verifier accepts only a single canonical wire encoding per public key validate
+    the encoding (rejecting malformed or non-canonical keys with
+    `SignaturePolicyError::InvalidPublicKey`) and may return `Ok(Cow::Borrowed(key.public_key()))`.
+  - Backends whose underlying cryptographic verifier accepts multiple byte encodings for the same
+    key (for example compressed versus uncompressed points or alternate DER/raw forms) must
+    normalize equivalent encodings to one non-empty canonical byte sequence, or reject
+    non-canonical encodings with `SignaturePolicyError::InvalidPublicKey`, so configuration-time
+    cross-namespace isolation and historical signer uniqueness hold across all accepted encodings.
   With these invariants enforced, independent `signature.algorithm` or `signature.signer`
   relabelling fails closed with `SignatureVerificationFailed`.
 - **Compatibility risk review date:** `2027-06-01` — re-evaluate retiring untagged legacy 0.1
