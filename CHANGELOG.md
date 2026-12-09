@@ -233,6 +233,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   pair decoding (`mcj1_surrogate_pair_unicode_escape_decoding`), registered in `[gates.kani_proofs]`
   and documented in `ADR-0006`; replaced `format!` control-character escaping in
   `write_canonical_string` with a direct lowercase hex nibble emitter.
+- Tightened
+  `munio_kernel::quorum::kani_proofs::quorum_rejects_zero_threshold_and_bounds_distinct_count`
+  to compare the full `Result` of `evaluate_quorum_keys` against an independently computed expected
+  value over bounded symbolic `u8` slices (`len <= 3`, `required <= 4`) so unexpected error
+  variants fail the proof, and added the bounded typed wrapper proof
+  `munio_kernel::trust::kani_proofs::kani_evaluate_trust_floor_typed_mapping` verifying
+  `evaluate_trust_floor` against `evaluate_trust_floor_core` over a fixed two-tenant `TenantId`
+  pair (differing in their final character) and a symbolic 64-byte anchor `Sha512Digest` (with the
+  candidate either equal or flipping the LSB at one symbolic byte index `< 64`), with accepted and
+  rejected `kani::cover!` witnesses.
 
 ### Removed
 - Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper

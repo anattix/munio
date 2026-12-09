@@ -94,23 +94,33 @@ mod kani_proofs {
         let required: usize = kani::any();
         kani::assume(required <= 4);
         let approvers: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 3);
         let [a, b, c] = approvers;
-        let expected_distinct = 1 + usize::from(b != a) + usize::from(c != a && c != b);
-        let res = evaluate_quorum_keys(required, &approvers);
-        if required == 0 {
-            assert_eq!(res, Err(KernelError::InvalidQuorumThreshold));
-        } else if let Ok(QuorumDecision::Met { distinct_approvers }) = res {
-            assert_eq!(distinct_approvers, expected_distinct);
+        let expected_distinct = match len {
+            0 => 0,
+            1 => 1,
+            2 => 1 + usize::from(b != a),
+            _ => 1 + usize::from(b != a) + usize::from(c != a && c != b),
+        };
+        let slice = &approvers[..len];
+        let res = evaluate_quorum_keys(required, slice);
+        let expected = if required == 0 {
+            Err(KernelError::InvalidQuorumThreshold)
+        } else if expected_distinct >= required {
+            Ok(QuorumDecision::Met {
+                distinct_approvers: expected_distinct,
+            })
+        } else {
+            Err(KernelError::QuorumNotMet {
+                required,
+                distinct: expected_distinct,
+            })
+        };
+        assert_eq!(res, expected);
+        if let Ok(QuorumDecision::Met { distinct_approvers }) = res {
             assert!(distinct_approvers >= required);
-            assert!(distinct_approvers <= approvers.len());
-        } else if let Err(KernelError::QuorumNotMet {
-            required: r,
-            distinct,
-        }) = res
-        {
-            assert_eq!(r, required);
-            assert_eq!(distinct, expected_distinct);
-            assert!(distinct < required);
+            assert!(distinct_approvers <= slice.len());
         }
         kani::cover!(matches!(res, Ok(QuorumDecision::Met { .. })));
         kani::cover!(matches!(res, Err(KernelError::QuorumNotMet { .. })));
