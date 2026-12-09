@@ -10,10 +10,12 @@ use munio_evidence::OCSF_SCHEMA_VERSION;
 use munio_evidence::base64::encode_standard;
 use munio_evidence::ocsf::project_to_ocsf;
 use munio_evidence::verifier::{
-    AuthorityOrigin, AuthoritySource, DispatchBranch, EvidenceError, EvidenceProfile,
-    EvidenceSignatureVerifier, LegacyImportContext, MAX_SIGNATURE_VALUE_BYTES,
-    OriginalSignatureCheck, SignatureContext, SignatureEnvelope, SignatureVerificationState,
-    adapt_legacy_01_to_02, evidence_outer_signing_payload, legacy_signing_payload,
+    AuthorityOrigin, AuthoritySource, DOMAIN_EVIDENCE_OUTER_SIGNING_V1, DispatchBranch,
+    EvidenceError, EvidenceProfile, EvidenceSignatureVerifier, LegacyImportContext,
+    MAX_SIGNATURE_VALUE_BYTES, OriginalSignatureCheck, PinnedSignaturePolicy, PinnedSignerKey,
+    SignatureContext, SignatureEnvelope, SignatureKeyNamespace, SignaturePolicyError,
+    SignatureVerificationBackend, SignatureVerificationState, adapt_legacy_01_to_02,
+    evidence_outer_signing_payload, legacy_signing_payload,
     reject_execution_authority_from_evidence, status_from_status_id,
     validate_evidence_schema_bytes, verify_evidence_authenticated,
 };
@@ -616,6 +618,14 @@ fn dispatch_execution_boundary_and_adapter_edge_cases_fail_closed()
     );
 
     assert_eq!(
+        reject_execution_authority_from_evidence(b"\xff\xfe"),
+        Err(EvidenceError::InvalidUtf8)
+    );
+    assert!(matches!(
+        reject_execution_authority_from_evidence(b"{not-json"),
+        Err(EvidenceError::InvalidJson(_))
+    ));
+    assert_eq!(
         reject_execution_authority_from_evidence(b"[]"),
         Err(EvidenceError::NotAnObject)
     );
@@ -627,12 +637,36 @@ fn dispatch_execution_boundary_and_adapter_edge_cases_fail_closed()
     );
     assert_eq!(
         reject_execution_authority_from_evidence(
+            b"{\"schema_version\":\"0.2\",\"authority\":{\"origin\":\"native\"},\"legacy_source\":{}}"
+        ),
+        Err(EvidenceError::ImportedExecutionAuthorityForbidden)
+    );
+    // Partial objects claiming authority.origin == "native" MUST now fail full schema validation.
+    assert!(matches!(
+        reject_execution_authority_from_evidence(
             b"{\"schema_version\":\"0.2\",\"authority\":{\"origin\":\"native\"}}"
         ),
-        Ok(())
-    );
-    // Missing schema_version, unsupported versions, missing authority, and bogus authority.origin
-    // MUST fail closed; direct legacy 0.1 records (EF-01, EF-03) MUST be rejected as imported.
+        Err(EvidenceError::SchemaViolation {
+            field: "record_id",
+            ..
+        })
+    ));
+    // Complete valid native 0.2 records pass the negative exclusion guard (not an authorization grant).
+    for native_id in ["EF-05", "EF-06", "EF-07", "EF-08", "EF-09"] {
+        let fx = FIXTURES
+            .iter()
+            .find(|f| f.id == native_id)
+            .ok_or("missing native fixture")?;
+        assert_eq!(
+            reject_execution_authority_from_evidence(fx.payload.as_bytes()),
+            Ok(()),
+            "valid native 0.2 fixture {native_id} should pass negative exclusion guard"
+        );
+    }
+    // Missing schema_version, unsupported versions, missing authority, bogus authority.origin,
+    // malformed native records, native import_provenance, and reserved legacy-sha256: record_id
+    // without legacy_source MUST fail closed; imported 0.2 and direct legacy 0.1 records MUST be
+    // rejected as imported.
     assert_eq!(
         reject_execution_authority_from_evidence(b"{\"authority\":{\"origin\":\"native\"}}"),
         Err(EvidenceError::UnsupportedVersion { found: None })
@@ -654,28 +688,98 @@ fn dispatch_execution_boundary_and_adapter_edge_cases_fail_closed()
     assert!(matches!(
         reject_execution_authority_from_evidence(b"{\"schema_version\":\"0.2\"}"),
         Err(EvidenceError::SchemaViolation {
+            field: "record_id",
+            ..
+        })
+    ));
+
+    let ef05 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-05")
+        .ok_or("missing EF-05")?;
+    let mutate_native_guard = |mutator: fn(&mut BTreeMap<String, JsonValue>)| {
+        let mut parsed = mcj1::parse(ef05.payload)?;
+        if let JsonValue::Object(ref mut m) = parsed {
+            mutator(m);
+        }
+        let encoded = parsed.to_canonical_string()?;
+        Ok::<Result<(), EvidenceError>, Mcj1Error>(reject_execution_authority_from_evidence(
+            encoded.as_bytes(),
+        ))
+    };
+    assert!(matches!(
+        mutate_native_guard(|m| {
+            m.remove("authority");
+        })?,
+        Err(EvidenceError::SchemaViolation {
             field: "authority",
             ..
         })
     ));
     assert!(matches!(
-        reject_execution_authority_from_evidence(
-            b"{\"schema_version\":\"0.2\",\"authority\":{\"origin\":\"forged\"}}"
-        ),
+        mutate_native_guard(|m| {
+            if let Some(JsonValue::Object(auth)) = m.get_mut("authority") {
+                auth.insert("origin".to_owned(), JsonValue::String("forged".to_owned()));
+            }
+        })?,
         Err(EvidenceError::SchemaViolation {
             field: "authority.origin",
             ..
         })
     ));
-    for legacy_id in ["EF-01", "EF-03"] {
+    assert!(matches!(
+        mutate_native_guard(|m| {
+            m.remove("check");
+        })?,
+        Err(EvidenceError::SchemaViolation { field: "check", .. })
+    ));
+    assert!(matches!(
+        mutate_native_guard(|m| {
+            let mut prov = BTreeMap::new();
+            prov.insert(
+                "imported_at".to_owned(),
+                JsonValue::String("2026-12-01T01:00:00Z".to_owned()),
+            );
+            prov.insert("importer".to_owned(), JsonValue::String("imp".to_owned()));
+            prov.insert(
+                "source_contract_version".to_owned(),
+                JsonValue::String("0.1".to_owned()),
+            );
+            prov.insert(
+                "original_signature_check".to_owned(),
+                JsonValue::String("unverifiable".to_owned()),
+            );
+            m.insert("import_provenance".to_owned(), JsonValue::Object(prov));
+        })?,
+        Err(EvidenceError::SchemaViolation {
+            field: "import_provenance",
+            ..
+        })
+    ));
+    assert!(matches!(
+        mutate_native_guard(|m| {
+            m.insert(
+                "record_id".to_owned(),
+                JsonValue::String(
+                    "legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9"
+                        .to_owned(),
+                ),
+            );
+        })?,
+        Err(EvidenceError::SchemaViolation {
+            field: "record_id",
+            ..
+        })
+    ));
+    for imported_id in ["EF-01", "EF-02", "EF-03", "EF-04", "EF-18"] {
         let fx = FIXTURES
             .iter()
-            .find(|f| f.id == legacy_id)
-            .ok_or("missing legacy fixture")?;
+            .find(|f| f.id == imported_id)
+            .ok_or("missing imported or legacy fixture")?;
         assert_eq!(
             reject_execution_authority_from_evidence(fx.payload.as_bytes()),
             Err(EvidenceError::ImportedExecutionAuthorityForbidden),
-            "direct legacy 0.1 fixture {legacy_id} must be rejected at execution boundary"
+            "imported or legacy fixture {imported_id} must be rejected at execution boundary"
         );
     }
 
@@ -2955,6 +3059,1036 @@ fn adapt_and_authenticate_reconcile_embedded_legacy_original_context()
     assert_eq!(
         auth_rej_calls[1].context,
         SignatureContext::EmbeddedLegacyOriginal
+    );
+
+    Ok(())
+}
+
+/// Deterministic keyed SHA-256 test backend simulating asymmetric verification over
+/// `(pinned.algorithm, pinned.public_key, signing_payload)`.
+///
+/// Supports both inline signature bytes and an optional detached signature lookup map keyed by
+/// `signature.digest`, failing closed whenever verification bytes do not match.
+struct KeyedTestBackend {
+    detached_signatures: BTreeMap<String, Vec<u8>>,
+}
+
+impl KeyedTestBackend {
+    fn new() -> Self {
+        Self {
+            detached_signatures: BTreeMap::new(),
+        }
+    }
+
+    fn sign(algorithm: &str, public_key: &[u8], signing_payload: &[u8]) -> Vec<u8> {
+        let mut input =
+            Vec::with_capacity(algorithm.len() + 1 + public_key.len() + 1 + signing_payload.len());
+        input.extend_from_slice(algorithm.as_bytes());
+        input.push(0x00);
+        input.extend_from_slice(public_key);
+        input.push(0x00);
+        input.extend_from_slice(signing_payload);
+        sha256(&input).as_bytes().to_vec()
+    }
+
+    fn insert_detached(&mut self, sig_bytes: Vec<u8>) -> String {
+        let digest = format!("sha256:{}", sha256(&sig_bytes).to_hex());
+        self.detached_signatures.insert(digest.clone(), sig_bytes);
+        digest
+    }
+}
+
+impl SignatureVerificationBackend for KeyedTestBackend {
+    fn canonical_key_identity<'a>(
+        &self,
+        key: &'a PinnedSignerKey,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, SignaturePolicyError> {
+        Ok(std::borrow::Cow::Borrowed(key.public_key()))
+    }
+
+    fn verify(
+        &self,
+        context: SignatureContext,
+        signing_payload: &[u8],
+        signature: &SignatureEnvelope,
+        inline_signature_bytes: Option<&[u8]>,
+        pinned: &PinnedSignerKey,
+    ) -> Result<(), EvidenceError> {
+        let provided = match inline_signature_bytes {
+            Some(bytes) => bytes,
+            None => self
+                .detached_signatures
+                .get(&signature.digest)
+                .map(Vec::as_slice)
+                .ok_or(EvidenceError::SignatureVerificationFailed { context })?,
+        };
+        let expected = Self::sign(pinned.algorithm(), pinned.public_key(), signing_payload);
+        if provided == expected.as_slice() {
+            Ok(())
+        } else {
+            Err(EvidenceError::SignatureVerificationFailed { context })
+        }
+    }
+}
+
+fn sign_legacy_01_record(
+    mut value: JsonValue,
+    signer: &str,
+    algorithm: &str,
+    public_key: &[u8],
+    inline: bool,
+) -> Result<(JsonValue, Vec<u8>, String), Box<dyn std::error::Error>> {
+    let payload = legacy_signing_payload(&value)?;
+    let sig_bytes = KeyedTestBackend::sign(algorithm, public_key, &payload);
+    let sig_digest = format!("sha256:{}", sha256(&sig_bytes).to_hex());
+    if let JsonValue::Object(ref mut obj) = value {
+        let mut sig = BTreeMap::new();
+        sig.insert("signer".to_owned(), JsonValue::String(signer.to_owned()));
+        sig.insert(
+            "algorithm".to_owned(),
+            JsonValue::String(algorithm.to_owned()),
+        );
+        sig.insert("digest".to_owned(), JsonValue::String(sig_digest.clone()));
+        if inline {
+            sig.insert(
+                "value".to_owned(),
+                JsonValue::String(encode_standard(&sig_bytes)),
+            );
+        }
+        obj.insert("signature".to_owned(), JsonValue::Object(sig));
+    }
+    Ok((value, sig_bytes, sig_digest))
+}
+
+fn sign_outer_02_record(
+    mut value: JsonValue,
+    signer: &str,
+    algorithm: &str,
+    public_key: &[u8],
+    inline: bool,
+) -> Result<(JsonValue, Vec<u8>, String), Box<dyn std::error::Error>> {
+    if let JsonValue::Object(ref mut obj) = value {
+        let mut sig = BTreeMap::new();
+        sig.insert("signer".to_owned(), JsonValue::String(signer.to_owned()));
+        sig.insert(
+            "algorithm".to_owned(),
+            JsonValue::String(algorithm.to_owned()),
+        );
+        sig.insert(
+            "digest".to_owned(),
+            JsonValue::String(TEST_DIG_3.to_owned()),
+        );
+        obj.insert("signature".to_owned(), JsonValue::Object(sig));
+    }
+    let payload = evidence_outer_signing_payload(&value)?;
+    let sig_bytes = KeyedTestBackend::sign(algorithm, public_key, &payload);
+    let sig_digest = format!("sha256:{}", sha256(&sig_bytes).to_hex());
+    if let JsonValue::Object(ref mut obj) = value
+        && let Some(JsonValue::Object(sig)) = obj.get_mut("signature")
+    {
+        sig.insert("digest".to_owned(), JsonValue::String(sig_digest.clone()));
+        if inline {
+            sig.insert(
+                "value".to_owned(),
+                JsonValue::String(encode_standard(&sig_bytes)),
+            );
+        } else {
+            sig.remove("value");
+        }
+    }
+    Ok((value, sig_bytes, sig_digest))
+}
+
+#[test]
+fn pinned_signature_policy_enforces_namespace_isolation_and_config_validation()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        SignatureContext::OuterRecord.key_namespace(),
+        SignatureKeyNamespace::Current02
+    );
+    assert_eq!(
+        SignatureContext::LegacyOuterRecord.key_namespace(),
+        SignatureKeyNamespace::Historical01
+    );
+    assert_eq!(
+        SignatureContext::EmbeddedLegacyOriginal.key_namespace(),
+        SignatureKeyNamespace::Historical01
+    );
+    assert_eq!(SignatureKeyNamespace::Current02.as_str(), "current_02");
+    assert_eq!(
+        SignatureKeyNamespace::Historical01.as_str(),
+        "historical_01"
+    );
+
+    // PinnedSignerKey validation.
+    assert_eq!(
+        PinnedSignerKey::new("", b"pk".to_vec()),
+        Err(SignaturePolicyError::InvalidAlgorithm)
+    );
+    assert_eq!(
+        PinnedSignerKey::new("bad alg", b"pk".to_vec()),
+        Err(SignaturePolicyError::InvalidAlgorithm)
+    );
+    assert_eq!(
+        PinnedSignerKey::new("ml-dsa-65", Vec::new()),
+        Err(SignaturePolicyError::EmptyPublicKey)
+    );
+    let current_key = PinnedSignerKey::new("ml-dsa-65", b"current-key-02".to_vec())?;
+    assert_eq!(current_key.algorithm(), "ml-dsa-65");
+    assert_eq!(current_key.public_key(), b"current-key-02");
+
+    let mut policy = PinnedSignaturePolicy::new(KeyedTestBackend::new());
+    assert!(policy.lookup(SignatureContext::OuterRecord, "s1").is_none());
+    assert!(
+        policy
+            .lookup(SignatureContext::LegacyOuterRecord, "s1")
+            .is_none()
+    );
+
+    // Invalid signer rejected.
+    assert_eq!(
+        policy.register(SignatureContext::OuterRecord, "", current_key.clone()),
+        Err(SignaturePolicyError::InvalidSigner)
+    );
+    assert_eq!(
+        policy.register(
+            SignatureContext::OuterRecord,
+            "bad\nsigner",
+            current_key.clone()
+        ),
+        Err(SignaturePolicyError::InvalidSigner)
+    );
+
+    // Register current 0.2 key; duplicate rejected.
+    policy.register(
+        SignatureContext::OuterRecord,
+        "current-signer",
+        current_key.clone(),
+    )?;
+    assert_eq!(
+        policy.lookup(SignatureContext::OuterRecord, "current-signer"),
+        Some(&current_key)
+    );
+    assert_eq!(
+        policy.register(
+            SignatureContext::OuterRecord,
+            "current-signer",
+            PinnedSignerKey::new("ml-dsa-87", b"other-current-key".to_vec())?,
+        ),
+        Err(SignaturePolicyError::DuplicateBinding {
+            context: SignatureContext::OuterRecord,
+            signer: "current-signer".to_owned(),
+        })
+    );
+
+    // Cross-namespace key reuse rejected in both directions (Current02 -> Historical01).
+    assert_eq!(
+        policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "legacy-clone",
+            current_key.clone(),
+        ),
+        Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+            existing: SignatureKeyNamespace::Current02,
+            attempted: SignatureKeyNamespace::Historical01,
+        })
+    );
+    assert_eq!(
+        policy.register(
+            SignatureContext::EmbeddedLegacyOriginal,
+            "legacy-clone",
+            current_key.clone(),
+        ),
+        Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+            existing: SignatureKeyNamespace::Current02,
+            attempted: SignatureKeyNamespace::Historical01,
+        })
+    );
+
+    // Register historical 0.1 key; duplicate, same-context/cross-context alias, and
+    // Historical01 -> Current02 reuse rejected while same-identity registration in the other
+    // historical context succeeds.
+    let historical_key = PinnedSignerKey::new("ed25519", b"historical-key-01".to_vec())?;
+    policy.register(
+        SignatureContext::LegacyOuterRecord,
+        "legacy-signer",
+        historical_key.clone(),
+    )?;
+    assert_eq!(
+        policy.lookup(SignatureContext::LegacyOuterRecord, "legacy-signer"),
+        Some(&historical_key)
+    );
+    assert!(
+        policy
+            .lookup(SignatureContext::EmbeddedLegacyOriginal, "legacy-signer")
+            .is_none()
+    );
+    assert_eq!(
+        policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "legacy-signer",
+            historical_key.clone(),
+        ),
+        Err(SignaturePolicyError::DuplicateBinding {
+            context: SignatureContext::LegacyOuterRecord,
+            signer: "legacy-signer".to_owned(),
+        })
+    );
+    // Same-context alias (LegacyOuterRecord -> LegacyOuterRecord) rejected with same or different
+    // algorithm.
+    assert_eq!(
+        policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "legacy-alias",
+            historical_key.clone(),
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "legacy-signer".to_owned(),
+            attempted_context: SignatureContext::LegacyOuterRecord,
+            attempted_signer: "legacy-alias".to_owned(),
+        })
+    );
+    assert_eq!(
+        policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "legacy-alias-diff-alg",
+            PinnedSignerKey::new("legacy-alt-alg", b"historical-key-01".to_vec())?,
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "legacy-signer".to_owned(),
+            attempted_context: SignatureContext::LegacyOuterRecord,
+            attempted_signer: "legacy-alias-diff-alg".to_owned(),
+        })
+    );
+    // Cross-context alias (LegacyOuterRecord -> EmbeddedLegacyOriginal) rejected.
+    assert_eq!(
+        policy.register(
+            SignatureContext::EmbeddedLegacyOriginal,
+            "legacy-embed-alias",
+            historical_key.clone(),
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "legacy-signer".to_owned(),
+            attempted_context: SignatureContext::EmbeddedLegacyOriginal,
+            attempted_signer: "legacy-embed-alias".to_owned(),
+        })
+    );
+    assert!(
+        policy
+            .lookup(
+                SignatureContext::EmbeddedLegacyOriginal,
+                "legacy-embed-alias"
+            )
+            .is_none()
+    );
+    // Same signer identity registering the same key in EmbeddedLegacyOriginal succeeds.
+    policy.register(
+        SignatureContext::EmbeddedLegacyOriginal,
+        "legacy-signer",
+        historical_key.clone(),
+    )?;
+    assert_eq!(
+        policy.lookup(SignatureContext::EmbeddedLegacyOriginal, "legacy-signer"),
+        Some(&historical_key)
+    );
+    // Reverse registration order: EmbeddedLegacyOriginal first, then aliases in both contexts
+    // rejected and same-signer LegacyOuterRecord registration succeeds.
+    let historical_key_2 = PinnedSignerKey::new("ed25519", b"historical-key-02".to_vec())?;
+    policy.register(
+        SignatureContext::EmbeddedLegacyOriginal,
+        "legacy-embed-first",
+        historical_key_2.clone(),
+    )?;
+    assert_eq!(
+        policy.register(
+            SignatureContext::EmbeddedLegacyOriginal,
+            "legacy-embed-second",
+            historical_key_2.clone(),
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::EmbeddedLegacyOriginal,
+            existing_signer: "legacy-embed-first".to_owned(),
+            attempted_context: SignatureContext::EmbeddedLegacyOriginal,
+            attempted_signer: "legacy-embed-second".to_owned(),
+        })
+    );
+    assert_eq!(
+        policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "legacy-direct-alias",
+            historical_key_2.clone(),
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::EmbeddedLegacyOriginal,
+            existing_signer: "legacy-embed-first".to_owned(),
+            attempted_context: SignatureContext::LegacyOuterRecord,
+            attempted_signer: "legacy-direct-alias".to_owned(),
+        })
+    );
+    policy.register(
+        SignatureContext::LegacyOuterRecord,
+        "legacy-embed-first",
+        historical_key_2.clone(),
+    )?;
+    assert_eq!(
+        policy.lookup(SignatureContext::LegacyOuterRecord, "legacy-embed-first"),
+        Some(&historical_key_2)
+    );
+    assert_eq!(
+        policy.register(
+            SignatureContext::OuterRecord,
+            "promoted-legacy",
+            historical_key,
+        ),
+        Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+            existing: SignatureKeyNamespace::Historical01,
+            attempted: SignatureKeyNamespace::Current02,
+        })
+    );
+
+    // Backend canonical_key_identity normalization: alternate byte encodings of the same logical
+    // key (prefix byte 0x00 vs 0x01) are rejected across namespaces and across historical signer
+    // aliases, while empty or invalid canonical identities fail closed.
+    struct PrefixNormalizingBackend;
+    impl SignatureVerificationBackend for PrefixNormalizingBackend {
+        fn canonical_key_identity<'a>(
+            &self,
+            key: &'a PinnedSignerKey,
+        ) -> Result<std::borrow::Cow<'a, [u8]>, SignaturePolicyError> {
+            match key.public_key() {
+                [0x00 | 0x01, rest @ ..] => Ok(std::borrow::Cow::Borrowed(rest)),
+                [0xFF, ..] => Err(SignaturePolicyError::InvalidPublicKey),
+                _ => Ok(std::borrow::Cow::Borrowed(key.public_key())),
+            }
+        }
+
+        fn verify(
+            &self,
+            context: SignatureContext,
+            _signing_payload: &[u8],
+            _signature: &SignatureEnvelope,
+            _inline_signature_bytes: Option<&[u8]>,
+            _pinned: &PinnedSignerKey,
+        ) -> Result<(), EvidenceError> {
+            Err(EvidenceError::SignatureVerificationFailed { context })
+        }
+    }
+
+    let mut norm_policy = PinnedSignaturePolicy::new(PrefixNormalizingBackend);
+    // Backend returning empty canonical identity fails closed with EmptyPublicKey.
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::OuterRecord,
+            "empty-canonical",
+            PinnedSignerKey::new("ml-dsa-65", vec![0x00])?,
+        ),
+        Err(SignaturePolicyError::EmptyPublicKey)
+    );
+    // Backend returning InvalidPublicKey fails closed without mutating policy state.
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::OuterRecord,
+            "invalid-encoding",
+            PinnedSignerKey::new("ml-dsa-65", vec![0xFF, 0x01])?,
+        ),
+        Err(SignaturePolicyError::InvalidPublicKey)
+    );
+    assert!(
+        norm_policy
+            .lookup(SignatureContext::OuterRecord, "invalid-encoding")
+            .is_none()
+    );
+    // Alternate encodings [0x00, ...] vs [0x01, ...] collide across Current02 <-> Historical01.
+    norm_policy.register(
+        SignatureContext::OuterRecord,
+        "norm-current",
+        PinnedSignerKey::new("ml-dsa-65", b"\x00shared-logical-key".to_vec())?,
+    )?;
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "norm-legacy-reuse",
+            PinnedSignerKey::new("ed25519", b"\x01shared-logical-key".to_vec())?,
+        ),
+        Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+            existing: SignatureKeyNamespace::Current02,
+            attempted: SignatureKeyNamespace::Historical01,
+        })
+    );
+    // Alternate encodings collide across historical signer aliases and across Historical01 -> Current02.
+    norm_policy.register(
+        SignatureContext::LegacyOuterRecord,
+        "norm-hist-owner",
+        PinnedSignerKey::new("ed25519", b"\x00hist-logical-key".to_vec())?,
+    )?;
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::LegacyOuterRecord,
+            "norm-hist-same-context-alias",
+            PinnedSignerKey::new("ed25519", b"\x01hist-logical-key".to_vec())?,
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "norm-hist-owner".to_owned(),
+            attempted_context: SignatureContext::LegacyOuterRecord,
+            attempted_signer: "norm-hist-same-context-alias".to_owned(),
+        })
+    );
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::EmbeddedLegacyOriginal,
+            "norm-hist-alias",
+            PinnedSignerKey::new("ed25519", b"\x01hist-logical-key".to_vec())?,
+        ),
+        Err(SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: "norm-hist-owner".to_owned(),
+            attempted_context: SignatureContext::EmbeddedLegacyOriginal,
+            attempted_signer: "norm-hist-alias".to_owned(),
+        })
+    );
+    // Same signer may register alternate encoding in the second historical context.
+    norm_policy.register(
+        SignatureContext::EmbeddedLegacyOriginal,
+        "norm-hist-owner",
+        PinnedSignerKey::new("ed25519", b"\x01hist-logical-key".to_vec())?,
+    )?;
+    assert_eq!(
+        norm_policy.register(
+            SignatureContext::OuterRecord,
+            "norm-promoted",
+            PinnedSignerKey::new("ml-dsa-65", b"\x01hist-logical-key".to_vec())?,
+        ),
+        Err(SignaturePolicyError::CrossNamespaceKeyReuse {
+            existing: SignatureKeyNamespace::Historical01,
+            attempted: SignatureKeyNamespace::Current02,
+        })
+    );
+
+    // Exercise Display on all SignaturePolicyError variants with hostile-input escaping.
+    let hostile = format!("\x1b[31m{}\n", "s".repeat(128));
+    for err in [
+        SignaturePolicyError::InvalidSigner,
+        SignaturePolicyError::InvalidAlgorithm,
+        SignaturePolicyError::EmptyPublicKey,
+        SignaturePolicyError::InvalidPublicKey,
+        SignaturePolicyError::DuplicateBinding {
+            context: SignatureContext::OuterRecord,
+            signer: hostile.clone(),
+        },
+        SignaturePolicyError::CrossNamespaceKeyReuse {
+            existing: SignatureKeyNamespace::Current02,
+            attempted: SignatureKeyNamespace::Historical01,
+        },
+        SignaturePolicyError::HistoricalKeyAlreadyBound {
+            existing_context: SignatureContext::LegacyOuterRecord,
+            existing_signer: hostile.clone(),
+            attempted_context: SignatureContext::EmbeddedLegacyOriginal,
+            attempted_signer: hostile,
+        },
+    ] {
+        let rendered = format!("{err}");
+        assert!(!rendered.is_empty());
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\n'));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn pinned_signature_policy_rejects_legacy_relabelling_and_cross_context_confusion()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ef01 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-01")
+        .ok_or("missing EF-01")?;
+    let ef05 = FIXTURES
+        .iter()
+        .find(|f| f.id == "EF-05")
+        .ok_or("missing EF-05")?;
+
+    let current_pk = b"pk-current-02-outer";
+    let legacy_a_pk = b"pk-legacy-01-signer-a";
+    let legacy_b_pk = b"pk-legacy-01-signer-b";
+    let legacy_c_pk = b"pk-legacy-01-signer-c";
+    let legacy_direct_only_pk = b"pk-legacy-01-direct-only";
+    let legacy_embed_only_pk = b"pk-legacy-01-embed-only";
+
+    // Build validly signed inline fixtures for all three contexts.
+    let (native_02_val, _, _) = sign_outer_02_record(
+        mcj1::parse(ef05.payload)?,
+        "current-outer",
+        "ml-dsa-65",
+        current_pk,
+        true,
+    )?;
+    let native_02_bytes = native_02_val.to_canonical_string()?;
+
+    let (legacy_01_val, _, _) = sign_legacy_01_record(
+        mcj1::parse(ef01.payload)?,
+        "legacy-a",
+        "legacy-alg-a",
+        legacy_a_pk,
+        true,
+    )?;
+    let legacy_01_bytes = legacy_01_val.to_canonical_string()?;
+
+    // Detached signature fixtures for both OuterRecord and LegacyOuterRecord.
+    let (native_02_detached_val, native_detached_sig, _) = sign_outer_02_record(
+        mcj1::parse(ef05.payload)?,
+        "current-outer",
+        "ml-dsa-65",
+        current_pk,
+        false,
+    )?;
+    let native_02_detached_bytes = native_02_detached_val.to_canonical_string()?;
+    let (legacy_01_detached_val, legacy_detached_sig, _) = sign_legacy_01_record(
+        mcj1::parse(ef01.payload)?,
+        "legacy-a",
+        "legacy-alg-a",
+        legacy_a_pk,
+        false,
+    )?;
+    let legacy_01_detached_bytes = legacy_01_detached_val.to_canonical_string()?;
+
+    let mut backend = KeyedTestBackend::new();
+    let _ = backend.insert_detached(native_detached_sig);
+    let _ = backend.insert_detached(legacy_detached_sig);
+
+    let mut policy = PinnedSignaturePolicy::new(backend);
+    policy.register(
+        SignatureContext::OuterRecord,
+        "current-outer",
+        PinnedSignerKey::new("ml-dsa-65", current_pk.to_vec())?,
+    )?;
+    for ctx in [
+        SignatureContext::LegacyOuterRecord,
+        SignatureContext::EmbeddedLegacyOriginal,
+    ] {
+        policy.register(
+            ctx,
+            "legacy-a",
+            PinnedSignerKey::new("legacy-alg-a", legacy_a_pk.to_vec())?,
+        )?;
+        policy.register(
+            ctx,
+            "legacy-b",
+            PinnedSignerKey::new("legacy-alg-b", legacy_b_pk.to_vec())?,
+        )?;
+        // Same algorithm as legacy-a, distinct key: proves signer relabelling fails key check.
+        policy.register(
+            ctx,
+            "legacy-c",
+            PinnedSignerKey::new("legacy-alg-a", legacy_c_pk.to_vec())?,
+        )?;
+    }
+    policy.register(
+        SignatureContext::LegacyOuterRecord,
+        "legacy-direct-only",
+        PinnedSignerKey::new("legacy-alg-a", legacy_direct_only_pk.to_vec())?,
+    )?;
+    policy.register(
+        SignatureContext::EmbeddedLegacyOriginal,
+        "legacy-embed-only",
+        PinnedSignerKey::new("legacy-alg-a", legacy_embed_only_pk.to_vec())?,
+    )?;
+
+    // 1. Valid controls across all three contexts (inline and detached).
+    let auth_native = verify_evidence_authenticated(native_02_bytes.as_bytes(), &policy)?;
+    assert_eq!(
+        auth_native.evidence().signature_verification(),
+        SignatureVerificationState::Authenticated
+    );
+    let auth_native_detached =
+        verify_evidence_authenticated(native_02_detached_bytes.as_bytes(), &policy)?;
+    assert_eq!(
+        auth_native_detached.evidence().signature_verification(),
+        SignatureVerificationState::Authenticated
+    );
+
+    let auth_legacy = verify_evidence_authenticated(legacy_01_bytes.as_bytes(), &policy)?;
+    assert_eq!(
+        auth_legacy.evidence().signature_verification(),
+        SignatureVerificationState::Authenticated
+    );
+    let auth_legacy_detached =
+        verify_evidence_authenticated(legacy_01_detached_bytes.as_bytes(), &policy)?;
+    assert_eq!(
+        auth_legacy_detached.evidence().signature_verification(),
+        SignatureVerificationState::Authenticated
+    );
+
+    let import_ctx = LegacyImportContext {
+        authority_source: AuthoritySource::Server,
+        executed_via: "server-connector".to_owned(),
+        import_ref: "import-ref-pinned-policy".to_owned(),
+        imported_at: "2026-12-01T01:00:00Z".to_owned(),
+        importer: "server-connector:evidence-import".to_owned(),
+        import_signer: "current-outer".to_owned(),
+        import_algorithm: "ml-dsa-65".to_owned(),
+        import_digest: TEST_DIG_3.to_owned(),
+        import_signature_value: None,
+    };
+    let adapted_unsigned =
+        adapt_legacy_01_to_02(legacy_01_bytes.as_bytes(), &import_ctx, Some(&policy))?;
+    let (adapted_signed, _, _) = sign_outer_02_record(
+        adapted_unsigned,
+        "current-outer",
+        "ml-dsa-65",
+        current_pk,
+        true,
+    )?;
+    let adapted_signed_bytes = adapted_signed.to_canonical_string()?;
+    let auth_adapted = verify_evidence_authenticated(adapted_signed_bytes.as_bytes(), &policy)?;
+    assert_eq!(
+        auth_adapted.original_signature_status(),
+        Some(OriginalSignatureCheck::Verified)
+    );
+
+    // 2. Direct legacy 0.1 relabelling tests (note: legacy 0.1 wire signing payload omits
+    //    "signature", so rejection is enforced by verifier-side signer/algorithm/key pinning).
+    // 2a. Independent signature.signer relabelling to another registered signer sharing the same
+    //     algorithm (fails key binding) and to an unknown signer.
+    for relabelled_signer in ["legacy-c", "legacy-b", "unknown-legacy-signer"] {
+        let mut mutated = legacy_01_val.clone();
+        if let JsonValue::Object(ref mut m) = mutated
+            && let Some(JsonValue::Object(sig)) = m.get_mut("signature")
+        {
+            sig.insert(
+                "signer".to_owned(),
+                JsonValue::String(relabelled_signer.to_owned()),
+            );
+        }
+        let encoded = mutated.to_canonical_string()?;
+        assert_eq!(
+            verify_evidence_authenticated(encoded.as_bytes(), &policy),
+            Err(EvidenceError::SignatureVerificationFailed {
+                context: SignatureContext::LegacyOuterRecord,
+            }),
+            "relabelling legacy signature.signer to {relabelled_signer} must fail"
+        );
+        assert_eq!(
+            adapt_legacy_01_to_02(encoded.as_bytes(), &import_ctx, Some(&policy)),
+            Err(EvidenceError::SignatureVerificationFailed {
+                context: SignatureContext::EmbeddedLegacyOriginal,
+            }),
+            "adapting legacy record with relabelled signature.signer={relabelled_signer} must fail"
+        );
+    }
+
+    // 2b. Independent signature.algorithm relabelling (keeps valid signature and legacy-a signer,
+    //     mutates only algorithm -> rejected by pinned algorithm mismatch).
+    let mut legacy_relabelled_alg = legacy_01_val.clone();
+    if let JsonValue::Object(ref mut m) = legacy_relabelled_alg
+        && let Some(JsonValue::Object(sig)) = m.get_mut("signature")
+    {
+        sig.insert(
+            "algorithm".to_owned(),
+            JsonValue::String("legacy-alg-b".to_owned()),
+        );
+    }
+    let legacy_relabelled_alg_bytes = legacy_relabelled_alg.to_canonical_string()?;
+    assert_eq!(
+        verify_evidence_authenticated(legacy_relabelled_alg_bytes.as_bytes(), &policy),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::LegacyOuterRecord,
+        })
+    );
+    assert_eq!(
+        adapt_legacy_01_to_02(
+            legacy_relabelled_alg_bytes.as_bytes(),
+            &import_ctx,
+            Some(&policy)
+        ),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::EmbeddedLegacyOriginal,
+        })
+    );
+
+    // 2c. Embedded legacy relabelling inside an outer-signed 0.2 imported record:
+    //     even if the importing 0.2 authority signs the outer wrapper with a valid Current02 key,
+    //     verify_evidence_authenticated MUST reject relabelled embedded legacy signer or algorithm
+    //     when original_signature_check == "verified".
+    for (field, replacement) in [("signer", "legacy-c"), ("algorithm", "legacy-alg-b")] {
+        let mut mutated_orig = legacy_01_val.clone();
+        if let JsonValue::Object(ref mut m) = mutated_orig
+            && let Some(JsonValue::Object(sig)) = m.get_mut("signature")
+        {
+            sig.insert(field.to_owned(), JsonValue::String(replacement.to_owned()));
+        }
+        let mutated_orig_bytes = mutated_orig.to_canonical_string()?;
+        // Adapt with None first (unverifiable), then forge original_signature_check = "verified"
+        // and re-sign the 0.2 outer envelope with the valid current-outer key.
+        let mut forged = adapt_legacy_01_to_02(mutated_orig_bytes.as_bytes(), &import_ctx, None)?;
+        if let JsonValue::Object(ref mut m) = forged
+            && let Some(JsonValue::Object(prov)) = m.get_mut("import_provenance")
+        {
+            prov.insert(
+                "original_signature_check".to_owned(),
+                JsonValue::String("verified".to_owned()),
+            );
+        }
+        let (forged_signed, _, _) =
+            sign_outer_02_record(forged, "current-outer", "ml-dsa-65", current_pk, true)?;
+        let forged_bytes = forged_signed.to_canonical_string()?;
+        assert_eq!(
+            verify_evidence_authenticated(forged_bytes.as_bytes(), &policy),
+            Err(EvidenceError::SignatureVerificationFailed {
+                context: SignatureContext::EmbeddedLegacyOriginal,
+            }),
+            "embedded legacy relabelling of {field} to {replacement} must fail authentication"
+        );
+    }
+
+    // 3. Cross-namespace and cross-context rejection in both directions.
+    // 3a. Current02 signer/key used on a legacy 0.1 record (LegacyOuterRecord & EmbeddedLegacyOriginal).
+    let (legacy_with_current_key, _, _) = sign_legacy_01_record(
+        mcj1::parse(ef01.payload)?,
+        "current-outer",
+        "ml-dsa-65",
+        current_pk,
+        true,
+    )?;
+    let legacy_with_current_bytes = legacy_with_current_key.to_canonical_string()?;
+    assert_eq!(
+        verify_evidence_authenticated(legacy_with_current_bytes.as_bytes(), &policy),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::LegacyOuterRecord,
+        })
+    );
+    assert_eq!(
+        adapt_legacy_01_to_02(
+            legacy_with_current_bytes.as_bytes(),
+            &import_ctx,
+            Some(&policy)
+        ),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::EmbeddedLegacyOriginal,
+        })
+    );
+
+    // 3b. Historical01 signer/key used on a 0.2 outer record (OuterRecord).
+    let (native_with_historical_key, _, _) = sign_outer_02_record(
+        mcj1::parse(ef05.payload)?,
+        "legacy-a",
+        "legacy-alg-a",
+        legacy_a_pk,
+        true,
+    )?;
+    let native_with_historical_bytes = native_with_historical_key.to_canonical_string()?;
+    assert_eq!(
+        verify_evidence_authenticated(native_with_historical_bytes.as_bytes(), &policy),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        })
+    );
+
+    // 3c. Cross-legacy-context isolation: LegacyOuterRecord-only signer rejected in
+    //     EmbeddedLegacyOriginal, and EmbeddedLegacyOriginal-only signer rejected in
+    //     LegacyOuterRecord.
+    let (direct_only_record, _, _) = sign_legacy_01_record(
+        mcj1::parse(ef01.payload)?,
+        "legacy-direct-only",
+        "legacy-alg-a",
+        legacy_direct_only_pk,
+        true,
+    )?;
+    let direct_only_bytes = direct_only_record.to_canonical_string()?;
+    assert!(verify_evidence_authenticated(direct_only_bytes.as_bytes(), &policy).is_ok());
+    assert_eq!(
+        adapt_legacy_01_to_02(direct_only_bytes.as_bytes(), &import_ctx, Some(&policy)),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::EmbeddedLegacyOriginal,
+        })
+    );
+
+    let (embed_only_record, _, _) = sign_legacy_01_record(
+        mcj1::parse(ef01.payload)?,
+        "legacy-embed-only",
+        "legacy-alg-a",
+        legacy_embed_only_pk,
+        true,
+    )?;
+    let embed_only_bytes = embed_only_record.to_canonical_string()?;
+    assert_eq!(
+        verify_evidence_authenticated(embed_only_bytes.as_bytes(), &policy),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::LegacyOuterRecord,
+        })
+    );
+    assert!(adapt_legacy_01_to_02(embed_only_bytes.as_bytes(), &import_ctx, Some(&policy)).is_ok());
+
+    // 4. Direct EvidenceSignatureVerifier negative checks on PinnedSignaturePolicy:
+    //    domain-prefix enforcement, empty payloads, bad digest format, bad Base64 value,
+    //    digest/value mismatch, and missing detached artifact.
+    let mut tagged_payload = DOMAIN_EVIDENCE_OUTER_SIGNING_V1.to_vec();
+    tagged_payload.extend_from_slice(b"{\"direct\":\"payload\"}");
+    let valid_sig_bytes = KeyedTestBackend::sign("ml-dsa-65", current_pk, &tagged_payload);
+    let valid_digest = format!("sha256:{}", sha256(&valid_sig_bytes).to_hex());
+    let valid_b64 = encode_standard(&valid_sig_bytes);
+    assert!(
+        policy
+            .verify_signature(
+                SignatureContext::OuterRecord,
+                &tagged_payload,
+                &SignatureEnvelope {
+                    signer: "current-outer".to_owned(),
+                    algorithm: "ml-dsa-65".to_owned(),
+                    digest: valid_digest.clone(),
+                    value: Some(valid_b64.clone()),
+                },
+            )
+            .is_ok()
+    );
+    // OuterRecord rejects untagged payloads and bare domain prefix with empty body.
+    let untagged_sig = KeyedTestBackend::sign("ml-dsa-65", current_pk, b"direct-payload");
+    assert_eq!(
+        policy.verify_signature(
+            SignatureContext::OuterRecord,
+            b"direct-payload",
+            &SignatureEnvelope {
+                signer: "current-outer".to_owned(),
+                algorithm: "ml-dsa-65".to_owned(),
+                digest: format!("sha256:{}", sha256(&untagged_sig).to_hex()),
+                value: Some(encode_standard(&untagged_sig)),
+            },
+        ),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        })
+    );
+    let bare_prefix_sig =
+        KeyedTestBackend::sign("ml-dsa-65", current_pk, DOMAIN_EVIDENCE_OUTER_SIGNING_V1);
+    assert_eq!(
+        policy.verify_signature(
+            SignatureContext::OuterRecord,
+            DOMAIN_EVIDENCE_OUTER_SIGNING_V1,
+            &SignatureEnvelope {
+                signer: "current-outer".to_owned(),
+                algorithm: "ml-dsa-65".to_owned(),
+                digest: format!("sha256:{}", sha256(&bare_prefix_sig).to_hex()),
+                value: Some(encode_standard(&bare_prefix_sig)),
+            },
+        ),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        })
+    );
+    // Legacy contexts reject empty payloads and payloads carrying the 0.2 outer signing domain tag.
+    let legacy_tagged_sig = KeyedTestBackend::sign("legacy-alg-a", legacy_a_pk, &tagged_payload);
+    for legacy_ctx in [
+        SignatureContext::LegacyOuterRecord,
+        SignatureContext::EmbeddedLegacyOriginal,
+    ] {
+        assert_eq!(
+            policy.verify_signature(
+                legacy_ctx,
+                b"",
+                &SignatureEnvelope {
+                    signer: "legacy-a".to_owned(),
+                    algorithm: "legacy-alg-a".to_owned(),
+                    digest: format!("sha256:{}", sha256(&legacy_tagged_sig).to_hex()),
+                    value: Some(encode_standard(&legacy_tagged_sig)),
+                },
+            ),
+            Err(EvidenceError::SignatureVerificationFailed {
+                context: legacy_ctx,
+            })
+        );
+        assert_eq!(
+            policy.verify_signature(
+                legacy_ctx,
+                &tagged_payload,
+                &SignatureEnvelope {
+                    signer: "legacy-a".to_owned(),
+                    algorithm: "legacy-alg-a".to_owned(),
+                    digest: format!("sha256:{}", sha256(&legacy_tagged_sig).to_hex()),
+                    value: Some(encode_standard(&legacy_tagged_sig)),
+                },
+            ),
+            Err(EvidenceError::SignatureVerificationFailed {
+                context: legacy_ctx,
+            })
+        );
+    }
+    assert_eq!(
+        policy.verify_signature(
+            SignatureContext::OuterRecord,
+            b"",
+            &SignatureEnvelope {
+                signer: "current-outer".to_owned(),
+                algorithm: "ml-dsa-65".to_owned(),
+                digest: valid_digest.clone(),
+                value: Some(valid_b64.clone()),
+            },
+        ),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        })
+    );
+    assert_eq!(
+        policy.verify_signature(
+            SignatureContext::OuterRecord,
+            &tagged_payload,
+            &SignatureEnvelope {
+                signer: "current-outer".to_owned(),
+                algorithm: "ml-dsa-65".to_owned(),
+                digest: "not-a-digest".to_owned(),
+                value: Some(valid_b64.clone()),
+            },
+        ),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        })
+    );
+    assert_eq!(
+        policy.verify_signature(
+            SignatureContext::OuterRecord,
+            &tagged_payload,
+            &SignatureEnvelope {
+                signer: "current-outer".to_owned(),
+                algorithm: "ml-dsa-65".to_owned(),
+                digest: valid_digest,
+                value: Some("!!!not-base64!!!".to_owned()),
+            },
+        ),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        })
+    );
+    assert_eq!(
+        policy.verify_signature(
+            SignatureContext::OuterRecord,
+            &tagged_payload,
+            &SignatureEnvelope {
+                signer: "current-outer".to_owned(),
+                algorithm: "ml-dsa-65".to_owned(),
+                digest: TEST_DIG_1.to_owned(),
+                value: Some(valid_b64),
+            },
+        ),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        })
+    );
+    assert_eq!(
+        policy.verify_signature(
+            SignatureContext::OuterRecord,
+            &tagged_payload,
+            &SignatureEnvelope {
+                signer: "current-outer".to_owned(),
+                algorithm: "ml-dsa-65".to_owned(),
+                digest: TEST_DIG_1.to_owned(),
+                value: None,
+            },
+        ),
+        Err(EvidenceError::SignatureVerificationFailed {
+            context: SignatureContext::OuterRecord,
+        })
     );
 
     Ok(())

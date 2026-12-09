@@ -22,12 +22,13 @@ pub const LEGACY_RECORD_ID_DIGEST_PROFILE: &str = "munio:evidence:legacy01:recor
 
 /// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
 ///
-/// The derived `legacy-sha256:<hex>` logical identifier hashes `LEGACY_RECORD_ID_DOMAIN`
-/// concatenated with the canonical MCJ-1 JSON of the legacy 0.1 signed content (with the
-/// unsigned `"signature"` object removed), so admitted representations of the same signed
-/// legacy content share a stable logical ID while raw input bytes remain tracked separately
-/// via `raw_sha256` / `legacy_source.original_sha256`.
-pub const LEGACY_RECORD_ID_DOMAIN: &[u8] = b"munio:evidence:legacy01:record-id:sha256:v1\0";
+/// The derived `legacy-sha256:<hex>` logical identifier hashes
+/// [`DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256`] concatenated with the canonical MCJ-1 JSON of
+/// the legacy 0.1 signed content (with the unsigned `"signature"` object removed), so admitted
+/// representations of the same signed legacy content share a stable logical ID while raw input
+/// bytes remain tracked separately via `raw_sha256` / `legacy_source.original_sha256`.
+pub const DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256: &[u8] =
+    b"munio:evidence:legacy01:record-id:sha256:v1\0";
 
 /// Canonical profile identifier for outer cryptographic signing payloads of Evidence 0.2 records
 /// (domain tag without trailing NUL).
@@ -163,7 +164,8 @@ pub const DOMAIN_PLAN_CANONICAL_SHA512_TAG: DomainTag<'static> =
 pub const DOMAIN_CAS_OBJECT_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_OBJECT_SHA256);
 
 /// Validated [`DomainTag`] for canonical logical `record_id` derivation of legacy 0.1 records.
-pub const LEGACY_RECORD_ID_DOMAIN_TAG: DomainTag<'static> = DomainTag(LEGACY_RECORD_ID_DOMAIN);
+pub const DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256);
 
 /// Validated [`DomainTag`] for outer cryptographic signing payloads of Evidence 0.2 records.
 pub const DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG: DomainTag<'static> =
@@ -476,55 +478,76 @@ mod tests {
 
     #[test]
     fn domain_separation_prefixes_match_profile_labels_and_are_prefix_free() {
-        let entries: &[(&str, &[u8], DomainTag<'static>)] = &[
-            (
+        macro_rules! domain_entry {
+            ($profile:ident, $prefix:ident, $tag:ident) => {
+                (
+                    stringify!($prefix),
+                    stringify!($tag),
+                    $profile,
+                    $prefix,
+                    $tag,
+                )
+            };
+        }
+
+        let entries: &[(&str, &str, &str, &[u8], DomainTag<'static>)] = &[
+            domain_entry!(
                 PLAN_CANONICAL_DIGEST_PROFILE,
                 DOMAIN_PLAN_CANONICAL_SHA512,
-                DOMAIN_PLAN_CANONICAL_SHA512_TAG,
+                DOMAIN_PLAN_CANONICAL_SHA512_TAG
             ),
-            (
+            domain_entry!(
                 CAS_OBJECT_DIGEST_PROFILE,
                 DOMAIN_CAS_OBJECT_SHA256,
-                DOMAIN_CAS_OBJECT_SHA256_TAG,
+                DOMAIN_CAS_OBJECT_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 LEGACY_RECORD_ID_DIGEST_PROFILE,
-                LEGACY_RECORD_ID_DOMAIN,
-                LEGACY_RECORD_ID_DOMAIN_TAG,
+                DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256,
+                DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 EVIDENCE_OUTER_SIGNING_V1_PROFILE,
                 DOMAIN_EVIDENCE_OUTER_SIGNING_V1,
-                DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG,
+                DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG
             ),
-            (
+            domain_entry!(
                 ROTATION_WAL_ACTIVE_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_ACTIVE_SHA256,
-                DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG,
+                DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 ROTATION_WAL_SEALED_PREV_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256,
-                DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
+                DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE,
                 DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
-                DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
+                DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 JOURNAL_PREFIX_FINGERPRINT_DIGEST_PROFILE,
                 DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256,
-                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG
             ),
-            (
+            domain_entry!(
                 JOURNAL_CHUNK_FINGERPRINT_DIGEST_PROFILE,
                 DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256,
-                DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG,
+                DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG
             ),
         ];
 
-        for &(profile, prefix, tag) in entries {
+        for &(prefix_name, tag_name, profile, prefix, tag) in entries {
+            assert!(
+                prefix_name.starts_with("DOMAIN_"),
+                "domain constant `{prefix_name}` must start with `DOMAIN_`"
+            );
+            assert_eq!(
+                tag_name,
+                format!("{prefix_name}_TAG"),
+                "domain tag constant `{tag_name}` must match `{prefix_name}_TAG`"
+            );
             assert_eq!(DomainTag::new(prefix), Ok(tag));
             assert_eq!(tag.as_bytes(), prefix);
             assert_eq!(prefix, format!("{profile}\0").as_bytes());
@@ -560,8 +583,89 @@ mod tests {
             );
         }
 
-        for (i, &(_, a, _)) in entries.iter().enumerate() {
-            for (j, &(_, b, _)) in entries.iter().enumerate() {
+        // Verify every visibility-qualified item in this module's production code is exhaustively
+        // classified: public constants must follow the `DOMAIN_` / `*_PROFILE` naming conventions
+        // and be registered in `entries`, fixed-size byte-array references and unrecognized types
+        // fail closed, and unclassified `pub`/`pub(...)` `static`, `const`, or `use` items fail
+        // closed.
+        let src = include_str!("digest.rs");
+        let registered_prefixes: alloc::vec::Vec<&str> =
+            entries.iter().map(|&(p, _, _, _, _)| p).collect();
+        let registered_tags: alloc::vec::Vec<&str> =
+            entries.iter().map(|&(_, t, _, _, _)| t).collect();
+        let scanned = scan_domain_module_pub_consts(src, &registered_prefixes, &registered_tags);
+        assert_eq!(scanned, Ok((entries.len(), entries.len(), entries.len())));
+
+        // Regression checks: byte-array reference types, aliased byte types, `pub static`,
+        // `pub(crate) const`, `pub use`, and comments mentioning `#[cfg(test)]` cannot bypass the
+        // registry check.
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub const UNREGISTERED_ARRAY: &[u8; 4] = b\"abc\\0\";",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("must start with `DOMAIN_`")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub const DOMAIN_FIXED: &'static [u8; 4] = b\"abc\\0\";",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("must be registered")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub const DOMAIN_OWNED: [u8; 4] = *b\"abc\\0\";",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("must be registered")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub const DOMAIN_ALIASED: DomainBytesAlias = b\"abc\\0\";",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("unrecognized public constant type")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub static DOMAIN_STATIC: &[u8] = b\"abc\\0\";",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("unclassified `static` item")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub(crate) const DOMAIN_CRATE_LOCAL: &[u8] = b\"abc\\0\";",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("visibility-restricted `const` item")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub use other::DOMAIN_REEXPORTED;",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("unclassified `use` re-export")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "// #[cfg(test)]\npub const DOMAIN_AFTER_COMMENT: &[u8] = b\"abc\\0\";\n#[cfg(test)]\nmod tests {}\n",
+                &[],
+                &[],
+            ),
+            Err(ref msg) if msg.contains("DOMAIN_AFTER_COMMENT") && msg.contains("must be registered")
+        ));
+
+        for (i, &(_, _, _, a, _)) in entries.iter().enumerate() {
+            for (j, &(_, _, _, b, _)) in entries.iter().enumerate() {
                 if i != j {
                     assert_ne!(a, b, "duplicate domain-separation prefix at {i} and {j}");
                     assert!(
@@ -571,6 +675,222 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn is_byte_array_type(ty_compact: &str) -> bool {
+        let inner = ty_compact
+            .strip_prefix("&'static")
+            .or_else(|| ty_compact.strip_prefix('&'))
+            .unwrap_or(ty_compact);
+        if let Some(rest) = inner.strip_prefix("[u8;").and_then(|s| s.strip_suffix(']')) {
+            !rest.is_empty()
+        } else {
+            false
+        }
+    }
+
+    fn strip_trailing_line_comment(line: &str) -> &str {
+        let bytes = line.as_bytes();
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                return &line[..i];
+            }
+            i += 1;
+        }
+        line
+    }
+
+    fn extract_prod_source(src: &str) -> alloc::string::String {
+        let cleaned_lines: alloc::vec::Vec<&str> =
+            src.lines().map(strip_trailing_line_comment).collect();
+        let mut prod_lines = alloc::vec::Vec::new();
+        for (idx, &line) in cleaned_lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "#[cfg(test)]"
+                && cleaned_lines[idx + 1..]
+                    .iter()
+                    .map(|next| next.trim())
+                    .find(|next| !next.is_empty())
+                    .is_some_and(|next| {
+                        next.strip_prefix("mod tests").is_some_and(|rest| {
+                            rest.is_empty()
+                                || rest.starts_with(|c: char| {
+                                    c.is_whitespace() || c == '{' || c == ';'
+                                })
+                        })
+                    })
+            {
+                break;
+            }
+            prod_lines.push(trimmed);
+        }
+        prod_lines.join(" ")
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn next_keyword(s: &str) -> (&str, &str) {
+        let trimmed = s.trim_start();
+        let end = trimmed
+            .bytes()
+            .position(|b| !is_ident_byte(b))
+            .unwrap_or(trimmed.len());
+        (&trimmed[..end], &trimmed[end..])
+    }
+
+    fn scan_domain_module_pub_consts(
+        src: &str,
+        registered_prefixes: &[&str],
+        registered_tags: &[&str],
+    ) -> Result<(usize, usize, usize), alloc::string::String> {
+        let code_only = extract_prod_source(src);
+        let bytes = code_only.as_bytes();
+        let mut offset = 0usize;
+        let mut discovered_profiles = 0usize;
+        let mut discovered_prefixes = 0usize;
+        let mut discovered_tags = 0usize;
+        while let Some(rel_pos) = code_only[offset..].find("pub") {
+            let pos = offset + rel_pos;
+            offset = pos + 3;
+            let prev_is_ident = pos > 0 && is_ident_byte(bytes[pos - 1]);
+            let next_byte = bytes.get(pos + 3).copied();
+            let valid_follow = next_byte.is_some_and(|b| b.is_ascii_whitespace() || b == b'(');
+            if prev_is_ident || !valid_follow {
+                continue;
+            }
+
+            let mut rest = code_only[pos + 3..].trim_start();
+            let mut restricted = false;
+            if let Some(after_lparen) = rest.strip_prefix('(') {
+                let Some((_, after_rparen)) = after_lparen.split_once(')') else {
+                    return Err(alloc::format!(
+                        "malformed restricted visibility near `{}`",
+                        &rest[..rest.len().min(48)]
+                    ));
+                };
+                restricted = true;
+                rest = after_rparen.trim_start();
+            }
+
+            let (kw, after_kw) = next_keyword(rest);
+            match kw {
+                "const" => {
+                    let (maybe_fn, _) = next_keyword(after_kw);
+                    if maybe_fn == "fn" {
+                        continue;
+                    }
+                    if restricted {
+                        return Err(alloc::format!(
+                            "visibility-restricted `const` item near `{}` is not permitted in digest module",
+                            &after_kw.trim_start()[..after_kw.trim_start().len().min(48)]
+                        ));
+                    }
+                    let after_const = after_kw.trim_start();
+                    let Some((raw_name, after_colon)) = after_const.split_once(':') else {
+                        return Err(alloc::format!(
+                            "malformed `pub const` declaration without type annotation near `{}`",
+                            &after_const[..after_const.len().min(48)]
+                        ));
+                    };
+                    let name = raw_name.trim();
+                    if name.is_empty() || !name.bytes().all(is_ident_byte) {
+                        return Err(alloc::format!(
+                            "invalid `pub const` identifier `{name}` in digest module"
+                        ));
+                    }
+                    let ty_compact: alloc::string::String = after_colon
+                        .split_once('=')
+                        .map_or(after_colon, |(ty, _)| ty)
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    if ty_compact == "&str" || ty_compact == "&'staticstr" {
+                        if !name.ends_with("_PROFILE") {
+                            return Err(alloc::format!(
+                                "public string constant `{name}` must end with `_PROFILE`"
+                            ));
+                        }
+                        discovered_profiles += 1;
+                    } else if ty_compact == "&[u8]"
+                        || ty_compact == "&'static[u8]"
+                        || is_byte_array_type(&ty_compact)
+                    {
+                        if !name.starts_with("DOMAIN_") {
+                            return Err(alloc::format!(
+                                "public byte domain constant `{name}` must start with `DOMAIN_`"
+                            ));
+                        }
+                        if !registered_prefixes.contains(&name) {
+                            return Err(alloc::format!(
+                                "public domain constant `{name}` must be registered in the registry test"
+                            ));
+                        }
+                        discovered_prefixes += 1;
+                    } else if ty_compact.starts_with("DomainTag<") {
+                        if !(name.starts_with("DOMAIN_") && name.ends_with("_TAG")) {
+                            return Err(alloc::format!(
+                                "public DomainTag constant `{name}` must use `DOMAIN_*_TAG` naming"
+                            ));
+                        }
+                        if !registered_tags.contains(&name) {
+                            return Err(alloc::format!(
+                                "public DomainTag constant `{name}` must be registered in the registry test"
+                            ));
+                        }
+                        discovered_tags += 1;
+                    } else {
+                        return Err(alloc::format!(
+                            "unrecognized public constant type `{ty_compact}` on `{name}` in digest module"
+                        ));
+                    }
+                }
+                "static" => {
+                    return Err(alloc::format!(
+                        "unclassified `static` item near `{}` is not permitted in digest module",
+                        &after_kw.trim_start()[..after_kw.trim_start().len().min(48)]
+                    ));
+                }
+                "use" => {
+                    return Err(alloc::format!(
+                        "unclassified `use` re-export near `{}` is not permitted in digest module",
+                        &after_kw.trim_start()[..after_kw.trim_start().len().min(48)]
+                    ));
+                }
+                "fn" | "struct" | "enum" => {}
+                _ => {
+                    return Err(alloc::format!(
+                        "unclassified visibility-qualified item `{kw}` near `{}` in digest module",
+                        &rest[..rest.len().min(48)]
+                    ));
+                }
+            }
+        }
+        Ok((discovered_profiles, discovered_prefixes, discovered_tags))
     }
 
     #[test]

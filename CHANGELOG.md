@@ -29,6 +29,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   and separate raw-byte digests (`raw_sha256`), pinned OCSF `1.10.0` event projections validated
   against the vendored Apache-2.0 OCSF `1.10.0` schema subset and provenance manifest, and the
   fail-closed `munio self evidence verify [--schema-only] [--ocsf]` CLI command (`ADR-0009`).
+- Executable reference signature policy in `munio-evidence::verifier`: `PinnedSignaturePolicy`,
+  `#[non_exhaustive] SignatureKeyNamespace`, `PinnedSignerKey`, `SignaturePolicyError`,
+  `SignatureVerificationBackend` (with required `canonical_key_identity` and `verify` contract),
+  and `SignatureContext::key_namespace`, enforcing zero-allocation per-context lookups,
+  cross-namespace (`0.2` vs `0.1`) key isolation, and historical `0.1` signer-key uniqueness across
+  both legacy contexts.
 - Support-profile register and total capability resolver (`munio-support-profiles`) covering all
   257 catalog capabilities, 13 named support profiles, fail-closed MDM prerequisite evaluation, and
   the `munio self capability resolve` CLI command (`ADR-0008`).
@@ -187,6 +193,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   updates on `ChunkedPrefixDigest` errors while preserving bounded streaming prefix verification,
   the `4096`-byte unchanged-read rolling check, persisted `rotation.wal` commitments, and non-Unix
   invalidation.
+- **Breaking (`munio-contracts::digest`):** Renamed `LEGACY_RECORD_ID_DOMAIN` and
+  `LEGACY_RECORD_ID_DOMAIN_TAG` to `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256` and
+  `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG` with unchanged domain bytes, and enforced
+  exhaustive `DOMAIN_` / `*_PROFILE` naming and registration across the digest registry test
+  (including fixed-size byte-array references and fail-closed rejection of unrecognized constant
+  types).
+- **Breaking (`munio-evidence::verifier`):** Hardened `reject_execution_authority_from_evidence` to
+  execute full `validate_evidence_schema_bytes` validation before accepting native `0.2` records as
+  negative exclusion results.
 - Hardened `xtask` process-group supervision (`quality.rs`) to normalize supervisor status
   paths to absolute paths under `std::env::temp_dir()`, open completion metadata with Unix
   nonblocking and no-follow flags (`O_NONBLOCK | O_NOFOLLOW`), verify regular-file handles, cap
