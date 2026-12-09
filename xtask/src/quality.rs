@@ -3,6 +3,7 @@
 //! All supervisor protocol, flag-selection, process-state parsing, and completion-outcome
 //! decisions live in `crate::supervisor`.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
@@ -533,31 +534,51 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     create_exclusive_temp_dir_with_override(prefix, None)
 }
 
-/// Run `cargo llvm-cov` and verify per-file coverage floors declared in `ci/gates.toml`.
+const MAX_COVERAGE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Run `cargo llvm-cov` and verify per-file production-only coverage floors declared in
+/// `ci/gates.toml`.
 pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
+    let mut source_files = BTreeMap::new();
     for rule in crate::evidence::parse_coverage_rules(&gates_toml)? {
-        if !repo_root.join(&rule.path).is_file() {
-            return Err(format!(
+        let full_path = repo_root.join(&rule.path);
+        let meta = fs::symlink_metadata(&full_path).map_err(|_| {
+            format!(
                 "blocked: coverage target `{}` declared in ci/gates.toml does not exist",
+                rule.path
+            )
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "blocked: coverage target `{}` declared in ci/gates.toml is not a regular file",
                 rule.path
             ));
         }
+        let file = fs::File::open(&full_path)
+            .map_err(|e| format!("failed to open coverage target `{}`: {e}", rule.path))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_COVERAGE_SOURCE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("failed to read coverage target `{}`: {e}", rule.path))?;
+        if (bytes.len() as u64) > MAX_COVERAGE_SOURCE_BYTES {
+            return Err(format!(
+                "blocked: coverage target `{}` exceeds {MAX_COVERAGE_SOURCE_BYTES} byte limit",
+                rule.path
+            ));
+        }
+        let source = String::from_utf8(bytes)
+            .map_err(|e| format!("coverage target `{}` is not valid UTF-8: {e}", rule.path))?;
+        source_files.insert(rule.path, source);
     }
     let cargo = cargo_bin();
     let cov_json = run_step_capture_stdout(
         repo_root,
         &cargo,
-        &[
-            "llvm-cov",
-            "--workspace",
-            "--locked",
-            "--json",
-            "--summary-only",
-        ],
+        &["llvm-cov", "--workspace", "--locked", "--json"],
     )?;
-    verify_llvm_cov_json(&gates_toml, &cov_json)
+    verify_llvm_cov_json(&gates_toml, &cov_json, &source_files)
 }
 
 fn run_step_capture_stdout_bytes(

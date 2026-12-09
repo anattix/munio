@@ -162,6 +162,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `emergency_sec_deadline_hours = 72`, and distinct opaque commit-bound `reviews` attestations,
   `ADR-0002-A1`), and added automated hygiene, commit-identity, and DCO checks for tracked files,
   commits, and pull request metadata.
+- Hardened `cargo xtask verify-coverage` (`xtask/src/quality.rs`, `xtask/src/evidence.rs`)
+  to evaluate every per-file coverage floor in `ci/gates.toml` strictly over production (non-test)
+  lines by reconstructing deduplicated physical-line coverage from `cargo llvm-cov --json`
+  segments, enforcing structural consistency against `summary.lines`, excluding `#[test]` and
+  test-only `#[cfg(...)]` / `#![cfg(...)]` regions while retaining production-compiled
+  `#[cfg(any(..., test))]`, `#[cfg(not(test))]`, and mixed production/test lines, and failing
+  closed on malformed or ambiguous Rust attributes and syntax.
 - Expanded `xtask verify-mutants --plan` scoped pull-request selection (`xtask/src/mutants.rs`,
   `xtask/src/quality.rs`, `ADR-0006`) from changed files to package-complete target selection using
   root `Cargo.toml` `[workspace].members`, including all declared `ci/gates.toml` mutation targets

@@ -628,21 +628,32 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-support-profiles/src/register.rs",
         "crates/munio-support-profiles/src/resolver.rs",
     ];
+    let make_segments = |count: u64, covered: u64| -> String {
+        let mut segs = Vec::with_capacity((count as usize) * 2);
+        for line in 1..=count {
+            let hits = u64::from(line <= covered);
+            segs.push(format!("[{line},1,{hits},true,true,false]"));
+            segs.push(format!("[{line},10,0,false,false,false]"));
+        }
+        format!("[{}]", segs.join(","))
+    };
     let make_cov_json = |trust_covered: u64, cli_covered: u64| -> String {
         let mut items = Vec::new();
         for path in all_core {
             let (count, covered) = if path.ends_with("trust.rs") {
                 (100u64, trust_covered)
             } else {
-                (200u64, 200u64)
+                (20u64, 20u64)
             };
+            let segments = make_segments(count, covered);
             items.push(format!(
-                r#"{{"filename":"{}/{path}","summary":{{"lines":{{"count":{count},"covered":{covered},"percent":0.0}}}}}}"#,
+                r#"{{"filename":"{}/{path}","segments":{segments},"summary":{{"lines":{{"count":{count},"covered":{covered},"percent":0.0}}}}}}"#,
                 root.display()
             ));
         }
+        let cli_segments = make_segments(100, cli_covered);
         items.push(format!(
-            r#"{{"filename":"{}/crates/munio-cli/src/lib.rs","summary":{{"lines":{{"count":100,"covered":{cli_covered},"percent":0.0}}}}}}"#,
+            r#"{{"filename":"{}/crates/munio-cli/src/lib.rs","segments":{cli_segments},"summary":{{"lines":{{"count":100,"covered":{cli_covered},"percent":0.0}}}}}}"#,
             root.display()
         ));
         format!(r#"{{"data":[{{"files":[{}]}}]}}"#, items.join(","))
@@ -707,7 +718,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             "test --workspace --doc --locked",
             "deny --locked --offline --all-features check",
             "vet --locked",
-            "llvm-cov --workspace --locked --json --summary-only",
+            "llvm-cov --workspace --locked --json",
             "mutants --no-times --timeout 60 -o ",
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
@@ -814,8 +825,11 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
                     .map_err(|e| format!("create fixture dir for {target}: {e}"))?;
             }
             if !dst.exists() {
-                fs::write(&dst, "// fixture\n")
-                    .map_err(|e| format!("write {target} for fixture: {e}"))?;
+                let mut stub = String::new();
+                for line_no in 1..=120u64 {
+                    stub.push_str(&format!("pub fn stub_{line_no}() -> u64 {{ {line_no} }}\n"));
+                }
+                fs::write(&dst, stub).map_err(|e| format!("write {target} for fixture: {e}"))?;
             }
         }
         let fixture_root_str = fixture_root

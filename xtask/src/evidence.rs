@@ -1376,8 +1376,124 @@ fn require_u64_field(
     }
 }
 
-/// Extract per-file `(count, covered)` line totals from `cargo llvm-cov --json --summary-only`.
-fn parse_llvm_cov_file_lines(json_report: &str) -> Result<BTreeMap<String, (u64, u64)>, String> {
+fn require_u64_elem(val: &JsonValue, context: &str, filename: &str) -> Result<u64, String> {
+    match val {
+        JsonValue::Number(JsonNumber::Uint(n)) => Ok(*n),
+        _ => Err(format!(
+            "malformed llvm-cov json: expected unsigned integer for {context} in `{filename}`"
+        )),
+    }
+}
+
+fn require_bool_elem(val: &JsonValue, context: &str, filename: &str) -> Result<bool, String> {
+    match val {
+        JsonValue::Bool(b) => Ok(*b),
+        _ => Err(format!(
+            "malformed llvm-cov json: expected boolean for {context} in `{filename}`"
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoverageSegment {
+    line: u64,
+    col: u64,
+    count: u64,
+    has_count: bool,
+    is_region_entry: bool,
+    is_gap_region: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileCoverageReport {
+    summary_count: u64,
+    summary_covered: u64,
+    mapped_lines: BTreeMap<u64, bool>,
+}
+
+const MAX_RECONSTRUCTED_COVERAGE_LINES: u64 = 1_000_000;
+
+/// Reconstruct per-line mapped/covered status from sorted LLVM coverage segments using the exact
+/// `LineCoverageStats` semantics from LLVM `CoverageMapping.cpp`, bounded by `summary_count` and
+/// [`MAX_RECONSTRUCTED_COVERAGE_LINES`] so adversarial line gaps cannot allocate unbounded memory.
+fn reconstruct_mapped_lines(
+    segments: &[CoverageSegment],
+    summary_count: u64,
+    filename: &str,
+) -> Result<BTreeMap<u64, bool>, String> {
+    if summary_count > MAX_RECONSTRUCTED_COVERAGE_LINES {
+        return Err(format!(
+            "malformed llvm-cov json: summary.lines.count ({summary_count}) exceeds limit ({MAX_RECONSTRUCTED_COVERAGE_LINES}) for `{filename}`"
+        ));
+    }
+    let mut mapped = BTreeMap::new();
+    let mut wrapped: Option<CoverageSegment> = None;
+
+    for line_segments in segments.chunk_by(|a, b| a.line == b.line) {
+        let line = line_segments[0].line;
+        if let Some(prev) = wrapped
+            && prev.has_count
+            && !prev.is_gap_region
+        {
+            let gap = line.saturating_sub(prev.line).saturating_sub(1);
+            if summary_count
+                .checked_sub(mapped.len() as u64)
+                .and_then(|rem| rem.checked_sub(gap))
+                .is_none()
+            {
+                return Err(format!(
+                    "malformed llvm-cov json: reconstructed segment line span exceeds summary.lines.count ({summary_count}) for `{filename}`"
+                ));
+            }
+            let covered = prev.count > 0;
+            for intermediate in (prev.line.saturating_add(1))..line {
+                mapped.insert(intermediate, covered);
+            }
+        }
+
+        let start_of_skipped_region =
+            !line_segments[0].has_count && line_segments[0].is_region_entry;
+        let wrapped_count = wrapped
+            .filter(|w| w.has_count && !w.is_gap_region)
+            .map(|w| w.count);
+        let wrapped_active = wrapped_count.is_some();
+        let mut has_region_start = false;
+        let mut exec_count = wrapped_count.unwrap_or(0);
+        for seg in line_segments {
+            if !seg.is_gap_region && seg.has_count && seg.is_region_entry {
+                has_region_start = true;
+                exec_count = exec_count.max(seg.count);
+            }
+        }
+
+        if !start_of_skipped_region && (wrapped_active || has_region_start) {
+            if (mapped.len() as u64) >= summary_count {
+                return Err(format!(
+                    "malformed llvm-cov json: reconstructed segment line count exceeds summary.lines.count ({summary_count}) for `{filename}`"
+                ));
+            }
+            mapped.insert(line, exec_count > 0);
+        }
+
+        wrapped = line_segments.last().copied();
+    }
+
+    Ok(mapped)
+}
+
+/// Extract per-file summary totals and reconstructed deduplicated physical lines from full
+/// `cargo llvm-cov --workspace --locked --json` output, enforcing structural consistency against
+/// `summary.lines`.
+///
+/// LLVM computes `summary.lines` by summing per-instantiation-group `FunctionCoverageSummary`
+/// entries (which counts closure lines once per enclosing/closure function and reports
+/// per-instantiation misses), whereas `segments` encode LLVM's canonical deduplicated
+/// physical-line coverage (`CoverageMapping::getCoverageForFile` / `LineCoverageStats` / `lcov`).
+/// Consequently `reconstructed_count <= summary.lines.count` always holds, and emptiness /
+/// zero-hit polarity must match between `segments` and `summary.lines`.
+fn parse_llvm_cov_file_reports(
+    json_report: &str,
+) -> Result<BTreeMap<String, FileCoverageReport>, String> {
     let root = parse_json_strict(json_report)?;
     let root_map = require_object(&root, "root")?;
     let Some(JsonValue::Array(data_entries)) = root_map.get("data") else {
@@ -1412,14 +1528,92 @@ fn parse_llvm_cov_file_lines(json_report: &str) -> Result<BTreeMap<String, (u64,
             })?;
             let lines_map = require_object(lines_val, "lines")?;
 
-            let count = require_u64_field(lines_map, "count", &filename)?;
-            let covered = require_u64_field(lines_map, "covered", &filename)?;
-            if covered > count {
+            let summary_count = require_u64_field(lines_map, "count", &filename)?;
+            let summary_covered = require_u64_field(lines_map, "covered", &filename)?;
+            if summary_covered > summary_count {
                 return Err(format!(
-                    "malformed llvm-cov json: covered ({covered}) exceeds count ({count}) for `{filename}`"
+                    "malformed llvm-cov json: covered ({summary_covered}) exceeds count ({summary_count}) for `{filename}`"
                 ));
             }
-            if results.insert(filename.clone(), (count, covered)).is_some() {
+
+            let Some(JsonValue::Array(raw_segments)) = file_map.get("segments") else {
+                return Err(format!(
+                    "malformed llvm-cov json: missing `segments` array for `{filename}` (full `--json` report required)"
+                ));
+            };
+            let mut segments = Vec::with_capacity(raw_segments.len());
+            let mut prev_pos: Option<(u64, u64)> = None;
+            for raw_seg in raw_segments {
+                let JsonValue::Array(elems) = raw_seg else {
+                    return Err(format!(
+                        "malformed llvm-cov json: expected segment array for `{filename}`"
+                    ));
+                };
+                if elems.len() != 5 && elems.len() != 6 {
+                    return Err(format!(
+                        "malformed llvm-cov json: invalid segment tuple length {} for `{filename}`",
+                        elems.len()
+                    ));
+                }
+                let line = require_u64_elem(&elems[0], "segment.line", &filename)?;
+                let col = require_u64_elem(&elems[1], "segment.col", &filename)?;
+                if line == 0 || col == 0 {
+                    return Err(format!(
+                        "malformed llvm-cov json: non-positive segment position ({line}, {col}) for `{filename}`"
+                    ));
+                }
+                if let Some((prev_line, prev_col)) = prev_pos
+                    && (line, col) < (prev_line, prev_col)
+                {
+                    return Err(format!(
+                        "malformed llvm-cov json: unsorted segment ({line}, {col}) after ({prev_line}, {prev_col}) for `{filename}`"
+                    ));
+                }
+                prev_pos = Some((line, col));
+                let count = require_u64_elem(&elems[2], "segment.count", &filename)?;
+                let has_count = require_bool_elem(&elems[3], "segment.has_count", &filename)?;
+                let is_region_entry =
+                    require_bool_elem(&elems[4], "segment.is_region_entry", &filename)?;
+                let is_gap_region = if elems.len() == 6 {
+                    require_bool_elem(&elems[5], "segment.is_gap_region", &filename)?
+                } else {
+                    false
+                };
+                segments.push(CoverageSegment {
+                    line,
+                    col,
+                    count,
+                    has_count,
+                    is_region_entry,
+                    is_gap_region,
+                });
+            }
+
+            let mapped_lines = reconstruct_mapped_lines(&segments, summary_count, &filename)?;
+            let reconstructed_count = mapped_lines.len() as u64;
+            let reconstructed_covered = mapped_lines.values().filter(|&&cov| cov).count() as u64;
+            if (summary_count > 0) != (reconstructed_count > 0) {
+                return Err(format!(
+                    "malformed llvm-cov json: reconstructed segment line count ({reconstructed_count}) disagrees with summary.lines.count ({summary_count}) for `{filename}`"
+                ));
+            }
+            if (summary_covered > 0) != (reconstructed_covered > 0) {
+                return Err(format!(
+                    "malformed llvm-cov json: reconstructed covered line count ({reconstructed_covered}) disagrees with summary.lines.covered ({summary_covered}) for `{filename}`"
+                ));
+            }
+
+            if results
+                .insert(
+                    filename.clone(),
+                    FileCoverageReport {
+                        summary_count,
+                        summary_covered,
+                        mapped_lines,
+                    },
+                )
+                .is_some()
+            {
                 return Err(format!(
                     "malformed llvm-cov json: duplicate file entry `{filename}`"
                 ));
@@ -1433,11 +1627,1125 @@ fn parse_llvm_cov_file_lines(json_report: &str) -> Result<BTreeMap<String, (u64,
     Ok(results)
 }
 
-/// Verify per-file line coverage floors declared in `ci/gates.toml` against a
-/// `cargo llvm-cov --workspace --locked --json --summary-only` report.
-pub(crate) fn verify_llvm_cov_json(gates_toml: &str, json_report: &str) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl TriBool {
+    const fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    const fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    const fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustTokKind {
+    Hash,
+    Bang,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LAngle,
+    RAngle,
+    Minus,
+    Semi,
+    Comma,
+    Eq,
+    Colon,
+    Ident(String),
+    RawIdent(String),
+    StringLit,
+    Other,
+}
+
+impl RustTokKind {
+    fn ident_name(&self) -> Option<&str> {
+        match self {
+            Self::Ident(name) | Self::RawIdent(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RustToken {
+    kind: RustTokKind,
+    start_line: usize,
+    end_line: usize,
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || ch.is_alphabetic()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+fn take_rust_ident_prefix(rest: &str) -> Option<(&str, &str)> {
+    let mut indices = rest.char_indices();
+    let (_, first) = indices.next()?;
+    if !is_ident_start(first) {
+        return None;
+    }
+    let end = indices
+        .find(|&(_, ch)| !is_ident_continue(ch))
+        .map_or(rest.len(), |(idx, _)| idx);
+    Some(rest.split_at(end))
+}
+
+fn consume_rust_literal_suffix(rest: &str) -> &str {
+    take_rust_ident_prefix(rest).map_or(rest, |(_, tail)| tail)
+}
+
+fn strip_rust_digits_and_underscores(rest: &str) -> &str {
+    let len = rest
+        .bytes()
+        .take_while(|&b| b.is_ascii_digit() || b == b'_')
+        .count();
+    &rest[len..]
+}
+
+fn strip_rust_numeric_literal(rest: &str) -> Option<&str> {
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut tail = strip_rust_digits_and_underscores(chars.as_str());
+    if let Some(after_dot) = tail.strip_prefix('.')
+        && !after_dot.starts_with('.')
+        && !after_dot.chars().next().is_some_and(is_ident_start)
+    {
+        tail = strip_rust_digits_and_underscores(after_dot);
+    }
+    if let Some(after_exp) = tail.strip_prefix(['e', 'E'])
+        && let Some(after_sign) = after_exp.strip_prefix(['+', '-'])
+    {
+        tail = strip_rust_digits_and_underscores(after_sign);
+    }
+    Some(consume_rust_literal_suffix(tail))
+}
+
+fn scan_quoted_literal<'a>(rest: &'a str, quote: char, line: &mut usize) -> (&'a str, bool) {
+    let mut escaped = false;
+    let mut chars = rest.chars();
+    for ch in chars.by_ref() {
+        if ch == '\n' {
+            *line += 1;
+        }
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return (chars.as_str(), true);
+        }
+    }
+    (chars.as_str(), false)
+}
+
+fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, String> {
+    let mut tokens = Vec::new();
+    let mut rest = source;
+    let mut line = 1usize;
+
+    while !rest.is_empty() {
+        if let Some(after_nl) = rest.strip_prefix('\n') {
+            line += 1;
+            rest = after_nl;
+            continue;
+        }
+        if rest.as_bytes()[0].is_ascii_whitespace() {
+            rest = &rest[1..];
+            continue;
+        }
+
+        // Line comment (`//...`).
+        if let Some(after_slashes) = rest.strip_prefix("//") {
+            let comment_len = after_slashes.find('\n').unwrap_or(after_slashes.len());
+            rest = &after_slashes[comment_len..];
+            continue;
+        }
+
+        // Nested block comment (`/* ... */`).
+        if let Some(after_open) = rest.strip_prefix("/*") {
+            rest = after_open;
+            let mut depth = 1usize;
+            while !rest.is_empty() && depth > 0 {
+                if let Some(tail) = rest.strip_prefix('\n') {
+                    line += 1;
+                    rest = tail;
+                } else if let Some(tail) = rest.strip_prefix("/*") {
+                    depth += 1;
+                    rest = tail;
+                } else if let Some(tail) = rest.strip_prefix("*/") {
+                    depth -= 1;
+                    rest = tail;
+                } else if let Some(ch) = rest.chars().next() {
+                    rest = &rest[ch.len_utf8()..];
+                }
+            }
+            if depth != 0 {
+                return Err(format!(
+                    "malformed rust source `{path}`: unterminated block comment"
+                ));
+            }
+            continue;
+        }
+
+        // Raw string literal: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`.
+        if let Some(after_raw_prefix) = rest
+            .strip_prefix("br")
+            .or_else(|| rest.strip_prefix("cr"))
+            .or_else(|| rest.strip_prefix('r'))
+        {
+            let hashes = after_raw_prefix.bytes().take_while(|&b| b == b'#').count();
+            if let Some(after_open) = after_raw_prefix[hashes..].strip_prefix('"') {
+                let start_line = line;
+                let mut inner = after_open;
+                let mut closed = false;
+                while !inner.is_empty() {
+                    if let Some(tail) = inner.strip_prefix('\n') {
+                        line += 1;
+                        inner = tail;
+                    } else if let Some(after_quote) = inner.strip_prefix('"') {
+                        let matched = after_quote
+                            .bytes()
+                            .take(hashes)
+                            .take_while(|&b| b == b'#')
+                            .count();
+                        if matched == hashes {
+                            inner = &after_quote[hashes..];
+                            closed = true;
+                            break;
+                        }
+                        inner = after_quote;
+                    } else if let Some(ch) = inner.chars().next() {
+                        inner = &inner[ch.len_utf8()..];
+                    }
+                }
+                if !closed {
+                    return Err(format!(
+                        "malformed rust source `{path}`: unterminated raw string literal"
+                    ));
+                }
+                rest = consume_rust_literal_suffix(inner);
+                tokens.push(RustToken {
+                    kind: RustTokKind::StringLit,
+                    start_line,
+                    end_line: line,
+                });
+                continue;
+            }
+        }
+
+        // Regular, byte, or C-string literal (`"..."`, `b"..."`, `c"..."`).
+        if let Some(after_open) = rest
+            .strip_prefix("b\"")
+            .or_else(|| rest.strip_prefix("c\""))
+            .or_else(|| rest.strip_prefix('"'))
+        {
+            let start_line = line;
+            let (next_rest, closed) = scan_quoted_literal(after_open, '"', &mut line);
+            if !closed {
+                return Err(format!(
+                    "malformed rust source `{path}`: unterminated string literal"
+                ));
+            }
+            rest = consume_rust_literal_suffix(next_rest);
+            tokens.push(RustToken {
+                kind: RustTokKind::StringLit,
+                start_line,
+                end_line: line,
+            });
+            continue;
+        }
+
+        // Byte character literal (`b'...'`).
+        if let Some(after_open) = rest.strip_prefix("b'") {
+            let start_line = line;
+            let (next_rest, closed) = scan_quoted_literal(after_open, '\'', &mut line);
+            if !closed {
+                return Err(format!(
+                    "malformed rust source `{path}`: unterminated byte character literal"
+                ));
+            }
+            rest = consume_rust_literal_suffix(next_rest);
+            tokens.push(RustToken {
+                kind: RustTokKind::Other,
+                start_line,
+                end_line: line,
+            });
+            continue;
+        }
+
+        // Character literal (`'a'`, `'\''`, `'\u{...}'`) vs lifetime (`'a`, `'static`).
+        if let Some(after_tick) = rest.strip_prefix('\'') {
+            let start_line = line;
+            if after_tick.starts_with('\\') {
+                let (next_rest, closed) = scan_quoted_literal(after_tick, '\'', &mut line);
+                if !closed {
+                    return Err(format!(
+                        "malformed rust source `{path}`: unterminated character literal"
+                    ));
+                }
+                rest = consume_rust_literal_suffix(next_rest);
+            } else {
+                let mut chars = after_tick.chars();
+                if let Some(ch) = chars.next()
+                    && ch != '\''
+                    && ch != '\n'
+                    && chars.next() == Some('\'')
+                {
+                    rest = consume_rust_literal_suffix(chars.as_str());
+                } else if let Some((_, after_lifetime)) = take_rust_ident_prefix(after_tick) {
+                    rest = after_lifetime;
+                } else {
+                    rest = after_tick;
+                }
+            }
+            tokens.push(RustToken {
+                kind: RustTokKind::Other,
+                start_line,
+                end_line: line,
+            });
+            continue;
+        }
+
+        // Numeric literal with optional Rust identifier suffix (e.g. `0u8`, `1.5e-2f64`,
+        // `0r#"..."#` where `r` is the numeric suffix rather than a raw-string prefix).
+        if let Some(after_num) = strip_rust_numeric_literal(rest) {
+            let start_line = line;
+            rest = after_num;
+            tokens.push(RustToken {
+                kind: RustTokKind::Other,
+                start_line,
+                end_line: line,
+            });
+            continue;
+        }
+
+        // Raw identifier (`r#ident`).
+        if let Some(after_raw) = rest.strip_prefix("r#")
+            && let Some((ident, after_ident)) = take_rust_ident_prefix(after_raw)
+        {
+            let start_line = line;
+            rest = after_ident;
+            tokens.push(RustToken {
+                kind: RustTokKind::RawIdent(ident.to_owned()),
+                start_line,
+                end_line: line,
+            });
+            continue;
+        }
+
+        // Regular identifier.
+        if let Some((ident, after_ident)) = take_rust_ident_prefix(rest) {
+            let start_line = line;
+            rest = after_ident;
+            tokens.push(RustToken {
+                kind: RustTokKind::Ident(ident.to_owned()),
+                start_line,
+                end_line: line,
+            });
+            continue;
+        }
+
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else {
+            break;
+        };
+        rest = chars.as_str();
+        let kind = match ch {
+            '#' => RustTokKind::Hash,
+            '!' => RustTokKind::Bang,
+            '{' => RustTokKind::LBrace,
+            '}' => RustTokKind::RBrace,
+            '(' => RustTokKind::LParen,
+            ')' => RustTokKind::RParen,
+            '[' => RustTokKind::LBracket,
+            ']' => RustTokKind::RBracket,
+            '<' => RustTokKind::LAngle,
+            '>' => RustTokKind::RAngle,
+            '-' => RustTokKind::Minus,
+            ';' => RustTokKind::Semi,
+            ',' => RustTokKind::Comma,
+            '=' => RustTokKind::Eq,
+            ':' => RustTokKind::Colon,
+            _ => RustTokKind::Other,
+        };
+        tokens.push(RustToken {
+            kind,
+            start_line: line,
+            end_line: line,
+        });
+    }
+
+    Ok(tokens)
+}
+
+fn find_matching_delim(tokens: &[RustToken], open_idx: usize, path: &str) -> Result<usize, String> {
+    let open = &tokens[open_idx].kind;
+    let close = match open {
+        RustTokKind::LBrace => RustTokKind::RBrace,
+        RustTokKind::LParen => RustTokKind::RParen,
+        RustTokKind::LBracket => RustTokKind::RBracket,
+        _ => {
+            return Err(format!(
+                "malformed rust source `{path}`: expected opening delimiter at line {}",
+                tokens[open_idx].start_line
+            ));
+        }
+    };
+    let mut stack = vec![close];
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx + 1) {
+        match tok.kind {
+            RustTokKind::LBrace => stack.push(RustTokKind::RBrace),
+            RustTokKind::LParen => stack.push(RustTokKind::RParen),
+            RustTokKind::LBracket => stack.push(RustTokKind::RBracket),
+            RustTokKind::RBrace | RustTokKind::RParen | RustTokKind::RBracket => {
+                let expected = stack.pop();
+                if expected.as_ref() != Some(&tok.kind) {
+                    return Err(format!(
+                        "malformed rust source `{path}`: mismatched delimiter at line {}",
+                        tok.start_line
+                    ));
+                }
+                if stack.is_empty() {
+                    return Ok(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(format!(
+        "malformed rust source `{path}`: unclosed delimiter opened at line {}",
+        tokens[open_idx].start_line
+    ))
+}
+
+fn split_top_level_commas(tokens: &[RustToken]) -> Vec<&[RustToken]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            RustTokKind::LParen | RustTokKind::LBracket | RustTokKind::LBrace => depth += 1,
+            RustTokKind::RParen | RustTokKind::RBracket | RustTokKind::RBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            RustTokKind::Comma if depth == 0 => {
+                parts.push(&tokens[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        parts.push(&tokens[start..]);
+    }
+    parts
+}
+
+fn parse_leading_rust_path(tokens: &[RustToken]) -> (Option<&str>, usize) {
+    let mut rest = match tokens {
+        [
+            RustToken {
+                kind: RustTokKind::Colon,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::Colon,
+                ..
+            },
+            tail @ ..,
+        ] => tail,
+        _ => tokens,
+    };
+    let mut last_seg = None;
+    while let Some((first, after_seg)) = rest.split_first() {
+        let Some(seg) = first.kind.ident_name() else {
+            break;
+        };
+        last_seg = Some(seg);
+        rest = after_seg;
+        if let [
+            RustToken {
+                kind: RustTokKind::Colon,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::Colon,
+                ..
+            },
+            tail @ ..,
+        ] = rest
+        {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    (last_seg, tokens.len() - rest.len())
+}
+
+fn eval_cfg_predicate(tokens: &[RustToken], path: &str) -> Result<TriBool, String> {
+    if tokens.is_empty() {
+        return Err(format!("malformed `#[cfg(...)]` predicate in `{path}`"));
+    }
+    let Some(name) = tokens[0].kind.ident_name() else {
+        return Err(format!(
+            "malformed `#[cfg(...)]` predicate at line {} in `{path}`",
+            tokens[0].start_line
+        ));
+    };
+
+    // Bare identifier (`test`, `true`, `false`, `unix`, `windows`, `kani`, ...).
+    if tokens.len() == 1 {
+        return Ok(match name {
+            "true" => TriBool::True,
+            "false" | "test" => TriBool::False,
+            _ => TriBool::Unknown,
+        });
+    }
+
+    // Key-value atom (`feature = "..."`, `target_os = "..."`, ...).
+    if matches!(
+        tokens,
+        [
+            _,
+            RustToken {
+                kind: RustTokKind::Eq,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::StringLit,
+                ..
+            },
+        ]
+    ) {
+        return Ok(TriBool::Unknown);
+    }
+
+    // Combinator (`not(...)`, `all(...)`, `any(...)`).
+    if matches!(
+        tokens.get(1),
+        Some(RustToken {
+            kind: RustTokKind::LParen,
+            ..
+        })
+    ) {
+        let close = find_matching_delim(tokens, 1, path)?;
+        if close + 1 != tokens.len() {
+            return Err(format!(
+                "malformed `#[cfg(...)]` trailing tokens at line {} in `{path}`",
+                tokens[close].end_line
+            ));
+        }
+        let args = split_top_level_commas(&tokens[2..close]);
+
+        return match name {
+            "not" => {
+                if args.len() != 1 {
+                    return Err(format!(
+                        "malformed `#[cfg(not(...))]` arity at line {} in `{path}`",
+                        tokens[0].start_line
+                    ));
+                }
+                Ok(eval_cfg_predicate(args[0], path)?.not())
+            }
+            "all" => {
+                let mut acc = TriBool::True;
+                for arg in args {
+                    acc = acc.and(eval_cfg_predicate(arg, path)?);
+                }
+                Ok(acc)
+            }
+            "any" => {
+                let mut acc = TriBool::False;
+                for arg in args {
+                    acc = acc.or(eval_cfg_predicate(arg, path)?);
+                }
+                Ok(acc)
+            }
+            other => Err(format!(
+                "unsupported `#[cfg({other}(...))]` combinator at line {} in `{path}`",
+                tokens[0].start_line
+            )),
+        };
+    }
+
+    Err(format!(
+        "unsupported `#[cfg(...)]` syntax at line {} in `{path}`",
+        tokens[0].start_line
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttrTestEffect {
+    TestOnly,
+    IncludesProduction,
+}
+
+fn classify_attribute_body(body: &[RustToken], path: &str) -> Result<AttrTestEffect, String> {
+    let (Some(last_seg), pos) = parse_leading_rust_path(body) else {
+        return Ok(AttrTestEffect::IncludesProduction);
+    };
+    let next_kind = body.get(pos).map(|t| &t.kind);
+
+    // `#[test]` or `#[::core::prelude::v1::test]` (bare or parenthesized test attribute).
+    if last_seg == "test" && matches!(next_kind, None | Some(RustTokKind::LParen)) {
+        return Ok(AttrTestEffect::TestOnly);
+    }
+
+    // `#[cfg(...)]` or `#[::core::cfg(...)]`.
+    if last_seg == "cfg" && matches!(next_kind, Some(RustTokKind::LParen)) {
+        let close = find_matching_delim(body, pos, path)?;
+        if close + 1 != body.len() {
+            return Err(format!(
+                "malformed `#[cfg(...)]` attribute at line {} in `{path}`",
+                body[0].start_line
+            ));
+        }
+        let prod_eval = eval_cfg_predicate(&body[pos + 1..close], path)?;
+        return Ok(if prod_eval == TriBool::False {
+            AttrTestEffect::TestOnly
+        } else {
+            AttrTestEffect::IncludesProduction
+        });
+    }
+
+    // `#[cfg_attr(pred, attr1, attr2, ...)]`: fail closed if a nested attribute expands to `cfg`,
+    // `cfg_attr`, or `test` so test-only gating cannot be smuggled through `cfg_attr`.
+    if last_seg == "cfg_attr" && matches!(next_kind, Some(RustTokKind::LParen)) {
+        let close = find_matching_delim(body, pos, path)?;
+        if close + 1 != body.len() {
+            return Err(format!(
+                "malformed `#[cfg_attr(...)]` attribute at line {} in `{path}`",
+                body[0].start_line
+            ));
+        }
+        let args = split_top_level_commas(&body[pos + 1..close]);
+        if let Some((_, nested_attrs)) = args.split_first() {
+            for sub in nested_attrs {
+                if let (Some(seg), _) = parse_leading_rust_path(sub)
+                    && matches!(seg, "cfg" | "cfg_attr" | "test")
+                {
+                    return Err(format!(
+                        "ambiguous `#[cfg_attr(..., {seg})]` at line {} in `{path}`",
+                        body[0].start_line
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(AttrTestEffect::IncludesProduction)
+}
+
+fn mark_lines(flags: &mut [bool], start_line: usize, end_line: usize) {
+    let lo = start_line.saturating_sub(1);
+    let hi = end_line.min(flags.len());
+    for slot in flags.iter_mut().take(hi).skip(lo) {
+        *slot = true;
+    }
+}
+
+fn consume_optional_stmt_terminator(scope: &[RustToken], idx: usize) -> usize {
+    if matches!(
+        scope.get(idx).map(|t| &t.kind),
+        Some(RustTokKind::Semi | RustTokKind::Comma)
+    ) {
+        idx + 1
+    } else {
+        idx
+    }
+}
+
+fn is_inner_attr_at(scope: &[RustToken], idx: usize) -> bool {
+    matches!(
+        scope.get(idx..idx + 3),
+        Some([
+            RustToken {
+                kind: RustTokKind::Hash,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::Bang,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::LBracket,
+                ..
+            },
+        ])
+    )
+}
+
+fn is_outer_attr_at(scope: &[RustToken], idx: usize) -> bool {
+    matches!(
+        scope.get(idx..idx + 2),
+        Some([
+            RustToken {
+                kind: RustTokKind::Hash,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::LBracket,
+                ..
+            },
+        ])
+    )
+}
+
+fn is_macro_rules_def_at(scope: &[RustToken], idx: usize) -> bool {
+    matches!(
+        scope.get(idx..idx + 4),
+        Some([
+            RustToken {
+                kind: RustTokKind::Ident(w),
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::Bang,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::Ident(_),
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::LBrace | RustTokKind::LParen | RustTokKind::LBracket,
+                ..
+            },
+        ]) if w == "macro_rules"
+    )
+}
+
+fn skip_delim_group(scope: &[RustToken], open_idx: usize, path: &str) -> Result<usize, String> {
+    Ok(find_matching_delim(scope, open_idx, path)? + 1)
+}
+
+fn find_item_end(
+    tokens: &[RustToken],
+    start: usize,
+    limit: usize,
+    path: &str,
+) -> Result<usize, String> {
+    if start >= limit {
+        return Err(format!(
+            "malformed rust source `{path}`: dangling attribute with no target item"
+        ));
+    }
+    let scope = &tokens[..limit];
+
+    // Skip optional visibility and item qualifiers (`pub(...)`, `default`, `unsafe`, `async [move]`,
+    // `extern ["ABI"]`, and modifier `const` before `fn`/`unsafe`/`extern`/`{`).
+    let mut scan = start;
+    for (idx, tok) in scope.iter().enumerate().skip(start) {
+        if idx < scan {
+            continue;
+        }
+        match &tok.kind {
+            RustTokKind::Ident(w) if w == "pub" => {
+                let after_pub = idx + 1;
+                scan = if matches!(
+                    scope.get(after_pub).map(|t| &t.kind),
+                    Some(RustTokKind::LParen)
+                ) {
+                    skip_delim_group(scope, after_pub, path)?
+                } else {
+                    after_pub
+                };
+            }
+            RustTokKind::Ident(w) if matches!(w.as_str(), "default" | "unsafe") => {
+                scan = idx + 1;
+            }
+            RustTokKind::Ident(w) if w == "async" => {
+                let after_async = idx + 1;
+                scan = if matches!(
+                    scope.get(after_async).map(|t| &t.kind),
+                    Some(RustTokKind::Ident(n)) if n == "move"
+                ) {
+                    after_async + 1
+                } else {
+                    after_async
+                };
+            }
+            RustTokKind::Ident(w) if w == "extern" => {
+                let after_extern = idx + 1;
+                scan = if matches!(
+                    scope.get(after_extern).map(|t| &t.kind),
+                    Some(RustTokKind::StringLit)
+                ) {
+                    after_extern + 1
+                } else {
+                    after_extern
+                };
+            }
+            RustTokKind::Ident(w) if w == "const" => {
+                let after_const = idx + 1;
+                let is_item_modifier = match scope.get(after_const).map(|t| &t.kind) {
+                    Some(RustTokKind::LBrace) => true,
+                    Some(RustTokKind::Ident(n)) => {
+                        matches!(n.as_str(), "fn" | "unsafe" | "extern")
+                    }
+                    _ => false,
+                };
+                if is_item_modifier {
+                    scan = after_const;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    // Block expression or `extern "C" { ... }` / `unsafe { ... }` / `const { ... }` / `async move { ... }`.
+    if matches!(scope.get(scan).map(|t| &t.kind), Some(RustTokKind::LBrace)) {
+        let end = skip_delim_group(scope, scan, path)?;
+        return Ok(consume_optional_stmt_terminator(scope, end));
+    }
+
+    let leading_kw = scope.get(scan).and_then(|t| match &t.kind {
+        RustTokKind::Ident(w) => Some(w.as_str()),
+        _ => None,
+    });
+
+    // Semicolon-terminated items (`const`, `static`, `type`, `use`, `let`).
+    if matches!(
+        leading_kw,
+        Some("const" | "static" | "type" | "use" | "let")
+    ) {
+        let mut skip_until = scan;
+        for (idx, tok) in scope.iter().enumerate().skip(scan) {
+            if idx < skip_until {
+                continue;
+            }
+            match tok.kind {
+                RustTokKind::LBrace | RustTokKind::LParen | RustTokKind::LBracket => {
+                    skip_until = skip_delim_group(scope, idx, path)?;
+                }
+                RustTokKind::Semi => return Ok(idx + 1),
+                _ => {}
+            }
+        }
+        return Err(format!(
+            "malformed rust source `{path}`: unterminated `{}` item at line {}",
+            leading_kw.unwrap_or("item"),
+            scope[start].start_line
+        ));
+    }
+
+    // Brace-or-semicolon items (`fn`, `mod`, `struct`, `enum`, `union`, `trait`, `impl`, `macro_rules`).
+    // Track generic angle depth (ignoring `->`) so const-generic expressions such as
+    // `impl<const N: usize> Foo<{ N + 1 }> { ... }` never terminate on the inner `{ N + 1 }`.
+    if matches!(
+        leading_kw,
+        Some("fn" | "mod" | "struct" | "enum" | "union" | "trait" | "impl" | "macro_rules")
+    ) {
+        let mut skip_until = scan;
+        let mut angle_depth: usize = 0;
+        for (idx, tok) in scope.iter().enumerate().skip(scan) {
+            if idx < skip_until {
+                continue;
+            }
+            match tok.kind {
+                RustTokKind::LParen | RustTokKind::LBracket => {
+                    skip_until = skip_delim_group(scope, idx, path)?;
+                }
+                RustTokKind::Minus
+                    if matches!(
+                        scope.get(idx + 1).map(|t| &t.kind),
+                        Some(RustTokKind::RAngle)
+                    ) =>
+                {
+                    skip_until = idx + 2;
+                }
+                RustTokKind::LAngle => {
+                    angle_depth += 1;
+                }
+                RustTokKind::RAngle => {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+                RustTokKind::LBrace => {
+                    let after_brace = skip_delim_group(scope, idx, path)?;
+                    if angle_depth == 0 {
+                        return Ok(after_brace);
+                    }
+                    skip_until = after_brace;
+                }
+                RustTokKind::Semi if angle_depth == 0 => return Ok(idx + 1),
+                _ => {}
+            }
+        }
+        return Err(format!(
+            "malformed rust source `{path}`: unterminated `{}` item at line {}",
+            leading_kw.unwrap_or("item"),
+            scope[start].start_line
+        ));
+    }
+
+    // Control-flow expression statements (`if ... { ... } else ...`, `match`, `for`, `while`, `loop`).
+    if matches!(leading_kw, Some("if" | "match" | "for" | "while" | "loop")) {
+        let mut skip_until = scan;
+        for (idx, tok) in scope.iter().enumerate().skip(scan) {
+            if idx < skip_until {
+                continue;
+            }
+            match tok.kind {
+                RustTokKind::LParen | RustTokKind::LBracket => {
+                    skip_until = skip_delim_group(scope, idx, path)?;
+                }
+                RustTokKind::LBrace => {
+                    let after_brace = skip_delim_group(scope, idx, path)?;
+                    if leading_kw == Some("if")
+                        && matches!(
+                            scope.get(after_brace).map(|t| &t.kind),
+                            Some(RustTokKind::Ident(w)) if w == "else"
+                        )
+                    {
+                        skip_until = after_brace;
+                        continue;
+                    }
+                    return Ok(consume_optional_stmt_terminator(scope, after_brace));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Expression statements, struct fields, enum variants, match arms, or macro invocations.
+    let mut skip_until = start;
+    for (idx, tok) in scope.iter().enumerate().skip(start) {
+        if idx < skip_until {
+            continue;
+        }
+        match tok.kind {
+            RustTokKind::LParen | RustTokKind::LBracket => {
+                skip_until = skip_delim_group(scope, idx, path)?;
+            }
+            RustTokKind::Eq
+                if matches!(
+                    scope.get(idx + 1).map(|t| &t.kind),
+                    Some(RustTokKind::RAngle)
+                ) =>
+            {
+                // Match arm `pattern => expr`: delegate to `find_item_end` at the arm body so
+                // block-bodied arms (`{ ... }`, `unsafe/const/async [move] { ... }`,
+                // `if/match/for/while/loop ...`) terminate without requiring a trailing comma.
+                return find_item_end(scope, idx + 2, limit, path);
+            }
+            RustTokKind::LBrace => {
+                let prev_is_bang = scope[start..idx]
+                    .last()
+                    .is_some_and(|prev| prev.kind == RustTokKind::Bang);
+                let after_brace = skip_delim_group(scope, idx, path)?;
+                if prev_is_bang {
+                    return Ok(consume_optional_stmt_terminator(scope, after_brace));
+                }
+                skip_until = after_brace;
+            }
+            RustTokKind::Semi | RustTokKind::Comma => return Ok(idx + 1),
+            _ => {}
+        }
+    }
+    Ok(limit)
+}
+
+struct RustScopeScan<'a> {
+    tokens: &'a [RustToken],
+    has_prod: &'a mut [bool],
+    has_test_only: &'a mut [bool],
+    path: &'a str,
+}
+
+impl RustScopeScan<'_> {
+    fn scan_scope(
+        &mut self,
+        start: usize,
+        end: usize,
+        scope_start_line: usize,
+        scope_end_line: usize,
+    ) -> Result<(), String> {
+        let scope = &self.tokens[..end];
+        let path = self.path;
+
+        // Pass 1: inspect top-level inner attributes `#![...]` in this scope.
+        let mut skip_until = start;
+        for (probe, tok) in scope.iter().enumerate().skip(start) {
+            if probe < skip_until {
+                continue;
+            }
+            if is_inner_attr_at(scope, probe) {
+                let close = find_matching_delim(scope, probe + 2, path)?;
+                if classify_attribute_body(&scope[probe + 3..close], path)?
+                    == AttrTestEffect::TestOnly
+                {
+                    mark_lines(self.has_test_only, scope_start_line, scope_end_line);
+                    return Ok(());
+                }
+                skip_until = close;
+            } else if matches!(
+                tok.kind,
+                RustTokKind::LBrace | RustTokKind::LParen | RustTokKind::LBracket
+            ) {
+                skip_until = find_matching_delim(scope, probe, path)?;
+            }
+        }
+
+        // Pass 2: walk items, attributes, and nested delimited scopes.
+        let mut skip_until = start;
+        for (idx, tok) in scope.iter().enumerate().skip(start) {
+            if idx < skip_until {
+                continue;
+            }
+            // Inner attribute `#![...]` (already proven non-test-only in pass 1).
+            if is_inner_attr_at(scope, idx) {
+                let close = find_matching_delim(scope, idx + 2, path)?;
+                mark_lines(self.has_prod, scope[idx].start_line, scope[close].end_line);
+                skip_until = close + 1;
+                continue;
+            }
+
+            // Skip `macro_rules! name <delim>` definitions as opaque production tokens so macro
+            // pattern metavariables like `#[cfg($x:meta)]` are never misread as real cfg attributes.
+            if is_macro_rules_def_at(scope, idx) {
+                let close = find_matching_delim(scope, idx + 3, path)?;
+                mark_lines(self.has_prod, scope[idx].start_line, scope[close].end_line);
+                skip_until = close + 1;
+                continue;
+            }
+
+            // Consecutive outer attribute group `#[...]`*.
+            if is_outer_attr_at(scope, idx) {
+                let group_start = idx;
+                let mut attr_idx = idx;
+                let mut group_end_line = scope[group_start].end_line;
+                let mut is_test_only = false;
+                while is_outer_attr_at(scope, attr_idx) {
+                    let close = find_matching_delim(scope, attr_idx + 1, path)?;
+                    if classify_attribute_body(&scope[attr_idx + 2..close], path)?
+                        == AttrTestEffect::TestOnly
+                    {
+                        is_test_only = true;
+                    }
+                    group_end_line = scope[close].end_line;
+                    attr_idx = close + 1;
+                }
+                if is_test_only {
+                    let item_end = find_item_end(scope, attr_idx, end, path)?;
+                    let span_start = scope[group_start].start_line;
+                    let span_end = scope[item_end - 1].end_line;
+                    mark_lines(self.has_test_only, span_start, span_end);
+                    skip_until = item_end;
+                } else {
+                    mark_lines(self.has_prod, scope[group_start].start_line, group_end_line);
+                    skip_until = attr_idx;
+                }
+                continue;
+            }
+
+            match tok.kind {
+                RustTokKind::LBrace | RustTokKind::LParen | RustTokKind::LBracket => {
+                    let close = find_matching_delim(scope, idx, path)?;
+                    mark_lines(self.has_prod, scope[idx].start_line, scope[idx].end_line);
+                    mark_lines(
+                        self.has_prod,
+                        scope[close].start_line,
+                        scope[close].end_line,
+                    );
+                    self.scan_scope(idx + 1, close, scope[idx].start_line, scope[close].end_line)?;
+                    skip_until = close + 1;
+                }
+                RustTokKind::RBrace | RustTokKind::RParen | RustTokKind::RBracket => {
+                    return Err(format!(
+                        "malformed rust source `{path}`: unexpected closing delimiter at line {}",
+                        tok.start_line
+                    ));
+                }
+                _ => {
+                    mark_lines(self.has_prod, tok.start_line, tok.end_line);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Classify 1-based source lines of a Rust file, returning `(total_lines, test_only_lines)`.
+///
+/// A line is excluded as test-only only when every construct on that line is provably excluded
+/// from production builds (`#[cfg(...)]` evaluating to `False` when `test = false` under Kleene
+/// three-valued logic, `#![cfg(...)]` with the same property, or `#[test]`). Any line containing
+/// production tokens or ambiguous/platform-mixed `cfg` predicates (e.g. `#[cfg(any(unix, test))]`)
+/// remains classified as production.
+fn classify_test_only_rust_lines(
+    source: &str,
+    path: &str,
+) -> Result<(usize, BTreeSet<u64>), String> {
+    let total_lines = source.lines().count();
+    let tokens = tokenize_rust_source(source, path)?;
+    if total_lines == 0 {
+        return Ok((0, BTreeSet::new()));
+    }
+    let mut has_prod = vec![false; total_lines];
+    let mut has_test_only = vec![false; total_lines];
+    let mut scanner = RustScopeScan {
+        tokens: &tokens,
+        has_prod: &mut has_prod,
+        has_test_only: &mut has_test_only,
+        path,
+    };
+    scanner.scan_scope(0, tokens.len(), 1, total_lines)?;
+
+    let mut test_only_lines = BTreeSet::new();
+    for line_idx in 0..total_lines {
+        if has_test_only[line_idx] && !has_prod[line_idx] {
+            test_only_lines.insert((line_idx + 1) as u64);
+        }
+    }
+    Ok((total_lines, test_only_lines))
+}
+
+/// Verify per-file production-only line coverage floors declared in `ci/gates.toml` against a
+/// full `cargo llvm-cov --workspace --locked --json` report and the corresponding Rust source
+/// files.
+pub(crate) fn verify_llvm_cov_json(
+    gates_toml: &str,
+    json_report: &str,
+    source_files: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let rules = parse_coverage_rules(gates_toml)?;
-    let measured = parse_llvm_cov_file_lines(json_report)?;
+    let measured = parse_llvm_cov_file_reports(json_report)?;
     let mut violations = Vec::new();
 
     for rule in &rules {
@@ -1446,7 +2754,7 @@ pub(crate) fn verify_llvm_cov_json(gates_toml: &str, json_report: &str) -> Resul
             .iter()
             .filter(|(path, _)| path.as_str() == rule.path || path.ends_with(&suffix))
             .collect();
-        let &(_, &(count, covered)) = match matches.as_slice() {
+        let &(_, report) = match matches.as_slice() {
             [] => {
                 violations.push(format!(
                     "[{}] `{}` missing from llvm-cov report (required >= {}%)",
@@ -1463,20 +2771,64 @@ pub(crate) fn verify_llvm_cov_json(gates_toml: &str, json_report: &str) -> Resul
                 continue;
             }
         };
-        let passes = count > 0
-            && covered.checked_mul(100).is_some_and(|lhs| {
-                count
-                    .checked_mul(rule.min_line_percent)
-                    .is_some_and(|rhs| lhs >= rhs)
-            });
-        if !passes {
-            let pct_tenths = covered.saturating_mul(1000).checked_div(count).unwrap_or(0);
+
+        let Some(source_text) = source_files.get(&rule.path) else {
+            return Err(format!(
+                "blocked: missing Rust source text for coverage target `{}`",
+                rule.path
+            ));
+        };
+        let (total_source_lines, test_only_lines) =
+            classify_test_only_rust_lines(source_text, &rule.path)?;
+        let total_source_lines_u64 = total_source_lines as u64;
+
+        let mut prod_count: u64 = 0;
+        let mut prod_covered: u64 = 0;
+        for (&line_no, &is_covered) in &report.mapped_lines {
+            if line_no > total_source_lines_u64 {
+                return Err(format!(
+                    "malformed llvm-cov json: mapped line {line_no} exceeds source line count {total_source_lines_u64} for `{}`",
+                    rule.path
+                ));
+            }
+            if !test_only_lines.contains(&line_no) {
+                prod_count += 1;
+                if is_covered {
+                    prod_covered += 1;
+                }
+            }
+        }
+
+        if prod_count == 0 {
             violations.push(format!(
-                "[{}] `{}` line coverage {}.{}% ({covered}/{count}) is below {}%",
+                "[{}] `{}` has zero mapped production lines (total {}/{}; required >= {}%)",
+                rule.section,
+                rule.path,
+                report.summary_covered,
+                report.summary_count,
+                rule.min_line_percent
+            ));
+            continue;
+        }
+
+        let passes = prod_covered.checked_mul(100).is_some_and(|lhs| {
+            prod_count
+                .checked_mul(rule.min_line_percent)
+                .is_some_and(|rhs| lhs >= rhs)
+        });
+        if !passes {
+            let pct_tenths = prod_covered
+                .saturating_mul(1000)
+                .checked_div(prod_count)
+                .unwrap_or(0);
+            violations.push(format!(
+                "[{}] `{}` production line coverage {}.{}% ({prod_covered}/{prod_count}, total {}/{}) is below {}%",
                 rule.section,
                 rule.path,
                 pct_tenths / 10,
                 pct_tenths % 10,
+                report.summary_covered,
+                report.summary_count,
                 rule.min_line_percent
             ));
         }
@@ -3208,16 +4560,40 @@ minimum_line_percent_per_file = 90
 mutation_requirement = "none"
 "#;
 
-    fn make_report(entries: &[(&str, u64, u64)]) -> String {
+    fn make_segments_json(count: u64, covered: u64) -> String {
+        let mut segs = Vec::new();
+        for line in 1..=count {
+            let hits = u64::from(line <= covered);
+            segs.push(format!("[{line},1,{hits},true,true,false]"));
+            segs.push(format!("[{line},10,0,false,false,false]"));
+        }
+        format!("[{}]", segs.join(","))
+    }
+
+    fn make_prod_source(lines: u64) -> String {
+        let mut out = String::new();
+        for i in 1..=lines {
+            out.push_str(&format!("fn line_{i}() {{ let _ = {i}; }}\n"));
+        }
+        out
+    }
+
+    fn make_report(entries: &[(&str, u64, u64)]) -> (String, BTreeMap<String, String>) {
+        let mut sources = BTreeMap::new();
         let files: Vec<String> = entries
             .iter()
             .map(|(path, count, covered)| {
+                sources.insert((*path).to_owned(), make_prod_source((*count).max(1)));
+                let segments = make_segments_json(*count, *covered);
                 format!(
-                    r#"{{"filename":"/repo/{path}","summary":{{"lines":{{"count":{count},"covered":{covered},"percent":0.0}}}}}}"#
+                    r#"{{"filename":"/repo/{path}","segments":{segments},"summary":{{"lines":{{"count":{count},"covered":{covered},"percent":0.0}}}}}}"#
                 )
             })
             .collect();
-        format!(r#"{{"data":[{{"files":[{}]}}]}}"#, files.join(","))
+        (
+            format!(r#"{{"data":[{{"files":[{}]}}]}}"#, files.join(",")),
+            sources,
+        )
     }
 
     #[test]
@@ -3265,24 +4641,27 @@ mutation_requirement = "none"
             .is_err()
         );
 
-        let passing = make_report(&[
+        let (passing, passing_sources) = make_report(&[
             ("xtask/src/policy.rs", 100, 95),
             ("xtask/src/evidence.rs", 100, 96),
             ("crates/munio-contracts/src/ids.rs", 200, 195),
             ("crates/munio-kernel/src/trust.rs", 100, 95),
             ("crates/munio-cli/src/lib.rs", 100, 90),
         ]);
-        assert_eq!(verify_llvm_cov_json(SAMPLE_GATES, &passing), Ok(()));
+        assert_eq!(
+            verify_llvm_cov_json(SAMPLE_GATES, &passing, &passing_sources),
+            Ok(())
+        );
 
         // Aggregate core coverage > 95%, yet trust.rs is 94% (< 95%): must fail.
-        let hidden_core_regression = make_report(&[
+        let (hidden_core_regression, hidden_sources) = make_report(&[
             ("xtask/src/policy.rs", 100, 100),
             ("xtask/src/evidence.rs", 100, 100),
             ("crates/munio-contracts/src/ids.rs", 900, 900),
             ("crates/munio-kernel/src/trust.rs", 100, 94),
             ("crates/munio-cli/src/lib.rs", 100, 100),
         ]);
-        let core_err = verify_llvm_cov_json(SAMPLE_GATES, &hidden_core_regression);
+        let core_err = verify_llvm_cov_json(SAMPLE_GATES, &hidden_core_regression, &hidden_sources);
         assert!(core_err.is_err());
         if let Err(msg) = core_err {
             assert!(msg.contains("crates/munio-kernel/src/trust.rs"));
@@ -3290,14 +4669,14 @@ mutation_requirement = "none"
         }
 
         // Core files are 100%, yet CLI is 89% (< 90%): must fail.
-        let cli_regression = make_report(&[
+        let (cli_regression, cli_sources) = make_report(&[
             ("xtask/src/policy.rs", 100, 100),
             ("xtask/src/evidence.rs", 100, 100),
             ("crates/munio-contracts/src/ids.rs", 200, 200),
             ("crates/munio-kernel/src/trust.rs", 100, 100),
             ("crates/munio-cli/src/lib.rs", 100, 89),
         ]);
-        let cli_err = verify_llvm_cov_json(SAMPLE_GATES, &cli_regression);
+        let cli_err = verify_llvm_cov_json(SAMPLE_GATES, &cli_regression, &cli_sources);
         assert!(cli_err.is_err());
         if let Err(msg) = cli_err {
             assert!(msg.contains("crates/munio-cli/src/lib.rs"));
@@ -3305,22 +4684,22 @@ mutation_requirement = "none"
         }
 
         // Zero-line file or missing file or malformed JSON must fail closed.
-        let zero_lines = make_report(&[
+        let (zero_lines, zero_sources) = make_report(&[
             ("xtask/src/policy.rs", 100, 100),
             ("xtask/src/evidence.rs", 100, 100),
             ("crates/munio-contracts/src/ids.rs", 200, 200),
             ("crates/munio-kernel/src/trust.rs", 0, 0),
             ("crates/munio-cli/src/lib.rs", 100, 100),
         ]);
-        assert!(verify_llvm_cov_json(SAMPLE_GATES, &zero_lines).is_err());
+        assert!(verify_llvm_cov_json(SAMPLE_GATES, &zero_lines, &zero_sources).is_err());
 
-        let missing_cli = make_report(&[
+        let (missing_cli, missing_sources) = make_report(&[
             ("xtask/src/policy.rs", 100, 100),
             ("xtask/src/evidence.rs", 100, 100),
             ("crates/munio-contracts/src/ids.rs", 200, 200),
             ("crates/munio-kernel/src/trust.rs", 100, 100),
         ]);
-        let missing_err = verify_llvm_cov_json(SAMPLE_GATES, &missing_cli);
+        let missing_err = verify_llvm_cov_json(SAMPLE_GATES, &missing_cli, &missing_sources);
         assert!(missing_err.is_err());
         if let Err(msg) = missing_err {
             assert!(msg.contains("missing from llvm-cov report"));
@@ -3345,22 +4724,32 @@ mutation_requirement = "none"
             r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":01,"covered":0}}}]}]}"#,
             r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":99999999999999999999999,"covered":0}}}]}]}"#,
             r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":100,"count":100,"covered":95}}}]}]}"#,
-            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":100,"covered":95}}}]}]} trailing"#,
-            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":100,"covered":95}}}"#,
-            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":100,"covered":95}}},{"filename":"a.rs","summary":{"lines":{"count":100,"covered":95}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","summary":{"lines":{"count":1,"covered":1}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[123],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,true]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[0,1,1,true,true,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,0,1,true,true,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[2,1,1,true,true,false],[1,1,1,true,true,false]],"summary":{"lines":{"count":2,"covered":2}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,true,true,false],[1,10,0,false,false,false]],"summary":{"lines":{"count":2,"covered":1}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,0,true,true,false],[1,10,0,false,false,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,"bad",true,true,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,"bad",true,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,true,true,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]} trailing"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,true,true,false]],"summary":{"lines":{"count":1,"covered":1}}}"#,
+            r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,true,true,false],[1,10,0,false,false,false]],"summary":{"lines":{"count":1,"covered":1}}},{"filename":"a.rs","segments":[[1,1,1,true,true,false],[1,10,0,false,false,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#,
         ] {
             assert!(
-                verify_llvm_cov_json(SAMPLE_GATES, bad_json).is_err(),
+                verify_llvm_cov_json(SAMPLE_GATES, bad_json, &passing_sources).is_err(),
                 "expected rejection for: {bad_json}"
             );
         }
 
         // Truncated valid report must be rejected (no partial-prefix acceptance).
         let truncated = &passing[..passing.len().saturating_sub(2)];
-        assert!(verify_llvm_cov_json(SAMPLE_GATES, truncated).is_err());
+        assert!(verify_llvm_cov_json(SAMPLE_GATES, truncated, &passing_sources).is_err());
 
         // Ambiguous suffix match across two roots must fail closed.
-        let ambiguous = make_report(&[
+        let (ambiguous, amb_sources) = make_report(&[
             ("a/xtask/src/policy.rs", 100, 100),
             ("b/xtask/src/policy.rs", 100, 100),
             ("xtask/src/evidence.rs", 100, 100),
@@ -3368,25 +4757,396 @@ mutation_requirement = "none"
             ("crates/munio-kernel/src/trust.rs", 100, 100),
             ("crates/munio-cli/src/lib.rs", 100, 100),
         ]);
-        let amb_err = verify_llvm_cov_json(SAMPLE_GATES, &ambiguous);
+        let amb_err = verify_llvm_cov_json(SAMPLE_GATES, &ambiguous, &amb_sources);
         assert!(amb_err.is_err());
         if let Err(msg) = amb_err {
             assert!(msg.contains("ambiguous"));
         }
 
         // Escaped Windows paths, forward-slash escapes, and \uXXXX filename escapes decode cleanly.
-        let escaped_report = r#"{
-            "data": [{
-                "files": [
-                    {"filename": "C:\\repo\\xtask\\src\\\u0070olicy.rs", "summary": {"lines": {"count": 100, "covered": 96, "percent": 96.0}, "meta": [true, false, null, -1.5e+2, 1E-2, {}, []]}},
-                    {"filename": "\/repo\/xtask\/src\/evidence.rs", "summary": {"lines": {"count": 100, "covered": 96, "percent": 96.0}}},
-                    {"filename": "/repo/crates/munio-contracts/src/ids.rs", "summary": {"lines": {"count": 200, "covered": 195, "percent": 97.5}}},
-                    {"filename": "/repo/crates/munio-kernel/src/trust.rs", "summary": {"lines": {"count": 100, "covered": 95, "percent": 95.0}}},
-                    {"filename": "/repo/crates/munio-cli/src/lib.rs", "summary": {"lines": {"count": 100, "covered": 90, "percent": 90.0}}}
-                ]
-            }]
-        }"#;
-        assert_eq!(verify_llvm_cov_json(SAMPLE_GATES, escaped_report), Ok(()));
+        let segs_96 = make_segments_json(100, 96);
+        let segs_195 = make_segments_json(200, 195);
+        let segs_95 = make_segments_json(100, 95);
+        let segs_90 = make_segments_json(100, 90);
+        let escaped_report = format!(
+            r#"{{
+                "data": [{{
+                    "files": [
+                        {{"filename": "C:\\repo\\xtask\\src\\\u0070olicy.rs", "segments": {segs_96}, "summary": {{"lines": {{"count": 100, "covered": 96, "percent": 96.0}}, "meta": [true, false, null, -1.5e+2, 1E-2, {{}}, []]}}}},
+                        {{"filename": "\/repo\/xtask\/src\/evidence.rs", "segments": {segs_96}, "summary": {{"lines": {{"count": 100, "covered": 96, "percent": 96.0}}}}}},
+                        {{"filename": "/repo/crates/munio-contracts/src/ids.rs", "segments": {segs_195}, "summary": {{"lines": {{"count": 200, "covered": 195, "percent": 97.5}}}}}},
+                        {{"filename": "/repo/crates/munio-kernel/src/trust.rs", "segments": {segs_95}, "summary": {{"lines": {{"count": 100, "covered": 95, "percent": 95.0}}}}}},
+                        {{"filename": "/repo/crates/munio-cli/src/lib.rs", "segments": {segs_90}, "summary": {{"lines": {{"count": 100, "covered": 90, "percent": 90.0}}}}}}
+                    ]
+                }}]
+            }}"#
+        );
+        assert_eq!(
+            verify_llvm_cov_json(SAMPLE_GATES, &escaped_report, &passing_sources),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn production_only_coverage_excludes_only_provably_test_only_code_and_fails_closed() {
+        let gates = "[coverage.core]\npaths = [\"crates/demo/src/lib.rs\"]\nminimum_line_percent_per_file = 95\n";
+
+        // 20 production lines (16 covered = 80.0%) padded by 60 covered `#[cfg(test)]` lines
+        // (overall 76/80 = 95.0%): production-only enforcement must reject at 80.0%.
+        let mut padded_src = String::new();
+        for i in 1..=20 {
+            padded_src.push_str(&format!("pub fn p{i}() -> u32 {{ {i} }}\n"));
+        }
+        padded_src.push_str("#[cfg(test)]\nmod tests {\n");
+        for i in 1..=57 {
+            padded_src.push_str(&format!("    fn t{i}() -> u32 {{ {i} }}\n"));
+        }
+        padded_src.push_str("}\n");
+
+        let mut segs = Vec::new();
+        for line in 1..=20u64 {
+            let hits = u64::from(line <= 16);
+            segs.push(format!("[{line},1,{hits},true,true,false]"));
+            segs.push(format!("[{line},30,0,false,false,false]"));
+        }
+        for line in 23..=79u64 {
+            segs.push(format!("[{line},1,1,true,true,false]"));
+            segs.push(format!("[{line},30,0,false,false,false]"));
+        }
+        let padded_json = format!(
+            r#"{{"data":[{{"files":[{{"filename":"/repo/crates/demo/src/lib.rs","segments":[{}],"summary":{{"lines":{{"count":77,"covered":73,"percent":94.8}}}}}}]}}]}}"#,
+            segs.join(",")
+        );
+        let mut sources = BTreeMap::new();
+        sources.insert("crates/demo/src/lib.rs".to_owned(), padded_src.clone());
+        let err = verify_llvm_cov_json(gates, &padded_json, &sources);
+        assert!(
+            matches!(err, Err(ref msg) if msg.contains("80.0%") && msg.contains("16/20")),
+            "expected 80.0% production failure, got {err:?}"
+        );
+
+        // Conversely, 19/20 production lines covered (95.0%) with uncovered test-only lines passes.
+        let mut pass_segs = Vec::new();
+        for line in 1..=20u64 {
+            let hits = u64::from(line <= 19);
+            pass_segs.push(format!("[{line},1,{hits},true,true,false]"));
+            pass_segs.push(format!("[{line},30,0,false,false,false]"));
+        }
+        for line in 23..=79u64 {
+            pass_segs.push(format!("[{line},1,0,true,true,false]"));
+            pass_segs.push(format!("[{line},30,0,false,false,false]"));
+        }
+        let pass_json = format!(
+            r#"{{"data":[{{"files":[{{"filename":"/repo/crates/demo/src/lib.rs","segments":[{}],"summary":{{"lines":{{"count":77,"covered":19,"percent":24.6}}}}}}]}}]}}"#,
+            pass_segs.join(",")
+        );
+        assert_eq!(verify_llvm_cov_json(gates, &pass_json, &sources), Ok(()));
+
+        // Comprehensive Rust syntax classification:
+        // - Test-only constructs excluded (`#[cfg(test)]`, `#[cfg(all(test, unix))]`,
+        //   `#[cfg(not(not(test)))]`, `#[cfg(any(test, all(test, unix)))]`, `#![cfg(test)]`,
+        //   `#[test]`, inline `#[cfg(test)] { ... }`, `#[cfg(test)] const`, `#[cfg(test)] extern`,
+        //   struct field, `if/else`, macro item).
+        // - Platform-mixed and production constructs NEVER excluded (`#[cfg(any(unix, test))]`,
+        //   `#[cfg(any(not(unix), test))]`, `#[cfg(not(test))]`, `#[cfg_attr(unix, allow(dead_code))]`,
+        //   mixed prod+test line, `macro_rules!` containing `#[cfg($x:meta)]`).
+        let rich_src = concat!(
+            "// line 1 comment with #[cfg(test)]\n",
+            "/* outer /* nested #[cfg(test)] */ end */\n",
+            "pub fn prod<'a>(s: &'a str) -> usize {\n",
+            "    let _ = r#\"#[cfg(test)]\"#;\n",
+            "    let _ = br\"raw\" ; let _ = cr\"cstr\" ; let _ = b'\\''; let _ = '\\''; let _ = 'a';\n",
+            "    let r#match = \"escaped \\\"quote\\\"\";\n",
+            "    #[cfg(test)]\n",
+            "    {\n",
+            "        let _t = 1;\n",
+            "    }\n",
+            "    let x = 1; #[cfg(test)] { let _mixed = x; }\n",
+            "    #[cfg(test)]\n",
+            "    if x > 0 {\n",
+            "        let _a = 1;\n",
+            "    } else {\n",
+            "        let _b = 2;\n",
+            "    }\n",
+            "    s.len() + r#match.len()\n",
+            "}\n",
+            "pub struct S {\n",
+            "    pub prod_field: u32,\n",
+            "    #[cfg(test)]\n",
+            "    test_field: u32,\n",
+            "}\n",
+            "#[cfg(any(unix, test))]\n",
+            "pub fn unix_or_test() -> u32 { 1 }\n",
+            "#[cfg(any(not(unix), test))]\n",
+            "pub fn non_unix_or_test() -> u32 { 2 }\n",
+            "#[cfg(not(test))]\n",
+            "pub fn prod_only() -> u32 { 3 }\n",
+            "#[cfg_attr(not(feature = \"x\"), doc = \"ok\")]\n",
+            "pub fn with_doc_cfg_attr() -> u32 { 4 }\n",
+            "macro_rules! gen_cfg { ($p:meta) => { #[cfg($p)] fn m() {} }; }\n",
+            "#[cfg(all(test, unix))]\n",
+            "pub(crate) const fn helper_all_test_unix() -> u32 { 5 }\n",
+            "#[cfg(not(not(test)))]\n",
+            "const TEST_CONST: usize = { 1 };\n",
+            "#[cfg(any(test, all(test, feature = \"x\")))]\n",
+            "extern \"C\" {\n",
+            "    fn ext_sym();\n",
+            "}\n",
+            "#[test]\n",
+            "fn standalone_test() {\n",
+            "    assert_eq!(1, 1);\n",
+            "}\n",
+            "mod inner_attr_mod {\n",
+            "    #![cfg(test)]\n",
+            "    fn inside_inner_attr() -> u32 { 9 }\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "some_macro! {\n",
+            "    fn mac() {}\n",
+            "}\n",
+        );
+        let classified = classify_test_only_rust_lines(rich_src, "rich.rs");
+        assert!(
+            classified.is_ok(),
+            "rich source must classify: {classified:?}"
+        );
+        if let Ok((total_lines, test_only)) = classified {
+            assert_eq!(total_lines, rich_src.lines().count());
+            // Test-only lines must be excluded.
+            for expected_test_line in [
+                7, 8, 9, 10, // inline #[cfg(test)] { ... }
+                12, 13, 14, 15, 16, 17, // #[cfg(test)] if/else
+                22, 23, // #[cfg(test)] test_field: u32,
+                34, 35, // #[cfg(all(test, unix))] const fn
+                36, 37, // #[cfg(not(not(test)))] const TEST_CONST
+                38, 39, 40, 41, // #[cfg(any(test, all(test, feature = "x")))] extern "C"
+                42, 43, 44, 45, // #[test] fn standalone_test
+                47, 48, // inside #![cfg(test)] module
+                50, 51, 52, 53, // #[cfg(test)] some_macro! { ... }
+            ] {
+                assert!(
+                    test_only.contains(&expected_test_line),
+                    "expected line {expected_test_line} to be classified TestOnly"
+                );
+            }
+            // Production, mixed, and platform-mixed lines must NEVER be excluded.
+            for expected_prod_line in [3, 4, 5, 6, 11, 18, 21, 25, 26, 27, 28, 29, 30, 31, 32, 33] {
+                assert!(
+                    !test_only.contains(&expected_prod_line),
+                    "line {expected_prod_line} must NOT be excluded as TestOnly"
+                );
+            }
+        }
+
+        // LLVM segment reconstruction semantics: 5-element tuples, gap regions, skipped regions,
+        // multi-line wrapped segments, and max execution count across multiple regions on one line.
+        let complex_segs = vec![
+            CoverageSegment {
+                line: 1,
+                col: 1,
+                count: 2,
+                has_count: true,
+                is_region_entry: true,
+                is_gap_region: false,
+            },
+            CoverageSegment {
+                line: 3,
+                col: 1,
+                count: 0,
+                has_count: false,
+                is_region_entry: true,
+                is_gap_region: false,
+            },
+            CoverageSegment {
+                line: 4,
+                col: 1,
+                count: 0,
+                has_count: true,
+                is_region_entry: true,
+                is_gap_region: true,
+            },
+            CoverageSegment {
+                line: 5,
+                col: 1,
+                count: 0,
+                has_count: true,
+                is_region_entry: true,
+                is_gap_region: false,
+            },
+            CoverageSegment {
+                line: 5,
+                col: 12,
+                count: 3,
+                has_count: true,
+                is_region_entry: true,
+                is_gap_region: false,
+            },
+            CoverageSegment {
+                line: 6,
+                col: 1,
+                count: 0,
+                has_count: false,
+                is_region_entry: false,
+                is_gap_region: false,
+            },
+        ];
+        let reconstructed = reconstruct_mapped_lines(&complex_segs, 4, "complex.rs");
+        // Lines 1 & 2 covered via wrapped segment; line 3 skipped (unmapped); line 4 gap-only
+        // (unmapped); line 5 max(0, 3) = 3 (covered); line 6 wrapped from line 5 (covered).
+        assert_eq!(
+            reconstructed,
+            Ok(BTreeMap::from([(1, true), (2, true), (5, true), (6, true)]))
+        );
+
+        // 5-element segment tuple (without optional `is_gap_region`) must also parse cleanly.
+        let five_elem_json = r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":[[1,1,1,true,true],[1,10,0,false,false]],"summary":{"lines":{"count":1,"covered":1,"percent":100.0}}}]}]}"#;
+        let mut one_line_src = BTreeMap::new();
+        one_line_src.insert(
+            "crates/demo/src/lib.rs".to_owned(),
+            "pub fn ok() {}\n".to_owned(),
+        );
+        assert_eq!(
+            verify_llvm_cov_json(gates, five_elem_json, &one_line_src),
+            Ok(())
+        );
+
+        // Missing source text, mapped line past EOF, and zero mapped production lines fail closed.
+        assert!(verify_llvm_cov_json(gates, five_elem_json, &BTreeMap::new()).is_err());
+        let past_eof_json = r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":[[2,1,1,true,true],[2,10,0,false,false]],"summary":{"lines":{"count":1,"covered":1,"percent":100.0}}}]}]}"#;
+        assert!(verify_llvm_cov_json(gates, past_eof_json, &one_line_src).is_err());
+        let mut all_test_src = BTreeMap::new();
+        all_test_src.insert(
+            "crates/demo/src/lib.rs".to_owned(),
+            "#[cfg(test)]\nfn only_test() {}\n".to_owned(),
+        );
+        let test_only_json = r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":[[2,1,1,true,true],[2,10,0,false,false]],"summary":{"lines":{"count":1,"covered":1,"percent":100.0}}}]}]}"#;
+        assert!(matches!(
+            verify_llvm_cov_json(gates, test_only_json, &all_test_src),
+            Err(ref msg) if msg.contains("zero mapped production lines")
+        ));
+
+        // Fail-closed malformed/ambiguous Rust source and cfg predicates.
+        for bad_src in [
+            "/* unterminated block comment",
+            "let s = r#\"unterminated;",
+            "let s = \"unterminated;",
+            "let c = b'unterminated;",
+            "let c = '\\n;",
+            "fn unclosed() {",
+            "fn mismatch() { ] }",
+            "fn extra_close() {} }",
+            "#[cfg(test)]",
+            "#[cfg(unknown_comb(test))]\nfn f() {}",
+            "#[cfg(not(test, unix))]\nfn f() {}",
+            "#[cfg()]\nfn f() {}",
+            "#[cfg(test extra)]\nfn f() {}",
+            "#[cfg(all(test)) extra]\nfn f() {}",
+            "#[cfg_attr(test, cfg(any()))]\nfn f() {}",
+            "#[cfg_attr(test, ::core::prelude::v1::test)]\nfn f() {}",
+            "#[cfg_attr(test, allow(dead_code)) extra]\nfn f() {}",
+            "#[cfg(test)]\nconst UNTERMINATED: u32 = 1",
+            "#[cfg(test)]\nfn unterminated()",
+        ] {
+            assert!(
+                classify_test_only_rust_lines(bad_src, "bad.rs").is_err(),
+                "expected fail-closed error for:\n{bad_src}"
+            );
+        }
+
+        // Rust 1.88+ boolean `cfg(true)` / `cfg(false)` predicates classify deterministically.
+        let bool_cfg_src = "\
+#[cfg(true)]
+pub fn always_prod() -> u32 { 1 }
+#[cfg(false)]
+pub fn never_prod() -> u32 { 2 }
+";
+        let classified_bool = classify_test_only_rust_lines(bool_cfg_src, "bool_cfg.rs");
+        assert!(matches!(
+            classified_bool,
+            Ok((4, ref test_lines))
+                if !test_lines.contains(&2) && test_lines.contains(&3) && test_lines.contains(&4)
+        ));
+
+        // Hardened syntax edge cases: raw identifiers (`r#if` is not a keyword, `#[cfg(r#test)]`
+        // is `test`), const-generic braces inside `<...>`, comma-less block match arms, and inline
+        // `const { ... }` blocks.
+        let edge_src = "\
+fn prod_with_edges(x: u8) -> u8 {
+    #[cfg(r#test)]
+    r#if();
+    let v = match x {
+        #[cfg(test)]
+        0 => {
+            1
+        }
+        _ => {
+            2
+        }
+    };
+    #[cfg(test)]
+    const { 1 + 1 };
+    v
+}
+#[cfg(test)]
+impl<const N: usize> Wrapper<{ N + 1 }> {
+    fn test_only_const_generic() -> usize {
+        N
+    }
+}
+pub fn trailing_prod() -> u8 { 7 }
+";
+        let classified_edge = classify_test_only_rust_lines(edge_src, "edge.rs");
+        assert!(
+            classified_edge.is_ok(),
+            "unexpected error: {classified_edge:?}"
+        );
+        if let Ok((23, edge_test_only)) = classified_edge {
+            for t in [2u64, 3, 5, 6, 7, 8, 13, 14, 17, 18, 19, 20, 21, 22] {
+                assert!(
+                    edge_test_only.contains(&t),
+                    "expected line {t} to be TestOnly in edge_src"
+                );
+            }
+            for p in [1u64, 4, 9, 10, 11, 12, 15, 16, 23] {
+                assert!(
+                    !edge_test_only.contains(&p),
+                    "expected line {p} to remain production in edge_src"
+                );
+            }
+        }
+
+        // LLVM `summary.lines` sums per-instantiation-group summaries (counting closures once per
+        // function and per-instantiation misses), so `summary_count >= reconstructed_count` and
+        // `summary_covered` may differ from `reconstructed_covered` while preserving polarity.
+        let closure_summary_json = r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":[[1,1,1,true,true,false],[1,10,0,false,false,false]],"summary":{"lines":{"count":2,"covered":1,"percent":50.0}}}]}]}"#;
+        assert_eq!(
+            verify_llvm_cov_json(gates, closure_summary_json, &one_line_src),
+            Ok(())
+        );
+        // Empty `segments` when `summary.lines.count > 0` or zero-hit polarity contradictions
+        // must fail closed.
+        let stripped_segs_json = r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":[],"summary":{"lines":{"count":1,"covered":1,"percent":100.0}}}]}]}"#;
+        assert!(matches!(
+            verify_llvm_cov_json(gates, stripped_segs_json, &one_line_src),
+            Err(ref msg) if msg.contains("reconstructed segment line count (0) disagrees")
+        ));
+        let zero_hit_contradiction_json = r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":[[1,1,1,true,true,false],[1,10,0,false,false,false]],"summary":{"lines":{"count":1,"covered":0,"percent":0.0}}}]}]}"#;
+        assert!(matches!(
+            verify_llvm_cov_json(gates, zero_hit_contradiction_json, &one_line_src),
+            Err(ref msg) if msg.contains("reconstructed covered line count (1) disagrees")
+        ));
+
+        // Adversarial huge segment line gaps and oversized summary counts fail closed in O(1).
+        let huge_gap_json = r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":[[1,1,1,true,true,false],[9000000000,1,0,false,false,false]],"summary":{"lines":{"count":2,"covered":2,"percent":100.0}}}]}]}"#;
+        assert!(matches!(
+            verify_llvm_cov_json(gates, huge_gap_json, &one_line_src),
+            Err(ref msg) if msg.contains("reconstructed segment line span exceeds")
+        ));
+        let huge_count_json = r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":[[1,1,1,true,true,false],[1,10,0,false,false,false]],"summary":{"lines":{"count":2000000,"covered":1,"percent":0.0}}}]}]}"#;
+        assert!(matches!(
+            verify_llvm_cov_json(gates, huge_count_json, &one_line_src),
+            Err(ref msg) if msg.contains("exceeds limit")
+        ));
     }
 
     #[test]
@@ -5322,5 +7082,506 @@ VERIFICATION:- SUCCESSFUL
                 "expected kani log verification error containing `{expected_err}`, got `{result:?}` for:\n{bad}"
             );
         }
+    }
+
+    #[test]
+    fn reconstruct_mapped_lines_enforces_bounds_and_segment_semantics() {
+        let seg = |line: u64,
+                   col: u64,
+                   count: u64,
+                   has_count: bool,
+                   is_region_entry: bool,
+                   is_gap_region: bool| CoverageSegment {
+            line,
+            col,
+            count,
+            has_count,
+            is_region_entry,
+            is_gap_region,
+        };
+
+        // Exact limit succeeds; limit + 1 fails closed.
+        assert_eq!(
+            reconstruct_mapped_lines(&[], MAX_RECONSTRUCTED_COVERAGE_LINES, "a.rs"),
+            Ok(BTreeMap::new())
+        );
+        assert!(matches!(
+            reconstruct_mapped_lines(&[], MAX_RECONSTRUCTED_COVERAGE_LINES + 1, "a.rs"),
+            Err(ref msg) if msg.contains("exceeds limit")
+        ));
+
+        // Exact gap boundary: line 1 mapped, intermediate lines 2..=3 filled from wrapped count,
+        // line 4 starts a skipped region (not mapped) -> total 3 mapped lines.
+        let gap_segments = [
+            seg(1, 1, 2, true, true, false),
+            seg(4, 1, 0, false, true, false),
+        ];
+        assert_eq!(
+            reconstruct_mapped_lines(&gap_segments, 3, "gap.rs"),
+            Ok(BTreeMap::from([(1, true), (2, true), (3, true)]))
+        );
+        assert!(matches!(
+            reconstruct_mapped_lines(&gap_segments, 2, "gap.rs"),
+            Err(ref msg) if msg.contains("reconstructed segment line span exceeds")
+        ));
+
+        // Intermediate gap from zero-count active region preserves uncovered status, while a new
+        // covered region on the destination line overrides only that line.
+        let zero_gap = [
+            seg(1, 1, 0, true, true, false),
+            seg(3, 1, 4, true, true, false),
+        ];
+        assert_eq!(
+            reconstruct_mapped_lines(&zero_gap, 3, "zero.rs"),
+            Ok(BTreeMap::from([(1, false), (2, false), (3, true)]))
+        );
+
+        // Non-entry closing segment (`has_count = false, is_region_entry = false`) is NOT a
+        // skipped-region start, so the closing line stays mapped from the active wrapped region.
+        let closing_segments = [
+            seg(1, 1, 1, true, true, false),
+            seg(2, 5, 0, false, false, false),
+        ];
+        assert_eq!(
+            reconstruct_mapped_lines(&closing_segments, 2, "close.rs"),
+            Ok(BTreeMap::from([(1, true), (2, true)]))
+        );
+        assert!(matches!(
+            reconstruct_mapped_lines(&closing_segments, 1, "close.rs"),
+            Err(ref msg) if msg.contains("reconstructed segment line count exceeds")
+        ));
+
+        // Gap-region tail does not activate wrapping into subsequent lines, and standalone
+        // gap-region or non-entry segments do not map lines by themselves.
+        let gap_region_segments = [
+            seg(1, 1, 5, true, true, false),
+            seg(1, 10, 9, true, false, true),
+            seg(3, 1, 7, true, true, true),
+            seg(4, 1, 7, true, false, false),
+            seg(5, 1, 0, true, true, false),
+            seg(5, 8, 3, true, true, false),
+        ];
+        assert_eq!(
+            reconstruct_mapped_lines(&gap_region_segments, 2, "gap_region.rs"),
+            Ok(BTreeMap::from([(1, true), (5, true)]))
+        );
+    }
+
+    #[test]
+    fn parse_llvm_cov_file_reports_validates_positions_order_and_zero_polarity() {
+        // Non-positive line or col fails independently (kills `||` -> `&&`).
+        let zero_line = r#"{"data":[{"files":[{"filename":"a.rs","segments":[[0,1,1,true,true,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#;
+        assert!(matches!(
+            parse_llvm_cov_file_reports(zero_line),
+            Err(ref msg) if msg.contains("non-positive segment position")
+        ));
+        let zero_col = r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,0,1,true,true,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#;
+        assert!(matches!(
+            parse_llvm_cov_file_reports(zero_col),
+            Err(ref msg) if msg.contains("non-positive segment position")
+        ));
+
+        // Duplicate identical (line, col) positions are allowed (kills `<` -> `<=` and `<` -> `==`),
+        // while strictly decreasing positions fail closed.
+        let same_pos = r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,true,true,false],[1,1,2,true,true,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#;
+        assert!(parse_llvm_cov_file_reports(same_pos).is_ok());
+        let unsorted = r#"{"data":[{"files":[{"filename":"a.rs","segments":[[2,1,1,true,true,false],[1,1,1,true,true,false]],"summary":{"lines":{"count":2,"covered":2}}}]}]}"#;
+        assert!(matches!(
+            parse_llvm_cov_file_reports(unsorted),
+            Err(ref msg) if msg.contains("unsorted segment")
+        ));
+
+        // Zero-line file (`count == 0`, `covered == 0`, empty segments) and zero-covered file
+        // (`count == 1`, `covered == 0`) both succeed (kills `> 0` -> `>= 0` on both lines).
+        let empty_file = r#"{"data":[{"files":[{"filename":"empty.rs","segments":[],"summary":{"lines":{"count":0,"covered":0}}}]}]}"#;
+        assert!(parse_llvm_cov_file_reports(empty_file).is_ok());
+        let uncovered_file = r#"{"data":[{"files":[{"filename":"uncov.rs","segments":[[1,1,0,true,true,false]],"summary":{"lines":{"count":1,"covered":0}}}]}]}"#;
+        assert!(parse_llvm_cov_file_reports(uncovered_file).is_ok());
+        let covered_contradiction = r#"{"data":[{"files":[{"filename":"bad.rs","segments":[[1,1,0,true,true,false]],"summary":{"lines":{"count":1,"covered":1}}}]}]}"#;
+        assert!(matches!(
+            parse_llvm_cov_file_reports(covered_contradiction),
+            Err(ref msg) if msg.contains("reconstructed covered line count (0) disagrees")
+        ));
+    }
+
+    #[test]
+    fn tri_bool_truth_tables_are_exact() {
+        use TriBool::{False, True, Unknown};
+        assert_eq!(True.not(), False);
+        assert_eq!(False.not(), True);
+        assert_eq!(Unknown.not(), Unknown);
+
+        let and_cases = [
+            (True, True, True),
+            (True, False, False),
+            (True, Unknown, Unknown),
+            (False, True, False),
+            (False, False, False),
+            (False, Unknown, False),
+            (Unknown, True, Unknown),
+            (Unknown, False, False),
+            (Unknown, Unknown, Unknown),
+        ];
+        for (a, b, expected) in and_cases {
+            assert_eq!(a.and(b), expected);
+        }
+
+        let or_cases = [
+            (True, True, True),
+            (True, False, True),
+            (True, Unknown, True),
+            (False, True, True),
+            (False, False, False),
+            (False, Unknown, Unknown),
+            (Unknown, True, True),
+            (Unknown, False, Unknown),
+            (Unknown, Unknown, Unknown),
+        ];
+        for (a, b, expected) in or_cases {
+            assert_eq!(a.or(b), expected);
+        }
+    }
+
+    #[test]
+    fn tokenize_rust_source_handles_comments_raw_strings_literals_and_line_tracking() {
+        let src = concat!(
+            "// line comment\n",
+            "/* outer\n",
+            "   /* nested */ still comment */\n",
+            "let a = r#\"raw\n\"quote\"\"#;\n",
+            "let b = br\"bytes\";\n",
+            "let c = cr#\"cstr\"#;\n",
+            "let d = b\"bstr\";\n",
+            "let e = c\"cstr\";\n",
+            "let m = \"line1\nline2\";\n",
+            "let f = b'\\n';\n",
+            "let g = '\\'';\n",
+            "let h = 'x';\n",
+            "let brace = '{';\n",
+            "fn k<'a>(r#type: &'a str) {}\n",
+        );
+        let Ok(toks) = tokenize_rust_source(src, "sample.rs") else {
+            assert_eq!(tokenize_rust_source(src, "sample.rs"), Ok(Vec::new()));
+            return;
+        };
+        assert!(toks.iter().any(|t| {
+            t.kind == RustTokKind::Ident("let".to_owned()) && t.start_line == 4 && t.end_line == 4
+        }));
+        assert!(
+            toks.iter().any(|t| {
+                t.kind == RustTokKind::StringLit && t.start_line == 4 && t.end_line == 5
+            })
+        );
+        assert!(toks.iter().any(|t| {
+            t.kind == RustTokKind::StringLit && t.start_line == 10 && t.end_line == 11
+        }));
+        assert_eq!(
+            toks.iter()
+                .filter(|t| t.kind == RustTokKind::LBrace)
+                .count(),
+            1,
+            "character literal '{{' must not emit an LBrace token"
+        );
+        assert!(
+            toks.iter().any(|t| {
+                t.kind == RustTokKind::RawIdent("type".to_owned()) && t.start_line == 16
+            })
+        );
+        // Unterminated constructs fail closed.
+        for (bad, needle) in [
+            ("/* unclosed /* inner */", "unterminated block comment"),
+            ("r#\"unclosed\"", "unterminated raw string literal"),
+            ("\"unclosed\\\"", "unterminated string literal"),
+            ("b'\\'", "unterminated byte character literal"),
+            ("'\\'", "unterminated character literal"),
+        ] {
+            assert!(matches!(
+                tokenize_rust_source(bad, "bad.rs"),
+                Err(ref msg) if msg.contains(needle)
+            ));
+        }
+
+        // Numeric and literal suffixes (e.g. `0r#"..."#`, `1.5e-2r#"..."#`, `"a"r#"..."#`) must
+        // not desynchronize raw-string detection from rustc's lexer.
+        let suffix_src = concat!(
+            "m!(0r#\"\");\n",
+            "#[cfg(test)]\n",
+            "fn hidden_after_int_suffix() {}\n",
+            "m!(1.5e-2r#\"\");\n",
+            "m!(1.5E+3_r#\"\");\n",
+            "m!(\"str\"r#\"\");\n",
+            "m!(r#\"raw\"#suf);\n",
+            "m!(b'x'suf, 'y'suf, '\\n'suf);\n",
+            "let _ = (1..2, 1.abs(), 0x10_ff);\n",
+        );
+        let suffix_res = classify_test_only_rust_lines(suffix_src, "suffix.rs");
+        assert_eq!(suffix_res, Ok((9, BTreeSet::from([2, 3]))));
+    }
+
+    #[test]
+    fn classify_rust_cfg_predicates_attributes_and_item_forms_are_exact() {
+        // Direct predicate evaluation: `true`, `false`, `test`, key-value, combinators, trailing
+        // commas, nested delimiters, and malformed arity/syntax.
+        let eval_str = |pred: &str| -> Result<TriBool, String> {
+            let toks = tokenize_rust_source(pred, "pred.rs")?;
+            eval_cfg_predicate(&toks, "pred.rs")
+        };
+        assert_eq!(eval_str("true"), Ok(TriBool::True));
+        assert_eq!(eval_str("false"), Ok(TriBool::False));
+        assert_eq!(eval_str("test"), Ok(TriBool::False));
+        assert_eq!(eval_str("unix"), Ok(TriBool::Unknown));
+        assert_eq!(eval_str("feature = \"serde\""), Ok(TriBool::Unknown));
+        assert_eq!(eval_str("not(true)"), Ok(TriBool::False));
+        assert_eq!(eval_str("not(false)"), Ok(TriBool::True));
+        assert_eq!(eval_str("not(test)"), Ok(TriBool::True));
+        assert_eq!(eval_str("not(unix)"), Ok(TriBool::Unknown));
+        assert_eq!(eval_str("all()"), Ok(TriBool::True));
+        assert_eq!(eval_str("all(unix,)"), Ok(TriBool::Unknown));
+        assert_eq!(
+            eval_str("all(any(unix, windows), not(false), feature = \"a\")"),
+            Ok(TriBool::Unknown)
+        );
+        assert_eq!(eval_str("all(true, test)"), Ok(TriBool::False));
+        assert_eq!(eval_str("any()"), Ok(TriBool::False));
+        assert_eq!(eval_str("any(false, test)"), Ok(TriBool::False));
+        assert_eq!(eval_str("any(test, true)"), Ok(TriBool::True));
+        for bad_pred in [
+            "",
+            "123",
+            "feature = 123",
+            "feature = \"a\" extra",
+            "not(test, unix)",
+            "bogus(test)",
+            "all(test) trailing",
+            "unix extra",
+        ] {
+            assert!(
+                eval_str(bad_pred).is_err(),
+                "expected malformed cfg predicate `{bad_pred}` to fail closed"
+            );
+        }
+
+        // Direct attribute body classification: empty, leading `::`, multi-segment paths,
+        // `#[test(...)]`, `#[cfg(...)]`, and `#[cfg_attr(...)]` nested path/delimiter checks.
+        let classify_attr = |attr: &str| -> Result<AttrTestEffect, String> {
+            let toks = tokenize_rust_source(attr, "attr.rs")?;
+            classify_attribute_body(&toks, "attr.rs")
+        };
+        assert_eq!(classify_attr(""), Ok(AttrTestEffect::IncludesProduction));
+        assert_eq!(classify_attr("::"), Ok(AttrTestEffect::IncludesProduction));
+        assert_eq!(
+            classify_attr("::core::prelude::v1::test"),
+            Ok(AttrTestEffect::TestOnly)
+        );
+        assert_eq!(
+            classify_attr("tokio::test(flavor = \"multi_thread\")"),
+            Ok(AttrTestEffect::TestOnly)
+        );
+        assert_eq!(
+            classify_attr("test = \"not-a-test-attr\""),
+            Ok(AttrTestEffect::IncludesProduction)
+        );
+        assert_eq!(
+            classify_attr("::core::cfg(test)"),
+            Ok(AttrTestEffect::TestOnly)
+        );
+        assert_eq!(
+            classify_attr("cfg = \"not-a-cfg-attr\""),
+            Ok(AttrTestEffect::IncludesProduction)
+        );
+        assert_eq!(
+            classify_attr("cfg_attr(all(unix, not(windows)), allow(a, b), doc(hidden))"),
+            Ok(AttrTestEffect::IncludesProduction)
+        );
+        assert_eq!(
+            classify_attr("cfg_attr(unix, custom([1, 2], {3, 4}), inline)"),
+            Ok(AttrTestEffect::IncludesProduction)
+        );
+        assert_eq!(
+            classify_attr("cfg_attr = \"not-a-cfg-attr\""),
+            Ok(AttrTestEffect::IncludesProduction)
+        );
+        for bad_attr in [
+            "cfg(test) trailing",
+            "cfg_attr(unix, inline) trailing",
+            "cfg_attr(all(unix, windows), allow(dead_code), ::core::prelude::v1::test)",
+            "cfg_attr(unix, allow(dead_code), ::core::cfg(test))",
+            "cfg_attr(unix, cfg_attr(test, inline))",
+        ] {
+            assert!(
+                classify_attr(bad_attr).is_err(),
+                "expected attribute `{bad_attr}` to fail closed"
+            );
+        }
+
+        // Comprehensive item forms under `#[cfg(test)]`: every item must terminate before the
+        // immediately following production line so the production line stays non-test-only.
+        let items_src = concat!(
+            "#![allow(dead_code)]\n",                                          // 1: prod
+            "macro_rules! m { () => { #[cfg($x:meta)] fn ignored() {} }; }\n", // 2: prod
+            "#[allow(\n",                                                      // 3: prod
+            "    dead_code\n",                                                 // 4: prod
+            ")]\n",                                                            // 5: prod
+            "fn prod_start() {}\n",                                            // 6: prod
+            "#[cfg(test)]\n",                                                  // 7: test
+            "pub fn t_pub() {}\n",                                             // 8: test
+            "fn p1() {}\n",                                                    // 9: prod
+            "#[cfg(test)]\n",                                                  // 10: test
+            "pub(crate) default unsafe async fn t_quals() {}\n",               // 11: test
+            "fn p2() {}\n",                                                    // 12: prod
+            "#[cfg(test)]\n",                                                  // 13: test
+            "const unsafe extern \"C\" fn t_const_extern() {}\n",              // 14: test
+            "fn p3() {}\n",                                                    // 15: prod
+            "#[cfg(test)]\n",                                                  // 16: test
+            "extern \"C\" { fn c_sym(); }\n",                                  // 17: test
+            "fn p4() {}\n",                                                    // 18: prod
+            "#[cfg(test)]\n",                                                  // 19: test
+            "const K: usize = { 1 + 2 };\n",                                   // 20: test
+            "fn p5() {}\n",                                                    // 21: prod
+            "#[cfg(test)]\n",                                                  // 22: test
+            "static S: [u8; 2] = [1, 2];\n",                                   // 23: test
+            "fn p6() {}\n",                                                    // 24: prod
+            "#[cfg(test)]\n",                                                  // 25: test
+            "type T = (u8, u16);\n",                                           // 26: test
+            "fn p7() {}\n",                                                    // 27: prod
+            "#[cfg(test)]\n",                                                  // 28: test
+            "fn gen_fn<F: Fn() -> Foo<{ 1 + 2 }>>(x: [u8; 4]) {\n",            // 29: test
+            "    let _ = x;\n",                                                // 30: test
+            "}\n",                                                             // 31: test
+            "fn p8() {}\n",                                                    // 32: prod
+            "#[cfg(test)]\n",                                                  // 33: test
+            "struct Unit<T>(T);\n",                                            // 34: test
+            "fn p9() {}\n",                                                    // 35: prod
+            "fn blocks_and_match(x: u8) {\n",                                  // 36: prod
+            "    #[cfg(test)]\n",                                              // 37: test
+            "    { 1 };\n",                                                    // 38: test
+            "    let _ = 1;\n",                                                // 39: prod
+            "    #[cfg(test)]\n",                                              // 40: test
+            "    async move { 2 };\n",                                         // 41: test
+            "    let _ = 2;\n",                                                // 42: prod
+            "    #[cfg(test)]\n",                                              // 43: test
+            "    const { 3 };\n",                                              // 44: test
+            "    let _ = 3;\n",                                                // 45: prod
+            "    #[cfg(test)]\n",                                              // 46: test
+            "    if (x == 0) {\n",                                             // 47: test
+            "        a();\n",                                                  // 48: test
+            "    } else if x == 1 {\n",                                        // 49: test
+            "        b();\n",                                                  // 50: test
+            "    } else {\n",                                                  // 51: test
+            "        c();\n",                                                  // 52: test
+            "    };\n",                                                        // 53: test
+            "    let _ = 4;\n",                                                // 54: prod
+            "    #[cfg(test)]\n",                                              // 55: test
+            "    while [true][0] { break; }\n",                                // 56: test
+            "    let _ = 5;\n",                                                // 57: prod
+            "    match x {\n",                                                 // 58: prod
+            "        #[cfg(test)]\n",                                          // 59: test
+            "        1 => {\n",                                                // 60: test
+            "            1\n",                                                 // 61: test
+            "        }\n",                                                     // 62: test
+            "        #[cfg(test)]\n",                                          // 63: test
+            "        2 => unsafe {\n",                                         // 64: test
+            "            2\n",                                                 // 65: test
+            "        },\n",                                                    // 66: test
+            "        #[cfg(test)]\n",                                          // 67: test
+            "        3 => const { 3 }\n",                                      // 68: test
+            "        #[cfg(test)]\n",                                          // 69: test
+            "        4 => async { 4 }\n",                                      // 70: test
+            "        #[cfg(test)]\n",                                          // 71: test
+            "        5 => if true { 5 } else { 6 }\n",                         // 72: test
+            "        #[cfg(test)]\n",                                          // 73: test
+            "        6 => 6,\n",                                               // 74: test
+            "        _ => 0,\n",                                               // 75: prod
+            "    }\n",                                                         // 76: prod
+            "    #[cfg(test)]\n",                                              // 77: test
+            "    my_mac! { let z = 1; };\n",                                   // 78: test
+            "    let _ = 6;\n",                                                // 79: prod
+            "    #[cfg(test)]\n",                                              // 80: test
+            "    my_mac! { let w = 2; }\n",                                    // 81: test
+            "    let _ = 7;\n",                                                // 82: prod
+            "    #[cfg(test)]\n",                                              // 83: test
+            "    call(1, [2, 3]);\n",                                          // 84: test
+            "    #[cfg(test)]\n",                                              // 85: test
+            "    StructLit { a: 1 };\n",                                       // 86: test
+            "    let _ = 8;\n",                                                // 87: prod
+            "}\n",                                                             // 88: prod
+        );
+        let prod_lines: BTreeSet<u64> = BTreeSet::from([
+            1, 2, 3, 4, 5, 6, 9, 12, 15, 18, 21, 24, 27, 32, 35, 36, 39, 42, 45, 54, 57, 58, 75,
+            76, 79, 82, 87, 88,
+        ]);
+        let expected_test_lines: BTreeSet<u64> =
+            (1u64..=88).filter(|l| !prod_lines.contains(l)).collect();
+        assert_eq!(
+            classify_test_only_rust_lines(items_src, "items.rs"),
+            Ok((88, expected_test_lines))
+        );
+
+        // Pass 1 inner `#![cfg(test)]` after a non-test inner attr and a braced item marks the
+        // entire file test-only.
+        let inner_test_src = concat!(
+            "#![allow(dead_code)]\n",
+            "fn helper() {}\n",
+            "#![cfg(test)]\n",
+            "fn also_test() {}\n",
+        );
+        assert_eq!(
+            classify_test_only_rust_lines(inner_test_src, "inner_test.rs"),
+            Ok((4, BTreeSet::from([1, 2, 3, 4])))
+        );
+
+        // Unterminated generic header with `;` inside `<...>` fails closed as unterminated `fn`.
+        assert!(classify_test_only_rust_lines("#[cfg(test)]\nfn bad<T;\n", "bad_gen.rs").is_err());
+        // Dangling outer test attribute with no target item fails closed.
+        assert!(classify_test_only_rust_lines("#[cfg(test)]\n", "dangling.rs").is_err());
+
+        // Direct numeric literal lexer edge cases (underscores, ranges, dot-method calls, suffixes).
+        assert_eq!(strip_rust_numeric_literal("1_000+2"), Some("+2"));
+        assert_eq!(strip_rust_numeric_literal("0..1"), Some("..1"));
+        assert_eq!(strip_rust_numeric_literal("0.abs()"), Some(".abs()"));
+        assert_eq!(strip_rust_numeric_literal("1.5e-2f64;"), Some(";"));
+        assert_eq!(strip_rust_numeric_literal("0r#\"x\"#"), Some("#\"x\"#"));
+        assert_eq!(strip_rust_numeric_literal("abc"), None);
+
+        // Edge cases for `find_item_end`: bare block modifiers without trailing `;`, non-`const`
+        // keyword before `{`, internal `;` before `}` in `const`, single-depth `->` inside `<...>`
+        // before `{`, unary `-` before `{ ... > ... }`, `unsafe` modifier, parenthesized block in
+        // `if` condition, and `== { ... }` non-arm equality expressions.
+        let edge_items_src = concat!(
+            "fn edge_blocks() -> usize {\n",       // 1: prod
+            "    #[cfg(test)]\n",                  // 2: test
+            "    async move { 2 }\n",              // 3: test
+            "    let _ = 2;\n",                    // 4: prod
+            "    #[cfg(test)]\n",                  // 5: test
+            "    const { 3 }\n",                   // 6: test
+            "    let _ = 3;\n",                    // 7: prod
+            "    #[cfg(test)]\n",                  // 8: test
+            "    return { 1 } + 2;\n",             // 9: test
+            "    #[cfg(test)]\n",                  // 10: test
+            "    if ({ true }) { let _ = 1; }\n",  // 11: test
+            "    let _ = 4;\n",                    // 12: prod
+            "    #[cfg(test)]\n",                  // 13: test
+            "    a == { 1 } && b();\n",            // 14: test
+            "    9\n",                             // 15: prod
+            "}\n",                                 // 16: prod
+            "#[cfg(test)]\n",                      // 17: test
+            "const K2: usize = { let a = 1; };\n", // 18: test
+            "fn p_after_k2() {}\n",                // 19: prod
+            "#[cfg(test)]\n",                      // 20: test
+            "struct RetArrow<T = fn() -> (), const N: usize = { 1 }> { a: u8 }\n", // 21: test
+            "fn p_after_arrow() {}\n",             // 22: prod
+            "#[cfg(test)]\n",                      // 23: test
+            "fn neg_gt<const N: i32 = -{ if 2 > 1 { 1 } else { 0 } }>() {}\n", // 24: test
+            "fn p_after_neg_gt() {}\n",            // 25: prod
+            "#[cfg(test)]\n",                      // 26: test
+            "unsafe fn test_unsafe() {}\n",        // 27: test
+            "fn p_after_unsafe() {}\n",            // 28: prod
+        );
+        let edge_prod: BTreeSet<u64> = BTreeSet::from([1, 4, 7, 12, 15, 16, 19, 22, 25, 28]);
+        let edge_test: BTreeSet<u64> = (1u64..=28).filter(|l| !edge_prod.contains(l)).collect();
+        assert_eq!(
+            classify_test_only_rust_lines(edge_items_src, "edge_items.rs"),
+            Ok((28, edge_test))
+        );
     }
 }

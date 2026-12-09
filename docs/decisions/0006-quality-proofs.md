@@ -75,6 +75,28 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
     upper/lowercase hex encodings decoded via `parse_escape_bytes`, verifying exact supplementary
     scalar decoding for valid surrogate pairs and fail-closed `Mcj1Error::InvalidEscape` rejection
     of lone high, lone low, and mismatched surrogate sequences.
+- **2026-12-09 (Production-Only Line Coverage Floors):** Hardened `cargo xtask verify-coverage`
+  (`xtask/src/quality.rs`, `xtask/src/evidence.rs`) to evaluate every per-file coverage floor in
+  `ci/gates.toml` (`[coverage.xtask_decisions]`, `[coverage.core_decisions]`,
+  `[coverage.cli_surface]`, and any future `[coverage.*]` section with a numeric floor) strictly
+  over **production (non-test) lines**. `xtask` runs `cargo llvm-cov --workspace --locked --json`
+  (emitting per-file `segments` alongside `summary.lines`), reconstructs deduplicated physical
+  mapped and covered lines from `segments` using LLVM `LineCoverageStats` semantics (matching
+  `llvm-cov show` / `lcov`), enforces structural consistency against `summary.lines` (bounding
+  reconstructed line counts by `summary.lines.count` and `1_000_000`, rejecting stripped/empty
+  `segments`, zero-hit polarity contradictions, unsorted or non-positive segment coordinates, and
+  mapped lines past EOF), classifies each source file's lines with a fail-closed Rust lexical and
+  attribute classifier, and excludes lines belonging strictly to `#[test]` / `#[*::test]` items
+  or `#[cfg(...)]` / `#![cfg(...)]` predicates that evaluate to false under Kleene three-valued
+  logic when `test` is disabled (such as `#[cfg(test)]`, `#[cfg(all(test, ...))]`,
+  `#[cfg(not(not(test)))]`, and `#[cfg(false)]`). Shared production predicates that compile in
+  non-test builds (such as `#[cfg(not(test))]`, `#[cfg(any(unix, test))]`,
+  `#[cfg(any(windows, test))]`, `#[cfg(true)]`), runtime `cfg!(...)` expressions, and any source
+  line containing both production and test-only tokens remain counted as production code so
+  production lines can never be silently dropped. Malformed or ambiguous constructs — including
+  unsupported `#[cfg(...)]` syntax or combinators, `#[cfg_attr(...)]` conditionally applying
+  `cfg`/`cfg_attr`/`test`, dangling attributes, unterminated items/literals/comments, and
+  unbalanced delimiters — fail closed.
 
 ## Alternatives Considered
 
