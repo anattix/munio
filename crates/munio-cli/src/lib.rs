@@ -961,6 +961,9 @@ impl CapabilityResolveFlag {
     }
 }
 
+/// Option values for `self capability resolve` must be non-empty and must not begin with `--`
+/// in either separated (`--flag value`) or inline (`--flag=value`) form. Both forms apply the
+/// exact same validation and emit identical `UsageError` diagnostics.
 fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let mut capability: Option<&str> = None;
     let mut mode: Option<OperatingMode> = None;
@@ -991,16 +994,16 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
                 let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
                 return MunioExitCode::UsageError;
             };
-            if v.starts_with("--") {
-                let safe = format_escaped_bounded(flag, 64);
-                let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
-                return MunioExitCode::UsageError;
-            }
             (v, 2usize)
         };
         if val.is_empty() {
             let safe = format_escaped_bounded(flag, 64);
             let _ = writeln!(io.stderr, "error: empty value for `{safe}`");
+            return MunioExitCode::UsageError;
+        }
+        if val.starts_with("--") {
+            let safe = format_escaped_bounded(flag, 64);
+            let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
             return MunioExitCode::UsageError;
         }
         match parsed_flag {

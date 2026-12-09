@@ -253,6 +253,113 @@ fn binary_help_and_empty_option_values_match_contract() {
 }
 
 #[test]
+fn binary_capability_resolve_double_dash_values_match_inline_and_separated_forms() {
+    let pairs: &[(&str, &[&str], &[&str])] = &[
+        (
+            "--capability",
+            &[
+                "self",
+                "capability",
+                "resolve",
+                "--capability=--mode",
+                "--mode",
+                "self",
+                "--profile",
+                "SP-LNX-PKG-X64",
+            ],
+            &[
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "--mode",
+                "self",
+                "--profile",
+                "SP-LNX-PKG-X64",
+            ],
+        ),
+        (
+            "--mode",
+            &[
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "MOD-011",
+                "--mode=--x",
+                "--profile",
+                "SP-LNX-PKG-X64",
+            ],
+            &[
+                "self",
+                "capability",
+                "resolve",
+                "--capability",
+                "MOD-011",
+                "--mode",
+                "--x",
+                "--profile",
+                "SP-LNX-PKG-X64",
+            ],
+        ),
+        (
+            "--capability",
+            &["self", "capability", "resolve", "--capability=--mode"],
+            &["self", "capability", "resolve", "--capability", "--mode"],
+        ),
+        (
+            "--mode",
+            &["self", "capability", "resolve", "--mode=--x"],
+            &["self", "capability", "resolve", "--mode", "--x"],
+        ),
+    ];
+
+    for (flag, inline_args, separated_args) in pairs {
+        let inline_out = Command::new(env!("CARGO_BIN_EXE_munio"))
+            .args(*inline_args)
+            .output();
+        let separated_out = Command::new(env!("CARGO_BIN_EXE_munio"))
+            .args(*separated_args)
+            .output();
+        assert!(
+            inline_out.is_ok(),
+            "failed to spawn munio for {inline_args:?}"
+        );
+        assert!(
+            separated_out.is_ok(),
+            "failed to spawn munio for {separated_args:?}"
+        );
+        if let (Ok(inline), Ok(separated)) = (inline_out, separated_out) {
+            let expected_stderr = format!("error: missing value for `{flag}`\n");
+            assert_eq!(inline.status.code(), Some(2), "inline={inline_args:?}");
+            assert_eq!(
+                separated.status.code(),
+                Some(2),
+                "separated={separated_args:?}"
+            );
+            assert!(
+                inline.stdout.is_empty(),
+                "inline stdout must be empty: {}",
+                String::from_utf8_lossy(&inline.stdout)
+            );
+            assert!(
+                separated.stdout.is_empty(),
+                "separated stdout must be empty: {}",
+                String::from_utf8_lossy(&separated.stdout)
+            );
+            let inline_err = String::from_utf8_lossy(&inline.stderr);
+            let separated_err = String::from_utf8_lossy(&separated.stderr);
+            assert_eq!(inline_err, expected_stderr, "inline={inline_args:?}");
+            assert_eq!(
+                separated_err, expected_stderr,
+                "separated={separated_args:?}"
+            );
+            assert_eq!(inline_err, separated_err);
+        }
+    }
+}
+
+#[test]
 fn binary_evidence_verify_fails_closed_without_schema_only_opt_in()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
