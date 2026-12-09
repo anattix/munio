@@ -5366,6 +5366,35 @@ cover_exempt_harnesses = []
                 "dotted or inline table definition `kani_proofs.unknown` is forbidden",
             ),
             (
+                &format!("gates = {{ kani_proofs = {{ solver = \"x\" }} }}\n{no_exemptions}"),
+                "dotted or inline table definition `gates` is forbidden",
+            ),
+            (
+                &format!("note = \"\"\"\n[\n\"\"\"\n{no_exemptions}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                &no_exemptions.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [[\"cargo\"], [\"xtask\", \"verify-kani\"]]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
+                &no_exemptions.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\" \"xtask\",,, \"verify-kani\"]",
+                ),
+                "missing comma between elements",
+            ),
+            (
+                &no_exemptions.replace(
+                    "required_at = [\"every-change\", \"release\"]",
+                    "required_at = [[\"every-change\"], [\"release\"]]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
                 &no_exemptions.replace(
                     "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
                     "command = [\"cargo\", \"xtask\", \"noop\"]",

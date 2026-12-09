@@ -358,6 +358,129 @@ fn split_toml_assignment_lhs(line: &str) -> Option<&str> {
     None
 }
 
+#[derive(Debug)]
+struct FlatStringArrayParser {
+    items: Vec<String>,
+    expect_item_or_close: bool,
+    closed: bool,
+}
+
+impl FlatStringArrayParser {
+    fn start(val: &str, field: KaniArrayField) -> Result<Self, String> {
+        let Some(rest) = val.strip_prefix('[') else {
+            return Err(format!(
+                "[gates.kani_proofs] expected `[` for `{}` array: `{val}`",
+                field.label()
+            ));
+        };
+        let mut parser = Self {
+            items: Vec::new(),
+            expect_item_or_close: true,
+            closed: false,
+        };
+        parser.feed_fragment(rest, field)?;
+        Ok(parser)
+    }
+
+    fn feed_fragment(&mut self, fragment: &str, field: KaniArrayField) -> Result<(), String> {
+        let mut chars = fragment.chars();
+        while let Some(ch) = chars.next() {
+            if matches!(ch, ' ' | '\t') {
+                continue;
+            }
+            if self.closed {
+                return Err(format!(
+                    "[gates.kani_proofs] trailing tokens after closing `]` in `{}` array: `{fragment}`",
+                    field.label()
+                ));
+            }
+            match ch {
+                ']' => {
+                    self.closed = true;
+                }
+                ',' => {
+                    if self.expect_item_or_close {
+                        return Err(format!(
+                            "[gates.kani_proofs] unexpected comma in `{}` array: `{fragment}`",
+                            field.label()
+                        ));
+                    }
+                    self.expect_item_or_close = true;
+                }
+                '"' => {
+                    if !self.expect_item_or_close {
+                        return Err(format!(
+                            "[gates.kani_proofs] missing comma between elements in `{}` array: `{fragment}`",
+                            field.label()
+                        ));
+                    }
+                    let mut item = String::new();
+                    let mut item_closed = false;
+                    for inner in chars.by_ref() {
+                        if inner == '\\' {
+                            return Err(format!("unsupported escape in TOML string: `{fragment}`"));
+                        }
+                        if inner == '"' {
+                            item_closed = true;
+                            break;
+                        }
+                        item.push(inner);
+                    }
+                    if !item_closed {
+                        return Err(format!("unterminated TOML string: `{fragment}`"));
+                    }
+                    self.items.push(item);
+                    self.expect_item_or_close = false;
+                }
+                '[' => {
+                    return Err(format!(
+                        "[gates.kani_proofs] nested array is forbidden in `{}`: `{fragment}`",
+                        field.label()
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "[gates.kani_proofs] unsupported TOML string syntax in `{}` array: `{fragment}`",
+                        field.label()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn reject_multiline_toml_string(line: &str) -> Result<(), String> {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if bytes[idx..].starts_with(b"\"\"\"") || bytes[idx..].starts_with(b"'''") {
+            return Err(format!(
+                "[gates.kani_proofs] multiline TOML strings are unsupported: `{line}`"
+            ));
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        }
+    }
+    Ok(())
+}
+
 fn update_toml_nesting_depth(line: &str, depth: &mut usize) {
     let mut in_double = false;
     let mut in_single = false;
@@ -392,7 +515,7 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
     let mut section = KaniSection::Root;
     let mut other_nesting_depth: usize = 0;
     let mut seen_section = false;
-    let mut active_array: Option<KaniArrayField> = None;
+    let mut active_array: Option<(KaniArrayField, FlatStringArrayParser)> = None;
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut solver: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
@@ -413,52 +536,57 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         if line.is_empty() {
             continue;
         }
+        reject_multiline_toml_string(line)?;
         if other_nesting_depth == 0
             && let Some(header_res) = parse_toml_table_header(line)
         {
-            if let Some(field) = active_array {
-                return Err(format!(
-                    "[gates.kani_proofs] unterminated `{}` array before section {line}",
-                    field.label()
-                ));
-            }
-            let (is_array_table, trimmed_header) = header_res?;
-            let segments = parse_toml_key_path_segments(trimmed_header)?;
-            match segments.as_slice() {
-                [first, second] if first == "gates" && second == "kani_proofs" => {
-                    if is_array_table || line != "[gates.kani_proofs]" {
-                        return Err(format!(
-                            "[gates.kani_proofs] non-canonical table header `{line}` is forbidden"
-                        ));
-                    }
-                    if seen_section {
-                        return Err("[gates.kani_proofs] duplicate section is forbidden".to_owned());
-                    }
-                    seen_section = true;
-                    section = KaniSection::KaniProofs;
-                }
-                [first, second, ..] if first == "gates" && second == "kani_proofs" => {
+            if let Some((field, _)) = active_array.as_ref() {
+                if header_res.is_ok() {
                     return Err(format!(
-                        "[gates.kani_proofs] child table `{line}` is forbidden"
+                        "[gates.kani_proofs] unterminated `{}` array before section {line}",
+                        field.label()
                     ));
                 }
-                [first] if first == "gates" => {
-                    section = KaniSection::GatesParent;
+            } else {
+                let (is_array_table, trimmed_header) = header_res?;
+                let segments = parse_toml_key_path_segments(trimmed_header)?;
+                match segments.as_slice() {
+                    [first, second] if first == "gates" && second == "kani_proofs" => {
+                        if is_array_table || line != "[gates.kani_proofs]" {
+                            return Err(format!(
+                                "[gates.kani_proofs] non-canonical table header `{line}` is forbidden"
+                            ));
+                        }
+                        if seen_section {
+                            return Err(
+                                "[gates.kani_proofs] duplicate section is forbidden".to_owned()
+                            );
+                        }
+                        seen_section = true;
+                        section = KaniSection::KaniProofs;
+                    }
+                    [first, second, ..] if first == "gates" && second == "kani_proofs" => {
+                        return Err(format!(
+                            "[gates.kani_proofs] child table `{line}` is forbidden"
+                        ));
+                    }
+                    [first] if first == "gates" => {
+                        section = KaniSection::GatesParent;
+                    }
+                    _ => {
+                        section = KaniSection::Other;
+                    }
                 }
-                _ => {
-                    section = KaniSection::Other;
-                }
+                continue;
             }
-            continue;
         }
         match section {
             KaniSection::Root => {
                 if other_nesting_depth == 0
                     && let Some(lhs) = split_toml_assignment_lhs(line)
                     && let Ok(segs) = parse_toml_key_path_segments(lhs)
-                    && segs.len() >= 2
-                    && segs[0] == "gates"
-                    && segs[1] == "kani_proofs"
+                    && segs.first().map(String::as_str) == Some("gates")
+                    && (segs.len() == 1 || segs.get(1).map(String::as_str) == Some("kani_proofs"))
                 {
                     return Err(format!(
                         "[gates.kani_proofs] dotted or inline table definition `{lhs}` is forbidden"
@@ -486,20 +614,17 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
             }
             KaniSection::KaniProofs => {}
         }
-        if let Some(field) = active_array {
-            let parsed = parse_quoted_strings(line)?;
-            match field {
-                KaniArrayField::Harnesses => raw_harnesses.extend(parsed),
-                KaniArrayField::CoverExemptHarnesses => raw_cover_exempt.extend(parsed),
-                KaniArrayField::Command => {
-                    command.get_or_insert_with(Vec::new).extend(parsed);
+        if let Some((field, mut parser)) = active_array.take() {
+            parser.feed_fragment(line, field)?;
+            if parser.closed {
+                match field {
+                    KaniArrayField::Harnesses => raw_harnesses = parser.items,
+                    KaniArrayField::CoverExemptHarnesses => raw_cover_exempt = parser.items,
+                    KaniArrayField::Command => command = Some(parser.items),
+                    KaniArrayField::RequiredAt => required_at = Some(parser.items),
                 }
-                KaniArrayField::RequiredAt => {
-                    required_at.get_or_insert_with(Vec::new).extend(parsed);
-                }
-            }
-            if line.contains(']') {
-                active_array = None;
+            } else {
+                active_array = Some((field, parser));
             }
             continue;
         }
@@ -530,25 +655,20 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         }
         match key {
             "harnesses" => {
-                if !val.starts_with('[') {
-                    return Err(format!(
-                        "[gates.kani_proofs] expected `[` for `harnesses` array: `{val}`"
-                    ));
-                }
-                raw_harnesses.extend(parse_quoted_strings(val)?);
-                if !val.contains(']') {
-                    active_array = Some(KaniArrayField::Harnesses);
+                let parser = FlatStringArrayParser::start(val, KaniArrayField::Harnesses)?;
+                if parser.closed {
+                    raw_harnesses = parser.items;
+                } else {
+                    active_array = Some((KaniArrayField::Harnesses, parser));
                 }
             }
             "cover_exempt_harnesses" => {
-                if !val.starts_with('[') {
-                    return Err(format!(
-                        "[gates.kani_proofs] expected `[` for `cover_exempt_harnesses` array: `{val}`"
-                    ));
-                }
-                raw_cover_exempt.extend(parse_quoted_strings(val)?);
-                if !val.contains(']') {
-                    active_array = Some(KaniArrayField::CoverExemptHarnesses);
+                let parser =
+                    FlatStringArrayParser::start(val, KaniArrayField::CoverExemptHarnesses)?;
+                if parser.closed {
+                    raw_cover_exempt = parser.items;
+                } else {
+                    active_array = Some((KaniArrayField::CoverExemptHarnesses, parser));
                 }
             }
             "cover_exempt_max_count" => {
@@ -579,25 +699,19 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
                 memory_limit_bytes = Some(parsed);
             }
             "command" => {
-                if !val.starts_with('[') {
-                    return Err(format!(
-                        "[gates.kani_proofs] expected `[` for `command` array: `{val}`"
-                    ));
-                }
-                command = Some(parse_quoted_strings(val)?);
-                if !val.contains(']') {
-                    active_array = Some(KaniArrayField::Command);
+                let parser = FlatStringArrayParser::start(val, KaniArrayField::Command)?;
+                if parser.closed {
+                    command = Some(parser.items);
+                } else {
+                    active_array = Some((KaniArrayField::Command, parser));
                 }
             }
             "required_at" => {
-                if !val.starts_with('[') {
-                    return Err(format!(
-                        "[gates.kani_proofs] expected `[` for `required_at` array: `{val}`"
-                    ));
-                }
-                required_at = Some(parse_quoted_strings(val)?);
-                if !val.contains(']') {
-                    active_array = Some(KaniArrayField::RequiredAt);
+                let parser = FlatStringArrayParser::start(val, KaniArrayField::RequiredAt)?;
+                if parser.closed {
+                    required_at = Some(parser.items);
+                } else {
+                    active_array = Some((KaniArrayField::RequiredAt, parser));
                 }
             }
             "network" => {
@@ -626,7 +740,7 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         }
     }
 
-    if let Some(field) = active_array {
+    if let Some((field, _)) = active_array {
         return Err(format!(
             "[gates.kani_proofs] unterminated `{}` array at EOF",
             field.label()
@@ -948,10 +1062,10 @@ pub(crate) fn verify_kani_log_output(harness: &str, log_text: &str) -> Result<()
         Some((_, total)) if total != satisfied_covers => Err(format!(
             "kani harness `{harness}` cover summary total ({total}) disagreed with satisfied cover checks ({satisfied_covers})"
         )),
-        None if satisfied_covers > 0 => Err(format!(
+        None => Err(format!(
             "kani harness `{harness}` reported {satisfied_covers} cover check(s) without a cover summary line"
         )),
-        _ => Ok(()),
+        Some(_) => Ok(()),
     }
 }
 
@@ -3938,6 +4052,104 @@ ignored = true
                 "dotted or inline table definition",
             ),
             (
+                format!("gates = {{ kani_proofs = {{ solver = \"x\" }} }}\n{base}"),
+                "dotted or inline table definition",
+            ),
+            (
+                format!("note = \"\"\"\n[\n\"\"\"\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                format!("note = '''\n[\n'''\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                format!("pair = [\"a\", \"\"\"\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                format!("pair = [\"ok\\\\\", \"\"\"\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                format!("pair = ['ok', '''\n{base}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [[\"cargo\"], [\"xtask\", \"verify-kani\"]]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
+                base.replace(
+                    "required_at = [\"every-change\", \"release\"]",
+                    "required_at = [[\"every-change\"], [\"release\"]]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\" \"xtask\", \"verify-kani\"]",
+                ),
+                "missing comma between elements",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\",, \"xtask\", \"verify-kani\"]",
+                ),
+                "unexpected comma",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [, \"cargo\", \"xtask\", \"verify-kani\"]",
+                ),
+                "unexpected comma",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"] trailing",
+                ),
+                "trailing tokens after closing `]`",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\n    \"cargo\",\n    [\"xtask\"],\n    \"verify-kani\",\n]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\", 123, \"verify-kani\"]",
+                ),
+                "unsupported TOML string syntax",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\\n\", \"xtask\", \"verify-kani\"]",
+                ),
+                "unsupported escape",
+            ),
+            (
+                base.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo",
+                ),
+                "unterminated TOML string",
+            ),
+            (
+                format!("{base}cover_exempt_harnesses = [[\"munio_contracts::foo\"]]\n"),
+                "nested array is forbidden",
+            ),
+            (
                 format!("{base}[unterminated_header\n"),
                 "malformed TOML table header",
             ),
@@ -3954,6 +4166,21 @@ ignored = true
                 "expected error containing `{expected_err}`, got `{result:?}` for:\n{bad}"
             );
         }
+
+        // Valid multiline arrays, comments containing triple quotes, single-line strings with
+        // escaped/literal triple quotes, and unrelated root `gates.other` keys must succeed.
+        let with_multiline_and_safe_quotes = format!(
+            "# \"\"\" comment with triple quotes\nnote_basic = \"not \\\"\\\"\\\" multiline\"\nnote_single_in_double = \"a'''\"\nnote_lit = 'a\"\"\"'\ngates.other = 1\n{}",
+            base.replace(
+                "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                "command = [\n    \"cargo\",\n    \"xtask\",\n    \"verify-kani\",\n]"
+            )
+            .replace(
+                "required_at = [\"every-change\", \"release\"]",
+                "required_at = [\n    \"every-change\",\n    \"release\",\n]"
+            )
+        );
+        assert!(parse_kani_gate_config(&with_multiline_and_safe_quotes).is_ok());
 
         // Multi-line nested arrays and inline tables (including unbalanced quoted brackets/braces
         // and escaped quotes) in preceding sections must not be misparsed as table headers and
