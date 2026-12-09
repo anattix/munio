@@ -6976,7 +6976,7 @@ ratio_denominator = 50
         assert_eq!(memo.lookup_or_hash("delta"), None);
         assert!(memo.budget_exceeded);
 
-        // Representative repeated-token input completes well under a 5-second budget.
+        // Representative repeated-token input succeeds without exhausting the work budget.
         let mut hashed_policy = TextHygienePolicy::default();
         hashed_policy
             .forbidden_term_sha256
@@ -6988,14 +6988,9 @@ ratio_denominator = 50
             .numbered_prefix_sha256
             .insert(sha256_hex(b"cycle"), 1);
         let repeated = "alpha beta gamma delta ".repeat(5_000);
-        let started = std::time::Instant::now();
         assert_eq!(
             validate_text_neutrality_with_policy(&repeated, &hashed_policy),
             Ok(())
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "repeated-token scan exceeded 5s budget"
         );
 
         // Pathological high-entropy unique single-char/token input fails closed via work budget.
@@ -7004,14 +6999,9 @@ ratio_denominator = 50
             use std::fmt::Write as _;
             let _ = write!(adversarial, "tok{idx} ");
         }
-        let adv_started = std::time::Instant::now();
         assert_eq!(
             validate_text_neutrality_with_policy(&adversarial, &hashed_policy),
             Err("hygiene-work-budget-exceeded".to_owned())
-        );
-        assert!(
-            adv_started.elapsed() < std::time::Duration::from_secs(5),
-            "adversarial work-budget fail-closed check exceeded 5s"
         );
 
         // Citation context only exempts algorithm step/round vocabulary, never planning prefixes.

@@ -347,4 +347,114 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn compile_plan_is_invariant_across_all_120_five_action_permutations() -> Result<(), KernelError>
+    {
+        fn collect_permutations(
+            items: &mut [PlanAction],
+            start: usize,
+            out: &mut alloc::vec::Vec<alloc::vec::Vec<PlanAction>>,
+        ) {
+            if start == items.len() {
+                out.push(items.to_vec());
+                return;
+            }
+            for idx in start..items.len() {
+                items.swap(start, idx);
+                collect_permutations(items, start + 1, out);
+                items.swap(start, idx);
+            }
+        }
+
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| KernelError::PlanCodec(PlanCodecError::InvalidField("tenant_id")))?;
+        let mut base_actions = alloc::vec![
+            PlanAction {
+                action_id: String::from("a-verify-low"),
+                target: String::from("pkg:openssl"),
+                kind: ActionKind::Verify,
+                priority: 1,
+                extra_fields: BTreeMap::new(),
+            },
+            PlanAction {
+                action_id: String::from("b-converge-tie"),
+                target: String::from("pkg:curl"),
+                kind: ActionKind::Converge,
+                priority: 2,
+                extra_fields: BTreeMap::new(),
+            },
+            PlanAction {
+                action_id: String::from("a-observe-tie"),
+                target: String::from("pkg:curl"),
+                kind: ActionKind::Observe,
+                priority: 2,
+                extra_fields: BTreeMap::new(),
+            },
+            PlanAction {
+                action_id: String::from("c-verify-tie"),
+                target: String::from("svc:sshd"),
+                kind: ActionKind::Verify,
+                priority: 2,
+                extra_fields: BTreeMap::new(),
+            },
+            PlanAction {
+                action_id: String::from("d-converge-high"),
+                target: String::from("svc:sshd"),
+                kind: ActionKind::Converge,
+                priority: 10,
+                extra_fields: BTreeMap::new(),
+            },
+        ];
+
+        let mut permutations = alloc::vec::Vec::new();
+        collect_permutations(&mut base_actions, 0, &mut permutations);
+        assert_eq!(permutations.len(), 120);
+
+        let mut reference: Option<CompiledPlan> = None;
+        for actions in permutations {
+            let compiled = compile_plan(PlanSnapshot {
+                schema_version: PLAN_SCHEMA_VERSION,
+                tenant_id: tenant.clone(),
+                plan_id: String::from("plan-perm-invariance"),
+                actions,
+                extra_fields: BTreeMap::new(),
+            })?;
+            let reencoded = compiled
+                .snapshot()
+                .to_json_value()
+                .map_err(KernelError::PlanCodec)?
+                .to_canonical_string()
+                .map_err(KernelError::Mcj1)?;
+            assert_eq!(compiled.canonical_bytes(), reencoded.as_bytes());
+            let reparsed = validate_plan_bytes(compiled.canonical_bytes())?;
+            assert_eq!(reparsed, compiled);
+
+            if let Some(expected) = &reference {
+                assert_eq!(compiled.snapshot(), expected.snapshot());
+                assert_eq!(compiled.canonical_bytes(), expected.canonical_bytes());
+                assert_eq!(&compiled, expected);
+            } else {
+                let ids: alloc::vec::Vec<&str> = compiled
+                    .snapshot()
+                    .actions
+                    .iter()
+                    .map(|action| action.action_id.as_str())
+                    .collect();
+                assert_eq!(
+                    ids,
+                    alloc::vec![
+                        "a-verify-low",
+                        "a-observe-tie",
+                        "b-converge-tie",
+                        "c-verify-tie",
+                        "d-converge-high"
+                    ]
+                );
+                reference = Some(compiled);
+            }
+        }
+        assert!(reference.is_some());
+        Ok(())
+    }
 }
