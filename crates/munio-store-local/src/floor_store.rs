@@ -110,21 +110,52 @@ pub const MAX_ADMITTED_FLOOR_EPOCH: u64 = MAX_RECONCILABLE_FLOOR;
 /// (`0` when no active floor exists yet).
 pub const MAX_ANCHORED_EPOCH_ADVANCE: u64 = MAX_RECONCILE_ADVANCE;
 
-/// Verified external trust-anchor checkpoint witness passed to
+/// Caller-asserted external trust-anchor checkpoint passed to
 /// [`LocalFloorStore::commit_anchored_advance`].
 ///
-/// Separates an externally authenticated trust-anchor checkpoint from an unverified
-/// [`FloorCheckpoint`] value and enforces that its epoch lies within
-/// `1..=MAX_ADMITTED_FLOOR_EPOCH`.
+/// # Validation Boundary
+///
+/// `AssertedAnchor` is a type-level boundary that distinguishes an externally verified
+/// trust-anchor checkpoint from a raw [`FloorCheckpoint`]. Constructing an `AssertedAnchor`
+/// validates **only** that `checkpoint.epoch` lies within `1..=MAX_ADMITTED_FLOOR_EPOCH`.
+///
+/// Cryptographic authenticity (signature and trust-root verification, quorum/threshold checks)
+/// and freshness (fetching the current external anchor head rather than replaying a stale
+/// acknowledgement) remain strictly the caller's responsibility before calling
+/// [`Self::asserted_verified`].
+///
+/// # Examples
+///
+/// ```
+/// use munio_contracts::digest::Sha512Digest;
+/// use munio_contracts::ids::TenantId;
+/// use munio_contracts::ports::FloorCheckpoint;
+/// use munio_store_local::AssertedAnchor;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // Obtain and cryptographically verify the checkpoint against the tenant's trusted anchor
+/// // root before wrapping it; `AssertedAnchor::asserted_verified` checks only epoch bounds.
+/// let externally_verified = FloorCheckpoint {
+///     tenant_id: TenantId::parse("11111111-2222-3333-4444-555555555501")?,
+///     epoch: 42,
+///     state_digest: Sha512Digest::from_bytes([0x42; 64]),
+/// };
+/// let anchor = AssertedAnchor::asserted_verified(externally_verified)?;
+/// assert_eq!(anchor.checkpoint().epoch, 42);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedAnchor(FloorCheckpoint);
+pub struct AssertedAnchor(FloorCheckpoint);
 
-impl VerifiedAnchor {
-    /// Wrap a cryptographically verified external trust-anchor checkpoint after validating its
-    /// epoch bounds (`1..=MAX_ADMITTED_FLOOR_EPOCH`).
+impl AssertedAnchor {
+    /// Wrap a caller-verified external trust-anchor checkpoint after validating its epoch bounds
+    /// (`1..=MAX_ADMITTED_FLOOR_EPOCH`).
     ///
-    /// Callers MUST invoke this constructor only after verifying the anchor checkpoint's
-    /// cryptographic authenticity against the tenant's trusted anchor root.
+    /// This constructor performs **only** epoch-range validation; it does **not** perform
+    /// cryptographic signature or freshness verification. Callers MUST invoke this constructor
+    /// only after verifying the checkpoint's cryptographic authenticity and freshness against the
+    /// tenant's trusted anchor root.
     ///
     /// # Errors
     ///
@@ -133,13 +164,13 @@ impl VerifiedAnchor {
     pub fn asserted_verified(checkpoint: FloorCheckpoint) -> Result<Self, LocalStoreError> {
         if checkpoint.epoch == 0 || checkpoint.epoch > MAX_ADMITTED_FLOOR_EPOCH {
             return Err(LocalStoreError::InvalidInput(
-                "verified anchor epoch must be in 1..=MAX_ADMITTED_FLOOR_EPOCH",
+                "asserted anchor epoch must be in 1..=MAX_ADMITTED_FLOOR_EPOCH",
             ));
         }
         Ok(Self(checkpoint))
     }
 
-    /// Borrow the underlying verified [`FloorCheckpoint`].
+    /// Borrow the underlying caller-asserted [`FloorCheckpoint`].
     #[must_use]
     pub fn checkpoint(&self) -> &FloorCheckpoint {
         &self.0
@@ -1692,7 +1723,7 @@ impl LocalFloorStore {
                 ));
             }
             if let Some(ref anchor) = wal_entry.anchor {
-                let _ = VerifiedAnchor::asserted_verified(anchor.clone())?;
+                let _ = AssertedAnchor::asserted_verified(anchor.clone())?;
             }
             let _ = evaluate_trust_floor(current.as_ref(), wal_entry.anchor.as_ref(), &target)?;
             validate_anchored_epoch_ceiling_and_step(
@@ -2657,7 +2688,7 @@ impl LocalFloorStore {
     /// - `ack` MUST always be [`AnchorAckState::AssertedVerified`] matching every coordinate and
     ///   digest of `pending`; passing `anchor: None` never bypasses acknowledgement validation or
     ///   local monotonic successor admission.
-    /// - Passing `anchor: Some(latest)` (wrapped as a [`VerifiedAnchor`]) additionally enforces
+    /// - Passing `anchor: Some(latest)` (wrapped as an [`AssertedAnchor`]) additionally enforces
     ///   freshness against an independently obtained latest external anchor checkpoint
     ///   (`AnchorEpochAhead` and `AnchorDigestMismatch` checks in [`evaluate_trust_floor`]).
     /// - Passing `anchor: None` omits that external latest-checkpoint comparison and is valid only
@@ -2679,7 +2710,7 @@ impl LocalFloorStore {
         pending: &PendingAdvance,
         ack: &AnchorAckState,
         next: FloorCheckpoint,
-        anchor: Option<&VerifiedAnchor>,
+        anchor: Option<&AssertedAnchor>,
     ) -> Result<(), LocalStoreError> {
         if next.tenant_id != pending.tenant_id
             || next.epoch != pending.sequence
@@ -2702,7 +2733,7 @@ impl LocalFloorStore {
         if !pending_entries.iter().any(|item| item == pending) {
             return Err(LocalStoreError::PendingIntentRequired);
         }
-        let anchor_cp = anchor.map(VerifiedAnchor::checkpoint);
+        let anchor_cp = anchor.map(AssertedAnchor::checkpoint);
         let _ = evaluate_trust_floor(current.as_ref(), anchor_cp, &next)?;
         validate_anchored_epoch_ceiling_and_step(
             current.as_ref().map_or(0, |cp| cp.epoch),
@@ -3000,8 +3031,8 @@ mod tests {
         Sha512Digest::from_bytes([byte; 64])
     }
 
-    fn verified_anchor(cp: &FloorCheckpoint) -> Result<VerifiedAnchor, LocalStoreError> {
-        VerifiedAnchor::asserted_verified(cp.clone())
+    fn asserted_anchor(cp: &FloorCheckpoint) -> Result<AssertedAnchor, LocalStoreError> {
+        AssertedAnchor::asserted_verified(cp.clone())
     }
 
     fn make_pending_and_ack(
@@ -3052,7 +3083,7 @@ mod tests {
         ));
         // Commit without durable pending intent fails closed with PendingIntentRequired.
         assert!(matches!(
-            store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?)),
+            store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?)),
             Err(LocalStoreError::PendingIntentRequired)
         ));
         assert_eq!(store.current_floor(&tenant)?, None);
@@ -3071,7 +3102,7 @@ mod tests {
         ));
 
         // Commit epoch 1 and verify pending intent is compacted cleanly.
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         assert_eq!(store.current_floor(&tenant)?, Some(cp1.clone()));
         assert!(store.recover_pending()?.is_empty());
         assert!(!dir.join(COMMIT_WAL_FILE).exists());
@@ -3118,7 +3149,7 @@ mod tests {
 
         let (p2, ack2, cp2) = make_pending_and_ack(&tenant, 2, 0x22);
         store.record_pending_intent(&p2)?;
-        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?))?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?))?;
 
         let reopened = LocalFloorStore::open(&dir)?;
         assert_eq!(reopened.current_floor(&tenant)?, Some(cp2.clone()));
@@ -3183,7 +3214,7 @@ mod tests {
                 &pending,
                 &ack,
                 cp1.clone(),
-                Some(&verified_anchor(&ahead_anchor)?)
+                Some(&asserted_anchor(&ahead_anchor)?)
             ),
             Err(LocalStoreError::Kernel(KernelError::AnchorEpochAhead {
                 anchor: 2,
@@ -3219,7 +3250,7 @@ mod tests {
             &pending,
             &ack,
             cp1.clone(),
-            Some(&verified_anchor(&cp1)?),
+            Some(&asserted_anchor(&cp1)?),
         )?;
         assert_eq!(store.current_floor(&tenant)?, Some(cp1));
         assert!(store.recover_pending()?.is_empty());
@@ -3411,7 +3442,7 @@ mod tests {
                     &p1,
                     &ack1,
                     cp1.clone(),
-                    Some(&verified_anchor(&cp1)?),
+                    Some(&asserted_anchor(&cp1)?),
                 )?;
                 expected_journal.push(cp1.clone());
             }
@@ -3420,7 +3451,7 @@ mod tests {
                 &p5,
                 &ack5,
                 cp5.clone(),
-                Some(&verified_anchor(anchor)?),
+                Some(&asserted_anchor(anchor)?),
             )?;
             expected_journal.push(cp5.clone());
 
@@ -3442,7 +3473,7 @@ mod tests {
                     &p1,
                     &ack1,
                     cp1.clone(),
-                    Some(&verified_anchor(&cp1)?),
+                    Some(&asserted_anchor(&cp1)?),
                 )?;
             }
             crash_store.record_pending_intent(&p5)?;
@@ -3542,13 +3573,13 @@ mod tests {
                     } else {
                         store.record_pending_intent(&pending)?;
                     }
-                    let verified_anchor_opt =
-                        anchor_cp.as_ref().map(verified_anchor).transpose()?;
+                    let asserted_anchor_opt =
+                        anchor_cp.as_ref().map(asserted_anchor).transpose()?;
                     let live_res = store.commit_anchored_advance(
                         &pending,
                         &ack,
                         candidate_cp.clone(),
-                        verified_anchor_opt.as_ref(),
+                        asserted_anchor_opt.as_ref(),
                     );
                     match (&expected, &live_res) {
                         (Ok(_), Ok(())) => {
@@ -4181,7 +4212,7 @@ mod tests {
             &r1_s1,
             &a1_s1,
             cp1.clone(),
-            Some(&verified_anchor(&cp1)?),
+            Some(&asserted_anchor(&cp1)?),
         )?;
 
         // Role 2 cannot record sequence <= current tenant floor (1).
@@ -4206,7 +4237,7 @@ mod tests {
             &r2_s2,
             &a2_s2,
             cp2.clone(),
-            Some(&verified_anchor(&cp2)?),
+            Some(&asserted_anchor(&cp2)?),
         )?;
 
         let (r1_s3, a1_s3, cp3) = make_role(2, 1, 3, 0x33);
@@ -4215,7 +4246,7 @@ mod tests {
             &r1_s3,
             &a1_s3,
             cp3.clone(),
-            Some(&verified_anchor(&cp3)?),
+            Some(&asserted_anchor(&cp3)?),
         )?;
 
         assert_eq!(store.current_floor(&tenant)?, Some(cp3.clone()));
@@ -4252,15 +4283,15 @@ mod tests {
         );
 
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         store.record_pending_intent(&p2)?;
-        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?))?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?))?;
 
         // `floors.journal` is now at exact capacity (2 lines with 1 reclaimable historical line);
         // committing epoch 3 automatically compacts `floors.journal` into `floors.journal.gen.00000001`
         // (archiving `[cp1, cp2]`, retaining `[cp2]`) and commits `cp3` cleanly.
         store.record_pending_intent(&p3)?;
-        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&verified_anchor(&cp3)?))?;
+        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&asserted_anchor(&cp3)?))?;
         let archived = fs::read_to_string(dir.join("floors.journal.gen.00000001"))?;
         assert_eq!(
             parse_floor_journal_lines(&archived)?,
@@ -4293,7 +4324,7 @@ mod tests {
             store.record_pending_intent(&p6),
             Err(LocalStoreError::CapacityExceeded(_))
         ));
-        store.commit_anchored_advance(&p5, &ack5, cp5.clone(), Some(&verified_anchor(&cp5)?))?;
+        store.commit_anchored_advance(&p5, &ack5, cp5.clone(), Some(&asserted_anchor(&cp5)?))?;
         assert!(store.recover_pending()?.is_empty());
         // Capacity reclaimed in `pending.journal`: recording seq 6 now succeeds.
         store.record_pending_intent(&p6)?;
@@ -4324,7 +4355,7 @@ mod tests {
                 &p1,
                 &ack1,
                 cp1.clone(),
-                Some(&verified_anchor(&newer_external_anchor)?)
+                Some(&asserted_anchor(&newer_external_anchor)?)
             ),
             Err(LocalStoreError::Kernel(KernelError::AnchorEpochAhead {
                 anchor: 4,
@@ -4342,7 +4373,7 @@ mod tests {
                 &p1,
                 &ack1,
                 cp1.clone(),
-                Some(&verified_anchor(&mismatched_anchor)?)
+                Some(&asserted_anchor(&mismatched_anchor)?)
             ),
             Err(LocalStoreError::Kernel(KernelError::AnchorDigestMismatch))
         ));
@@ -4367,10 +4398,10 @@ mod tests {
         let mut store = LocalFloorStore::open(&dir)?;
         let (p1, ack1, cp1) = make_pending_and_ack(&tenant, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         let (p2, ack2, cp2) = make_pending_and_ack(&tenant, 2, 0x22);
         store.record_pending_intent(&p2)?;
-        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?))?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?))?;
 
         // Fresh store with absent `floors/` directory: corrupt WAL quarantines cleanly.
         let fresh_dir = temp_dir("repair-corrupt-wal-fresh");
@@ -4503,10 +4534,10 @@ mod tests {
 
         let (p1, ack1, cp1) = make_pending_and_ack(&tenant_a, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         let (p2, ack2, cp2) = make_pending_and_ack(&tenant_a, 2, 0x22);
         store.record_pending_intent(&p2)?;
-        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?))?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?))?;
 
         let floor_a_path = dir.join("floors").join(floor_file_name(&tenant_a));
         let (p3, ack3, cp3) = make_pending_and_ack(&tenant_a, 3, 0x33);
@@ -4536,7 +4567,7 @@ mod tests {
             Err(LocalStoreError::CorruptedRecord(_))
         ));
         assert!(matches!(
-            store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&verified_anchor(&cp3)?)),
+            store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&asserted_anchor(&cp3)?)),
             Err(LocalStoreError::CorruptedRecord(_))
         ));
 
@@ -4664,7 +4695,7 @@ mod tests {
         assert_eq!(reopened.current_floor(&tenant_a)?, Some(cp2.clone()));
         assert_eq!(reopened.read_journal()?, vec![cp1, cp2]);
         reopened.record_pending_intent(&p3)?;
-        reopened.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&verified_anchor(&cp3)?))?;
+        reopened.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&asserted_anchor(&cp3)?))?;
         assert_eq!(reopened.current_floor(&tenant_a)?, Some(cp3));
 
         // 6. A failed subsequent pending write invalidates cached durability so `recover_pending`
@@ -5320,10 +5351,10 @@ mod tests {
         let mut store = LocalFloorStore::open(&compact_dir)?;
         let (p1, ack1, cp1) = make_pending_and_ack(&tenant, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         let (p2, ack2, cp2) = make_pending_and_ack(&tenant, 2, 0x22);
         store.record_pending_intent(&p2)?;
-        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?))?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?))?;
 
         fault_injection::fail_next_file_syncs(1);
         assert!(matches!(
@@ -5364,7 +5395,7 @@ mod tests {
                 &pending,
                 &ack,
                 cp.clone(),
-                Some(&verified_anchor(&cp)?),
+                Some(&asserted_anchor(&cp)?),
             )?;
             latest = Some(cp);
         }
@@ -5392,7 +5423,7 @@ mod tests {
         let mut peer = LocalFloorStore::open(&dir)?;
         let (p41, ack41, cp41) = make_pending_and_ack(&tenant, 41, 0x41);
         peer.record_pending_intent(&p41)?;
-        peer.commit_anchored_advance(&p41, &ack41, cp41.clone(), Some(&verified_anchor(&cp41)?))?;
+        peer.commit_anchored_advance(&p41, &ack41, cp41.clone(), Some(&asserted_anchor(&cp41)?))?;
         assert_eq!(store.current_floor(&tenant)?, Some(cp41.clone()));
         assert_eq!(store.current_floor(&tenant)?, Some(cp41));
         #[cfg(unix)]
@@ -5550,7 +5581,7 @@ mod tests {
         let mut store = LocalFloorStore::open(&dir)?;
         let (p1, ack1, cp1) = make_pending_and_ack(&tenant, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         drop(store);
 
         // Plant macOS `.DS_Store` inside `floors/`: normal open & read MUST fail closed.
@@ -5650,11 +5681,11 @@ mod tests {
 
         // Commit 3 advances for t1 (60% utilization): still below 80% high-water.
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         for epoch in 2..=3u64 {
             let (p, ack, cp) = make_pending_and_ack(&t1, epoch, epoch as u8);
             store.record_pending_intent(&p)?;
-            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&verified_anchor(&cp)?))?;
+            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
         }
         let s3 = store.journal_status()?;
         assert_eq!(s3.active_bytes, floor_line_len * 3);
@@ -5666,7 +5697,7 @@ mod tests {
         // Commit 4th advance (80% utilization >= high-water): early warning triggers!
         let (p4, ack4, cp4) = make_pending_and_ack(&t1, 4, 0x44);
         store.record_pending_intent(&p4)?;
-        store.commit_anchored_advance(&p4, &ack4, cp4.clone(), Some(&verified_anchor(&cp4)?))?;
+        store.commit_anchored_advance(&p4, &ack4, cp4.clone(), Some(&asserted_anchor(&cp4)?))?;
         let s4 = store.journal_status()?;
         assert!(s4.compaction_recommended);
         assert!(!s4.retained_exceeds_high_water);
@@ -5704,14 +5735,14 @@ mod tests {
             &ta_p,
             &ta_ack,
             ta_cp.clone(),
-            Some(&verified_anchor(&ta_cp)?),
+            Some(&asserted_anchor(&ta_cp)?),
         )?;
         tight.record_pending_intent(&tb_p)?;
         tight.commit_anchored_advance(
             &tb_p,
             &tb_ack,
             tb_cp.clone(),
-            Some(&verified_anchor(&tb_cp)?),
+            Some(&asserted_anchor(&tb_cp)?),
         )?;
         // Reopen with tight max_bytes = floor_line_len * 2 (2 retained tenants = 100% >= 80%).
         let mut tight_reopened =
@@ -5822,7 +5853,7 @@ mod tests {
         // perform a full reload (never incremental from empty).
         let (p1, ack1, cp1) = make_pending_and_ack(&t1, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         assert_eq!(reader.current_floor(&t1)?, Some(cp1.clone()));
         let (noop0, inc0, full0) = reader.floor_sync_stats()?;
         assert_eq!((noop0, inc0, full0), (0, 0, 1));
@@ -5844,7 +5875,7 @@ mod tests {
         // (incremental sync).
         let (p2, ack2, cp2) = make_pending_and_ack(&t1, 2, 0x22);
         store.record_pending_intent(&p2)?;
-        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?))?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?))?;
         assert_eq!(reader.current_floor(&t1)?, Some(cp2.clone()));
         #[cfg(unix)]
         assert_eq!(reader.floor_sync_stats()?, (1, 1, 2));
@@ -5854,7 +5885,7 @@ mod tests {
         // incremental across different inodes).
         let (p3, ack3, cp3) = make_pending_and_ack(&t1, 3, 0x33);
         store.record_pending_intent(&p3)?;
-        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&verified_anchor(&cp3)?))?;
+        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&asserted_anchor(&cp3)?))?;
         let journal_bytes = fs::read(dir.join(FLOORS_JOURNAL_FILE))?;
         let _ = atomic_write_raw_unchecked(&dir, FLOORS_JOURNAL_FILE, &journal_bytes, req)?;
         assert_eq!(reader.current_floor(&t1)?, Some(cp3.clone()));
@@ -6024,7 +6055,7 @@ mod tests {
         for epoch in 1..=(line_capacity as u64) {
             let (p, ack, cp) = make_pending_and_ack(&t_noisy, epoch, epoch as u8);
             store.record_pending_intent(&p)?;
-            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&verified_anchor(&cp)?))?;
+            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
         }
         assert!(
             store.journal_status()?.active_bytes + floor_line_len > max_bytes,
@@ -6036,7 +6067,7 @@ mod tests {
         // `floors.journal` automatically under the exclusive lock and archives Tenant A's history.
         let (pb, ackb, cpb) = make_pending_and_ack(&t_sibling, 1, 0xB1);
         store.record_pending_intent(&pb)?;
-        store.commit_anchored_advance(&pb, &ackb, cpb.clone(), Some(&verified_anchor(&cpb)?))?;
+        store.commit_anchored_advance(&pb, &ackb, cpb.clone(), Some(&asserted_anchor(&cpb)?))?;
         assert!(dir.join("floors.journal.gen.00000001").exists());
         assert_eq!(store.current_floor(&t_sibling)?, Some(cpb.clone()));
         assert_eq!(
@@ -6062,14 +6093,14 @@ mod tests {
             &pb1,
             &ackb1,
             cpb1.clone(),
-            Some(&verified_anchor(&cpb1)?),
+            Some(&asserted_anchor(&cpb1)?),
         )?;
         tight.record_pending_intent(&pa1)?;
         tight.commit_anchored_advance(
             &pa1,
             &acka1,
             cpa1.clone(),
-            Some(&verified_anchor(&cpa1)?),
+            Some(&asserted_anchor(&cpa1)?),
         )?;
         let journal_before_tight_fail = fs::read(tight_dir.join(FLOORS_JOURNAL_FILE))?;
         // Record a pending intent for epoch 2 under larger budget, then reopen with
@@ -6089,7 +6120,7 @@ mod tests {
                 &pa2,
                 &acka2,
                 cpa2.clone(),
-                Some(&verified_anchor(&cpa2)?)
+                Some(&asserted_anchor(&cpa2)?)
             ),
             Err(LocalStoreError::CapacityExceeded(_))
         ));
@@ -6118,7 +6149,7 @@ mod tests {
         let mut store = LocalFloorStore::open(&dir)?;
         let (p1, ack1, cp1) = make_pending_and_ack(&t, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         let (p2, ack2, cp2) = make_pending_and_ack(&t, 2, 0x22);
 
         // Tamper `.munio-store-kind` in place -> StoreKindMismatch across reads and writes.
@@ -6180,7 +6211,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?)),
+            store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?)),
             Err(LocalStoreError::StoreKindMismatch {
                 expected: "munio-floor-store-v1",
                 ..
@@ -6206,7 +6237,7 @@ mod tests {
             Err(LocalStoreError::StoreNotFound)
         ));
         assert!(matches!(
-            store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?)),
+            store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?)),
             Err(LocalStoreError::StoreNotFound)
         ));
         assert!(!dir.exists());
@@ -6267,7 +6298,7 @@ mod tests {
                     &p1,
                     &ack1,
                     cp1.clone(),
-                    Some(&verified_anchor(&cp1)?)
+                    Some(&asserted_anchor(&cp1)?)
                 ),
                 Err(LocalStoreError::Io(_))
             ));
@@ -6279,7 +6310,7 @@ mod tests {
         // 2. Normal advance + `compact_floor_journal` warms the cache so the very next
         //    `current_floor()` takes the Unix noop fast path without a full reload.
         store.record_pending_intent(&p2)?;
-        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?))?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?))?;
         let (_, _, full_before) = store.floor_sync_stats()?;
         let _ = store.compact_floor_journal()?;
         assert_eq!(store.current_floor(&t)?, Some(cp2.clone()));
@@ -6296,7 +6327,7 @@ mod tests {
         //    while leaving compacted state durable on disk.
         let (p3, ack3, cp3) = make_pending_and_ack(&t, 3, 0x33);
         store.record_pending_intent(&p3)?;
-        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&verified_anchor(&cp3)?))?;
+        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&asserted_anchor(&cp3)?))?;
         {
             let _fault = fault_injection::arm();
             fault_injection::fail_next_floor_cache_refreshes(1);
@@ -6321,7 +6352,7 @@ mod tests {
         let (p2, _, cp2) = make_pending_and_ack(&t, 2, 0x22);
         let (p3, _, _) = make_pending_and_ack(&t, 3, 0x33);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
 
         let floor_path = dir.join("floors").join(floor_file_name(&t));
         let journal_path = dir.join(FLOORS_JOURNAL_FILE);
@@ -6585,7 +6616,7 @@ mod tests {
             &pending_1,
             &ack_1,
             cp_1.clone(),
-            Some(&verified_anchor(&cp_1)?),
+            Some(&asserted_anchor(&cp_1)?),
         )?;
         drop(store);
 
@@ -6693,7 +6724,7 @@ mod tests {
 
         let (p1, ack1, cp1) = make_pending_and_ack(&t1, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
 
         // Record an unresolved future intent for t2 (must be retained across repair).
         let (p2_t2, _, _) = make_pending_and_ack(&t2, 2, 0x22);
@@ -6731,10 +6762,10 @@ mod tests {
 
         let (p1, ack1, cp1) = make_pending_and_ack(&t, 1, 0x01);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         let (p2, ack2, cp2) = make_pending_and_ack(&t, 2, 0x02);
         store.record_pending_intent(&p2)?;
-        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&verified_anchor(&cp2)?))?;
+        store.commit_anchored_advance(&p2, &ack2, cp2.clone(), Some(&asserted_anchor(&cp2)?))?;
 
         // First compaction archives generation 1; immediate repeat compaction is a no-op with zero
         // extra archives.
@@ -6757,7 +6788,7 @@ mod tests {
         }
         let (p3, ack3, cp3) = make_pending_and_ack(&t, 3, 0x03);
         store.record_pending_intent(&p3)?;
-        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&verified_anchor(&cp3)?))?;
+        store.commit_anchored_advance(&p3, &ack3, cp3.clone(), Some(&asserted_anchor(&cp3)?))?;
         assert!(matches!(
             store.compact_floor_journal(),
             Err(LocalStoreError::CapacityExceeded(_))
@@ -6891,7 +6922,7 @@ mod tests {
             &max_pending,
             &max_ack,
             max_cp.clone(),
-            Some(&verified_anchor(&max_cp)?),
+            Some(&asserted_anchor(&max_cp)?),
         )?;
         assert_eq!(store.current_floor(&t)?, Some(max_cp.clone()));
         assert!(!dir.join(COMMIT_WAL_FILE).exists());
@@ -6953,7 +6984,7 @@ mod tests {
         let mut store = LocalFloorStore::open(&dir)?;
         let (p1, ack1, cp1) = make_pending_and_ack(&t, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
 
         // Poison `floor_cache` mutex and verify reads/mutations fail closed with `PoisonedState`.
         let poison_cache = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -7051,7 +7082,7 @@ mod tests {
         for _ in 0..8 {
             let (p, ack, cp) = make_pending_and_ack(&t_noisy, epoch, (epoch as u8).wrapping_add(1));
             store.record_pending_intent(&p)?;
-            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&verified_anchor(&cp)?))?;
+            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
             epoch += 1;
         }
         let archives_before_sibling = list_generation_files(&dir, FLOORS_JOURNAL_FILE)?;
@@ -7067,7 +7098,7 @@ mod tests {
             &p_extra,
             &ack_extra,
             cp_extra.clone(),
-            Some(&verified_anchor(&cp_extra)?),
+            Some(&asserted_anchor(&cp_extra)?),
         )?;
         epoch += 1;
         if store.journal_status()?.reclaimable_bytes == 0 {
@@ -7077,7 +7108,7 @@ mod tests {
                 &p_fill,
                 &ack_fill,
                 cp_fill.clone(),
-                Some(&verified_anchor(&cp_fill)?),
+                Some(&asserted_anchor(&cp_fill)?),
             )?;
             epoch += 1;
         }
@@ -7091,7 +7122,7 @@ mod tests {
         while store.journal_status()?.active_bytes + floor_line_len <= max_bytes {
             let (p, ack, cp) = make_pending_and_ack(&t_noisy, epoch, (epoch as u8).wrapping_add(9));
             store.record_pending_intent(&p)?;
-            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&verified_anchor(&cp)?))?;
+            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
             epoch += 1;
         }
         let archives_pre_sibling = list_generation_files(&dir, FLOORS_JOURNAL_FILE)?;
@@ -7103,7 +7134,7 @@ mod tests {
         // total retained archives stay bounded at 2.
         let (ps, acks, cps) = make_pending_and_ack(&t_sibling, 1, 0x77);
         store.record_pending_intent(&ps)?;
-        store.commit_anchored_advance(&ps, &acks, cps.clone(), Some(&verified_anchor(&cps)?))?;
+        store.commit_anchored_advance(&ps, &acks, cps.clone(), Some(&asserted_anchor(&cps)?))?;
         assert_eq!(store.current_floor(&t_sibling)?, Some(cps));
         let archives_post_sibling = list_generation_files(&dir, FLOORS_JOURNAL_FILE)?;
         assert_eq!(archives_post_sibling.len(), 2);
@@ -7147,7 +7178,7 @@ mod tests {
 
         let (p1, ack1, cp1) = make_pending_and_ack(&t1, 1, 0x11);
         store.record_pending_intent(&p1)?;
-        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified_anchor(&cp1)?))?;
+        store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
         let (p2, _, _) = make_pending_and_ack(&t2, 1, 0x22);
         store.record_pending_intent(&p2)?;
         drop(store);
@@ -7194,7 +7225,7 @@ mod tests {
         for epoch in 1..=60u64 {
             let (p, ack, cp) = make_pending_and_ack(&t, epoch, (epoch as u8).wrapping_add(1));
             store.record_pending_intent(&p)?;
-            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&verified_anchor(&cp)?))?;
+            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
         }
         let journal_path = dir.join(FLOORS_JOURNAL_FILE);
         let original = fs::read(&journal_path)?;
@@ -7286,7 +7317,7 @@ mod tests {
                 &pending,
                 &ack,
                 cp.clone(),
-                Some(&verified_anchor(&cp)?),
+                Some(&asserted_anchor(&cp)?),
             )?;
         }
         assert_eq!(
@@ -7306,7 +7337,7 @@ mod tests {
             &p1,
             &ack1,
             cp1.clone(),
-            Some(&verified_anchor(&cp1)?),
+            Some(&asserted_anchor(&cp1)?),
         )?;
         let floor_path = oversize_dir.join("floors").join(floor_file_name(&t2));
         fs::write(
@@ -7392,11 +7423,11 @@ mod tests {
     }
 
     #[test]
-    fn verified_anchor_and_epoch_step_bounds_fail_closed_across_intake_commit_and_wal()
+    fn asserted_anchor_and_epoch_step_bounds_fail_closed_across_intake_commit_and_wal()
     -> Result<(), LocalStoreError> {
         let tenant = sample_tenant("f4")?;
 
-        // 1. `VerifiedAnchor::asserted_verified` enforces `1..=MAX_ADMITTED_FLOOR_EPOCH`.
+        // 1. `AssertedAnchor::asserted_verified` enforces `1..=MAX_ADMITTED_FLOOR_EPOCH`.
         for bad_epoch in [0u64, MAX_ADMITTED_FLOOR_EPOCH + 1, u64::MAX] {
             let bad_cp = FloorCheckpoint {
                 tenant_id: tenant.clone(),
@@ -7404,7 +7435,7 @@ mod tests {
                 state_digest: digest(0x01),
             };
             assert!(matches!(
-                VerifiedAnchor::asserted_verified(bad_cp),
+                AssertedAnchor::asserted_verified(bad_cp),
                 Err(LocalStoreError::InvalidInput(_))
             ));
         }
@@ -7414,8 +7445,8 @@ mod tests {
                 epoch: ok_epoch,
                 state_digest: digest(0x02),
             };
-            let verified = VerifiedAnchor::asserted_verified(ok_cp.clone())?;
-            assert_eq!(verified.checkpoint(), &ok_cp);
+            let asserted = AssertedAnchor::asserted_verified(ok_cp.clone())?;
+            assert_eq!(asserted.checkpoint(), &ok_cp);
         }
 
         // 2. Zero-sequence pending intents fail closed before consuming a 1-slot tenant quota.
@@ -7446,7 +7477,7 @@ mod tests {
             &p_exact_delta_empty,
             &ack_exact_empty,
             cp_exact_empty.clone(),
-            Some(&verified_anchor(&cp_exact_empty)?),
+            Some(&asserted_anchor(&cp_exact_empty)?),
         )?;
         assert_eq!(store.current_floor(&tenant)?, Some(cp_exact_empty.clone()));
 
@@ -7459,7 +7490,7 @@ mod tests {
             &p5,
             &ack5,
             cp5.clone(),
-            Some(&verified_anchor(&cp5)?),
+            Some(&asserted_anchor(&cp5)?),
         )?;
         let (p_over_rel, ack_over_rel, cp_over_rel) =
             make_pending_and_ack(&tenant, 5 + MAX_ANCHORED_EPOCH_ADVANCE + 1, 0x06);
@@ -7478,7 +7509,7 @@ mod tests {
                 &p_over_rel,
                 &ack_over_rel,
                 cp_over_rel.clone(),
-                Some(&verified_anchor(&cp_over_rel)?),
+                Some(&asserted_anchor(&cp_over_rel)?),
             ),
             Err(LocalStoreError::InvalidInput(_))
         ));
@@ -7492,7 +7523,7 @@ mod tests {
             &p_ok_rel,
             &ack_ok_rel,
             cp_ok_rel.clone(),
-            Some(&verified_anchor(&cp_ok_rel)?),
+            Some(&asserted_anchor(&cp_ok_rel)?),
         )?;
         assert_eq!(rel_store.current_floor(&tenant)?, Some(cp_ok_rel));
 
@@ -7518,7 +7549,7 @@ mod tests {
             &p_at_ceil,
             &ack_at_ceil,
             cp_at_ceil.clone(),
-            Some(&verified_anchor(&cp_at_ceil)?),
+            Some(&asserted_anchor(&cp_at_ceil)?),
         )?;
         assert_eq!(ceil_store.current_floor(&tenant)?, Some(cp_at_ceil.clone()));
         let (p_over_ceil, ack_over_ceil, cp_over_ceil) =
@@ -7643,7 +7674,7 @@ mod tests {
         // sync failure on the `ensure_pending_durable_locked` rewrite: `commit_anchored_advance`
         // MUST fail closed BEFORE publishing `commit.wal`.
         let mut handle_b = LocalFloorStore::open(&dir)?;
-        let verified = verified_anchor(&cp1)?;
+        let verified = asserted_anchor(&cp1)?;
         fault_injection::fail_next_file_syncs(1);
         assert!(matches!(
             handle_b.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&verified)),
@@ -7677,7 +7708,7 @@ mod tests {
         for epoch in 1..=2u64 {
             let (p, ack, cp) = make_pending_and_ack(&tenant, epoch, epoch as u8);
             store.record_pending_intent(&p)?;
-            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&verified_anchor(&cp)?))?;
+            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
         }
         assert!(!dir.join(FLOORS_GENERATIONS_META_FILE).exists());
 
@@ -7685,7 +7716,7 @@ mod tests {
             let expected_gen = (idx as u64) + 1;
             let (p, ack, cp) = make_pending_and_ack(&tenant, epoch, epoch as u8);
             store.record_pending_intent(&p)?;
-            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&verified_anchor(&cp)?))?;
+            store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
             let archives = list_generation_files(&dir, FLOORS_JOURNAL_FILE)?;
             assert_eq!(
                 archives,
@@ -7708,7 +7739,7 @@ mod tests {
                 .with_archive_limits(1, 1)?;
         let (p6, ack6, cp6) = make_pending_and_ack(&tenant, 6, 0x06);
         store.record_pending_intent(&p6)?;
-        store.commit_anchored_advance(&p6, &ack6, cp6.clone(), Some(&verified_anchor(&cp6)?))?;
+        store.commit_anchored_advance(&p6, &ack6, cp6.clone(), Some(&asserted_anchor(&cp6)?))?;
         assert_eq!(
             list_generation_files(&dir, FLOORS_JOURNAL_FILE)?,
             vec!["floors.journal.gen.00000004".to_string()]
@@ -7734,7 +7765,7 @@ mod tests {
                 .with_archive_limits(1, 1)?;
         let (p7, ack7, cp7) = make_pending_and_ack(&tenant, 7, 0x07);
         store.record_pending_intent(&p7)?;
-        store.commit_anchored_advance(&p7, &ack7, cp7.clone(), Some(&verified_anchor(&cp7)?))?;
+        store.commit_anchored_advance(&p7, &ack7, cp7.clone(), Some(&asserted_anchor(&cp7)?))?;
         assert_eq!(
             list_generation_files(&dir, FLOORS_JOURNAL_FILE)?,
             vec!["floors.journal.gen.00000005".to_string()]
