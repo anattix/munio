@@ -1761,7 +1761,7 @@ fn current_utc_date() -> Result<(u32, u32, u32), String> {
     Ok(civil_from_unix_days(days))
 }
 
-fn parse_iso_date_ymd(raw: &str) -> Result<(u32, u32, u32), String> {
+pub(crate) fn parse_iso_date_ymd(raw: &str) -> Result<(u32, u32, u32), String> {
     let bytes = raw.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return Err("invalid-governance-exception-date".to_owned());
@@ -2440,6 +2440,33 @@ pub(crate) fn validate_custody_seal_source_usage(
     Ok(())
 }
 
+/// Validate `[gates.kani_proofs]` schema and its cover-witness exemption retirement policy
+/// (registered owner role and non-overdue review date).
+pub(crate) fn validate_kani_gate_policy(
+    gates_toml: &str,
+    identities_toml: &str,
+    today_utc: (u32, u32, u32),
+) -> Result<(), String> {
+    let kani_cfg = crate::evidence::parse_kani_gate_config(gates_toml)?;
+    let Some(exemption) = kani_cfg.cover_exemption_policy else {
+        return Ok(());
+    };
+    let registered_roles: BTreeSet<String> =
+        extract_toml_array(identities_toml, "roles", "registered")
+            .map(|arr| parse_string_list(&arr))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    if !registered_roles.contains(&exemption.owner) {
+        return Err("unregistered-kani-cover-exempt-owner".to_owned());
+    }
+    let review_by = parse_iso_date_ymd(&exemption.review_date)?;
+    if review_by < today_utc {
+        return Err("overdue-kani-cover-exempt-review-date".to_owned());
+    }
+    Ok(())
+}
+
 /// Execute all governance policy checks against `repo_root`.
 pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let deny_toml = read_text(repo_root, "deny.toml")?;
@@ -2457,7 +2484,9 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_release_provenance(&gatekeeper_toml)?;
     let gatekeeper_policy = crate::evidence::parse_gatekeeper_policy(&gatekeeper_toml)?;
     let identity_registry = crate::evidence::parse_identity_registry(&identities_toml)?;
+    let today_utc = current_utc_date()?;
     validate_registered_roles(&gates_toml, &identities_toml)?;
+    validate_kani_gate_policy(&gates_toml, &identities_toml, today_utc)?;
     validate_pr_hygiene_gates_for_policy(
         &gates_toml,
         &ruleset_json,
@@ -2476,12 +2505,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let cargo_metadata_json = crate::quality::read_workspace_cargo_metadata(repo_root)?;
     validate_custody_seal_gate_allowlist(&gates_toml, &cargo_metadata_json)?;
     validate_custody_seal_source_usage(&gates_toml, &cargo_metadata_json)?;
-    validate_governance_exceptions(
-        repo_root,
-        &exceptions_toml,
-        &identities_toml,
-        current_utc_date()?,
-    )?;
+    validate_governance_exceptions(repo_root, &exceptions_toml, &identities_toml, today_utc)?;
     validate_adr_presence(repo_root)?;
     Ok(())
 }
@@ -5239,5 +5263,51 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn kani_gate_policy_enforces_registered_owner_and_non_overdue_review_date() {
+        let identities = "[roles]\nregistered = [\"safety\", \"architecture\"]\n";
+        let no_exemptions = "\
+[gates.kani_proofs]
+solver = \"cadical\"
+harness_timeout_seconds = 120
+harness_memory_limit_bytes = 1048576
+harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
+";
+        assert_eq!(
+            validate_kani_gate_policy(no_exemptions, identities, (2027, 3, 1)),
+            Ok(())
+        );
+
+        let valid = "\
+[gates.kani_proofs]
+solver = \"cadical\"
+harness_timeout_seconds = 120
+harness_memory_limit_bytes = 1048576
+harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
+cover_exempt_max_count = 1
+cover_exempt_owner = \"safety\"
+cover_exempt_tracking_issue = \"#14\"
+cover_exempt_review_date = \"2027-03-01\"
+cover_exempt_harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
+";
+        assert_eq!(
+            validate_kani_gate_policy(valid, identities, (2027, 3, 1)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_kani_gate_policy(valid, identities, (2027, 3, 2)),
+            Err("overdue-kani-cover-exempt-review-date".to_owned())
+        );
+
+        let bad_owner = valid.replace(
+            "cover_exempt_owner = \"safety\"",
+            "cover_exempt_owner = \"unknown\"",
+        );
+        assert_eq!(
+            validate_kani_gate_policy(&bad_owner, identities, (2027, 3, 1)),
+            Err("unregistered-kani-cover-exempt-owner".to_owned())
+        );
     }
 }

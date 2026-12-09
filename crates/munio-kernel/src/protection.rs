@@ -125,6 +125,8 @@ mod kani_proofs {
             assert_eq!(mode, PayloadMode::Clear);
             assert_eq!(suite, RequiredSuite::None);
         }
+        kani::cover!(class.is_protected());
+        kani::cover!(class == PayloadClass::Unprotected);
     }
 }
 

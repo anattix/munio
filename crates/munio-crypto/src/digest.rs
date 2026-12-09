@@ -1,7 +1,9 @@
 //! Public digest functions and domain-separated hashing helpers.
 
+pub use munio_contracts::digest::{DomainTag, DomainTagError};
+
 use munio_contracts::digest::{
-    DOMAIN_CAS_OBJECT_SHA256, DOMAIN_PLAN_CANONICAL_SHA512, Sha3_512Digest, Sha256Digest,
+    DOMAIN_CAS_OBJECT_SHA256_TAG, DOMAIN_PLAN_CANONICAL_SHA512_TAG, Sha3_512Digest, Sha256Digest,
     Sha512Digest,
 };
 
@@ -33,22 +35,36 @@ pub fn sha3_512(bytes: &[u8]) -> Sha3_512Digest {
     Sha3_512Digest::from_bytes(hasher.finalize())
 }
 
+/// Compute a streaming domain-separated SHA-512 digest over a validated NUL-terminated
+/// [`DomainTag`] without allocating a combined buffer.
+#[must_use]
+pub fn sha512_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Sha512Digest {
+    let mut hasher = Sha512Hasher::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(bytes);
+    Sha512Digest::from_bytes(hasher.finalize())
+}
+
 /// Compute the domain-separated SHA-512 digest of canonical MCJ-1 plan bytes.
 #[must_use]
 pub fn digest_plan_canonical(canonical_bytes: &[u8]) -> Sha512Digest {
-    let mut hasher = Sha512Hasher::new();
-    hasher.update(DOMAIN_PLAN_CANONICAL_SHA512);
-    hasher.update(canonical_bytes);
-    Sha512Digest::from_bytes(hasher.finalize())
+    sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, canonical_bytes)
+}
+
+/// Compute a streaming domain-separated SHA-256 digest over a validated NUL-terminated
+/// [`DomainTag`] without allocating a combined buffer.
+#[must_use]
+pub fn sha256_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Sha256Digest {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(bytes);
+    Sha256Digest::from_bytes(hasher.finalize())
 }
 
 /// Compute the domain-separated SHA-256 digest of a content-addressed storage object.
 #[must_use]
 pub fn digest_cas_object(payload: &[u8]) -> Sha256Digest {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(DOMAIN_CAS_OBJECT_SHA256);
-    hasher.update(payload);
-    Sha256Digest::from_bytes(hasher.finalize())
+    sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload)
 }
 
 #[cfg(test)]
@@ -117,6 +133,43 @@ mod tests {
             "8717b820fdf2bbc0fed0faf98805b43a9915ea68d45307183e0295de4ec71a3e230d8a80835039d90090d5c71230380dacca82dd0cfd71a6b9882c7fb4b157c8"
         );
         assert_ne!(digest_plan_canonical(payload), sha512(payload));
+        assert_eq!(
+            sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, payload),
+            digest_plan_canonical(payload)
+        );
+        assert_eq!(
+            sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload),
+            digest_cas_object(payload)
+        );
+        let mut combined = alloc::vec::Vec::with_capacity(
+            DOMAIN_CAS_OBJECT_SHA256_TAG.as_bytes().len() + payload.len(),
+        );
+        combined.extend_from_slice(DOMAIN_CAS_OBJECT_SHA256_TAG.as_bytes());
+        combined.extend_from_slice(payload);
+        assert_eq!(
+            sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload),
+            sha256(&combined)
+        );
+        assert_ne!(
+            sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload),
+            sha256(payload)
+        );
+        let tag_a = DomainTag::new(b"munio:test:a:sha256:v1\0");
+        let tag_b = DomainTag::new(b"munio:test:b:sha256:v1\0");
+        assert!(tag_a.is_ok());
+        assert!(tag_b.is_ok());
+        if let (Ok(a), Ok(b)) = (tag_a, tag_b) {
+            assert_ne!(sha256_domain(a, payload), sha256_domain(b, payload));
+            assert_ne!(sha512_domain(a, payload), sha512_domain(b, payload));
+        }
+        assert_eq!(
+            DomainTag::new(b"munio:test:unterminated"),
+            Err(DomainTagError::MissingPrefixOrTrailingNul)
+        );
+        assert_eq!(
+            DomainTag::new(b"munio:test\0interior\0"),
+            Err(DomainTagError::InteriorNul { index: 10 })
+        );
 
         assert_eq!(
             digest_cas_object(b"").to_hex(),

@@ -173,6 +173,19 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
     Ok(rules)
 }
 
+/// Non-increasing upper bound on Kani proof harnesses exempt from `kani::cover!` reachability
+/// witnesses while existing harnesses are retired under the tracked exemption issue.
+pub(crate) const MAX_KANI_COVER_EXEMPT_HARNESSES: usize = 26;
+
+/// Retirement metadata governing `[gates.kani_proofs].cover_exempt_harnesses`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KaniCoverExemptionPolicy {
+    pub(crate) max_count: usize,
+    pub(crate) owner: String,
+    pub(crate) tracking_issue: String,
+    pub(crate) review_date: String,
+}
+
 /// Parsed `[gates.kani_proofs]` configuration from `ci/gates.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KaniGateConfig {
@@ -180,6 +193,14 @@ pub(crate) struct KaniGateConfig {
     pub(crate) harness_timeout_seconds: u64,
     pub(crate) harness_memory_limit_bytes: u64,
     pub(crate) harnesses: Vec<KaniHarnessTarget>,
+    pub(crate) cover_exemption_policy: Option<KaniCoverExemptionPolicy>,
+}
+
+fn is_valid_tracking_issue_ref(raw: &str) -> bool {
+    let Some(digits) = raw.strip_prefix('#') else {
+        return false;
+    };
+    !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A single bounded Kani proof target mapped to its Cargo package.
@@ -187,26 +208,42 @@ pub(crate) struct KaniGateConfig {
 pub(crate) struct KaniHarnessTarget {
     pub(crate) package: String,
     pub(crate) harness: String,
+    pub(crate) require_cover: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KaniArrayField {
+    Harnesses,
+    CoverExemptHarnesses,
 }
 
 /// Parse `[gates.kani_proofs]` from `ci/gates.toml`, failing closed on missing or invalid fields.
 pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig, String> {
     let mut in_section = false;
-    let mut in_harnesses = false;
+    let mut active_array: Option<KaniArrayField> = None;
     let mut solver: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut memory_limit_bytes: Option<u64> = None;
     let mut raw_harnesses: Vec<String> = Vec::new();
+    let mut raw_cover_exempt: Vec<String> = Vec::new();
+    let mut cover_exempt_max_count: Option<usize> = None;
+    let mut cover_exempt_owner: Option<String> = None;
+    let mut cover_exempt_tracking_issue: Option<String> = None;
+    let mut cover_exempt_review_date: Option<String> = None;
 
     for raw_line in gates_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
         if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if in_harnesses {
+            if let Some(field) = active_array {
+                let name = match field {
+                    KaniArrayField::Harnesses => "harnesses",
+                    KaniArrayField::CoverExemptHarnesses => "cover_exempt_harnesses",
+                };
                 return Err(format!(
-                    "[gates.kani_proofs] unterminated `harnesses` array before section [{header}]"
+                    "[gates.kani_proofs] unterminated `{name}` array before section [{header}]"
                 ));
             }
             in_section = header.trim() == "gates.kani_proofs";
@@ -215,10 +252,14 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         if !in_section {
             continue;
         }
-        if in_harnesses {
-            raw_harnesses.extend(parse_quoted_strings(line)?);
+        if let Some(field) = active_array {
+            let dest = match field {
+                KaniArrayField::Harnesses => &mut raw_harnesses,
+                KaniArrayField::CoverExemptHarnesses => &mut raw_cover_exempt,
+            };
+            dest.extend(parse_quoted_strings(line)?);
             if line.contains(']') {
-                in_harnesses = false;
+                active_array = None;
             }
             continue;
         }
@@ -233,8 +274,44 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
             }
             raw_harnesses.extend(parse_quoted_strings(val)?);
             if !val.contains(']') {
-                in_harnesses = true;
+                active_array = Some(KaniArrayField::Harnesses);
             }
+        } else if let Some(rhs) = line.strip_prefix("cover_exempt_harnesses")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let val = val.trim();
+            if !val.starts_with('[') {
+                return Err(format!(
+                    "[gates.kani_proofs] expected `[` for `cover_exempt_harnesses` array: `{val}`"
+                ));
+            }
+            raw_cover_exempt.extend(parse_quoted_strings(val)?);
+            if !val.contains(']') {
+                active_array = Some(KaniArrayField::CoverExemptHarnesses);
+            }
+        } else if let Some(rhs) = line.strip_prefix("cover_exempt_max_count")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let parsed = val
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| format!("invalid cover_exempt_max_count `{val}`: {e}"))?;
+            cover_exempt_max_count = Some(parsed);
+        } else if let Some(rhs) = line.strip_prefix("cover_exempt_owner")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
+            cover_exempt_owner = parsed.filter(|s| !s.is_empty());
+        } else if let Some(rhs) = line.strip_prefix("cover_exempt_tracking_issue")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
+            cover_exempt_tracking_issue = parsed.filter(|s| !s.is_empty());
+        } else if let Some(rhs) = line.strip_prefix("cover_exempt_review_date")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let parsed = parse_quoted_strings(val.trim())?.into_iter().next();
+            cover_exempt_review_date = parsed.filter(|s| !s.is_empty());
         } else if let Some(rhs) = line.strip_prefix("solver")
             && let Some(val) = rhs.trim_start().strip_prefix('=')
         {
@@ -259,8 +336,14 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         }
     }
 
-    if in_harnesses {
-        return Err("[gates.kani_proofs] unterminated `harnesses` array at EOF".to_owned());
+    if let Some(field) = active_array {
+        let name = match field {
+            KaniArrayField::Harnesses => "harnesses",
+            KaniArrayField::CoverExemptHarnesses => "cover_exempt_harnesses",
+        };
+        return Err(format!(
+            "[gates.kani_proofs] unterminated `{name}` array at EOF"
+        ));
     }
 
     let solver =
@@ -276,8 +359,7 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
     }
 
     let mut seen = BTreeSet::new();
-    let mut harnesses = Vec::with_capacity(raw_harnesses.len());
-    for harness in raw_harnesses {
+    for harness in &raw_harnesses {
         let Some((crate_ident, rest)) = harness.split_once("::") else {
             return Err(format!(
                 "[gates.kani_proofs] invalid harness path `{harness}` (expected `<crate>::<path>`)"
@@ -291,9 +373,82 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         if !seen.insert(harness.clone()) {
             return Err(format!("[gates.kani_proofs] duplicate harness `{harness}`"));
         }
+    }
+
+    let mut cover_exempt = BTreeSet::new();
+    for exempt in raw_cover_exempt {
+        if !seen.contains(&exempt) {
+            return Err(format!(
+                "[gates.kani_proofs] unknown cover-exempt harness `{exempt}`"
+            ));
+        }
+        if !cover_exempt.insert(exempt.clone()) {
+            return Err(format!(
+                "[gates.kani_proofs] duplicate cover-exempt harness `{exempt}`"
+            ));
+        }
+    }
+
+    let any_policy_field = cover_exempt_max_count.is_some()
+        || cover_exempt_owner.is_some()
+        || cover_exempt_tracking_issue.is_some()
+        || cover_exempt_review_date.is_some();
+    let cover_exemption_policy = if !cover_exempt.is_empty() || any_policy_field {
+        let max_count = cover_exempt_max_count.ok_or_else(|| {
+            "[gates.kani_proofs] missing `cover_exempt_max_count` for cover-exempt harnesses"
+                .to_owned()
+        })?;
+        if max_count > MAX_KANI_COVER_EXEMPT_HARNESSES {
+            return Err(format!(
+                "[gates.kani_proofs] `cover_exempt_max_count` ({max_count}) exceeds ceiling ({MAX_KANI_COVER_EXEMPT_HARNESSES})"
+            ));
+        }
+        if cover_exempt.len() > max_count {
+            return Err(format!(
+                "[gates.kani_proofs] `cover_exempt_harnesses` count ({}) exceeds `cover_exempt_max_count` ({max_count})",
+                cover_exempt.len()
+            ));
+        }
+        let owner = cover_exempt_owner.ok_or_else(|| {
+            "[gates.kani_proofs] missing non-empty `cover_exempt_owner`".to_owned()
+        })?;
+        let tracking_issue = cover_exempt_tracking_issue.ok_or_else(|| {
+            "[gates.kani_proofs] missing non-empty `cover_exempt_tracking_issue`".to_owned()
+        })?;
+        if !is_valid_tracking_issue_ref(&tracking_issue) {
+            return Err(format!(
+                "[gates.kani_proofs] invalid `cover_exempt_tracking_issue` `{tracking_issue}` (expected `#<issue-number>`)"
+            ));
+        }
+        let review_date = cover_exempt_review_date.ok_or_else(|| {
+            "[gates.kani_proofs] missing non-empty `cover_exempt_review_date`".to_owned()
+        })?;
+        let _ = crate::policy::parse_iso_date_ymd(&review_date).map_err(|_| {
+            format!(
+                "[gates.kani_proofs] invalid `cover_exempt_review_date` `{review_date}` (expected `YYYY-MM-DD`)"
+            )
+        })?;
+        Some(KaniCoverExemptionPolicy {
+            max_count,
+            owner,
+            tracking_issue,
+            review_date,
+        })
+    } else {
+        None
+    };
+
+    let mut harnesses = Vec::with_capacity(raw_harnesses.len());
+    for harness in raw_harnesses {
+        let Some((crate_ident, rest)) = harness.split_once("::") else {
+            return Err(format!(
+                "[gates.kani_proofs] invalid harness path `{harness}` (expected `<crate>::<path>`)"
+            ));
+        };
         harnesses.push(KaniHarnessTarget {
             package: crate_ident.replace('_', "-"),
             harness: rest.to_owned(),
+            require_cover: !cover_exempt.contains(&harness),
         });
     }
 
@@ -302,7 +457,216 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
         harness_timeout_seconds,
         harness_memory_limit_bytes,
         harnesses,
+        cover_exemption_policy,
     })
+}
+
+fn is_kani_cover_property_id(property: &str) -> bool {
+    property
+        .rsplit_once(".cover.")
+        .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_harness_assertion_property_id(harness: &str, property: &str) -> bool {
+    let Some((owner, suffix)) = property.rsplit_once(".assertion.") else {
+        return false;
+    };
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    owner == harness
+        || owner
+            .strip_suffix(harness)
+            .is_some_and(|prefix| prefix.ends_with("::"))
+}
+
+fn is_known_compiler_check_description(desc: &str) -> bool {
+    desc.starts_with("index out of bounds:")
+        || desc.starts_with("attempt to ")
+        || desc.starts_with("range start index ")
+        || desc.starts_with("range end index ")
+        || desc.starts_with("slice index ")
+        || desc == "internal error: entered unreachable code"
+        || desc.starts_with("misaligned pointer dereference")
+        || desc.starts_with("unsafe precondition(s) violated")
+}
+
+fn parse_kani_cover_summary_line(trimmed: &str) -> Option<Result<(usize, usize), String>> {
+    let rest = trimmed.strip_prefix("** ")?;
+    let body = rest
+        .strip_suffix(" cover properties satisfied")
+        .or_else(|| rest.strip_suffix(" cover property satisfied"))?;
+    let Some((sat_raw, total_raw)) = body.split_once(" of ") else {
+        return Some(Err(format!("malformed kani cover summary `{trimmed}`")));
+    };
+    let Ok(satisfied) = sat_raw.parse::<usize>() else {
+        return Some(Err(format!("malformed kani cover summary `{trimmed}`")));
+    };
+    let Ok(total) = total_raw.parse::<usize>() else {
+        return Some(Err(format!("malformed kani cover summary `{trimmed}`")));
+    };
+    Some(Ok((satisfied, total)))
+}
+
+enum PendingKaniCheck {
+    Cover { id: String },
+    HarnessAssertion { id: String, unreachable: bool },
+}
+
+fn flush_pending_kani_check(
+    harness: &str,
+    pending: Option<PendingKaniCheck>,
+    context: &str,
+) -> Result<(), String> {
+    match pending {
+        Some(PendingKaniCheck::Cover { id }) => Err(format!(
+            "kani harness `{harness}` cover check `{id}` missing status before {context}"
+        )),
+        Some(PendingKaniCheck::HarnessAssertion {
+            id,
+            unreachable: true,
+        }) => Err(format!(
+            "kani harness `{harness}` assertion `{id}` reported UNREACHABLE without description before {context}"
+        )),
+        Some(PendingKaniCheck::HarnessAssertion {
+            unreachable: false, ..
+        })
+        | None => Ok(()),
+    }
+}
+
+/// Verify Kani `--output-format regular --log-file` output for a single harness, rejecting
+/// missing verification success, unsatisfied/unreachable/mismatched `kani::cover!` properties,
+/// missing required cover properties, and unreachable harness user assertions.
+pub(crate) fn verify_kani_log_output(
+    harness: &str,
+    require_cover: bool,
+    log_text: &str,
+) -> Result<(), String> {
+    let mut in_summary = false;
+    let mut pending_check: Option<PendingKaniCheck> = None;
+    let mut satisfied_covers: usize = 0;
+    let mut summary_cover: Option<(usize, usize)> = None;
+    let mut verification_verdicts: usize = 0;
+
+    for raw_line in log_text.lines() {
+        let trimmed = raw_line.trim();
+        if !in_summary {
+            if trimmed == "SUMMARY:" {
+                flush_pending_kani_check(harness, pending_check.take(), "SUMMARY")?;
+                in_summary = true;
+                continue;
+            }
+            if trimmed.starts_with("VERIFICATION:-") {
+                return Err(format!(
+                    "kani harness `{harness}` reported unexpected verdict before `SUMMARY:`"
+                ));
+            }
+            if let Some(rest) = trimmed.strip_prefix("Check ")
+                && let Some((_, prop)) = rest.split_once(": ")
+            {
+                flush_pending_kani_check(harness, pending_check.take(), "next check")?;
+                if is_kani_cover_property_id(prop) {
+                    pending_check = Some(PendingKaniCheck::Cover {
+                        id: prop.to_owned(),
+                    });
+                } else if is_harness_assertion_property_id(harness, prop) {
+                    pending_check = Some(PendingKaniCheck::HarnessAssertion {
+                        id: prop.to_owned(),
+                        unreachable: false,
+                    });
+                }
+                continue;
+            }
+            if let Some(status_raw) = trimmed.strip_prefix("- Status:") {
+                let status = status_raw.trim();
+                match pending_check.take() {
+                    Some(PendingKaniCheck::Cover { id }) => {
+                        if status != "SATISFIED" {
+                            return Err(format!(
+                                "kani harness `{harness}` cover check `{id}` reported `{status}` (expected `SATISFIED`)"
+                            ));
+                        }
+                        satisfied_covers += 1;
+                    }
+                    Some(PendingKaniCheck::HarnessAssertion { id, .. }) => {
+                        if status == "UNREACHABLE" {
+                            pending_check = Some(PendingKaniCheck::HarnessAssertion {
+                                id,
+                                unreachable: true,
+                            });
+                        } else if status != "SUCCESS" {
+                            return Err(format!(
+                                "kani harness `{harness}` assertion `{id}` reported `{status}` (expected `SUCCESS`)"
+                            ));
+                        }
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            if let Some(desc_raw) = trimmed.strip_prefix("- Description:")
+                && let Some(PendingKaniCheck::HarnessAssertion {
+                    id,
+                    unreachable: true,
+                }) = pending_check.take()
+            {
+                let quoted = desc_raw.trim();
+                let desc = quoted
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .ok_or_else(|| {
+                        format!(
+                            "kani harness `{harness}` unreachable assertion `{id}` had unquoted description `{quoted}`"
+                        )
+                    })?;
+                if !is_known_compiler_check_description(desc) {
+                    return Err(format!(
+                        "kani harness `{harness}` user assertion `{id}` is UNREACHABLE (`{desc}`)"
+                    ));
+                }
+            }
+            continue;
+        }
+
+        if let Some(verdict_raw) = trimmed.strip_prefix("VERIFICATION:-") {
+            let verdict = verdict_raw.trim();
+            if verdict != "SUCCESSFUL" {
+                return Err(format!(
+                    "kani harness `{harness}` reported non-successful verdict `VERIFICATION:- {verdict}`"
+                ));
+            }
+            verification_verdicts = verification_verdicts.saturating_add(1);
+        } else if let Some(parsed) = parse_kani_cover_summary_line(trimmed) {
+            let (satisfied, total) = parsed?;
+            if satisfied != total {
+                return Err(format!(
+                    "kani harness `{harness}` satisfied only {satisfied} of {total} cover properties"
+                ));
+            }
+            summary_cover = Some((satisfied, total));
+        }
+    }
+
+    if verification_verdicts != 1 {
+        return Err(format!(
+            "kani harness `{harness}` log did not confirm a single `VERIFICATION:- SUCCESSFUL` verdict"
+        ));
+    }
+    if require_cover && satisfied_covers == 0 {
+        return Err(format!(
+            "kani harness `{harness}` requires at least one satisfied `kani::cover!` property"
+        ));
+    }
+    match summary_cover {
+        Some((_, total)) if total != satisfied_covers => Err(format!(
+            "kani harness `{harness}` cover summary total ({total}) disagreed with satisfied cover checks ({satisfied_covers})"
+        )),
+        None if satisfied_covers > 0 => Err(format!(
+            "kani harness `{harness}` reported {satisfied_covers} cover check(s) without a cover summary line"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Derive the deduplicated ordered list of source files that require zero surviving viable
@@ -2685,7 +3049,7 @@ mutation_requirement = "none"
 
     #[test]
     fn parse_kani_gate_config_enforces_solver_timeout_and_unique_harnesses() {
-        let valid = r#"
+        let valid = r##"
 [gates.kani_proofs]
 solver = "cadical"
 harness_timeout_seconds = 120
@@ -2694,7 +3058,14 @@ harnesses = [
     "munio_contracts::digest::kani_proofs::a",
     "munio_kernel::quorum::kani_proofs::b",
 ]
-"#;
+cover_exempt_max_count = 1
+cover_exempt_owner = "safety"
+cover_exempt_tracking_issue = "#14"
+cover_exempt_review_date = "2027-03-01"
+cover_exempt_harnesses = [
+    "munio_contracts::digest::kani_proofs::a",
+]
+"##;
         let parsed = parse_kani_gate_config(valid);
         assert_eq!(
             parsed,
@@ -2706,16 +3077,24 @@ harnesses = [
                     KaniHarnessTarget {
                         package: "munio-contracts".to_owned(),
                         harness: "digest::kani_proofs::a".to_owned(),
+                        require_cover: false,
                     },
                     KaniHarnessTarget {
                         package: "munio-kernel".to_owned(),
                         harness: "quorum::kani_proofs::b".to_owned(),
+                        require_cover: true,
                     },
                 ],
+                cover_exemption_policy: Some(KaniCoverExemptionPolicy {
+                    max_count: 1,
+                    owner: "safety".to_owned(),
+                    tracking_issue: "#14".to_owned(),
+                    review_date: "2027-03-01".to_owned(),
+                }),
             })
         );
 
-        let inline = r#"
+        let no_exemptions = r#"
 [gates.kani_proofs]
 solver = "cadical"
 harness_timeout_seconds = 30
@@ -2724,7 +3103,40 @@ harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
 [other]
 ignored = true
 "#;
-        assert!(parse_kani_gate_config(inline).is_ok());
+        let no_exempt_parsed = parse_kani_gate_config(no_exemptions);
+        assert!(no_exempt_parsed.is_ok());
+        assert_eq!(
+            no_exempt_parsed
+                .as_ref()
+                .ok()
+                .and_then(|cfg| cfg.cover_exemption_policy.as_ref()),
+            None
+        );
+
+        let inline_at_ceiling = r##"
+[gates.kani_proofs]
+solver = "cadical"
+harness_timeout_seconds = 30
+harness_memory_limit_bytes = 1048576
+harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
+cover_exempt_max_count = 26
+cover_exempt_owner = "safety"
+cover_exempt_tracking_issue = "#14"
+cover_exempt_review_date = "2027-03-01"
+cover_exempt_harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
+[other]
+ignored = true
+"##;
+        let inline_parsed = parse_kani_gate_config(inline_at_ceiling);
+        assert!(inline_parsed.is_ok());
+        assert_eq!(
+            inline_parsed.ok().map(|cfg| cfg
+                .harnesses
+                .into_iter()
+                .map(|h| h.require_cover)
+                .collect::<Vec<_>>()),
+            Some(vec![false])
+        );
 
         for bad in [
             "",
@@ -2748,6 +3160,27 @@ ignored = true
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = \"a::b\"]\n",
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n",
             "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = \"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\n  \"a::b\",\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\n  \"a::b\",\n[other]\nfoo = 1\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::unknown\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::b\", \"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = nope\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 0\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 27\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"14\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#0\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14a\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#\"\ncover_exempt_review_date = \"2027-03-01\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\ncover_exempt_owner = \"safety\"\ncover_exempt_tracking_issue = \"#14\"\ncover_exempt_review_date = \"2027-02-29\"\ncover_exempt_harnesses = [\"a::b\"]\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_max_count = 1\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_owner = \"safety\"\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_tracking_issue = \"#14\"\n",
+            "[gates.kani_proofs]\nsolver = \"cadical\"\nharness_timeout_seconds = 10\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\ncover_exempt_review_date = \"2027-03-01\"\n",
         ] {
             assert!(
                 parse_kani_gate_config(bad).is_err(),
@@ -3679,5 +4112,142 @@ name = \"third\"
                 .map(|r| r.non_reviewer_contributors.is_empty())
                 .unwrap_or(false)
         );
+    }
+
+    #[test]
+    fn verify_kani_log_output_enforces_success_and_cover_satisfiability() {
+        // Exempt harness without cover checks succeeds even when solver prints internal UNSATISFIABLE
+        // and non-harness or compiler-generated checks are UNREACHABLE.
+        let no_cover_ok = "\
+SAT checker: instance is UNSATISFIABLE
+Check 1: foo::bar.assertion.1
+\t - Status: SUCCESS
+Check 2: foo::bar.cover.notdigits
+\t - Status: SUCCESS
+Check 3: foo::bar.cover.
+\t - Status: SUCCESS
+Check 4: foo::bar.assertion.notdigits
+\t - Status: UNREACHABLE
+\t - Description: \"assertion failed: ignored\"
+Check 5: foo::bar.assertion.
+\t - Status: UNREACHABLE
+\t - Description: \"assertion failed: ignored\"
+Check 6: other::helper.assertion.1
+\t - Status: UNREACHABLE
+\t - Description: \"assertion failed: helper path unreachable\"
+Check 7: notfoo::bar.assertion.1
+\t - Status: UNREACHABLE
+\t - Description: \"assertion failed: mismatched prefix\"
+Check 8: crate_name::foo::bar.assertion.2
+\t - Status: UNREACHABLE
+\t - Description: \"index out of bounds: the length is 4 but the index is 4\"
+Check 9: foo::bar.assertion.3
+\t - Status: UNREACHABLE
+\t - Description: \"attempt to add with overflow\"
+Check 10: foo::bar.assertion.4
+\t - Status: UNREACHABLE
+\t - Description: \"range start index 5 out of range for slice of length 4\"
+Check 11: foo::bar.assertion.5
+\t - Status: UNREACHABLE
+\t - Description: \"range end index 5 out of range for slice of length 4\"
+Check 12: foo::bar.assertion.6
+\t - Status: UNREACHABLE
+\t - Description: \"slice index starts at 4 but ends at 2\"
+Check 13: foo::bar.assertion.7
+\t - Status: UNREACHABLE
+\t - Description: \"internal error: entered unreachable code\"
+Check 14: foo::bar.assertion.8
+\t - Status: UNREACHABLE
+\t - Description: \"misaligned pointer dereference: address must be a multiple of 8\"
+Check 15: foo::bar.assertion.9
+\t - Status: UNREACHABLE
+\t - Description: \"unsafe precondition(s) violated: ptr::read requires alignment\"
+SUMMARY:
+ ** 0 of 15 failed (12 unreachable)
+
+VERIFICATION:- SUCCESSFUL
+";
+        assert!(verify_kani_log_output("foo::bar", false, no_cover_ok).is_ok());
+        // Requiring cover rejects a harness with zero cover properties.
+        assert!(verify_kani_log_output("foo::bar", true, no_cover_ok).is_err());
+
+        // Harness with satisfied cover checks (plural and singular summary lines) succeeds.
+        let two_covers_ok = "\
+Check 1: foo::bar.cover.1
+\t - Status: SATISFIED
+Check 2: foo::bar.cover.2
+\t - Status: SATISFIED
+SUMMARY:
+ ** 0 of 8 failed (1 unreachable)
+
+ ** 2 of 2 cover properties satisfied
+
+VERIFICATION:- SUCCESSFUL
+";
+        assert!(verify_kani_log_output("foo::bar", true, two_covers_ok).is_ok());
+
+        let one_cover_ok = "\
+Check 1: foo::bar.cover.1
+\t - Status: SATISFIED
+SUMMARY:
+ ** 0 of 5 failed
+
+ ** 1 of 1 cover property satisfied
+
+VERIFICATION:- SUCCESSFUL
+";
+        assert!(verify_kani_log_output("foo::bar", true, one_cover_ok).is_ok());
+
+        // Unsatisfiable, unreachable, missing-status, malformed, or mismatched logs fail closed.
+        for bad in [
+            // Missing VERIFICATION:- SUCCESSFUL
+            "SUMMARY:\n ** 0 of 1 failed\n",
+            // Unsatisfiable cover check
+            "Check 1: foo::bar.cover.1\n\t - Status: UNSATISFIABLE\nSUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Unreachable cover check
+            "Check 1: foo::bar.cover.1\n\t - Status: UNREACHABLE\nSUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Missing status before next Check
+            "Check 1: foo::bar.cover.1\nCheck 2: foo::bar.assertion.1\n\t - Status: SUCCESS\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+            // Missing status before SUMMARY
+            "Check 1: foo::bar.cover.1\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+            // Summary reports fewer satisfied covers than total
+            "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Malformed cover summary lines (missing ` of `, bad satisfied, bad total)
+            "SUMMARY:\n ** 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            "SUMMARY:\n ** x of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            "SUMMARY:\n ** 1 of y cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Cover summary total disagrees with satisfied cover checks count
+            "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 2 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Cover check reported without cover summary line
+            "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 0 of 5 failed\nVERIFICATION:- SUCCESSFUL\n",
+            // Unreachable user assertion in harness (vacuous proof)
+            "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"assertion failed: parsed.is_ok()\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Unreachable user assertion with crate prefix
+            "Check 1: my_crate::foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"assertion `left == right` failed\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Unreachable harness assertion missing description before next Check
+            "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            // Unreachable harness assertion missing description before SUMMARY
+            "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+            // Unreachable harness assertion with unquoted description
+            "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: attempt to add with overflow\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+            // Non-SUCCESS non-UNREACHABLE harness assertion status
+            "Check 1: foo::bar.assertion.1\n\t - Status: FAILURE\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+            // Explicit VERIFICATION:- FAILED
+            "SUMMARY:\n ** 1 of 1 failed\nVERIFICATION:- FAILED\n",
+            // Conflicting VERIFICATION:- FAILED alongside VERIFICATION:- SUCCESSFUL
+            "SUMMARY:\nVERIFICATION:- FAILED\nVERIFICATION:- SUCCESSFUL\n",
+            "SUMMARY:\nVERIFICATION:- SUCCESSFUL\nVERIFICATION:- FAILED\n",
+            // Duplicate VERIFICATION:- SUCCESSFUL lines
+            "SUMMARY:\nVERIFICATION:- SUCCESSFUL\nVERIFICATION:- SUCCESSFUL\n",
+            // Unknown VERIFICATION:- verdict
+            "SUMMARY:\nVERIFICATION:- UNKNOWN\n",
+            // Unexpected verdict before SUMMARY
+            "VERIFICATION:- FAILED\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+        ] {
+            assert!(
+                verify_kani_log_output("foo::bar", false, bad).is_err(),
+                "expected kani log verification to fail closed for:\n{bad}"
+            );
+        }
     }
 }

@@ -1,0 +1,111 @@
+//! Local filesystem persistence adapter for Munio self-mode repositories and endpoint state.
+//!
+//! Provides three isolated, store-kind-validated persistence engines with zero `unsafe` code and
+//! zero external database dependencies:
+//! - [`floor_store::LocalFloorStore`]: write-ahead-logged, crash-recoverable monotonic trust-floor
+//!   store implementing [`munio_contracts::ports::MonotonicFloorStore`] with strict anchor-first
+//!   two-phase commit enforcement, durable pending-intent tracking, proactive compaction status
+//!   plus automatic compaction fallback when `floors.journal` reaches capacity with reclaimable
+//!   history, configurable generation archive retention with explicit pruning and automatic
+//!   rotation at cap during automatic compaction and pending withdrawal, shared-lock verified
+//!   reads, pinned root and `floors/` directory identity and store-kind re-validation across every
+//!   mutation, explicit quarantine recovery for unrelated dot-prefixed clutter, and
+//!   capacity-bounded torn-journal-tail and corrupt-WAL repair.
+//! - [`receipt_journal::DurableReceiptJournal`]: tenant-scoped, append-only, fsynced receipt
+//!   journal implementing [`munio_contracts::ports::DurableReceiptStore`] with bounded-I/O
+//!   chunked prefix verification across both `receipts.journal` and `receipts.sealed.index`,
+//!   transactional `rotation.wal` recovery committed with domain-separated SHA-256 digests,
+//!   in-process shared durability witnesses across peer handles, fail-closed sealed-index
+//!   completeness enforcement against live handles and contiguous retained generation archives,
+//!   shared-lock verified reads, pinned root directory identity and store-kind re-validation
+//!   across every mutation, per-tenant non-oversubscribed capacity reservation, idempotent replay
+//!   deduplication, conflict detection, and explicit torn-tail, corrupt/unreplayable rotation-WAL,
+//!   combined corrupt-WAL-plus-rebuild, and policy-controlled sealed-index rebuild repair APIs
+//!   ([`receipt_journal::SealedIndexRebuildPolicy`]).
+//! - [`staging::LocalStagingStore`]: confined atomic staged file store (`write -> sync_all ->
+//!   rename -> sync_dir`) with pinned root directory identity and store-kind re-validation and
+//!   OS-backed shared (`File::try_lock_shared`) and exclusive (`File::try_lock`) directory locks
+//!   that automatically release on abrupt process termination.
+//!
+//! # Platform Durability and Identity Guarantees
+//!
+//! - **Unix (`cfg(unix)`):** crash-durability guarantees with directory-flush barriers apply on
+//!   Unix (subject to underlying filesystem and storage-device flush semantics). Store opens
+//!   verify once per process that `O_NOFOLLOW | O_NONBLOCK` rejects a temporary symlink with
+//!   `ELOOP`, walk and flush the canonicalized same-filesystem ancestor chain bottom-up via
+//!   `File::sync_all` (stopping at mount boundaries), and mutations flush parent directories after
+//!   atomic renames and creations; file opens use `O_NOFOLLOW | O_NONBLOCK`; file-identity checks
+//!   verify `(dev, ino)` equality between `symlink_metadata` and open file descriptors (as well as
+//!   active journal prefix continuity); verified in-process handles share content-bound durability
+//!   witnesses keyed by directory identity so peer handles reuse verified files without inode
+//!   churn, while any unverified journal or sealed index observed across process restarts or
+//!   external mutations is durably re-established onto a fresh inode (preserving exact validated
+//!   raw bytes verbatim) before acknowledging reads or writes.
+//! - **Windows (`cfg(windows)`):** file contents are flushed with `File::sync_all()` and replaced
+//!   with `fs::rename`; store opens run a once-per-process reparse-point capability check (full
+//!   symlink round-trip when the process holds symlink privileges, falling back to regular-file
+//!   attribute verification under `ERROR_PRIVILEGE_NOT_HELD`); reads and appends pre-check
+//!   `symlink_metadata` against symlinks and reparse points, open with
+//!   `FILE_FLAG_OPEN_REPARSE_POINT`, and validate the opened handle as a non-reparse regular file;
+//!   steady-state receipt journal handles retain verified durability across unchanged files via
+//!   length + 128-bit content-fingerprint checks (avoiding full-file rewrites on unchanged reads
+//!   and appends). However, directory-handle `fsync` (`sync_dir` / `sync_dir_identity`) and Unix
+//!   `(dev, ino)` inode identity checks are no-ops in `#![forbid(unsafe_code)]` Rust stdlib, so
+//!   directory-flush rename power-loss durability is **not** guaranteed on Windows and stronger
+//!   Windows durability requires a reviewed OS-specific implementation and native crash testing.
+//! - **Other targets:** unsupported targets fail to compile rather than silently dropping
+//!   no-follow or non-blocking open semantics.
+//!
+//! # Deployment Prerequisites and Trust Boundary
+//!
+//! - Because Unix store initialization (`LocalFloorStore::open`, `DurableReceiptJournal::open`,
+//!   `LocalStagingStore::open`) canonicalizes the store root and flushes every same-filesystem
+//!   ancestor directory bottom-up to preserve crash-recovery durability across process restarts,
+//!   the process must hold directory read/open permission on ancestor directories up to the store's
+//!   filesystem mount point (or mount the store directory on a dedicated filesystem whose mount
+//!   root the process can open).
+//! - Store directories and their parent directories must **not** be writable by untrusted
+//!   principals. Open handles pin the store root's directory identity immediately after creation
+//!   and re-verify it across locking and initialization, and `rotation.wal` state transitions use
+//!   domain-separated SHA-256 commitments (`munio-crypto`); however, rolling chunk digests on
+//!   cached journal files use a fast non-cryptographic checksum for accidental-change detection
+//!   only and are not a substitute for OS filesystem access controls.
+//!
+//! # CI Platform Verification Scope
+//!
+//! - `x86_64-unknown-linux-gnu`: executes the full runtime test suite (including mandatory
+//!   `O_NOFOLLOW | O_NONBLOCK` symlink and bounded-timeout FIFO rejection, directory-handle
+//!   fsync, and `(dev, ino)` checks), coverage, mutation testing, and bounded Kani proofs with
+//!   enforced `kani::cover!` reachability and unreachable user-assertion rejection for pure
+//!   parser, confinement, temp-name, and WAL framing helpers (`staging::kani_proofs` and
+//!   `floor_store::kani_proofs`) in CI. Filesystem syscalls and crash-durability paths are
+//!   verified by runtime, fault-injection, and mutation tests rather than Kani.
+//! - `x86_64-pc-windows-msvc`: verified via cross-target compile and lint checks (`cargo check
+//!   --all-targets` and `cargo clippy --all-targets -- -D warnings`, both default and
+//!   `--all-features`) in CI; native Windows runtime execution (including junction/reparse-point
+//!   tests) and `aarch64-unknown-linux-gnu` / `aarch64-apple-darwin` runtime runners are tracked
+//!   as planned targets in `ci/matrix.toml`.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod floor_store;
+pub mod receipt_journal;
+pub mod staging;
+#[cfg(windows)]
+mod windows_probe;
+
+pub use error::LocalStoreError;
+pub use floor_store::{
+    DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT, DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES,
+    DEFAULT_MAX_PENDING_GENERATION_ARCHIVES, DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+    FloorDirQuarantine, FloorJournalCompaction, FloorJournalRepair, FloorJournalStatus,
+    LocalFloorStore, MAX_ADMITTED_FLOOR_EPOCH, MAX_ANCHORED_EPOCH_ADVANCE, MAX_COMMIT_WAL_BYTES,
+    MAX_COMMIT_WAL_RECORD_BYTES, MAX_FLOOR_RECORD_BYTES, MAX_PENDING_RECORD_BYTES,
+    PendingIntentWithdrawal, VerifiedAnchor,
+};
+pub use receipt_journal::{
+    DEFAULT_MAX_RECEIPTS_PER_TENANT, DEFAULT_MAX_SEALED_INDEX_BYTES, DurableReceiptJournal,
+    MAX_RECEIPT_RECORD_BYTES, ReceiptJournalRotation, SealedIndexRebuildPolicy,
+};
+pub use staging::{ExclusiveDirLock, LocalStagingStore, SharedDirLock};

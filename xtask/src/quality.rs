@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(unix)]
@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::cli::{resolve_input_path, validate_mutant_shard};
 use crate::evidence::{
     mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
-    verify_llvm_cov_json,
+    verify_kani_log_output, verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
@@ -192,10 +192,10 @@ fn terminate_process_group(pgid: u32) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 struct TempDirCleanup(PathBuf);
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 impl Drop for TempDirCleanup {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -689,6 +689,25 @@ fn read_tightening_override(var: &str, ceiling: u64) -> Result<u64, String> {
     }
 }
 
+const MAX_KANI_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file =
+        fs::File::open(path).map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "log file `{}` exceeds maximum bounded size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("log file `{}` is not valid utf-8: {e}", path.display()))
+}
+
 /// Execute every bounded Kani harness declared in `ci/gates.toml` under timeout and memory bounds.
 pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
@@ -705,25 +724,47 @@ pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
         kani_cfg.harness_memory_limit_bytes,
     )?;
 
-    for target in &kani_cfg.harnesses {
-        run_step_with_timeout(
-            repo_root,
-            &cargo,
-            &[
-                "kani",
-                "-p",
-                &target.package,
-                "--exact",
-                "--harness",
-                &target.harness,
-                "--solver",
-                &kani_cfg.solver,
-            ],
-            kani_timeout_secs,
-            Some(kani_memory_limit_bytes),
-        )?;
-    }
-    Ok(())
+    let log_dir =
+        create_exclusive_temp_dir("munio-xtask-kani-logs").map_err(|e| format!("blocked: {e}"))?;
+    let verify_result = (|| -> Result<(), String> {
+        for (idx, target) in kani_cfg.harnesses.iter().enumerate() {
+            let log_path = log_dir.join(format!("harness-{idx}.log"));
+            let log_path_str = log_path
+                .to_str()
+                .ok_or_else(|| "non-utf8 kani log path".to_owned())?;
+            run_step_with_timeout(
+                repo_root,
+                &cargo,
+                &[
+                    "kani",
+                    "-p",
+                    &target.package,
+                    "--exact",
+                    "--harness",
+                    &target.harness,
+                    "--solver",
+                    &kani_cfg.solver,
+                    "--output-format",
+                    "regular",
+                    "--log-file",
+                    log_path_str,
+                ],
+                kani_timeout_secs,
+                Some(kani_memory_limit_bytes),
+            )?;
+            let log_text = read_bounded_utf8_file(&log_path, MAX_KANI_LOG_BYTES).map_err(|e| {
+                format!(
+                    "failed to read kani log `{}` for `{}`: {e}",
+                    log_path.display(),
+                    target.harness
+                )
+            })?;
+            verify_kani_log_output(&target.harness, target.require_cover, &log_text)?;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&log_dir);
+    verify_result
 }
 
 /// Execute the requested CI tier (`fast`, `full`, or `release`) against `repo_root`.
@@ -823,7 +864,6 @@ pub(crate) fn run_ci(
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     fn test_temp_dir_override() -> Option<OsString> {
         std::env::var_os("MUNIO_TEST_TMPDIR")
     }
@@ -1361,6 +1401,40 @@ mod tests {
             }
         }
         let _ = reader_handle.join();
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_bounded_utf8_file_enforces_exact_size_limit_and_utf8() -> Result<(), String> {
+        let dir = create_exclusive_temp_dir_with_override(
+            "munio-xtask-bounded-log-test",
+            test_temp_dir_override(),
+        )?;
+        let _guard = TempDirCleanup(dir.clone());
+
+        let exact = dir.join("exact.log");
+        fs::write(&exact, b"abcd").map_err(|e| format!("write exact: {e}"))?;
+        assert_eq!(read_bounded_utf8_file(&exact, 4)?, "abcd");
+
+        let oversized = dir.join("oversized.log");
+        fs::write(&oversized, b"abcde").map_err(|e| format!("write oversized: {e}"))?;
+        let oversized_err = read_bounded_utf8_file(&oversized, 4)
+            .err()
+            .ok_or_else(|| "oversized file must fail closed".to_owned())?;
+        assert!(oversized_err.contains("exceeds maximum bounded size of 4 bytes"));
+
+        let bad_utf8 = dir.join("bad-utf8.log");
+        fs::write(&bad_utf8, [0xFFu8, 0xFE]).map_err(|e| format!("write bad utf8: {e}"))?;
+        let utf8_err = read_bounded_utf8_file(&bad_utf8, 4)
+            .err()
+            .ok_or_else(|| "invalid utf-8 file must fail closed".to_owned())?;
+        assert!(utf8_err.contains("not valid utf-8"));
+
+        let missing_err = read_bounded_utf8_file(&dir.join("missing.log"), 4)
+            .err()
+            .ok_or_else(|| "missing file must fail closed".to_owned())?;
+        assert!(missing_err.contains("failed to open"));
 
         Ok(())
     }

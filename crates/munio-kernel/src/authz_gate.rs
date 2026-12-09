@@ -99,6 +99,8 @@ mod kani_proofs {
         } else {
             assert_eq!(decision, AuthzDecision::Allow);
         }
+        kani::cover!(decision == AuthzDecision::Allow);
+        kani::cover!(decision == AuthzDecision::Deny);
     }
 
     #[kani::proof]
@@ -119,7 +121,14 @@ mod kani_proofs {
             matching_permits,
             matching_forbids,
         };
-        assert_eq!(decide(&input), AuthzDecision::Deny);
+        let decision = decide(&input);
+        assert_eq!(decision, AuthzDecision::Deny);
+        kani::cover!(
+            decision == AuthzDecision::Deny
+                && !has_diagnostics
+                && matching_permits >= 1
+                && matching_forbids == 0
+        );
     }
 }
 

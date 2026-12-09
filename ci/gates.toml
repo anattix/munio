@@ -97,6 +97,10 @@ paths = [
     "crates/munio-kernel/src/protection.rs",
     "crates/munio-kernel/src/quorum.rs",
     "crates/munio-kernel/src/trust.rs",
+    "crates/munio-store-local/src/error.rs",
+    "crates/munio-store-local/src/floor_store.rs",
+    "crates/munio-store-local/src/receipt_journal.rs",
+    "crates/munio-store-local/src/staging.rs",
     "crates/munio-support-profiles/src/register.rs",
     "crates/munio-support-profiles/src/resolver.rs",
 ]
@@ -189,6 +193,45 @@ harnesses = [
     "munio_kernel::trust::kani_proofs::kani_profile_selection_genesis_only_null",
     "munio_kernel::trust::kani_proofs::kani_restore_epoch_fence",
     "munio_kernel::trust::kani_proofs::trust_floor_is_strictly_monotonic_never_freezes_and_binds_anchor_digest",
+    "munio_store_local::floor_store::kani_proofs::kani_wal_frame_roundtrip_and_framing_rejection",
+    "munio_store_local::floor_store::kani_proofs::kani_wal_frame_arbitrary_input_strict_grammar",
+    "munio_store_local::staging::kani_proofs::kani_is_munio_orphan_temp_name_strict_syntax",
+    "munio_store_local::staging::kani_proofs::kani_is_munio_orphan_temp_name_store_kind_branch",
+    "munio_store_local::staging::kani_proofs::kani_parse_canonical_u64_exact_grammar",
+    "munio_store_local::staging::kani_proofs::kani_split_lf_lines_rejects_cr_and_unterminated",
+    "munio_store_local::staging::kani_proofs::kani_validate_confined_file_name_blocks_traversal_and_reserved",
+]
+cover_exempt_max_count = 26
+cover_exempt_owner = "safety"
+cover_exempt_tracking_issue = "#14"
+cover_exempt_review_date = "2027-03-01"
+cover_exempt_harnesses = [
+    "munio_contracts::digest::kani_proofs::digest_byte_hex_roundtrip",
+    "munio_contracts::digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex",
+    "munio_contracts::envelope_frame::kani_proofs::kani_chunk_nonce_injective",
+    "munio_contracts::envelope_frame::kani_proofs::kani_component_order_reject",
+    "munio_contracts::envelope_frame::kani_proofs::kani_lp_roundtrip",
+    "munio_contracts::envelope_frame::kani_proofs::kani_lp_truncation_reject",
+    "munio_contracts::envelope_frame::kani_proofs::kani_mne_direction_injective",
+    "munio_contracts::envelope_frame::kani_proofs::kani_stream_completion_rejects_truncation_and_trailing",
+    "munio_contracts::ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii",
+    "munio_contracts::mcj1::kani_proofs::mcj1_depth_bound_enforced",
+    "munio_contracts::mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_one",
+    "munio_contracts::mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_two",
+    "munio_contracts::mcj1::kani_proofs::mcj1_parse_hex4_accepts_only_valid_hex",
+    "munio_contracts::mcj1::kani_proofs::mcj1_parse_int_short_ascii_never_panics_and_roundtrips",
+    "munio_contracts::mcj1::kani_proofs::mcj1_parse_string_short_ascii_never_panics",
+    "munio_contracts::mcj1::kani_proofs::mcj1_safe_integer_bounds_and_roundtrip",
+    "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_header_bounds",
+    "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_confined",
+    "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_full_length_bounds",
+    "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_segment_reserved_names",
+    "munio_evidence::base64::kani_proofs::kani_base64_decode_no_panic_and_canonical",
+    "munio_evidence::base64::kani_proofs::kani_base64_encode_decode_roundtrip",
+    "munio_evidence::verifier::kani_proofs::kani_days_from_unix_epoch_matches_gregorian_reference",
+    "munio_evidence::verifier::kani_proofs::kani_rfc3339_arbitrary_ascii_no_panic",
+    "munio_evidence::verifier::kani_proofs::kani_rfc3339_calendar_validity_and_bounds",
+    "munio_evidence::verifier::kani_proofs::kani_rfc3339_fractional_seconds_and_truncation",
 ]
 
 [dependency_updates]

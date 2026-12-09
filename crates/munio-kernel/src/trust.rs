@@ -730,6 +730,8 @@ mod kani_proofs {
                 assert_eq!(new_epoch, max_trusted + 1);
             }
         }
+        kani::cover!(matches!(result, Ok(FloorAdmission::Accepted { .. })));
+        kani::cover!(result.is_err());
     }
 
     #[kani::proof]
@@ -748,6 +750,9 @@ mod kani_proofs {
         if epoch > 0 {
             assert_eq!(ok, has_current && has_envelope && digests_equal);
         }
+        kani::cover!(ok && epoch == 0 && !has_envelope);
+        kani::cover!(ok && epoch > 0);
+        kani::cover!(!ok);
     }
 
     fn symbolic_tenant_id() -> TenantId {
@@ -816,6 +821,11 @@ mod kani_proofs {
             assert_eq!(outcome, AdvanceOutcome::Committed);
             assert!(matches!(ack, AnchorAckState::AssertedVerified(_)));
         }
+        kani::cover!(outcome == AdvanceOutcome::Committed);
+        kani::cover!(outcome == AdvanceOutcome::Conflict);
+        kani::cover!(outcome == AdvanceOutcome::Mismatch);
+        kani::cover!(outcome == AdvanceOutcome::Unknown);
+        kani::cover!(outcome == AdvanceOutcome::Pending);
     }
 
     #[kani::proof]
@@ -939,6 +949,8 @@ mod kani_proofs {
                 assert!(out.recovery_generation > r1.floors.recovery_generation);
             }
         }
+        kani::cover!(matches!(res, ReconcileOutcome::Reconciled(_)));
+        kani::cover!(res == ReconcileOutcome::RecoveryRequired);
     }
 
     #[kani::proof]
@@ -1026,6 +1038,11 @@ mod kani_proofs {
         } else {
             assert_eq!(decision, RestoreDecision::Refused);
         }
+        kani::cover!(decision == RestoreDecision::Admit);
+        kani::cover!(decision == RestoreDecision::ReplayRequired);
+        kani::cover!(decision == RestoreDecision::AheadOfAnchor);
+        kani::cover!(decision == RestoreDecision::DigestMismatch);
+        kani::cover!(decision == RestoreDecision::Refused);
     }
 }
 
