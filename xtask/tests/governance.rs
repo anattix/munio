@@ -678,7 +678,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         json_escape_path(&root.join("crates/munio-contracts/src/lib.rs")),
     );
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: fake.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: fake.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  KANI_HARNESS=\"fake\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    if [ \"$1\" = \"--harness\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_HARNESS=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_prefixed_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to spoof compiler check\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_exact_compiler_text_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_unclassified_class)\n        printf 'Check 1: %s.unsupported_construct.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_structured_compiler_check)\n        printf 'Check 1: %s.array_bounds.1\\n\\t - Status: UNREACHABLE\\nCheck 2: %s.arithmetic_overflow.1\\n\\t - Status: UNREACHABLE\\nCheck 3: core::num::<impl usize>::abs_diff.assertion.1\\n\\t - Status: UNREACHABLE\\nCheck 4: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 3 failed (3 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
         log_path.display(),
         descendant_pid_path.display(),
         descendant_pid_path.display(),
@@ -1103,11 +1103,21 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         }
 
         // Kani log-output verification must fail closed on missing log, failed verification,
-        // or unsatisfied cover properties even when the subprocess exits 0.
+        // unsatisfied cover properties, unreachable harness assertions (regardless of description
+        // text), and unreachable unclassified harness checks even when the subprocess exits 0.
         for (mode, expected_err) in [
             ("missing_log", "failed to read kani log"),
             ("failed", "non-successful verdict"),
             ("unsat_cover", "UNSATISFIABLE"),
+            (
+                "unreachable_prefixed_assertion",
+                "lack structured compiler provenance",
+            ),
+            (
+                "unreachable_exact_compiler_text_assertion",
+                "lack structured compiler provenance",
+            ),
+            ("unreachable_unclassified_class", "origin is ambiguous"),
         ] {
             let bad_kani_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
                 .args(["verify-kani", "--root", fixture_root_str])
@@ -1126,6 +1136,25 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
                     "verify-kani ({mode}) stderr did not contain `{expected_err}`: {stderr}"
                 ));
             }
+        }
+
+        // Structured CBMC/Kani compiler-instrumentation property classes and non-harness callee
+        // checks remain accepted when UNREACHABLE alongside satisfied harness cover properties.
+        let structured_compiler_ok = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["verify-kani", "--root", fixture_root_str])
+            .env("CARGO", &fake_cargo)
+            .env(
+                "FAKE_KANI_LOG_MODE",
+                "unreachable_structured_compiler_check",
+            )
+            .output()
+            .map_err(|e| format!("spawn xtask verify-kani (structured compiler checks): {e}"))?;
+        if !structured_compiler_ok.status.success() {
+            return Err(format!(
+                "xtask verify-kani unexpectedly failed for structured compiler checks:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&structured_compiler_ok.stdout),
+                String::from_utf8_lossy(&structured_compiler_ok.stderr)
+            ));
         }
 
         let _ = fs::remove_dir_all(&dir);

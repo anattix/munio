@@ -327,6 +327,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `12 -> 24` full workspace), increased `cargo mutants --timeout` from `60` to `120` seconds
   (`DEFAULT_MUTANTS_TIMEOUT_SECONDS` in `xtask/src/mutants.rs`), and raised the `mutation-shards`
   CI job ceiling from `35` to `60` minutes in `.github/workflows/ci.yml` (`ADR-0006`).
+- Replaced description-prefix matching in `xtask` Kani log verification (`xtask/src/evidence.rs`)
+  with structured CBMC/Kani property-class classification: unreachable harness-owned assertions
+  (`<harness>.assertion.<N>`, including harness closures) now fail closed regardless of description
+  text, unreachable harness checks without a recognized structured compiler-instrumentation property
+  class (including user-callable `safety_check` and unclassified classes) fail closed, and only
+  structured compiler-instrumentation classes (`arithmetic_overflow`, `array_bounds`, `bit_count`,
+  `bounds_check`, `division-by-zero`, `exact_div`, `finite_check`, `overflow`, `pointer`,
+  `pointer_arithmetic`, `pointer_dereference`, `pointer_primitives`, `undefined_shift`, `unwind`)
+  and non-harness callee checks are admitted when `UNREACHABLE` alongside satisfied `kani::cover!`
+  witnesses.
 
 ### Removed
 - Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper
