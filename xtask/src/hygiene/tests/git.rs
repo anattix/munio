@@ -1,0 +1,1199 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use super::super::budget::sha256_hex;
+use super::super::git::{
+    collect_commit_range_identities, handle_git_log_output, handle_git_patch_output,
+    handle_git_patch_output_with_limits, has_valid_dco_signoff, parse_commit_identities,
+    parse_git_raw_added_blobs, scan_dir_no_symlinks, scan_file_bytes, scan_git_ls_files_output,
+    scan_tree_for_internal_endpoints, scan_tree_for_internal_endpoints_with_git,
+    split_dco_trailer_lines, validate_git_commit_range_with_policy, validate_git_log_records,
+    validate_git_patch_added_content_with_limit, validate_git_range_syntax,
+};
+use super::super::matching::validate_public_neutrality_with_policy;
+use super::super::normalize::normalize_for_hygiene;
+use super::super::policy::{
+    DEFAULT_RULES_REL_PATH, TextHygienePolicy, load_pinned_text_hygiene_rules,
+    parse_text_hygiene_rules, pinned_baseline_policy,
+};
+use super::{TempDirGuard, create_private_temp_dir, synthetic_policy};
+
+#[test]
+fn git_range_syntax_dco_and_identity_records_fail_closed() -> Result<(), String> {
+    assert_eq!(
+        validate_git_range_syntax("origin/main..HEAD"),
+        Ok(("origin/main", "HEAD"))
+    );
+    for bad_range in [
+        "",
+        "   ",
+        "--output=/tmp/x",
+        "HEAD",
+        "..HEAD",
+        "HEAD..",
+        "-a..HEAD",
+        "HEAD..-b",
+        "a..b..c",
+        "a ..b",
+        "a\0..b",
+    ] {
+        assert_eq!(
+            validate_git_range_syntax(bad_range),
+            Err("invalid-git-range".to_owned()),
+            "expected invalid-git-range for `{bad_range}`"
+        );
+    }
+
+    let policy = synthetic_policy();
+    let good_record = "Romain Wager\x1fromain@example.org\x1fRomain Wager\x1fromain@example.org\x1ffeat: clean\n\nSigned-off-by: Romain Wager <romain@example.org>\n\0";
+    assert_eq!(validate_git_log_records(good_record, &policy, true), Ok(()));
+
+    // Missing DCO sign-off must fail when require_dco is true.
+    let no_dco = "Romain Wager\x1fromain@example.org\x1fRomain Wager\x1fromain@example.org\x1ffeat: no trailer\n\0";
+    assert_eq!(
+        validate_git_log_records(no_dco, &policy, true),
+        Err("missing-dco-signoff".to_owned())
+    );
+    assert_eq!(validate_git_log_records(no_dco, &policy, false), Ok(()));
+    assert!(!has_valid_dco_signoff(
+        "Signed-off-by: missing-angle",
+        "romain@example.org",
+        "romain@example.org"
+    ));
+    assert!(!has_valid_dco_signoff(
+        "Signed-off-by: <missing-name@example.org>",
+        "missing-name@example.org",
+        "missing-name@example.org"
+    ));
+    assert!(!has_valid_dco_signoff(
+        "Signed-off-by: Name <not-an-email>",
+        "not-an-email",
+        "not-an-email"
+    ));
+    assert!(!has_valid_dco_signoff(
+        "Signed-off-by: Name <bad email@example.org>",
+        "bad email@example.org",
+        "bad email@example.org"
+    ));
+    // Mid-body sign-off (not in final trailer paragraph) must fail.
+    assert!(!has_valid_dco_signoff(
+        "feat: title\n\nSigned-off-by: Romain Wager <romain@example.org>\n\nTrailing prose paragraph.\n",
+        "romain@example.org",
+        "romain@example.org"
+    ));
+    // Third-party sign-off whose email matches neither author nor committer must fail.
+    assert!(!has_valid_dco_signoff(
+        "feat: title\n\nSigned-off-by: Someone Else <other@example.org>\n",
+        "romain@example.org",
+        "romain@example.org"
+    ));
+    // Sign-off matching committer email (case-insensitive) in final trailer paragraph passes.
+    assert!(has_valid_dco_signoff(
+        "feat: title\n\nSigned-off-by: Maintainer <COMMITTER@example.org>\n",
+        "author@example.org",
+        "committer@example.org"
+    ));
+
+    // Commit author, committer, and DCO sign-off names are subject to full vocabulary
+    // checks (numbered/lettered prefixes, score ratios, prohibited terms, and endpoints).
+    let mut identity_policy = TextHygienePolicy::default();
+    identity_policy
+        .forbidden_term_sha256
+        .insert(sha256_hex(b"cobalt"));
+    identity_policy
+        .numbered_prefix_sha256
+        .insert(sha256_hex(b"epoch"), 1);
+    identity_policy
+        .lettered_prefix_sha256
+        .insert(sha256_hex(b"channel"));
+    identity_policy.ratio_denominators.insert(50);
+
+    for (bad_record, expected_err) in [
+        (
+            "Cobalt Smith\x1fcobalt@example.org\x1fJane Doe\x1fjane@example.org\x1ffeat: clean\n\nSigned-off-by: Jane Doe <jane@example.org>\n\0",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "Epoch 1 Author\x1fauthor@example.org\x1fJane Doe\x1fjane@example.org\x1ffeat: clean\n\nSigned-off-by: Jane Doe <jane@example.org>\n\0",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "Jane Doe\x1fjane@example.org\x1fChannel A Bot\x1fbot@example.org\x1ffeat: clean\n\nSigned-off-by: Jane Doe <jane@example.org>\n\0",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "Jane Doe\x1fjane@example.org\x1fJane Doe\x1fjane@example.org\x1ffeat: clean\n\nSigned-off-by: Score 48/50 <jane@example.org>\n\0",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "Jane Doe\x1fjane@example.org\x1fJane Doe\x1fjane@example.org\x1ffeat: clean\n\nSigned-off-by: Epoch 2 Signer <jane@example.org>\n\0",
+            "forbidden-transient-planning-label",
+        ),
+    ] {
+        assert_eq!(
+            validate_git_log_records(bad_record, &identity_policy, true),
+            Err(expected_err.to_owned()),
+            "expected rejection for `{bad_record:?}`"
+        );
+    }
+
+    let legitimate_record = "Jane Doe\x1fjane@example.org\x1fJane Doe\x1fjane@example.org\x1ffeat: clean\n\nSigned-off-by: Jane Doe <jane@example.org>\n\0";
+    assert_eq!(
+        validate_git_log_records(legitimate_record, &identity_policy, true),
+        Ok(())
+    );
+
+    let mut domain_policy = policy.clone();
+    domain_policy
+        .forbidden_domains
+        .insert("corp.example.invalid".to_owned());
+    let bad_author_domain = "Romain\x1fromain@corp.example.invalid\x1fRomain\x1fromain@example.org\x1ffeat: clean\n\nSigned-off-by: Romain <romain@example.org>\n\0";
+    assert_eq!(
+        validate_git_log_records(bad_author_domain, &domain_policy, true),
+        Err("forbidden-internal-endpoint".to_owned())
+    );
+    let bad_dco_domain = "Romain\x1fromain@example.org\x1fRomain\x1fromain@corp.example.invalid\x1ffeat: clean\n\nSigned-off-by: Romain <romain@corp.example.invalid>\n\0";
+    assert_eq!(
+        validate_git_log_records(bad_dco_domain, &domain_policy, true),
+        Err("forbidden-internal-endpoint".to_owned())
+    );
+    // Empty body helper coverage.
+    assert_eq!(
+        split_dco_trailer_lines("   \n", "a@example.org", "a@example.org"),
+        (String::new(), Vec::new())
+    );
+
+    // Malformed records (missing fields or any empty identity field) must fail closed.
+    for bad_record in [
+        "only-one-field\0",
+        "\x1fa@b\x1fc\x1fd@e\x1fbody\0",
+        "a\x1f\x1fc\x1fd@e\x1fbody\0",
+        "a\x1fa@b\x1f\x1fd@e\x1fbody\0",
+        "a\x1fa@b\x1fc\x1f\x1fbody\0",
+    ] {
+        assert_eq!(
+            validate_git_log_records(bad_record, &policy, true),
+            Err("malformed-git-log-record".to_owned()),
+            "expected malformed-git-log-record for `{bad_record:?}`"
+        );
+    }
+
+    assert_eq!(
+        handle_git_log_output(false, b"", &policy, true),
+        Err("git-log-failed".to_owned())
+    );
+    assert_eq!(
+        handle_git_log_output(true, good_record.as_bytes(), &policy, true),
+        Ok(())
+    );
+    Ok(())
+}
+
+#[test]
+fn git_commit_range_fixture_validates_dco_and_ignores_show_signature() -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let policy = synthetic_policy();
+    // Hermetic temp-dir Git fixture exercising rev-parse + git log on a non-empty range
+    // (supports configurable MUNIO_TEST_TMPDIR, creates an unpredictable owner-only
+    // directory atomically without pre-emptive deletion, and uses sanitized git_command).
+    let temp_root = std::env::var_os("MUNIO_TEST_TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let git_tmp = temp_root.join(format!(
+        "munio-hygiene-git-range-{}-{nonce:x}-{seq}",
+        std::process::id()
+    ));
+    #[cfg(unix)]
+    let dir_builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = fs::DirBuilder::new();
+        b.mode(0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let dir_builder = fs::DirBuilder::new();
+    dir_builder.create(&git_tmp).map_err(|e| {
+        format!(
+            "atomic fixture dir create failed for {}: {e}",
+            git_tmp.display()
+        )
+    })?;
+    let _git_guard = TempDirGuard(git_tmp.clone());
+
+    // Construct a real Git repository on disk using plain directory/file writes
+    // (no `git init` / `git commit` chmod syscalls) so the end-to-end `git rev-parse`
+    // and `git log` integration assertions execute hermetically even in chmod-restricted
+    // sandboxes.
+    fn test_sha1_hex(data: &[u8]) -> String {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[i * 4],
+                    chunk[i * 4 + 1],
+                    chunk[i * 4 + 2],
+                    chunk[i * 4 + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &word) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(word);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut hex = String::with_capacity(40);
+        for word in h {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
+    }
+
+    fn test_zlib_stored(raw: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u16::try_from(raw.len()).map_err(|_| "git-object-too-large".to_owned())?;
+        let nlen = !len;
+        let mut out = Vec::with_capacity(2 + 5 + raw.len() + 4);
+        out.extend_from_slice(&[0x78, 0x01, 0x01]);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(raw);
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        Ok(out)
+    }
+
+    let git_dir = git_tmp.join(".git");
+    fs::create_dir_all(git_dir.join("objects")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(git_dir.join("refs/heads")).map_err(|e| e.to_string())?;
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").map_err(|e| e.to_string())?;
+    fs::write(
+        git_dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n\tlogallrefupdates = false\n[log]\n\tshowSignature = true\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let write_git_object = |kind: &str, body: &[u8]| -> Result<String, String> {
+        let mut raw = format!("{kind} {}\0", body.len()).into_bytes();
+        raw.extend_from_slice(body);
+        let oid = test_sha1_hex(&raw);
+        let obj_dir = git_dir.join("objects").join(&oid[..2]);
+        fs::create_dir_all(&obj_dir).map_err(|e| e.to_string())?;
+        let compressed = test_zlib_stored(&raw)?;
+        fs::write(obj_dir.join(&oid[2..]), compressed).map_err(|e| e.to_string())?;
+        Ok(oid)
+    };
+    let empty_tree = write_git_object("tree", b"")?;
+    let write_commit_with_identities = |parents: &[&str],
+                                        author_name: &str,
+                                        author_email: &str,
+                                        committer_name: &str,
+                                        committer_email: &str,
+                                        message: &str|
+     -> Result<String, String> {
+        let mut payload = format!("tree {empty_tree}\n");
+        for parent in parents {
+            payload.push_str(&format!("parent {parent}\n"));
+        }
+        payload.push_str(&format!(
+            "author {author_name} <{author_email}> 1796083200 +0000\n\
+             committer {committer_name} <{committer_email}> 1796083200 +0000\n\n"
+        ));
+        payload.push_str(message);
+        payload.push('\n');
+        let oid = write_git_object("commit", payload.as_bytes())?;
+        fs::write(git_dir.join("refs/heads/main"), format!("{oid}\n"))
+            .map_err(|e| e.to_string())?;
+        Ok(oid)
+    };
+    let write_commit = |parents: &[&str], message: &str| -> Result<String, String> {
+        write_commit_with_identities(
+            parents,
+            "Test Author",
+            "author@example.org",
+            "Test Committer",
+            "author@example.org",
+            message,
+        )
+    };
+
+    fs::write(git_tmp.join("a.txt"), "initial\n").map_err(|e| e.to_string())?;
+    let c1 = write_commit(
+        &[],
+        "chore: initial\n\nSigned-off-by: Test Author <author@example.org>",
+    )?;
+    let c2 = write_commit(
+        &[&c1],
+        "feat: signed commit\n\nSigned-off-by: Test Author <author@example.org>",
+    )?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(&git_tmp, "HEAD~1..HEAD", &policy, true),
+        Ok(())
+    );
+    let _c3 = write_commit(&[&c2], "feat: missing dco trailer")?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(&git_tmp, "HEAD~1..HEAD", &policy, true),
+        Err("missing-dco-signoff".to_owned())
+    );
+
+    // Merge commits in a range must also carry a valid DCO trailer.
+    let c_side = write_commit(
+        &[&c2],
+        "feat: side commit\n\nSigned-off-by: Test Author <author@example.org>",
+    )?;
+    let c_base = write_commit(
+        &[&c2],
+        "feat: base commit\n\nSigned-off-by: Test Author <author@example.org>",
+    )?;
+    let _c_merge_unsigned = write_commit(&[&c_base, &c_side], "merge: unsigned merge commit")?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(&git_tmp, "HEAD~1..HEAD", &policy, true),
+        Err("missing-dco-signoff".to_owned())
+    );
+    let _c_merge_signed = write_commit(
+        &[&c_base, &c_side],
+        "merge: signed merge commit\n\nSigned-off-by: Test Author <author@example.org>",
+    )?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(&git_tmp, "HEAD~1..HEAD", &policy, true),
+        Ok(())
+    );
+    // Hermetic end-to-end git-range checks for legitimate identity, labelled author,
+    // labelled committer, and labelled DCO sign-off names (zero chmod syscalls).
+    let mut id_policy = policy.clone();
+    id_policy
+        .numbered_prefix_sha256
+        .insert(sha256_hex(b"epoch"), 1);
+    id_policy
+        .lettered_prefix_sha256
+        .insert(sha256_hex(b"channel"));
+    let c_legit = write_commit_with_identities(
+        &[&c2],
+        "Jane Doe",
+        "jane@example.org",
+        "Jane Doe",
+        "jane@example.org",
+        "feat(core): add parser\n\nSigned-off-by: Jane Doe <jane@example.org>",
+    )?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            &git_tmp,
+            &format!("{c2}..{c_legit}"),
+            &id_policy,
+            true
+        ),
+        Ok(())
+    );
+    let c_second_author = write_commit_with_identities(
+        &[&c_legit],
+        "Bob Maintainer",
+        "bob@example.org",
+        "Bob Maintainer",
+        "bob@example.org",
+        "feat(core): follow-up\n\nSigned-off-by: Bob Maintainer <bob@example.org>",
+    )?;
+    let multi_commit_ids = collect_commit_range_identities(&git_tmp, &c2, &c_second_author)?;
+    assert_eq!(
+        multi_commit_ids,
+        BTreeSet::from([
+            "bob maintainer".to_owned(),
+            "bob@example.org".to_owned(),
+            "jane doe".to_owned(),
+            "jane@example.org".to_owned(),
+        ])
+    );
+    let two_author_policy = crate::evidence::GatekeeperPolicy {
+        activation_enabled: true,
+        authority: "munio-gatekeeper".to_owned(),
+        expected_app_id: 5_978_459,
+        required_check_context: "munio/gatekeeper".to_owned(),
+        allowed_ruleset_source_type: "Repository".to_owned(),
+        minimum_independent_reviews: 2,
+        emergency_pre_merge_reviews: 1,
+        emergency_sec_deadline_hours: 72,
+        max_evidence_validity_hours: 24,
+    };
+    let two_author_reviewers = BTreeSet::from(["jane-doe".to_owned(), "carol-rev".to_owned()]);
+    let two_author_sec = BTreeSet::from(["sec-lead".to_owned()]);
+    let two_author_aliases = BTreeMap::from([(
+        "jane-doe".to_owned(),
+        BTreeSet::from(["jane@example.org".to_owned()]),
+    )]);
+    let two_author_non_reviewers = BTreeSet::new();
+    let two_author_ctx = crate::evidence::ContributionIdentityContext {
+        registered_reviewers: &two_author_reviewers,
+        registered_security_authorizers: &two_author_sec,
+        identity_aliases: &two_author_aliases,
+        non_reviewer_contributors: &two_author_non_reviewers,
+        excluded_identities: &multi_commit_ids,
+    };
+    let digest_a = "a".repeat(64);
+    let digest_b = "b".repeat(64);
+    let sig_hex = format!("sig:v1:{}", "c".repeat(64));
+    let two_author_payload = format!(
+        r#"{{"authority":"munio-gatekeeper","verdict":"PASS","review_mode":"standard","reviews":[{{"reviewer_id":"jane-doe","verdict":"PASS","commit_sha":"{c_second_author}","attestation_digest":"{digest_a}"}},{{"reviewer_id":"carol-rev","verdict":"PASS","commit_sha":"{c_second_author}","attestation_digest":"{digest_b}"}}],"commit_sha":"{c_second_author}","issued_at_unix":1700000000,"expires_at_unix":1700003600,"signature":"{sig_hex}"}}"#
+    );
+    assert_eq!(
+        crate::evidence::verify_authenticated_evidence(
+            &two_author_payload,
+            &two_author_policy,
+            &c_second_author,
+            1_700_000_100,
+            &two_author_ctx,
+        ),
+        Err("non-independent-reviewer-identity".to_owned())
+    );
+    let c_bad_author = write_commit_with_identities(
+        &[&c2],
+        "Epoch 1 Contributor",
+        "author@example.org",
+        "Jane Doe",
+        "jane@example.org",
+        "feat(core): add parser\n\nSigned-off-by: Jane Doe <jane@example.org>",
+    )?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            &git_tmp,
+            &format!("{c2}..{c_bad_author}"),
+            &id_policy,
+            true
+        ),
+        Err("forbidden-transient-planning-label".to_owned())
+    );
+    let c_bad_committer = write_commit_with_identities(
+        &[&c2],
+        "Jane Doe",
+        "jane@example.org",
+        "Channel A Maintainer",
+        "jane@example.org",
+        "feat(core): add parser\n\nSigned-off-by: Jane Doe <jane@example.org>",
+    )?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            &git_tmp,
+            &format!("{c2}..{c_bad_committer}"),
+            &id_policy,
+            true
+        ),
+        Err("forbidden-public-neutrality-marker".to_owned())
+    );
+    let c_bad_dco = write_commit_with_identities(
+        &[&c2],
+        "Jane Doe",
+        "jane@example.org",
+        "Jane Doe",
+        "jane@example.org",
+        "feat(core): add parser\n\nSigned-off-by: Epoch 2 Reviewer <jane@example.org>",
+    )?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            &git_tmp,
+            &format!("{c2}..{c_bad_dco}"),
+            &id_policy,
+            true
+        ),
+        Err("forbidden-transient-planning-label".to_owned())
+    );
+    assert_eq!(scan_tree_for_internal_endpoints(&git_tmp, &policy), Ok(()));
+
+    assert_eq!(
+        handle_git_log_output(true, b"bad\xffutf8", &policy, false),
+        Err("non-utf8-git-log".to_owned())
+    );
+
+    // Option injection and nonexistent revisions must fail closed before/during rev-parse.
+    assert_eq!(
+        validate_git_commit_range_with_policy(Path::new("."), "--output=/tmp/pwn", &policy, true),
+        Err("invalid-git-range".to_owned())
+    );
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            Path::new("."),
+            "nonexistent-rev-abc..nonexistent-rev-def",
+            &policy,
+            true
+        ),
+        Err("invalid-git-range".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn tree_scan_skips_git_and_target_and_catches_real_leaks() -> Result<(), String> {
+    let guard = create_private_temp_dir("munio-hygiene-scan")?;
+    let base = guard.0.clone();
+    let policy = synthetic_policy();
+
+    fs::create_dir_all(base.join(".git")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(base.join("target")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(base.join("sub")).map_err(|e| e.to_string())?;
+    let leak = format!(
+        "https://registry.{}",
+        ["corp", "example", "internal"].join(".")
+    );
+    fs::write(base.join(".git/ignored.txt"), &leak).map_err(|e| e.to_string())?;
+    fs::write(base.join("target/ignored.txt"), &leak).map_err(|e| e.to_string())?;
+    fs::write(base.join("sub/nested.txt"), "clean nested file").map_err(|e| e.to_string())?;
+    fs::write(base.join("clean.txt"), "https://github.com/anattix/munio")
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&base, base.join("loop_link")).map_err(|e| e.to_string())?;
+    }
+
+    // A broken `.git` directory fails closed under `scan_tree_for_internal_endpoints`.
+    assert_eq!(
+        scan_tree_for_internal_endpoints(&base, &policy),
+        Err("git-ls-files-failed".to_owned())
+    );
+
+    // The non-Git directory walker itself skips `.git` and root `target/`.
+    assert_eq!(scan_dir_no_symlinks(&base, &policy, true), Ok(()));
+
+    fs::write(base.join("leaked.txt"), &leak).map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_dir_no_symlinks(&base, &policy, true),
+        Err("forbidden-internal-endpoint".to_owned())
+    );
+    let _ = fs::remove_file(base.join("leaked.txt"));
+
+    fs::write(base.join("neutrality.txt"), "Review by bramble").map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_dir_no_symlinks(&base, &policy, true),
+        Err("forbidden-public-neutrality-marker".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn git_tracked_scan_ignores_untracked_skips_symlinks_and_catches_tracked_leaks()
+-> Result<(), String> {
+    let guard = create_private_temp_dir("munio-hygiene-git")?;
+    let repo = guard.0.clone();
+    let policy = synthetic_policy();
+    fs::write(
+        repo.join("clean.txt"),
+        "Independent maintainer verification",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(repo.join("untracked_leak.txt"), "Review by bramble").map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(repo.join("untracked_leak.txt"), repo.join("link_leak.txt"))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let tracked_clean = b"clean.txt\0link_leak.txt\0";
+    assert_eq!(
+        scan_git_ls_files_output(&repo, tracked_clean, &policy),
+        Ok(())
+    );
+
+    fs::write(repo.join("tracked_leak.txt"), "Review by quux_agent").map_err(|e| e.to_string())?;
+    let tracked_bad = b"clean.txt\0tracked_leak.txt\0";
+    assert_eq!(
+        scan_git_ls_files_output(&repo, tracked_bad, &policy),
+        Err("forbidden-public-neutrality-marker".to_owned())
+    );
+
+    // Invisible format/bidi/joiner chars, fullwidth ASCII, and Cyrillic/Greek homoglyphs
+    // must not bypass term or numbered-prefix detection.
+    for evasive in [
+        "bram\u{200B}ble",
+        "bram\u{00AD}ble",
+        "bram\u{180B}ble",
+        "bram\u{180F}ble",
+        "bram\u{2060}ble",
+        "bram\u{2063}ble",
+        "bram\u{0301}ble",
+        "bram\u{034F}ble",
+        "bram\u{3164}ble",
+        "bram\u{FFF9}ble",
+        "bram\u{1D173}ble",
+        "bram\u{E0001}ble",
+        "\u{FEFF}bramble",
+        "\u{FF22}\u{FF52}\u{FF41}\u{FF4D}\u{FF42}\u{FF4C}\u{FF45}",
+        "\u{1D401}\u{1D42B}\u{1D41A}\u{1D426}\u{1D41B}\u{1D425}\u{1D41E}",
+        "brambl\u{00E9}",
+        "brambl\u{0435}",
+        "brambl\u{03B5}",
+        "quux\u{2002}agent",
+        "quux\u{1680}agent",
+        "quux\u{205F}agent",
+        "score 45\u{2044}50",
+        "score 45\u{2215}50",
+        "score 45\u{FF0F}50",
+    ] {
+        assert_eq!(
+            validate_public_neutrality_with_policy(evasive, &policy),
+            Err("forbidden-public-neutrality-marker".to_owned()),
+            "expected rejection for evasive normalization case"
+        );
+    }
+    assert_eq!(
+        normalize_for_hygiene("\u{1D04}\u{0251}\u{2044}\u{2215}\u{FF0F}"),
+        "ca///"
+    );
+
+    // Affixed hashed stems (`<stem><digits><optional letter>`) must be caught while
+    // unrelated alphabetic suffixes remain accepted.
+    let hashed_stem_policy = TextHygienePolicy {
+        forbidden_term_sha256: BTreeSet::from([sha256_hex(b"bramble")]),
+        ..TextHygienePolicy::default()
+    };
+    for affixed in ["bramble4", "bramble4o", "bramble7b", "bramble12"] {
+        assert_eq!(
+            validate_public_neutrality_with_policy(affixed, &hashed_stem_policy),
+            Err("forbidden-public-neutrality-marker".to_owned()),
+            "expected affixed stem rejection for `{affixed}`"
+        );
+    }
+    assert_eq!(
+        validate_public_neutrality_with_policy("bramblea", &hashed_stem_policy),
+        Ok(())
+    );
+    assert_eq!(
+        normalize_for_hygiene(
+            "\u{1D7CE}\u{1D7D7}\u{212C}\u{2102}\u{2130}\u{2131}\u{210A}\u{210B}\u{2110}\u{2112}\u{2133}\u{2115}\u{2134}\u{2119}\u{211A}\u{211B}\u{2124}\u{00E0}\u{00E7}\u{00E9}\u{00ED}\u{00F1}\u{00F6}\u{00FC}\u{00FD}"
+        ),
+        "09bcefghilmnopqrzaceinouy"
+    );
+    assert_eq!(
+        normalize_for_hygiene(
+            "\u{0101}\u{0107}\u{010F}\u{0113}\u{011D}\u{0125}\u{012B}\u{0135}\u{0137}\u{013A}\u{0144}\u{014D}\u{0155}\u{015B}\u{0163}\u{016B}\u{0175}\u{0177}\u{017A}"
+        ),
+        "acdeghijklnorstuwyz"
+    );
+
+    // Numbered labels with an optional trailing ASCII letter suffix must be caught
+    // in both plaintext and hashed prefix modes.
+    let hashed_prefix_policy = TextHygienePolicy {
+        numbered_prefix_sha256: BTreeMap::from([(sha256_hex(b"lot"), 1)]),
+        ..TextHygienePolicy::default()
+    };
+    for suffixed in [
+        "lot 1a",
+        "lot-1b",
+        "lot_2c",
+        "lot0a",
+        "lo\u{2063}t 1a",
+        "lot 12345",
+        "lot 1234567",
+        "lot1234567",
+    ] {
+        assert_eq!(
+            validate_public_neutrality_with_policy(suffixed, &policy),
+            Err("forbidden-transient-planning-label".to_owned()),
+            "expected plaintext numbered-prefix rejection for `{suffixed}`"
+        );
+        assert_eq!(
+            validate_public_neutrality_with_policy(suffixed, &hashed_prefix_policy),
+            Err("forbidden-transient-planning-label".to_owned()),
+            "expected hashed numbered-prefix rejection for `{suffixed}`"
+        );
+    }
+
+    // Relative file paths, directory names, and symlink targets must be scanned in
+    // deterministic sorted order inside isolated fixtures.
+    assert_eq!(
+        scan_git_ls_files_output(&repo, b"docs/lot0-notes.md\0", &policy),
+        Err("forbidden-transient-planning-label".to_owned())
+    );
+    let dir_check = repo.join("dircheck");
+    fs::create_dir_all(dir_check.join("lot-1")).map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_dir_no_symlinks(&dir_check, &policy, true),
+        Err("forbidden-transient-planning-label".to_owned())
+    );
+    // Adversarial creation order: create zzz first, aaa second; sorted traversal must
+    // consistently report aaa's violation first regardless of filesystem readdir order.
+    let order_check = repo.join("ordercheck");
+    fs::create_dir_all(order_check.join("zzz-lot-1")).map_err(|e| e.to_string())?;
+    fs::write(order_check.join("aaa.txt"), "bramble\n").map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_dir_no_symlinks(&order_check, &policy, true),
+        Err("forbidden-public-neutrality-marker".to_owned())
+    );
+    let _ = fs::remove_dir_all(&dir_check);
+    let _ = fs::remove_dir_all(&order_check);
+    #[cfg(unix)]
+    {
+        let bad_link_dir = repo.join("symcheck");
+        fs::create_dir_all(&bad_link_dir).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(
+            repo.join("bramble-target.txt"),
+            bad_link_dir.join("ok.link"),
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            scan_dir_no_symlinks(&bad_link_dir, &policy, true),
+            Err("forbidden-public-neutrality-marker".to_owned())
+        );
+        assert_eq!(
+            scan_git_ls_files_output(&repo, b"symcheck/ok.link\0", &policy),
+            Err("forbidden-public-neutrality-marker".to_owned())
+        );
+    }
+
+    // Exercise all Cyrillic & Greek confusable foldings cleanly.
+    assert_eq!(
+        normalize_for_hygiene(
+            "\u{0430}\u{0432}\u{0441}\u{0435}\u{043D}\u{0456}\u{0458}\u{043A}\u{043C}\u{043E}\u{0440}\u{0455}\u{0442}\u{0445}\u{0443}"
+        ),
+        "abcehijkmnopstxy".replace("mn", "m")
+    );
+    assert_eq!(
+        normalize_for_hygiene(
+            "\u{03B1}\u{03B2}\u{03B5}\u{03B6}\u{03B7}\u{03B9}\u{03BA}\u{03BC}\u{03BD}\u{03BF}\u{03C1}\u{03C4}\u{03C5}\u{03C7}"
+        ),
+        "abezhikmnoptyx"
+    );
+
+    // Pinned baseline enforcement must reject weakened rule files and digest mismatches.
+    let baseline = pinned_baseline_policy()?;
+    let dummy_policy = parse_text_hygiene_rules(&format!(
+        "term_sha256 = {}\n",
+        sha256_hex(b"dummy-only-token")
+    ))?;
+    assert_eq!(
+        dummy_policy.enforces_baseline(&baseline),
+        Err("hygiene-rules-weakened".to_owned())
+    );
+    let mut missing_prefix = baseline.clone();
+    missing_prefix.numbered_prefix_sha256.clear();
+    assert_eq!(
+        missing_prefix.enforces_baseline(&baseline),
+        Err("hygiene-rules-weakened".to_owned())
+    );
+    let mut weaker_digits = baseline.clone();
+    for digits in weaker_digits.numbered_prefix_sha256.values_mut() {
+        *digits = 2;
+    }
+    assert_eq!(
+        weaker_digits.enforces_baseline(&baseline),
+        Err("hygiene-rules-weakened".to_owned())
+    );
+    let mut wrong_ratio = baseline.clone();
+    wrong_ratio.ratio_denominators = BTreeSet::from([50]);
+    assert_eq!(
+        wrong_ratio.enforces_baseline(&baseline),
+        Err("hygiene-rules-weakened".to_owned())
+    );
+    let bad_root = repo.join("tampered-root");
+    fs::create_dir_all(bad_root.join("ci")).map_err(|e| e.to_string())?;
+    fs::write(
+        bad_root.join(DEFAULT_RULES_REL_PATH),
+        format!("term_sha256 = {}\n", sha256_hex(b"dummy-only-token")),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        load_pinned_text_hygiene_rules(&bad_root),
+        Err("hygiene-rules-digest-mismatch".to_owned())
+    );
+
+    // Rules parser error branches.
+    for bad_rules in [
+        "missing_equals\n",
+        "term = \n",
+        "term_sha256 = not-hex\n",
+        "numbered_prefix = missing_colon\n",
+        "numbered_prefix = foo:0\n",
+        "numbered_prefix_sha256 = missing_colon\n",
+        "numbered_prefix_sha256 = not-hex:2\n",
+        "ratio_denominator = 0\n",
+        "ratio_denominator = abc\n",
+        "unknown_key = 1\n",
+    ] {
+        assert_eq!(
+            parse_text_hygiene_rules(bad_rules),
+            Err("invalid-hygiene-rules".to_owned()),
+            "expected invalid-hygiene-rules for `{bad_rules}`"
+        );
+    }
+
+    // Invalid UTF-8 files, non-UTF-8 tracked paths, missing tracked files, and binary formats
+    // whose compressed/encoded streams cannot be audited must fail closed; forbidden text
+    // inside a file with an accepted binary prefix must be rejected as a neutrality violation.
+    assert_eq!(
+        scan_git_ls_files_output(&repo, b"bad\xffname.txt\0", &policy),
+        Err("non-utf8-tracked-path".to_owned())
+    );
+    assert_eq!(
+        scan_git_ls_files_output(&repo, b"missing-tracked-file.txt\0", &policy),
+        Err("missing-tracked-file".to_owned())
+    );
+    fs::write(repo.join("bad_utf8.txt"), b"clean\xff").map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_git_ls_files_output(&repo, b"bad_utf8.txt\0", &policy),
+        Err("invalid-utf8-repository-file".to_owned())
+    );
+    let fallback_dir = repo.join("fallback");
+    fs::create_dir_all(&fallback_dir).map_err(|e| e.to_string())?;
+    for (name, bytes) in [
+        ("icon.png", &b"\x89PNG\r\n\x1a\n\xff"[..]),
+        ("fav.ico", &b"\x00\x00\x01\x00\xff"[..]),
+        ("pic.jpg", &b"\xFF\xD8\xFF\xe0"[..]),
+        ("img.webp", &b"RIFF\x00\x00\x00\x00WEBP\xff"[..]),
+        ("font.woff", &b"wOFF\x00\x01"[..]),
+        ("font.woff2", &b"wOF2\x00\x01"[..]),
+        ("doc.pdf", &b"%PDF-1.7\n"[..]),
+        ("mod.wasm", &b"\x00asm\x01\x00\x00\x00"[..]),
+    ] {
+        let p = fallback_dir.join(name);
+        fs::write(&p, bytes).map_err(|e| e.to_string())?;
+        assert_eq!(
+            scan_file_bytes(&p, &policy),
+            Err("unverifiable-binary-file".to_owned()),
+            "binary format `{name}` must fail closed"
+        );
+        let _ = fs::remove_file(&p);
+    }
+    // Forbidden text hidden after a valid binary magic prefix (both UTF-8 PDF and non-UTF-8 PNG/WASM)
+    // must be rejected as a neutrality violation rather than bypassed.
+    let pdf_with_leak = fallback_dir.join("leak.pdf");
+    fs::write(&pdf_with_leak, b"%PDF-1.7\n(bramble metadata)\n").map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_file_bytes(&pdf_with_leak, &policy),
+        Err("forbidden-public-neutrality-marker".to_owned())
+    );
+    let _ = fs::remove_file(&pdf_with_leak);
+    let png_with_leak = fallback_dir.join("leak.png");
+    fs::write(
+        &png_with_leak,
+        b"\x89PNG\r\n\x1a\n\xff\x00tEXtComment\x00bramble\x00",
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_file_bytes(&png_with_leak, &policy),
+        Err("forbidden-public-neutrality-marker".to_owned())
+    );
+    let _ = fs::remove_file(&png_with_leak);
+
+    fs::write(fallback_dir.join("spoof.png"), b"clean text payload").map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_dir_no_symlinks(&fallback_dir, &policy, true),
+        Err("mislabeled-binary-file".to_owned())
+    );
+    let _ = fs::remove_file(fallback_dir.join("spoof.png"));
+    fs::write(fallback_dir.join("bad.txt"), b"clean\xff").map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_dir_no_symlinks(&fallback_dir, &policy, true),
+        Err("invalid-utf8-repository-file".to_owned())
+    );
+    // Malformed identity framing (control chars, missing @/domain, injected \x1f in body)
+    // must fail closed.
+    for bad_record in [
+        "Bad\x07Name\x1fuser@example.com\x1fComm\x1fcomm@example.com\x1fmsg\0",
+        "Author\x1fnot-an-email\x1fComm\x1fcomm@example.com\x1fmsg\0",
+        "Author\x1fuser@nodot\x1fComm\x1fcomm@example.com\x1fmsg\0",
+        "Author\x1fuser@example.com\x1fComm\x1fcomm@example.com\x1fmsg\x1finjected\0",
+    ] {
+        assert_eq!(
+            validate_git_log_records(bad_record, &policy, false),
+            Err("malformed-git-log-record".to_owned())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn commit_identity_emails_enforce_literal_and_hashed_vocabulary_across_separators() {
+    let mut policy = TextHygienePolicy::default();
+    policy.forbidden_terms.push("quartz".to_owned());
+    policy.forbidden_term_sha256.insert(sha256_hex(b"cobalt"));
+    policy
+        .numbered_prefix_sha256
+        .insert(sha256_hex(b"epoch"), 1);
+    policy.lettered_prefix_sha256.insert(sha256_hex(b"channel"));
+    policy.forbidden_domains.insert("corp.internal".to_owned());
+
+    let record = |ae: &str, ce: &str, dco_email: &str| {
+        format!(
+            "Jane Doe\x1f{ae}\x1fJane Doe\x1f{ce}\x1ffeat(core): add parser\n\nSigned-off-by: Jane Doe <{dco_email}>\n\0"
+        )
+    };
+
+    // Clean control passes.
+    assert_eq!(
+        validate_git_log_records(
+            &record("jane@example.org", "jane@example.org", "jane@example.org"),
+            &policy,
+            true,
+        ),
+        Ok(())
+    );
+
+    // Literal forbidden term in author, committer, and matching DCO email positions
+    // across local-part and domain-label separators (+, ., _, -).
+    for (ae, ce, dco) in [
+        (
+            "jane+quartz@example.org",
+            "jane@example.org",
+            "jane@example.org",
+        ),
+        (
+            "jane@example.org",
+            "ops_quartz.bot@example.org",
+            "jane@example.org",
+        ),
+        (
+            "jane@example.org",
+            "jane@example.org",
+            "jane@quartz-lab.example.org",
+        ),
+    ] {
+        let dco_record = if dco != ae && dco != ce {
+            // Ensure matching DCO trailer carries the bad email by matching author/committer
+            // on a separate case below; here check author/committer or DCO directly.
+            record(dco, "jane@example.org", dco)
+        } else {
+            record(ae, ce, dco)
+        };
+        assert_eq!(
+            validate_git_log_records(&dco_record, &policy, true),
+            Err("forbidden-public-neutrality-marker".to_owned()),
+            "expected literal forbidden term rejection for ({ae}, {ce}, {dco})"
+        );
+    }
+
+    // Hashed forbidden term across `@` separator and domain/local separators in all 3 positions.
+    for (ae, ce, dco) in [
+        (
+            "cob@alt.example.org",
+            "jane@example.org",
+            "jane@example.org",
+        ),
+        (
+            "jane@example.org",
+            "jane-cobalt@example.org",
+            "jane@example.org",
+        ),
+        (
+            "jane@cobalt.example.org",
+            "jane@example.org",
+            "jane@cobalt.example.org",
+        ),
+    ] {
+        assert_eq!(
+            validate_git_log_records(&record(ae, ce, dco), &policy, true),
+            Err("forbidden-public-neutrality-marker".to_owned()),
+            "expected hashed forbidden term rejection for ({ae}, {ce}, {dco})"
+        );
+    }
+
+    // Hashed lettered and numbered prefix rules in emails (including across `@`).
+    assert_eq!(
+        validate_git_log_records(
+            &record(
+                "jane+channel_a@example.org",
+                "jane@example.org",
+                "jane@example.org"
+            ),
+            &policy,
+            true,
+        ),
+        Err("forbidden-public-neutrality-marker".to_owned())
+    );
+    assert_eq!(
+        validate_git_log_records(
+            &record(
+                "jane@example.org",
+                "epoch@1.example.org",
+                "jane@example.org"
+            ),
+            &policy,
+            true,
+        ),
+        Err("forbidden-transient-planning-label".to_owned())
+    );
+
+    // Endpoint/domain restriction still applies.
+    let internal_email = ["jane@corp", "internal"].join(".");
+    assert_eq!(
+        validate_git_log_records(
+            &record(&internal_email, "jane@example.org", "jane@example.org"),
+            &policy,
+            true,
+        ),
+        Err("forbidden-internal-endpoint".to_owned())
+    );
+}
+
+#[test]
+fn git_tree_scan_fails_closed_on_spawn_and_exit_errors() -> Result<(), String> {
+    let base_tmp = std::env::var_os("MUNIO_TEST_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = base_tmp.join(format!("munio-git-scan-fail-closed-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    fs::write(root.join("clean.txt"), "hello world\n").map_err(|e| e.to_string())?;
+
+    let policy = TextHygienePolicy::default();
+    // Without `.git`, the directory walker handles the tree cleanly.
+    assert_eq!(scan_tree_for_internal_endpoints(&root, &policy), Ok(()));
+
+    // With `.git` present, a missing git binary must fail closed instead of walking.
+    fs::write(
+        root.join(".git"),
+        "gitdir: /nonexistent/munio-missing-gitdir\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let spawn_err = scan_tree_for_internal_endpoints_with_git(
+        &root,
+        "/nonexistent/munio-missing-git-bin",
+        &policy,
+    );
+    assert!(
+        matches!(spawn_err, Err(ref msg) if msg.starts_with("git-ls-files-spawn-failed:")),
+        "expected spawn failure, got {spawn_err:?}"
+    );
+
+    // With `.git` present and real `git` exiting non-zero, scanning must fail closed.
+    let exit_err = scan_tree_for_internal_endpoints(&root, &policy);
+    assert_eq!(exit_err, Err("git-ls-files-failed".to_owned()));
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn git_patch_size_limits_and_commit_identity_collection_enforce_boundaries() {
+    let policy = TextHygienePolicy::default();
+    // Exact boundary passes; +1 byte fails closed with `oversized-hygiene-input`.
+    assert_eq!(
+        validate_git_patch_added_content_with_limit("@@ -0,0 +1 @@\n+abcd\n", &policy, 5),
+        Ok(())
+    );
+    assert_eq!(
+        validate_git_patch_added_content_with_limit("@@ -0,0 +1 @@\n+abcde\n", &policy, 5),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+ab\n", &policy, 18, 8),
+        Ok(())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+abc\n", &policy, 18, 8),
+        Err("oversized-hygiene-input".to_owned())
+    );
+
+    // `parse_commit_identities` validates 5-field structure, trims, lowercases, and rejects
+    // malformed or delimiter-injected records.
+    let parsed = parse_commit_identities(
+        " Alice \x1fAlice@Example.Org\x1f Bob \x1fbob@example.org\x1fsubject\0",
+    );
+    assert_eq!(
+        parsed,
+        Ok(BTreeSet::from([
+            "alice".to_owned(),
+            "alice@example.org".to_owned(),
+            "bob".to_owned(),
+            "bob@example.org".to_owned(),
+        ]))
+    );
+    for malformed in [
+        "",
+        " \x1falice@example.org\x1fBob\x1fbob@example.org\x1fmsg\0",
+        "Alice\x1falice@example.org\x1f \x1fbob@example.org\x1fmsg\0",
+        "Alice\x1f\x1fAlice@Example.Org\x1f ",
+        "Alice\x1fnot-an-email\x1fBob\x1fbob@example.org\x1fmsg\0",
+        "Alice\x1falice@example.org\x1fBob\x1fnot-an-email\x1fmsg\0",
+        "Alice\nInject\x1falice@example.org\x1fBob\x1fbob@example.org\x1fmsg\0",
+        "Alice\x1falice@example.org\x1fBob\x1fbob@example.org\x1fmsg\x1finjected\0",
+    ] {
+        assert_eq!(
+            parse_commit_identities(malformed),
+            Err("commit-identity-unavailable".to_owned())
+        );
+    }
+
+    // `collect_commit_range_identities` fails closed for a non-Git directory.
+    let non_git = std::env::temp_dir();
+    assert_eq!(
+        collect_commit_range_identities(&non_git, "HEAD~1", "HEAD"),
+        Err("commit-identity-unavailable".to_owned())
+    );
+}
+
+#[test]
+fn raw_blob_parser_and_strict_patch_utf8_decoding() {
+    let raw = b"\n:000000 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 A\0src/lib.rs\0";
+    assert_eq!(
+        parse_git_raw_added_blobs(raw),
+        Ok(vec![(
+            "100644".to_owned(),
+            "1111111111111111111111111111111111111111".to_owned(),
+            "src/lib.rs".to_owned(),
+        )])
+    );
+    let raw_type_change = b"\n:120000 100644 2222222222222222222222222222222222222222 3333333333333333333333333333333333333333 T\0docs/link.md\0";
+    assert_eq!(
+        parse_git_raw_added_blobs(raw_type_change),
+        Ok(vec![(
+            "100644".to_owned(),
+            "3333333333333333333333333333333333333333".to_owned(),
+            "docs/link.md".to_owned(),
+        )])
+    );
+    assert_eq!(
+        parse_git_raw_added_blobs(b"malformed\0"),
+        Err("git-log-failed".to_owned())
+    );
+    assert_eq!(
+        handle_git_patch_output(true, &[0xFF, 0xFE], &TextHygienePolicy::default()),
+        Err("invalid-utf8-repository-file".to_owned())
+    );
+}
