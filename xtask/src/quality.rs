@@ -26,7 +26,10 @@ use crate::mutants::{
     GitRunner, build_cargo_mutants_args, parse_and_verify_worker_plan,
     parse_workspace_package_roots, plan_mutations, render_mutation_plan_json,
 };
-use crate::policy::run_policy_check;
+use crate::policy::{
+    resolve_ambient_cargo_home_abs, resolve_cargo_executable, run_policy_check,
+    validate_ambient_cargo_env_os, validate_ambient_cargo_home_dir, validate_neutral_cwd_ancestors,
+};
 #[cfg(target_os = "linux")]
 use crate::supervisor::parse_linux_proc_stat_state;
 use crate::supervisor::resolve_temp_base_dir;
@@ -42,21 +45,102 @@ fn cargo_bin() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
 }
 
-/// Read offline, locked workspace package metadata JSON via `cargo metadata`.
-pub(crate) fn read_workspace_cargo_metadata(repo_root: &Path) -> Result<String, String> {
-    let cargo = cargo_bin();
-    run_step_capture_stdout(
-        repo_root,
-        &cargo,
-        &[
-            "metadata",
-            "--format-version",
-            "1",
-            "--no-deps",
-            "--offline",
-            "--locked",
-        ],
-    )
+/// Read offline, locked, full-resolution workspace metadata JSON via `cargo metadata`
+/// from a neutral working directory with explicit manifest, Cargo config, and validated
+/// Rustup toolchain channel.
+pub(crate) fn read_workspace_cargo_metadata(
+    repo_root: &Path,
+    toolchain_channel: &str,
+) -> Result<String, String> {
+    read_workspace_cargo_metadata_inner(repo_root, toolchain_channel, false)
+}
+
+/// Read offline, locked, full-resolution `--all-features` workspace metadata JSON via
+/// `cargo metadata` from a neutral working directory with explicit manifest, Cargo config,
+/// and validated Rustup toolchain channel.
+pub(crate) fn read_workspace_cargo_metadata_all_features(
+    repo_root: &Path,
+    toolchain_channel: &str,
+) -> Result<String, String> {
+    read_workspace_cargo_metadata_inner(repo_root, toolchain_channel, true)
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read_workspace_cargo_metadata_inner(
+    repo_root: &Path,
+    toolchain_channel: &str,
+    all_features: bool,
+) -> Result<String, String> {
+    let parent_cwd =
+        std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))?;
+    let cargo = resolve_cargo_executable(std::env::var_os("CARGO").as_deref(), &parent_cwd);
+    let abs_root = if repo_root.is_absolute() {
+        repo_root.to_path_buf()
+    } else {
+        parent_cwd.join(repo_root)
+    };
+    let manifest_path = abs_root.join("Cargo.toml");
+    let config_path = abs_root.join(".cargo").join("config.toml");
+    let cargo_home_raw = std::env::var_os("CARGO_HOME");
+    #[cfg(windows)]
+    let home_raw = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home_raw = std::env::var_os("HOME");
+    let abs_cargo_home = resolve_ambient_cargo_home_abs(
+        cargo_home_raw.as_deref(),
+        home_raw.as_deref(),
+        &parent_cwd,
+    )?;
+    let neutral_cwd = TempDirGuard(create_exclusive_temp_dir_with_override(
+        "munio-xtask-cargo-meta",
+        None,
+    )?);
+    validate_neutral_cwd_ancestors(neutral_cwd.path())?;
+    validate_ambient_cargo_home_dir(&abs_cargo_home)?;
+    let raw_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    validate_ambient_cargo_env_os(raw_env.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())))?;
+    let mut cmd = Command::new(&cargo);
+    cmd.current_dir(neutral_cwd.path())
+        .env("CARGO_HOME", &abs_cargo_home)
+        .env("RUSTUP_TOOLCHAIN", toolchain_channel)
+        .arg("metadata")
+        .arg("--format-version")
+        .arg("1")
+        .arg("--manifest-path")
+        .arg(&manifest_path)
+        .arg("--config")
+        .arg(&config_path);
+    if all_features {
+        cmd.arg("--all-features");
+    }
+    cmd.arg("--offline").arg("--locked");
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to spawn `{}`: {e}", cargo.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "command `{} metadata` failed with {}: {}",
+            cargo.display(),
+            output.status,
+            stderr.trim()
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|e| format!("non-utf8 stdout from `{} metadata`: {e}", cargo.display()))
 }
 
 fn run_step(repo_root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
@@ -1700,6 +1784,24 @@ mod tests {
             assert!(dir_link_err.contains("traverses symlink"));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn temp_dir_guard_removes_directory_on_drop() -> Result<(), String> {
+        let dir = create_exclusive_temp_dir_with_override(
+            "munio-xtask-temp-guard-test",
+            test_temp_dir_override(),
+        )?;
+        let guard = TempDirGuard(dir.clone());
+        assert_eq!(guard.path(), dir.as_path());
+        assert!(dir.exists());
+        drop(guard);
+        assert!(
+            !dir.exists(),
+            "TempDirGuard::drop must remove temporary directory {}",
+            dir.display()
+        );
         Ok(())
     }
 }

@@ -211,12 +211,76 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - **Breaking (`munio-contracts::digest`):** Renamed `LEGACY_RECORD_ID_DOMAIN` and
   `LEGACY_RECORD_ID_DOMAIN_TAG` to `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256` and
   `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG` with unchanged domain bytes, and enforced
-  exhaustive `DOMAIN_` / `*_PROFILE` naming and registration across the digest registry test
-  (including fixed-size byte-array references and fail-closed rejection of unrecognized constant
-  types).
+  exhaustive `DOMAIN_` / `*_PROFILE` naming, registration, and initializer-value parity across the
+  digest registry test (including fixed-size byte-array references and fail-closed rejection of
+  unrecognized constant types or swapped entries).
 - **Breaking (`munio-evidence::verifier`):** Hardened `reject_execution_authority_from_evidence` to
   execute full `validate_evidence_schema_bytes` validation before accepting native `0.2` records as
   negative exclusion results.
+- Hardened custody-seal feature-graph validation (`xtask/src/policy/`, `ci/gates.toml`,
+  `munio_contracts::protection::AssertedCustodySeal`) to evaluate full-resolution
+  `cargo metadata --format-version 1 --offline --locked` (default and `--all-features`), failing
+  closed on non-member, excluded, or out-of-workspace local path dependencies, external dependents
+  of `munio-contracts`, non-allowlisted resolved `custody-seal-gate` activation, unsupported
+  editions (`< 2021`), and non-library/non-test or out-of-`src` `"lib"` targets on
+  `munio-contracts` (while scanning `munio-contracts` integration `"test"` targets, non-`src`
+  `.rs` files, and `crates/munio-contracts/src` token-construction integrity).
+- Hardened repository-tracked Cargo configuration policy checks (`ci/cargo-baseline.toml`,
+  `.github/actions/verify-cargo-config`, `.github/workflows/ci.yml`,
+  `.github/workflows/pr-metadata.yml`, `.github/workflows/scheduled.yml`, `xtask/src/policy/`,
+  `ci/gates.toml`, `CONTRIBUTING.md`) with a single shared `ci/cargo-baseline.toml` baseline
+  cross-checked by both `.github/actions/verify-cargo-config` and `xtask policy-check`,
+  candidate-checkout fast-feedback pre-Cargo `.cargo/config*` allowlist verification from `/tmp`
+  before CI and scheduled workflow jobs invoke Cargo, neutral-directory `xtask policy-check --root`
+  execution in `rust-governance` and `scheduled-governance` (bound in `ci/gates.toml`,
+  `validate_ci_workflow_bindings`, and `validate_scheduled_workflow_bindings`; because both
+  controls run from the candidate checkout they cannot independently enforce policy against PR
+  changes to their own implementation, whereas authoritative enforcement requires an independently
+  controlled verifier pinned to a trusted revision and required by repository rulesets, with
+  `governance/gatekeeper.toml` currently declaring `activation_enabled = false`), fail-closed
+  ambient Cargo environment/home checks for `cargo metadata` (handling non-UTF-8 `OsStr` process
+  variables, resolving relative `CARGO`/`CARGO_HOME` against caller CWD, ignoring
+  `MUNIO_TEST_TMPDIR` in production temp-dir creation, and permitting reviewed local developer
+  tooling in `$CARGO_HOME/config.toml` such as `[net]`, `[target.<cfg>].{linker,ar,runner}`,
+  `[term]`, and `build.{rustc-wrapper,target-dir}`), strict reviewed allowlists for
+  `.cargo/config.toml` sections (`alias`, `build`, `host`, `target`, `env`, `registry`, `resolver`,
+  `net`, `term`) and reviewed subkeys across every allowlisted section (blocking arbitrary `[env]`
+  keys such as dynamic-loader, `PATH`, toolchain, and `rustdoc` overrides, and explicitly rejecting
+  `[registry]` `credential-provider`, `global-credential-providers`, `token`, and `secret-key`),
+  strict TOML line-termination, `\b`/`\f`/`\UXXXXXXXX` escapes, and multiline basic/literal string
+  value parsing (while rejecting multiline keys), and `RUSTFLAGS` compiler options in
+  `.cargo/config.toml` (permitting only reviewed lint, `--cfg`/`--check-cfg`, non-linker
+  `-C`/`--codegen`, `-g`/`-O`, and diagnostic flags while failing closed on linker/codegen
+  overrides, `-l`/`-L`, `--extern`, `--sysroot`, `-Z`, `@argfile`, `--cap-lints`/`unsafe_code`
+  downgrades, `--cfg feature="custody-seal-gate"` and `--cfg test` injection, nested/symlinked
+  `.cargo` configs, and repository-configured compiler/linker/runner/nightly overrides).
+- Hardened custody-seal source scanning (`xtask/src/policy/`, `xtask/tests/governance.rs`,
+  `crates/munio-contracts/src/protection.rs`) with `rustc`-aligned BOM/shebang preprocessing,
+  Rust 2024 lifetime/loop-label (`'a`, `'_`, `'r#<ident>`), character-literal escape, and
+  numeric/string/character literal-suffix tokenization (preventing both `0r#"..."#`-class and
+  `'r"a\""` / `'br"a\""` / `'r#r"a\""` lifetime-adjacent string-prefix desynchronization, backed
+  by generated `rustc --edition=2024` token-boundary parity checks), pure-ASCII Rust token
+  enforcement outside comments and string/character literals (failing closed on non-ASCII source
+  tokens and non-ASCII lifetimes without third-party Unicode tables), raw-identifier vs. keyword
+  separation, strict `UseTree` and Rust 2024 `use<..>` parsing, shared source/attribute
+  tokenization, bounded read limits, `crates/munio-contracts/src` `AssertedCustodySeal` canonical
+  private unit-field (`_private: ()`) and exact `ASSERTED_SEAL` initializer enforcement (rejecting
+  `#[cfg(...)]` and non-doc field attributes, type/`use` aliases to `AssertedCustodySeal`, and any
+  `_private` token or struct/tuple construction outside the single gated `ASSERTED_SEAL`
+  initializer while permitting `-> AssertedCustodySeal` return types), derive and non-public
+  `#[cfg(test)]` item/body enforcement (plus production `compile_fail`
+  doctests and `rustc` diagnostic regression tests for `E0451`, private-field struct literal
+  rejection, and `E0599`), and fail-closed rejection of non-lowercase `.rs` extensions, standalone
+  `include` identifiers, glob imports other than private `use super::*;`, declarative-macro
+  metavariable invocations, `${...}` expressions, and fragment specifiers outside non-raw
+  `literal`/`lifetime`/`expr`/`expr_2021`, `#[path = ...]` redirections outside the package's
+  scanned `.rs` set or into `target_directory`, and in-package `build.rs` / `proc-macro` targets.
+- Enforced workspace unsafe-boundary policy (`xtask/src/policy/unsafe_boundary.rs`, consuming the
+  existing `governance/ownership.toml` `[unsafe_boundary].admitted_crates` register) across root
+  `[workspace.lints.rust] unsafe_code = "forbid"`, per-member `[lints] workspace = true`
+  inheritance without local overrides, and all non-admitted member `.rs` sources (rejecting
+  unquoted, uncommented `unsafe` keywords including Rust 2024 `#[unsafe(...)]` attributes and
+  non-lowercase `.rs` extensions).
 - Hardened `munio-store-local` Unix directory and file creation to apply owner-only permissions
   (`0o700` on newly created directories—including missing parent directories created recursively
   during store initialization or `ExclusiveDirLock::acquire`/`SharedDirLock::acquire`—via

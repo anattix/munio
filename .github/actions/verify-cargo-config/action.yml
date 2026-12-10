@@ -1,0 +1,72 @@
+name: Validate repository Cargo and toolchain configuration before invoking Cargo
+description: >-
+  Validates repository `.cargo/config.toml`, `rust-toolchain.toml`, and
+  `ci/cargo-baseline.toml` from a neutral working directory before invoking
+  Cargo. On pull requests, loads both `ci/scripts/verify-cargo-config.py` and
+  `ci/cargo-baseline.toml` from the immutable pull request base commit whenever
+  either file exists in base history, treating the candidate workspace strictly
+  as untrusted data. Authoritative enforcement on untrusted pull requests
+  remains out of band in `munio/gatekeeper` per `ci/gates.toml` and
+  `CONTRIBUTING.md`.
+
+runs:
+  using: composite
+  steps:
+    - name: Verify repository .cargo/config.toml and rust-toolchain.toml allowlist (pre-Cargo)
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        set -euo pipefail
+        workspace_root="${GITHUB_WORKSPACE}"
+        trusted_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/munio-cargo-precheck.XXXXXX")"
+        trap 'rm -rf "${trusted_dir}"' EXIT
+        cd /tmp
+
+        script_path="${trusted_dir}/verify-cargo-config.py"
+        baseline_path="${trusted_dir}/cargo-baseline.toml"
+
+        copy_regular_workspace_inputs() {
+          if [ -L "${workspace_root}/ci/scripts/verify-cargo-config.py" ] \
+            || [ ! -f "${workspace_root}/ci/scripts/verify-cargo-config.py" ] \
+            || [ -L "${workspace_root}/ci/cargo-baseline.toml" ] \
+            || [ ! -f "${workspace_root}/ci/cargo-baseline.toml" ]; then
+            echo "cargo-config-precheck: verifier script and baseline must be regular non-symlink files" >&2
+            exit 1
+          fi
+          cp -- "${workspace_root}/ci/scripts/verify-cargo-config.py" "${script_path}"
+          cp -- "${workspace_root}/ci/cargo-baseline.toml" "${baseline_path}"
+        }
+
+        if [ "${EVENT_NAME}" = "pull_request" ]; then
+          if ! printf '%s' "${PR_BASE_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "cargo-config-precheck: missing or invalid PR_BASE_SHA" >&2
+            exit 1
+          fi
+          git_safe=(env GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C "${workspace_root}")
+          if [ "$("${git_safe[@]}" rev-parse --is-shallow-repository)" != "false" ]; then
+            echo "cargo-config-precheck: shallow repository cannot establish immutable base history" >&2
+            exit 1
+          fi
+          "${git_safe[@]}" rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null
+
+          base_tree="$("${git_safe[@]}" ls-tree -r "${PR_BASE_SHA}" -- ci/scripts/verify-cargo-config.py ci/cargo-baseline.toml)"
+          base_files="$(printf '%s\n' "${base_tree}" | awk '$2 == "blob" && ($1 == "100644" || $1 == "100755") { print $4 }' | LC_ALL=C sort)"
+          expected_base_files="$(printf 'ci/cargo-baseline.toml\nci/scripts/verify-cargo-config.py')"
+          if [ "${base_files}" = "${expected_base_files}" ]; then
+            "${git_safe[@]}" show "${PR_BASE_SHA}:ci/scripts/verify-cargo-config.py" > "${script_path}"
+            "${git_safe[@]}" show "${PR_BASE_SHA}:ci/cargo-baseline.toml" > "${baseline_path}"
+          else
+            prior_history="$("${git_safe[@]}" rev-list -n 1 "${PR_BASE_SHA}" -- ci/scripts/verify-cargo-config.py ci/cargo-baseline.toml)"
+            if [ -n "${prior_history}" ]; then
+              echo "cargo-config-precheck: base revision missing regular verifier script or baseline despite prior history" >&2
+              exit 1
+            fi
+            copy_regular_workspace_inputs
+          fi
+        else
+          copy_regular_workspace_inputs
+        fi
+
+        python3 "${script_path}" --workspace "${workspace_root}" --baseline "${baseline_path}"

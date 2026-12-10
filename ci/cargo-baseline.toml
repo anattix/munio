@@ -1,0 +1,22 @@
+# Single source of truth for the exact repository `.cargo/config.toml` and
+# `rust-toolchain.toml` baselines enforced pre-Cargo by `.github/actions/verify-cargo-config`
+# and cross-checked for drift by `cargo xtask policy-check`.
+#
+# The pre-Cargo action enforces exact equality against this checked-in baseline, while
+# `xtask::policy::validate_custody_seal_cargo_config_rustflags` validates a reviewed superset
+# of safe non-path keys. Both paths share this baseline file so baseline edits stay aligned.
+schema_version = 1
+
+[cargo_config.alias]
+xtask = "run --locked --package xtask --"
+
+[cargo_config.registry]
+global-min-publish-age = "7 days"
+
+[cargo_config.resolver]
+incompatible-publish-age = "deny"
+
+[rust_toolchain.toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt", "llvm-tools"]

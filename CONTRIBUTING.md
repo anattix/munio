@@ -25,7 +25,27 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
    - `cargo clippy --workspace --all-targets --locked -- -D warnings`
    - `cargo nextest run --workspace --locked --profile ci`
    - `cargo test --workspace --doc --locked`
-   - `cargo xtask policy-check`
+   - `cargo xtask policy-check`:
+     - Validates repository-tracked Cargo and toolchain configuration against
+       `ci/cargo-baseline.toml`, pinned pre-Cargo verifier assets
+       (`ci/scripts/verify-cargo-config.py` and `.github/actions/verify-cargo-config/action.yml`),
+       feature graphs, unsafe-boundary rules, CI workflow bindings, ruleset declarations
+       (including code-owner review), and source-usage invariants.
+     - Permits reviewed local developer tooling in `$CARGO_HOME/config.toml` (mirror registries,
+       `sccache`, linkers, target runners, `[net]`, and `[term]`) while failing closed on
+       graph-mutating ambient overrides (`CARGO_PATHS`, `CARGO_PATCH_*`, `CARGO_UNSTABLE_*`,
+       `CARGO_PROFILE_*_RUSTFLAGS`, local/git `CARGO_SOURCE_*`, non-HTTPS registry/source index
+       overrides) and uninspected `RUSTFLAGS`/`CARGO_*_RUSTFLAGS`/`RUSTDOCFLAGS` values.
+     - Because Cargo reads `.cargo/config*` before executing a Cargo alias, CI (including
+       `.github/workflows/scheduled.yml`) runs `.github/actions/verify-cargo-config` before any
+       Cargo invocation (loading `ci/scripts/verify-cargo-config.py` and `ci/cargo-baseline.toml`
+       from `pull_request.base.sha` on pull requests once present in base history), builds `xtask`
+       into an isolated `--target-dir`, and invokes `xtask policy-check --root` from `/tmp`.
+     - Candidate-checkout CI remains a fast-feedback check that cannot independently enforce
+       policy against pull-request edits to workflow or `xtask` files; authoritative enforcement on
+       untrusted pull requests rests with code-owner branch controls and the out-of-band
+       `munio/gatekeeper` controller (see item 7 for current `governance/gatekeeper.toml`
+       activation status).
    - `cargo xtask hygiene`
    - `cargo deny --all-features check`
    - `cargo vet`

@@ -18,13 +18,22 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Run governance policy and hygiene checks
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Policy and hygiene gates
+        run: |
+          set -euo pipefail
+          xtask_target_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX")"
+          trap 'rm -rf "${xtask_target_dir}"' EXIT
+          cargo build --locked --profile dev --target-dir "${xtask_target_dir}" --package xtask --bin xtask
+          xtask_bin="$(realpath "${xtask_target_dir}/debug/xtask")"
+          (cd /tmp && "${xtask_bin}" policy-check --root "${GITHUB_WORKSPACE}")
+          cargo xtask hygiene --rules-file ci/hygiene-rules.toml
+      - name: Run governance format, lint, and test checks
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
-          cargo xtask policy-check
-          cargo xtask hygiene
 
   parser-property-targets:
     name: Bounded Parser Property Targets
@@ -38,6 +47,8 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
       - name: Pre-build parser property targets
         run: |
           timeout 300 cargo test --locked --no-run -p munio-contracts -p munio-evidence -p munio-store-local
