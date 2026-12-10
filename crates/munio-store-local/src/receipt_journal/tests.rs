@@ -837,15 +837,21 @@ fn fault_injection_durability_barriers_for_receipt_idempotent_retry_and_reopen()
     assert!(!reopened.append_idempotent(r2.clone())?);
     assert_eq!(fault_injection::file_sync_successes(), 0);
 
-    // External atomic replacement of `receipts.journal` (same length, new inode) invalidates
-    // handle durability and forces a durable rewrite on duplicate hit.
+    // External atomic replacement of `receipts.journal` (same length, new inode) preserves
+    // idempotent duplicate handling on all platforms: on Unix `(dev, ino)` handle durability is
+    // invalidated (forcing a durable rewrite on duplicate hit), whereas on non-Unix targets
+    // where pure-std inode identity is absent, identical bytes retain the verified content
+    // fingerprint without rewriting or syncing.
     let rcpt_bytes = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
     let swap_path = dir.join(".swap-rcpts");
     fs::write(&swap_path, &rcpt_bytes)?;
     fs::rename(&swap_path, dir.join(RECEIPTS_JOURNAL_FILE))?;
     fault_injection::reset_counts();
     assert!(!reopened.append_idempotent(r2.clone())?);
+    #[cfg(unix)]
     assert!(fault_injection::file_sync_successes() >= 1);
+    #[cfg(not(unix))]
+    assert_eq!(fault_injection::file_sync_successes(), 0);
 
     // External append (same inode, larger length) invalidates handle durability and forces a
     // durable rewrite on duplicate hit for `r2`.
@@ -1019,7 +1025,9 @@ fn receipt_journal_rotation_reclaims_capacity_while_preserving_dedup_and_conflic
     let (sealed_reloads_after, _, _, _) = journal.sync_stats();
     assert_eq!(sealed_reloads_before, sealed_reloads_after);
     // External atomic replacement of `receipts.sealed.index` (same length, new inode)
-    // triggers a sealed reload instead of hitting the unchanged-stamp fast path.
+    // preserves dedup/visibility on all platforms: Unix `(dev, ino)` stamps trigger a sealed
+    // reload, whereas non-Unix targets without pure-std inode identity retain the matching
+    // length+content fingerprint and take the noop path.
     let sealed_bytes = fs::read(dir.join(RECEIPTS_SEALED_INDEX_FILE))?;
     let sealed_swap = dir.join(".swap-sealed");
     fs::write(&sealed_swap, &sealed_bytes)?;
@@ -1027,7 +1035,10 @@ fn receipt_journal_rotation_reclaims_capacity_while_preserving_dedup_and_conflic
     let (sealed_reloads_before_swap, _, _, _) = journal.sync_stats();
     assert!(journal.contains(&t, &rid("rcpt-rot-1"))?);
     let (sealed_reloads_after_swap, _, _, _) = journal.sync_stats();
+    #[cfg(unix)]
     assert_eq!(sealed_reloads_after_swap, sealed_reloads_before_swap + 1);
+    #[cfg(not(unix))]
+    assert_eq!(sealed_reloads_after_swap, sealed_reloads_before_swap);
 
     let r1_conflict = sample_receipt_for(&t, "rcpt-rot-1", 1, 0xEE);
     assert!(matches!(
@@ -1256,9 +1267,11 @@ fn incremental_receipt_sync_detects_in_place_prefix_rewrite_at_same_and_larger_l
     assert_eq!(noop_after_same, noop_before_same + 1);
     assert_eq!(full_after_same, full_before_same);
 
-    // Same-inode, same-length in-place rewrite with identical bytes (advancing mtime/ctime so
-    // the unchanged-stamp noop fast path is bypassed) must perform a full reload rather than
-    // entering the strictly-larger incremental tail path (`file_len > active_synced_offset`).
+    // Same-length in-place rewrite and same-length atomic swap with identical bytes preserve
+    // read consistency on all platforms: on Unix `(dev, ino, mtime, ctime)` stamps, both bypass
+    // the noop fast path and perform a full reload rather than an incremental tail read; on
+    // non-Unix targets without pure-std inode identity, identical length+content fingerprints
+    // deterministically take the noop path without a full reload.
     std::thread::sleep(std::time::Duration::from_millis(10));
     let mut f_touch = fs::OpenOptions::new()
         .read(true)
@@ -1268,14 +1281,21 @@ fn incremental_receipt_sync_detects_in_place_prefix_rewrite_at_same_and_larger_l
     f_touch.write_all(encode_receipt(&r1).as_bytes())?;
     f_touch.sync_all()?;
     drop(f_touch);
-    let (_, _, inc_before_touch, full_before_touch) = journal.sync_stats();
+    let (_, noop_before_touch, inc_before_touch, full_before_touch) = journal.sync_stats();
     assert_eq!(journal.list_receipts(&t)?, vec![r1.clone()]);
-    let (_, _, inc_after_touch, full_after_touch) = journal.sync_stats();
+    let (_, noop_after_touch, inc_after_touch, full_after_touch) = journal.sync_stats();
     assert_eq!(inc_after_touch, inc_before_touch);
-    assert_eq!(full_after_touch, full_before_touch + 1);
+    #[cfg(unix)]
+    {
+        assert_eq!(noop_after_touch, noop_before_touch);
+        assert_eq!(full_after_touch, full_before_touch + 1);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(noop_after_touch, noop_before_touch + 1);
+        assert_eq!(full_after_touch, full_before_touch);
+    }
 
-    // Same-length atomic replacement on a new inode (even with identical bytes) triggers
-    // full reload rather than noop fast path.
     let same_bytes = fs::read(&journal_path)?;
     let swap_same = dir.join(".swap-same");
     fs::write(&swap_same, &same_bytes)?;
@@ -1283,18 +1303,35 @@ fn incremental_receipt_sync_detects_in_place_prefix_rewrite_at_same_and_larger_l
     let (_, noop_before_same_swap, _, full_before_same_swap) = journal.sync_stats();
     assert_eq!(journal.list_receipts(&t)?, vec![r1.clone()]);
     let (_, noop_after_same_swap, _, full_after_same_swap) = journal.sync_stats();
-    assert_eq!(noop_after_same_swap, noop_before_same_swap);
-    assert_eq!(full_after_same_swap, full_before_same_swap + 1);
+    #[cfg(unix)]
+    {
+        assert_eq!(noop_after_same_swap, noop_before_same_swap);
+        assert_eq!(full_after_same_swap, full_before_same_swap + 1);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(noop_after_same_swap, noop_before_same_swap + 1);
+        assert_eq!(full_after_same_swap, full_before_same_swap);
+    }
 
-    // External append to same inode takes incremental tail-sync fast path.
+    // External append takes incremental tail-sync fast path on Unix `(dev, ino)` platforms and
+    // performs a full reload on non-Unix platforms (where pure-std inode identity is absent).
     let (_, _, inc_before_append, full_before_append) = journal.sync_stats();
     let mut f_app = fs::OpenOptions::new().append(true).open(&journal_path)?;
     f_app.write_all(encode_receipt(&r2).as_bytes())?;
     drop(f_app);
     assert_eq!(journal.list_receipts(&t)?, vec![r1.clone(), r2.clone()]);
     let (_, _, inc_after_append, full_after_append) = journal.sync_stats();
-    assert_eq!(inc_after_append, inc_before_append + 1);
-    assert_eq!(full_after_append, full_before_append);
+    #[cfg(unix)]
+    {
+        assert_eq!(inc_after_append, inc_before_append + 1);
+        assert_eq!(full_after_append, full_before_append);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(inc_after_append, inc_before_append);
+        assert_eq!(full_after_append, full_before_append + 1);
+    }
 
     // 1. Same-length in-place rewrite on the exact same inode (mutating record 1 digest)
     //    must trigger a full reload (never noop) and fail closed without altering cached state.
@@ -4699,10 +4736,20 @@ fn alternating_handles_share_durability_witness_with_stable_inodes_and_bounded_r
     }
     let (_, _, a_inc, a_full) = h_a.sync_stats();
     let (_, _, b_inc, b_full) = h_b.sync_stats();
-    assert!(a_inc >= 4);
-    assert!(b_inc >= 4);
-    assert_eq!(a_full, 0);
-    assert_eq!(b_full, 1);
+    #[cfg(unix)]
+    {
+        assert!(a_inc >= 4);
+        assert!(b_inc >= 4);
+        assert_eq!(a_full, 0);
+        assert_eq!(b_full, 1);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(a_inc, 0);
+        assert_eq!(b_inc, 0);
+        assert!(a_full >= 4);
+        assert!(b_full >= 4);
+    }
 
     // Rotation witness is also shared cleanly so peer handle reads rotated receipts with zero
     // sealed-index rewrite syncs.

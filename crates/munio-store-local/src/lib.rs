@@ -54,13 +54,17 @@
 //!   attribute verification under `ERROR_PRIVILEGE_NOT_HELD`); reads and appends pre-check
 //!   `symlink_metadata` against symlinks and reparse points, open with
 //!   `FILE_FLAG_OPEN_REPARSE_POINT`, and validate the opened handle as a non-reparse regular file;
-//!   steady-state receipt journal handles retain verified durability across unchanged files via
-//!   length + domain-separated SHA-256 content-fingerprint checks (avoiding full-file rewrites on
-//!   unchanged reads and appends). However, directory-handle `fsync` (`sync_dir` /
-//!   `sync_dir_identity`) and Unix `(dev, ino)` inode identity checks are no-ops in
-//!   `#![forbid(unsafe_code)]` Rust stdlib, so directory-flush rename power-loss durability is
-//!   **not** guaranteed on Windows and stronger Windows durability requires a reviewed
-//!   OS-specific implementation and native crash testing.
+//!   steady-state journal and pending-intent handles retain verified durability across unchanged
+//!   files via length + domain-separated SHA-256 content-fingerprint checks (avoiding full-file
+//!   rewrites on unchanged reads and appends; because pure-std Windows lacks Unix `(dev, ino)`
+//!   identity, an external same-length, identical-byte replacement also matches the cached content
+//!   fingerprint and takes the no-op path without reloading or re-syncing, whereas any length or
+//!   content change invalidates the witness). Write-and-seek append handles open with
+//!   `FILE_SHARE_READ` to block concurrent writers and delete/rename replacement while active.
+//!   However, directory-handle `fsync` (`sync_dir` / `sync_dir_identity`) and Unix `(dev, ino)`
+//!   inode identity checks are no-ops in `#![forbid(unsafe_code)]` Rust stdlib, so directory-flush
+//!   rename power-loss durability is **not** guaranteed on Windows and stronger Windows durability
+//!   requires a reviewed OS-specific implementation and native crash testing.
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
 //!
@@ -100,11 +104,16 @@
 //!   parser, confinement, temp-name, and WAL framing helpers (`staging::kani_proofs` and
 //!   `floor_store::kani_proofs`) in CI. Filesystem syscalls and crash-durability paths are
 //!   verified by runtime, fault-injection, and mutation tests rather than Kani.
-//! - `x86_64-pc-windows-msvc`: verified via cross-target compile and lint checks (`cargo check
-//!   --all-targets` and `cargo clippy --all-targets -- -D warnings`, both default and
-//!   `--all-features`) in CI; native Windows runtime execution (including junction/reparse-point
-//!   tests) and `aarch64-unknown-linux-gnu` / `aarch64-apple-darwin` runtime runners are tracked
-//!   as planned targets in `ci/matrix.toml`.
+//! - `aarch64-unknown-linux-gnu` (`ubuntu-24.04-arm`), `x86_64-pc-windows-msvc` (`windows-2022`),
+//!   and `aarch64-apple-darwin` (`macos-15`): active native CI matrix targets declared in
+//!   `ci/matrix.toml` executing workspace `cargo nextest` and doctests (default and
+//!   `--all-features`) on every pull request and `main` push under the required
+//!   `Governance & Rust Checks` aggregate check. On `x86_64-pc-windows-msvc`, native CI
+//!   additionally sets `MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE=1` so the live file-symlink
+//!   reparse-point capability probe and NTFS directory-junction rejection tests run and fail
+//!   closed (in addition to Linux cross-target `cargo check` and `cargo clippy -D warnings`);
+//!   Windows directory-flush rename power-loss durability remains explicitly unguaranteed in
+//!   `#![forbid(unsafe_code)]` Rust stdlib as documented above.
 
 #![forbid(unsafe_code)]
 

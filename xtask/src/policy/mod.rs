@@ -8,6 +8,7 @@ use crate::hygiene::{unquote_toml_string, validate_cooldown_projection};
 
 mod cargo_config;
 mod custody_seal;
+mod matrix;
 mod rust_lexer;
 mod unsafe_boundary;
 mod workflow;
@@ -22,6 +23,7 @@ pub(crate) use custody_seal::{
     validate_custody_seal_gate_allowlist, validate_custody_seal_gate_allowlist_all_features,
     validate_custody_seal_source_usage,
 };
+pub(crate) use matrix::validate_ci_matrix_bindings;
 pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
 use workflow::strip_comment_outside_quotes;
 pub(crate) use workflow::{
@@ -113,13 +115,16 @@ pub(crate) fn extract_toml_array(toml_text: &str, section: &str, key: &str) -> O
 /// quote-aware `#` comment stripping.
 ///
 /// Returns `Ok(None)` when `key` is absent, `Ok(Some(val))` when valid, and
-/// `Err("invalid-toml-string")` when `key` is present with a non-string value.
+/// `Err(...)` when `key` is present with a non-string value or when `[section]`
+/// or `key` is duplicated.
 pub(super) fn extract_toml_string(
     toml_text: &str,
     section: &str,
     key: &str,
 ) -> Result<Option<String>, String> {
     let mut current_section = "";
+    let mut saw_target_section = false;
+    let mut found: Option<String> = None;
     for raw_line in toml_text.lines() {
         let line = crate::evidence::strip_toml_comment(raw_line).trim();
         if line.is_empty() {
@@ -127,18 +132,27 @@ pub(super) fn extract_toml_string(
         }
         if line.starts_with('[') && line.ends_with(']') {
             current_section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            if current_section == section {
+                if saw_target_section {
+                    return Err("duplicate-toml-section".to_owned());
+                }
+                saw_target_section = true;
+            }
             continue;
         }
         if current_section == section
             && let Some((lhs, rhs)) = line.split_once('=')
             && lhs.trim() == key
         {
-            return unquote_toml_string(rhs.trim())
-                .map(|val| Some(val.to_owned()))
-                .ok_or_else(|| "invalid-toml-string".to_owned());
+            let value = unquote_toml_string(rhs.trim())
+                .map(str::to_owned)
+                .ok_or_else(|| "invalid-toml-string".to_owned())?;
+            if found.replace(value).is_some() {
+                return Err("duplicate-toml-key".to_owned());
+            }
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// Parse double-quoted string items from a flat TOML string array body.
@@ -896,13 +910,11 @@ fn finalize_governance_exception(
     for rel in &scope {
         let trimmed = rel.trim();
         let path = Path::new(trimmed);
-        if trimmed.is_empty()
-            || path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            || !repo_root.join(path).exists()
-        {
+        let mut components = path.components().peekable();
+        let is_valid_relative = !trimmed.contains('\\')
+            && components.peek().is_some()
+            && components.all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !is_valid_relative || !repo_root.join(path).exists() {
             return Err("missing-governance-exception-scope-path".to_owned());
         }
     }
@@ -1078,6 +1090,8 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let pre_cargo_action_yml =
         read_text(repo_root, ".github/actions/verify-cargo-config/action.yml")?;
     let gates_toml = read_text(repo_root, "ci/gates.toml")?;
+    let matrix_toml = read_text(repo_root, "ci/matrix.toml")?;
+    let tools_lock_toml = read_text(repo_root, "ci/tools.lock.toml")?;
     let ownership_toml = read_text(repo_root, "governance/ownership.toml")?;
     let inventory_toml = read_text(repo_root, "governance/inventory.toml")?;
     let identities_toml = read_text(repo_root, "governance/identities.toml")?;
@@ -1103,6 +1117,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &identity_registry,
     )?;
     validate_ci_workflow_bindings(&gates_toml, &ci_yml, &pr_metadata_yml)?;
+    validate_ci_matrix_bindings(&gates_toml, &matrix_toml, &tools_lock_toml, &ci_yml)?;
     validate_scheduled_workflow_bindings(&gates_toml, &scheduled_yml)?;
     validate_gatekeeper_ci_admission(
         &gatekeeper_toml,
@@ -1716,6 +1731,22 @@ required_at = [\"every-change\"]
             "key",
         );
         assert_eq!(hash_val, Ok(Some("prefix#suffix".to_owned())));
+        assert_eq!(
+            extract_toml_string(
+                "[gates.sample]\nkey = \"a\"\nkey = \"b\"\n",
+                "gates.sample",
+                "key",
+            ),
+            Err("duplicate-toml-key".to_owned())
+        );
+        assert_eq!(
+            extract_toml_string(
+                "[gates.sample]\nkey = \"a\"\n[gates.sample]\nother = \"b\"\n",
+                "gates.sample",
+                "key",
+            ),
+            Err("duplicate-toml-section".to_owned())
+        );
         let hash_bad_input = valid_gates.replace(
             "\"github.event.pull_request.title+body\"",
             "\"github.event.pull_request.title#body\"",
@@ -1731,11 +1762,14 @@ required_at = [\"every-change\"]
         );
     }
     #[test]
-    fn governance_exceptions_validator_enforces_schema_owners_scopes_and_review_dates() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_default();
+    fn governance_exceptions_validator_enforces_schema_owners_scopes_and_review_dates()
+    -> Result<(), String> {
+        let fixture_dir = super::test_support::create_private_temp_dir("munio-gov-exceptions")?;
+        let root = fixture_dir.path().to_path_buf();
+        fs::create_dir_all(root.join(".github/workflows"))
+            .map_err(|err| format!("create fixture workflows dir: {err}"))?;
+        fs::write(root.join(".github/workflows/ci.yml"), "name: CI\n")
+            .map_err(|err| format!("write fixture ci.yml: {err}"))?;
         let identities = r#"
 [roles]
 registered = ["lead", "maintainer"]
@@ -1820,13 +1854,39 @@ review_by = "2026-12-20"
             validate_governance_exceptions(&root, &bad_owner, identities, (2026, 12, 7)),
             Err("unregistered-governance-exception-owner".to_owned())
         );
-        for bad_scope_path in ["does/not/exist.toml", "../Cargo.toml", "", "/"] {
+        for bad_scope_path in [
+            "does/not/exist.toml",
+            "../Cargo.toml",
+            "./.github/workflows/ci.yml",
+            "",
+            "/",
+            ".github\\\\workflows\\\\ci.yml",
+        ] {
             let bad_scope = valid.replace(".github/workflows/ci.yml", bad_scope_path);
             assert_eq!(
                 validate_governance_exceptions(&root, &bad_scope, identities, (2026, 12, 7)),
                 Err("missing-governance-exception-scope-path".to_owned()),
                 "expected missing-governance-exception-scope-path for {bad_scope_path:?}"
             );
+        }
+        #[cfg(unix)]
+        {
+            // Even if a literal filename containing a backslash exists on Unix, scope paths
+            // must use POSIX `/` separators so they remain portable and unambiguous on Windows.
+            let backslash_file = root.join("back\\slash.toml");
+            fs::write(&backslash_file, "")
+                .map_err(|err| format!("write fixture backslash file: {err}"))?;
+            let bad_bs = valid.replace(".github/workflows/ci.yml", "back\\\\slash.toml");
+            assert_eq!(
+                validate_governance_exceptions(&root, &bad_bs, identities, (2026, 12, 7)),
+                Err("missing-governance-exception-scope-path".to_owned())
+            );
+            // Verify the real repository checkout was never touched by this regression test.
+            let checkout_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .ok_or_else(|| "missing-manifest-parent".to_owned())?;
+            assert!(!checkout_root.join("back\\slash.toml").exists());
         }
         let empty_controls = valid.replace(
             "compensating_controls = [\n  \"Fail-closed gatekeeper enforcement.\"\n]",
@@ -1889,6 +1949,7 @@ review_by = "2026-12-20"
         assert!((2026..=2100).contains(&utc_y));
         assert!((1..=12).contains(&utc_m));
         assert!((1..=31).contains(&utc_d));
+        Ok(())
     }
 
     #[test]

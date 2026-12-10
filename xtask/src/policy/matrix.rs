@@ -1,0 +1,2322 @@
+//! Validation and CI workflow binding checks for `ci/matrix.toml`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::extract_toml_string;
+use super::workflow::{
+    CustodySealGateContract, JobParseMode, LOCAL_TREE_HYGIENE_CMD, WorkflowJob, WorkflowStep,
+    find_env_var_for_expr, is_failure_suppressed_flag, is_valid_shell_ident,
+    job_has_read_only_permissions, parse_custody_seal_gate_contract,
+    parse_exact_logical_shell_lines, parse_workflow_jobs_raw, step_enforces_custody_seal_gate,
+    step_is_exact_pre_cargo_action, step_is_pinned_checkout, strip_comment_outside_quotes,
+};
+use crate::hygiene::unquote_toml_string;
+
+const PRIMARY_LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
+const PRIMARY_LINUX_RUNNER: &str = "ubuntu-24.04";
+const COVERAGE_CHECK_JOB: &str = "coverage-check";
+const MUTATION_PLAN_JOB: &str = "mutation-plan";
+const MUTATION_SHARDS_JOB: &str = "mutation-shards";
+const MUTATION_SHARDS_IF_EXPR: &str = "needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''";
+const MUTATION_SHARDS_MATRIX_EXPR: &str = "${{ fromJson(needs.mutation-plan.outputs.shards) }}";
+
+const REQUIRED_NATIVE_MATRIX_TARGETS: [(&str, &str); 3] = [
+    ("aarch64-unknown-linux-gnu", "ubuntu-24.04-arm"),
+    ("x86_64-pc-windows-msvc", "windows-2022"),
+    ("aarch64-apple-darwin", "macos-15"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CiMatrixTarget {
+    pub(super) target: String,
+    pub(super) rust_tier: String,
+    pub(super) host_runner: String,
+    pub(super) execution_mode: String,
+    pub(super) tools: Vec<String>,
+    pub(super) feature_profile: String,
+    pub(super) activation_consumer: String,
+    pub(super) active: bool,
+    pub(super) coverage_scope: String,
+}
+
+#[derive(Default)]
+struct CiMatrixTargetDraft {
+    target: Option<String>,
+    rust_tier: Option<String>,
+    host_runner: Option<String>,
+    execution_mode: Option<String>,
+    tools: Option<Vec<String>>,
+    feature_profile: Option<String>,
+    activation_consumer: Option<String>,
+    active: Option<bool>,
+    coverage_scope: Option<String>,
+}
+
+fn parse_strict_toml_string_list(raw: &str) -> Result<Vec<String>, String> {
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    let mut items = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut rest = inner.trim();
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix('"') else {
+            return Err("malformed-ci-matrix".to_owned());
+        };
+        let mut item = String::new();
+        let mut chars = after_open.char_indices();
+        let mut end_idx = None;
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '"' {
+                end_idx = Some(idx);
+                break;
+            }
+            if ch == '\\' {
+                let Some((_, esc)) = chars.next() else {
+                    return Err("malformed-ci-matrix".to_owned());
+                };
+                match esc {
+                    '"' => item.push('"'),
+                    '\\' => item.push('\\'),
+                    _ => return Err("malformed-ci-matrix".to_owned()),
+                }
+            } else if ch.is_control() {
+                return Err("malformed-ci-matrix".to_owned());
+            } else {
+                item.push(ch);
+            }
+        }
+        let Some(close_idx) = end_idx else {
+            return Err("malformed-ci-matrix".to_owned());
+        };
+        if !seen.insert(item.clone()) {
+            return Err("malformed-ci-matrix".to_owned());
+        }
+        items.push(item);
+        rest = after_open[close_idx + 1..].trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let Some(after_comma) = rest.strip_prefix(',') else {
+            return Err("malformed-ci-matrix".to_owned());
+        };
+        rest = after_comma.trim_start();
+    }
+    Ok(items)
+}
+
+fn finalize_ci_matrix_target(
+    draft: CiMatrixTargetDraft,
+    seen_targets: &mut BTreeSet<String>,
+) -> Result<CiMatrixTarget, String> {
+    let target = draft
+        .target
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    if !seen_targets.insert(target.clone()) {
+        return Err("duplicate-ci-matrix-target".to_owned());
+    }
+    let rust_tier = draft
+        .rust_tier
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    if !matches!(
+        rust_tier.as_str(),
+        "tier-1-host" | "tier-1-no-host" | "tier-2-host" | "tier-2-no-host"
+    ) {
+        return Err("invalid-ci-matrix-target".to_owned());
+    }
+    let host_runner = draft
+        .host_runner
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    let execution_mode = draft
+        .execution_mode
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    if !matches!(
+        execution_mode.as_str(),
+        "native" | "cross-wow64" | "cross-best-effort" | "browser-wasm"
+    ) {
+        return Err("invalid-ci-matrix-target".to_owned());
+    }
+    let tools = draft
+        .tools
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    if tools.is_empty() || tools.iter().any(|t| t.trim().is_empty()) {
+        return Err("invalid-ci-matrix-target".to_owned());
+    }
+    let feature_profile = draft
+        .feature_profile
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    let activation_consumer = draft
+        .activation_consumer
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    let active = draft
+        .active
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    let coverage_scope = draft
+        .coverage_scope
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+
+    Ok(CiMatrixTarget {
+        target,
+        rust_tier,
+        host_runner,
+        execution_mode,
+        tools,
+        feature_profile,
+        activation_consumer,
+        active,
+        coverage_scope,
+    })
+}
+
+/// Strictly parse `ci/matrix.toml`, enforcing `schema_version = 1`, complete required fields,
+/// recognized tiers/modes, non-empty tool declarations, and unique target triples.
+pub(super) fn parse_ci_matrix(matrix_toml: &str) -> Result<Vec<CiMatrixTarget>, String> {
+    let mut schema_version_ok = false;
+    let mut current: Option<CiMatrixTargetDraft> = None;
+    let mut seen_targets = BTreeSet::new();
+    let mut targets = Vec::new();
+
+    for raw_line in matrix_toml.lines() {
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "[[targets]]" {
+            if let Some(prev) = current.take() {
+                targets.push(finalize_ci_matrix_target(prev, &mut seen_targets)?);
+            }
+            current = Some(CiMatrixTargetDraft::default());
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            return Err("malformed-ci-matrix".to_owned());
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err("malformed-ci-matrix".to_owned());
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if current.is_none() {
+            if key == "schema_version" && val == "1" && !schema_version_ok {
+                schema_version_ok = true;
+                continue;
+            }
+            return Err("malformed-ci-matrix".to_owned());
+        }
+        let Some(draft) = current.as_mut() else {
+            return Err("malformed-ci-matrix".to_owned());
+        };
+        match key {
+            "target"
+            | "rust_tier"
+            | "host_runner"
+            | "execution_mode"
+            | "feature_profile"
+            | "activation_consumer"
+            | "coverage_scope" => {
+                let unquoted =
+                    unquote_toml_string(val).ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+                let slot = match key {
+                    "target" => &mut draft.target,
+                    "rust_tier" => &mut draft.rust_tier,
+                    "host_runner" => &mut draft.host_runner,
+                    "execution_mode" => &mut draft.execution_mode,
+                    "feature_profile" => &mut draft.feature_profile,
+                    "activation_consumer" => &mut draft.activation_consumer,
+                    _ => &mut draft.coverage_scope,
+                };
+                if slot.replace(unquoted.to_owned()).is_some() {
+                    return Err("malformed-ci-matrix".to_owned());
+                }
+            }
+            "tools" => {
+                let parsed = parse_strict_toml_string_list(val)?;
+                if draft.tools.replace(parsed).is_some() {
+                    return Err("malformed-ci-matrix".to_owned());
+                }
+            }
+            "active" => {
+                let parsed = match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("malformed-ci-matrix".to_owned()),
+                };
+                if draft.active.replace(parsed).is_some() {
+                    return Err("malformed-ci-matrix".to_owned());
+                }
+            }
+            _ => return Err("malformed-ci-matrix".to_owned()),
+        }
+    }
+
+    if !schema_version_ok {
+        return Err("malformed-ci-matrix".to_owned());
+    }
+    if let Some(last) = current {
+        targets.push(finalize_ci_matrix_target(last, &mut seen_targets)?);
+    }
+    if targets.is_empty() {
+        return Err("malformed-ci-matrix".to_owned());
+    }
+    Ok(targets)
+}
+
+fn extract_toml_bool(toml_text: &str, section: &str, key: &str) -> Result<Option<bool>, String> {
+    let mut current_section = "";
+    let mut saw_target_section = false;
+    let mut found: Option<bool> = None;
+    for raw_line in toml_text.lines() {
+        let line = crate::evidence::strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            if current_section == section {
+                if saw_target_section {
+                    return Err("invalid-ci-matrix-tool-pin".to_owned());
+                }
+                saw_target_section = true;
+            }
+            continue;
+        }
+        if current_section == section
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == key
+        {
+            let value = match rhs.trim() {
+                "true" => true,
+                "false" => false,
+                _ => return Err("invalid-ci-matrix-tool-pin".to_owned()),
+            };
+            if found.replace(value).is_some() {
+                return Err("invalid-ci-matrix-tool-pin".to_owned());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn extract_pinned_active_tool_version(
+    tools_lock_toml: &str,
+    section: &str,
+) -> Result<String, String> {
+    let version = extract_toml_string(tools_lock_toml, section, "version")
+        .map_err(|_| "invalid-ci-matrix-tool-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-matrix-tool-pin".to_owned())?;
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err("invalid-ci-matrix-tool-pin".to_owned());
+    }
+    if extract_toml_bool(tools_lock_toml, section, "active")? != Some(true) {
+        return Err("invalid-ci-matrix-tool-pin".to_owned());
+    }
+    Ok(version)
+}
+
+fn step_clean_shell_lines(step: &WorkflowStep, require_explicit_bash: bool) -> Option<Vec<String>> {
+    let shell_ok = if require_explicit_bash {
+        step.shell.as_deref() == Some("bash")
+    } else {
+        step.shell.is_none() || step.shell.as_deref() == Some("bash")
+    };
+    if step.id.is_some()
+        || step.uses.is_some()
+        || step.if_expr.is_some()
+        || !shell_ok
+        || is_failure_suppressed_flag(step.continue_on_error.as_deref())
+    {
+        return None;
+    }
+    let script = step.run.as_deref()?;
+    parse_exact_logical_shell_lines(script).ok()
+}
+
+fn step_verifies_native_host_target(step: &WorkflowStep) -> bool {
+    if step.env.len() != 1 {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, true) else {
+        return false;
+    };
+    let Some(target_var) = find_env_var_for_expr(&step.env, "matrix.target") else {
+        return false;
+    };
+    if !is_valid_shell_ident(target_var) {
+        return false;
+    }
+    let expected = [
+        "set -euo pipefail".to_owned(),
+        "rustc --version && cargo --version".to_owned(),
+        "actual_host=\"$(rustc -vV | tr -d '\\r' | awk '/^host: / { print $2 }')\"".to_owned(),
+        format!("if [ \"${{actual_host}}\" != \"${{{target_var}}}\" ]; then"),
+        format!(
+            "echo \"native-platform-tests: expected host ${{{target_var}}}, got ${{actual_host}}\" >&2"
+        ),
+        "exit 1".to_owned(),
+        "fi".to_owned(),
+    ];
+    lines == expected
+}
+
+fn step_installs_pinned_nextest(
+    step: &WorkflowStep,
+    nextest_version: &str,
+    require_explicit_bash: bool,
+) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, require_explicit_bash) else {
+        return false;
+    };
+    lines
+        == [format!(
+            "cargo install --locked cargo-nextest@{nextest_version}"
+        )]
+}
+
+fn step_runs_native_nextest_suite(step: &WorkflowStep) -> bool {
+    let expected_env = BTreeMap::from([(
+        "MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE".to_owned(),
+        "1".to_owned(),
+    )]);
+    if step.env != expected_env {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, true) else {
+        return false;
+    };
+    lines
+        == [
+            "set -euo pipefail",
+            "cargo nextest run --workspace --locked --profile ci",
+            "cargo nextest run --workspace --all-features --locked --profile ci",
+        ]
+}
+
+fn step_runs_native_doctests(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, true) else {
+        return false;
+    };
+    lines
+        == [
+            "set -euo pipefail",
+            "cargo test --workspace --doc --locked",
+            "cargo test --workspace --doc --locked --all-features",
+        ]
+}
+
+fn step_runs_primary_nextest_suite(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "cargo nextest run --workspace --locked --profile ci",
+            "cargo nextest run --workspace --all-features --locked --profile ci",
+        ]
+}
+
+fn step_runs_primary_doctests(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "cargo test --workspace --doc --locked",
+            "cargo test --workspace --doc --locked --all-features",
+        ]
+}
+
+fn step_installs_pinned_llvm_cov(step: &WorkflowStep, llvm_cov_version: &str) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "rustup component add llvm-tools-preview".to_owned(),
+            format!("cargo install --locked cargo-llvm-cov@{llvm_cov_version}"),
+        ]
+}
+
+fn step_runs_primary_coverage_gate(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines == ["cargo xtask verify-coverage"]
+}
+
+fn step_installs_pinned_mutants(step: &WorkflowStep, mutants_version: &str) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [format!(
+            "cargo install --locked cargo-mutants@{mutants_version}"
+        )]
+}
+
+fn step_runs_primary_mutation_shard(step: &WorkflowStep) -> bool {
+    if step.env.len() != 4
+        || step.env.get("MUTANT_SHARD").map(String::as_str) != Some("${{ matrix.shard }}")
+        || step.env.get("PLAN_DIGEST").map(String::as_str)
+            != Some("${{ needs.mutation-plan.outputs.plan_digest }}")
+        || step.env.get("PLAN_JSON").map(String::as_str)
+            != Some("${{ needs.mutation-plan.outputs.plan_json }}")
+        || !step
+            .env
+            .get("CARGO_MUTANTS_JOBS")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|n| n > 0)
+    {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "set -euo pipefail",
+            "plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"",
+            "printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"",
+            "cargo xtask verify-mutants --plan-file \"${plan_file}\" --expected-plan-digest \"${PLAN_DIGEST}\" --shard \"${MUTANT_SHARD}\"",
+        ]
+}
+
+fn step_is_allowed_primary_linux_auxiliary_step(
+    step: &WorkflowStep,
+    contract: &CustodySealGateContract,
+) -> bool {
+    if step_enforces_custody_seal_gate(
+        step,
+        &contract.build_joined,
+        &contract.shell_invoke,
+        &contract.neutral_dir,
+        LOCAL_TREE_HYGIENE_CMD,
+    ) {
+        return step.shell.is_none() || step.shell.as_deref() == Some("bash");
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    if step.env.is_empty() {
+        return matches!(
+            lines
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["rustc --version && cargo --version"]
+                | ["cargo fmt --all -- --check"]
+                | [
+                    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+                    "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+                ]
+        );
+    }
+    if step.env.len() == 1 {
+        if step.env.get("RUSTFLAGS").map(String::as_str) == Some("-D warnings") {
+            return lines
+                == [
+                    "rustup target add x86_64-pc-windows-msvc",
+                    "cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc",
+                    "cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings",
+                    "cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
+                ];
+        }
+        if step.env.get("RUSTDOCFLAGS").map(String::as_str) == Some("-D warnings") {
+            return lines
+                == [
+                    "cargo doc --workspace --no-deps --locked",
+                    "cargo doc --workspace --no-deps --all-features --locked",
+                ];
+        }
+    }
+    false
+}
+
+fn validate_primary_linux_executor_job(
+    job: &WorkflowJob,
+    primary_runner: &str,
+    contract: &CustodySealGateContract,
+    nextest_version: &str,
+) -> bool {
+    if job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job.timeout_minutes.is_some_and(|mins| mins <= 60)
+        || !job.env.is_empty()
+        || !job.needs.is_empty()
+        || job.strategy_fail_fast.is_some()
+        || job.has_matrix_include
+        || !job.matrix_axes.is_empty()
+        || job.runs_on.as_deref() != Some(primary_runner)
+    {
+        return false;
+    }
+    let Some((checkout, rest)) = job.steps.split_first() else {
+        return false;
+    };
+    if !step_is_pinned_checkout(checkout, None) {
+        return false;
+    }
+    let Some((pre_cargo, remaining)) = rest.split_first() else {
+        return false;
+    };
+    if !step_is_exact_pre_cargo_action(pre_cargo, &contract.pre_cargo_action) {
+        return false;
+    }
+    let mut saw_install = false;
+    let mut saw_nextest = false;
+    let mut saw_doctest = false;
+    for step in remaining {
+        if step_installs_pinned_nextest(step, nextest_version, false) {
+            saw_install = true;
+        } else if saw_install && step_runs_primary_nextest_suite(step) {
+            saw_nextest = true;
+        } else if step_runs_primary_doctests(step) {
+            saw_doctest = true;
+        } else if !step_is_allowed_primary_linux_auxiliary_step(step, contract) {
+            return false;
+        }
+    }
+    saw_nextest && saw_doctest
+}
+
+fn validate_primary_coverage_job(
+    job: &WorkflowJob,
+    primary_runner: &str,
+    pre_cargo_action: &str,
+    llvm_cov_version: &str,
+) -> bool {
+    if job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job.timeout_minutes.is_some_and(|mins| mins <= 60)
+        || !job.env.is_empty()
+        || !job.needs.is_empty()
+        || job.strategy_fail_fast.is_some()
+        || job.has_matrix_include
+        || !job.matrix_axes.is_empty()
+        || job.runs_on.as_deref() != Some(primary_runner)
+    {
+        return false;
+    }
+    let [checkout, pre_cargo, install_cov, run_cov] = job.steps.as_slice() else {
+        return false;
+    };
+    step_is_pinned_checkout(checkout, None)
+        && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
+        && step_installs_pinned_llvm_cov(install_cov, llvm_cov_version)
+        && step_runs_primary_coverage_gate(run_cov)
+}
+
+fn validate_primary_mutation_shards_job(
+    job: &WorkflowJob,
+    primary_runner: &str,
+    pre_cargo_action: &str,
+    mutants_version: &str,
+) -> bool {
+    if job.if_expr.as_deref() != Some(MUTATION_SHARDS_IF_EXPR)
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job.timeout_minutes.is_some_and(|mins| mins <= 60)
+        || !job.env.is_empty()
+        || job.needs != [MUTATION_PLAN_JOB]
+        || job.runs_on.as_deref() != Some(primary_runner)
+        || job.strategy_fail_fast.as_deref() != Some("false")
+        || job.has_matrix_include
+        || job.matrix_axes.len() != 1
+        || job.matrix_axes.get("shard").map(String::as_str) != Some(MUTATION_SHARDS_MATRIX_EXPR)
+    {
+        return false;
+    }
+    let [checkout, pre_cargo, install_mutants, run_mutants] = job.steps.as_slice() else {
+        return false;
+    };
+    step_is_pinned_checkout(checkout, None)
+        && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
+        && step_installs_pinned_mutants(install_mutants, mutants_version)
+        && step_runs_primary_mutation_shard(run_mutants)
+}
+
+fn validate_native_matrix_job(
+    job: &WorkflowJob,
+    expected_pairs: &BTreeSet<(String, String)>,
+    pre_cargo_action: &str,
+    nextest_version: &str,
+) -> bool {
+    if job.name.is_some()
+        || job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job.timeout_minutes.is_some_and(|mins| mins <= 60)
+        || !job.env.is_empty()
+        || !job.needs.is_empty()
+        || job.runs_on.as_deref() != Some("${{ matrix.runner }}")
+        || job.strategy_fail_fast.as_deref() != Some("false")
+        || !job.matrix_axes.is_empty()
+        || job.matrix_include.len() != expected_pairs.len()
+    {
+        return false;
+    }
+    let mut actual_pairs = BTreeSet::new();
+    for entry in &job.matrix_include {
+        if entry.len() != 2 {
+            return false;
+        }
+        let (Some(target), Some(runner)) = (entry.get("target"), entry.get("runner")) else {
+            return false;
+        };
+        if !actual_pairs.insert((target.clone(), runner.clone())) {
+            return false;
+        }
+    }
+    if &actual_pairs != expected_pairs {
+        return false;
+    }
+    let [
+        checkout,
+        pre_cargo,
+        host_check,
+        install_nextest,
+        nextest,
+        doctest,
+    ] = job.steps.as_slice()
+    else {
+        return false;
+    };
+    step_is_pinned_checkout(checkout, None)
+        && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
+        && step_verifies_native_host_target(host_check)
+        && step_installs_pinned_nextest(install_nextest, nextest_version, true)
+        && step_runs_native_nextest_suite(nextest)
+        && step_runs_native_doctests(doctest)
+}
+
+/// Bind `ci/matrix.toml` active native targets and `ci/tools.lock.toml` tool pins to
+/// `.github/workflows/ci.yml` (`rust-governance-linux`, `coverage-check`, `mutation-shards`,
+/// and `native-platform-tests`).
+pub(crate) fn validate_ci_matrix_bindings(
+    gates_toml: &str,
+    matrix_toml: &str,
+    tools_lock_toml: &str,
+    ci_yml: &str,
+) -> Result<(), String> {
+    let contract = parse_custody_seal_gate_contract(gates_toml)?;
+    let nextest_version =
+        extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-nextest")?;
+    let llvm_cov_version =
+        extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-llvm-cov")?;
+    let mutants_version =
+        extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-mutants")?;
+    let targets = parse_ci_matrix(matrix_toml)?;
+
+    let primary = targets
+        .iter()
+        .find(|t| t.target == PRIMARY_LINUX_TARGET)
+        .ok_or_else(|| "missing-ci-matrix-primary-target".to_owned())?;
+    if !primary.active
+        || primary.execution_mode != "native"
+        || primary.host_runner != PRIMARY_LINUX_RUNNER
+        || !primary.tools.iter().any(|t| t == "nextest")
+        || !primary.tools.iter().any(|t| t == "doctest")
+        || !primary.tools.iter().any(|t| t == "llvm-cov")
+        || !primary.tools.iter().any(|t| t == "mutants")
+    {
+        return Err("invalid-ci-matrix-primary-target".to_owned());
+    }
+
+    let mut expected_native_pairs = BTreeSet::new();
+    for entry in targets
+        .iter()
+        .filter(|t| t.active && t.target != PRIMARY_LINUX_TARGET)
+    {
+        if entry.execution_mode != "native"
+            || !entry.tools.iter().any(|t| t == "nextest")
+            || !entry.tools.iter().any(|t| t == "doctest")
+        {
+            return Err("invalid-ci-matrix-active-target".to_owned());
+        }
+        expected_native_pairs.insert((entry.target.clone(), entry.host_runner.clone()));
+    }
+    for (req_target, req_runner) in REQUIRED_NATIVE_MATRIX_TARGETS {
+        if !expected_native_pairs.contains(&(req_target.to_owned(), req_runner.to_owned())) {
+            return Err("missing-required-native-ci-target".to_owned());
+        }
+    }
+
+    let mut executor_job: Option<WorkflowJob> = None;
+    let mut matrix_job: Option<WorkflowJob> = None;
+    let mut coverage_job: Option<WorkflowJob> = None;
+    let mut mutation_shards_job: Option<WorkflowJob> = None;
+    for (job_id, job, job_err) in parse_workflow_jobs_raw(ci_yml, JobParseMode::AllJobsEnvAudit)? {
+        if job_id == contract.executor_job {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            executor_job = Some(job);
+        } else if job_id == contract.native_matrix_job {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            matrix_job = Some(job);
+        } else if job_id == COVERAGE_CHECK_JOB {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            coverage_job = Some(job);
+        } else if job_id == MUTATION_SHARDS_JOB {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            mutation_shards_job = Some(job);
+        }
+    }
+
+    let executor_job = executor_job.ok_or_else(|| "missing-ci-custody-seal-job".to_owned())?;
+    if !validate_primary_linux_executor_job(
+        &executor_job,
+        &primary.host_runner,
+        &contract,
+        &nextest_version,
+    ) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let coverage_job =
+        coverage_job.ok_or_else(|| "missing-ci-matrix-primary-tool-job".to_owned())?;
+    if !validate_primary_coverage_job(
+        &coverage_job,
+        &primary.host_runner,
+        &contract.pre_cargo_action,
+        &llvm_cov_version,
+    ) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let mutation_shards_job =
+        mutation_shards_job.ok_or_else(|| "missing-ci-matrix-primary-tool-job".to_owned())?;
+    if !validate_primary_mutation_shards_job(
+        &mutation_shards_job,
+        &primary.host_runner,
+        &contract.pre_cargo_action,
+        &mutants_version,
+    ) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let matrix_job = matrix_job.ok_or_else(|| "missing-ci-matrix-job".to_owned())?;
+    if !validate_native_matrix_job(
+        &matrix_job,
+        &expected_native_pairs,
+        &contract.pre_cargo_action,
+        &nextest_version,
+    ) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_GATES: &str = "\
+[gates.custody_seal_gate]
+status_context = \"Governance & Rust Checks\"
+executor_job = \"rust-governance-linux\"
+native_matrix_job = \"native-platform-tests\"
+pre_cargo_action = \"./.github/actions/verify-cargo-config\"
+target_dir_placeholder = \"${xtask_target_dir}\"
+build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
+binary_placeholder = \"${xtask_bin}\"
+workspace_placeholder = \"${GITHUB_WORKSPACE}\"
+command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
+neutral_working_directory = \"/tmp\"
+";
+
+    const SAMPLE_TOOLS_LOCK: &str = "\
+schema_version = 1
+
+[tools.cargo-nextest]
+version = \"0.9.152\"
+active = true
+
+[tools.cargo-llvm-cov]
+version = \"0.9.2\"
+active = true
+
+[tools.cargo-mutants]
+version = \"27.1.0\"
+active = true
+";
+
+    const SAMPLE_MATRIX: &str = "\
+schema_version = 1
+
+[[targets]]
+target = \"x86_64-unknown-linux-gnu\"
+rust_tier = \"tier-1-host\"
+host_runner = \"ubuntu-24.04\"
+execution_mode = \"native\"
+tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]
+feature_profile = \"default\"
+activation_consumer = \"xtask\"
+active = true
+coverage_scope = \"xtask_decisions\"
+
+[[targets]]
+target = \"aarch64-unknown-linux-gnu\"
+rust_tier = \"tier-1-host\"
+host_runner = \"ubuntu-24.04-arm\"
+execution_mode = \"native\"
+tools = [\"nextest\", \"doctest\"]
+feature_profile = \"default\"
+activation_consumer = \"munio-contracts\"
+active = true
+coverage_scope = \"native_tests_and_doctests\"
+
+[[targets]]
+target = \"x86_64-pc-windows-msvc\"
+rust_tier = \"tier-1-host\"
+host_runner = \"windows-2022\"
+execution_mode = \"native\"
+tools = [\"nextest\", \"doctest\"]
+feature_profile = \"default\"
+activation_consumer = \"munio-contracts\"
+active = true
+coverage_scope = \"native_tests_and_doctests\"
+
+[[targets]]
+target = \"aarch64-apple-darwin\"
+rust_tier = \"tier-1-host\"
+host_runner = \"macos-15\"
+execution_mode = \"native\"
+tools = [\"nextest\", \"doctest\"]
+feature_profile = \"default\"
+activation_consumer = \"munio-store-local\"
+active = true
+coverage_scope = \"native_tests_and_doctests\"
+
+[[targets]]
+target = \"wasm32-unknown-unknown\"
+rust_tier = \"tier-2-no-host\"
+host_runner = \"ubuntu-24.04-browser\"
+execution_mode = \"browser-wasm\"
+tools = [\"wasm-bindgen-test\"]
+feature_profile = \"wasm\"
+activation_consumer = \"munio-ui\"
+active = false
+coverage_scope = \"wasm-browser-only\"
+";
+
+    const SAMPLE_CI: &str = "\
+name: CI
+on:
+  pull_request:
+    branches: [\"main\"]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [\"main\"]
+jobs:
+  rust-governance-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Install pinned cargo-nextest
+        run: cargo install --locked cargo-nextest@0.9.152
+      - name: Nextest suite (CI profile)
+        run: |
+          cargo nextest run --workspace --locked --profile ci
+          cargo nextest run --workspace --all-features --locked --profile ci
+      - name: Doc tests
+        run: |
+          cargo test --workspace --doc --locked
+          cargo test --workspace --doc --locked --all-features
+  coverage-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Install LLVM tools and pinned coverage runner
+        run: |
+          rustup component add llvm-tools-preview
+          cargo install --locked cargo-llvm-cov@0.9.2
+      - name: Enforce per-file coverage floors
+        run: cargo xtask verify-coverage
+  mutation-shards:
+    needs: [mutation-plan]
+    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Install pinned mutation runner
+        run: cargo install --locked cargo-mutants@27.1.0
+      - name: Enforce zero surviving mutants (shard ${{ matrix.shard }})
+        env:
+          CARGO_MUTANTS_JOBS: \"4\"
+          MUTANT_SHARD: ${{ matrix.shard }}
+          PLAN_DIGEST: ${{ needs.mutation-plan.outputs.plan_digest }}
+          PLAN_JSON: ${{ needs.mutation-plan.outputs.plan_json }}
+        run: |
+          set -euo pipefail
+          plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"
+          printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"
+          cargo xtask verify-mutants \\
+            --plan-file \"${plan_file}\" \\
+            --expected-plan-digest \"${PLAN_DIGEST}\" \\
+            --shard \"${MUTANT_SHARD}\"
+  native-platform-tests:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Verify pinned toolchain and native host target
+        shell: bash
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustc --version && cargo --version
+          actual_host=\"$(rustc -vV | tr -d '\\r' | awk '/^host: / { print $2 }')\"
+          if [ \"${actual_host}\" != \"${EXPECTED_TARGET}\" ]; then
+            echo \"native-platform-tests: expected host ${EXPECTED_TARGET}, got ${actual_host}\" >&2
+            exit 1
+          fi
+      - name: Install pinned cargo-nextest
+        shell: bash
+        run: cargo install --locked cargo-nextest@0.9.152
+      - name: Nextest suite (CI profile)
+        shell: bash
+        env:
+          MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"1\"
+        run: |
+          set -euo pipefail
+          cargo nextest run --workspace --locked --profile ci
+          cargo nextest run --workspace --all-features --locked --profile ci
+      - name: Doc tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --doc --locked
+          cargo test --workspace --doc --locked --all-features
+";
+
+    #[test]
+    fn valid_ci_matrix_bindings_pass() {
+        assert_eq!(
+            validate_ci_matrix_bindings(SAMPLE_GATES, SAMPLE_MATRIX, SAMPLE_TOOLS_LOCK, SAMPLE_CI),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn ci_matrix_parser_rejects_malformed_duplicate_and_invalid_entries() {
+        for (bad_matrix, expected) in [
+            (
+                SAMPLE_MATRIX.replace("schema_version = 1\n", ""),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replace("schema_version = 1\n", "schema_version = 2\n"),
+                "malformed-ci-matrix",
+            ),
+            (
+                format!("schema_version = 1\n{SAMPLE_MATRIX}"),
+                "malformed-ci-matrix",
+            ),
+            ("schema_version = 1\n".to_owned(), "malformed-ci-matrix"),
+            (
+                SAMPLE_MATRIX.replace("[[targets]]", "[targets]"),
+                "malformed-ci-matrix",
+            ),
+            (
+                format!("{SAMPLE_MATRIX}\nbare_line_without_equals\n"),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("target = \"x86_64-unknown-linux-gnu\"\n", "", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("target = \"x86_64-unknown-linux-gnu\"", "target = \"\"", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "target = \"x86_64-unknown-linux-gnu\"",
+                    "target = \"x86_64-unknown-linux-gnu\"\ntarget = \"x86_64-unknown-linux-gnu\"",
+                    1,
+                ),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("rust_tier = \"tier-1-host\"\n", "", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("rust_tier = \"tier-1-host\"", "rust_tier = \"tier-9\"", 1),
+                "invalid-ci-matrix-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("host_runner = \"ubuntu-24.04\"\n", "", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("host_runner = \"ubuntu-24.04\"", "host_runner = \"\"", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("execution_mode = \"native\"\n", "", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "execution_mode = \"native\"",
+                    "execution_mode = \"emulated\"",
+                    1,
+                ),
+                "invalid-ci-matrix-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]\n",
+                    "",
+                    1,
+                ),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]",
+                    "tools = \"nextest\"",
+                    1,
+                ),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]",
+                    "tools = [\"nextest\"]\ntools = [\"doctest\"]",
+                    1,
+                ),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]",
+                    "tools = []",
+                    1,
+                ),
+                "invalid-ci-matrix-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]",
+                    "tools = [\"\"]",
+                    1,
+                ),
+                "invalid-ci-matrix-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("feature_profile = \"default\"\n", "", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "feature_profile = \"default\"",
+                    "feature_profile = \"\"",
+                    1,
+                ),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("activation_consumer = \"xtask\"\n", "", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "activation_consumer = \"xtask\"",
+                    "activation_consumer = \"\"",
+                    1,
+                ),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("active = true\n", "", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("active = true", "active = \"yes\"", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("active = true", "active = true\nactive = false", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("coverage_scope = \"xtask_decisions\"\n", "", 1),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "coverage_scope = \"xtask_decisions\"",
+                    "coverage_scope = \"\"",
+                    1,
+                ),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "coverage_scope = \"xtask_decisions\"",
+                    "coverage_scope = \"xtask_decisions\"\nunknown_field = \"x\"",
+                    1,
+                ),
+                "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "target = \"aarch64-unknown-linux-gnu\"",
+                    "target = \"x86_64-unknown-linux-gnu\"",
+                    1,
+                ),
+                "duplicate-ci-matrix-target",
+            ),
+        ] {
+            assert_eq!(
+                parse_ci_matrix(&bad_matrix),
+                Err(expected.to_owned()),
+                "expected `{expected}` for matrix:\n{bad_matrix}"
+            );
+        }
+    }
+
+    #[test]
+    fn ci_matrix_bindings_reject_tool_pin_matrix_and_workflow_drift() {
+        // Tool pin validation (nextest, llvm-cov, mutants + active = true).
+        for (bad_tools, expected) in [
+            (
+                "schema_version = 1\n".to_owned(),
+                "missing-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace("version = \"0.9.152\"", "version = 42"),
+                "invalid-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace("version = \"0.9.152\"", "version = \"\""),
+                "invalid-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace("version = \"0.9.152\"", "version = \"0.9.152;id\""),
+                "invalid-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replacen("active = true", "active = false", 1),
+                "invalid-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replacen("active = true\n", "", 1),
+                "invalid-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replacen("active = true", "active = \"yes\"", 1),
+                "invalid-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "[tools.cargo-llvm-cov]\nversion = \"0.9.2\"\nactive = true\n",
+                    "",
+                ),
+                "missing-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "[tools.cargo-mutants]\nversion = \"27.1.0\"\nactive = true\n",
+                    "",
+                ),
+                "missing-ci-matrix-tool-pin",
+            ),
+        ] {
+            assert_eq!(
+                validate_ci_matrix_bindings(SAMPLE_GATES, SAMPLE_MATRIX, &bad_tools, SAMPLE_CI),
+                Err(expected.to_owned()),
+                "expected `{expected}` for tools.lock:\n{bad_tools}"
+            );
+        }
+
+        // Primary and required active matrix targets validation.
+        for (bad_matrix, expected) in [
+            (
+                SAMPLE_MATRIX.replacen(
+                    "target = \"x86_64-unknown-linux-gnu\"",
+                    "target = \"riscv64gc-unknown-linux-gnu\"",
+                    1,
+                ),
+                "missing-ci-matrix-primary-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen("active = true", "active = false", 1),
+                "invalid-ci-matrix-primary-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "execution_mode = \"native\"",
+                    "execution_mode = \"cross-best-effort\"",
+                    1,
+                ),
+                "invalid-ci-matrix-primary-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "host_runner = \"ubuntu-24.04\"",
+                    "host_runner = \"ubuntu-22.04\"",
+                    1,
+                ),
+                "invalid-ci-matrix-primary-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]",
+                    "tools = [\"doctest\", \"llvm-cov\", \"mutants\"]",
+                    1,
+                ),
+                "invalid-ci-matrix-primary-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]",
+                    "tools = [\"nextest\", \"llvm-cov\", \"mutants\"]",
+                    1,
+                ),
+                "invalid-ci-matrix-primary-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]",
+                    "tools = [\"nextest\", \"doctest\", \"mutants\"]",
+                    1,
+                ),
+                "invalid-ci-matrix-primary-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\", \"mutants\"]",
+                    "tools = [\"nextest\", \"doctest\", \"llvm-cov\"]",
+                    1,
+                ),
+                "invalid-ci-matrix-primary-target",
+            ),
+            (
+                SAMPLE_MATRIX.replace(
+                    "execution_mode = \"browser-wasm\"\ntools = [\"wasm-bindgen-test\"]\nfeature_profile = \"wasm\"\nactivation_consumer = \"munio-ui\"\nactive = false",
+                    "execution_mode = \"browser-wasm\"\ntools = [\"wasm-bindgen-test\"]\nfeature_profile = \"wasm\"\nactivation_consumer = \"munio-ui\"\nactive = true",
+                ),
+                "invalid-ci-matrix-active-target",
+            ),
+            (
+                SAMPLE_MATRIX.replace(
+                    "target = \"aarch64-apple-darwin\"\nrust_tier = \"tier-1-host\"\nhost_runner = \"macos-15\"\nexecution_mode = \"native\"\ntools = [\"nextest\", \"doctest\"]",
+                    "target = \"aarch64-apple-darwin\"\nrust_tier = \"tier-1-host\"\nhost_runner = \"macos-15\"\nexecution_mode = \"native\"\ntools = [\"nextest\"]",
+                ),
+                "invalid-ci-matrix-active-target",
+            ),
+            (
+                SAMPLE_MATRIX.replace(
+                    "target = \"aarch64-apple-darwin\"\nrust_tier = \"tier-1-host\"\nhost_runner = \"macos-15\"\nexecution_mode = \"native\"\ntools = [\"nextest\", \"doctest\"]",
+                    "target = \"aarch64-apple-darwin\"\nrust_tier = \"tier-1-host\"\nhost_runner = \"macos-15\"\nexecution_mode = \"native\"\ntools = [\"doctest\"]",
+                ),
+                "invalid-ci-matrix-active-target",
+            ),
+            (
+                SAMPLE_MATRIX.replace(
+                    "activation_consumer = \"munio-store-local\"\nactive = true",
+                    "activation_consumer = \"munio-store-local\"\nactive = false",
+                ),
+                "missing-required-native-ci-target",
+            ),
+        ] {
+            assert_eq!(
+                validate_ci_matrix_bindings(SAMPLE_GATES, &bad_matrix, SAMPLE_TOOLS_LOCK, SAMPLE_CI),
+                Err(expected.to_owned()),
+                "expected `{expected}` for matrix:\n{bad_matrix}"
+            );
+        }
+
+        // Missing or malformed executor / primary-tool / matrix jobs in CI YAML.
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace("  rust-governance-linux:\n", "  other-linux:\n"),
+            ),
+            Err("missing-ci-custody-seal-job".to_owned())
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace("  coverage-check:\n", "  other-coverage:\n"),
+            ),
+            Err("missing-ci-matrix-primary-tool-job".to_owned())
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace("  mutation-shards:\n", "  other-mutants:\n"),
+            ),
+            Err("missing-ci-matrix-primary-tool-job".to_owned())
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace("  native-platform-tests:\n", "  other-matrix:\n"),
+            ),
+            Err("missing-ci-matrix-job".to_owned())
+        );
+        for malformed_job_ci in [
+            SAMPLE_CI.replacen(
+                "  rust-governance-linux:\n    runs-on: ubuntu-24.04\n",
+                "  rust-governance-linux:\n    runs-on: ubuntu-24.04\n    bogus: 1\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "  coverage-check:\n    runs-on: ubuntu-24.04\n",
+                "  coverage-check:\n    runs-on: ubuntu-24.04\n    bogus: 1\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "  mutation-shards:\n    needs: [mutation-plan]\n",
+                "  mutation-shards:\n    needs: [mutation-plan]\n    bogus: 1\n",
+                1,
+            ),
+            SAMPLE_CI.replace(
+                "    runs-on: ${{ matrix.runner }}\n",
+                "    runs-on: ${{ matrix.runner }}\n    bogus: 1\n",
+            ),
+        ] {
+            assert_eq!(
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    SAMPLE_MATRIX,
+                    SAMPLE_TOOLS_LOCK,
+                    &malformed_job_ci,
+                ),
+                Err("unsupported-hygiene-job-property".to_owned())
+            );
+        }
+
+        // Drift in primary Linux executor, coverage-check, mutation-shards, or native-platform-tests.
+        for bad_ci in [
+            // Primary Linux executor (`rust-governance-linux`) job & step drift.
+            SAMPLE_CI.replacen("runs-on: ubuntu-24.04", "runs-on: ubuntu-22.04", 1),
+            SAMPLE_CI.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    if: github.event_name == 'push'\n",
+            ),
+            SAMPLE_CI.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    permissions: write-all\n",
+            ),
+            SAMPLE_CI.replacen("    timeout-minutes: 20\n", "", 1),
+            SAMPLE_CI.replacen("    timeout-minutes: 20\n", "    timeout-minutes: 61\n", 1),
+            SAMPLE_CI.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    needs: [coverage-check]\n",
+            ),
+            SAMPLE_CI.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    strategy:\n      fail-fast: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    strategy:\n      matrix:\n        include:\n          - target: a\n",
+            ),
+            SAMPLE_CI.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n",
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n",
+                "",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Install pinned cargo-nextest\n",
+                "      - name: Tamper GITHUB_ENV\n        run: echo \"CARGO_TERM_COLOR=never\" >> \"$GITHUB_ENV\"\n      - name: Install pinned cargo-nextest\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Install pinned cargo-nextest\n",
+                "      - name: Tamper GITHUB_PATH\n        run: echo \"/tmp/evil\" >> \"$GITHUB_PATH\"\n      - name: Install pinned cargo-nextest\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Install pinned cargo-nextest\n",
+                "      - name: Unvalidated action\n        uses: actions/cache@v4\n      - name: Install pinned cargo-nextest\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                "",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "        run: cargo install --locked cargo-nextest@0.9.152\n",
+                "        run: cargo install --locked cargo-nextest@0.9.999\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                "      - name: Install pinned cargo-nextest\n        shell: sh\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
+                "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "          cargo nextest run --workspace --locked --profile ci\n",
+                "          cargo nextest run --workspace --locked --profile ci || true\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Nextest suite (CI profile)\n        run: |\n",
+                "      - name: Nextest suite (CI profile)\n        env:\n          EXTRA: \"1\"\n        run: |\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Nextest suite (CI profile)\n        run: |\n",
+                "      - name: Nextest suite (CI profile)\n        continue-on-error: true\n        run: |\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "          cargo test --workspace --doc --locked --all-features\n",
+                "          true\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Doc tests\n        run: |\n",
+                "      - name: Doc tests\n        env:\n          EXTRA: \"1\"\n        run: |\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
+                1,
+            ),
+            // Primary `coverage-check` job & step drift.
+            SAMPLE_CI.replace(
+                "  coverage-check:\n    runs-on: ubuntu-24.04\n",
+                "  coverage-check:\n    runs-on: ubuntu-22.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  coverage-check:\n",
+                "  coverage-check:\n    if: github.event_name == 'push'\n",
+            ),
+            SAMPLE_CI.replace(
+                "  coverage-check:\n",
+                "  coverage-check:\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  coverage-check:\n",
+                "  coverage-check:\n    permissions: write-all\n",
+            ),
+            SAMPLE_CI.replace(
+                "  coverage-check:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n",
+                "  coverage-check:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 61\n",
+            ),
+            SAMPLE_CI.replace(
+                "  coverage-check:\n",
+                "  coverage-check:\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "  coverage-check:\n",
+                "  coverage-check:\n    needs: [rust-governance-linux]\n",
+            ),
+            SAMPLE_CI.replace(
+                "          cargo install --locked cargo-llvm-cov@0.9.2\n",
+                "          cargo install --locked cargo-llvm-cov@0.9.9\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Install LLVM tools and pinned coverage runner\n        run: |\n",
+                "      - name: Install LLVM tools and pinned coverage runner\n        env:\n          EXTRA: \"1\"\n        run: |\n",
+            ),
+            SAMPLE_CI.replace(
+                "        run: cargo xtask verify-coverage\n",
+                "        run: cargo xtask verify-coverage || true\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Enforce per-file coverage floors\n        run: cargo xtask verify-coverage\n",
+                "      - name: Enforce per-file coverage floors\n        env:\n          EXTRA: \"1\"\n        run: cargo xtask verify-coverage\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Enforce per-file coverage floors\n        run: cargo xtask verify-coverage\n",
+                "",
+            ),
+            SAMPLE_CI.replace(
+                "  coverage-check:\n",
+                "  coverage-check:\n    strategy:\n      fail-fast: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  coverage-check:\n",
+                "  coverage-check:\n    strategy:\n      matrix:\n        include:\n          - target: a\n",
+            ),
+            SAMPLE_CI.replace(
+                "  coverage-check:\n",
+                "  coverage-check:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n",
+            ),
+            // Primary `mutation-shards` job & step drift.
+            SAMPLE_CI.replace(
+                "    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+                "    if: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-shards:\n",
+                "  mutation-shards:\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-shards:\n",
+                "  mutation-shards:\n    permissions: write-all\n",
+            ),
+            SAMPLE_CI.replace(
+                "    timeout-minutes: 60\n",
+                "    timeout-minutes: 61\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-shards:\n",
+                "  mutation-shards:\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [mutation-plan]\n",
+                "    needs: [other-plan]\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n    runs-on: ubuntu-24.04\n",
+                "  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n    runs-on: ubuntu-22.04\n",
+            ),
+            SAMPLE_CI.replacen("fail-fast: false", "fail-fast: true", 1),
+            SAMPLE_CI.replace(
+                "      matrix:\n        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
+                "",
+            ),
+            SAMPLE_CI.replace(
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
+                "        shard: [\"1/1\"]\n",
+            ),
+            SAMPLE_CI.replace(
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
+                "        bucket: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n        extra: [\"a\"]\n",
+            ),
+            SAMPLE_CI.replace(
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n        exclude: [\"1/1\"]\n",
+            ),
+            SAMPLE_CI.replace(
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n        include:\n          - shard: \"1/1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
+                "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n        include:\n",
+            ),
+            SAMPLE_CI.replace("cargo-mutants@27.1.0", "cargo-mutants@27.9.9"),
+            SAMPLE_CI.replace(
+                "      - name: Install pinned mutation runner\n        run: cargo install --locked cargo-mutants@27.1.0\n",
+                "      - name: Install pinned mutation runner\n        env:\n          EXTRA: \"1\"\n        run: cargo install --locked cargo-mutants@27.1.0\n",
+            ),
+            SAMPLE_CI.replace("CARGO_MUTANTS_JOBS: \"4\"", "CARGO_MUTANTS_JOBS: \"0\""),
+            SAMPLE_CI.replace("MUTANT_SHARD: ${{ matrix.shard }}", "MUTANT_SHARD: \"1/1\""),
+            SAMPLE_CI.replace(
+                "PLAN_DIGEST: ${{ needs.mutation-plan.outputs.plan_digest }}",
+                "PLAN_DIGEST: \"bad\"",
+            ),
+            SAMPLE_CI.replace(
+                "PLAN_JSON: ${{ needs.mutation-plan.outputs.plan_json }}",
+                "PLAN_JSON: \"{}\"",
+            ),
+            SAMPLE_CI.replace(
+                "          CARGO_MUTANTS_JOBS: \"4\"\n",
+                "          CARGO_MUTANTS_JOBS: \"4\"\n          EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "            --shard \"${MUTANT_SHARD}\"\n",
+                "            --shard \"${MUTANT_SHARD}\" || true\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Install pinned mutation runner\n        run: cargo install --locked cargo-mutants@27.1.0\n",
+                "",
+            ),
+            // Native matrix job & step drift.
+            SAMPLE_CI.replace(
+                "  native-platform-tests:\n",
+                "  native-platform-tests:\n    name: Native Platform Tests\n",
+            ),
+            SAMPLE_CI.replace(
+                "  native-platform-tests:\n",
+                "  native-platform-tests:\n    if: github.event_name == 'push'\n",
+            ),
+            SAMPLE_CI.replace(
+                "  native-platform-tests:\n",
+                "  native-platform-tests:\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  native-platform-tests:\n",
+                "  native-platform-tests:\n    permissions: write-all\n",
+            ),
+            SAMPLE_CI.replace(
+                "  native-platform-tests:\n",
+                "  native-platform-tests:\n    permissions:\n      contents: write\n",
+            ),
+            SAMPLE_CI.replace("    timeout-minutes: 35\n", ""),
+            SAMPLE_CI.replace("    timeout-minutes: 35\n", "    timeout-minutes: 61\n"),
+            SAMPLE_CI.replace(
+                "  native-platform-tests:\n",
+                "  native-platform-tests:\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "  native-platform-tests:\n",
+                "  native-platform-tests:\n    needs: [rust-governance-linux]\n",
+            ),
+            SAMPLE_CI.replace("runs-on: ${{ matrix.runner }}", "runs-on: ubuntu-24.04"),
+            SAMPLE_CI.replace("fail-fast: false", "fail-fast: true"),
+            SAMPLE_CI.replace(
+                "      matrix:\n        include:\n",
+                "      matrix:\n        extra: [a]\n        include:\n",
+            ),
+            SAMPLE_CI.replace(
+                "          - target: aarch64-apple-darwin\n            runner: macos-15\n",
+                "",
+            ),
+            SAMPLE_CI.replace(
+                "          - target: aarch64-apple-darwin\n            runner: macos-15\n",
+                "          - target: aarch64-apple-darwin\n            runner: macos-15\n            extra: ok\n",
+            ),
+            SAMPLE_CI.replace(
+                "          - target: aarch64-apple-darwin\n            runner: macos-15\n",
+                "          - target: aarch64-apple-darwin\n            os: macos-15\n",
+            ),
+            SAMPLE_CI.replace(
+                "          - target: aarch64-apple-darwin\n            runner: macos-15\n",
+                "          - target: x86_64-pc-windows-msvc\n            runner: windows-2022\n",
+            ),
+            SAMPLE_CI.replace(
+                "          - target: aarch64-apple-darwin\n            runner: macos-15\n",
+                "          - target: aarch64-apple-darwin\n            runner: macos-14\n",
+            ),
+            SAMPLE_CI.replace("          fetch-depth: 0\n", "          fetch-depth: 1\n"),
+            SAMPLE_CI.replace(
+                "        uses: ./.github/actions/verify-cargo-config\n",
+                "        uses: ./.github/actions/other\n",
+            ),
+            SAMPLE_CI.replacen("        shell: bash\n", "        shell: pwsh\n", 1),
+            SAMPLE_CI.replace("EXPECTED_TARGET: ${{ matrix.target }}", "EXPECTED_TARGET: other"),
+            SAMPLE_CI.replace(
+                "EXPECTED_TARGET: ${{ matrix.target }}",
+                "1BAD: ${{ matrix.target }}",
+            ),
+            SAMPLE_CI.replace(
+                "          actual_host=\"$(rustc -vV | tr -d '\\r' | awk '/^host: / { print $2 }')\"\n",
+                "          actual_host=\"$(rustc -vV | awk '/^host: / { print $2 }')\"\n",
+            ),
+            SAMPLE_CI.replace("cargo-nextest@0.9.152", "cargo-nextest@0.9.999"),
+            SAMPLE_CI.replace(
+                "      - name: Install pinned cargo-nextest\n        shell: bash\n",
+                "      - name: Install pinned cargo-nextest\n        shell: sh\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Install pinned cargo-nextest\n        shell: bash\n",
+                "      - name: Install pinned cargo-nextest\n        shell: bash\n        env:\n          EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"1\"\n",
+                "          MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"0\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          cargo nextest run --workspace --all-features --locked --profile ci\n",
+                "",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Nextest suite (CI profile)\n        shell: bash\n",
+                "      - name: Nextest suite (CI profile)\n        shell: sh\n",
+            ),
+            SAMPLE_CI.replace(
+                "          cargo test --workspace --doc --locked --all-features\n",
+                "",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Doc tests\n        shell: bash\n",
+                "      - name: Doc tests\n        shell: sh\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Doc tests\n        shell: bash\n",
+                "      - name: Doc tests\n        shell: bash\n        env:\n          EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                "",
+            ),
+        ] {
+            assert_eq!(
+                validate_ci_matrix_bindings(SAMPLE_GATES, SAMPLE_MATRIX, SAMPLE_TOOLS_LOCK, &bad_ci),
+                Err("ci-matrix-job-drift".to_owned()),
+                "expected ci-matrix-job-drift for:\n{bad_ci}"
+            );
+        }
+
+        // Direct step predicate guards for non-run / id / uses / if / continue-on-error / dangling line.
+        let base_host_step = WorkflowStep {
+            id: None,
+            if_expr: None,
+            continue_on_error: None,
+            shell: Some("bash".to_owned()),
+            uses: None,
+            has_with: false,
+            with: BTreeMap::new(),
+            env: BTreeMap::from([("EXPECTED_TARGET".to_owned(), "${{ matrix.target }}".to_owned())]),
+            run: Some(
+                "set -euo pipefail\n\
+                 rustc --version && cargo --version\n\
+                 actual_host=\"$(rustc -vV | tr -d '\\r' | awk '/^host: / { print $2 }')\"\n\
+                 if [ \"${actual_host}\" != \"${EXPECTED_TARGET}\" ]; then\n\
+                 echo \"native-platform-tests: expected host ${EXPECTED_TARGET}, got ${actual_host}\" >&2\n\
+                 exit 1\n\
+                 fi\n"
+                    .to_owned(),
+            ),
+        };
+        assert!(step_verifies_native_host_target(&base_host_step));
+        for invalid_entry in [
+            WorkflowStep {
+                id: Some("h".to_owned()),
+                ..base_host_step.clone()
+            },
+            WorkflowStep {
+                uses: Some("a/b@c".to_owned()),
+                ..base_host_step.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..base_host_step.clone()
+            },
+            WorkflowStep {
+                continue_on_error: Some("true".to_owned()),
+                ..base_host_step.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::new(),
+                ..base_host_step.clone()
+            },
+            WorkflowStep {
+                run: None,
+                ..base_host_step.clone()
+            },
+            WorkflowStep {
+                run: Some("set -euo pipefail \\\n".to_owned()),
+                ..base_host_step
+            },
+        ] {
+            assert!(!step_verifies_native_host_target(&invalid_entry));
+        }
+
+        let base_install = WorkflowStep {
+            id: None,
+            if_expr: None,
+            continue_on_error: None,
+            shell: Some("bash".to_owned()),
+            uses: None,
+            has_with: false,
+            with: BTreeMap::new(),
+            env: BTreeMap::new(),
+            run: Some("cargo install --locked cargo-nextest@0.9.152".to_owned()),
+        };
+        assert!(step_installs_pinned_nextest(&base_install, "0.9.152", true));
+        assert!(step_installs_pinned_nextest(
+            &base_install,
+            "0.9.152",
+            false
+        ));
+        assert!(step_installs_pinned_nextest(
+            &WorkflowStep {
+                shell: None,
+                ..base_install.clone()
+            },
+            "0.9.152",
+            false,
+        ));
+        assert!(!step_installs_pinned_nextest(
+            &WorkflowStep {
+                shell: None,
+                ..base_install.clone()
+            },
+            "0.9.152",
+            true,
+        ));
+        for invalid_entry in [
+            WorkflowStep {
+                id: Some("i".to_owned()),
+                ..base_install.clone()
+            },
+            WorkflowStep {
+                uses: Some("a/b@c".to_owned()),
+                ..base_install.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..base_install.clone()
+            },
+            WorkflowStep {
+                continue_on_error: Some("true".to_owned()),
+                ..base_install.clone()
+            },
+            WorkflowStep {
+                run: None,
+                ..base_install.clone()
+            },
+            WorkflowStep {
+                run: Some("cargo install --locked \\\n".to_owned()),
+                ..base_install
+            },
+        ] {
+            assert!(!step_installs_pinned_nextest(
+                &invalid_entry,
+                "0.9.152",
+                true
+            ));
+        }
+
+        let base_nextest = WorkflowStep {
+            id: None,
+            if_expr: None,
+            continue_on_error: None,
+            shell: Some("bash".to_owned()),
+            uses: None,
+            has_with: false,
+            with: BTreeMap::new(),
+            env: BTreeMap::from([(
+                "MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE".to_owned(),
+                "1".to_owned(),
+            )]),
+            run: Some(
+                "set -euo pipefail\n\
+                 cargo nextest run --workspace --locked --profile ci\n\
+                 cargo nextest run --workspace --all-features --locked --profile ci\n"
+                    .to_owned(),
+            ),
+        };
+        assert!(step_runs_native_nextest_suite(&base_nextest));
+        for invalid_entry in [
+            WorkflowStep {
+                id: Some("n".to_owned()),
+                ..base_nextest.clone()
+            },
+            WorkflowStep {
+                uses: Some("a/b@c".to_owned()),
+                ..base_nextest.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..base_nextest.clone()
+            },
+            WorkflowStep {
+                continue_on_error: Some("true".to_owned()),
+                ..base_nextest.clone()
+            },
+            WorkflowStep {
+                run: None,
+                ..base_nextest.clone()
+            },
+            WorkflowStep {
+                run: Some("set -euo pipefail \\\n".to_owned()),
+                ..base_nextest
+            },
+        ] {
+            assert!(!step_runs_native_nextest_suite(&invalid_entry));
+        }
+
+        let base_doctest = WorkflowStep {
+            id: None,
+            if_expr: None,
+            continue_on_error: None,
+            shell: Some("bash".to_owned()),
+            uses: None,
+            has_with: false,
+            with: BTreeMap::new(),
+            env: BTreeMap::new(),
+            run: Some(
+                "set -euo pipefail\n\
+                 cargo test --workspace --doc --locked\n\
+                 cargo test --workspace --doc --locked --all-features\n"
+                    .to_owned(),
+            ),
+        };
+        assert!(step_runs_native_doctests(&base_doctest));
+        for invalid_entry in [
+            WorkflowStep {
+                id: Some("d".to_owned()),
+                ..base_doctest.clone()
+            },
+            WorkflowStep {
+                uses: Some("a/b@c".to_owned()),
+                ..base_doctest.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..base_doctest.clone()
+            },
+            WorkflowStep {
+                continue_on_error: Some("true".to_owned()),
+                ..base_doctest.clone()
+            },
+            WorkflowStep {
+                run: None,
+                ..base_doctest.clone()
+            },
+            WorkflowStep {
+                run: Some("set -euo pipefail \\\n".to_owned()),
+                ..base_doctest
+            },
+        ] {
+            assert!(!step_runs_native_doctests(&invalid_entry));
+        }
+
+        // Strict TOML string-array parser for `tools` rejects malformed syntax and duplicates.
+        assert_eq!(parse_strict_toml_string_list("[]"), Ok(Vec::new()));
+        assert_eq!(
+            parse_strict_toml_string_list(r#"["nextest", "doctest",]"#),
+            Ok(vec!["nextest".to_owned(), "doctest".to_owned()])
+        );
+        assert_eq!(
+            parse_strict_toml_string_list(r#"["a\"b", "c\\d"]"#),
+            Ok(vec!["a\"b".to_owned(), "c\\d".to_owned()])
+        );
+        for bad_list in [
+            r#""nextest""#,
+            r#"["nextest""#,
+            r#"[nextest]"#,
+            r#"[, "nextest"]"#,
+            r#"["nextest",, "doctest"]"#,
+            r#"["nextest" "doctest"]"#,
+            r#"["nextest"#,
+            r#"["nextest\"]"#,
+            r#"["nextest\]"#,
+            r#"["nextest\n"]"#,
+            "[\"next\test\"]",
+            r#"["nextest", "nextest"]"#,
+        ] {
+            assert_eq!(
+                parse_strict_toml_string_list(bad_list),
+                Err("malformed-ci-matrix".to_owned()),
+                "expected malformed-ci-matrix for `{bad_list}`"
+            );
+        }
+
+        // Strict TOML boolean extractor distinguishes true, false, missing, invalid, and
+        // non-section array lines ending with `]`.
+        assert_eq!(
+            extract_toml_bool(
+                "[tools.sample]\nitems = [\"a\"]\nactive = true\ndisabled = false\n",
+                "tools.sample",
+                "active"
+            ),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            extract_toml_bool(
+                "[tools.sample]\nitems = [\"a\"]\nactive = true\ndisabled = false\n",
+                "tools.sample",
+                "disabled"
+            ),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            extract_toml_bool("[tools.sample]\nactive = true\n", "tools.sample", "missing"),
+            Ok(None)
+        );
+        assert_eq!(
+            extract_toml_bool(
+                "[tools.sample]\nactive = \"true\"\n",
+                "tools.sample",
+                "active"
+            ),
+            Err("invalid-ci-matrix-tool-pin".to_owned())
+        );
+        assert_eq!(
+            extract_toml_bool(
+                "[tools.sample]\nactive = true\nactive = false\n",
+                "tools.sample",
+                "active"
+            ),
+            Err("invalid-ci-matrix-tool-pin".to_owned())
+        );
+        assert_eq!(
+            extract_toml_bool(
+                "[tools.sample]\nactive = true\n[tools.sample]\nversion = \"1.0.0\"\n",
+                "tools.sample",
+                "active"
+            ),
+            Err("invalid-ci-matrix-tool-pin".to_owned())
+        );
+
+        // Duplicate tool-pin keys and repeated tool sections in `ci/tools.lock.toml` fail closed.
+        for bad_tools_lock in [
+            format!("{SAMPLE_TOOLS_LOCK}[tools.cargo-nextest]\nversion = \"0.9.999\"\n"),
+            SAMPLE_TOOLS_LOCK.replace(
+                "version = \"0.9.152\"\n",
+                "version = \"0.9.152\"\nversion = \"0.9.999\"\n",
+            ),
+            SAMPLE_TOOLS_LOCK.replace("active = true\n", "active = true\nactive = false\n"),
+        ] {
+            assert_eq!(
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    SAMPLE_MATRIX,
+                    &bad_tools_lock,
+                    SAMPLE_CI
+                ),
+                Err("invalid-ci-matrix-tool-pin".to_owned()),
+                "expected invalid-ci-matrix-tool-pin for:\n{bad_tools_lock}"
+            );
+        }
+
+        // Multiline `exclude:` under `mutation-shards` matrix fails closed at YAML parse time.
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace(
+                    "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
+                    "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n        exclude:\n          - shard: \"1/1\"\n",
+                ),
+            ),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+
+        // Allowed auxiliary steps on `rust-governance-linux` (real CI full step list) pass,
+        // while any extra env, bad shell, or mutated command inside them fails closed.
+        let contract = parse_custody_seal_gate_contract(SAMPLE_GATES);
+        assert!(contract.is_ok());
+        if let Ok(contract) = contract {
+            let make_shell_step = |run: &str, env: &[(&str, &str)]| WorkflowStep {
+                id: None,
+                if_expr: None,
+                continue_on_error: None,
+                shell: None,
+                uses: None,
+                has_with: false,
+                with: BTreeMap::new(),
+                env: env
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                run: Some(run.to_owned()),
+            };
+            let custody_step = make_shell_step(
+                "set -euo pipefail\n\
+                 xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"\n\
+                 trap 'rm -rf \"${xtask_target_dir}\"' EXIT\n\
+                 cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n\
+                 xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n\
+                 (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")\n\
+                 cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+                &[],
+            );
+            assert!(step_is_allowed_primary_linux_auxiliary_step(
+                &custody_step,
+                &contract
+            ));
+            let mut custody_bash = custody_step.clone();
+            custody_bash.shell = Some("bash".to_owned());
+            assert!(step_is_allowed_primary_linux_auxiliary_step(
+                &custody_bash,
+                &contract
+            ));
+            let mut custody_sh = custody_step;
+            custody_sh.shell = Some("sh".to_owned());
+            assert!(!step_is_allowed_primary_linux_auxiliary_step(
+                &custody_sh,
+                &contract
+            ));
+
+            for valid_aux in [
+                make_shell_step("rustc --version && cargo --version", &[]),
+                make_shell_step("cargo fmt --all -- --check", &[]),
+                make_shell_step(
+                    "cargo clippy --workspace --all-targets --locked -- -D warnings\n\
+                     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+                    &[],
+                ),
+                make_shell_step(
+                    "rustup target add x86_64-pc-windows-msvc\n\
+                     cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc\n\
+                     cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings\n\
+                     cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
+                    &[("RUSTFLAGS", "-D warnings")],
+                ),
+                make_shell_step(
+                    "cargo doc --workspace --no-deps --locked\n\
+                     cargo doc --workspace --no-deps --all-features --locked",
+                    &[("RUSTDOCFLAGS", "-D warnings")],
+                ),
+            ] {
+                assert!(step_is_allowed_primary_linux_auxiliary_step(
+                    &valid_aux, &contract
+                ));
+            }
+
+            for invalid_aux in [
+                make_shell_step("echo ok", &[]),
+                make_shell_step("cargo fmt --all -- --check", &[("EXTRA", "1")]),
+                make_shell_step(
+                    "cargo doc --workspace --no-deps --locked\n\
+                     cargo doc --workspace --no-deps --all-features --locked",
+                    &[("RUSTDOCFLAGS", "-D warnings"), ("EXTRA", "1")],
+                ),
+                make_shell_step(
+                    "cargo doc --workspace --no-deps --locked",
+                    &[("RUSTDOCFLAGS", "-D warnings")],
+                ),
+                make_shell_step(
+                    "cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc",
+                    &[("RUSTFLAGS", "-D warnings")],
+                ),
+                make_shell_step(
+                    "cargo doc --workspace --no-deps --locked\n\
+                     cargo doc --workspace --no-deps --all-features --locked",
+                    &[("RUSTDOCFLAGS", "-A warnings")],
+                ),
+                WorkflowStep {
+                    shell: Some("sh".to_owned()),
+                    ..make_shell_step("cargo fmt --all -- --check", &[])
+                },
+            ] {
+                assert!(!step_is_allowed_primary_linux_auxiliary_step(
+                    &invalid_aux,
+                    &contract
+                ));
+            }
+
+            // Empty steps or single-step `rust-governance-linux` jobs fail closed.
+            let empty_job = WorkflowJob {
+                runs_on: Some(PRIMARY_LINUX_RUNNER.to_owned()),
+                timeout_minutes: Some(20),
+                ..WorkflowJob::default()
+            };
+            assert!(!validate_primary_linux_executor_job(
+                &empty_job,
+                PRIMARY_LINUX_RUNNER,
+                &contract,
+                "0.9.152"
+            ));
+        }
+
+        // Boundary timeout (60m) and explicit read-only permissions remain valid on native matrix.
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI
+                    .replace("    timeout-minutes: 35\n", "    timeout-minutes: 60\n")
+                    .replace(
+                        "  native-platform-tests:\n",
+                        "  native-platform-tests:\n    permissions:\n      contents: read\n",
+                    ),
+            ),
+            Ok(())
+        );
+    }
+}

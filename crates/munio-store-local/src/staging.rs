@@ -23,9 +23,7 @@
 //!   open semantics.
 
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
-use std::io::{Read, Write};
-#[cfg(any(unix, test))]
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
@@ -383,6 +381,11 @@ pub(crate) const UNIX_ELOOP_ERRNO: i32 = 40;
 #[cfg(windows)]
 const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
+// Windows `<winnt.h>`: `FILE_SHARE_READ` — permit concurrent readers while blocking concurrent
+// writers and delete/rename replacement on an open write-and-seek append handle.
+#[cfg(windows)]
+const WINDOWS_FILE_SHARE_READ: u32 = 0x0000_0001;
+
 // Windows `<winnt.h>`: `FILE_ATTRIBUTE_REPARSE_POINT`.
 #[cfg(any(windows, test))]
 const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -738,6 +741,34 @@ pub(crate) fn verify_same_regular_file(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn has_non_directory_ancestor_with<F>(path: &Path, mut is_dir_probe: F) -> std::io::Result<bool>
+where
+    F: FnMut(&Path) -> std::io::Result<bool>,
+{
+    let mut cursor = path.parent();
+    while let Some(ancestor) = cursor {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match is_dir_probe(ancestor) {
+            Ok(is_dir) => return Ok(!is_dir),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                cursor = ancestor.parent();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn has_non_directory_ancestor(path: &Path) -> std::io::Result<bool> {
+    has_non_directory_ancestor_with(path, |ancestor| {
+        fs::symlink_metadata(ancestor).map(|meta| verify_plain_dir_metadata(&meta, "").is_ok())
+    })
+}
+
 #[cfg(any(not(unix), test))]
 pub(crate) fn preflight_open_regular_file_read(
     path: &Path,
@@ -747,7 +778,13 @@ pub(crate) fn preflight_open_regular_file_read(
             check_plain_regular_file(&meta)?;
             Ok(Some(meta))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            if has_non_directory_ancestor(path)? {
+                return Err(LocalStoreError::Io(err));
+            }
+            Ok(None)
+        }
         Err(err) => Err(LocalStoreError::Io(err)),
     }
 }
@@ -1215,6 +1252,10 @@ pub(crate) fn preflight_append_target(
             Ok(Some(lmeta))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            if has_non_directory_ancestor(path)? {
+                return Err(LocalStoreError::Io(err));
+            }
             if add_bytes > max_bytes {
                 return Err(LocalStoreError::CapacityExceeded(
                     "append would exceed maximum permitted file size",
@@ -1239,7 +1280,47 @@ fn write_append_payload(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
-fn rollback_partial_append(file: &File, previous_len: u64) -> Result<(), std::io::Error> {
+fn open_append_handle(
+    path: &Path,
+    create_new: bool,
+    write_and_seek: bool,
+) -> Result<File, LocalStoreError> {
+    let mut opts = OpenOptions::new();
+    if create_new {
+        opts.create_new(true);
+    }
+    if write_and_seek {
+        // On non-Unix targets (Windows), `OpenOptions::append(true)` grants only
+        // `FILE_APPEND_DATA` without `FILE_WRITE_DATA`, causing `File::set_len` rollback
+        // to fail with `ERROR_ACCESS_DENIED`. Opening with `write(true)` and seeking to
+        // EOF under the store's exclusive lock retains a single handle for both appending
+        // and handle-pinned rollback truncation with zero reopen TOCTOU window.
+        opts.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Enforce explicit writer/delete exclusivity at the OS handle layer so
+            // non-cooperating writers or rename/delete replacement fail with
+            // `ERROR_SHARING_VIOLATION` while concurrent read-only handles remain valid.
+            opts.share_mode(WINDOWS_FILE_SHARE_READ);
+        }
+    } else {
+        opts.append(true);
+    }
+    let opts = apply_safe_open_flags(&mut opts);
+    let opts = if create_new {
+        apply_owner_only_file_mode(opts)
+    } else {
+        opts
+    };
+    let mut file = opts.open(path).map_err(map_open_error)?;
+    if write_and_seek {
+        let _ = file.seek(SeekFrom::End(0))?;
+    }
+    Ok(file)
+}
+
+fn rollback_partial_append(file: File, previous_len: u64) -> Result<(), std::io::Error> {
     #[cfg(test)]
     if fault_injection::maybe_fail_append_rollback() {
         return Err(std::io::Error::other(
@@ -1247,7 +1328,7 @@ fn rollback_partial_append(file: &File, previous_len: u64) -> Result<(), std::io
         ));
     }
     file.set_len(previous_len)?;
-    sync_file(file).map_err(|err| match err {
+    sync_file(&file).map_err(|err| match err {
         LocalStoreError::Io(io_err) => io_err,
         other => std::io::Error::other(other.to_string()),
     })
@@ -1265,25 +1346,25 @@ fn append_line_and_sync_in_dir(
     let path = dir.join(file_name);
     let existing_lmeta = preflight_append_target(&path, add_bytes, max_bytes)?;
     let (mut file, previous_len) = if let Some(lmeta) = existing_lmeta {
-        let mut opts = OpenOptions::new();
-        opts.append(true);
-        let file = apply_safe_open_flags(&mut opts)
-            .open(&path)
-            .map_err(map_open_error)?;
+        let file = open_append_handle(&path, false, cfg!(not(unix)))?;
         let fmeta = file.metadata()?;
         verify_same_regular_file(&lmeta, &fmeta)?;
         let len = fmeta.len();
+        if len
+            .checked_add(add_bytes)
+            .is_none_or(|total| total > max_bytes)
+        {
+            return Err(LocalStoreError::CapacityExceeded(
+                "append would exceed maximum permitted file size",
+            ));
+        }
         (file, len)
     } else {
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).append(true);
-        let file = apply_owner_only_file_mode(apply_safe_open_flags(&mut opts))
-            .open(&path)
-            .map_err(map_open_error)?;
+        let file = open_append_handle(&path, true, cfg!(not(unix)))?;
         (file, 0)
     };
     if let Err(err) = write_append_payload(&mut file, line.as_bytes()) {
-        if let Err(rollback_err) = rollback_partial_append(&file, previous_len) {
+        if let Err(rollback_err) = rollback_partial_append(file, previous_len) {
             return Err(LocalStoreError::Io(std::io::Error::new(
                 err.kind(),
                 format!("{err}; partial-append rollback also failed: {rollback_err}"),
@@ -1507,6 +1588,10 @@ fn verify_existing_plain_dir(dir: &Path) -> Result<Metadata, LocalStoreError> {
     let meta = match fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            if has_non_directory_ancestor(dir)? {
+                return Err(LocalStoreError::Io(err));
+            }
             return Err(LocalStoreError::StoreNotFound);
         }
         Err(err) => return Err(LocalStoreError::Io(err)),
@@ -2353,6 +2438,25 @@ fn open_existing_lock_file(lock_path: &Path, lmeta: &Metadata) -> Result<File, L
     Ok(file)
 }
 
+fn handle_lock_create_error(
+    lock_path: &Path,
+    err: std::io::Error,
+) -> Result<File, LocalStoreError> {
+    match err.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            let lmeta = fs::symlink_metadata(lock_path)?;
+            open_existing_lock_file(lock_path, &lmeta)
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            if let Ok(lmeta) = fs::symlink_metadata(lock_path) {
+                check_plain_regular_file(&lmeta)?;
+            }
+            Err(map_open_error(err))
+        }
+        _ => Err(map_open_error(err)),
+    }
+}
+
 fn open_or_create_lock_file(dir: &Path, dir_id: &DirIdentity) -> Result<File, LocalStoreError> {
     let lock_path = dir.join(".munio.lock");
     let mut create_opts = OpenOptions::new();
@@ -2362,11 +2466,7 @@ fn open_or_create_lock_file(dir: &Path, dir_id: &DirIdentity) -> Result<File, Lo
             sync_dir_identity(dir, dir_id)?;
             Ok(created)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let lmeta = fs::symlink_metadata(&lock_path)?;
-            open_existing_lock_file(&lock_path, &lmeta)
-        }
-        Err(err) => Err(map_open_error(err)),
+        Err(err) => handle_lock_create_error(&lock_path, err),
     }
 }
 
@@ -4072,6 +4172,178 @@ mod tests {
         let _ = staging.write_atomic("item.bin", b"hello")?;
         assert_eq!(fault_injection::pinned_dir_sync_successes(), 1);
         assert_eq!(fault_injection::path_dir_sync_successes(), 0);
+
+        let _ = fs::remove_dir_all(&work);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_platform_ancestor_rollback_and_lock_error_helpers_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let work = staging_test_dir("cross-platform-helpers");
+        fs::create_dir_all(&work)?;
+
+        // 1. `has_non_directory_ancestor` and `has_non_directory_ancestor_with` distinguish
+        //    real directories, regular-file ancestors, symlinks/reparse points, NotFound parent
+        //    traversal, propagated non-NotFound errors, and empty relative parents.
+        let regular_ancestor = work.join("file-ancestor");
+        fs::write(&regular_ancestor, b"not-a-dir")?;
+        assert!(has_non_directory_ancestor(&regular_ancestor.join("leaf"))?);
+        assert!(!has_non_directory_ancestor(&work.join("leaf"))?);
+
+        #[cfg(unix)]
+        {
+            let target_dir = work.join("symlink-target-dir");
+            fs::create_dir(&target_dir)?;
+            let symlink_ancestor = work.join("symlink-ancestor");
+            std::os::unix::fs::symlink(&target_dir, &symlink_ancestor)?;
+            assert!(has_non_directory_ancestor(
+                &symlink_ancestor.join("missing").join("leaf")
+            )?);
+        }
+
+        let nested = Path::new("root").join("missing").join("leaf");
+        assert!(has_non_directory_ancestor_with(&nested, |p| {
+            assert!(!p.as_os_str().is_empty());
+            if p == Path::new("root").join("missing") {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            } else if p == Path::new("root") {
+                Ok(false)
+            } else {
+                Ok(true)
+            }
+        })?);
+        assert!(matches!(
+            has_non_directory_ancestor_with(&nested, |p| {
+                assert!(!p.as_os_str().is_empty());
+                if p == Path::new("root").join("missing") {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(false)
+                }
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(!has_non_directory_ancestor_with(Path::new("leaf"), |p| {
+            assert!(!p.as_os_str().is_empty(), "empty parent must stop loop");
+            Ok(false)
+        })?);
+
+        // 2. `open_append_handle` + `rollback_partial_append` append at EOF and roll back
+        //    directly on the retained file handle without reopening the path (closing any
+        //    replacement TOCTOU window).
+        let fresh_journal = work.join("fresh.jsonl");
+        let mut created = open_append_handle(&fresh_journal, true, true)?;
+        created.write_all(b"first\n")?;
+        drop(created);
+        assert_eq!(fs::read(&fresh_journal)?, b"first\n");
+        assert!(matches!(
+            open_append_handle(&fresh_journal, true, true),
+            Err(LocalStoreError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+
+        let mut appended = open_append_handle(&fresh_journal, false, true)?;
+        appended.write_all(b"second\n")?;
+        drop(appended);
+        assert_eq!(fs::read(&fresh_journal)?, b"first\nsecond\n");
+
+        let journal = work.join("partial.jsonl");
+        fs::write(&journal, b"good\n")?;
+        let mut write_seek_handle = open_append_handle(&journal, false, true)?;
+        write_seek_handle.write_all(b"partial-tail")?;
+        rollback_partial_append(write_seek_handle, 5)?;
+        assert_eq!(fs::read(&journal)?, b"good\n");
+
+        // Replacement-race regression: replacing the path before rollback must leave the
+        // replacement intact while truncating only the original retained handle.
+        #[cfg(unix)]
+        {
+            let race_path = work.join("race.jsonl");
+            fs::write(&race_path, b"orig\n")?;
+            let mut orig_reader = File::open(&race_path)?;
+            let mut orig_writer = open_append_handle(&race_path, false, true)?;
+            orig_writer.write_all(b"partial-race-tail")?;
+
+            let replacement = work.join("race.replacement");
+            fs::write(&replacement, b"replacement-must-stay-intact\n")?;
+            fs::rename(&replacement, &race_path)?;
+
+            rollback_partial_append(orig_writer, 5)?;
+            assert_eq!(fs::read(&race_path)?, b"replacement-must-stay-intact\n");
+            let mut orig_after = Vec::new();
+            orig_reader.read_to_end(&mut orig_after)?;
+            assert_eq!(orig_after, b"orig\n");
+        }
+
+        // Windows append handle exclusivity regression: `FILE_SHARE_READ` permits concurrent
+        // readers while blocking competing writers and delete/rename replacement during append
+        // and rollback.
+        #[cfg(windows)]
+        {
+            let excl_path = work.join("win-excl.jsonl");
+            fs::write(&excl_path, b"orig\n")?;
+
+            // Retained read-only handle coexists with `open_append_handle`.
+            let mut reader = File::open(&excl_path)?;
+            let mut writer = open_append_handle(&excl_path, false, true)?;
+
+            // Competing writer and delete/rename replacement fail while append handle is open.
+            assert!(OpenOptions::new().write(true).open(&excl_path).is_err());
+            let replacement = work.join("win-excl.replacement");
+            fs::write(&replacement, b"blocked\n")?;
+            assert!(fs::rename(&replacement, &excl_path).is_err());
+            let _ = fs::remove_file(&replacement);
+
+            writer.write_all(b"partial-tail")?;
+            rollback_partial_append(writer, 5)?;
+            let mut after_rollback = Vec::new();
+            reader.read_to_end(&mut after_rollback)?;
+            assert_eq!(after_rollback, b"orig\n");
+            drop(reader);
+
+            // A pre-existing competing writer blocks `open_append_handle`.
+            let held_writer = OpenOptions::new().write(true).open(&excl_path)?;
+            assert!(matches!(
+                open_append_handle(&excl_path, false, true),
+                Err(LocalStoreError::Io(_))
+            ));
+            drop(held_writer);
+        }
+
+        // 3. `handle_lock_create_error` reopens on AlreadyExists, rejects non-regular lock
+        //    paths on PermissionDenied, and preserves non-PermissionDenied IO errors even when
+        //    the path is a directory.
+        let existing_lock = work.join("existing.lock");
+        fs::write(&existing_lock, b"")?;
+        let reopened = handle_lock_create_error(
+            &existing_lock,
+            std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+        )?;
+        drop(reopened);
+
+        let dir_lock = work.join("dir-as-lock");
+        fs::create_dir(&dir_lock)?;
+        assert!(matches!(
+            handle_lock_create_error(
+                &dir_lock,
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            ),
+            Err(LocalStoreError::InvalidInput("path must be a regular file"))
+        ));
+        assert!(matches!(
+            handle_lock_create_error(
+                &existing_lock,
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            ),
+            Err(LocalStoreError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(matches!(
+            handle_lock_create_error(
+                &dir_lock,
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            ),
+            Err(LocalStoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound
+        ));
 
         let _ = fs::remove_dir_all(&work);
         Ok(())

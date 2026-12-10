@@ -69,4 +69,26 @@ runs:
           copy_regular_workspace_inputs
         fi
 
-        python3 "${script_path}" --workspace "${workspace_root}" --baseline "${baseline_path}"
+        py_script_path="${script_path}"
+        py_workspace_root="${workspace_root}"
+        py_baseline_path="${baseline_path}"
+        if command -v cygpath >/dev/null 2>&1; then
+          py_script_path="$(cygpath -m "${script_path}")"
+          py_workspace_root="$(cygpath -m "${workspace_root}")"
+          py_baseline_path="$(cygpath -m "${baseline_path}")"
+        fi
+
+        python_bin=""
+        for candidate in python3 python; do
+          if command -v "${candidate}" >/dev/null 2>&1 \
+            && "${candidate}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+            python_bin="${candidate}"
+            break
+          fi
+        done
+        if [ -z "${python_bin}" ]; then
+          echo "cargo-config-precheck: python >= 3.11 is required" >&2
+          exit 1
+        fi
+
+        "${python_bin}" "${py_script_path}" --workspace "${py_workspace_root}" --baseline "${py_baseline_path}"

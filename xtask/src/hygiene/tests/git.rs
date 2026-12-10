@@ -634,7 +634,10 @@ fn git_tracked_scan_ignores_untracked_skips_symlinks_and_catches_tracked_leaks()
             .map_err(|e| e.to_string())?;
     }
 
-    let tracked_clean = b"clean.txt\0link_leak.txt\0";
+    #[cfg(unix)]
+    let tracked_clean: &[u8] = b"clean.txt\0link_leak.txt\0";
+    #[cfg(not(unix))]
+    let tracked_clean: &[u8] = b"clean.txt\0";
     assert_eq!(
         scan_git_ls_files_output(&repo, tracked_clean, &policy),
         Ok(())

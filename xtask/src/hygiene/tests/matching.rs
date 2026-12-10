@@ -556,46 +556,76 @@ diff --git a/README.md b/README.md
         Err("oversized-hygiene-input".to_owned())
     );
 
+    let self_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let make_subproc = |mode: &str| {
+        let mut cmd = Command::new(&self_exe);
+        cmd.args([
+            "--exact",
+            "hygiene::tests::matching::bounded_subprocess_test_helper",
+            "--ignored",
+            "--quiet",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("MUNIO_HYGIENE_SUBPROC_MODE", mode);
+        cmd
+    };
+
     let start_stdout_kill = Instant::now();
-    let mut sleeping_stdout = Command::new("sh");
-    sleeping_stdout.args(["-c", "head -c 256 /dev/zero; exec sleep 30"]);
+    let mut sleeping_stdout = make_subproc("stdout_overflow");
     assert_eq!(
-        run_git_command_bounded_with_timeout(&mut sleeping_stdout, 64, 64, Duration::from_secs(5),),
+        run_git_command_bounded_with_timeout(
+            &mut sleeping_stdout,
+            512,
+            512,
+            Duration::from_secs(5),
+        ),
         Err("oversized-hygiene-input".to_owned())
     );
     assert!(start_stdout_kill.elapsed() < Duration::from_secs(2));
 
     let start_stderr_kill = Instant::now();
-    let mut sleeping_stderr = Command::new("sh");
-    sleeping_stderr.args(["-c", "head -c 256 /dev/zero >&2; exec sleep 30"]);
+    let mut sleeping_stderr = make_subproc("stderr_overflow");
     assert_eq!(
-        run_git_command_bounded_with_timeout(&mut sleeping_stderr, 64, 64, Duration::from_secs(5),),
+        run_git_command_bounded_with_timeout(
+            &mut sleeping_stderr,
+            512,
+            512,
+            Duration::from_secs(5),
+        ),
         Err("oversized-hygiene-input".to_owned())
     );
     assert!(start_stderr_kill.elapsed() < Duration::from_secs(2));
 
     let start_timeout = Instant::now();
-    let mut hanging_cmd = Command::new("sh");
-    hanging_cmd.args(["-c", "exec sleep 30"]);
-    assert_eq!(
-        run_git_command_bounded_with_timeout(&mut hanging_cmd, 64, 64, Duration::from_millis(150),),
-        Err("git-command-timed-out".to_owned())
-    );
-    assert!(start_timeout.elapsed() < Duration::from_secs(2));
-
-    let start_post_eof = Instant::now();
-    let mut post_eof_hang = Command::new("sh");
-    post_eof_hang.args(["-c", "exec 1>&- 2>&-; exec sleep 30"]);
+    let mut hanging_cmd = make_subproc("sleep");
     assert_eq!(
         run_git_command_bounded_with_timeout(
-            &mut post_eof_hang,
-            64,
-            64,
+            &mut hanging_cmd,
+            512,
+            512,
             Duration::from_millis(150),
         ),
         Err("git-command-timed-out".to_owned())
     );
-    assert!(start_post_eof.elapsed() < Duration::from_secs(2));
+    assert!(start_timeout.elapsed() < Duration::from_secs(2));
+
+    #[cfg(unix)]
+    {
+        let start_post_eof = Instant::now();
+        let mut post_eof_hang = Command::new("sh");
+        post_eof_hang.args(["-c", "exec 1>&- 2>&-; exec sleep 30"]);
+        assert_eq!(
+            run_git_command_bounded_with_timeout(
+                &mut post_eof_hang,
+                64,
+                64,
+                Duration::from_millis(150),
+            ),
+            Err("git-command-timed-out".to_owned())
+        );
+        assert!(start_post_eof.elapsed() < Duration::from_secs(2));
+    }
 
     // Content-bearing hermetic Git repository (zero `git init`, zero `chmod`).
     let repo = create_private_temp_dir("munio-git-content")?;
@@ -971,4 +1001,26 @@ fn standards_citation_context_requires_numeric_standard_identifiers() {
 
     let non_numeric_fips = [("fips", 0, 4), ("draft", 5, 10), (alg_tok.as_str(), 11, 15)];
     assert!(!is_standards_citation_context(&non_numeric_fips, 2));
+}
+
+#[test]
+#[ignore = "helper subprocess invoked by bounded git command timeout and overflow tests"]
+fn bounded_subprocess_test_helper() {
+    use std::io::Write;
+    match std::env::var("MUNIO_HYGIENE_SUBPROC_MODE").as_deref() {
+        Ok("stdout_overflow") => {
+            let _ = std::io::stdout().write_all(&[b'x'; 1024]);
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        Ok("stderr_overflow") => {
+            let _ = std::io::stderr().write_all(&[b'e'; 1024]);
+            let _ = std::io::stderr().flush();
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        Ok("sleep") => {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        _ => {}
+    }
 }

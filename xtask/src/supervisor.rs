@@ -162,6 +162,28 @@ pub(crate) fn parse_linux_proc_stat_state(stat_contents: &str) -> Result<Process
     Ok(classify_unix_state_char(state_char))
 }
 
+/// Classify a non-empty BSD/Darwin `ps` `state` token.
+///
+/// On Darwin, a process actively tearing down (`P_WEXIT`) after draining its Mach threads emits
+/// `?` as the primary run-state followed by the `E` ("trying to exit") modifier (for example
+/// `?E` or `?E+`). Treat that documented mid-exit state as [`ProcessState::Alive`] until the
+/// process transitions to `Z` or exits completely, while continuing to fail closed on arbitrary
+/// non-alphabetic garbage such as `?`, `?+`, or `9`.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn classify_unix_ps_state_token(state_str: &str) -> Result<ProcessState, String> {
+    if let Some(modifiers) = state_str.strip_prefix('?')
+        && modifiers.contains('E')
+    {
+        return Ok(ProcessState::Alive);
+    }
+    let state_char = state_str
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)
+        .ok_or_else(|| format!("malformed ps state `{state_str}`"))?;
+    Ok(classify_unix_state_char(state_char))
+}
+
 /// Parse the output of `/bin/ps -o state= -p <pid>` on non-Linux Unix hosts.
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
 pub(crate) fn parse_unix_ps_state(
@@ -176,13 +198,10 @@ pub(crate) fn parse_unix_ps_state(
         }
         return Err(format!("ps failed: {}", stderr.trim()));
     }
-    let Some(state_char) = trimmed.chars().next() else {
+    if trimmed.is_empty() {
         return Ok(ProcessState::Terminated);
-    };
-    if !state_char.is_ascii_alphabetic() {
-        return Err(format!("malformed ps state `{trimmed}`"));
     }
-    Ok(classify_unix_state_char(state_char))
+    classify_unix_ps_state_token(trimmed)
 }
 
 /// Inspect `/bin/ps -ax -o pgid=,state=` output on non-Linux Unix hosts to determine whether
@@ -212,12 +231,7 @@ pub(crate) fn parse_unix_ps_pgid_has_live_members(
         let Some(state_str) = parts.next() else {
             return Err(format!("malformed ps row missing state for pgid {pgid}"));
         };
-        let state_char = state_str
-            .chars()
-            .next()
-            .filter(char::is_ascii_alphabetic)
-            .ok_or_else(|| format!("malformed ps state `{state_str}`"))?;
-        if classify_unix_state_char(state_char) == ProcessState::Alive {
+        if classify_unix_ps_state_token(state_str)? == ProcessState::Alive {
             return Ok(true);
         }
     }
@@ -544,6 +558,16 @@ mod tests {
             parse_unix_ps_state(true, "  \n", ""),
             Ok(ProcessState::Terminated)
         );
+        assert_eq!(
+            parse_unix_ps_state(true, "?E\n", ""),
+            Ok(ProcessState::Alive)
+        );
+        assert_eq!(
+            parse_unix_ps_state(true, "?E+\n", ""),
+            Ok(ProcessState::Alive)
+        );
+        assert!(parse_unix_ps_state(true, "?\n", "").is_err());
+        assert!(parse_unix_ps_state(true, "?+\n", "").is_err());
         assert!(parse_unix_ps_state(true, "9\n", "").is_err());
         assert_eq!(
             parse_unix_ps_state(false, "", ""),
@@ -569,6 +593,11 @@ mod tests {
             parse_unix_ps_pgid_has_live_members(4242, true, "  4242 Z\n  4242 S+\n", ""),
             Ok(true)
         );
+        assert_eq!(
+            parse_unix_ps_pgid_has_live_members(4242, true, "  4242 Z\n  4242 ?E\n", ""),
+            Ok(true)
+        );
+        assert!(parse_unix_ps_pgid_has_live_members(4242, true, "  4242 ?+\n", "").is_err());
         let missing_state = parse_unix_ps_pgid_has_live_members(4242, true, "  4242\n", "");
         assert!(
             matches!(missing_state, Err(ref msg) if msg.contains("missing state") && msg.contains("4242"))
