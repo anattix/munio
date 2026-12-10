@@ -183,7 +183,7 @@ fn run_step_capture_stdout(
 }
 
 #[cfg(target_os = "linux")]
-fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
+pub(crate) fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
     let path = format!("/proc/{pid}/stat");
     match fs::read_to_string(&path) {
         Ok(contents) => parse_linux_proc_stat_state(&contents),
@@ -193,7 +193,7 @@ fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
+pub(crate) fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
     let pid_str = pid.to_string();
     let output = Command::new("/bin/ps")
         .env("LC_ALL", "C")
@@ -241,7 +241,7 @@ fn is_benign_pgid_kill_error(pgid: u32, stderr: &str) -> Result<bool, String> {
 }
 
 #[cfg(unix)]
-fn terminate_process_group(pgid: u32) -> Result<(), String> {
+pub(crate) fn terminate_process_group(pgid: u32) -> Result<(), String> {
     let target = format!("-{pgid}");
     let term_out = Command::new("/bin/kill")
         .env("LC_ALL", "C")

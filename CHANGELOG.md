@@ -5,6 +5,17 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ## [Unreleased]
 
+### Fixed
+- Contained `xtask/src/hygiene/git.rs` Git subprocess trees in dedicated Unix process groups with
+  detached bounded pipe readers so descendant-held stdout/stderr pipes, direct-child exit before
+  descendant exit, byte overflows, and timeouts always tear down process-group descendants and
+  return within a finite deadline without `unsafe` code; explicitly disabled lazy object fetching
+  and remote transports (`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=""`), bound repository
+  discovery with `GIT_CEILING_DIRECTORIES`, surfaced explicit `missing-git-object` and
+  `git-repository-not-found` errors on missing history, and documented the quality-gate runner's
+  per-process address-space (`ulimit -v`) and `setsid()`/`setpgid()` containment limits in
+  `docs/decisions/0006-quality-proofs.md`.
+
 ### Added
 - Active matcher consumption of the pinned `technical_compound_exemption` rules from
   `ci/hygiene-rules.toml` in `xtask/src/hygiene/` for cross-token single-line code contexts

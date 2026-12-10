@@ -1,17 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::{
     DEFAULT_GIT_COMMAND_TIMEOUT, DEFAULT_RULES_REL_PATH, TempDirGuard, TextHygienePolicy,
-    collect_commit_range_identities, create_private_temp_dir, handle_git_log_output,
-    handle_git_patch_output, handle_git_patch_output_with_limits, has_valid_dco_signoff,
-    load_pinned_text_hygiene_rules, normalize_for_hygiene, parse_commit_identities,
-    parse_git_raw_added_blobs, parse_text_hygiene_rules, pinned_baseline_policy,
-    run_git_command_bounded, run_git_command_bounded_with_timeout, scan_dir_no_symlinks,
-    scan_file_bytes, scan_git_ls_files_output, scan_tree_for_internal_endpoints,
+    classify_git_command_failure, collect_commit_range_identities, create_private_temp_dir,
+    handle_git_log_output, handle_git_name_only_output, handle_git_patch_output,
+    handle_git_patch_output_with_limits, has_valid_dco_signoff, load_pinned_text_hygiene_rules,
+    normalize_for_hygiene, parse_commit_identities, parse_git_raw_added_blobs,
+    parse_text_hygiene_rules, pinned_baseline_policy, run_git_command_bounded,
+    run_git_command_bounded_with_timeout, scan_dir_no_symlinks, scan_file_bytes,
+    scan_git_ls_files_output, scan_tree_for_internal_endpoints,
     scan_tree_for_internal_endpoints_with_git, sha256_hex, split_dco_trailer_lines,
     synthetic_policy, validate_git_commit_range_with_policy, validate_git_log_records,
     validate_git_patch_added_content_with_limit, validate_git_range_syntax,
@@ -179,11 +181,11 @@ fn git_range_syntax_dco_and_identity_records_fail_closed() -> Result<(), String>
     }
 
     assert_eq!(
-        handle_git_log_output(false, b"", &policy, true),
+        handle_git_log_output(false, b"", b"", &policy, true),
         Err("git-log-failed".to_owned())
     );
     assert_eq!(
-        handle_git_log_output(true, good_record.as_bytes(), &policy, true),
+        handle_git_log_output(true, good_record.as_bytes(), b"", &policy, true),
         Ok(())
     );
     Ok(())
@@ -548,18 +550,18 @@ fn git_commit_range_fixture_validates_dco_and_ignores_show_signature() -> Result
     assert_eq!(scan_tree_for_internal_endpoints(&git_tmp, &policy), Ok(()));
 
     assert_eq!(
-        handle_git_log_output(true, b"bad\xffutf8", &policy, false),
+        handle_git_log_output(true, b"bad\xffutf8", b"", &policy, false),
         Err("non-utf8-git-log".to_owned())
     );
 
     // Option injection and nonexistent revisions must fail closed before/during rev-parse.
     assert_eq!(
-        validate_git_commit_range_with_policy(Path::new("."), "--output=/tmp/pwn", &policy, true),
+        validate_git_commit_range_with_policy(&git_tmp, "--output=/tmp/pwn", &policy, true),
         Err("invalid-git-range".to_owned())
     );
     assert_eq!(
         validate_git_commit_range_with_policy(
-            Path::new("."),
+            &git_tmp,
             "nonexistent-rev-abc..nonexistent-rev-def",
             &policy,
             true
@@ -1125,11 +1127,11 @@ fn git_patch_size_limits_and_commit_identity_collection_enforce_boundaries() {
         Err("oversized-hygiene-input".to_owned())
     );
     assert_eq!(
-        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+ab\n", &policy, 18, 8),
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+ab\n", b"", &policy, 18, 8),
         Ok(())
     );
     assert_eq!(
-        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+abc\n", &policy, 18, 8),
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+abc\n", b"", &policy, 18, 8),
         Err("oversized-hygiene-input".to_owned())
     );
 
@@ -1196,7 +1198,7 @@ fn raw_blob_parser_and_strict_patch_utf8_decoding() {
         Err("git-log-failed".to_owned())
     );
     assert_eq!(
-        handle_git_patch_output(true, &[0xFF, 0xFE], &TextHygienePolicy::default()),
+        handle_git_patch_output(true, &[0xFF, 0xFE], b"", &TextHygienePolicy::default()),
         Err("invalid-utf8-repository-file".to_owned())
     );
 }
@@ -1206,8 +1208,8 @@ fn bounded_git_subprocess_enforces_output_limits_and_timeouts() -> Result<(), St
     assert_eq!(DEFAULT_GIT_COMMAND_TIMEOUT, Duration::from_secs(60));
     let mut ok_cmd = Command::new("sh");
     ok_cmd.args(["-c", "printf '12345'"]);
-    let (ok, out) = run_git_command_bounded(&mut ok_cmd, 5, 64)?;
-    assert!(ok && out == b"12345");
+    let out = run_git_command_bounded(&mut ok_cmd, 5, 64)?;
+    assert!(out.success && out.stdout == b"12345" && out.stderr.is_empty());
     let mut over_cmd = Command::new("sh");
     over_cmd.args(["-c", "printf '123456'"]);
     assert_eq!(
@@ -1273,7 +1275,7 @@ fn bounded_git_subprocess_enforces_output_limits_and_timeouts() -> Result<(), St
     {
         let start_post_eof = Instant::now();
         let mut post_eof_hang = Command::new("sh");
-        post_eof_hang.args(["-c", "exec 1>&- 2>&-; exec sleep 30"]);
+        post_eof_hang.args(["-c", "exec 1>&- 2>&-; exec sleep 5"]);
         assert_eq!(
             run_git_command_bounded_with_timeout(
                 &mut post_eof_hang,
@@ -1284,7 +1286,255 @@ fn bounded_git_subprocess_enforces_output_limits_and_timeouts() -> Result<(), St
             Err("git-command-timed-out".to_owned())
         );
         assert!(start_post_eof.elapsed() < Duration::from_secs(2));
+
+        let mut post_eof_ok = Command::new("sh");
+        post_eof_ok.args(["-c", "printf 'ok'; exec 1>&- 2>&-; sleep 0.08; exit 0"]);
+        let post_eof_ok_out =
+            run_git_command_bounded_with_timeout(&mut post_eof_ok, 64, 64, Duration::from_secs(2))?;
+        assert!(post_eof_ok_out.success);
+        assert_eq!(post_eof_ok_out.stdout, b"ok");
+        assert!(post_eof_ok_out.stderr.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> Result<(), String> {
+    // Exhaustive classification matrix for Git failure stderr payloads.
+    assert_eq!(
+        classify_git_command_failure(
+            b"fatal: not a git repository (or any of the parent directories): .git\n",
+            "invalid-git-range",
+        ),
+        "git-repository-not-found"
+    );
+    for missing_stderr in [
+        b"fatal: unable to read deadbeef\n".as_slice(),
+        b"error: Could not read deadbeef\n".as_slice(),
+        b"fatal: git cat-file deadbeef: bad file\n".as_slice(),
+        b"fatal: bad object deadbeef\n".as_slice(),
+        b"fatal: missing blob object 'deadbeef'\n".as_slice(),
+        b"fatal: lazy fetching disabled\n".as_slice(),
+    ] {
+        assert_eq!(
+            classify_git_command_failure(missing_stderr, "git-log-failed"),
+            "missing-git-object"
+        );
+    }
+    assert_eq!(
+        classify_git_command_failure(b"fatal: Needed a single revision\n", "invalid-git-range"),
+        "invalid-git-range"
+    );
+    assert_eq!(
+        handle_git_name_only_output(false, b"", b"", &TextHygienePolicy::default()),
+        Err("git-log-failed".to_owned())
+    );
+    assert_eq!(
+        handle_git_name_only_output(
+            false,
+            b"",
+            b"fatal: unable to read tree (deadbeef)\n",
+            &TextHygienePolicy::default(),
+        ),
+        Err("missing-git-object".to_owned())
+    );
+
+    #[cfg(unix)]
+    {
+        use crate::supervisor::ProcessState;
+
+        let scratch = create_private_temp_dir("munio-git-containment")?;
+        let read_pid = |path: &Path| -> Result<u32, String> {
+            let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            raw.trim()
+                .parse::<u32>()
+                .map_err(|e| format!("invalid descendant pid `{raw}`: {e}"))
+        };
+        let assert_pid_terminated = |pid: u32, label: &str| -> Result<(), String> {
+            let wait_until = Instant::now() + Duration::from_secs(2);
+            loop {
+                if matches!(
+                    crate::quality::probe_process_state(pid),
+                    Ok(ProcessState::Terminated)
+                ) {
+                    return Ok(());
+                }
+                if Instant::now() >= wait_until {
+                    return Err(format!("descendant pid {pid} remained alive for {label}"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // 1. Successful command that runs longer than one poll slice completes cleanly.
+        let slow_start = Instant::now();
+        let mut slow_ok = Command::new("/bin/sh");
+        slow_ok.args(["-c", "sleep 0.08; printf 'slow-ok'; printf 'warn' >&2"]);
+        let slow_out =
+            run_git_command_bounded_with_timeout(&mut slow_ok, 64, 64, Duration::from_secs(3))?;
+        assert!(slow_out.success && slow_out.stdout == b"slow-ok" && slow_out.stderr == b"warn");
+        assert!(slow_start.elapsed() < Duration::from_secs(2));
+
+        // 2. Descendant holding stdout open on timeout is terminated within measured deadline.
+        let pid_stdout_to = scratch.0.join("desc-stdout-timeout.pid");
+        let t0 = Instant::now();
+        let mut desc_stdout_timeout = Command::new("/bin/sh");
+        desc_stdout_timeout
+            .args([
+                "-c",
+                "sleep 5 & pid=$!; printf '%s\\n' \"$pid\" > \"$1\"; exec sleep 5",
+                "_",
+            ])
+            .arg(&pid_stdout_to);
+        assert_eq!(
+            run_git_command_bounded_with_timeout(
+                &mut desc_stdout_timeout,
+                64,
+                64,
+                Duration::from_millis(250),
+            ),
+            Err("git-command-timed-out".to_owned())
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_pid_terminated(read_pid(&pid_stdout_to)?, "descendant-stdout-timeout")?;
+
+        // 3. Descendant holding stderr open (after stdout closed) on timeout is terminated.
+        let pid_stderr_to = scratch.0.join("desc-stderr-timeout.pid");
+        let t1 = Instant::now();
+        let mut desc_stderr_timeout = Command::new("/bin/sh");
+        desc_stderr_timeout
+            .args([
+                "-c",
+                "exec 1>&-; (sleep 5 >&2) & pid=$!; printf '%s\\n' \"$pid\" > \"$1\"; exec sleep 5",
+                "_",
+            ])
+            .arg(&pid_stderr_to);
+        assert_eq!(
+            run_git_command_bounded_with_timeout(
+                &mut desc_stderr_timeout,
+                64,
+                64,
+                Duration::from_millis(250),
+            ),
+            Err("git-command-timed-out".to_owned())
+        );
+        assert!(t1.elapsed() < Duration::from_secs(2));
+        assert_pid_terminated(read_pid(&pid_stderr_to)?, "descendant-stderr-timeout")?;
+
+        // 4. Direct-child exit (0) before descendant exit holding stdout returns promptly
+        //    with authentic output and terminates the descendant.
+        let pid_child_exit_out = scratch.0.join("desc-child-exit-stdout.pid");
+        let t2 = Instant::now();
+        let mut child_exit_stdout = Command::new("/bin/sh");
+        child_exit_stdout
+            .args([
+                "-c",
+                "sleep 5 & pid=$!; printf '%s\\n' \"$pid\" > \"$1\"; printf 'done'; exit 0",
+                "_",
+            ])
+            .arg(&pid_child_exit_out);
+        let out2 = run_git_command_bounded_with_timeout(
+            &mut child_exit_stdout,
+            64,
+            64,
+            Duration::from_secs(4),
+        )?;
+        assert!(out2.success && out2.stdout == b"done");
+        assert!(t2.elapsed() < Duration::from_secs(2));
+        assert_pid_terminated(read_pid(&pid_child_exit_out)?, "direct-child-exit-stdout")?;
+
+        // 5. Direct-child exit (non-zero) before descendant exit holding stderr returns
+        //    promptly with authentic failure status and terminates the descendant.
+        let pid_child_exit_err = scratch.0.join("desc-child-exit-stderr.pid");
+        let t3 = Instant::now();
+        let mut child_exit_stderr = Command::new("/bin/sh");
+        child_exit_stderr
+            .args([
+                "-c",
+                "exec 1>&-; (sleep 5 >&2) & pid=$!; printf '%s\\n' \"$pid\" > \"$1\"; printf 'err' >&2; exit 1",
+                "_",
+            ])
+            .arg(&pid_child_exit_err);
+        let out3 = run_git_command_bounded_with_timeout(
+            &mut child_exit_stderr,
+            64,
+            64,
+            Duration::from_secs(4),
+        )?;
+        assert!(!out3.success && out3.stderr == b"err");
+        assert!(t3.elapsed() < Duration::from_secs(2));
+        assert_pid_terminated(read_pid(&pid_child_exit_err)?, "direct-child-exit-stderr")?;
+
+        // 6. Direct-child exit with a stdio-closed descendant still tears down the descendant.
+        let pid_closed_stdio = scratch.0.join("desc-closed-stdio.pid");
+        let t4 = Instant::now();
+        let mut child_closed_stdio = Command::new("/bin/sh");
+        child_closed_stdio
+            .args([
+                "-c",
+                "(exec 1>&- 2>&-; exec sleep 5) & pid=$!; printf '%s\\n' \"$pid\" > \"$1\"; printf 'eof'; exit 0",
+                "_",
+            ])
+            .arg(&pid_closed_stdio);
+        let out4 = run_git_command_bounded_with_timeout(
+            &mut child_closed_stdio,
+            64,
+            64,
+            Duration::from_secs(4),
+        )?;
+        assert!(out4.success && out4.stdout == b"eof");
+        assert!(t4.elapsed() < Duration::from_secs(2));
+        assert_pid_terminated(read_pid(&pid_closed_stdio)?, "stdio-closed-descendant")?;
+
+        // 7. Stdout byte overflow while a descendant holds stderr open fails closed promptly
+        //    and terminates the descendant.
+        let pid_overflow_out = scratch.0.join("desc-overflow-stdout.pid");
+        let t5 = Instant::now();
+        let mut overflow_stdout = Command::new("/bin/sh");
+        overflow_stdout
+            .args([
+                "-c",
+                "(sleep 5 >&2) & pid=$!; printf '%s\\n' \"$pid\" > \"$1\"; head -c 256 /dev/zero; sleep 5",
+                "_",
+            ])
+            .arg(&pid_overflow_out);
+        assert_eq!(
+            run_git_command_bounded_with_timeout(
+                &mut overflow_stdout,
+                64,
+                64,
+                Duration::from_secs(4),
+            ),
+            Err("oversized-hygiene-input".to_owned())
+        );
+        assert!(t5.elapsed() < Duration::from_secs(2));
+        assert_pid_terminated(read_pid(&pid_overflow_out)?, "overflow-stdout-descendant")?;
+
+        // 8. Stderr byte overflow while a descendant holds stdout open fails closed promptly
+        //    and terminates the descendant.
+        let pid_overflow_err = scratch.0.join("desc-overflow-stderr.pid");
+        let t6 = Instant::now();
+        let mut overflow_stderr = Command::new("/bin/sh");
+        overflow_stderr
+            .args([
+                "-c",
+                "sleep 5 & pid=$!; printf '%s\\n' \"$pid\" > \"$1\"; head -c 256 /dev/zero >&2; sleep 5",
+                "_",
+            ])
+            .arg(&pid_overflow_err);
+        assert_eq!(
+            run_git_command_bounded_with_timeout(
+                &mut overflow_stderr,
+                64,
+                64,
+                Duration::from_secs(4),
+            ),
+            Err("oversized-hygiene-input".to_owned())
+        );
+        assert!(t6.elapsed() < Duration::from_secs(2));
+        assert_pid_terminated(read_pid(&pid_overflow_err)?, "overflow-stderr-descendant")?;
+    }
+
     Ok(())
 }
 

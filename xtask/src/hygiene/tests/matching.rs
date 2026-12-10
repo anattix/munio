@@ -553,6 +553,7 @@ fn git_range_resolution_patch_scanning_and_dco_trailer_splitting() {
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             true,
             b"1111111111111111111111111111111111111111\n",
+            b"",
         ),
         Ok(
             "1111111111111111111111111111111111111111..bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -560,19 +561,34 @@ fn git_range_resolution_patch_scanning_and_dco_trailer_splitting() {
         )
     );
     assert_eq!(
-        select_effective_git_range("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", false, b"",),
+        select_effective_git_range("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", false, b"", b""),
         Err("unrelated-git-commit-range".to_owned())
+    );
+    assert_eq!(
+        select_effective_git_range(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            false,
+            b"",
+            b"error: Could not read 1111111111111111111111111111111111111111\n",
+        ),
+        Err("missing-git-object".to_owned())
     );
     assert_eq!(
         select_effective_git_range(
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             true,
             b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+            b"",
         ),
         Err("empty-git-commit-range".to_owned())
     );
     assert_eq!(
-        select_effective_git_range("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", true, b"   \n",),
+        select_effective_git_range(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            true,
+            b"   \n",
+            b"",
+        ),
         Err("empty-git-commit-range".to_owned())
     );
 
@@ -619,17 +635,27 @@ diff --git a/README.md b/README.md
 -temporary cobalt marker
 ";
     assert_eq!(
-        handle_git_patch_output(true, add_then_remove_patch.as_bytes(), &hashed_policy),
+        handle_git_patch_output(true, add_then_remove_patch.as_bytes(), b"", &hashed_policy),
         Err("forbidden-public-neutrality-marker".to_owned())
     );
     assert_eq!(
-        handle_git_patch_output(false, b"", &hashed_policy),
+        handle_git_patch_output(false, b"", b"", &hashed_policy),
         Err("git-log-failed".to_owned())
+    );
+    assert_eq!(
+        handle_git_patch_output(
+            false,
+            b"",
+            b"fatal: unable to read deadbeef\n",
+            &hashed_policy
+        ),
+        Err("missing-git-object".to_owned())
     );
     assert_eq!(
         handle_git_patch_output(
             true,
             b"diff --git a/a b/a\n+++ b/a\n+clean line\n",
+            b"",
             &hashed_policy
         ),
         Ok(())

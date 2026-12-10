@@ -27,10 +27,14 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
 - **Formal Verification (`gates.kani_proofs`):** Bounded `Kani` harnesses land alongside their
   owning functions in `munio-contracts` and `munio-kernel` and are enumerated explicitly in
   `ci/gates.toml`. `xtask` executes each harness individually with the declared solver (`cadical`)
-  under an enforced per-harness wall-clock timeout, process-group teardown, and Linux address-space
-  memory ceiling (`harness_memory_limit_bytes`), failing closed as `blocked` on timeout or
-  resource exhaustion. Unbounded `Verus` refinement obligations will live in a dedicated proof
-  workspace (`proofs/munio-verus-trust-floor`) when unbounded refinement proofs are introduced.
+  under an enforced per-harness wall-clock timeout, process-group teardown, and Linux per-process
+  address-space memory ceiling (`ulimit -v` / `harness_memory_limit_bytes`), failing closed as
+  `blocked` on timeout or resource exhaustion. Process-group teardown contains descendants that
+  remain in the supervisor's process group; descendants calling `setsid()`/`setpgid()` escape
+  group-directed teardown, and the Linux `ulimit -v` ceiling bounds each individual process's
+  virtual address space rather than aggregate cgroup memory. Unbounded `Verus` refinement
+  obligations will live in a dedicated proof workspace (`proofs/munio-verus-trust-floor`) when
+  unbounded refinement proofs are introduced.
 
 ## Amendments
 
@@ -139,6 +143,18 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   directory-junction rejection tests on native Windows CI; and tracked the pure-std Windows
   file-identity and directory-flush boundary under
   `windows-pure-std-local-store-durability-and-identity` in `governance/exceptions.toml`.
+- **2026-12-10 (Subprocess Containment Scope & Hygiene Git Runner):** Clarified the quality-gate
+  runner's containment boundary in this decision record: on Linux, `harness_memory_limit_bytes`
+  (`ulimit -v`) is a per-process address-space limit rather than a cgroup-wide memory cap, and
+  descendants calling `setsid()`/`setpgid()` escape group-directed teardown (`setpgid(0, 0)` /
+  negative-PGID signaling). Hardened the bounded Git runner in `xtask/src/hygiene/git.rs` without
+  `unsafe` code to isolate Unix Git invocations in dedicated process groups (`CommandExt::process_group(0)`),
+  detach bounded stdout/stderr pipe readers so finite wall-clock deadlines are enforced even when
+  descendants keep pipes open or outlive the direct child, tear down the process group before
+  reaping the direct child, explicitly disable lazy object fetching and remote transports
+  (`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=""`), bind repository discovery with
+  `GIT_CEILING_DIRECTORIES`, and fail closed with explicit `missing-git-object` and
+  `git-repository-not-found` errors on missing history or unbound paths.
 
 ## Alternatives Considered
 
