@@ -9,7 +9,7 @@
 Quality assurance is enforced through executable Rust gates in `xtask` and `ci/gates.toml`:
 
 - **Task Decision Scope (`coverage.xtask_decisions`):** `xtask/src/cli.rs`,
-  `xtask/src/policy/` (`mod.rs`, `workflow.rs`, `rust_lexer.rs`, `custody_seal.rs`,
+  `xtask/src/policy/` (`mod.rs`, `workflow.rs`, `matrix.rs`, `rust_lexer.rs`, `custody_seal.rs`,
   `cargo_config.rs`, `unsafe_boundary.rs`), `xtask/src/hygiene/` (`mod.rs`, `budget.rs`,
   `policy.rs`, `markup.rs`, `normalize.rs`, `ratios.rs`, `matching.rs`, `git.rs`),
   `xtask/src/evidence.rs`,
@@ -127,6 +127,18 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   checks are admitted when `UNREACHABLE` alongside satisfied `kani::cover!` properties;
   user-callable `safety_check` and all unclassified harness check classes fail closed on
   `UNREACHABLE`.
+- **2026-12-10 (Native Multi-Platform CI Runtime Matrix):** Activated native CI test and doctest
+  execution in `ci/matrix.toml` and `.github/workflows/ci.yml` for `aarch64-unknown-linux-gnu`
+  (`ubuntu-24.04-arm`), `x86_64-pc-windows-msvc` (`windows-2022`), and `aarch64-apple-darwin`
+  (`macos-15`) alongside the primary `x86_64-unknown-linux-gnu` (`ubuntu-24.04`) governance job,
+  aggregated under the required `Governance & Rust Checks` check (`rust-governance` with
+  `if: always()`). Added `xtask/src/policy/matrix.rs` to cross-bind `ci/matrix.toml`,
+  `ci/tools.lock.toml`, `rust-toolchain.toml`, `ci/gates.toml`, and `.github/workflows/ci.yml`
+  fail-closed against runner, target, compiler-release, tool-pin, matrix metadata, or
+  aggregate-dependency drift; enforced `MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE=1` plus NTFS
+  directory-junction rejection tests on native Windows CI; and tracked the pure-std Windows
+  file-identity and directory-flush boundary under
+  `windows-pure-std-local-store-durability-and-identity` in `governance/exceptions.toml`.
 
 ## Alternatives Considered
 

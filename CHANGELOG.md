@@ -6,6 +6,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ## [Unreleased]
 
 ### Added
+- Native multi-platform CI runtime verification matrix (`ci/matrix.toml`,
+  `.github/workflows/ci.yml`, `xtask/src/policy/matrix.rs`) executing workspace `cargo nextest`
+  and doctests (default and `--all-features`) on `aarch64-unknown-linux-gnu` (`ubuntu-24.04-arm`),
+  `x86_64-pc-windows-msvc` (`windows-2022`, with `MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE=1` live
+  file-symlink and NTFS directory-junction rejection tests in `munio-store-local`), and
+  `aarch64-apple-darwin` (`macos-15`), gated under the required `Governance & Rust Checks`
+  aggregate check with fail-closed `cargo xtask policy-check` matrix and `ci/tools.lock.toml`
+  binding verification and cross-platform Python >= 3.11 discovery in
+  `.github/actions/verify-cargo-config/action.yml`.
 - Executable governance baseline (`xtask` workspace member, Rust `1.100.1` Edition `2024`
   toolchain pin, workspace lints with `unsafe_code = "forbid"`, `deny.toml`, `supply-chain/`
   cargo-vet configuration, `ci/` and `governance/` registries, `docs/governance-charter.md`,

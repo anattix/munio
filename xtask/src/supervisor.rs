@@ -162,6 +162,38 @@ pub(crate) fn parse_linux_proc_stat_state(stat_contents: &str) -> Result<Process
     Ok(classify_unix_state_char(state_char))
 }
 
+/// Return whether `ch` is a documented Darwin/BSD `ps(1)` secondary state modifier.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn is_darwin_ps_state_modifier(ch: char) -> bool {
+    matches!(
+        ch,
+        '+' | '<' | '>' | 'A' | 'E' | 'L' | 'N' | 'S' | 's' | 'V' | 'W' | 'X'
+    )
+}
+
+/// Classify a non-empty BSD/Darwin `ps` `state` token.
+///
+/// On Darwin, a process actively tearing down (`P_WEXIT`) after draining its Mach threads emits
+/// `?` as the primary run-state followed by documented `ps(1)` state modifiers including `E`
+/// ("trying to exit", for example `?E` or `?E+`). Treat that documented mid-exit state as
+/// [`ProcessState::Alive`] until the process transitions to `Z` or exits completely, while
+/// continuing to fail closed on malformed tokens such as `?`, `?+`, `?9E`, `?xE`, or `9`.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn classify_unix_ps_state_token(state_str: &str) -> Result<ProcessState, String> {
+    if let Some(modifiers) = state_str.strip_prefix('?') {
+        if modifiers.contains('E') && modifiers.chars().all(is_darwin_ps_state_modifier) {
+            return Ok(ProcessState::Alive);
+        }
+        return Err(format!("malformed ps state `{state_str}`"));
+    }
+    let state_char = state_str
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)
+        .ok_or_else(|| format!("malformed ps state `{state_str}`"))?;
+    Ok(classify_unix_state_char(state_char))
+}
+
 /// Parse the output of `/bin/ps -o state= -p <pid>` on non-Linux Unix hosts.
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
 pub(crate) fn parse_unix_ps_state(
@@ -176,13 +208,10 @@ pub(crate) fn parse_unix_ps_state(
         }
         return Err(format!("ps failed: {}", stderr.trim()));
     }
-    let Some(state_char) = trimmed.chars().next() else {
+    if trimmed.is_empty() {
         return Ok(ProcessState::Terminated);
-    };
-    if !state_char.is_ascii_alphabetic() {
-        return Err(format!("malformed ps state `{trimmed}`"));
     }
-    Ok(classify_unix_state_char(state_char))
+    classify_unix_ps_state_token(trimmed)
 }
 
 /// Inspect `/bin/ps -ax -o pgid=,state=` output on non-Linux Unix hosts to determine whether
@@ -212,12 +241,7 @@ pub(crate) fn parse_unix_ps_pgid_has_live_members(
         let Some(state_str) = parts.next() else {
             return Err(format!("malformed ps row missing state for pgid {pgid}"));
         };
-        let state_char = state_str
-            .chars()
-            .next()
-            .filter(char::is_ascii_alphabetic)
-            .ok_or_else(|| format!("malformed ps state `{state_str}`"))?;
-        if classify_unix_state_char(state_char) == ProcessState::Alive {
+        if classify_unix_ps_state_token(state_str)? == ProcessState::Alive {
             return Ok(true);
         }
     }
@@ -544,7 +568,22 @@ mod tests {
             parse_unix_ps_state(true, "  \n", ""),
             Ok(ProcessState::Terminated)
         );
-        assert!(parse_unix_ps_state(true, "9\n", "").is_err());
+        for valid_exiting in [
+            "?E\n", "?E+\n", "?Es\n", "?E<\n", "?E>\n", "?EA\n", "?EL\n", "?EN\n", "?ES\n",
+            "?EV\n", "?EW\n", "?EX\n",
+        ] {
+            assert_eq!(
+                parse_unix_ps_state(true, valid_exiting, ""),
+                Ok(ProcessState::Alive),
+                "expected Alive for documented Darwin exiting state `{valid_exiting}`"
+            );
+        }
+        for malformed_state in ["?\n", "?+\n", "?9E\n", "?xE\n", "?E9\n", "?Ex\n", "9\n"] {
+            assert!(
+                parse_unix_ps_state(true, malformed_state, "").is_err(),
+                "expected malformed error for `{malformed_state}`"
+            );
+        }
         assert_eq!(
             parse_unix_ps_state(false, "", ""),
             Ok(ProcessState::Terminated)
@@ -569,6 +608,11 @@ mod tests {
             parse_unix_ps_pgid_has_live_members(4242, true, "  4242 Z\n  4242 S+\n", ""),
             Ok(true)
         );
+        assert_eq!(
+            parse_unix_ps_pgid_has_live_members(4242, true, "  4242 Z\n  4242 ?E\n", ""),
+            Ok(true)
+        );
+        assert!(parse_unix_ps_pgid_has_live_members(4242, true, "  4242 ?+\n", "").is_err());
         let missing_state = parse_unix_ps_pgid_has_live_members(4242, true, "  4242\n", "");
         assert!(
             matches!(missing_state, Err(ref msg) if msg.contains("missing state") && msg.contains("4242"))

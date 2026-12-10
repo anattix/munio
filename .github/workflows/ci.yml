@@ -17,8 +17,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rust-governance:
-    name: Governance & Rust Checks
+  # Internal fan-out jobs aggregated by the required `Governance & Rust Checks` check below.
+  rust-governance-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -70,6 +70,80 @@ jobs:
           xtask_bin="$(realpath "${xtask_target_dir}/debug/xtask")"
           (cd /tmp && "${xtask_bin}" policy-check --root "${GITHUB_WORKSPACE}")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
+
+  native-platform-tests:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Verify pinned toolchain and native host target
+        shell: bash
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustc --version && cargo --version
+          actual_release="$(rustc -vV | tr -d '\r' | awk '/^release: / { print $2 }')"
+          if [ "${actual_release}" != "1.100.1" ]; then
+            echo "native-platform-tests: expected rustc release 1.100.1, got ${actual_release}" >&2
+            exit 1
+          fi
+          actual_host="$(rustc -vV | tr -d '\r' | awk '/^host: / { print $2 }')"
+          if [ "${actual_host}" != "${EXPECTED_TARGET}" ]; then
+            echo "native-platform-tests: expected host ${EXPECTED_TARGET}, got ${actual_host}" >&2
+            exit 1
+          fi
+      - name: Install pinned cargo-nextest
+        shell: bash
+        run: cargo install --locked cargo-nextest@0.9.152
+      - name: Nextest suite (CI profile)
+        shell: bash
+        env:
+          MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: "1"
+        run: |
+          set -euo pipefail
+          cargo nextest run --workspace --locked --profile ci
+          cargo nextest run --workspace --all-features --locked --profile ci
+      - name: Doc tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --doc --locked
+          cargo test --workspace --doc --locked --all-features
+
+  rust-governance:
+    name: Governance & Rust Checks
+    if: always()
+    needs: [rust-governance-linux, native-platform-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify governance and native platform matrix results
+        env:
+          LINUX_RESULT: ${{ needs.rust-governance-linux.result }}
+          NATIVE_MATRIX_RESULT: ${{ needs.native-platform-tests.result }}
+        run: |
+          set -euo pipefail
+          if [ "${LINUX_RESULT}" != "success" ] || [ "${NATIVE_MATRIX_RESULT}" != "success" ]; then
+            echo "Governance (${LINUX_RESULT}) or native platform tests (${NATIVE_MATRIX_RESULT}) failed" >&2
+            exit 1
+          fi
 
   pr-neutrality:
     name: Pull Request Neutrality

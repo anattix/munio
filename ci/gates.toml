@@ -6,6 +6,7 @@ decision = "ADR-0006"
 paths = [
     "xtask/src/cli.rs",
     "xtask/src/policy/mod.rs",
+    "xtask/src/policy/matrix.rs",
     "xtask/src/policy/workflow.rs",
     "xtask/src/policy/rust_lexer.rs",
     "xtask/src/policy/custody_seal.rs",
@@ -185,6 +186,8 @@ missing_input_result = "blocked"
 # currently declared `activation_enabled = false` in `governance/gatekeeper.toml`).
 [gates.custody_seal_gate]
 status_context = "Governance & Rust Checks"
+executor_job = "rust-governance-linux"
+native_matrix_job = "native-platform-tests"
 pre_cargo_action = "./.github/actions/verify-cargo-config"
 target_dir_placeholder = "${xtask_target_dir}"
 build_command = ["cargo", "build", "--locked", "--profile", "dev", "--target-dir", "${xtask_target_dir}", "--package", "xtask", "--bin", "xtask"]

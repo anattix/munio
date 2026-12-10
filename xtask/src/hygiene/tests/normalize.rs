@@ -931,9 +931,9 @@ fn fold_confusable_latin_covers_all_homoglyph_tables_and_slashes() {
     assert!(ctrl_dir.is_ok());
     if let Ok(guard) = ctrl_dir {
         let control_root = &guard.0;
-        assert!(fs::write(control_root.join("nul.txt"), b"clean\0payload").is_ok());
+        assert!(fs::write(control_root.join("zero-byte.txt"), b"clean\0payload").is_ok());
         assert_eq!(
-            scan_file_bytes(&control_root.join("nul.txt"), &lb_policy),
+            scan_file_bytes(&control_root.join("zero-byte.txt"), &lb_policy),
             Err("control-char-repository-file".to_owned())
         );
         assert!(fs::write(control_root.join("nel.dat"), "clean\u{0085}text".as_bytes()).is_ok());

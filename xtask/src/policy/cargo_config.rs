@@ -1679,7 +1679,7 @@ pub(crate) const PINNED_VERIFY_CARGO_CONFIG_SCRIPT_SHA256: &str =
 
 /// Pinned LF-normalized SHA-256 digest of `.github/actions/verify-cargo-config/action.yml`.
 pub(crate) const PINNED_VERIFY_CARGO_CONFIG_ACTION_SHA256: &str =
-    "4fe4f08a415775b61b041276e491b7b5e847bb1fe6c2c2c9de9d341133469405";
+    "7664006ad763b091b1b648e5726ee5bb901bf8a22e14cd2130c9a3440dd45513";
 
 fn normalized_text_sha256_hex(raw: &str) -> String {
     let lf = raw.replace("\r\n", "\n");

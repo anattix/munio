@@ -1023,15 +1023,21 @@ fn fault_injection_durability_barriers_for_pending_intents_and_wal_recovery()
     reopened.record_pending_intent(&p2)?;
     assert_eq!(fault_injection::file_sync_successes(), 0);
 
-    // External atomic replacement of `pending.journal` (same length, new inode) invalidates
-    // handle durability and forces a durable rewrite on duplicate hit.
+    // External atomic replacement of `pending.journal` (same length, new inode) preserves
+    // idempotent duplicate handling on all platforms: on Unix `(dev, ino)` handle durability is
+    // invalidated (forcing a durable rewrite on duplicate hit), whereas on non-Unix targets
+    // without pure-std inode identity, identical bytes retain the verified content fingerprint
+    // without rewriting or syncing.
     let pending_bytes = fs::read(dir.join(PENDING_JOURNAL_FILE))?;
     let swap_path = dir.join(".swap-pending");
     fs::write(&swap_path, &pending_bytes)?;
     fs::rename(&swap_path, dir.join(PENDING_JOURNAL_FILE))?;
     fault_injection::reset_counts();
     reopened.record_pending_intent(&p2)?;
+    #[cfg(unix)]
     assert!(fault_injection::file_sync_successes() >= 1);
+    #[cfg(not(unix))]
+    assert_eq!(fault_injection::file_sync_successes(), 0);
 
     // External append to `pending.journal` (same inode, larger length) invalidates handle
     // durability and forces a durable rewrite on duplicate hit for `p2`.

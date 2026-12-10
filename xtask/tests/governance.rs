@@ -128,6 +128,8 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "rust-toolchain.toml",
         "ci/cargo-baseline.toml",
         "ci/gates.toml",
+        "ci/matrix.toml",
+        "ci/tools.lock.toml",
         "ci/scripts/verify-cargo-config.py",
         "governance/identities.toml",
         "governance/exceptions.toml",
@@ -144,6 +146,10 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "xtask/src/main.rs",
         "xtask/src/lib.rs",
         "crates/munio-contracts/src/protection.rs",
+        "crates/munio-store-local/src/lib.rs",
+        "crates/munio-store-local/src/staging.rs",
+        "crates/munio-store-local/src/receipt_journal/state.rs",
+        "crates/munio-store-local/src/floor_store/mod.rs",
         "docs/decisions/0001-topology.md",
         "docs/decisions/0002-gatekeeper.md",
         "docs/decisions/0003-compatibility.md",
@@ -700,6 +706,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/cli.rs",
         "xtask/src/policy/mod.rs",
         "xtask/src/policy/workflow.rs",
+        "xtask/src/policy/matrix.rs",
         "xtask/src/policy/rust_lexer.rs",
         "xtask/src/policy/custody_seal.rs",
         "xtask/src/policy/cargo_config.rs",
@@ -800,6 +807,8 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         ".cargo/config.toml",
         "ci/cargo-baseline.toml",
         "ci/gates.toml",
+        "ci/matrix.toml",
+        "ci/tools.lock.toml",
         "ci/scripts/verify-cargo-config.py",
         "ci/hygiene-rules.toml",
         "governance/identities.toml",
@@ -817,6 +826,10 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/main.rs",
         "xtask/src/lib.rs",
         "crates/munio-contracts/src/protection.rs",
+        "crates/munio-store-local/src/lib.rs",
+        "crates/munio-store-local/src/staging.rs",
+        "crates/munio-store-local/src/receipt_journal/state.rs",
+        "crates/munio-store-local/src/floor_store/mod.rs",
     ] {
         let dst = fixture_root.join(rel);
         if let Some(parent) = dst.parent() {
@@ -2143,6 +2156,10 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         "xtask/src/main.rs",
         "xtask/src/lib.rs",
         "crates/munio-contracts/src/protection.rs",
+        "crates/munio-store-local/src/lib.rs",
+        "crates/munio-store-local/src/staging.rs",
+        "crates/munio-store-local/src/receipt_journal/state.rs",
+        "crates/munio-store-local/src/floor_store/mod.rs",
     ] {
         let dst = walker_root.join(rel);
         if let Some(parent) = dst.parent() {
@@ -6050,14 +6067,18 @@ fn base_revision_neutrality_rejects_coordinated_candidate_tamper_across_tree_com
     fs::write(git_dir.join("index"), &git_index).map_err(|e| format!("write git index: {e}"))?;
 
     // Extract the base revision's `ci/hygiene-rules.toml` from the synthetic repo into an
-    // isolated temp directory to simulate the trusted base-revision ruleset.
-    let archive = Command::new("git")
+    // isolated temp directory to simulate the trusted base-revision ruleset (portable across
+    // Unix and Windows without invoking platform-specific `tar`).
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let hooks_cfg = format!("core.hooksPath={null_dev}");
+    let show_spec = format!("{base_sha}:ci/hygiene-rules.toml");
+    let show_rules = Command::new("git")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
         .env("GIT_NO_LAZY_FETCH", "1")
         .args([
             "-c",
-            "core.hooksPath=/dev/null",
+            &hooks_cfg,
             "-c",
             "core.fsmonitor=false",
             "-c",
@@ -6068,39 +6089,21 @@ fn base_revision_neutrality_rejects_coordinated_candidate_tamper_across_tree_com
             "-C",
         ])
         .arg(&candidate_dir)
-        .args(["archive", "--format=tar", &base_sha])
+        .args(["show", &show_spec])
         .output()
-        .map_err(|e| format!("spawn git archive: {e}"))?;
-    if !archive.status.success() {
+        .map_err(|e| format!("spawn git show base rules: {e}"))?;
+    if !show_rules.status.success() {
         return Err(format!(
-            "git archive failed: {}",
-            String::from_utf8_lossy(&archive.stderr)
+            "git show base rules failed: {}",
+            String::from_utf8_lossy(&show_rules.stderr)
         ));
     }
-    let mut tar_child = Command::new("tar")
-        .args(["-xf", "-", "-C"])
-        .arg(&base_src_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn tar: {e}"))?;
-    if let Some(mut stdin) = tar_child.stdin.take() {
-        stdin
-            .write_all(&archive.stdout)
-            .map_err(|e| format!("write tar stdin: {e}"))?;
-    }
-    let tar_out = tar_child
-        .wait_with_output()
-        .map_err(|e| format!("wait tar: {e}"))?;
-    if !tar_out.status.success() {
-        return Err(format!(
-            "tar extract failed: {}",
-            String::from_utf8_lossy(&tar_out.stderr)
-        ));
-    }
-
     let extracted_rules = base_src_dir.join("ci/hygiene-rules.toml");
+    if let Some(parent) = extracted_rules.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create base rules dir: {e}"))?;
+    }
+    fs::write(&extracted_rules, &show_rules.stdout)
+        .map_err(|e| format!("write extracted base rules: {e}"))?;
     let rules_meta =
         fs::symlink_metadata(&extracted_rules).map_err(|e| format!("stat extracted rules: {e}"))?;
     assert!(!rules_meta.file_type().is_symlink() && rules_meta.is_file());
@@ -6361,6 +6364,141 @@ fn candidate_workflow_weakening_fails_closed_under_base_policy_check() -> Result
         Err("invalid-pr-hygiene-base-contract".to_owned())
     );
     fs::write(&gates_path, &orig_gates).map_err(|e| format!("restore gates.toml: {e}"))?;
+
+    run_policy_check_clean_env(seed_str)?;
+    Ok(())
+}
+
+#[test]
+fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), String> {
+    let seed = make_temp_seed("native-ci-matrix-drift")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // 1. Deactivating a required native target in `ci/matrix.toml` fails closed.
+    let matrix_path = seed.join("ci/matrix.toml");
+    let orig_matrix =
+        fs::read_to_string(&matrix_path).map_err(|e| format!("read matrix.toml: {e}"))?;
+    let deactivated_windows = orig_matrix.replacen(
+        "target = \"x86_64-pc-windows-msvc\"\nrust_tier = \"tier-1-host\"\nhost_runner = \"windows-2022\"\nexecution_mode = \"native\"\ntools = [\"nextest\", \"doctest\"]\nfeature_profile = \"default\"\nactivation_consumer = \"munio-contracts\"\nactive = true",
+        "target = \"x86_64-pc-windows-msvc\"\nrust_tier = \"tier-1-host\"\nhost_runner = \"windows-2022\"\nexecution_mode = \"native\"\ntools = [\"nextest\", \"doctest\"]\nfeature_profile = \"default\"\nactivation_consumer = \"munio-contracts\"\nactive = false",
+        1,
+    );
+    assert_ne!(deactivated_windows, orig_matrix);
+    fs::write(&matrix_path, &deactivated_windows)
+        .map_err(|e| format!("write mutated matrix.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("missing-required-native-ci-target".to_owned())
+    );
+    fs::write(&matrix_path, &orig_matrix).map_err(|e| format!("restore matrix.toml: {e}"))?;
+
+    // 2. Drifting `cargo-nextest` pin in `ci/tools.lock.toml` fails closed against `ci.yml`.
+    let tools_path = seed.join("ci/tools.lock.toml");
+    let orig_tools =
+        fs::read_to_string(&tools_path).map_err(|e| format!("read tools.lock.toml: {e}"))?;
+    let drifted_tools = orig_tools.replace("0.9.152", "0.9.999");
+    assert_ne!(drifted_tools, orig_tools);
+    fs::write(&tools_path, &drifted_tools)
+        .map_err(|e| format!("write mutated tools.lock.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("ci-matrix-job-drift".to_owned())
+    );
+    fs::write(&tools_path, &orig_tools).map_err(|e| format!("restore tools.lock.toml: {e}"))?;
+
+    // 3. Drifting the native matrix runner in `.github/workflows/ci.yml` fails closed.
+    let ci_path = seed.join(".github/workflows/ci.yml");
+    let orig_ci = fs::read_to_string(&ci_path).map_err(|e| format!("read ci.yml: {e}"))?;
+    let drifted_runner_ci = orig_ci.replace("runner: macos-15", "runner: macos-14");
+    assert_ne!(drifted_runner_ci, orig_ci);
+    fs::write(&ci_path, &drifted_runner_ci).map_err(|e| format!("write drifted ci.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("ci-matrix-job-drift".to_owned())
+    );
+
+    // 4. Dropping `native-platform-tests` from the required `rust-governance` aggregate `needs`
+    //    fails closed.
+    let dropped_need_ci = orig_ci.replace(
+        "needs: [rust-governance-linux, native-platform-tests]",
+        "needs: [rust-governance-linux]",
+    );
+    assert_ne!(dropped_need_ci, orig_ci);
+    fs::write(&ci_path, &dropped_need_ci).map_err(|e| format!("write dropped-need ci.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("ci-custody-seal-job-drift".to_owned())
+    );
+
+    // 5. Drifting the pinned compiler release check in `native-platform-tests` fails closed.
+    let drifted_release_ci = orig_ci.replace(
+        "if [ \"${actual_release}\" != \"1.100.1\" ]; then",
+        "if [ \"${actual_release}\" != \"1.99.0\" ]; then",
+    );
+    assert_ne!(drifted_release_ci, orig_ci);
+    fs::write(&ci_path, &drifted_release_ci)
+        .map_err(|e| format!("write drifted-release ci.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("ci-matrix-job-drift".to_owned())
+    );
+
+    // 6. Drifting only the `rust-governance` aggregate job runner fails closed.
+    let drifted_agg_runner_ci = orig_ci.replace(
+        "    needs: [rust-governance-linux, native-platform-tests]\n    runs-on: ubuntu-24.04\n",
+        "    needs: [rust-governance-linux, native-platform-tests]\n    runs-on: ubuntu-22.04\n",
+    );
+    assert_ne!(drifted_agg_runner_ci, orig_ci);
+    fs::write(&ci_path, &drifted_agg_runner_ci)
+        .map_err(|e| format!("write drifted-agg-runner ci.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("ci-custody-seal-job-drift".to_owned())
+    );
+    fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
+
+    // 7. Drifting `[toolchain].channel` in `ci/tools.lock.toml` away from `rust-toolchain.toml`
+    //    fails closed.
+    let drifted_toolchain_lock =
+        orig_tools.replace("channel = \"1.100.1\"", "channel = \"1.99.0\"");
+    assert_ne!(drifted_toolchain_lock, orig_tools);
+    fs::write(&tools_path, &drifted_toolchain_lock)
+        .map_err(|e| format!("write drifted toolchain lock: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("ci-matrix-toolchain-drift".to_owned())
+    );
+    fs::write(&tools_path, &orig_tools).map_err(|e| format!("restore tools.lock.toml: {e}"))?;
+
+    // 8. Unknown `feature_profile` or non-governed active `activation_consumer` in
+    //    `ci/matrix.toml` fails closed.
+    let bad_feature_profile = orig_matrix.replacen(
+        "feature_profile = \"default\"",
+        "feature_profile = \"custom-unverified\"",
+        1,
+    );
+    assert_ne!(bad_feature_profile, orig_matrix);
+    fs::write(&matrix_path, &bad_feature_profile)
+        .map_err(|e| format!("write bad feature_profile matrix.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("invalid-ci-matrix-target".to_owned())
+    );
+    let bad_active_consumer = orig_matrix.replacen(
+        "activation_consumer = \"munio-store-local\"",
+        "activation_consumer = \"munio-agent\"",
+        1,
+    );
+    assert_ne!(bad_active_consumer, orig_matrix);
+    fs::write(&matrix_path, &bad_active_consumer)
+        .map_err(|e| format!("write bad consumer matrix.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("unknown-ci-matrix-activation-consumer".to_owned())
+    );
+    fs::write(&matrix_path, &orig_matrix).map_err(|e| format!("restore matrix.toml: {e}"))?;
 
     run_policy_check_clean_env(seed_str)?;
     Ok(())

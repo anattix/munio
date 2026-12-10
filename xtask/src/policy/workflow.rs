@@ -325,24 +325,45 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct WorkflowStep {
-    id: Option<String>,
-    if_expr: Option<String>,
-    continue_on_error: Option<String>,
-    uses: Option<String>,
-    has_with: bool,
-    with: BTreeMap<String, String>,
-    env: BTreeMap<String, String>,
-    run: Option<String>,
+pub(super) struct WorkflowStep {
+    pub(super) id: Option<String>,
+    pub(super) if_expr: Option<String>,
+    pub(super) continue_on_error: Option<String>,
+    pub(super) shell: Option<String>,
+    pub(super) uses: Option<String>,
+    pub(super) has_with: bool,
+    pub(super) with: BTreeMap<String, String>,
+    pub(super) env: BTreeMap<String, String>,
+    pub(super) run: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct WorkflowJob {
-    name: Option<String>,
-    if_expr: Option<String>,
-    continue_on_error: Option<String>,
-    env: BTreeMap<String, String>,
-    steps: Vec<WorkflowStep>,
+pub(super) struct WorkflowJob {
+    pub(super) name: Option<String>,
+    pub(super) runs_on: Option<String>,
+    pub(super) timeout_minutes: Option<u32>,
+    pub(super) permissions_scalar: Option<String>,
+    pub(super) permissions: BTreeMap<String, String>,
+    pub(super) if_expr: Option<String>,
+    pub(super) continue_on_error: Option<String>,
+    pub(super) needs: Vec<String>,
+    pub(super) strategy_fail_fast: Option<String>,
+    pub(super) has_matrix_include: bool,
+    pub(super) matrix_include: Vec<BTreeMap<String, String>>,
+    pub(super) matrix_axes: BTreeMap<String, String>,
+    pub(super) env: BTreeMap<String, String>,
+    pub(super) steps: Vec<WorkflowStep>,
+}
+
+pub(super) fn job_has_read_only_permissions(job: &WorkflowJob) -> bool {
+    if let Some(scalar) = job.permissions_scalar.as_deref()
+        && !matches!(scalar, "read-all" | "{}")
+    {
+        return false;
+    }
+    job.permissions
+        .values()
+        .all(|level| matches!(level.as_str(), "read" | "none"))
 }
 
 pub(super) fn strip_comment_outside_quotes(line: &str) -> &str {
@@ -377,7 +398,20 @@ enum StepNestedSection {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum JobParseMode {
+enum JobNestedSection {
+    None,
+    Permissions,
+    Env,
+    Needs,
+    Outputs,
+    Strategy,
+    StrategyMatrix,
+    StrategyMatrixInclude,
+    Steps,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum JobParseMode {
     HygieneStrict,
     ScheduledStrict,
     AllJobsEnvAudit,
@@ -400,7 +434,20 @@ fn parse_workflow_job(yaml: &str, expected_name: &str) -> Result<Option<Workflow
     Ok(matched_job)
 }
 
-fn parse_workflow_jobs_raw(
+fn parse_workflow_job_by_id(yaml: &str, expected_id: &str) -> Result<Option<WorkflowJob>, String> {
+    for (job_id, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::HygieneStrict)? {
+        if job_id != expected_id {
+            continue;
+        }
+        if let Some(err) = job_err {
+            return Err(err);
+        }
+        return Ok(Some(job));
+    }
+    Ok(None)
+}
+
+pub(super) fn parse_workflow_jobs_raw(
     yaml: &str,
     mode: JobParseMode,
 ) -> Result<Vec<(String, WorkflowJob, Option<String>)>, String> {
@@ -408,11 +455,10 @@ fn parse_workflow_jobs_raw(
     let mut in_jobs = false;
     let mut seen_job_ids = BTreeSet::new();
     let mut seen_job_keys = BTreeSet::new();
+    let mut seen_matrix_keys = BTreeSet::new();
     let mut seen_step_keys = BTreeSet::new();
     let mut in_job = false;
-    let mut in_steps = false;
-    let mut in_job_permissions = false;
-    let mut in_job_env = false;
+    let mut job_section = JobNestedSection::None;
     let mut step_section = StepNestedSection::None;
     let mut in_step_run_block = false;
     let mut run_block_base_indent: Option<usize> = None;
@@ -496,11 +542,10 @@ fn parse_workflow_jobs_raw(
                 current_job_err.take(),
                 &mut jobs_out,
             );
-            in_steps = false;
-            in_job_permissions = false;
-            in_job_env = false;
+            job_section = JobNestedSection::None;
             step_section = StepNestedSection::None;
             seen_job_keys.clear();
+            seen_matrix_keys.clear();
             seen_step_keys.clear();
             let Some((job_id, job_val)) = parse_yaml_kv_strict(trimmed)? else {
                 return Err("malformed-workflow-yaml".to_owned());
@@ -519,9 +564,7 @@ fn parse_workflow_jobs_raw(
             continue;
         }
         if indent == 4 {
-            in_steps = false;
-            in_job_permissions = false;
-            in_job_env = false;
+            job_section = JobNestedSection::None;
             step_section = StepNestedSection::None;
             let parsed = match parse_yaml_kv_strict(trimmed) {
                 Ok(Some(kv)) => kv,
@@ -552,62 +595,242 @@ fn parse_workflow_jobs_raw(
                     Ok(flag) => current_job.continue_on_error = Some(flag),
                     Err(err) => record_err(&mut current_job_err, &err),
                 },
-                "runs-on" | "timeout-minutes" => {
-                    if let Err(err) = unquote_yaml_scalar_strict(val) {
-                        record_err(&mut current_job_err, &err);
-                    }
-                }
+                "runs-on" => match unquote_yaml_scalar_strict(val) {
+                    Ok(runner) => current_job.runs_on = Some(runner),
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
+                "timeout-minutes" => match unquote_yaml_scalar_strict(val) {
+                    Ok(raw) => match raw.parse::<u32>() {
+                        Ok(mins) if mins > 0 => current_job.timeout_minutes = Some(mins),
+                        _ => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                    },
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
                 "permissions" => {
                     if !val.is_empty() {
-                        if let Err(err) = unquote_yaml_scalar_strict(val) {
-                            record_err(&mut current_job_err, &err);
+                        match unquote_yaml_scalar_strict(val) {
+                            Ok(scalar) => current_job.permissions_scalar = Some(scalar),
+                            Err(err) => record_err(&mut current_job_err, &err),
                         }
                     } else {
-                        in_job_permissions = true;
+                        job_section = JobNestedSection::Permissions;
                     }
                 }
                 "env" if allow_job_env => {
                     if !val.is_empty() {
                         record_err(&mut current_job_err, "malformed-workflow-yaml");
                     } else {
-                        in_job_env = true;
+                        job_section = JobNestedSection::Env;
                     }
                 }
-                "needs" | "outputs" | "strategy" if mode == JobParseMode::AllJobsEnvAudit => {}
+                "needs" if mode == JobParseMode::AllJobsEnvAudit => {
+                    if val.is_empty() {
+                        job_section = JobNestedSection::Needs;
+                    } else if val.starts_with('[') {
+                        match parse_yaml_flow_string_list(val) {
+                            Ok(list) => current_job.needs = list,
+                            Err(err) => record_err(&mut current_job_err, &err),
+                        }
+                    } else {
+                        match unquote_yaml_scalar_strict(val) {
+                            Ok(single) => current_job.needs.push(single),
+                            Err(err) => record_err(&mut current_job_err, &err),
+                        }
+                    }
+                }
+                "outputs" if mode == JobParseMode::AllJobsEnvAudit => {
+                    if !val.is_empty() {
+                        record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    } else {
+                        job_section = JobNestedSection::Outputs;
+                    }
+                }
+                "strategy" if mode == JobParseMode::AllJobsEnvAudit => {
+                    if !val.is_empty() {
+                        record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    } else {
+                        job_section = JobNestedSection::Strategy;
+                    }
+                }
                 "steps" => {
                     if !val.is_empty() {
                         record_err(&mut current_job_err, "malformed-workflow-yaml");
                     } else {
-                        in_steps = true;
+                        job_section = JobNestedSection::Steps;
                     }
                 }
                 _ => record_err(&mut current_job_err, "unsupported-hygiene-job-property"),
             }
             continue;
         }
-        if in_job_permissions && indent == 6 {
-            if let Err(err) = parse_yaml_kv_strict(trimmed) {
-                record_err(&mut current_job_err, &err);
-            }
-            continue;
-        }
-        if in_job_env && indent == 6 {
-            match parse_yaml_kv_strict(trimmed) {
-                Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
-                    Ok(val) => {
-                        if current_job.env.insert(k, val).is_some() {
-                            record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+        match job_section {
+            JobNestedSection::Permissions => {
+                if indent != 6 {
+                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    continue;
+                }
+                match parse_yaml_kv_strict(trimmed) {
+                    Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
+                        Ok(val) => {
+                            if current_job.permissions.insert(k, val).is_some() {
+                                record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                            }
                         }
-                    }
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    },
+                    Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
                     Err(err) => record_err(&mut current_job_err, &err),
-                },
-                Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
-                Err(err) => record_err(&mut current_job_err, &err),
+                }
+                continue;
             }
-            continue;
-        }
-        if !in_steps {
-            continue;
+            JobNestedSection::Outputs => {
+                if indent != 6 {
+                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                } else if let Err(err) = parse_yaml_kv_strict(trimmed) {
+                    record_err(&mut current_job_err, &err);
+                }
+                continue;
+            }
+            JobNestedSection::Env => {
+                if indent != 6 {
+                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    continue;
+                }
+                match parse_yaml_kv_strict(trimmed) {
+                    Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
+                        Ok(val) => {
+                            if current_job.env.insert(k, val).is_some() {
+                                record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                            }
+                        }
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    },
+                    Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                    Err(err) => record_err(&mut current_job_err, &err),
+                }
+                continue;
+            }
+            JobNestedSection::Needs => {
+                if indent != 6 {
+                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                } else if let Some(rest) = trimmed.strip_prefix("- ") {
+                    match unquote_yaml_scalar_strict(rest) {
+                        Ok(dep) if !dep.is_empty() => current_job.needs.push(dep),
+                        Ok(_) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    }
+                } else {
+                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                }
+                continue;
+            }
+            JobNestedSection::Strategy
+            | JobNestedSection::StrategyMatrix
+            | JobNestedSection::StrategyMatrixInclude => {
+                if indent == 6 {
+                    job_section = JobNestedSection::Strategy;
+                    match parse_yaml_kv_strict(trimmed) {
+                        Ok(Some((k, v))) => match k.as_str() {
+                            "fail-fast" => match unquote_yaml_scalar_strict(v) {
+                                Ok(flag) => {
+                                    if current_job.strategy_fail_fast.replace(flag).is_some() {
+                                        record_err(
+                                            &mut current_job_err,
+                                            "duplicate-workflow-yaml-key",
+                                        );
+                                    }
+                                }
+                                Err(err) => record_err(&mut current_job_err, &err),
+                            },
+                            "matrix" => {
+                                if !v.is_empty() {
+                                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                                } else {
+                                    job_section = JobNestedSection::StrategyMatrix;
+                                }
+                            }
+                            _ => record_err(&mut current_job_err, "unsupported-workflow-yaml"),
+                        },
+                        Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    }
+                } else if indent == 8
+                    && matches!(
+                        job_section,
+                        JobNestedSection::StrategyMatrix | JobNestedSection::StrategyMatrixInclude
+                    )
+                {
+                    job_section = JobNestedSection::StrategyMatrix;
+                    match parse_yaml_kv_strict(trimmed) {
+                        Ok(Some((k, v))) => {
+                            if !seen_matrix_keys.insert(k.clone()) {
+                                record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                            } else if k == "include" {
+                                if !v.is_empty() {
+                                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                                } else {
+                                    current_job.has_matrix_include = true;
+                                    job_section = JobNestedSection::StrategyMatrixInclude;
+                                }
+                            } else if v.is_empty() {
+                                record_err(&mut current_job_err, "malformed-workflow-yaml");
+                            } else {
+                                match unquote_yaml_scalar_strict(v) {
+                                    Ok(val) => {
+                                        current_job.matrix_axes.insert(k, val);
+                                    }
+                                    Err(err) => record_err(&mut current_job_err, &err),
+                                }
+                            }
+                        }
+                        Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    }
+                } else if job_section == JobNestedSection::StrategyMatrixInclude && indent == 10 {
+                    if let Some(rest) = trimmed.strip_prefix("- ") {
+                        current_job.matrix_include.push(BTreeMap::new());
+                        match parse_yaml_kv_strict(rest) {
+                            Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
+                                Ok(val) => {
+                                    if let Some(entry) = current_job.matrix_include.last_mut() {
+                                        entry.insert(k, val);
+                                    }
+                                }
+                                Err(err) => record_err(&mut current_job_err, &err),
+                            },
+                            Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                            Err(err) => record_err(&mut current_job_err, &err),
+                        }
+                    } else {
+                        record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    }
+                } else if job_section == JobNestedSection::StrategyMatrixInclude && indent == 12 {
+                    match parse_yaml_kv_strict(trimmed) {
+                        Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
+                            Ok(val) => {
+                                if let Some(entry) = current_job.matrix_include.last_mut() {
+                                    if entry.insert(k, val).is_some() {
+                                        record_err(
+                                            &mut current_job_err,
+                                            "duplicate-workflow-yaml-key",
+                                        );
+                                    }
+                                } else {
+                                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                                }
+                            }
+                            Err(err) => record_err(&mut current_job_err, &err),
+                        },
+                        Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    }
+                } else {
+                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                }
+                continue;
+            }
+            JobNestedSection::Steps => {}
+            _ => continue,
         }
         let (eff_indent, body) = if indent == 6 && trimmed == "-" {
             current_job.steps.push(WorkflowStep::default());
@@ -656,6 +879,12 @@ fn parse_workflow_jobs_raw(
                     Ok(id) => step.id = Some(id),
                     Err(err) => record_err(&mut current_job_err, &err),
                 },
+                "shell" if mode == JobParseMode::AllJobsEnvAudit => {
+                    match unquote_yaml_scalar_strict(val) {
+                        Ok(sh) => step.shell = Some(sh),
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    }
+                }
                 "uses" => match unquote_yaml_scalar_strict(val) {
                     Ok(action) => step.uses = Some(action),
                     Err(err) => record_err(&mut current_job_err, &err),
@@ -741,7 +970,7 @@ fn parse_workflow_jobs_raw(
     Ok(jobs_out)
 }
 
-fn is_failure_suppressed_flag(val: Option<&str>) -> bool {
+pub(super) fn is_failure_suppressed_flag(val: Option<&str>) -> bool {
     val.is_some_and(|v| !v.eq_ignore_ascii_case("false"))
 }
 
@@ -750,16 +979,20 @@ fn is_allowed_pr_job_condition(val: Option<&str>) -> bool {
 }
 
 const PINNED_CHECKOUT_ACTION: &str = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683";
-const LOCAL_TREE_HYGIENE_CMD: &str = "cargo xtask hygiene --rules-file ci/hygiene-rules.toml";
+pub(super) const LOCAL_TREE_HYGIENE_CMD: &str =
+    "cargo xtask hygiene --rules-file ci/hygiene-rules.toml";
 
-fn find_env_var_for_expr<'a>(env: &'a BTreeMap<String, String>, expr: &str) -> Option<&'a str> {
+pub(super) fn find_env_var_for_expr<'a>(
+    env: &'a BTreeMap<String, String>,
+    expr: &str,
+) -> Option<&'a str> {
     let expected = format!("${{{{ {expr} }}}}");
     env.iter()
         .find(|(_, v)| v.as_str() == expected)
         .map(|(k, _)| k.as_str())
 }
 
-fn is_valid_shell_ident(ident: &str) -> bool {
+pub(super) fn is_valid_shell_ident(ident: &str) -> bool {
     let mut bytes = ident.bytes();
     matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -771,10 +1004,11 @@ fn is_valid_step_id(ident: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn step_is_pinned_checkout(step: &WorkflowStep, required_ref: Option<&str>) -> bool {
+pub(super) fn step_is_pinned_checkout(step: &WorkflowStep, required_ref: Option<&str>) -> bool {
     if step.id.is_some()
         || step.uses.as_deref() != Some(PINNED_CHECKOUT_ACTION)
         || step.if_expr.is_some()
+        || step.shell.is_some()
         || is_failure_suppressed_flag(step.continue_on_error.as_deref())
         || step.run.is_some()
         || !step.env.is_empty()
@@ -791,10 +1025,11 @@ fn step_is_pinned_checkout(step: &WorkflowStep, required_ref: Option<&str>) -> b
     }
 }
 
-fn step_is_exact_pre_cargo_action(step: &WorkflowStep, pre_cargo_action: &str) -> bool {
+pub(super) fn step_is_exact_pre_cargo_action(step: &WorkflowStep, pre_cargo_action: &str) -> bool {
     step.id.is_none()
         && step.uses.as_deref() == Some(pre_cargo_action)
         && step.if_expr.is_none()
+        && step.shell.is_none()
         && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
         && step.run.is_none()
         && !step.has_with
@@ -1033,7 +1268,7 @@ fn step_enforces_metadata_gate(
     lines == expected
 }
 
-fn parse_exact_logical_shell_lines(script: &str) -> Result<Vec<String>, ()> {
+pub(super) fn parse_exact_logical_shell_lines(script: &str) -> Result<Vec<String>, ()> {
     let mut logical_lines = Vec::new();
     let mut current = String::new();
     for raw_line in script.lines() {
@@ -1202,7 +1437,7 @@ fn job_enforces_pre_cargo_action(
     pre_idx < gate_idx && job.steps[..pre_idx].iter().all(|step| step.run.is_none())
 }
 
-fn step_enforces_custody_seal_gate(
+pub(super) fn step_enforces_custody_seal_gate(
     step: &WorkflowStep,
     build_cmd: &str,
     expected_shell_invoke: &str,
@@ -1246,12 +1481,14 @@ fn step_enforces_custody_seal_gate(
     true
 }
 
-struct CustodySealGateContract {
-    status_context: String,
-    pre_cargo_action: String,
-    build_joined: String,
-    shell_invoke: String,
-    neutral_dir: String,
+pub(super) struct CustodySealGateContract {
+    pub(super) status_context: String,
+    pub(super) executor_job: String,
+    pub(super) native_matrix_job: String,
+    pub(super) pre_cargo_action: String,
+    pub(super) build_joined: String,
+    pub(super) shell_invoke: String,
+    pub(super) neutral_dir: String,
 }
 
 fn parse_pr_tree_neutrality_contract(gates_toml: &str) -> Result<PrTreeNeutralityContract, String> {
@@ -1411,11 +1648,26 @@ fn parse_pr_metadata_neutrality_contract(
     })
 }
 
-fn parse_custody_seal_gate_contract(gates_toml: &str) -> Result<CustodySealGateContract, String> {
+pub(super) fn parse_custody_seal_gate_contract(
+    gates_toml: &str,
+) -> Result<CustodySealGateContract, String> {
     let status_context =
         extract_toml_string(gates_toml, "gates.custody_seal_gate", "status_context")
             .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
             .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
+    let executor_job = extract_toml_string(gates_toml, "gates.custody_seal_gate", "executor_job")
+        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
+        .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
+    let native_matrix_job =
+        extract_toml_string(gates_toml, "gates.custody_seal_gate", "native_matrix_job")
+            .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
+            .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
+    if !is_valid_step_id(&executor_job)
+        || !is_valid_step_id(&native_matrix_job)
+        || executor_job == native_matrix_job
+    {
+        return Err("invalid-custody-seal-gate-contract".to_owned());
+    }
     let pre_cargo_action =
         extract_toml_string(gates_toml, "gates.custody_seal_gate", "pre_cargo_action")
             .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
@@ -1465,11 +1717,79 @@ fn parse_custody_seal_gate_contract(gates_toml: &str) -> Result<CustodySealGateC
     validate_neutral_working_directory(&neutral_dir, "invalid-custody-seal-gate-contract")?;
     Ok(CustodySealGateContract {
         status_context,
+        executor_job,
+        native_matrix_job,
         pre_cargo_action,
         build_joined,
         shell_invoke,
         neutral_dir,
     })
+}
+
+fn validate_governance_aggregate_job(
+    job: &WorkflowJob,
+    executor_job: &str,
+    native_matrix_job: &str,
+) -> bool {
+    if job.if_expr.as_deref() != Some("always()")
+        || job.runs_on.as_deref() != Some("ubuntu-24.04")
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job.timeout_minutes.is_some_and(|mins| mins <= 15)
+        || !job.env.is_empty()
+        || job.strategy_fail_fast.is_some()
+        || job.has_matrix_include
+        || !job.matrix_axes.is_empty()
+        || job.needs.len() != 2
+    {
+        return false;
+    }
+    let expected_needs: BTreeSet<&str> = [executor_job, native_matrix_job].into_iter().collect();
+    let actual_needs: BTreeSet<&str> = job.needs.iter().map(String::as_str).collect();
+    if actual_needs != expected_needs {
+        return false;
+    }
+    let [step] = job.steps.as_slice() else {
+        return false;
+    };
+    if step.id.is_some()
+        || step.uses.is_some()
+        || step.if_expr.is_some()
+        || step.shell.is_some()
+        || is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        || step.env.len() != 2
+    {
+        return false;
+    }
+    let exec_expr = format!("needs.{executor_job}.result");
+    let matrix_expr = format!("needs.{native_matrix_job}.result");
+    let Some(exec_var) = find_env_var_for_expr(&step.env, &exec_expr) else {
+        return false;
+    };
+    let Some(matrix_var) = find_env_var_for_expr(&step.env, &matrix_expr) else {
+        return false;
+    };
+    if !is_valid_shell_ident(exec_var) || !is_valid_shell_ident(matrix_var) {
+        return false;
+    }
+    let Some(script) = step.run.as_deref() else {
+        return false;
+    };
+    let Ok(lines) = parse_exact_logical_shell_lines(script) else {
+        return false;
+    };
+    let expected = [
+        "set -euo pipefail".to_owned(),
+        format!(
+            "if [ \"${{{exec_var}}}\" != \"success\" ] || [ \"${{{matrix_var}}}\" != \"success\" ]; then"
+        ),
+        format!(
+            "echo \"Governance (${{{exec_var}}}) or native platform tests (${{{matrix_var}}}) failed\" >&2"
+        ),
+        "exit 1".to_owned(),
+        "fi".to_owned(),
+    ];
+    lines == expected
 }
 
 /// Bind declared PR hygiene and custody-seal gates in `ci/gates.toml` to executable GitHub
@@ -1521,7 +1841,7 @@ pub(crate) fn validate_ci_workflow_bindings(
         return Err("ci-hygiene-job-drift".to_owned());
     }
 
-    let custody_job = parse_workflow_job(ci_yml, &contract.status_context)?
+    let custody_job = parse_workflow_job_by_id(ci_yml, &contract.executor_job)?
         .ok_or_else(|| "missing-ci-custody-seal-job".to_owned())?;
     let all_custody_steps_active = custody_job.steps.iter().all(|step| {
         step.if_expr.is_none() && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
@@ -1535,7 +1855,8 @@ pub(crate) fn validate_ci_workflow_bindings(
             LOCAL_TREE_HYGIENE_CMD,
         )
     });
-    if custody_job.if_expr.is_some()
+    if custody_job.name.is_some()
+        || custody_job.if_expr.is_some()
         || is_failure_suppressed_flag(custody_job.continue_on_error.as_deref())
         || !all_custody_steps_active
         || !job_enforces_pre_cargo_action(
@@ -1544,6 +1865,28 @@ pub(crate) fn validate_ci_workflow_bindings(
             custody_step_pos,
         )
     {
+        return Err("ci-custody-seal-job-drift".to_owned());
+    }
+
+    let mut aggregate_job: Option<WorkflowJob> = None;
+    for (_, job, job_err) in parse_workflow_jobs_raw(ci_yml, JobParseMode::AllJobsEnvAudit)? {
+        if job.name.as_deref() != Some(contract.status_context.as_str()) {
+            continue;
+        }
+        if let Some(err) = job_err {
+            return Err(err);
+        }
+        if aggregate_job.is_some() {
+            return Err("duplicate-hygiene-job".to_owned());
+        }
+        aggregate_job = Some(job);
+    }
+    let aggregate_job = aggregate_job.ok_or_else(|| "missing-ci-custody-seal-job".to_owned())?;
+    if !validate_governance_aggregate_job(
+        &aggregate_job,
+        &contract.executor_job,
+        &contract.native_matrix_job,
+    ) {
         return Err("ci-custody-seal-job-drift".to_owned());
     }
 
@@ -1812,6 +2155,8 @@ command = [\"${xtask_bin}\", \"hygiene\", \"--rules-file\", \"${base_rules}\", \
 status_context = \"Pull Request Metadata Neutrality\"
 [gates.custody_seal_gate]
 status_context = \"Governance & Rust Checks\"
+executor_job = \"rust-governance-linux\"
+native_matrix_job = \"native-platform-tests\"
 pre_cargo_action = \"./.github/actions/verify-cargo-config\"
 target_dir_placeholder = \"${xtask_target_dir}\"
 build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
@@ -1908,8 +2253,8 @@ on:
     branches: [\"main\"]
 jobs:
 
-  rust-governance:
-    name: Governance & Rust Checks
+  rust-governance-linux:
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -1924,6 +2269,23 @@ jobs:
           xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
           (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
+  rust-governance:
+    name: Governance & Rust Checks
+    if: always()
+    needs: [rust-governance-linux, native-platform-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify governance and native platform matrix results
+        env:
+          LINUX_RESULT: ${{ needs.rust-governance-linux.result }}
+          NATIVE_MATRIX_RESULT: ${{ needs.native-platform-tests.result }}
+        run: |
+          set -euo pipefail
+          if [ \"${LINUX_RESULT}\" != \"success\" ] || [ \"${NATIVE_MATRIX_RESULT}\" != \"success\" ]; then
+            echo \"Governance (${LINUX_RESULT}) or native platform tests (${NATIVE_MATRIX_RESULT}) failed\" >&2
+            exit 1
+          fi
   pr-neutrality:
     name: Pull Request Neutrality
     if: github.event_name == 'pull_request'
@@ -3211,6 +3573,7 @@ jobs:
             id: Some("base-scanner".to_owned()),
             if_expr: None,
             continue_on_error: None,
+            shell: None,
             uses: None,
             has_with: false,
             with: BTreeMap::new(),
@@ -3331,6 +3694,7 @@ jobs:
             id: None,
             if_expr: None,
             continue_on_error: None,
+            shell: None,
             uses: None,
             has_with: false,
             with: BTreeMap::new(),
@@ -3447,6 +3811,7 @@ jobs:
             id: None,
             if_expr: None,
             continue_on_error: None,
+            shell: None,
             uses: None,
             has_with: false,
             with: BTreeMap::new(),
@@ -3822,8 +4187,8 @@ on:
   push:
     branches: [\"main\"]
 jobs:
-  rust-governance:
-    name: Governance & Rust Checks
+  rust-governance-linux:
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -3846,6 +4211,23 @@ jobs:
           xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
           (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
+  rust-governance:
+    name: Governance & Rust Checks
+    if: always()
+    needs: [rust-governance-linux, native-platform-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify governance and native platform matrix results
+        env:
+          LINUX_RESULT: ${{ needs.rust-governance-linux.result }}
+          NATIVE_MATRIX_RESULT: ${{ needs.native-platform-tests.result }}
+        run: |
+          set -euo pipefail
+          if [ \"${LINUX_RESULT}\" != \"success\" ] || [ \"${NATIVE_MATRIX_RESULT}\" != \"success\" ]; then
+            echo \"Governance (${LINUX_RESULT}) or native platform tests (${NATIVE_MATRIX_RESULT}) failed\" >&2
+            exit 1
+          fi
   pr-neutrality:
     name: Pull Request Neutrality
     if: github.event_name == 'pull_request'
@@ -4345,24 +4727,141 @@ jobs:
             );
         }
 
-        // Renamed/missing CI custody-seal job fails closed.
+        // Renamed/missing CI custody-seal executor or aggregate job fails closed.
         let renamed_job = valid_ci.replace("Governance & Rust Checks", "Other Governance");
         assert_eq!(
             validate_ci_workflow_bindings(valid_gates, &renamed_job, valid_meta),
             Err("missing-ci-custody-seal-job".to_owned())
         );
+        let renamed_executor =
+            valid_ci.replacen("  rust-governance-linux:\n", "  other-linux:\n", 1);
+        assert_eq!(
+            validate_ci_workflow_bindings(valid_gates, &renamed_executor, valid_meta),
+            Err("missing-ci-custody-seal-job".to_owned())
+        );
+        let duplicate_aggregate = format!(
+            "{valid_ci}  rust-governance-dup:\n    name: Governance & Rust Checks\n    steps:\n      - run: echo dup\n"
+        );
+        assert_eq!(
+            validate_ci_workflow_bindings(valid_gates, &duplicate_aggregate, valid_meta),
+            Err("duplicate-hygiene-job".to_owned())
+        );
+        for (mutated_id, expected) in [
+            (
+                mutate_custody("executor_job = \"rust-governance-linux\"\n", ""),
+                "missing-custody-seal-gate-binding",
+            ),
+            (
+                mutate_custody("native_matrix_job = \"native-platform-tests\"\n", ""),
+                "missing-custody-seal-gate-binding",
+            ),
+            (
+                mutate_custody(
+                    "executor_job = \"rust-governance-linux\"",
+                    "executor_job = 42",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
+            (
+                mutate_custody(
+                    "native_matrix_job = \"native-platform-tests\"",
+                    "native_matrix_job = 42",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
+            (
+                mutate_custody(
+                    "executor_job = \"rust-governance-linux\"",
+                    "executor_job = \"bad$job\"",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
+            (
+                mutate_custody(
+                    "native_matrix_job = \"native-platform-tests\"",
+                    "native_matrix_job = \"bad$job\"",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
+            (
+                mutate_custody(
+                    "native_matrix_job = \"native-platform-tests\"",
+                    "native_matrix_job = \"rust-governance-linux\"",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
+        ] {
+            assert_eq!(
+                validate_ci_workflow_bindings(&mutated_id, valid_ci, valid_meta),
+                Err(expected.to_owned()),
+                "expected `{expected}` for job-id contract mutation:\n{mutated_id}"
+            );
+        }
 
         // Weakened CI job conditions, pre-Cargo ordering, build/realpath/neutral-dir drift,
-        // missing pipefail, `;` separator, variable reassignment, control flow, early exit,
-        // traps, aliases, functions, or extra commands all fail closed.
+        // aggregate job drift, missing pipefail, `;` separator, variable reassignment, control
+        // flow, early exit, traps, aliases, functions, or extra commands all fail closed.
         for bad_ci in [
             valid_ci.replace(
-                "    name: Governance & Rust Checks\n",
-                "    name: Governance & Rust Checks\n    if: github.event_name == 'push'\n",
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    name: Unexpected Display Name\n",
             ),
+            valid_ci.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    if: github.event_name == 'push'\n",
+            ),
+            valid_ci.replace(
+                "  rust-governance-linux:\n",
+                "  rust-governance-linux:\n    continue-on-error: true\n",
+            ),
+            valid_ci.replace("    if: always()\n", "    if: success()\n"),
             valid_ci.replace(
                 "    name: Governance & Rust Checks\n",
                 "    name: Governance & Rust Checks\n    continue-on-error: true\n",
+            ),
+            valid_ci.replace(
+                "    name: Governance & Rust Checks\n",
+                "    name: Governance & Rust Checks\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            valid_ci.replace(
+                "    needs: [rust-governance-linux, native-platform-tests]\n",
+                "    needs: [rust-governance-linux]\n",
+            ),
+            valid_ci.replace(
+                "    needs: [rust-governance-linux, native-platform-tests]\n",
+                "    needs: [rust-governance-linux, other-job]\n",
+            ),
+            valid_ci.replace(
+                "    needs: [rust-governance-linux, native-platform-tests]\n",
+                "    needs: [rust-governance-linux, native-platform-tests]\n    strategy:\n      fail-fast: false\n",
+            ),
+            valid_ci.replace(
+                "      - name: Verify governance and native platform matrix results\n",
+                "      - id: agg\n        name: Verify governance and native platform matrix results\n",
+            ),
+            valid_ci.replace(
+                "      - name: Verify governance and native platform matrix results\n",
+                "      - name: Verify governance and native platform matrix results\n        if: always()\n",
+            ),
+            valid_ci.replace(
+                "      - name: Verify governance and native platform matrix results\n",
+                "      - name: Verify governance and native platform matrix results\n        continue-on-error: true\n",
+            ),
+            valid_ci.replace(
+                "      - name: Verify governance and native platform matrix results\n",
+                "      - name: Verify governance and native platform matrix results\n        shell: bash\n",
+            ),
+            valid_ci.replace(
+                "          NATIVE_MATRIX_RESULT: ${{ needs.native-platform-tests.result }}\n",
+                "          NATIVE_MATRIX_RESULT: success\n",
+            ),
+            valid_ci.replace(
+                "          LINUX_RESULT: ${{ needs.rust-governance-linux.result }}\n",
+                "          1BAD: ${{ needs.rust-governance-linux.result }}\n",
+            ),
+            valid_ci.replace(
+                "          if [ \"${LINUX_RESULT}\" != \"success\" ] || [ \"${NATIVE_MATRIX_RESULT}\" != \"success\" ]; then\n",
+                "          if [ \"${LINUX_RESULT}\" != \"success\" ]; then\n",
             ),
             valid_ci.replacen(
                 "      - name: Checkout immutable revision\n",
@@ -4587,6 +5086,7 @@ jobs:
             with: BTreeMap::new(),
             if_expr: None,
             continue_on_error: None,
+            shell: None,
             env: BTreeMap::new(),
             run: Some(
                 "set -euo pipefail\n\
@@ -4733,6 +5233,7 @@ jobs:
                 with: BTreeMap::new(),
                 if_expr: None,
                 continue_on_error: None,
+                shell: None,
                 env: BTreeMap::new(),
                 run: None,
             }],
@@ -5169,6 +5670,7 @@ jobs:
                 with: BTreeMap::new(),
                 if_expr: None,
                 continue_on_error: None,
+                shell: None,
                 env,
                 run: Some(format!(
                     "set -euo pipefail\n\
@@ -5226,6 +5728,7 @@ jobs:
                 with: BTreeMap::new(),
                 if_expr: None,
                 continue_on_error: None,
+                shell: None,
                 env,
                 run: Some(format!(
                     "set -euo pipefail\n\
@@ -5312,6 +5815,8 @@ command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rul
 
 [gates.custody_seal_gate]
 status_context = \"Governance & Rust Checks\"
+executor_job = \"rust-governance-linux\"
+native_matrix_job = \"native-platform-tests\"
 pre_cargo_action = \"./.github/actions/verify-cargo-config\"
 target_dir_placeholder = \"${xtask_target_dir}\"
 build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
@@ -5492,5 +5997,364 @@ jobs:
                 "expected scheduled-workflow-job-drift for:\n{drift}"
             );
         }
+    }
+
+    #[test]
+    fn workflow_parser_handles_needs_outputs_strategy_and_shell_strictly() {
+        let yaml = "\
+jobs:
+  block-needs:
+    runs-on: ubuntu-24.04
+    needs:
+      - dep-a
+      - dep-b
+    outputs:
+      out_a: ${{ steps.s1.outputs.a }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
+    steps:
+      - shell: bash
+        run: echo ok
+  scalar-needs:
+    runs-on: ubuntu-24.04
+    needs: dep-c
+    strategy:
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    steps:
+      - run: echo ok
+";
+        let jobs = parse_workflow_jobs_raw(yaml, JobParseMode::AllJobsEnvAudit);
+        assert!(jobs.is_ok());
+        if let Ok(parsed) = jobs {
+            assert_eq!(parsed.len(), 2);
+            assert!(parsed[0].2.is_none());
+            assert_eq!(parsed[0].1.needs, vec!["dep-a", "dep-b"]);
+            assert_eq!(parsed[0].1.strategy_fail_fast.as_deref(), Some("false"));
+            assert!(parsed[0].1.has_matrix_include);
+            assert!(parsed[0].1.matrix_axes.is_empty());
+            assert_eq!(parsed[0].1.matrix_include.len(), 1);
+            assert_eq!(
+                parsed[0].1.steps.first().and_then(|s| s.shell.as_deref()),
+                Some("bash")
+            );
+            assert!(parsed[1].2.is_none());
+            assert_eq!(parsed[1].1.needs, vec!["dep-c"]);
+            assert!(!parsed[1].1.has_matrix_include);
+            assert_eq!(
+                parsed[1].1.matrix_axes.get("shard").map(String::as_str),
+                Some("${{ fromJson(needs.plan.outputs.shards) }}")
+            );
+        }
+
+        // Strict hygiene mode rejects each of `needs`, `outputs`, `strategy`, and `shell`
+        // individually.
+        for strict_only_yaml in [
+            "jobs:\n  j:\n    runs-on: ubuntu-24.04\n    needs: dep-a\n    steps:\n      - run: echo ok\n",
+            "jobs:\n  j:\n    runs-on: ubuntu-24.04\n    outputs:\n      k: v\n    steps:\n      - run: echo ok\n",
+            "jobs:\n  j:\n    runs-on: ubuntu-24.04\n    strategy:\n      fail-fast: false\n    steps:\n      - run: echo ok\n",
+        ] {
+            let strict = parse_workflow_jobs_raw(strict_only_yaml, JobParseMode::HygieneStrict);
+            assert!(strict.is_ok());
+            if let Ok(parsed) = strict {
+                assert_eq!(
+                    parsed[0].2.as_deref(),
+                    Some("unsupported-hygiene-job-property"),
+                    "expected strict rejection for:\n{strict_only_yaml}"
+                );
+            }
+        }
+
+        // Malformed or duplicate strategy/matrix/needs/outputs/shell and bad nested indents fail closed.
+        for (bad_yaml, expected) in [
+            (
+                "jobs:\n  j:\n    outputs: inline\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    permissions:\n        contents: read\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    outputs:\n        out: val\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    env:\n        FOO: bar\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    needs:\n        - dep-a\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy: inline\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    needs:\n      not-a-list\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    needs:\n      - \"\"\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      fail-fast: false\n      fail-fast: true\n    steps:\n      - run: ok\n",
+                "duplicate-workflow-yaml-key",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      max-parallel: 2\n    steps:\n      - run: ok\n",
+                "unsupported-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix: inline\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix:\n        include: inline\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix:\n        include:\n          - target: a\n        include:\n          - target: b\n    steps:\n      - run: ok\n",
+                "duplicate-workflow-yaml-key",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix:\n        include:\n          - target: a\n            target: b\n    steps:\n      - run: ok\n",
+                "duplicate-workflow-yaml-key",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix:\n        include:\n          not-dash: a\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix:\n        os: ubuntu-24.04\n            stray: bad\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix:\n        include:\n          - target: a\n              deep: bad\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix:\n        exclude:\n          - shard: 0\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix:\n        shard: \"unterminated\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    strategy:\n      matrix:\n        shard: &anchor bad\n    steps:\n      - run: ok\n",
+                "unsupported-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    steps:\n      - shell: \"unterminated\n        run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+        ] {
+            let parsed = parse_workflow_jobs_raw(bad_yaml, JobParseMode::AllJobsEnvAudit);
+            assert!(parsed.is_ok());
+            if let Ok(jobs) = parsed {
+                assert_eq!(
+                    jobs[0].2.as_deref(),
+                    Some(expected),
+                    "expected `{expected}` for:\n{bad_yaml}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn governance_aggregate_job_rejects_matrix_duplicate_needs_and_bad_shell_idents() {
+        let make_valid_job = |exec_var: &str, matrix_var: &str| -> WorkflowJob {
+            let mut env = BTreeMap::new();
+            env.insert(
+                exec_var.to_owned(),
+                "${{ needs.rust-governance-linux.result }}".to_owned(),
+            );
+            env.insert(
+                matrix_var.to_owned(),
+                "${{ needs.native-platform-tests.result }}".to_owned(),
+            );
+            WorkflowJob {
+                if_expr: Some("always()".to_owned()),
+                runs_on: Some("ubuntu-24.04".to_owned()),
+                timeout_minutes: Some(5),
+                needs: vec![
+                    "rust-governance-linux".to_owned(),
+                    "native-platform-tests".to_owned(),
+                ],
+                steps: vec![WorkflowStep {
+                    env,
+                    run: Some(format!(
+                        "set -euo pipefail\nif [ \"${{{exec_var}}}\" != \"success\" ] || [ \"${{{matrix_var}}}\" != \"success\" ]; then\n  echo \"Governance (${{{exec_var}}}) or native platform tests (${{{matrix_var}}}) failed\" >&2\n  exit 1\nfi\n"
+                    )),
+                    ..WorkflowStep::default()
+                }],
+                ..WorkflowJob::default()
+            }
+        };
+
+        let valid = make_valid_job("GOV_RES", "MATRIX_RES");
+        assert!(validate_governance_aggregate_job(
+            &valid,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut with_read_only_perms = make_valid_job("GOV_RES", "MATRIX_RES");
+        with_read_only_perms.permissions_scalar = Some("read-all".to_owned());
+        with_read_only_perms
+            .permissions
+            .insert("contents".to_owned(), "read".to_owned());
+        with_read_only_perms
+            .permissions
+            .insert("issues".to_owned(), "none".to_owned());
+        with_read_only_perms.timeout_minutes = Some(15);
+        assert!(validate_governance_aggregate_job(
+            &with_read_only_perms,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+        let mut with_empty_perms_scalar = make_valid_job("GOV_RES", "MATRIX_RES");
+        with_empty_perms_scalar.permissions_scalar = Some("{}".to_owned());
+        assert!(validate_governance_aggregate_job(
+            &with_empty_perms_scalar,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut with_write_all = make_valid_job("GOV_RES", "MATRIX_RES");
+        with_write_all.permissions_scalar = Some("write-all".to_owned());
+        assert!(!validate_governance_aggregate_job(
+            &with_write_all,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut with_write_contents = make_valid_job("GOV_RES", "MATRIX_RES");
+        with_write_contents
+            .permissions
+            .insert("contents".to_owned(), "write".to_owned());
+        assert!(!validate_governance_aggregate_job(
+            &with_write_contents,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut without_timeout = make_valid_job("GOV_RES", "MATRIX_RES");
+        without_timeout.timeout_minutes = None;
+        assert!(!validate_governance_aggregate_job(
+            &without_timeout,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut excessive_timeout = make_valid_job("GOV_RES", "MATRIX_RES");
+        excessive_timeout.timeout_minutes = Some(16);
+        assert!(!validate_governance_aggregate_job(
+            &excessive_timeout,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        for (bad_meta_yaml, expected_err) in [
+            (
+                "jobs:\n  j:\n    timeout-minutes: 0\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    timeout-minutes: abc\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    permissions: \"unterminated\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    permissions:\n      contents: read\n      contents: write\n    steps:\n      - run: ok\n",
+                "duplicate-workflow-yaml-key",
+            ),
+            (
+                "jobs:\n  j:\n    permissions:\n      not-kv\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "jobs:\n  j:\n    permissions:\n      contents: \"unterminated\n    steps:\n      - run: ok\n",
+                "malformed-workflow-yaml",
+            ),
+        ] {
+            let parsed = parse_workflow_jobs_raw(bad_meta_yaml, JobParseMode::AllJobsEnvAudit);
+            assert!(parsed.is_ok());
+            if let Ok(jobs) = parsed {
+                assert_eq!(
+                    jobs[0].2.as_deref(),
+                    Some(expected_err),
+                    "expected `{expected_err}` for:\n{bad_meta_yaml}"
+                );
+            }
+        }
+
+        let mut with_matrix_include = make_valid_job("GOV_RES", "MATRIX_RES");
+        with_matrix_include.has_matrix_include = true;
+        assert!(!validate_governance_aggregate_job(
+            &with_matrix_include,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut with_matrix_axis = make_valid_job("GOV_RES", "MATRIX_RES");
+        with_matrix_axis
+            .matrix_axes
+            .insert("shard".to_owned(), "[0]".to_owned());
+        assert!(!validate_governance_aggregate_job(
+            &with_matrix_axis,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut with_duplicate_needs = make_valid_job("GOV_RES", "MATRIX_RES");
+        with_duplicate_needs
+            .needs
+            .push("rust-governance-linux".to_owned());
+        assert!(!validate_governance_aggregate_job(
+            &with_duplicate_needs,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let bad_exec_ident = make_valid_job("BAD-EXEC", "MATRIX_RES");
+        assert!(!validate_governance_aggregate_job(
+            &bad_exec_ident,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let bad_matrix_ident = make_valid_job("GOV_RES", "1BAD_MATRIX");
+        assert!(!validate_governance_aggregate_job(
+            &bad_matrix_ident,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut without_runner = make_valid_job("GOV_RES", "MATRIX_RES");
+        without_runner.runs_on = None;
+        assert!(!validate_governance_aggregate_job(
+            &without_runner,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut drifted_runner = make_valid_job("GOV_RES", "MATRIX_RES");
+        drifted_runner.runs_on = Some("ubuntu-22.04".to_owned());
+        assert!(!validate_governance_aggregate_job(
+            &drifted_runner,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
     }
 }

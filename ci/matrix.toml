@@ -1,3 +1,11 @@
+# Target execution matrix bound to `.github/workflows/ci.yml`, `ci/tools.lock.toml`, and
+# `ci/gates.toml` by `xtask policy-check` (`xtask/src/policy/matrix.rs`).
+#
+# Field semantics enforced fail-closed:
+# - `feature_profile`: recognized profile (`default`, `agent`, `agent-i686`, or `wasm`); every
+#   `active = true` target must use `default`, meaning workspace default plus `--all-features`.
+# - `activation_consumer`: canonical workspace package name; every `active = true` target must
+#   name a governed package present in `ci/gates.toml` coverage targets.
 schema_version = 1
 
 [[targets]]
@@ -14,13 +22,13 @@ coverage_scope = "xtask_decisions"
 [[targets]]
 target = "aarch64-unknown-linux-gnu"
 rust_tier = "tier-1-host"
-host_runner = "linux-arm64"
+host_runner = "ubuntu-24.04-arm"
 execution_mode = "native"
 tools = ["nextest", "doctest"]
 feature_profile = "default"
 activation_consumer = "munio-contracts"
-active = false
-coverage_scope = "planned"
+active = true
+coverage_scope = "native_tests_and_doctests"
 
 [[targets]]
 target = "x86_64-pc-windows-msvc"
@@ -30,8 +38,8 @@ execution_mode = "native"
 tools = ["nextest", "doctest"]
 feature_profile = "default"
 activation_consumer = "munio-contracts"
-active = false
-coverage_scope = "planned"
+active = true
+coverage_scope = "native_tests_and_doctests"
 
 [[targets]]
 target = "aarch64-pc-windows-msvc"
@@ -61,10 +69,10 @@ rust_tier = "tier-1-host"
 host_runner = "macos-15"
 execution_mode = "native"
 tools = ["nextest", "doctest"]
-feature_profile = "agent"
-activation_consumer = "munio-agent"
-active = false
-coverage_scope = "planned"
+feature_profile = "default"
+activation_consumer = "munio-store-local"
+active = true
+coverage_scope = "native_tests_and_doctests"
 
 [[targets]]
 target = "x86_64-apple-darwin"
