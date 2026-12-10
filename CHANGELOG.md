@@ -162,13 +162,20 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `emergency_sec_deadline_hours = 72`, and distinct opaque commit-bound `reviews` attestations,
   `ADR-0002-A1`), and added automated hygiene, commit-identity, and DCO checks for tracked files,
   commits, and pull request metadata.
-- Hardened `cargo xtask verify-coverage` (`xtask/src/quality.rs`, `xtask/src/evidence.rs`)
-  to evaluate every per-file coverage floor in `ci/gates.toml` strictly over production (non-test)
-  lines by reconstructing deduplicated physical-line coverage from `cargo llvm-cov --json`
-  segments, enforcing structural consistency against `summary.lines`, excluding `#[test]` and
-  test-only `#[cfg(...)]` / `#![cfg(...)]` regions while retaining production-compiled
+- Hardened `cargo xtask verify-coverage` (`xtask/src/quality.rs`, `xtask/src/evidence.rs`,
+  `ADR-0006`) to evaluate every per-file coverage floor in `ci/gates.toml` strictly over
+  production (non-test) lines by reconstructing deduplicated physical-line coverage from full
+  `cargo llvm-cov --workspace --locked --json` segments under exact LLVM 23.1.5
+  `LineCoverageStats` semantics (including wrapped counted gap segments and separate region-entry
+  mapping), enforcing structural consistency against `summary.lines`, loading target files through
+  repository-root-confined source reading (rejecting path traversal, absolute paths, symlinks,
+  non-regular files, concurrent inode swaps, and oversized/non-UTF-8 files), excluding `#[test]`
+  and test-only `#[cfg(...)]` / `#![cfg(...)]` regions via a linear-time, depth-bounded Rust
+  lexical and attribute classifier (covering labeled blocks/loops and balanced generic angle lists
+  in turbofish, qualified paths, item headers, and type fields) while retaining production-compiled
   `#[cfg(any(..., test))]`, `#[cfg(not(test))]`, and mixed production/test lines, and failing
-  closed on malformed or ambiguous Rust attributes and syntax.
+  closed on malformed or ambiguous Rust attributes, unsupported labeled targets or block
+  continuations, unclosed generic angles, and nesting-depth overflow.
 - Expanded `xtask verify-mutants --plan` scoped pull-request selection (`xtask/src/mutants.rs`,
   `xtask/src/quality.rs`, `ADR-0006`) from changed files to package-complete target selection using
   root `Cargo.toml` `[workspace].members`, including all declared `ci/gates.toml` mutation targets

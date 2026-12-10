@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -15,8 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{resolve_input_path, validate_mutant_shard};
 use crate::evidence::{
-    mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
-    verify_kani_log_output, verify_llvm_cov_json,
+    mutation_target_paths, parse_coverage_rules, parse_kani_gate_config,
+    validate_bootstrap_tree_digest, validate_coverage_rule_path, verify_kani_log_output,
+    verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
@@ -536,40 +537,151 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
 
 const MAX_COVERAGE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 
+fn verify_confined_open_target(
+    canonical_root: &Path,
+    canonical_target: &Path,
+    rel_path: &str,
+) -> Result<(), String> {
+    if !canonical_target.starts_with(canonical_root) {
+        return Err(format!(
+            "blocked: coverage target `{rel_path}` resolves outside repository root"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_same_inode(
+    expected: (u64, u64),
+    actual: (u64, u64),
+    rel_path: &str,
+) -> Result<(), String> {
+    if actual != expected {
+        return Err(format!(
+            "blocked: coverage target `{rel_path}` changed concurrently during open"
+        ));
+    }
+    Ok(())
+}
+
+/// Read a coverage-gated source file strictly confined to `repo_root`: validates the normalized
+/// relative path, walks every path component via `symlink_metadata` rejecting symlinks and
+/// non-directory parents, verifies canonical root containment, checks the opened handle is a
+/// regular file matching the inspected inode on Unix, and enforces a bounded UTF-8 read.
+pub(crate) fn read_confined_coverage_source(
+    repo_root: &Path,
+    rel_path: &str,
+    section: &str,
+) -> Result<String, String> {
+    read_confined_coverage_source_with_limit(
+        repo_root,
+        rel_path,
+        section,
+        MAX_COVERAGE_SOURCE_BYTES,
+    )
+}
+
+fn read_confined_coverage_source_with_limit(
+    repo_root: &Path,
+    rel_path: &str,
+    section: &str,
+    max_bytes: u64,
+) -> Result<String, String> {
+    validate_coverage_rule_path(rel_path, section)?;
+    let canonical_root = fs::canonicalize(repo_root).map_err(|e| {
+        format!(
+            "failed to canonicalize repository root `{}`: {e}",
+            repo_root.display()
+        )
+    })?;
+    let segments: Vec<_> = Path::new(rel_path)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    let mut cursor = canonical_root.clone();
+    let mut final_meta = None;
+    for (idx, seg) in segments.iter().enumerate() {
+        cursor.push(seg);
+        let meta = fs::symlink_metadata(&cursor).map_err(|_| {
+            format!(
+                "blocked: coverage target `{rel_path}` declared in ci/gates.toml does not exist"
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "blocked: coverage target `{rel_path}` declared in ci/gates.toml traverses symlink `{}`",
+                cursor.display()
+            ));
+        }
+        if idx + 1 < segments.len() {
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "blocked: coverage target `{rel_path}` declared in ci/gates.toml has non-directory parent `{}`",
+                    cursor.display()
+                ));
+            }
+        } else {
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "blocked: coverage target `{rel_path}` declared in ci/gates.toml is not a regular file"
+                ));
+            }
+            final_meta = Some(meta);
+        }
+    }
+    let Some(final_meta) = final_meta else {
+        return Err(format!(
+            "coverage section [{section}] declares empty path `{rel_path}`"
+        ));
+    };
+    let canonical_target = fs::canonicalize(&cursor)
+        .map_err(|e| format!("failed to canonicalize coverage target `{rel_path}`: {e}"))?;
+    verify_confined_open_target(&canonical_root, &canonical_target, rel_path)?;
+    let file = fs::File::open(&canonical_target)
+        .map_err(|e| format!("failed to open coverage target `{rel_path}`: {e}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat opened coverage target `{rel_path}`: {e}"))?;
+    if !opened_meta.is_file() {
+        return Err(format!(
+            "blocked: coverage target `{rel_path}` declared in ci/gates.toml is not a regular file"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        verify_same_inode(
+            (final_meta.dev(), final_meta.ino()),
+            (opened_meta.dev(), opened_meta.ino()),
+            rel_path,
+        )?;
+    }
+    #[cfg(not(unix))]
+    let _ = &final_meta;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read coverage target `{rel_path}`: {e}"))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(format!(
+            "blocked: coverage target `{rel_path}` exceeds {max_bytes} byte limit"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("coverage target `{rel_path}` is not valid UTF-8: {e}"))
+}
+
 /// Run `cargo llvm-cov` and verify per-file production-only coverage floors declared in
 /// `ci/gates.toml`.
 pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
     let mut source_files = BTreeMap::new();
-    for rule in crate::evidence::parse_coverage_rules(&gates_toml)? {
-        let full_path = repo_root.join(&rule.path);
-        let meta = fs::symlink_metadata(&full_path).map_err(|_| {
-            format!(
-                "blocked: coverage target `{}` declared in ci/gates.toml does not exist",
-                rule.path
-            )
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(format!(
-                "blocked: coverage target `{}` declared in ci/gates.toml is not a regular file",
-                rule.path
-            ));
-        }
-        let file = fs::File::open(&full_path)
-            .map_err(|e| format!("failed to open coverage target `{}`: {e}", rule.path))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_COVERAGE_SOURCE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("failed to read coverage target `{}`: {e}", rule.path))?;
-        if (bytes.len() as u64) > MAX_COVERAGE_SOURCE_BYTES {
-            return Err(format!(
-                "blocked: coverage target `{}` exceeds {MAX_COVERAGE_SOURCE_BYTES} byte limit",
-                rule.path
-            ));
-        }
-        let source = String::from_utf8(bytes)
-            .map_err(|e| format!("coverage target `{}` is not valid UTF-8: {e}", rule.path))?;
+    for rule in parse_coverage_rules(&gates_toml)? {
+        let source = read_confined_coverage_source(repo_root, &rule.path, &rule.section)?;
         source_files.insert(rule.path, source);
     }
     let cargo = cargo_bin();
@@ -1485,6 +1597,144 @@ mod tests {
             .err()
             .ok_or_else(|| "missing file must fail closed".to_owned())?;
         assert!(missing_err.contains("failed to open"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_confined_coverage_source_enforces_root_confinement_symlinks_and_limits()
+    -> Result<(), String> {
+        let workspace = create_exclusive_temp_dir_with_override(
+            "munio-xtask-confined-src",
+            test_temp_dir_override(),
+        )?;
+        let _guard = TempDirCleanup(workspace.clone());
+        let root = workspace.join("repo");
+        let outside = workspace.join("outside.rs");
+        fs::create_dir_all(root.join("crates/demo/src"))
+            .map_err(|e| format!("mkdir demo src: {e}"))?;
+        fs::write(&outside, "fn secret() {}\n").map_err(|e| format!("write outside: {e}"))?;
+
+        let valid = root.join("crates/demo/src/lib.rs");
+        fs::write(&valid, "fn ok() {}\n").map_err(|e| format!("write valid: {e}"))?;
+        assert_eq!(
+            read_confined_coverage_source(&root, "crates/demo/src/lib.rs", "coverage.demo")?,
+            "fn ok() {}\n"
+        );
+
+        // Path validation rejects traversal and absolute paths before touching disk.
+        let trav_err = read_confined_coverage_source(&root, "../outside.rs", "coverage.demo")
+            .err()
+            .ok_or_else(|| "traversal must fail closed".to_owned())?;
+        assert!(trav_err.contains("unsafe path traversal"));
+        let abs_err = read_confined_coverage_source(&root, "/etc/passwd", "coverage.demo")
+            .err()
+            .ok_or_else(|| "absolute path must fail closed".to_owned())?;
+        assert!(abs_err.contains("non-relative"));
+
+        // Missing file, directory target, and non-directory intermediate component fail closed.
+        let missing_err =
+            read_confined_coverage_source(&root, "crates/demo/src/missing.rs", "coverage.demo")
+                .err()
+                .ok_or_else(|| "missing target must fail closed".to_owned())?;
+        assert!(missing_err.contains("does not exist"));
+
+        let dir_err = read_confined_coverage_source(&root, "crates/demo/src", "coverage.demo")
+            .err()
+            .ok_or_else(|| "directory target must fail closed".to_owned())?;
+        assert!(dir_err.contains("not a regular file"));
+
+        let non_dir_parent_err = read_confined_coverage_source(
+            &root,
+            "crates/demo/src/lib.rs/child.rs",
+            "coverage.demo",
+        )
+        .err()
+        .ok_or_else(|| "non-directory parent must fail closed".to_owned())?;
+        assert!(
+            non_dir_parent_err.contains("non-directory parent")
+                || non_dir_parent_err.contains("does not exist")
+        );
+
+        // Exact size boundary and UTF-8 enforcement.
+        let exact = root.join("crates/demo/src/exact.rs");
+        fs::write(&exact, b"abcd").map_err(|e| format!("write exact: {e}"))?;
+        assert_eq!(
+            read_confined_coverage_source_with_limit(
+                &root,
+                "crates/demo/src/exact.rs",
+                "coverage.demo",
+                4
+            )?,
+            "abcd"
+        );
+        let over_err = read_confined_coverage_source_with_limit(
+            &root,
+            "crates/demo/src/exact.rs",
+            "coverage.demo",
+            3,
+        )
+        .err()
+        .ok_or_else(|| "oversized source must fail closed".to_owned())?;
+        assert!(over_err.contains("exceeds 3 byte limit"));
+
+        let bad_utf8 = root.join("crates/demo/src/bad_utf8.rs");
+        fs::write(&bad_utf8, [0xFFu8, 0xFE]).map_err(|e| format!("write bad utf8: {e}"))?;
+        let utf8_err =
+            read_confined_coverage_source(&root, "crates/demo/src/bad_utf8.rs", "coverage.demo")
+                .err()
+                .ok_or_else(|| "invalid utf8 must fail closed".to_owned())?;
+        assert!(utf8_err.contains("not valid UTF-8"));
+
+        // Direct confinement helper checks.
+        let canonical_root =
+            fs::canonicalize(&root).map_err(|e| format!("canonicalize root: {e}"))?;
+        let canonical_outside =
+            fs::canonicalize(&outside).map_err(|e| format!("canonicalize outside: {e}"))?;
+        verify_confined_open_target(
+            &canonical_root,
+            &canonical_root.join("crates/demo/src/lib.rs"),
+            "crates/demo/src/lib.rs",
+        )?;
+        let outside_err =
+            verify_confined_open_target(&canonical_root, &canonical_outside, "escape.rs")
+                .err()
+                .ok_or_else(|| "outside canonical target must fail closed".to_owned())?;
+        assert!(outside_err.contains("resolves outside repository root"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            verify_same_inode((1, 2), (1, 2), "crates/demo/src/lib.rs")?;
+            let inode_err = verify_same_inode((1, 2), (1, 3), "crates/demo/src/lib.rs")
+                .err()
+                .ok_or_else(|| "inode drift must fail closed".to_owned())?;
+            assert!(inode_err.contains("changed concurrently during open"));
+
+            let file_link = root.join("crates/demo/src/link.rs");
+            symlink(&outside, &file_link).map_err(|e| format!("symlink file: {e}"))?;
+            let link_err =
+                read_confined_coverage_source(&root, "crates/demo/src/link.rs", "coverage.demo")
+                    .err()
+                    .ok_or_else(|| "file symlink must fail closed".to_owned())?;
+            assert!(link_err.contains("traverses symlink"));
+
+            let outside_dir = workspace.join("outside-dir");
+            fs::create_dir_all(&outside_dir).map_err(|e| format!("mkdir outside dir: {e}"))?;
+            fs::write(outside_dir.join("leaf.rs"), "fn escaped() {}\n")
+                .map_err(|e| format!("write outside leaf: {e}"))?;
+            let dir_link = root.join("crates/demo/linked-dir");
+            symlink(&outside_dir, &dir_link).map_err(|e| format!("symlink dir: {e}"))?;
+            let dir_link_err = read_confined_coverage_source(
+                &root,
+                "crates/demo/linked-dir/leaf.rs",
+                "coverage.demo",
+            )
+            .err()
+            .ok_or_else(|| "intermediate directory symlink must fail closed".to_owned())?;
+            assert!(dir_link_err.contains("traverses symlink"));
+        }
 
         Ok(())
     }

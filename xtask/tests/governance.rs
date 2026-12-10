@@ -3818,3 +3818,56 @@ fn policy_check_rejects_kani_proofs_child_tables_and_metadata_drift() -> Result<
     xtask::run(["policy-check", "--root", seed_str]).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[test]
+fn verify_coverage_rejects_traversal_and_symlink_targets_before_running_llvm_cov()
+-> Result<(), String> {
+    let seed = make_temp_seed("verify-coverage-confinement")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+    let gates_path = seed.join("ci/gates.toml");
+
+    // Traversal path in `ci/gates.toml` fails closed during confined source loading.
+    fs::write(
+        &gates_path,
+        "[coverage.core_decisions]\nminimum_line_percent_per_file = 95\npaths = [\"../escape.rs\"]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    match xtask::run(["verify-coverage", "--root", seed_str]) {
+        Err(err) => assert!(
+            err.reason().contains("unsafe path traversal"),
+            "expected path-traversal confinement error, got `{}`",
+            err.reason()
+        ),
+        Ok(()) => {
+            return Err("expected traversal path in verify-coverage to fail closed".to_owned());
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = seed.join("outside.rs");
+        fs::write(&outside, "fn outside() {}\n").map_err(|e| e.to_string())?;
+        let link = seed.join("crates/munio-contracts/src/escape.rs");
+        symlink(&outside, &link).map_err(|e| format!("symlink escape: {e}"))?;
+        fs::write(
+            &gates_path,
+            "[coverage.core_decisions]\nminimum_line_percent_per_file = 95\npaths = [\"crates/munio-contracts/src/escape.rs\"]\n",
+        )
+        .map_err(|e| e.to_string())?;
+        match xtask::run(["verify-coverage", "--root", seed_str]) {
+            Err(err) => assert!(
+                err.reason().contains("traverses symlink"),
+                "expected symlink confinement error, got `{}`",
+                err.reason()
+            ),
+            Ok(()) => {
+                return Err("expected symlink target in verify-coverage to fail closed".to_owned());
+            }
+        }
+    }
+
+    Ok(())
+}

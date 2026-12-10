@@ -1,6 +1,34 @@
 //! Cryptographic evidence, bootstrap tree-digest, and quality-gate verification decisions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
+
+/// Validate that a `[coverage.*]` path from `ci/gates.toml` is a normalized repository-relative
+/// POSIX path without absolute prefixes, parent traversals, or redundant dot/slash segments.
+pub(crate) fn validate_coverage_rule_path(path: &str, section: &str) -> Result<(), String> {
+    if path.is_empty()
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains("//")
+        || Path::new(path).is_absolute()
+    {
+        return Err(format!(
+            "coverage section [{section}] declares non-relative or malformed path `{path}`"
+        ));
+    }
+    if path.split('/').any(|seg| seg == "." || seg == "..")
+        || Path::new(path)
+            .components()
+            .any(|comp| !matches!(comp, Component::Normal(_)))
+    {
+        return Err(format!(
+            "coverage section [{section}] declares unsafe path traversal `{path}`"
+        ));
+    }
+    Ok(())
+}
 
 /// A per-file coverage and mutation policy entry parsed from `ci/gates.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +106,7 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
                 format!("coverage section [{sec}] missing minimum_line_percent_per_file")
             })?;
             for path in paths.drain(..) {
+                validate_coverage_rule_path(&path, &sec)?;
                 out.push(CoverageRule {
                     section: sec.clone(),
                     path,
@@ -1414,8 +1443,10 @@ struct FileCoverageReport {
 const MAX_RECONSTRUCTED_COVERAGE_LINES: u64 = 1_000_000;
 
 /// Reconstruct per-line mapped/covered status from sorted LLVM coverage segments using the exact
-/// `LineCoverageStats` semantics from LLVM `CoverageMapping.cpp`, bounded by `summary_count` and
-/// [`MAX_RECONSTRUCTED_COVERAGE_LINES`] so adversarial line gaps cannot allocate unbounded memory.
+/// `LineCoverageStats` semantics from LLVM 23.1.5 `CoverageMapping.cpp` (including wrapped gap
+/// segments and the separate mapping update for counted region-entry segments), bounded by
+/// `summary_count` and [`MAX_RECONSTRUCTED_COVERAGE_LINES`] so adversarial line gaps cannot
+/// allocate unbounded memory.
 fn reconstruct_mapped_lines(
     segments: &[CoverageSegment],
     summary_count: u64,
@@ -1433,7 +1464,6 @@ fn reconstruct_mapped_lines(
         let line = line_segments[0].line;
         if let Some(prev) = wrapped
             && prev.has_count
-            && !prev.is_gap_region
         {
             let gap = line.saturating_sub(prev.line).saturating_sub(1);
             if summary_count
@@ -1453,20 +1483,20 @@ fn reconstruct_mapped_lines(
 
         let start_of_skipped_region =
             !line_segments[0].has_count && line_segments[0].is_region_entry;
-        let wrapped_count = wrapped
-            .filter(|w| w.has_count && !w.is_gap_region)
-            .map(|w| w.count);
+        let wrapped_count = wrapped.filter(|w| w.has_count).map(|w| w.count);
         let wrapped_active = wrapped_count.is_some();
-        let mut has_region_start = false;
+        let mut has_mapped_entry = false;
         let mut exec_count = wrapped_count.unwrap_or(0);
         for seg in line_segments {
-            if !seg.is_gap_region && seg.has_count && seg.is_region_entry {
-                has_region_start = true;
-                exec_count = exec_count.max(seg.count);
+            if seg.has_count && seg.is_region_entry {
+                has_mapped_entry = true;
+                if !seg.is_gap_region {
+                    exec_count = exec_count.max(seg.count);
+                }
             }
         }
 
-        if !start_of_skipped_region && (wrapped_active || has_region_start) {
+        if !start_of_skipped_region && (wrapped_active || has_mapped_entry) {
             if (mapped.len() as u64) >= summary_count {
                 return Err(format!(
                     "malformed llvm-cov json: reconstructed segment line count exceeds summary.lines.count ({summary_count}) for `{filename}`"
@@ -1677,11 +1707,20 @@ enum RustTokKind {
     Comma,
     Eq,
     Colon,
+    Dot,
+    Pipe,
+    Amp,
+    At,
+    ContinuationOp,
+    Lifetime,
     Ident(String),
     RawIdent(String),
     StringLit,
     Other,
 }
+
+const MAX_CFG_PREDICATE_DEPTH: usize = 64;
+const MAX_RUST_SCOPE_DEPTH: usize = 128;
 
 impl RustTokKind {
     fn ident_name(&self) -> Option<&str> {
@@ -1905,9 +1944,10 @@ fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, Stri
             continue;
         }
 
-        // Character literal (`'a'`, `'\''`, `'\u{...}'`) vs lifetime (`'a`, `'static`).
+        // Character literal (`'a'`, `'\''`, `'\u{...}'`) vs lifetime/label (`'a`, `'static`, `'r#lbl`).
         if let Some(after_tick) = rest.strip_prefix('\'') {
             let start_line = line;
+            let mut is_lifetime = false;
             if after_tick.starts_with('\\') {
                 let (next_rest, closed) = scan_quoted_literal(after_tick, '\'', &mut line);
                 if !closed {
@@ -1924,14 +1964,24 @@ fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, Stri
                     && chars.next() == Some('\'')
                 {
                     rest = consume_rust_literal_suffix(chars.as_str());
+                } else if let Some(after_raw) = after_tick.strip_prefix("r#")
+                    && let Some((_, after_lifetime)) = take_rust_ident_prefix(after_raw)
+                {
+                    is_lifetime = true;
+                    rest = after_lifetime;
                 } else if let Some((_, after_lifetime)) = take_rust_ident_prefix(after_tick) {
+                    is_lifetime = true;
                     rest = after_lifetime;
                 } else {
                     rest = after_tick;
                 }
             }
             tokens.push(RustToken {
-                kind: RustTokKind::Other,
+                kind: if is_lifetime {
+                    RustTokKind::Lifetime
+                } else {
+                    RustTokKind::Other
+                },
                 start_line,
                 end_line: line,
             });
@@ -1998,6 +2048,11 @@ fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, Stri
             ',' => RustTokKind::Comma,
             '=' => RustTokKind::Eq,
             ':' => RustTokKind::Colon,
+            '.' => RustTokKind::Dot,
+            '|' => RustTokKind::Pipe,
+            '&' => RustTokKind::Amp,
+            '@' => RustTokKind::At,
+            '?' | '+' | '/' | '%' | '^' => RustTokKind::ContinuationOp,
             _ => RustTokKind::Other,
         };
         tokens.push(RustToken {
@@ -2010,65 +2065,93 @@ fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, Stri
     Ok(tokens)
 }
 
-fn find_matching_delim(tokens: &[RustToken], open_idx: usize, path: &str) -> Result<usize, String> {
-    let open = &tokens[open_idx].kind;
-    let close = match open {
-        RustTokKind::LBrace => RustTokKind::RBrace,
-        RustTokKind::LParen => RustTokKind::RParen,
-        RustTokKind::LBracket => RustTokKind::RBracket,
-        _ => {
-            return Err(format!(
-                "malformed rust source `{path}`: expected opening delimiter at line {}",
-                tokens[open_idx].start_line
-            ));
-        }
-    };
-    let mut stack = vec![close];
-    for (idx, tok) in tokens.iter().enumerate().skip(open_idx + 1) {
+fn precompute_matching_delims(
+    tokens: &[RustToken],
+    path: &str,
+) -> Result<Vec<Option<usize>>, String> {
+    let mut pairs = vec![None; tokens.len()];
+    let mut stack: Vec<(usize, RustTokKind)> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
         match tok.kind {
-            RustTokKind::LBrace => stack.push(RustTokKind::RBrace),
-            RustTokKind::LParen => stack.push(RustTokKind::RParen),
-            RustTokKind::LBracket => stack.push(RustTokKind::RBracket),
+            RustTokKind::LBrace | RustTokKind::LParen | RustTokKind::LBracket => {
+                if stack.len() >= MAX_RUST_SCOPE_DEPTH {
+                    return Err(format!(
+                        "malformed rust source `{path}`: delimiter nesting depth exceeds {MAX_RUST_SCOPE_DEPTH} at line {}",
+                        tok.start_line
+                    ));
+                }
+                let expected_close = match tok.kind {
+                    RustTokKind::LBrace => RustTokKind::RBrace,
+                    RustTokKind::LParen => RustTokKind::RParen,
+                    _ => RustTokKind::RBracket,
+                };
+                stack.push((idx, expected_close));
+            }
             RustTokKind::RBrace | RustTokKind::RParen | RustTokKind::RBracket => {
-                let expected = stack.pop();
-                if expected.as_ref() != Some(&tok.kind) {
+                let Some((open_idx, expected_close)) = stack.pop() else {
+                    return Err(format!(
+                        "malformed rust source `{path}`: unexpected closing delimiter at line {}",
+                        tok.start_line
+                    ));
+                };
+                if expected_close != tok.kind {
                     return Err(format!(
                         "malformed rust source `{path}`: mismatched delimiter at line {}",
                         tok.start_line
                     ));
                 }
-                if stack.is_empty() {
-                    return Ok(idx);
-                }
+                pairs[open_idx] = Some(idx);
             }
             _ => {}
         }
     }
-    Err(format!(
-        "malformed rust source `{path}`: unclosed delimiter opened at line {}",
-        tokens[open_idx].start_line
-    ))
+    if let Some((open_idx, _)) = stack.pop() {
+        return Err(format!(
+            "malformed rust source `{path}`: unclosed delimiter opened at line {}",
+            tokens[open_idx].start_line
+        ));
+    }
+    Ok(pairs)
 }
 
-fn split_top_level_commas(tokens: &[RustToken]) -> Vec<&[RustToken]> {
+fn matching_delim(
+    match_delim: &[Option<usize>],
+    tokens: &[RustToken],
+    open_idx: usize,
+    limit: usize,
+    path: &str,
+) -> Result<usize, String> {
+    match match_delim.get(open_idx).copied().flatten() {
+        Some(close) if close < limit => Ok(close),
+        _ => Err(format!(
+            "malformed rust source `{path}`: expected matched opening delimiter at line {}",
+            tokens[open_idx].start_line
+        )),
+    }
+}
+
+fn split_top_level_comma_ranges(
+    tokens: &[RustToken],
+    match_delim: &[Option<usize>],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
     let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    for (idx, tok) in tokens.iter().enumerate() {
-        match tok.kind {
-            RustTokKind::LParen | RustTokKind::LBracket | RustTokKind::LBrace => depth += 1,
-            RustTokKind::RParen | RustTokKind::RBracket | RustTokKind::RBrace => {
-                depth = depth.saturating_sub(1);
-            }
-            RustTokKind::Comma if depth == 0 => {
-                parts.push(&tokens[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
+    let mut part_start = start;
+    let mut skip_until = start;
+    for idx in start..end {
+        if idx < skip_until {
+            continue;
+        }
+        if let Some(close) = match_delim[idx] {
+            skip_until = close;
+        } else if tokens[idx].kind == RustTokKind::Comma {
+            parts.push((part_start, idx));
+            part_start = idx + 1;
         }
     }
-    if start < tokens.len() {
-        parts.push(&tokens[start..]);
+    if part_start < end {
+        parts.push((part_start, end));
     }
     parts
 }
@@ -2115,19 +2198,32 @@ fn parse_leading_rust_path(tokens: &[RustToken]) -> (Option<&str>, usize) {
     (last_seg, tokens.len() - rest.len())
 }
 
-fn eval_cfg_predicate(tokens: &[RustToken], path: &str) -> Result<TriBool, String> {
-    if tokens.is_empty() {
+fn eval_cfg_predicate(
+    tokens: &[RustToken],
+    match_delim: &[Option<usize>],
+    start: usize,
+    end: usize,
+    depth: usize,
+    path: &str,
+) -> Result<TriBool, String> {
+    if depth > MAX_CFG_PREDICATE_DEPTH {
+        return Err(format!(
+            "malformed `#[cfg(...)]` predicate nesting depth exceeds {MAX_CFG_PREDICATE_DEPTH} in `{path}`"
+        ));
+    }
+    let slice = &tokens[start..end];
+    if slice.is_empty() {
         return Err(format!("malformed `#[cfg(...)]` predicate in `{path}`"));
     }
-    let Some(name) = tokens[0].kind.ident_name() else {
+    let Some(name) = slice[0].kind.ident_name() else {
         return Err(format!(
             "malformed `#[cfg(...)]` predicate at line {} in `{path}`",
-            tokens[0].start_line
+            slice[0].start_line
         ));
     };
 
     // Bare identifier (`test`, `true`, `false`, `unix`, `windows`, `kani`, ...).
-    if tokens.len() == 1 {
+    if slice.len() == 1 {
         return Ok(match name {
             "true" => TriBool::True,
             "false" | "test" => TriBool::False,
@@ -2137,7 +2233,7 @@ fn eval_cfg_predicate(tokens: &[RustToken], path: &str) -> Result<TriBool, Strin
 
     // Key-value atom (`feature = "..."`, `target_os = "..."`, ...).
     if matches!(
-        tokens,
+        slice,
         [
             _,
             RustToken {
@@ -2155,55 +2251,73 @@ fn eval_cfg_predicate(tokens: &[RustToken], path: &str) -> Result<TriBool, Strin
 
     // Combinator (`not(...)`, `all(...)`, `any(...)`).
     if matches!(
-        tokens.get(1),
+        slice.get(1),
         Some(RustToken {
             kind: RustTokKind::LParen,
             ..
         })
     ) {
-        let close = find_matching_delim(tokens, 1, path)?;
-        if close + 1 != tokens.len() {
+        let close = matching_delim(match_delim, tokens, start + 1, end, path)?;
+        if close + 1 != end {
             return Err(format!(
                 "malformed `#[cfg(...)]` trailing tokens at line {} in `{path}`",
                 tokens[close].end_line
             ));
         }
-        let args = split_top_level_commas(&tokens[2..close]);
+        let args = split_top_level_comma_ranges(tokens, match_delim, start + 2, close);
 
         return match name {
             "not" => {
                 if args.len() != 1 {
                     return Err(format!(
                         "malformed `#[cfg(not(...))]` arity at line {} in `{path}`",
-                        tokens[0].start_line
+                        slice[0].start_line
                     ));
                 }
-                Ok(eval_cfg_predicate(args[0], path)?.not())
+                let (arg_start, arg_end) = args[0];
+                Ok(
+                    eval_cfg_predicate(tokens, match_delim, arg_start, arg_end, depth + 1, path)?
+                        .not(),
+                )
             }
             "all" => {
                 let mut acc = TriBool::True;
-                for arg in args {
-                    acc = acc.and(eval_cfg_predicate(arg, path)?);
+                for (arg_start, arg_end) in args {
+                    acc = acc.and(eval_cfg_predicate(
+                        tokens,
+                        match_delim,
+                        arg_start,
+                        arg_end,
+                        depth + 1,
+                        path,
+                    )?);
                 }
                 Ok(acc)
             }
             "any" => {
                 let mut acc = TriBool::False;
-                for arg in args {
-                    acc = acc.or(eval_cfg_predicate(arg, path)?);
+                for (arg_start, arg_end) in args {
+                    acc = acc.or(eval_cfg_predicate(
+                        tokens,
+                        match_delim,
+                        arg_start,
+                        arg_end,
+                        depth + 1,
+                        path,
+                    )?);
                 }
                 Ok(acc)
             }
             other => Err(format!(
                 "unsupported `#[cfg({other}(...))]` combinator at line {} in `{path}`",
-                tokens[0].start_line
+                slice[0].start_line
             )),
         };
     }
 
     Err(format!(
         "unsupported `#[cfg(...)]` syntax at line {} in `{path}`",
-        tokens[0].start_line
+        slice[0].start_line
     ))
 }
 
@@ -2213,11 +2327,19 @@ enum AttrTestEffect {
     IncludesProduction,
 }
 
-fn classify_attribute_body(body: &[RustToken], path: &str) -> Result<AttrTestEffect, String> {
-    let (Some(last_seg), pos) = parse_leading_rust_path(body) else {
+fn classify_attribute_body(
+    tokens: &[RustToken],
+    match_delim: &[Option<usize>],
+    body_start: usize,
+    body_end: usize,
+    path: &str,
+) -> Result<AttrTestEffect, String> {
+    let body = &tokens[body_start..body_end];
+    let (Some(last_seg), rel_pos) = parse_leading_rust_path(body) else {
         return Ok(AttrTestEffect::IncludesProduction);
     };
-    let next_kind = body.get(pos).map(|t| &t.kind);
+    let pos = body_start + rel_pos;
+    let next_kind = tokens.get(pos).filter(|_| pos < body_end).map(|t| &t.kind);
 
     // `#[test]` or `#[::core::prelude::v1::test]` (bare or parenthesized test attribute).
     if last_seg == "test" && matches!(next_kind, None | Some(RustTokKind::LParen)) {
@@ -2226,14 +2348,14 @@ fn classify_attribute_body(body: &[RustToken], path: &str) -> Result<AttrTestEff
 
     // `#[cfg(...)]` or `#[::core::cfg(...)]`.
     if last_seg == "cfg" && matches!(next_kind, Some(RustTokKind::LParen)) {
-        let close = find_matching_delim(body, pos, path)?;
-        if close + 1 != body.len() {
+        let close = matching_delim(match_delim, tokens, pos, body_end, path)?;
+        if close + 1 != body_end {
             return Err(format!(
                 "malformed `#[cfg(...)]` attribute at line {} in `{path}`",
                 body[0].start_line
             ));
         }
-        let prod_eval = eval_cfg_predicate(&body[pos + 1..close], path)?;
+        let prod_eval = eval_cfg_predicate(tokens, match_delim, pos + 1, close, 0, path)?;
         return Ok(if prod_eval == TriBool::False {
             AttrTestEffect::TestOnly
         } else {
@@ -2244,17 +2366,17 @@ fn classify_attribute_body(body: &[RustToken], path: &str) -> Result<AttrTestEff
     // `#[cfg_attr(pred, attr1, attr2, ...)]`: fail closed if a nested attribute expands to `cfg`,
     // `cfg_attr`, or `test` so test-only gating cannot be smuggled through `cfg_attr`.
     if last_seg == "cfg_attr" && matches!(next_kind, Some(RustTokKind::LParen)) {
-        let close = find_matching_delim(body, pos, path)?;
-        if close + 1 != body.len() {
+        let close = matching_delim(match_delim, tokens, pos, body_end, path)?;
+        if close + 1 != body_end {
             return Err(format!(
                 "malformed `#[cfg_attr(...)]` attribute at line {} in `{path}`",
                 body[0].start_line
             ));
         }
-        let args = split_top_level_commas(&body[pos + 1..close]);
+        let args = split_top_level_comma_ranges(tokens, match_delim, pos + 1, close);
         if let Some((_, nested_attrs)) = args.split_first() {
-            for sub in nested_attrs {
-                if let (Some(seg), _) = parse_leading_rust_path(sub)
+            for &(sub_start, sub_end) in nested_attrs {
+                if let (Some(seg), _) = parse_leading_rust_path(&tokens[sub_start..sub_end])
                     && matches!(seg, "cfg" | "cfg_attr" | "test")
                 {
                     return Err(format!(
@@ -2348,19 +2470,193 @@ fn is_macro_rules_def_at(scope: &[RustToken], idx: usize) -> bool {
     )
 }
 
-fn skip_delim_group(scope: &[RustToken], open_idx: usize, path: &str) -> Result<usize, String> {
-    Ok(find_matching_delim(scope, open_idx, path)? + 1)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    General,
+    EnumBody,
+    TypeFields,
+}
+
+fn finish_block_expr_end(scope: &[RustToken], end: usize, path: &str) -> Result<usize, String> {
+    let next = scope.get(end);
+    let is_unsupported_continuation = match next.map(|t| &t.kind) {
+        Some(RustTokKind::ContinuationOp | RustTokKind::Eq | RustTokKind::RAngle) => true,
+        Some(RustTokKind::Ident(w)) if w == "as" => true,
+        Some(RustTokKind::Dot) => {
+            !matches!(scope.get(end + 1).map(|t| &t.kind), Some(RustTokKind::Dot))
+        }
+        Some(RustTokKind::Bang) => {
+            matches!(scope.get(end + 1).map(|t| &t.kind), Some(RustTokKind::Eq))
+        }
+        _ => false,
+    };
+    if is_unsupported_continuation {
+        return Err(format!(
+            "unsupported continuation after attributed block expression at line {} in `{path}`",
+            scope[end].start_line
+        ));
+    }
+    Ok(consume_optional_stmt_terminator(scope, end))
+}
+
+fn is_turbofish_at(scope: &[RustToken], idx: usize) -> bool {
+    matches!(
+        scope.get(idx..idx + 3),
+        Some([
+            RustToken {
+                kind: RustTokKind::Colon,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::Colon,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::LAngle,
+                ..
+            },
+        ])
+    )
+}
+
+fn is_prefix_qpath_position(scope: &[RustToken], base: usize, idx: usize) -> bool {
+    if idx == base {
+        return true;
+    }
+    match &scope[idx - 1].kind {
+        RustTokKind::Pipe
+        | RustTokKind::Amp
+        | RustTokKind::At
+        | RustTokKind::Eq
+        | RustTokKind::Bang => true,
+        RustTokKind::Colon => idx < base + 2 || scope[idx - 2].kind != RustTokKind::Colon,
+        RustTokKind::Ident(w) => {
+            matches!(
+                w.as_str(),
+                "mut" | "ref" | "if" | "in" | "return" | "break" | "else"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn skip_balanced_angles(
+    tokens: &[RustToken],
+    match_delim: &[Option<usize>],
+    open_idx: usize,
+    limit: usize,
+    require_qpath_colons: bool,
+    path: &str,
+) -> Result<usize, String> {
+    let scope = &tokens[..limit];
+    let mut angle_depth: usize = 1;
+    let mut skip_until: usize = 0;
+    for (idx, tok) in scope.iter().enumerate().skip(open_idx + 1) {
+        if idx < skip_until {
+            continue;
+        }
+        match tok.kind {
+            RustTokKind::LParen | RustTokKind::LBracket | RustTokKind::LBrace => {
+                skip_until = matching_delim(match_delim, tokens, idx, limit, path)?;
+            }
+            RustTokKind::Minus
+                if matches!(
+                    scope.get(idx + 1).map(|t| &t.kind),
+                    Some(RustTokKind::RAngle)
+                ) =>
+            {
+                skip_until = idx + 2;
+            }
+            RustTokKind::LAngle => {
+                angle_depth += 1;
+                if angle_depth > MAX_RUST_SCOPE_DEPTH {
+                    return Err(format!(
+                        "malformed rust source `{path}`: generic angle nesting depth exceeds {MAX_RUST_SCOPE_DEPTH} at line {}",
+                        tok.start_line
+                    ));
+                }
+            }
+            RustTokKind::RAngle => {
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    if require_qpath_colons {
+                        if matches!(
+                            scope.get(idx + 1..idx + 3),
+                            Some([
+                                RustToken {
+                                    kind: RustTokKind::Colon,
+                                    ..
+                                },
+                                RustToken {
+                                    kind: RustTokKind::Colon,
+                                    ..
+                                },
+                            ])
+                        ) {
+                            return Ok(idx + 3);
+                        }
+                        return Err(format!(
+                            "malformed rust source `{path}`: expected `::` after qualified path at line {}",
+                            tok.end_line
+                        ));
+                    }
+                    return Ok(idx + 1);
+                }
+            }
+            RustTokKind::Semi => {
+                return Err(format!(
+                    "malformed rust source `{path}`: unclosed generic angle bracket opened at line {}",
+                    tokens[open_idx].start_line
+                ));
+            }
+            RustTokKind::Eq
+                if matches!(
+                    scope.get(idx + 1).map(|t| &t.kind),
+                    Some(RustTokKind::RAngle)
+                ) =>
+            {
+                return Err(format!(
+                    "malformed rust source `{path}`: unclosed generic angle bracket opened at line {}",
+                    tokens[open_idx].start_line
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(format!(
+        "malformed rust source `{path}`: unclosed generic angle bracket opened at line {}",
+        tokens[open_idx].start_line
+    ))
+}
+
+fn skip_delim_group(
+    tokens: &[RustToken],
+    match_delim: &[Option<usize>],
+    open_idx: usize,
+    limit: usize,
+    path: &str,
+) -> Result<usize, String> {
+    Ok(matching_delim(match_delim, tokens, open_idx, limit, path)? + 1)
 }
 
 fn find_item_end(
     tokens: &[RustToken],
+    match_delim: &[Option<usize>],
     start: usize,
     limit: usize,
+    scope_kind: ScopeKind,
+    depth: usize,
     path: &str,
 ) -> Result<usize, String> {
     if start >= limit {
         return Err(format!(
             "malformed rust source `{path}`: dangling attribute with no target item"
+        ));
+    }
+    if depth > MAX_RUST_SCOPE_DEPTH {
+        return Err(format!(
+            "malformed rust source `{path}`: item nesting depth exceeds {MAX_RUST_SCOPE_DEPTH} at line {}",
+            tokens[start].start_line
         ));
     }
     let scope = &tokens[..limit];
@@ -2379,7 +2675,7 @@ fn find_item_end(
                     scope.get(after_pub).map(|t| &t.kind),
                     Some(RustTokKind::LParen)
                 ) {
-                    skip_delim_group(scope, after_pub, path)?
+                    skip_delim_group(tokens, match_delim, after_pub, limit, path)?
                 } else {
                     after_pub
                 };
@@ -2428,16 +2724,46 @@ fn find_item_end(
         }
     }
 
-    // Block expression or `extern "C" { ... }` / `unsafe { ... }` / `const { ... }` / `async move { ... }`.
+    // Optional label prefix (`'label:` or `'r#label:`) on labeled blocks and loops.
+    let has_label = scan == start
+        && matches!(
+            scope.get(scan..scan + 2),
+            Some([
+                RustToken {
+                    kind: RustTokKind::Lifetime,
+                    ..
+                },
+                RustToken {
+                    kind: RustTokKind::Colon,
+                    ..
+                },
+            ])
+        )
+        && !matches!(
+            scope.get(scan + 2).map(|t| &t.kind),
+            Some(RustTokKind::Colon)
+        );
+    if has_label {
+        scan += 2;
+    }
+
+    // Block expression or `extern "C" { ... }` / `unsafe { ... }` / `const { ... }` / `async move { ... }` / `'b: { ... }`.
     if matches!(scope.get(scan).map(|t| &t.kind), Some(RustTokKind::LBrace)) {
-        let end = skip_delim_group(scope, scan, path)?;
-        return Ok(consume_optional_stmt_terminator(scope, end));
+        let end = skip_delim_group(tokens, match_delim, scan, limit, path)?;
+        return finish_block_expr_end(scope, end, path);
     }
 
     let leading_kw = scope.get(scan).and_then(|t| match &t.kind {
         RustTokKind::Ident(w) => Some(w.as_str()),
         _ => None,
     });
+
+    if has_label && !matches!(leading_kw, Some("loop" | "while" | "for")) {
+        return Err(format!(
+            "malformed rust source `{path}`: unsupported labeled expression at line {}",
+            scope[start].start_line
+        ));
+    }
 
     // Semicolon-terminated items (`const`, `static`, `type`, `use`, `let`).
     if matches!(
@@ -2451,7 +2777,7 @@ fn find_item_end(
             }
             match tok.kind {
                 RustTokKind::LBrace | RustTokKind::LParen | RustTokKind::LBracket => {
-                    skip_until = skip_delim_group(scope, idx, path)?;
+                    skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
                 }
                 RustTokKind::Semi => return Ok(idx + 1),
                 _ => {}
@@ -2465,21 +2791,20 @@ fn find_item_end(
     }
 
     // Brace-or-semicolon items (`fn`, `mod`, `struct`, `enum`, `union`, `trait`, `impl`, `macro_rules`).
-    // Track generic angle depth (ignoring `->`) so const-generic expressions such as
+    // Skip balanced generic angle lists (ignoring `->`) so const-generic expressions such as
     // `impl<const N: usize> Foo<{ N + 1 }> { ... }` never terminate on the inner `{ N + 1 }`.
     if matches!(
         leading_kw,
         Some("fn" | "mod" | "struct" | "enum" | "union" | "trait" | "impl" | "macro_rules")
     ) {
         let mut skip_until = scan;
-        let mut angle_depth: usize = 0;
         for (idx, tok) in scope.iter().enumerate().skip(scan) {
             if idx < skip_until {
                 continue;
             }
             match tok.kind {
                 RustTokKind::LParen | RustTokKind::LBracket => {
-                    skip_until = skip_delim_group(scope, idx, path)?;
+                    skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
                 }
                 RustTokKind::Minus
                     if matches!(
@@ -2490,19 +2815,13 @@ fn find_item_end(
                     skip_until = idx + 2;
                 }
                 RustTokKind::LAngle => {
-                    angle_depth += 1;
-                }
-                RustTokKind::RAngle => {
-                    angle_depth = angle_depth.saturating_sub(1);
+                    skip_until =
+                        skip_balanced_angles(tokens, match_delim, idx, limit, false, path)?;
                 }
                 RustTokKind::LBrace => {
-                    let after_brace = skip_delim_group(scope, idx, path)?;
-                    if angle_depth == 0 {
-                        return Ok(after_brace);
-                    }
-                    skip_until = after_brace;
+                    return skip_delim_group(tokens, match_delim, idx, limit, path);
                 }
-                RustTokKind::Semi if angle_depth == 0 => return Ok(idx + 1),
+                RustTokKind::Semi => return Ok(idx + 1),
                 _ => {}
             }
         }
@@ -2520,12 +2839,20 @@ fn find_item_end(
             if idx < skip_until {
                 continue;
             }
+            if is_turbofish_at(scope, idx) {
+                skip_until =
+                    skip_balanced_angles(tokens, match_delim, idx + 2, limit, false, path)?;
+                continue;
+            }
             match tok.kind {
                 RustTokKind::LParen | RustTokKind::LBracket => {
-                    skip_until = skip_delim_group(scope, idx, path)?;
+                    skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
+                }
+                RustTokKind::LAngle if is_prefix_qpath_position(scope, scan, idx) => {
+                    skip_until = skip_balanced_angles(tokens, match_delim, idx, limit, true, path)?;
                 }
                 RustTokKind::LBrace => {
-                    let after_brace = skip_delim_group(scope, idx, path)?;
+                    let after_brace = skip_delim_group(tokens, match_delim, idx, limit, path)?;
                     if leading_kw == Some("if")
                         && matches!(
                             scope.get(after_brace).map(|t| &t.kind),
@@ -2535,22 +2862,37 @@ fn find_item_end(
                         skip_until = after_brace;
                         continue;
                     }
-                    return Ok(consume_optional_stmt_terminator(scope, after_brace));
+                    return finish_block_expr_end(scope, after_brace, path);
                 }
                 _ => {}
             }
         }
+        return Err(format!(
+            "malformed rust source `{path}`: unterminated `{}` expression at line {}",
+            leading_kw.unwrap_or("control"),
+            scope[start].start_line
+        ));
     }
 
-    // Expression statements, struct fields, enum variants, match arms, or macro invocations.
-    let mut skip_until = start;
-    for (idx, tok) in scope.iter().enumerate().skip(start) {
+    // Expression statements, struct/param fields, enum variants, match arms, or macro invocations.
+    let mut skip_until = scan;
+    for (idx, tok) in scope.iter().enumerate().skip(scan) {
         if idx < skip_until {
+            continue;
+        }
+        if is_turbofish_at(scope, idx) {
+            skip_until = skip_balanced_angles(tokens, match_delim, idx + 2, limit, false, path)?;
             continue;
         }
         match tok.kind {
             RustTokKind::LParen | RustTokKind::LBracket => {
-                skip_until = skip_delim_group(scope, idx, path)?;
+                skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
+            }
+            RustTokKind::LAngle if scope_kind == ScopeKind::TypeFields => {
+                skip_until = skip_balanced_angles(tokens, match_delim, idx, limit, false, path)?;
+            }
+            RustTokKind::LAngle if is_prefix_qpath_position(scope, scan, idx) => {
+                skip_until = skip_balanced_angles(tokens, match_delim, idx, limit, true, path)?;
             }
             RustTokKind::Eq
                 if matches!(
@@ -2560,14 +2902,22 @@ fn find_item_end(
             {
                 // Match arm `pattern => expr`: delegate to `find_item_end` at the arm body so
                 // block-bodied arms (`{ ... }`, `unsafe/const/async [move] { ... }`,
-                // `if/match/for/while/loop ...`) terminate without requiring a trailing comma.
-                return find_item_end(scope, idx + 2, limit, path);
+                // `'b: { ... }`, `['l:] if/match/for/while/loop ...`) terminate cleanly.
+                return find_item_end(
+                    tokens,
+                    match_delim,
+                    idx + 2,
+                    limit,
+                    ScopeKind::General,
+                    depth + 1,
+                    path,
+                );
             }
             RustTokKind::LBrace => {
                 let prev_is_bang = scope[start..idx]
                     .last()
                     .is_some_and(|prev| prev.kind == RustTokKind::Bang);
-                let after_brace = skip_delim_group(scope, idx, path)?;
+                let after_brace = skip_delim_group(tokens, match_delim, idx, limit, path)?;
                 if prev_is_bang {
                     return Ok(consume_optional_stmt_terminator(scope, after_brace));
                 }
@@ -2582,6 +2932,7 @@ fn find_item_end(
 
 struct RustScopeScan<'a> {
     tokens: &'a [RustToken],
+    match_delim: &'a [Option<usize>],
     has_prod: &'a mut [bool],
     has_test_only: &'a mut [bool],
     path: &'a str,
@@ -2594,6 +2945,7 @@ impl RustScopeScan<'_> {
         end: usize,
         scope_start_line: usize,
         scope_end_line: usize,
+        scope_kind: ScopeKind,
     ) -> Result<(), String> {
         let scope = &self.tokens[..end];
         let path = self.path;
@@ -2605,8 +2957,8 @@ impl RustScopeScan<'_> {
                 continue;
             }
             if is_inner_attr_at(scope, probe) {
-                let close = find_matching_delim(scope, probe + 2, path)?;
-                if classify_attribute_body(&scope[probe + 3..close], path)?
+                let close = matching_delim(self.match_delim, self.tokens, probe + 2, end, path)?;
+                if classify_attribute_body(self.tokens, self.match_delim, probe + 3, close, path)?
                     == AttrTestEffect::TestOnly
                 {
                     mark_lines(self.has_test_only, scope_start_line, scope_end_line);
@@ -2617,19 +2969,20 @@ impl RustScopeScan<'_> {
                 tok.kind,
                 RustTokKind::LBrace | RustTokKind::LParen | RustTokKind::LBracket
             ) {
-                skip_until = find_matching_delim(scope, probe, path)?;
+                skip_until = matching_delim(self.match_delim, self.tokens, probe, end, path)?;
             }
         }
 
         // Pass 2: walk items, attributes, and nested delimited scopes.
         let mut skip_until = start;
+        let mut pending_item_kw: Option<&str> = None;
         for (idx, tok) in scope.iter().enumerate().skip(start) {
             if idx < skip_until {
                 continue;
             }
             // Inner attribute `#![...]` (already proven non-test-only in pass 1).
             if is_inner_attr_at(scope, idx) {
-                let close = find_matching_delim(scope, idx + 2, path)?;
+                let close = matching_delim(self.match_delim, self.tokens, idx + 2, end, path)?;
                 mark_lines(self.has_prod, scope[idx].start_line, scope[close].end_line);
                 skip_until = close + 1;
                 continue;
@@ -2638,9 +2991,10 @@ impl RustScopeScan<'_> {
             // Skip `macro_rules! name <delim>` definitions as opaque production tokens so macro
             // pattern metavariables like `#[cfg($x:meta)]` are never misread as real cfg attributes.
             if is_macro_rules_def_at(scope, idx) {
-                let close = find_matching_delim(scope, idx + 3, path)?;
+                let close = matching_delim(self.match_delim, self.tokens, idx + 3, end, path)?;
                 mark_lines(self.has_prod, scope[idx].start_line, scope[close].end_line);
                 skip_until = close + 1;
+                pending_item_kw = None;
                 continue;
             }
 
@@ -2651,9 +3005,15 @@ impl RustScopeScan<'_> {
                 let mut group_end_line = scope[group_start].end_line;
                 let mut is_test_only = false;
                 while is_outer_attr_at(scope, attr_idx) {
-                    let close = find_matching_delim(scope, attr_idx + 1, path)?;
-                    if classify_attribute_body(&scope[attr_idx + 2..close], path)?
-                        == AttrTestEffect::TestOnly
+                    let close =
+                        matching_delim(self.match_delim, self.tokens, attr_idx + 1, end, path)?;
+                    if classify_attribute_body(
+                        self.tokens,
+                        self.match_delim,
+                        attr_idx + 2,
+                        close,
+                        path,
+                    )? == AttrTestEffect::TestOnly
                     {
                         is_test_only = true;
                     }
@@ -2661,11 +3021,20 @@ impl RustScopeScan<'_> {
                     attr_idx = close + 1;
                 }
                 if is_test_only {
-                    let item_end = find_item_end(scope, attr_idx, end, path)?;
+                    let item_end = find_item_end(
+                        self.tokens,
+                        self.match_delim,
+                        attr_idx,
+                        end,
+                        scope_kind,
+                        0,
+                        path,
+                    )?;
                     let span_start = scope[group_start].start_line;
                     let span_end = scope[item_end - 1].end_line;
                     mark_lines(self.has_test_only, span_start, span_end);
                     skip_until = item_end;
+                    pending_item_kw = None;
                 } else {
                     mark_lines(self.has_prod, scope[group_start].start_line, group_end_line);
                     skip_until = attr_idx;
@@ -2673,23 +3042,91 @@ impl RustScopeScan<'_> {
                 continue;
             }
 
-            match tok.kind {
-                RustTokKind::LBrace | RustTokKind::LParen | RustTokKind::LBracket => {
-                    let close = find_matching_delim(scope, idx, path)?;
-                    mark_lines(self.has_prod, scope[idx].start_line, scope[idx].end_line);
-                    mark_lines(
-                        self.has_prod,
-                        scope[close].start_line,
-                        scope[close].end_line,
-                    );
-                    self.scan_scope(idx + 1, close, scope[idx].start_line, scope[close].end_line)?;
-                    skip_until = close + 1;
+            match &tok.kind {
+                RustTokKind::Ident(w)
+                    if matches!(w.as_str(), "struct" | "union" | "enum" | "fn") =>
+                {
+                    pending_item_kw = Some(w.as_str());
+                    mark_lines(self.has_prod, tok.start_line, tok.end_line);
                 }
-                RustTokKind::RBrace | RustTokKind::RParen | RustTokKind::RBracket => {
-                    return Err(format!(
-                        "malformed rust source `{path}`: unexpected closing delimiter at line {}",
-                        tok.start_line
-                    ));
+                RustTokKind::Semi => {
+                    pending_item_kw = None;
+                    mark_lines(self.has_prod, tok.start_line, tok.end_line);
+                }
+                RustTokKind::LBrace => {
+                    let close = matching_delim(self.match_delim, self.tokens, idx, end, path)?;
+                    let prev_is_ident = scope[start..idx].last().is_some_and(|t| {
+                        matches!(t.kind, RustTokKind::Ident(_) | RustTokKind::RawIdent(_))
+                    });
+                    let child_kind = match (pending_item_kw.take(), scope_kind) {
+                        (Some("struct" | "union"), _) => ScopeKind::TypeFields,
+                        (None, ScopeKind::EnumBody) if prev_is_ident => ScopeKind::TypeFields,
+                        (Some("enum"), _) => ScopeKind::EnumBody,
+                        _ => ScopeKind::General,
+                    };
+                    mark_lines(self.has_prod, scope[idx].start_line, scope[idx].end_line);
+                    self.scan_scope(
+                        idx + 1,
+                        close,
+                        scope[idx].start_line,
+                        scope[close].end_line,
+                        child_kind,
+                    )?;
+                    skip_until = close;
+                }
+                RustTokKind::LParen => {
+                    let close = matching_delim(self.match_delim, self.tokens, idx, end, path)?;
+                    let next_kind = scope.get(close + 1).map(|t| &t.kind);
+                    let next_is_where =
+                        matches!(next_kind, Some(RustTokKind::Ident(w)) if w == "where");
+                    let prev_is_ident = scope[start..idx].last().is_some_and(|t| {
+                        matches!(t.kind, RustTokKind::Ident(_) | RustTokKind::RawIdent(_))
+                    });
+                    let child_kind = match (pending_item_kw, scope_kind) {
+                        (Some("struct"), _)
+                            if next_is_where || matches!(next_kind, Some(RustTokKind::Semi)) =>
+                        {
+                            pending_item_kw = None;
+                            ScopeKind::TypeFields
+                        }
+                        (Some("fn"), _)
+                            if next_is_where
+                                || matches!(
+                                    next_kind,
+                                    Some(
+                                        RustTokKind::Minus
+                                            | RustTokKind::LBrace
+                                            | RustTokKind::Semi
+                                    )
+                                ) =>
+                        {
+                            pending_item_kw = None;
+                            ScopeKind::TypeFields
+                        }
+                        (None, ScopeKind::EnumBody) if prev_is_ident => ScopeKind::TypeFields,
+                        _ => ScopeKind::General,
+                    };
+                    mark_lines(self.has_prod, scope[idx].start_line, scope[idx].end_line);
+                    self.scan_scope(
+                        idx + 1,
+                        close,
+                        scope[idx].start_line,
+                        scope[close].end_line,
+                        child_kind,
+                    )?;
+                    skip_until = close;
+                }
+                RustTokKind::LBracket => {
+                    let close = matching_delim(self.match_delim, self.tokens, idx, end, path)?;
+                    mark_lines(self.has_prod, scope[idx].start_line, scope[idx].end_line);
+                    self.scan_scope(
+                        idx + 1,
+                        close,
+                        scope[idx].start_line,
+                        scope[close].end_line,
+                        ScopeKind::General,
+                    )?;
+                    skip_until = close;
                 }
                 _ => {
                     mark_lines(self.has_prod, tok.start_line, tok.end_line);
@@ -2714,6 +3151,7 @@ fn classify_test_only_rust_lines(
 ) -> Result<(usize, BTreeSet<u64>), String> {
     let total_lines = source.lines().count();
     let tokens = tokenize_rust_source(source, path)?;
+    let match_delim = precompute_matching_delims(&tokens, path)?;
     if total_lines == 0 {
         return Ok((0, BTreeSet::new()));
     }
@@ -2721,11 +3159,12 @@ fn classify_test_only_rust_lines(
     let mut has_test_only = vec![false; total_lines];
     let mut scanner = RustScopeScan {
         tokens: &tokens,
+        match_delim: &match_delim,
         has_prod: &mut has_prod,
         has_test_only: &mut has_test_only,
         path,
     };
-    scanner.scan_scope(0, tokens.len(), 1, total_lines)?;
+    scanner.scan_scope(0, tokens.len(), 1, total_lines, ScopeKind::General)?;
 
     let mut test_only_lines = BTreeSet::new();
     for line_idx in 0..total_lines {
@@ -4990,12 +5429,19 @@ mutation_requirement = "none"
                 is_gap_region: false,
             },
         ];
-        let reconstructed = reconstruct_mapped_lines(&complex_segs, 4, "complex.rs");
-        // Lines 1 & 2 covered via wrapped segment; line 3 skipped (unmapped); line 4 gap-only
-        // (unmapped); line 5 max(0, 3) = 3 (covered); line 6 wrapped from line 5 (covered).
+        let reconstructed = reconstruct_mapped_lines(&complex_segs, 5, "complex.rs");
+        // Lines 1 & 2 covered via wrapped segment; line 3 skipped (unmapped); line 4 counted
+        // gap-region entry (mapped, count 0 per LLVM 23.1.5 `LineCoverageStats`); line 5
+        // max(0, 3) = 3 (covered); line 6 wrapped from line 5 (covered).
         assert_eq!(
             reconstructed,
-            Ok(BTreeMap::from([(1, true), (2, true), (5, true), (6, true)]))
+            Ok(BTreeMap::from([
+                (1, true),
+                (2, true),
+                (4, false),
+                (5, true),
+                (6, true),
+            ]))
         );
 
         // 5-element segment tuple (without optional `is_gap_region`) must also parse cleanly.
@@ -7152,18 +7598,34 @@ VERIFICATION:- SUCCESSFUL
         ));
 
         // Gap-region tail does not activate wrapping into subsequent lines, and standalone
-        // gap-region or non-entry segments do not map lines by themselves.
+        // Exact LLVM 23.1.5 `LineCoverageStats` gap-region semantics:
+        // - a wrapped counted gap segment carries its count across intermediate lines (line 2)
+        //   and seeds `exec_count` on line 3;
+        // - once cleared by a `has_count = false` segment, a counted gap region entry on line 4
+        //   maps the line without raising `exec_count` (so line 4 is mapped as uncovered `false`);
+        // - a counted non-entry segment on line 5 does not map the line without a wrapped segment;
+        // - multiple counted non-gap entries on line 6 take the maximum count.
         let gap_region_segments = [
             seg(1, 1, 5, true, true, false),
             seg(1, 10, 9, true, false, true),
-            seg(3, 1, 7, true, true, true),
-            seg(4, 1, 7, true, false, false),
-            seg(5, 1, 0, true, true, false),
-            seg(5, 8, 3, true, true, false),
+            seg(3, 1, 0, true, true, true),
+            seg(3, 10, 0, false, false, false),
+            seg(4, 1, 7, true, true, true),
+            seg(4, 10, 0, false, false, false),
+            seg(5, 1, 7, true, false, false),
+            seg(5, 10, 0, false, false, false),
+            seg(6, 1, 0, true, true, false),
+            seg(6, 8, 3, true, true, false),
         ];
         assert_eq!(
-            reconstruct_mapped_lines(&gap_region_segments, 2, "gap_region.rs"),
-            Ok(BTreeMap::from([(1, true), (5, true)]))
+            reconstruct_mapped_lines(&gap_region_segments, 5, "gap_region.rs"),
+            Ok(BTreeMap::from([
+                (1, true),
+                (2, true),
+                (3, true),
+                (4, false),
+                (6, true),
+            ]))
         );
     }
 
@@ -7324,7 +7786,8 @@ VERIFICATION:- SUCCESSFUL
         // commas, nested delimiters, and malformed arity/syntax.
         let eval_str = |pred: &str| -> Result<TriBool, String> {
             let toks = tokenize_rust_source(pred, "pred.rs")?;
-            eval_cfg_predicate(&toks, "pred.rs")
+            let match_delim = precompute_matching_delims(&toks, "pred.rs")?;
+            eval_cfg_predicate(&toks, &match_delim, 0, toks.len(), 0, "pred.rs")
         };
         assert_eq!(eval_str("true"), Ok(TriBool::True));
         assert_eq!(eval_str("false"), Ok(TriBool::False));
@@ -7365,7 +7828,8 @@ VERIFICATION:- SUCCESSFUL
         // `#[test(...)]`, `#[cfg(...)]`, and `#[cfg_attr(...)]` nested path/delimiter checks.
         let classify_attr = |attr: &str| -> Result<AttrTestEffect, String> {
             let toks = tokenize_rust_source(attr, "attr.rs")?;
-            classify_attribute_body(&toks, "attr.rs")
+            let match_delim = precompute_matching_delims(&toks, "attr.rs")?;
+            classify_attribute_body(&toks, &match_delim, 0, toks.len(), "attr.rs")
         };
         assert_eq!(classify_attr(""), Ok(AttrTestEffect::IncludesProduction));
         assert_eq!(classify_attr("::"), Ok(AttrTestEffect::IncludesProduction));
@@ -7582,6 +8046,457 @@ VERIFICATION:- SUCCESSFUL
         assert_eq!(
             classify_test_only_rust_lines(edge_items_src, "edge_items.rs"),
             Ok((28, edge_test))
+        );
+    }
+
+    #[test]
+    fn classify_rust_labeled_blocks_loops_generics_and_nesting_bounds() {
+        // Labeled blocks and loops, raw labels, range patterns after block match arms, and
+        // attributed generic match arms/guards/fields must all preserve exact line boundaries.
+        let labeled_and_generic_src = concat!(
+            "fn labeled_and_generics<T>(x: u8) -> u8 {\n", // 1: prod
+            "    #[cfg(test)]\n",                          // 2: test
+            "    'outer: loop {\n",                        // 3: test
+            "        break 'outer;\n",                     // 4: test
+            "    }\n",                                     // 5: test
+            "    let a = 1;\n",                            // 6: prod
+            "    #[cfg(test)]\n",                          // 7: test
+            "    'r#lbl: while x > 0 {\n",                 // 8: test
+            "        break;\n",                            // 9: test
+            "    }\n",                                     // 10: test
+            "    let b = 2;\n",                            // 11: prod
+            "    #[cfg(test)]\n",                          // 12: test
+            "    'iter: for i in 0..2 {\n",                // 13: test
+            "        let _ = i;\n",                        // 14: test
+            "    }\n",                                     // 15: test
+            "    let c = 3;\n",                            // 16: prod
+            "    #[cfg(test)]\n",                          // 17: test
+            "    'blk: {\n",                               // 18: test
+            "        let _ = a;\n",                        // 19: test
+            "    }\n",                                     // 20: test
+            "    let d = match x {\n",                     // 21: prod
+            "        #[cfg(test)]\n",                      // 22: test
+            "        0 => 'arm: {\n",                      // 23: test
+            "            1\n",                             // 24: test
+            "        }\n",                                 // 25: test
+            "        ..=5 => 2,\n",                        // 26: prod
+            "        #[cfg(test)]\n",                      // 27: test
+            "        Pair::<u8, u8>(1, _) => {\n",         // 28: test
+            "            3\n",                             // 29: test
+            "        }\n",                                 // 30: test
+            "        #[cfg(test)]\n",                      // 31: test
+            "        Foo::<Bar<A, B>, C>::Baz => 4,\n",    // 32: test
+            "        #[cfg(test)]\n",                      // 33: test
+            "        <T as Trait<A, B>>::Assoc => 5,\n",   // 34: test
+            "        #[cfg(test)]\n",                      // 35: test
+            "        A | <T as Trait<A, B>>::Assoc => 6,\n", // 36: test
+            "        #[cfg(test)]\n",                      // 37: test
+            "        Some(v) if check::<A, B>(v) => 7,\n", // 38: test
+            "        #[cfg(test)]\n",                      // 39: test
+            "        8 => a < b,\n",                       // 40: test
+            "        9 => b > c,\n",                       // 41: prod
+            "        _ => 10,\n",                          // 42: prod
+            "    };\n",                                    // 43: prod
+            "    #[cfg(test)]\n",                          // 44: test
+            "    if check::<{ 1 + 2 }>() {\n",             // 45: test
+            "        let _ = b;\n",                        // 46: test
+            "    }\n",                                     // 47: test
+            "    let _ = S {\n",                           // 48: prod
+            "        #[cfg(test)]\n",                      // 49: test
+            "        f1: a < b,\n",                        // 50: test
+            "        f2: c > d,\n",                        // 51: prod
+            "    };\n",                                    // 52: prod
+            "    let _ = a << 1;\n",                       // 53: prod
+            "    d\n",                                     // 54: prod
+            "}\n",                                         // 55: prod
+            "struct Fields<T: Fn()> where T: Fn() {\n",    // 56: prod
+            "    #[cfg(test)]\n",                          // 57: test
+            "    map: BTreeMap<String, Vec<u8>>,\n",       // 58: test
+            "    prod: T,\n",                              // 59: prod
+            "}\n",                                         // 60: prod
+            "struct TupleFields(\n",                       // 61: prod
+            "    #[cfg(test)]\n",                          // 62: test
+            "    BTreeMap<u8, u16>,\n",                    // 63: test
+            "    u32,\n",                                  // 64: prod
+            ");\n",                                        // 65: prod
+            "enum Variants<T: Fn()> {\n",                  // 66: prod
+            "    Struct {\n",                              // 67: prod
+            "        #[cfg(test)]\n",                      // 68: test
+            "        m: BTreeMap<u8, u16>,\n",             // 69: test
+            "        keep: u8,\n",                         // 70: prod
+            "    },\n",                                    // 71: prod
+            "    Tuple(\n",                                // 72: prod
+            "        #[cfg(test)]\n",                      // 73: test
+            "        BTreeMap<u8, u16>,\n",                // 74: test
+            "        u8,\n",                               // 75: prod
+            "    ),\n",                                    // 76: prod
+            "}\n",                                         // 77: prod
+            "fn params<F: Fn()>(\n",                       // 78: prod
+            "    #[cfg(test)]\n",                          // 79: test
+            "    m: BTreeMap<u8, fn() -> u8>,\n",          // 80: test
+            "    keep: F,\n",                              // 81: prod
+            ") {}\n",                                      // 82: prod
+            "fn qpath_control<T>() {\n",                   // 83: prod
+            "    #[cfg(test)]\n",                          // 84: test
+            "    if <T as Trait<A, B>>::FLAG {\n",         // 85: test
+            "        let _ = 1;\n",                        // 86: test
+            "    }\n",                                     // 87: test
+            "    let _ = 2;\n",                            // 88: prod
+            "}\n",                                         // 89: prod
+        );
+        let prod_lines: BTreeSet<u64> = BTreeSet::from([
+            1, 6, 11, 16, 21, 26, 41, 42, 43, 48, 51, 52, 53, 54, 55, 56, 59, 60, 61, 64, 65, 66,
+            67, 70, 71, 72, 75, 76, 77, 78, 81, 82, 83, 88, 89,
+        ]);
+        let expected_test: BTreeSet<u64> = (1u64..=89)
+            .filter(|line| !prod_lines.contains(line))
+            .collect();
+        assert_eq!(
+            classify_test_only_rust_lines(labeled_and_generic_src, "labeled_generic.rs"),
+            Ok((89, expected_test))
+        );
+
+        // Unsupported labeled targets and block-expression continuations must fail closed.
+        for (bad_src, expected_substr) in [
+            (
+                "fn f() { #[cfg(test)] 'l: foo(); }",
+                "unsupported labeled expression",
+            ),
+            (
+                "fn f() { #[cfg(test)] 'b: { 1 } + 2; }",
+                "unsupported continuation after attributed block expression",
+            ),
+            (
+                "fn f() { #[cfg(test)] 'l: loop { break 1; }.to_string(); }",
+                "unsupported continuation after attributed block expression",
+            ),
+            (
+                "fn f() { #[cfg(test)] { 1 } as u64; }",
+                "unsupported continuation after attributed block expression",
+            ),
+            (
+                "fn f() { #[cfg(test)] { Ok(1) }?; }",
+                "unsupported continuation after attributed block expression",
+            ),
+            (
+                "fn f() { #[cfg(test)] { 1 } = 2; }",
+                "unsupported continuation after attributed block expression",
+            ),
+            (
+                "fn f() { #[cfg(test)] { 1 } > 0; }",
+                "unsupported continuation after attributed block expression",
+            ),
+            (
+                "fn f() { #[cfg(test)] { 1 } != 0; }",
+                "unsupported continuation after attributed block expression",
+            ),
+            (
+                "fn f() { #[cfg(test)] loop; }",
+                "unterminated `loop` expression",
+            ),
+            (
+                "fn f(x: u8) { match x { #[cfg(test)] Pair::<u8, u8 => {} } }",
+                "unclosed generic angle bracket",
+            ),
+            (
+                "fn f(x: u8) { match x { #[cfg(test)] <T as Trait<A, B> => {} } }",
+                "unclosed generic angle bracket",
+            ),
+            (
+                "fn f(x: u8) { match x { #[cfg(test)] <T as Trait> => {} } }",
+                "expected `::` after qualified path",
+            ),
+            (
+                "fn f() { #[cfg(test)] Pair::<u8; }",
+                "unclosed generic angle bracket",
+            ),
+        ] {
+            let err = classify_test_only_rust_lines(bad_src, "bad.rs");
+            assert!(
+                matches!(err, Err(ref msg) if msg.contains(expected_substr)),
+                "expected `{bad_src}` to fail with `{expected_substr}`, got {err:?}"
+            );
+        }
+
+        // Exact recursion and delimiter nesting boundaries (MAX_CFG_PREDICATE_DEPTH = 64,
+        // MAX_RUST_SCOPE_DEPTH = 128).
+        let nested_cfg = |depth: usize| -> String {
+            format!(
+                "#[cfg({}test{})]\nfn f() {{}}\n",
+                "all(".repeat(depth),
+                ")".repeat(depth)
+            )
+        };
+        assert!(classify_test_only_rust_lines(&nested_cfg(64), "cfg_ok.rs").is_ok());
+        assert!(matches!(
+            classify_test_only_rust_lines(&nested_cfg(65), "cfg_deep.rs"),
+            Err(ref msg) if msg.contains("`#[cfg(...)]` predicate nesting depth exceeds")
+        ));
+
+        let nested_braces = |depth: usize| -> String {
+            format!("fn f() {} 1 {}\n", "{".repeat(depth), "}".repeat(depth))
+        };
+        assert!(classify_test_only_rust_lines(&nested_braces(128), "brace_ok.rs").is_ok());
+        assert!(matches!(
+            classify_test_only_rust_lines(&nested_braces(129), "brace_deep.rs"),
+            Err(ref msg) if msg.contains("delimiter nesting depth exceeds")
+        ));
+
+        let nested_angles = |depth: usize| -> String {
+            format!(
+                "#[cfg(test)]\nstruct S{}T{}{};\n",
+                "<".repeat(depth),
+                ">".repeat(depth),
+                ""
+            )
+        };
+        assert!(classify_test_only_rust_lines(&nested_angles(128), "angle_ok.rs").is_ok());
+        assert!(matches!(
+            classify_test_only_rust_lines(&nested_angles(129), "angle_deep.rs"),
+            Err(ref msg) if msg.contains("generic angle nesting depth exceeds")
+        ));
+
+        let nested_arms =
+            |depth: usize| -> String { format!("#[cfg(test)]\n{}1;\n", "0 => ".repeat(depth)) };
+        assert!(classify_test_only_rust_lines(&nested_arms(128), "arm_ok.rs").is_ok());
+        assert!(matches!(
+            classify_test_only_rust_lines(&nested_arms(129), "arm_deep.rs"),
+            Err(ref msg) if msg.contains("item nesting depth exceeds")
+        ));
+
+        // `validate_coverage_rule_path` must reject traversal, absolute paths, backslashes,
+        // empty/trailing segments, and NUL bytes while accepting clean relative paths.
+        assert_eq!(
+            validate_coverage_rule_path("crates/munio-contracts/src/lib.rs", "coverage.core"),
+            Ok(())
+        );
+        for bad_path in [
+            "",
+            "/etc/passwd",
+            "crates\\munio-contracts\\src\\lib.rs",
+            "crates/munio-contracts/src/\0lib.rs",
+            "crates/munio-contracts/",
+            "crates//munio-contracts/src/lib.rs",
+            "../outside.rs",
+            "crates/./lib.rs",
+            "crates/../lib.rs",
+        ] {
+            assert!(
+                validate_coverage_rule_path(bad_path, "coverage.core").is_err(),
+                "expected invalid coverage path `{bad_path}` to fail closed"
+            );
+        }
+
+        // End-to-end production-only floor regression on an attributed generic match arm:
+        // the `#[cfg(test)] Pair::<u8, u8>(1, _) => { ... }` arm is excluded while the
+        // immediately following production arm remains enforced.
+        let generic_arm_source = concat!(
+            "fn classify(v: u8) -> u8 {\n",        // 1: prod
+            "    match v {\n",                     // 2: prod
+            "        #[cfg(test)]\n",              // 3: test
+            "        Pair::<u8, u8>(1, _) => {\n", // 4: test
+            "            10\n",                    // 5: test
+            "        }\n",                         // 6: test
+            "        _ => 20,\n",                  // 7: prod
+            "    }\n",                             // 8: prod
+            "}\n",                                 // 9: prod
+        );
+        let gates = concat!(
+            "[coverage.core_decisions]\n",
+            "minimum_line_percent_per_file = 95\n",
+            "paths = [\"crates/demo/src/lib.rs\"]\n",
+        );
+        let sources = BTreeMap::from([(
+            "crates/demo/src/lib.rs".to_owned(),
+            generic_arm_source.to_owned(),
+        )]);
+        // Test arm lines (4, 5) are covered, but production arm line 7 is uncovered -> MUST FAIL.
+        let uncovered_prod_json = concat!(
+            r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":["#,
+            r#"[1,1,1,true,true,false],"#,
+            r#"[2,5,1,true,true,false],"#,
+            r#"[3,1,0,false,true,false],"#,
+            r#"[4,9,1,true,true,false],"#,
+            r#"[5,13,1,true,true,false],"#,
+            r#"[6,1,0,false,true,false],"#,
+            r#"[7,9,0,true,true,false],"#,
+            r#"[8,5,1,true,true,false],"#,
+            r#"[9,1,0,false,true,false]"#,
+            r#"],"summary":{"lines":{"count":6,"covered":5,"percent":83.33}}}]}]}"#,
+        );
+        let floor_err = verify_llvm_cov_json(gates, uncovered_prod_json, &sources);
+        assert!(
+            matches!(floor_err, Err(ref msg) if msg.contains("is below 95%")),
+            "uncovered production arm after generic test arm must fail floor, got {floor_err:?}"
+        );
+
+        // Once the production arm on line 7 is covered, production-only floor passes at 100%.
+        let covered_prod_json = concat!(
+            r#"{"data":[{"files":[{"filename":"/repo/crates/demo/src/lib.rs","segments":["#,
+            r#"[1,1,1,true,true,false],"#,
+            r#"[2,5,1,true,true,false],"#,
+            r#"[3,1,0,false,true,false],"#,
+            r#"[4,9,0,true,true,false],"#,
+            r#"[5,13,0,true,true,false],"#,
+            r#"[6,1,0,false,true,false],"#,
+            r#"[7,9,1,true,true,false],"#,
+            r#"[8,5,1,true,true,false],"#,
+            r#"[9,1,0,false,true,false]"#,
+            r#"],"summary":{"lines":{"count":6,"covered":4,"percent":66.67}}}]}]}"#,
+        );
+        assert_eq!(
+            verify_llvm_cov_json(gates, covered_prod_json, &sources),
+            Ok(())
+        );
+
+        // `matching_delim` boundary: `close == limit` must fail closed while `close < limit` succeeds.
+        let tok_sample = tokenize_rust_source("(x)", "delim.rs");
+        assert!(tok_sample.is_ok());
+        if let Ok(toks) = tok_sample {
+            let match_map = precompute_matching_delims(&toks, "delim.rs");
+            assert!(match_map.is_ok());
+            if let Ok(mm) = match_map {
+                assert_eq!(matching_delim(&mm, &toks, 0, 3, "delim.rs"), Ok(2));
+                assert!(matching_delim(&mm, &toks, 0, 2, "delim.rs").is_err());
+            }
+        }
+
+        // `not(...)` and `any(...)` combinator nesting depth limits must match `all(...)`.
+        for comb in ["not", "any"] {
+            let ok_src = format!(
+                "#[cfg({}test{})]\nfn f() {{}}\n",
+                format!("{comb}(").repeat(64),
+                ")".repeat(64)
+            );
+            let deep_src = format!(
+                "#[cfg({}test{})]\nfn f() {{}}\n",
+                format!("{comb}(").repeat(65),
+                ")".repeat(65)
+            );
+            assert!(classify_test_only_rust_lines(&ok_src, "comb_ok.rs").is_ok());
+            assert!(matches!(
+                classify_test_only_rust_lines(&deep_src, "comb_deep.rs"),
+                Err(ref msg) if msg.contains("`#[cfg(...)]` predicate nesting depth exceeds")
+            ));
+        }
+
+        // Direct unit assertions on `split_top_level_comma_ranges`, `is_prefix_qpath_position`,
+        // and `skip_balanced_angles`.
+        let comma_src = "(a, b), c";
+        let comma_toks = tokenize_rust_source(comma_src, "comma.rs");
+        assert!(comma_toks.is_ok());
+        if let Ok(toks) = comma_toks {
+            let mm = precompute_matching_delims(&toks, "comma.rs");
+            assert!(mm.is_ok());
+            if let Ok(mm) = mm {
+                assert_eq!(
+                    split_top_level_comma_ranges(&toks, &mm, 0, toks.len()),
+                    vec![(0, 5), (6, 7)]
+                );
+            }
+        }
+        let qpath_src = ":<T> foo a b ::<T> a:<T> if <T> foo <T> Foo<u8,> Foo<u8;> Foo<fn() -> <T as Tr>::O> Foo<u8";
+        let qpath_toks = tokenize_rust_source(qpath_src, "qpath.rs");
+        assert!(qpath_toks.is_ok());
+        if let Ok(toks) = qpath_toks {
+            let mm = precompute_matching_delims(&toks, "qpath.rs");
+            assert!(mm.is_ok());
+            if let Ok(mm) = mm {
+                // `:<T>` at base=0, idx=1 (idx < base + 2 -> true)
+                assert!(is_prefix_qpath_position(&toks, 0, 1));
+                // `foo a b ::<T>` has `:` at 7, `:` at 8, `<` at 9: both `base=4` and `base=7`
+                // (`idx == base + 2` with double colon) must return `false`.
+                assert!(!is_prefix_qpath_position(&toks, 4, 9));
+                assert!(!is_prefix_qpath_position(&toks, 7, 9));
+                // `a:<T>` at base=12 (`a`), idx=14 (`<`): single colon at idx == base + 2 -> true
+                assert!(is_prefix_qpath_position(&toks, 12, 14));
+                // `if <T>` at base=17 (`if`), idx=18 (`<`) -> true
+                assert!(is_prefix_qpath_position(&toks, 17, 18));
+                // `foo <T>` at base=21 (`foo`), idx=22 (`<`) -> false
+                assert!(!is_prefix_qpath_position(&toks, 21, 22));
+                // `Foo<u8,>` has `<` at index 26 and `>` at index 29 -> returns index 30 (`idx + 1`).
+                assert_eq!(
+                    skip_balanced_angles(&toks, &mm, 26, toks.len(), false, "qpath.rs"),
+                    Ok(30)
+                );
+                // `Foo<u8;>` has `<` at index 31 and `;` inside -> fails closed as unclosed angle.
+                assert!(matches!(
+                    skip_balanced_angles(&toks, &mm, 31, toks.len(), false, "qpath.rs"),
+                    Err(ref msg) if msg.contains("unclosed generic angle bracket")
+                ));
+                // `Foo<fn() -> <T as Tr>::O>` exercises `->` directly followed by nested `<...>`.
+                let arrow_open = 36;
+                assert_eq!(
+                    skip_balanced_angles(&toks, &mm, arrow_open, toks.len(), false, "qpath.rs"),
+                    Ok(51)
+                );
+                // Trailing `Foo<u8` reaches EOF without closing `>` -> fails closed.
+                assert!(matches!(
+                    skip_balanced_angles(&toks, &mm, 52, toks.len(), false, "qpath.rs"),
+                    Err(ref msg) if msg.contains("unclosed generic angle bracket")
+                ));
+            }
+        }
+
+        // Control-flow qpath with direct `{ ... }` inside `<...>`, control-flow comparison
+        // `if a < b`, unit struct semicolon reset before bare block (expression statement `a < b;`
+        // so `ScopeKind::TypeFields` would reject the `<` if `;` did not reset `pending_item_kw`),
+        // array `[...]` inner-attr child scope, and `enum` discriminant block vs struct/tuple variants.
+        let control_and_scopes = concat!(
+            "fn run(a: usize, b: usize) {\n",         // 1: prod
+            "    struct Unit;\n",                     // 2: prod
+            "    {\n",                                // 3: prod
+            "        #[cfg(test)]\n",                 // 4: test
+            "        a < b;\n",                       // 5: test
+            "    }\n",                                // 6: prod
+            "    #[cfg(test)]\n",                     // 7: test
+            "    if <T as Trait<{ 1 }>>::flag() {\n", // 8: test
+            "        work();\n",                      // 9: test
+            "    }\n",                                // 10: test
+            "    #[cfg(test)]\n",                     // 11: test
+            "    if a < b {\n",                       // 12: test
+            "        work();\n",                      // 13: test
+            "    }\n",                                // 14: test
+            "    #[cfg(test)]\n",                     // 15: test
+            "    let _x: <T as Trait<[u8; { let _ = 1 > 0; 1 }]>>::O = 1;\n", // 16: test
+            "    let _arr = [\n",                     // 17: prod
+            "        #![cfg(test)]\n",                // 18: test
+            "        1,\n",                           // 19: test
+            "    ];\n",                               // 20: prod
+            "}\n",                                    // 21: prod
+            "struct Trailing {\n",                    // 22: prod
+            "    #[cfg(test)]\n",                     // 23: test
+            "    a: Foo<u8,>,\n",                     // 24: test
+            "    b: u8,\n",                           // 25: prod
+            "}\n",                                    // 26: prod
+            "enum Kind {\n",                          // 27: prod
+            "    A = {\n",                            // 28: prod
+            "        #[cfg(test)]\n",                 // 29: test
+            "        let _cmp = 1 < 2;\n",            // 30: test
+            "        1\n",                            // 31: prod
+            "    },\n",                               // 32: prod
+            "    B {\n",                              // 33: prod
+            "        #[cfg(test)]\n",                 // 34: test
+            "        f: Foo<u8, u8>,\n",              // 35: test
+            "        g: u8,\n",                       // 36: prod
+            "    },\n",                               // 37: prod
+            "    C(\n",                               // 38: prod
+            "        #[cfg(test)]\n",                 // 39: test
+            "        Foo<u8, u8>,\n",                 // 40: test
+            "        u8,\n",                          // 41: prod
+            "    ),\n",                               // 42: prod
+            "}\n",                                    // 43: prod
+        );
+        let classified = classify_test_only_rust_lines(control_and_scopes, "scopes.rs");
+        assert_eq!(
+            classified,
+            Ok((
+                43,
+                BTreeSet::from([
+                    4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 23, 24, 29, 30, 34, 35, 39,
+                    40,
+                ])
+            ))
         );
     }
 }

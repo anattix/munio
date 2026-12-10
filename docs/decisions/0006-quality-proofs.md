@@ -81,22 +81,28 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   `[coverage.cli_surface]`, and any future `[coverage.*]` section with a numeric floor) strictly
   over **production (non-test) lines**. `xtask` runs `cargo llvm-cov --workspace --locked --json`
   (emitting per-file `segments` alongside `summary.lines`), reconstructs deduplicated physical
-  mapped and covered lines from `segments` using LLVM `LineCoverageStats` semantics (matching
+  mapped and covered lines from `segments` using exact LLVM 23.1.5 `LineCoverageStats` semantics
+  (including wrapped counted gap segments and separate region-entry line mapping matching
   `llvm-cov show` / `lcov`), enforces structural consistency against `summary.lines` (bounding
   reconstructed line counts by `summary.lines.count` and `1_000_000`, rejecting stripped/empty
   `segments`, zero-hit polarity contradictions, unsorted or non-positive segment coordinates, and
-  mapped lines past EOF), classifies each source file's lines with a fail-closed Rust lexical and
-  attribute classifier, and excludes lines belonging strictly to `#[test]` / `#[*::test]` items
-  or `#[cfg(...)]` / `#![cfg(...)]` predicates that evaluate to false under Kleene three-valued
-  logic when `test` is disabled (such as `#[cfg(test)]`, `#[cfg(all(test, ...))]`,
-  `#[cfg(not(not(test)))]`, and `#[cfg(false)]`). Shared production predicates that compile in
-  non-test builds (such as `#[cfg(not(test))]`, `#[cfg(any(unix, test))]`,
-  `#[cfg(any(windows, test))]`, `#[cfg(true)]`), runtime `cfg!(...)` expressions, and any source
-  line containing both production and test-only tokens remain counted as production code so
-  production lines can never be silently dropped. Malformed or ambiguous constructs — including
-  unsupported `#[cfg(...)]` syntax or combinators, `#[cfg_attr(...)]` conditionally applying
-  `cfg`/`cfg_attr`/`test`, dangling attributes, unterminated items/literals/comments, and
-  unbalanced delimiters — fail closed.
+  mapped lines past EOF), loads each declared coverage target through repository-root-confined
+  source reading (rejecting path traversal, absolute paths, symlinks, non-regular files, concurrent
+  inode replacement, and oversized/non-UTF-8 files), classifies each source file's lines with a
+  linear-time, depth-bounded, fail-closed Rust lexical and attribute classifier (covering labeled
+  blocks and loops, balanced generic angle lists in turbofish/qualified paths/item headers/type
+  fields, and `#[cfg(...)]` / `#![cfg(...)]` / `#[test]` scoping), and excludes lines belonging
+  strictly to `#[test]` / `#[*::test]` items or `#[cfg(...)]` / `#![cfg(...)]` predicates that
+  evaluate to false under Kleene three-valued logic when `test` is disabled (such as
+  `#[cfg(test)]`, `#[cfg(all(test, ...))]`, `#[cfg(not(not(test)))]`, and `#[cfg(false)]`). Shared
+  production predicates that compile in non-test builds (such as `#[cfg(not(test))]`,
+  `#[cfg(any(unix, test))]`, `#[cfg(any(windows, test))]`, `#[cfg(true)]`), runtime `cfg!(...)`
+  expressions, and any source line containing both production and test-only tokens remain counted
+  as production code so production lines can never be silently dropped. Malformed or ambiguous
+  constructs — including unsupported `#[cfg(...)]` syntax or combinators, `#[cfg_attr(...)]`
+  conditionally applying `cfg`/`cfg_attr`/`test`, unsupported labeled targets or block-expression
+  continuations, unclosed generic angle brackets, nesting depth overflow, dangling attributes,
+  unterminated items/literals/comments, and unbalanced delimiters — fail closed.
 
 ## Alternatives Considered
 
