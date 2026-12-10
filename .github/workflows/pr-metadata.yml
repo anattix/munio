@@ -23,6 +23,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
       - name: Check pull request title and description neutrality
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}

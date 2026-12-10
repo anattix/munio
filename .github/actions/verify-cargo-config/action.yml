@@ -1,0 +1,133 @@
+name: Validate repository Cargo and toolchain configuration before invoking Cargo
+description: >-
+  Provides fast-feedback pre-Cargo validation on the candidate checkout from a
+  neutral working directory and without invoking Cargo, checking that the
+  checked-out repository contains only the exact allowlisted `.cargo/config.toml`
+  and `rust-toolchain.toml` baselines and no nested, symlinked, or legacy
+  `.cargo/config*` or `rust-toolchain*` overrides.
+  Authoritative CI enforcement relies on an immutable trusted implementation per
+  `ci/gates.toml` and `CONTRIBUTING.md`.
+
+runs:
+  using: composite
+  steps:
+    - name: Verify repository .cargo/config.toml and rust-toolchain.toml allowlist (pre-Cargo)
+      shell: bash
+      run: |
+        set -euo pipefail
+        workspace_root="${GITHUB_WORKSPACE}"
+        cd /tmp
+        python3 - "${workspace_root}" <<'PY'
+        import os
+        import pathlib
+        import stat
+        import sys
+        import tomllib
+
+        root = pathlib.Path(sys.argv[1]).resolve(strict=True)
+        if not root.is_dir():
+            raise SystemExit(f"cargo-config-precheck: workspace root is not a directory: {root}")
+
+        expected_cargo_dir = root / ".cargo"
+        expected_config_path = expected_cargo_dir / "config.toml"
+        expected_toolchain_path = root / "rust-toolchain.toml"
+        expected_baseline_path = root / "ci" / "cargo-baseline.toml"
+
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            current = pathlib.Path(dirpath)
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+            for name in list(dirnames):
+                candidate = current / name
+                if name == ".cargo":
+                    if candidate.is_symlink() or candidate != expected_cargo_dir:
+                        raise SystemExit(
+                            f"cargo-config-precheck: unexpected .cargo directory or symlink: {candidate}"
+                        )
+                elif name == "rust-toolchain":
+                    raise SystemExit(
+                        f"cargo-config-precheck: unexpected legacy rust-toolchain entry: {candidate}"
+                    )
+                elif name == "rust-toolchain.toml":
+                    raise SystemExit(
+                        f"cargo-config-precheck: unexpected rust-toolchain.toml directory or symlink: {candidate}"
+                    )
+            for name in filenames:
+                candidate = current / name
+                if name == ".cargo":
+                    raise SystemExit(
+                        f"cargo-config-precheck: unexpected .cargo file: {candidate}"
+                    )
+                elif name == "rust-toolchain":
+                    raise SystemExit(
+                        f"cargo-config-precheck: unexpected legacy rust-toolchain file: {candidate}"
+                    )
+                elif name == "rust-toolchain.toml" and candidate != expected_toolchain_path:
+                    raise SystemExit(
+                        f"cargo-config-precheck: unexpected nested rust-toolchain.toml: {candidate}"
+                    )
+
+        if not expected_cargo_dir.exists() or expected_cargo_dir.is_symlink() or not expected_cargo_dir.is_dir():
+            raise SystemExit(
+                f"cargo-config-precheck: missing or invalid root .cargo directory: {expected_cargo_dir}"
+            )
+
+        entries = sorted(os.listdir(expected_cargo_dir))
+        allowed_entries = {"config.toml", "mutants.toml"}
+        if "config.toml" not in entries or any(entry not in allowed_entries for entry in entries):
+            raise SystemExit(
+                f"cargo-config-precheck: unexpected entries in .cargo directory: {entries!r}"
+            )
+
+        for entry in entries:
+            entry_path = expected_cargo_dir / entry
+            entry_stat = os.lstat(entry_path)
+            if not stat.S_ISREG(entry_stat.st_mode):
+                raise SystemExit(
+                    f"cargo-config-precheck: .cargo/{entry} must be a regular file: {entry_path}"
+                )
+
+        for required_path, label in (
+            (expected_toolchain_path, "rust-toolchain.toml"),
+            (expected_baseline_path, "ci/cargo-baseline.toml"),
+        ):
+            if not required_path.exists() or required_path.is_symlink():
+                raise SystemExit(
+                    f"cargo-config-precheck: missing or symlinked {label}: {required_path}"
+                )
+            req_stat = os.lstat(required_path)
+            if not stat.S_ISREG(req_stat.st_mode):
+                raise SystemExit(
+                    f"cargo-config-precheck: {label} must be a regular file: {required_path}"
+                )
+
+        # Shared baseline data (`ci/cargo-baseline.toml`) consumed by both this pre-Cargo gate
+        # (which enforces exact equality on the checked-in repository files) and
+        # `xtask::policy::validate_cargo_baseline_consistency` (which cross-checks drift while
+        # retaining `xtask`'s broader reviewed allowlist for `.cargo/config.toml`).
+        with open(expected_baseline_path, "rb") as fh:
+            baseline = tomllib.load(fh)
+        if (
+            baseline.get("schema_version") != 1
+            or set(baseline.keys()) != {"schema_version", "cargo_config", "rust_toolchain"}
+            or not isinstance(baseline["cargo_config"], dict)
+            or not isinstance(baseline["rust_toolchain"], dict)
+        ):
+            raise SystemExit(
+                "cargo-config-precheck: ci/cargo-baseline.toml schema is invalid"
+            )
+
+        with open(expected_config_path, "rb") as fh:
+            parsed = tomllib.load(fh)
+        if parsed != baseline["cargo_config"]:
+            raise SystemExit(
+                "cargo-config-precheck: .cargo/config.toml deviated from shared baseline"
+            )
+
+        with open(expected_toolchain_path, "rb") as fh:
+            parsed_toolchain = tomllib.load(fh)
+        if parsed_toolchain != baseline["rust_toolchain"]:
+            raise SystemExit(
+                "cargo-config-precheck: rust-toolchain.toml deviated from shared baseline"
+            )
+        PY

@@ -25,7 +25,18 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
    - `cargo clippy --workspace --all-targets --locked -- -D warnings`
    - `cargo nextest run --workspace --locked --profile ci`
    - `cargo test --workspace --doc --locked`
-   - `cargo xtask policy-check`
+   - `cargo xtask policy-check` (validates repository-tracked Cargo and toolchain configuration
+     against `ci/cargo-baseline.toml`, feature graphs, unsafe-boundary rules, and source-usage
+     invariants while permitting reviewed local developer tooling in `$CARGO_HOME/config.toml`
+     such as mirror registries, `sccache`, linkers, target runners, `[net]`, and `[term]` while
+     blocking graph-mutating ambient overrides; because Cargo reads `.cargo/config*` before
+     executing a Cargo alias, CI — including `.github/workflows/scheduled.yml` — validates
+     `.cargo/config*` prior to invoking Cargo via `.github/actions/verify-cargo-config` and
+     executes the built `xtask policy-check --root` binary from a neutral working directory as a
+     candidate-checkout fast-feedback check that cannot independently enforce policy against
+     pull-request edits to its own files, while authoritative enforcement on untrusted pull
+     requests requires an out-of-band controller pinned to a trusted revision; see item 7 for
+     current `governance/gatekeeper.toml` activation status)
    - `cargo xtask hygiene`
    - `cargo deny --all-features check`
    - `cargo vet`

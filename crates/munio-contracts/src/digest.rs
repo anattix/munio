@@ -476,69 +476,104 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy)]
+    struct RegisteredDomain {
+        profile_name: &'static str,
+        prefix_name: &'static str,
+        tag_name: &'static str,
+        profile: &'static str,
+        prefix: &'static [u8],
+        tag: DomainTag<'static>,
+    }
+
     #[test]
     fn domain_separation_prefixes_match_profile_labels_and_are_prefix_free() {
-        macro_rules! domain_entry {
-            ($profile:ident, $prefix:ident, $tag:ident) => {
-                (
-                    stringify!($prefix),
-                    stringify!($tag),
-                    $profile,
-                    $prefix,
-                    $tag,
-                )
-            };
-        }
-
-        let entries: &[(&str, &str, &str, &[u8], DomainTag<'static>)] = &[
-            domain_entry!(
-                PLAN_CANONICAL_DIGEST_PROFILE,
-                DOMAIN_PLAN_CANONICAL_SHA512,
-                DOMAIN_PLAN_CANONICAL_SHA512_TAG
-            ),
-            domain_entry!(
-                CAS_OBJECT_DIGEST_PROFILE,
-                DOMAIN_CAS_OBJECT_SHA256,
-                DOMAIN_CAS_OBJECT_SHA256_TAG
-            ),
-            domain_entry!(
-                LEGACY_RECORD_ID_DIGEST_PROFILE,
-                DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256,
-                DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG
-            ),
-            domain_entry!(
-                EVIDENCE_OUTER_SIGNING_V1_PROFILE,
-                DOMAIN_EVIDENCE_OUTER_SIGNING_V1,
-                DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG
-            ),
-            domain_entry!(
-                ROTATION_WAL_ACTIVE_DIGEST_PROFILE,
-                DOMAIN_ROTATION_WAL_ACTIVE_SHA256,
-                DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG
-            ),
-            domain_entry!(
-                ROTATION_WAL_SEALED_PREV_DIGEST_PROFILE,
-                DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256,
-                DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG
-            ),
-            domain_entry!(
-                ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE,
-                DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
-                DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG
-            ),
-            domain_entry!(
-                JOURNAL_PREFIX_FINGERPRINT_DIGEST_PROFILE,
-                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256,
-                DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG
-            ),
-            domain_entry!(
-                JOURNAL_CHUNK_FINGERPRINT_DIGEST_PROFILE,
-                DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256,
-                DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG
-            ),
+        let entries: &[RegisteredDomain] = &[
+            RegisteredDomain {
+                profile_name: "PLAN_CANONICAL_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PLAN_CANONICAL_SHA512",
+                tag_name: "DOMAIN_PLAN_CANONICAL_SHA512_TAG",
+                profile: PLAN_CANONICAL_DIGEST_PROFILE,
+                prefix: DOMAIN_PLAN_CANONICAL_SHA512,
+                tag: DOMAIN_PLAN_CANONICAL_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "CAS_OBJECT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_CAS_OBJECT_SHA256",
+                tag_name: "DOMAIN_CAS_OBJECT_SHA256_TAG",
+                profile: CAS_OBJECT_DIGEST_PROFILE,
+                prefix: DOMAIN_CAS_OBJECT_SHA256,
+                tag: DOMAIN_CAS_OBJECT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "LEGACY_RECORD_ID_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256",
+                tag_name: "DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG",
+                profile: LEGACY_RECORD_ID_DIGEST_PROFILE,
+                prefix: DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256,
+                tag: DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "EVIDENCE_OUTER_SIGNING_V1_PROFILE",
+                prefix_name: "DOMAIN_EVIDENCE_OUTER_SIGNING_V1",
+                tag_name: "DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG",
+                profile: EVIDENCE_OUTER_SIGNING_V1_PROFILE,
+                prefix: DOMAIN_EVIDENCE_OUTER_SIGNING_V1,
+                tag: DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "ROTATION_WAL_ACTIVE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_ROTATION_WAL_ACTIVE_SHA256",
+                tag_name: "DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG",
+                profile: ROTATION_WAL_ACTIVE_DIGEST_PROFILE,
+                prefix: DOMAIN_ROTATION_WAL_ACTIVE_SHA256,
+                tag: DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "ROTATION_WAL_SEALED_PREV_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256",
+                tag_name: "DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG",
+                profile: ROTATION_WAL_SEALED_PREV_DIGEST_PROFILE,
+                prefix: DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256,
+                tag: DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256",
+                tag_name: "DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG",
+                profile: ROTATION_WAL_SEALED_NEXT_DIGEST_PROFILE,
+                prefix: DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256,
+                tag: DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "JOURNAL_PREFIX_FINGERPRINT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256",
+                tag_name: "DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG",
+                profile: JOURNAL_PREFIX_FINGERPRINT_DIGEST_PROFILE,
+                prefix: DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256,
+                tag: DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "JOURNAL_CHUNK_FINGERPRINT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256",
+                tag_name: "DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG",
+                profile: JOURNAL_CHUNK_FINGERPRINT_DIGEST_PROFILE,
+                prefix: DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256,
+                tag: DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG,
+            },
         ];
 
-        for &(prefix_name, tag_name, profile, prefix, tag) in entries {
+        for &entry in entries {
+            let prefix_name = entry.prefix_name;
+            let tag_name = entry.tag_name;
+            let profile = entry.profile;
+            let prefix = entry.prefix;
+            let tag = entry.tag;
+            assert!(
+                entry.profile_name.ends_with("_PROFILE"),
+                "profile constant `{}` must end with `_PROFILE`",
+                entry.profile_name
+            );
             assert!(
                 prefix_name.starts_with("DOMAIN_"),
                 "domain constant `{prefix_name}` must start with `DOMAIN_`"
@@ -584,25 +619,20 @@ mod tests {
         }
 
         // Verify every visibility-qualified item in this module's production code is exhaustively
-        // classified: public constants must follow the `DOMAIN_` / `*_PROFILE` naming conventions
-        // and be registered in `entries`, fixed-size byte-array references and unrecognized types
-        // fail closed, and unclassified `pub`/`pub(...)` `static`, `const`, or `use` items fail
-        // closed.
+        // classified: public constants must follow the `DOMAIN_` / `*_PROFILE` naming conventions,
+        // be registered in `entries`, and carry initializers matching their registered values;
+        // fixed-size byte-array references, unrecognized types, and unclassified `pub`/`pub(...)`
+        // `static`, `const`, or `use` items fail closed.
         let src = include_str!("digest.rs");
-        let registered_prefixes: alloc::vec::Vec<&str> =
-            entries.iter().map(|&(p, _, _, _, _)| p).collect();
-        let registered_tags: alloc::vec::Vec<&str> =
-            entries.iter().map(|&(_, t, _, _, _)| t).collect();
-        let scanned = scan_domain_module_pub_consts(src, &registered_prefixes, &registered_tags);
+        let scanned = scan_domain_module_pub_consts(src, entries);
         assert_eq!(scanned, Ok((entries.len(), entries.len(), entries.len())));
 
         // Regression checks: byte-array reference types, aliased byte types, `pub static`,
-        // `pub(crate) const`, `pub use`, and comments mentioning `#[cfg(test)]` cannot bypass the
-        // registry check.
+        // `pub(crate) const`, `pub use`, comments mentioning `#[cfg(test)]`, and swapped/mismatched
+        // constant initializers cannot bypass the registry check.
         assert!(matches!(
             scan_domain_module_pub_consts(
                 "pub const UNREGISTERED_ARRAY: &[u8; 4] = b\"abc\\0\";",
-                &[],
                 &[],
             ),
             Err(ref msg) if msg.contains("must start with `DOMAIN_`")
@@ -611,14 +641,12 @@ mod tests {
             scan_domain_module_pub_consts(
                 "pub const DOMAIN_FIXED: &'static [u8; 4] = b\"abc\\0\";",
                 &[],
-                &[],
             ),
             Err(ref msg) if msg.contains("must be registered")
         ));
         assert!(matches!(
             scan_domain_module_pub_consts(
                 "pub const DOMAIN_OWNED: [u8; 4] = *b\"abc\\0\";",
-                &[],
                 &[],
             ),
             Err(ref msg) if msg.contains("must be registered")
@@ -627,14 +655,12 @@ mod tests {
             scan_domain_module_pub_consts(
                 "pub const DOMAIN_ALIASED: DomainBytesAlias = b\"abc\\0\";",
                 &[],
-                &[],
             ),
             Err(ref msg) if msg.contains("unrecognized public constant type")
         ));
         assert!(matches!(
             scan_domain_module_pub_consts(
                 "pub static DOMAIN_STATIC: &[u8] = b\"abc\\0\";",
-                &[],
                 &[],
             ),
             Err(ref msg) if msg.contains("unclassified `static` item")
@@ -643,33 +669,89 @@ mod tests {
             scan_domain_module_pub_consts(
                 "pub(crate) const DOMAIN_CRATE_LOCAL: &[u8] = b\"abc\\0\";",
                 &[],
-                &[],
             ),
             Err(ref msg) if msg.contains("visibility-restricted `const` item")
         ));
         assert!(matches!(
-            scan_domain_module_pub_consts(
-                "pub use other::DOMAIN_REEXPORTED;",
-                &[],
-                &[],
-            ),
+            scan_domain_module_pub_consts("pub use other::DOMAIN_REEXPORTED;", &[]),
             Err(ref msg) if msg.contains("unclassified `use` re-export")
         ));
         assert!(matches!(
             scan_domain_module_pub_consts(
                 "// #[cfg(test)]\npub const DOMAIN_AFTER_COMMENT: &[u8] = b\"abc\\0\";\n#[cfg(test)]\nmod tests {}\n",
                 &[],
-                &[],
             ),
             Err(ref msg) if msg.contains("DOMAIN_AFTER_COMMENT") && msg.contains("must be registered")
         ));
+        let single_entry = [RegisteredDomain {
+            profile_name: "SAMPLE_PROFILE",
+            prefix_name: "DOMAIN_SAMPLE",
+            tag_name: "DOMAIN_SAMPLE_TAG",
+            profile: "munio:sample:test:v1",
+            prefix: b"munio:sample:test:v1\0",
+            tag: DomainTag(b"munio:sample:test:v1\0"),
+        }];
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub const SAMPLE_PROFILE: &str = \"munio:other:test:v1\";",
+                &single_entry,
+            ),
+            Err(ref msg) if msg.contains("profile initializer mismatch")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub const DOMAIN_SAMPLE: &[u8] = b\"munio:other:test:v1\\0\";",
+                &single_entry,
+            ),
+            Err(ref msg) if msg.contains("domain prefix initializer mismatch")
+        ));
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub const DOMAIN_SAMPLE_TAG: DomainTag<'static> = DomainTag(DOMAIN_OTHER);",
+                &single_entry,
+            ),
+            Err(ref msg) if msg.contains("DomainTag initializer mismatch")
+        ));
+        let swapped_entries = [
+            RegisteredDomain {
+                profile_name: "A_PROFILE",
+                prefix_name: "DOMAIN_B",
+                tag_name: "DOMAIN_B_TAG",
+                profile: "munio:a:test:v1",
+                prefix: b"munio:a:test:v1\0",
+                tag: DomainTag(b"munio:a:test:v1\0"),
+            },
+            RegisteredDomain {
+                profile_name: "B_PROFILE",
+                prefix_name: "DOMAIN_A",
+                tag_name: "DOMAIN_A_TAG",
+                profile: "munio:b:test:v1",
+                prefix: b"munio:b:test:v1\0",
+                tag: DomainTag(b"munio:b:test:v1\0"),
+            },
+        ];
+        assert!(matches!(
+            scan_domain_module_pub_consts(
+                "pub const A_PROFILE: &str = \"munio:a:test:v1\";\n\
+                 pub const DOMAIN_A: &[u8] = b\"munio:a:test:v1\\0\";\n\
+                 pub const DOMAIN_A_TAG: DomainTag<'static> = DomainTag(DOMAIN_A);\n\
+                 pub const B_PROFILE: &str = \"munio:b:test:v1\";\n\
+                 pub const DOMAIN_B: &[u8] = b\"munio:b:test:v1\\0\";\n\
+                 pub const DOMAIN_B_TAG: DomainTag<'static> = DomainTag(DOMAIN_B);\n",
+                &swapped_entries,
+            ),
+            Err(ref msg) if msg.contains("domain prefix initializer mismatch")
+        ));
 
-        for (i, &(_, _, _, a, _)) in entries.iter().enumerate() {
-            for (j, &(_, _, _, b, _)) in entries.iter().enumerate() {
+        for (i, a) in entries.iter().enumerate() {
+            for (j, b) in entries.iter().enumerate() {
                 if i != j {
-                    assert_ne!(a, b, "duplicate domain-separation prefix at {i} and {j}");
+                    assert_ne!(
+                        a.prefix, b.prefix,
+                        "duplicate domain-separation prefix at {i} and {j}"
+                    );
                     assert!(
-                        !a.starts_with(b),
+                        !a.prefix.starts_with(b.prefix),
                         "domain prefix {j} must not be a prefix of domain prefix {i}"
                     );
                 }
@@ -763,10 +845,69 @@ mod tests {
         (&trimmed[..end], &trimmed[end..])
     }
 
+    fn split_const_initializer(after_eq: &str) -> Option<&str> {
+        let bytes = after_eq.as_bytes();
+        let mut in_string = false;
+        let mut escaped = false;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+            } else if b == b';' {
+                return Some(after_eq[..idx].trim());
+            }
+        }
+        None
+    }
+
+    fn decode_rust_quoted_bytes(inner: &str) -> Option<alloc::vec::Vec<u8>> {
+        let mut out = alloc::vec::Vec::with_capacity(inner.len());
+        let bytes = inner.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'0' => out.push(0),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    _ => return None,
+                }
+            } else {
+                out.push(bytes[i]);
+            }
+            i += 1;
+        }
+        Some(out)
+    }
+
+    fn parse_rust_str_literal(init: &str) -> Option<alloc::string::String> {
+        let inner = init.strip_prefix('"')?.strip_suffix('"')?;
+        let bytes = decode_rust_quoted_bytes(inner)?;
+        alloc::string::String::from_utf8(bytes).ok()
+    }
+
+    fn parse_rust_byte_str_literal(init: &str) -> Option<alloc::vec::Vec<u8>> {
+        let inner = init.strip_prefix("b\"")?.strip_suffix('"')?;
+        decode_rust_quoted_bytes(inner)
+    }
+
     fn scan_domain_module_pub_consts(
         src: &str,
-        registered_prefixes: &[&str],
-        registered_tags: &[&str],
+        registered: &[RegisteredDomain],
     ) -> Result<(usize, usize, usize), alloc::string::String> {
         let code_only = extract_prod_source(src);
         let bytes = code_only.as_bytes();
@@ -823,16 +964,32 @@ mod tests {
                             "invalid `pub const` identifier `{name}` in digest module"
                         ));
                     }
-                    let ty_compact: alloc::string::String = after_colon
-                        .split_once('=')
-                        .map_or(after_colon, |(ty, _)| ty)
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect();
+                    let Some((raw_ty, after_eq)) = after_colon.split_once('=') else {
+                        return Err(alloc::format!(
+                            "malformed `pub const` declaration `{name}` missing `=` initializer"
+                        ));
+                    };
+                    let Some(init) = split_const_initializer(after_eq) else {
+                        return Err(alloc::format!(
+                            "malformed `pub const` declaration `{name}` missing `;` terminator"
+                        ));
+                    };
+                    let ty_compact: alloc::string::String =
+                        raw_ty.chars().filter(|c| !c.is_whitespace()).collect();
                     if ty_compact == "&str" || ty_compact == "&'staticstr" {
                         if !name.ends_with("_PROFILE") {
                             return Err(alloc::format!(
                                 "public string constant `{name}` must end with `_PROFILE`"
+                            ));
+                        }
+                        let Some(entry) = registered.iter().find(|e| e.profile_name == name) else {
+                            return Err(alloc::format!(
+                                "public profile constant `{name}` must be registered in the registry test"
+                            ));
+                        };
+                        if parse_rust_str_literal(init).as_deref() != Some(entry.profile) {
+                            return Err(alloc::format!(
+                                "profile initializer mismatch for `{name}`"
                             ));
                         }
                         discovered_profiles += 1;
@@ -845,9 +1002,14 @@ mod tests {
                                 "public byte domain constant `{name}` must start with `DOMAIN_`"
                             ));
                         }
-                        if !registered_prefixes.contains(&name) {
+                        let Some(entry) = registered.iter().find(|e| e.prefix_name == name) else {
                             return Err(alloc::format!(
                                 "public domain constant `{name}` must be registered in the registry test"
+                            ));
+                        };
+                        if parse_rust_byte_str_literal(init).as_deref() != Some(entry.prefix) {
+                            return Err(alloc::format!(
+                                "domain prefix initializer mismatch for `{name}`"
                             ));
                         }
                         discovered_prefixes += 1;
@@ -857,9 +1019,17 @@ mod tests {
                                 "public DomainTag constant `{name}` must use `DOMAIN_*_TAG` naming"
                             ));
                         }
-                        if !registered_tags.contains(&name) {
+                        let Some(entry) = registered.iter().find(|e| e.tag_name == name) else {
                             return Err(alloc::format!(
                                 "public DomainTag constant `{name}` must be registered in the registry test"
+                            ));
+                        };
+                        let init_compact: alloc::string::String =
+                            init.chars().filter(|c| !c.is_whitespace()).collect();
+                        let expected_init = alloc::format!("DomainTag({})", entry.prefix_name);
+                        if init_compact != expected_init {
+                            return Err(alloc::format!(
+                                "DomainTag initializer mismatch for `{name}`: expected `{expected_init}`, got `{init_compact}`"
                             ));
                         }
                         discovered_tags += 1;

@@ -1,0 +1,2079 @@
+//! Repository governance policy validation decisions.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+use crate::hygiene::{unquote_toml_string, validate_cooldown_projection};
+
+mod cargo_config;
+mod custody_seal;
+mod rust_lexer;
+mod unsafe_boundary;
+mod workflow;
+
+pub(crate) use cargo_config::{
+    resolve_ambient_cargo_home_abs, resolve_cargo_executable, validate_ambient_cargo_env_os,
+    validate_ambient_cargo_home_dir, validate_cargo_baseline_consistency,
+    validate_custody_seal_cargo_config_rustflags, validate_neutral_cwd_ancestors,
+    validate_no_nested_cargo_configs, validate_rust_toolchain_configs,
+};
+pub(crate) use custody_seal::{
+    validate_custody_seal_gate_allowlist, validate_custody_seal_gate_allowlist_all_features,
+    validate_custody_seal_source_usage,
+};
+pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
+use workflow::strip_comment_outside_quotes;
+pub(crate) use workflow::{
+    validate_ci_workflow_bindings, validate_gatekeeper_ci_admission,
+    validate_scheduled_workflow_bindings,
+};
+
+const REQUIRED_ADRS: [&str; 6] = [
+    "docs/decisions/0001-topology.md",
+    "docs/decisions/0002-gatekeeper.md",
+    "docs/decisions/0003-compatibility.md",
+    "docs/decisions/0004-rust.md",
+    "docs/decisions/0005-supply-chain.md",
+    "docs/decisions/0006-quality-proofs.md",
+];
+
+/// Locate the first `]` outside TOML double-quoted (`"..."` with escapes) and
+/// single-quoted (`'...'`) strings.
+fn find_unquoted_close_bracket(text: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => return Some(idx),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Extract the raw `[ ... ]` array body assigned to `key` inside `[section]` using
+/// quote-aware `#` comment stripping and quote-aware closing-bracket matching.
+pub(crate) fn extract_toml_array(toml_text: &str, section: &str, key: &str) -> Option<String> {
+    let mut current_section = "";
+    let mut collecting = false;
+    let mut buffer = String::new();
+
+    for raw_line in toml_text.lines() {
+        let line = crate::evidence::strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !collecting && line.starts_with('[') && line.ends_with(']') {
+            current_section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            continue;
+        }
+        if !collecting && current_section == section {
+            if let Some((lhs, rhs)) = line.split_once('=')
+                && lhs.trim() == key
+                && let Some(after_open) = rhs.trim().strip_prefix('[')
+            {
+                if let Some(close_idx) = find_unquoted_close_bracket(after_open) {
+                    return Some(after_open[..close_idx].to_owned());
+                }
+                collecting = true;
+                buffer.push_str(after_open);
+                buffer.push('\n');
+            }
+        } else if collecting {
+            if let Some(close_idx) = find_unquoted_close_bracket(line) {
+                buffer.push_str(&line[..close_idx]);
+                return Some(buffer);
+            }
+            buffer.push_str(line);
+            buffer.push('\n');
+        }
+    }
+    None
+}
+
+/// Extract a single quoted string assigned to `key` inside `[section]` using
+/// quote-aware `#` comment stripping.
+///
+/// Returns `Ok(None)` when `key` is absent, `Ok(Some(val))` when valid, and
+/// `Err("invalid-toml-string")` when `key` is present with a non-string value.
+pub(super) fn extract_toml_string(
+    toml_text: &str,
+    section: &str,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let mut current_section = "";
+    for raw_line in toml_text.lines() {
+        let line = crate::evidence::strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            continue;
+        }
+        if current_section == section
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == key
+        {
+            return unquote_toml_string(rhs.trim())
+                .map(|val| Some(val.to_owned()))
+                .ok_or_else(|| "invalid-toml-string".to_owned());
+        }
+    }
+    Ok(None)
+}
+
+/// Parse double-quoted string items from a flat TOML string array body.
+pub(crate) fn parse_string_list(array_body: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut current = String::new();
+
+    for ch in array_body.chars() {
+        if in_string {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                items.push(std::mem::take(&mut current));
+                in_string = false;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+    }
+    items
+}
+
+/// Validate that every `[bans].deny` entry in `deny.toml` uses modern `PackageSpec` (`crate` + non-empty `reason`).
+pub(crate) fn validate_deny_bans(deny_toml: &str) -> Result<(), String> {
+    let Some(array_body) = extract_toml_array(deny_toml, "bans", "deny") else {
+        return Err("deprecated-ban-package-spec".to_owned());
+    };
+    let trimmed = array_body.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    let mut tables = Vec::new();
+    let mut in_table = false;
+    let mut current = String::new();
+    for ch in trimmed.chars() {
+        if ch == '{' {
+            if in_table {
+                return Err("deprecated-ban-package-spec".to_owned());
+            }
+            in_table = true;
+            current.clear();
+        } else if ch == '}' {
+            if !in_table {
+                return Err("deprecated-ban-package-spec".to_owned());
+            }
+            tables.push(std::mem::take(&mut current));
+            in_table = false;
+        } else if in_table {
+            current.push(ch);
+        }
+    }
+    if in_table || tables.is_empty() {
+        return Err("deprecated-ban-package-spec".to_owned());
+    }
+
+    for table in tables {
+        let mut has_crate = false;
+        let mut has_reason = false;
+        for field in split_inline_table_fields(&table) {
+            let Some((raw_k, raw_v)) = field.split_once('=') else {
+                return Err("deprecated-ban-package-spec".to_owned());
+            };
+            let k = raw_k.trim();
+            let v = unquote_toml_string(raw_v.trim())
+                .ok_or_else(|| "deprecated-ban-package-spec".to_owned())?;
+            match k {
+                "name" | "version" => return Err("deprecated-ban-package-spec".to_owned()),
+                "crate" => {
+                    if v.trim().is_empty() {
+                        return Err("deprecated-ban-package-spec".to_owned());
+                    }
+                    has_crate = true;
+                }
+                "reason" => {
+                    if v.trim().is_empty() {
+                        return Err("deprecated-ban-package-spec".to_owned());
+                    }
+                    has_reason = true;
+                }
+                _ => {}
+            }
+        }
+        if !has_crate || !has_reason {
+            return Err("deprecated-ban-package-spec".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Split comma-separated key=value pairs inside a TOML inline table while respecting quotes.
+fn split_inline_table_fields(table: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, ch) in table.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ',' && !in_quotes {
+            let part = table[start..idx].trim();
+            if !part.is_empty() {
+                fields.push(part);
+            }
+            start = idx + 1;
+        }
+    }
+    let tail = table[start..].trim();
+    if !tail.is_empty() {
+        fields.push(tail);
+    }
+    fields
+}
+
+/// Validate that `[release_provenance].verifier_args` never combines `--signer-repo` and `--signer-workflow`.
+pub(crate) fn validate_release_provenance(gatekeeper_toml: &str) -> Result<(), String> {
+    let Some(array_body) =
+        extract_toml_array(gatekeeper_toml, "release_provenance", "verifier_args")
+    else {
+        return Ok(());
+    };
+    let args = parse_string_list(&array_body);
+    let has_signer_repo = args.iter().any(|a| a == "--signer-repo");
+    let has_signer_workflow = args.iter().any(|a| a == "--signer-workflow");
+    if has_signer_repo && has_signer_workflow {
+        Err("mutually-exclusive-signer-flags".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// Validate that every `owner = "..."` in `ci/gates.toml` maps to a role in `governance/identities.toml`.
+pub(crate) fn validate_registered_roles(
+    gates_toml: &str,
+    identities_toml: &str,
+) -> Result<(), String> {
+    let roles_body = extract_toml_array(identities_toml, "roles", "registered")
+        .ok_or_else(|| "unmapped-governance-role".to_owned())?;
+    let registered = parse_string_list(&roles_body);
+
+    for raw_line in gates_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == "owner"
+        {
+            let owner = unquote_toml_string(rhs.trim())
+                .ok_or_else(|| "unmapped-governance-role".to_owned())?;
+            if !registered.iter().any(|r| r == owner) {
+                return Err("unmapped-governance-role".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate that all six core governance ADRs exist and are non-empty.
+pub(crate) fn validate_adr_presence(repo_root: &Path) -> Result<(), String> {
+    for rel in REQUIRED_ADRS {
+        let content = fs::read_to_string(repo_root.join(rel))
+            .map_err(|_| format!("missing-required-adr: {rel}"))?;
+        if content.trim().is_empty() {
+            return Err(format!("empty-required-adr: {rel}"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate structural invariants of a parsed GitHub branch ruleset JSON object.
+pub(super) fn validate_ruleset_invariants<'a>(
+    parsed: &'a crate::evidence::JsonValue,
+    expected_source_type: &str,
+    expected_context: &str,
+    expected_app_id: u64,
+) -> Result<&'a [crate::evidence::JsonValue], String> {
+    use crate::evidence::{JsonNumber, JsonValue};
+
+    let JsonValue::Object(root) = parsed else {
+        return Err("invalid-ruleset-json".to_owned());
+    };
+    if !matches!(
+        root.get("target"),
+        Some(JsonValue::String(t)) if t == "branch"
+    ) {
+        return Err("ruleset-target-not-branch".to_owned());
+    }
+    if !matches!(
+        root.get("source_type"),
+        Some(JsonValue::String(st)) if st == expected_source_type
+    ) {
+        return Err("ruleset-source-type-mismatch".to_owned());
+    }
+    if !matches!(
+        root.get("enforcement"),
+        Some(JsonValue::String(e)) if e == "active"
+    ) {
+        return Err("ruleset-not-active".to_owned());
+    }
+    if !matches!(
+        root.get("bypass_actors"),
+        Some(JsonValue::Array(actors)) if actors.is_empty()
+    ) {
+        return Err("ruleset-bypass-actors-not-empty".to_owned());
+    }
+    let Some(JsonValue::Object(conds)) = root.get("conditions") else {
+        return Err("ruleset-missing-main-target".to_owned());
+    };
+    let Some(JsonValue::Object(ref_name)) = conds.get("ref_name") else {
+        return Err("ruleset-missing-main-target".to_owned());
+    };
+    let targets_main = matches!(
+        ref_name.get("include"),
+        Some(JsonValue::Array(includes))
+            if includes.iter().any(|v| matches!(v, JsonValue::String(s) if s == "refs/heads/main"))
+    );
+    if !targets_main {
+        return Err("ruleset-missing-main-target".to_owned());
+    }
+    if !matches!(
+        ref_name.get("exclude"),
+        Some(JsonValue::Array(excludes)) if excludes.is_empty()
+    ) {
+        return Err("ruleset-main-exclusion-forbidden".to_owned());
+    }
+    let Some(JsonValue::Array(rules)) = root.get("rules") else {
+        return Err("invalid-ruleset-json".to_owned());
+    };
+    let mut seen_rule_types = BTreeSet::new();
+    let mut status_rule = None;
+    for rule in rules {
+        let JsonValue::Object(map) = rule else {
+            return Err("invalid-ruleset-json".to_owned());
+        };
+        let Some(JsonValue::String(rule_type)) = map.get("type") else {
+            return Err("invalid-ruleset-json".to_owned());
+        };
+        match rule_type.as_str() {
+            "deletion" | "non_fast_forward" | "required_signatures" => {
+                if !seen_rule_types.insert(rule_type.as_str()) {
+                    return Err("duplicate-ruleset-rule-type".to_owned());
+                }
+            }
+            "required_status_checks" => {
+                if !seen_rule_types.insert(rule_type.as_str()) {
+                    return Err("duplicate-required-status-checks-rule".to_owned());
+                }
+                status_rule = Some(map);
+            }
+            _ => return Err("unsupported-ruleset-rule-type".to_owned()),
+        }
+    }
+    if !seen_rule_types.contains("deletion") {
+        return Err("ruleset-missing-deletion-protection".to_owned());
+    }
+    if !seen_rule_types.contains("non_fast_forward") {
+        return Err("ruleset-missing-non-fast-forward-protection".to_owned());
+    }
+    if !seen_rule_types.contains("required_signatures") {
+        return Err("ruleset-missing-required-signatures".to_owned());
+    }
+    let Some(status_rule) = status_rule else {
+        return Err("missing-required-pr-hygiene-status-check".to_owned());
+    };
+    let Some(JsonValue::Object(params)) = status_rule.get("parameters") else {
+        return Err("missing-required-pr-hygiene-status-check".to_owned());
+    };
+    if !matches!(
+        params.get("strict_required_status_checks_policy"),
+        Some(JsonValue::Bool(true))
+    ) {
+        return Err("ruleset-non-strict-status-checks".to_owned());
+    }
+    let Some(JsonValue::Array(checks)) = params.get("required_status_checks") else {
+        return Err("missing-required-pr-hygiene-status-check".to_owned());
+    };
+    let mut seen_contexts = BTreeSet::new();
+    let mut found_gatekeeper = false;
+    for item in checks {
+        let JsonValue::Object(entry_map) = item else {
+            return Err("invalid-required-status-check-entry".to_owned());
+        };
+        let Some(JsonValue::String(ctx)) = entry_map.get("context") else {
+            return Err("invalid-required-status-check-entry".to_owned());
+        };
+        if ctx.trim().is_empty() {
+            return Err("invalid-required-status-check-entry".to_owned());
+        }
+        if !seen_contexts.insert(ctx.as_str()) {
+            return Err("duplicate-required-status-check-context".to_owned());
+        }
+        let Some(JsonValue::Number(JsonNumber::Uint(integration_id))) =
+            entry_map.get("integration_id")
+        else {
+            return Err("ruleset-integration-id-mismatch".to_owned());
+        };
+        if *integration_id == 0 {
+            return Err("ruleset-integration-id-mismatch".to_owned());
+        }
+        if ctx == expected_context {
+            if *integration_id != expected_app_id {
+                return Err("ruleset-integration-id-mismatch".to_owned());
+            }
+            found_gatekeeper = true;
+        }
+    }
+    if !found_gatekeeper {
+        return Err("ruleset-context-mismatch".to_owned());
+    }
+    Ok(checks.as_slice())
+}
+
+/// Documented server-generated metadata fields returned by GitHub's ruleset REST API
+/// that are not part of the repository-owned configuration.
+const GITHUB_RULESET_SERVER_METADATA_KEYS: &[&str] = &[
+    "id",
+    "node_id",
+    "source",
+    "created_at",
+    "updated_at",
+    "current_user_can_bypass",
+    "_links",
+];
+
+fn strip_github_ruleset_server_metadata(
+    mut observed: crate::evidence::JsonValue,
+) -> Result<crate::evidence::JsonValue, String> {
+    let crate::evidence::JsonValue::Object(ref mut map) = observed else {
+        return Err("invalid-ruleset-json".to_owned());
+    };
+    for key in GITHUB_RULESET_SERVER_METADATA_KEYS {
+        map.remove(*key);
+    }
+    Ok(observed)
+}
+
+/// Compare an observed GitHub ruleset snapshot against the expected repository-owned ruleset
+/// using strict JSON AST equality (independent of object key order, after removing documented
+/// GitHub API server metadata from the observed root) and invariants derived from
+/// `governance/gatekeeper.toml`.
+pub(crate) fn compare_ruleset_snapshot_for_policy(
+    expected_json: &str,
+    observed_json: &str,
+    gatekeeper_policy: &crate::evidence::GatekeeperPolicy,
+) -> Result<(), String> {
+    let parsed_expected = crate::evidence::parse_json_strict(expected_json)
+        .map_err(|_| "invalid-ruleset-json".to_owned())?;
+    let parsed_observed = crate::evidence::parse_json_strict(observed_json)
+        .map_err(|_| "invalid-ruleset-json".to_owned())?;
+    let normalized_observed = strip_github_ruleset_server_metadata(parsed_observed)?;
+    let _ = validate_ruleset_invariants(
+        &normalized_observed,
+        &gatekeeper_policy.allowed_ruleset_source_type,
+        &gatekeeper_policy.required_check_context,
+        gatekeeper_policy.expected_app_id,
+    )?;
+    if parsed_expected != normalized_observed {
+        return Err("ruleset-drift".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn compare_ruleset_snapshot(
+    expected_json: &str,
+    observed_json: &str,
+) -> Result<(), String> {
+    compare_ruleset_snapshot_for_policy(
+        expected_json,
+        observed_json,
+        &tests::sample_gatekeeper_policy(),
+    )
+}
+
+pub(super) fn read_text(root: &Path, rel: &str) -> Result<String, String> {
+    fs::read_to_string(root.join(rel)).map_err(|e| format!("io-error: {e}"))
+}
+
+pub(super) fn require_ruleset_status_check(
+    required_checks: &[crate::evidence::JsonValue],
+    context: &str,
+    expected_integration_id: u64,
+    missing_err: &str,
+    bad_id_err: &str,
+) -> Result<(), String> {
+    let Some(entry) = required_checks.iter().find(|item| {
+        matches!(
+            item,
+            crate::evidence::JsonValue::Object(map)
+                if matches!(
+                    map.get("context"),
+                    Some(crate::evidence::JsonValue::String(ctx)) if ctx == context
+                )
+        )
+    }) else {
+        return Err(missing_err.to_owned());
+    };
+    let has_expected_id = matches!(
+        entry,
+        crate::evidence::JsonValue::Object(map)
+            if matches!(
+                map.get("integration_id"),
+                Some(crate::evidence::JsonValue::Number(
+                    crate::evidence::JsonNumber::Uint(id)
+                )) if *id == expected_integration_id
+            )
+    );
+    if !has_expected_id {
+        return Err(bad_id_err.to_owned());
+    }
+    Ok(())
+}
+
+/// Validate that both pull-request neutrality gates are registered in `ci/gates.toml`
+/// with `required_at` including `"every-change"` and required as status checks inside
+/// `.github/rulesets/branches.json` under `rules[type=required_status_checks]` alongside
+/// the authoritative out-of-band gatekeeper controller configured in `governance/gatekeeper.toml`
+/// and `governance/identities.toml`.
+pub(crate) fn validate_pr_hygiene_gates_for_policy(
+    gates_toml: &str,
+    ruleset_json: &str,
+    gatekeeper_policy: &crate::evidence::GatekeeperPolicy,
+    identities: &crate::evidence::IdentityRegistry,
+) -> Result<(), String> {
+    const GITHUB_ACTIONS_INTEGRATION_ID: u64 = 15_368;
+    if identities.gatekeeper_app_id != Some(gatekeeper_policy.expected_app_id)
+        || identities.gatekeeper_check_context.as_deref()
+            != Some(gatekeeper_policy.required_check_context.as_str())
+    {
+        return Err("gatekeeper-identity-mismatch".to_owned());
+    }
+    let required_gates: [(&str, &[&str], &str, &str, &str); 2] = [
+        (
+            "gates.pr_tree_and_commits_neutrality",
+            &[
+                "cargo",
+                "xtask",
+                "hygiene",
+                "--rules-file",
+                "ci/hygiene-rules.toml",
+                "--check-git-range",
+            ],
+            "operand_source",
+            "github.event.pull_request.base.sha..github.event.pull_request.head.sha",
+            "Pull Request Neutrality",
+        ),
+        (
+            "gates.pr_metadata_neutrality",
+            &[
+                "cargo",
+                "xtask",
+                "hygiene",
+                "--rules-file",
+                "ci/hygiene-rules.toml",
+                "--check-text-stdin",
+            ],
+            "stdin_source",
+            "github.event.pull_request.title+body",
+            "Pull Request Metadata Neutrality",
+        ),
+    ];
+
+    let parsed = crate::evidence::parse_json_strict(ruleset_json)
+        .map_err(|_| "invalid-ruleset-json".to_owned())?;
+    let required_checks = validate_ruleset_invariants(
+        &parsed,
+        &gatekeeper_policy.allowed_ruleset_source_type,
+        &gatekeeper_policy.required_check_context,
+        gatekeeper_policy.expected_app_id,
+    )?;
+
+    for (section, expected_cmd, input_key, expected_input, context) in required_gates {
+        let cmd_body = extract_toml_array(gates_toml, section, "command")
+            .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
+        let cmd = parse_string_list(&cmd_body);
+        if cmd != expected_cmd {
+            return Err("invalid-pr-hygiene-gate-command".to_owned());
+        }
+        let input_val = extract_toml_string(gates_toml, section, input_key)
+            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
+            .ok_or_else(|| "missing-pr-hygiene-input-contract".to_owned())?;
+        if input_val != expected_input {
+            return Err("invalid-pr-hygiene-input-contract".to_owned());
+        }
+        let req_body = extract_toml_array(gates_toml, section, "required_at")
+            .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
+        let req = parse_string_list(&req_body);
+        if !req.iter().any(|s| s == "every-change") {
+            return Err("pr-hygiene-gate-not-required".to_owned());
+        }
+        require_ruleset_status_check(
+            required_checks,
+            context,
+            GITHUB_ACTIONS_INTEGRATION_ID,
+            "missing-required-pr-hygiene-status-check",
+            "invalid-pr-hygiene-status-check-integration-id",
+        )?;
+    }
+    Ok(())
+}
+
+/// Validate that every `[gates.*]` section in `ci/gates.toml` declares a recognized `network`
+/// policy (`"none"` or `"declared-mirror"`) and, when present, a recognized
+/// `provisioning_network` policy (`"none"` or `"declared-mirror"`).
+pub(crate) fn validate_gate_network_declarations(gates_toml: &str) -> Result<(), String> {
+    let mut current_gate: Option<String> = None;
+    let mut saw_network = false;
+    let mut gate_count = 0usize;
+
+    let check_policy_val = |val: &str| -> Result<(), String> {
+        let parsed =
+            unquote_toml_string(val).ok_or_else(|| "invalid-gate-network-policy".to_owned())?;
+        if matches!(parsed, "none" | "declared-mirror") {
+            Ok(())
+        } else {
+            Err("invalid-gate-network-policy".to_owned())
+        }
+    };
+
+    for raw_line in gates_toml.lines() {
+        let line = crate::evidence::strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if current_gate.take().is_some() && !saw_network {
+                return Err("missing-gate-network-policy".to_owned());
+            }
+            saw_network = false;
+            if header.starts_with("gates.") {
+                current_gate = Some(header.to_owned());
+                gate_count = gate_count.saturating_add(1);
+            }
+            continue;
+        }
+        if current_gate.is_none() {
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            match lhs.trim() {
+                "network" => {
+                    check_policy_val(rhs.trim())?;
+                    saw_network = true;
+                }
+                "provisioning_network" => {
+                    check_policy_val(rhs.trim())?;
+                }
+                _ => {}
+            }
+        }
+    }
+    if current_gate.is_some() && !saw_network {
+        return Err("missing-gate-network-policy".to_owned());
+    }
+    if gate_count == 0 {
+        return Err("missing-gate-network-policy".to_owned());
+    }
+    Ok(())
+}
+
+fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        u32::try_from(year).unwrap_or(1970),
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
+}
+
+fn current_utc_date() -> Result<(u32, u32, u32), String> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "system-clock-before-unix-epoch".to_owned())?
+        .as_secs();
+    let days = i64::try_from(secs / 86_400).map_err(|_| "system-clock-overflow".to_owned())?;
+    Ok(civil_from_unix_days(days))
+}
+
+pub(crate) fn parse_iso_date_ymd(raw: &str) -> Result<(u32, u32, u32), String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err("invalid-governance-exception-date".to_owned());
+    }
+    let year = raw[0..4]
+        .parse::<u32>()
+        .map_err(|_| "invalid-governance-exception-date".to_owned())?;
+    let month = raw[5..7]
+        .parse::<u32>()
+        .map_err(|_| "invalid-governance-exception-date".to_owned())?;
+    let day = raw[8..10]
+        .parse::<u32>()
+        .map_err(|_| "invalid-governance-exception-date".to_owned())?;
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return Err("invalid-governance-exception-date".to_owned()),
+    };
+    if year < 2020 || day == 0 || day > max_day {
+        return Err("invalid-governance-exception-date".to_owned());
+    }
+    Ok((year, month, day))
+}
+
+#[derive(Default)]
+struct GovernanceExceptionDraft {
+    id: Option<String>,
+    status: Option<String>,
+    owner: Option<String>,
+    scope: Option<Vec<String>>,
+    risk: Option<String>,
+    compensating_controls: Option<Vec<String>>,
+    review_by: Option<String>,
+}
+
+fn finalize_governance_exception(
+    draft: GovernanceExceptionDraft,
+    repo_root: &Path,
+    registered_roles: &BTreeSet<String>,
+    seen_ids: &mut BTreeSet<String>,
+    today_utc: (u32, u32, u32),
+) -> Result<(), String> {
+    let id = draft
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    if !seen_ids.insert(id) {
+        return Err("duplicate-governance-exception-id".to_owned());
+    }
+    let status = draft
+        .status
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    if !matches!(status.as_str(), "accepted" | "mitigated" | "closed") {
+        return Err("invalid-governance-exception-status".to_owned());
+    }
+    let owner = draft
+        .owner
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    if !registered_roles.contains(&owner) {
+        return Err("unregistered-governance-exception-owner".to_owned());
+    }
+    let scope = draft
+        .scope
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    if scope.is_empty() {
+        return Err("empty-governance-exception-scope".to_owned());
+    }
+    for rel in &scope {
+        let trimmed = rel.trim();
+        let path = Path::new(trimmed);
+        if trimmed.is_empty()
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !repo_root.join(path).exists()
+        {
+            return Err("missing-governance-exception-scope-path".to_owned());
+        }
+    }
+    let _risk = draft
+        .risk
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    let controls = draft
+        .compensating_controls
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    if controls.is_empty() || controls.iter().any(|c| c.trim().is_empty()) {
+        return Err("empty-governance-exception-controls".to_owned());
+    }
+    let review_by_raw = draft
+        .review_by
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    let review_by = parse_iso_date_ymd(&review_by_raw)?;
+    if status != "closed" && review_by < today_utc {
+        return Err("overdue-governance-exception".to_owned());
+    }
+    Ok(())
+}
+
+/// Validate `governance/exceptions.toml` schema, unique IDs, recognized status, registered
+/// owner role, existing scope paths, non-empty compensating controls, and non-overdue review dates.
+pub(crate) fn validate_governance_exceptions(
+    repo_root: &Path,
+    exceptions_toml: &str,
+    identities_toml: &str,
+    today_utc: (u32, u32, u32),
+) -> Result<(), String> {
+    let registered_roles: BTreeSet<String> =
+        extract_toml_array(identities_toml, "roles", "registered")
+            .map(|arr| parse_string_list(&arr))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    let mut schema_version_ok = false;
+    let mut current: Option<GovernanceExceptionDraft> = None;
+    let mut seen_ids = BTreeSet::new();
+    let mut active_array_key: Option<String> = None;
+    let mut active_array_buf = String::new();
+
+    for raw_line in exceptions_toml.lines() {
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(arr_key) = active_array_key.clone() {
+            active_array_buf.push(' ');
+            active_array_buf.push_str(trimmed);
+            if trimmed.ends_with(']') {
+                let items = parse_string_list(&active_array_buf);
+                let Some(draft) = current.as_mut() else {
+                    return Err("malformed-governance-exception".to_owned());
+                };
+                match arr_key.as_str() {
+                    "scope" => draft.scope = Some(items),
+                    "compensating_controls" => draft.compensating_controls = Some(items),
+                    _ => return Err("malformed-governance-exception".to_owned()),
+                }
+                active_array_key = None;
+                active_array_buf.clear();
+            }
+            continue;
+        }
+        if trimmed == "[[exceptions]]" {
+            if let Some(prev) = current.take() {
+                finalize_governance_exception(
+                    prev,
+                    repo_root,
+                    &registered_roles,
+                    &mut seen_ids,
+                    today_utc,
+                )?;
+            }
+            current = Some(GovernanceExceptionDraft::default());
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            return Err("malformed-governance-exception".to_owned());
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err("malformed-governance-exception".to_owned());
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if current.is_none() {
+            if key == "schema_version" && val == "1" {
+                schema_version_ok = true;
+                continue;
+            }
+            return Err("malformed-governance-exception".to_owned());
+        }
+        let Some(draft) = current.as_mut() else {
+            return Err("malformed-governance-exception".to_owned());
+        };
+        match key {
+            "id" | "status" | "owner" | "risk" | "review_by" => {
+                let Some(unquoted) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                    return Err("malformed-governance-exception".to_owned());
+                };
+                let slot = match key {
+                    "id" => &mut draft.id,
+                    "status" => &mut draft.status,
+                    "owner" => &mut draft.owner,
+                    "risk" => &mut draft.risk,
+                    "review_by" => &mut draft.review_by,
+                    _ => return Err("malformed-governance-exception".to_owned()),
+                };
+                if slot.is_some() {
+                    return Err("malformed-governance-exception".to_owned());
+                }
+                *slot = Some(unquoted.to_owned());
+            }
+            "scope" | "compensating_controls" => {
+                if !val.starts_with('[') {
+                    return Err("malformed-governance-exception".to_owned());
+                }
+                let already_set = match key {
+                    "scope" => draft.scope.is_some(),
+                    _ => draft.compensating_controls.is_some(),
+                };
+                if already_set {
+                    return Err("malformed-governance-exception".to_owned());
+                }
+                if val.ends_with(']') {
+                    let items = parse_string_list(val);
+                    if key == "scope" {
+                        draft.scope = Some(items);
+                    } else {
+                        draft.compensating_controls = Some(items);
+                    }
+                } else {
+                    active_array_key = Some(key.to_owned());
+                    active_array_buf.clear();
+                    active_array_buf.push_str(val);
+                }
+            }
+            _ => return Err("malformed-governance-exception".to_owned()),
+        }
+    }
+    if active_array_key.is_some() || !schema_version_ok {
+        return Err("malformed-governance-exception".to_owned());
+    }
+    if let Some(last) = current {
+        finalize_governance_exception(
+            last,
+            repo_root,
+            &registered_roles,
+            &mut seen_ids,
+            today_utc,
+        )?;
+    }
+    Ok(())
+}
+
+/// Validate `[gates.kani_proofs]` schema and its retired zero cover-witness exemption policy.
+pub(crate) fn validate_kani_gate_policy(gates_toml: &str) -> Result<(), String> {
+    let _ = crate::evidence::parse_kani_gate_config(gates_toml)?;
+    Ok(())
+}
+
+/// Execute all governance policy checks against `repo_root`.
+pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
+    let root_cargo_toml = read_text(repo_root, "Cargo.toml")?;
+    let deny_toml = read_text(repo_root, "deny.toml")?;
+    let cargo_config = read_text(repo_root, ".cargo/config.toml")?;
+    let rust_toolchain_toml = read_text(repo_root, "rust-toolchain.toml")?;
+    let cargo_baseline_toml = read_text(repo_root, "ci/cargo-baseline.toml")?;
+    let pre_cargo_action_yml =
+        read_text(repo_root, ".github/actions/verify-cargo-config/action.yml")?;
+    let gates_toml = read_text(repo_root, "ci/gates.toml")?;
+    let ownership_toml = read_text(repo_root, "governance/ownership.toml")?;
+    let inventory_toml = read_text(repo_root, "governance/inventory.toml")?;
+    let identities_toml = read_text(repo_root, "governance/identities.toml")?;
+    let gatekeeper_toml = read_text(repo_root, "governance/gatekeeper.toml")?;
+    let exceptions_toml = read_text(repo_root, "governance/exceptions.toml")?;
+    let ruleset_json = read_text(repo_root, ".github/rulesets/branches.json")?;
+    let ci_yml = read_text(repo_root, ".github/workflows/ci.yml")?;
+    let pr_metadata_yml = read_text(repo_root, ".github/workflows/pr-metadata.yml")?;
+    let scheduled_yml = read_text(repo_root, ".github/workflows/scheduled.yml")?;
+
+    validate_deny_bans(&deny_toml)?;
+    validate_cooldown_projection(&cargo_config, &gates_toml)?;
+    validate_release_provenance(&gatekeeper_toml)?;
+    let gatekeeper_policy = crate::evidence::parse_gatekeeper_policy(&gatekeeper_toml)?;
+    let identity_registry = crate::evidence::parse_identity_registry(&identities_toml)?;
+    let today_utc = current_utc_date()?;
+    validate_registered_roles(&gates_toml, &identities_toml)?;
+    validate_kani_gate_policy(&gates_toml)?;
+    validate_pr_hygiene_gates_for_policy(
+        &gates_toml,
+        &ruleset_json,
+        &gatekeeper_policy,
+        &identity_registry,
+    )?;
+    validate_ci_workflow_bindings(&gates_toml, &ci_yml, &pr_metadata_yml)?;
+    validate_scheduled_workflow_bindings(&gates_toml, &scheduled_yml)?;
+    validate_gatekeeper_ci_admission(
+        &gatekeeper_toml,
+        &ci_yml,
+        &pr_metadata_yml,
+        &ruleset_json,
+        &gatekeeper_policy,
+    )?;
+    validate_gate_network_declarations(&gates_toml)?;
+    validate_no_nested_cargo_configs(repo_root)?;
+    validate_custody_seal_cargo_config_rustflags(&cargo_config)?;
+    let toolchain_channel = validate_rust_toolchain_configs(repo_root)?;
+    validate_cargo_baseline_consistency(
+        &cargo_baseline_toml,
+        &cargo_config,
+        &rust_toolchain_toml,
+        &pre_cargo_action_yml,
+    )?;
+    let cargo_metadata_json =
+        crate::quality::read_workspace_cargo_metadata(repo_root, &toolchain_channel)?;
+    let cargo_metadata_all_features_json =
+        crate::quality::read_workspace_cargo_metadata_all_features(repo_root, &toolchain_channel)?;
+    validate_custody_seal_gate_allowlist(&gates_toml, &cargo_metadata_json)?;
+    validate_custody_seal_gate_allowlist_all_features(
+        &gates_toml,
+        &cargo_metadata_all_features_json,
+    )?;
+    validate_custody_seal_source_usage(&gates_toml, &cargo_metadata_json)?;
+    validate_workspace_unsafe_boundary(
+        &root_cargo_toml,
+        &ownership_toml,
+        &inventory_toml,
+        &cargo_metadata_json,
+    )?;
+    validate_governance_exceptions(repo_root, &exceptions_toml, &identities_toml, today_utc)?;
+    validate_adr_presence(repo_root)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) const MINIMAL_VALID_PROTECTION_RS: &str = "\
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
+pub struct AssertedCustodySeal { _private: () }\n\
+impl AssertedCustodySeal {\n\
+    #[cfg(feature = \"custody-seal-gate\")]\n\
+    pub const ASSERTED_SEAL: Self = Self { _private: () };\n\
+}\n\
+pub struct Sealed;\n\
+impl Sealed {\n\
+    pub fn seal_with_assertion(_a: &AssertedCustodySeal) -> Self { Self }\n\
+}\n";
+
+    static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(super) fn create_private_temp_dir(prefix: &str) -> Result<TempTestDir, String> {
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let mut b = fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(TempTestDir(candidate)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("create-private-temp-dir-failed: {err}")),
+            }
+        }
+        Err("create-private-temp-dir-exhausted".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::create_private_temp_dir;
+    use super::*;
+
+    #[test]
+    fn deny_bans_accepts_modern_package_spec_and_rejects_legacy_forms() {
+        let valid =
+            "[bans]\ndeny = [\n  { crate = \"openssl-sys\", reason = \"no C, native\" },\n]\n";
+        assert_eq!(validate_deny_bans(valid), Ok(()));
+        assert_eq!(validate_deny_bans("[bans]\ndeny = []\n"), Ok(()));
+
+        let name_keyed = "[bans]\ndeny = [{ name = \"openssl-sys\", reason = \"legacy\" }]\n";
+        assert_eq!(
+            validate_deny_bans(name_keyed),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+
+        let mixed = "[bans]\ndeny = [{ name = \"openssl-sys\", crate = \"openssl-sys\", reason = \"x\" }]\n";
+        assert_eq!(
+            validate_deny_bans(mixed),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+
+        let version_keyed =
+            "[bans]\ndeny = [{ crate = \"ring\", version = \"0.17\", reason = \"legacy\" }]\n";
+        assert_eq!(
+            validate_deny_bans(version_keyed),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+
+        let blank_reason = "[bans]\ndeny = [{ crate = \"ring\", reason = \"\" }]\n";
+        assert_eq!(
+            validate_deny_bans(blank_reason),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+
+        let blank_crate = "[bans]\ndeny = [{ crate = \"\", reason = \"x\" }]\n";
+        assert_eq!(
+            validate_deny_bans(blank_crate),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+
+        let missing_reason = "[bans]\ndeny = [{ crate = \"ring\" }]\n";
+        assert_eq!(
+            validate_deny_bans(missing_reason),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+
+        let missing_bans = "[licenses]\nallow = [\"Apache-2.0\"]\n";
+        assert_eq!(
+            validate_deny_bans(missing_bans),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+
+        let malformed_bare = "[bans]\ndeny = [\"ring\"]\n";
+        assert_eq!(
+            validate_deny_bans(malformed_bare),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+
+        assert_eq!(
+            validate_deny_bans("[bans]\ndeny = [{ { crate = \"a\", reason = \"b\" } }]\n"),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+        assert_eq!(
+            validate_deny_bans("[bans]\ndeny = [} crate = \"a\" }]\n"),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+        assert_eq!(
+            validate_deny_bans("[bans]\ndeny = [{ crate = \"a\", reason = \"b\" ]\n"),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+        assert_eq!(
+            validate_deny_bans("[bans]\ndeny = [{ crate }]\n"),
+            Err("deprecated-ban-package-spec".to_owned())
+        );
+        assert_eq!(
+            validate_deny_bans(
+                "[bans]\ndeny = [{ crate = \"a\", reason = \"b\", extra = \"c\" }]\n"
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn adr_presence_rejects_missing_and_empty_files() -> Result<(), String> {
+        let base_guard = create_private_temp_dir("munio-policy-adr")?;
+        let base = base_guard.path();
+        fs::create_dir_all(base.join("docs/decisions")).map_err(|e| e.to_string())?;
+        assert!(validate_adr_presence(base).is_err());
+
+        for rel in REQUIRED_ADRS {
+            fs::write(base.join(rel), "# ADR\n").map_err(|e| e.to_string())?;
+        }
+        assert_eq!(validate_adr_presence(base), Ok(()));
+
+        fs::write(base.join(REQUIRED_ADRS[0]), "   \n").map_err(|e| e.to_string())?;
+        assert!(validate_adr_presence(base).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn release_provenance_rejects_mutually_exclusive_signer_flags() {
+        assert_eq!(validate_release_provenance("schema_version = 1\n"), Ok(()));
+        let ok_single =
+            "[release_provenance]\nverifier_args = [\"--signer-repo\", \"anattix/munio\"]\n";
+        assert_eq!(validate_release_provenance(ok_single), Ok(()));
+        let ok_workflow = "[release_provenance]\nverifier_args = [\"--signer-workflow\", \"github.com/anattix/munio/.github/workflows/release.yml\"]\n";
+        assert_eq!(validate_release_provenance(ok_workflow), Ok(()));
+        let bad_both = "[release_provenance]\nverifier_args = [\"--signer-repo\", \"a/b\", \"--signer-workflow\", \"github.com/a/b/.github/workflows/s.yml\"]\n";
+        assert_eq!(
+            validate_release_provenance(bad_both),
+            Err("mutually-exclusive-signer-flags".to_owned())
+        );
+    }
+
+    #[test]
+    fn registered_roles_rejects_unmapped_owner() {
+        let identities = "[roles]\nregistered = [\n  \"lead\",\n  \"security\",\n]\n";
+        let gates_ok = "[coverage.xtask_decisions]\nowner = \"lead\"\n";
+        let gates_bad = "[coverage.xtask_decisions]\nowner = \"second-human-safety-approver\"\n";
+
+        assert_eq!(validate_registered_roles(gates_ok, identities), Ok(()));
+        assert_eq!(
+            validate_registered_roles(gates_bad, identities),
+            Err("unmapped-governance-role".to_owned())
+        );
+        assert_eq!(
+            validate_registered_roles(gates_ok, "[principals]\n"),
+            Err("unmapped-governance-role".to_owned())
+        );
+    }
+
+    #[test]
+    fn ruleset_snapshot_comparison_detects_each_mismatch() {
+        let valid = r#"{
+  "target": "branch",
+  "source_type": "Repository",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": { "ref_name": { "include": ["refs/heads/main"], "exclude": [] } },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    { "type": "required_signatures" },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [
+          { "context": "munio/gatekeeper", "integration_id": 5978459 }
+        ]
+      }
+    }
+  ]
+}"#;
+        // Reordered keys and compact whitespace are semantically equal.
+        let reordered = r#"{"enforcement":"active","target":"branch","source_type":"Repository","bypass_actors":[],"conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
+        assert_eq!(compare_ruleset_snapshot(valid, reordered), Ok(()));
+
+        let wrong_source = valid.replace("\"Repository\"", "\"Organization\"");
+        assert_eq!(
+            compare_ruleset_snapshot(valid, &wrong_source),
+            Err("ruleset-source-type-mismatch".to_owned())
+        );
+
+        let disabled = valid.replace("\"active\"", "\"disabled\"");
+        assert_eq!(
+            compare_ruleset_snapshot(valid, &disabled),
+            Err("ruleset-not-active".to_owned())
+        );
+
+        let wrong_app = valid.replace("5978459", "123");
+        assert_eq!(
+            compare_ruleset_snapshot(valid, &wrong_app),
+            Err("ruleset-integration-id-mismatch".to_owned())
+        );
+
+        let wrong_ctx = valid.replace("\"munio/gatekeeper\"", "\"other/check\"");
+        assert_eq!(
+            compare_ruleset_snapshot(valid, &wrong_ctx),
+            Err("ruleset-context-mismatch".to_owned())
+        );
+
+        let extra_field = valid.replacen('{', "{\"extra\":true,", 1);
+        assert_eq!(
+            compare_ruleset_snapshot(valid, &extra_field),
+            Err("ruleset-drift".to_owned())
+        );
+
+        let mut changed_app_policy = sample_gatekeeper_policy();
+        changed_app_policy.expected_app_id = 7_777_777;
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(valid, valid, &changed_app_policy),
+            Err("ruleset-integration-id-mismatch".to_owned())
+        );
+    }
+
+    pub(super) fn sample_gatekeeper_policy() -> crate::evidence::GatekeeperPolicy {
+        crate::evidence::GatekeeperPolicy {
+            activation_enabled: false,
+            authority: "munio-gatekeeper".to_owned(),
+            expected_app_id: 5_978_459,
+            required_check_context: "munio/gatekeeper".to_owned(),
+            allowed_ruleset_source_type: "Repository".to_owned(),
+            minimum_independent_reviews: 2,
+            emergency_pre_merge_reviews: 1,
+            emergency_sec_deadline_hours: 72,
+            max_evidence_validity_hours: 24,
+        }
+    }
+
+    fn sample_identity_registry() -> crate::evidence::IdentityRegistry {
+        crate::evidence::IdentityRegistry {
+            gatekeeper_app_id: Some(5_978_459),
+            gatekeeper_check_context: Some("munio/gatekeeper".to_owned()),
+            ..crate::evidence::IdentityRegistry::default()
+        }
+    }
+
+    fn validate_pr_hygiene_gates(gates_toml: &str, ruleset_json: &str) -> Result<(), String> {
+        validate_pr_hygiene_gates_for_policy(
+            gates_toml,
+            ruleset_json,
+            &sample_gatekeeper_policy(),
+            &sample_identity_registry(),
+        )
+    }
+
+    #[test]
+    fn pr_hygiene_gates_validation_enforces_registrations_and_ruleset_contexts() {
+        let valid_gates = "\
+[gates.pr_tree_and_commits_neutrality]
+command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rules.toml\", \"--check-git-range\"]
+operand_source = \"github.event.pull_request.base.sha..github.event.pull_request.head.sha\"
+required_at = [\"every-change\"]
+
+[gates.pr_metadata_neutrality]
+command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rules.toml\", \"--check-text-stdin\"]
+stdin_source = \"github.event.pull_request.title+body\"
+required_at = [\"every-change\"]
+";
+        let valid_ruleset = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459},{"context":"Pull Request Neutrality","integration_id":15368},{"context":"Pull Request Metadata Neutrality","integration_id":15368}]}}]}"#;
+        assert_eq!(
+            validate_pr_hygiene_gates(valid_gates, valid_ruleset),
+            Ok(())
+        );
+        // Reordered keys in compare_ruleset_snapshot pass structural AST equality.
+        let reordered_ruleset = r#"{"enforcement":"active","target":"branch","source_type":"Repository","conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"bypass_actors":[],"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"},{"integration_id":15368,"context":"Pull Request Neutrality"},{"integration_id":15368,"context":"Pull Request Metadata Neutrality"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
+        assert_eq!(
+            compare_ruleset_snapshot(valid_ruleset, reordered_ruleset),
+            Ok(())
+        );
+
+        // Ruleset security invariants fail closed when weakened.
+        assert_eq!(
+            validate_pr_hygiene_gates(
+                valid_gates,
+                &valid_ruleset.replace("\"active\"", "\"disabled\"")
+            ),
+            Err("ruleset-not-active".to_owned())
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(
+                valid_gates,
+                &valid_ruleset.replace(
+                    "\"bypass_actors\":[]",
+                    "\"bypass_actors\":[{\"actor_id\":1}]"
+                )
+            ),
+            Err("ruleset-bypass-actors-not-empty".to_owned())
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(
+                valid_gates,
+                &valid_ruleset.replace("refs/heads/main", "refs/heads/dev")
+            ),
+            Err("ruleset-missing-main-target".to_owned())
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(
+                valid_gates,
+                &valid_ruleset.replace("{\"type\":\"required_signatures\"},", "")
+            ),
+            Err("ruleset-missing-required-signatures".to_owned())
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(
+                valid_gates,
+                &valid_ruleset.replace(
+                    "\"strict_required_status_checks_policy\":true",
+                    "\"strict_required_status_checks_policy\":false"
+                )
+            ),
+            Err("ruleset-non-strict-status-checks".to_owned())
+        );
+        let mut wrong_identity = sample_identity_registry();
+        wrong_identity.gatekeeper_app_id = Some(999);
+        assert_eq!(
+            validate_pr_hygiene_gates_for_policy(
+                valid_gates,
+                valid_ruleset,
+                &sample_gatekeeper_policy(),
+                &wrong_identity,
+            ),
+            Err("gatekeeper-identity-mismatch".to_owned())
+        );
+
+        let missing_input = valid_gates.replace("operand_source =", "other_key =");
+        assert_eq!(
+            validate_pr_hygiene_gates(&missing_input, valid_ruleset),
+            Err("missing-pr-hygiene-input-contract".to_owned())
+        );
+        let bad_input = valid_gates.replace("title+body", "title-only");
+        assert_eq!(
+            validate_pr_hygiene_gates(&bad_input, valid_ruleset),
+            Err("invalid-pr-hygiene-input-contract".to_owned())
+        );
+
+        assert_eq!(
+            validate_pr_hygiene_gates(valid_gates, "not-json"),
+            Err("invalid-ruleset-json".to_owned())
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates("[gates.other]\ncommand = [\"x\"]\n", valid_ruleset),
+            Err("missing-pr-hygiene-gate".to_owned())
+        );
+        let bad_cmd = valid_gates.replace("--check-git-range", "--wrong-flag");
+        assert_eq!(
+            validate_pr_hygiene_gates(&bad_cmd, valid_ruleset),
+            Err("invalid-pr-hygiene-gate-command".to_owned())
+        );
+        let bad_rules_path = valid_gates.replace("ci/hygiene-rules.toml", "other.toml");
+        assert_eq!(
+            validate_pr_hygiene_gates(&bad_rules_path, valid_ruleset),
+            Err("invalid-pr-hygiene-gate-command".to_owned())
+        );
+        let bad_req = valid_gates.replace("every-change", "release");
+        assert_eq!(
+            validate_pr_hygiene_gates(&bad_req, valid_ruleset),
+            Err("pr-hygiene-gate-not-required".to_owned())
+        );
+        let missing_gatekeeper = valid_ruleset.replace(
+            r#"{"context":"munio/gatekeeper","integration_id":5978459},"#,
+            "",
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(valid_gates, &missing_gatekeeper),
+            Err("ruleset-context-mismatch".to_owned())
+        );
+        let wrong_gatekeeper_id = valid_ruleset.replace("5978459", "99999");
+        assert_eq!(
+            validate_pr_hygiene_gates(valid_gates, &wrong_gatekeeper_id),
+            Err("ruleset-integration-id-mismatch".to_owned())
+        );
+        let missing_ctx = valid_ruleset.replace(
+            r#",{"context":"Pull Request Metadata Neutrality","integration_id":15368}"#,
+            "",
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(valid_gates, &missing_ctx),
+            Err("missing-required-pr-hygiene-status-check".to_owned())
+        );
+        let misplaced_ctx = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"description":"{\"context\":\"Pull Request Neutrality\"}","rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"}]}"#;
+        assert_eq!(
+            validate_pr_hygiene_gates(valid_gates, misplaced_ctx),
+            Err("missing-required-pr-hygiene-status-check".to_owned())
+        );
+        let wrong_integration = valid_ruleset.replace(
+            r#"{"context":"Pull Request Neutrality","integration_id":15368}"#,
+            r#"{"context":"Pull Request Neutrality","integration_id":99999}"#,
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(valid_gates, &wrong_integration),
+            Err("invalid-pr-hygiene-status-check-integration-id".to_owned())
+        );
+        let missing_integration = valid_ruleset.replace(
+            r#"{"context":"Pull Request Neutrality","integration_id":15368}"#,
+            r#"{"context":"Pull Request Neutrality"}"#,
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(valid_gates, &missing_integration),
+            Err("ruleset-integration-id-mismatch".to_owned())
+        );
+
+        // Quote-aware `#` handling in extract_toml_string and distinct invalid vs missing errors.
+        let hash_val = extract_toml_string(
+            "[gates.sample]\nkey = \"prefix#suffix\" # trailing comment\n",
+            "gates.sample",
+            "key",
+        );
+        assert_eq!(hash_val, Ok(Some("prefix#suffix".to_owned())));
+        let hash_bad_input = valid_gates.replace(
+            "\"github.event.pull_request.title+body\"",
+            "\"github.event.pull_request.title#body\"",
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(&hash_bad_input, valid_ruleset),
+            Err("invalid-pr-hygiene-input-contract".to_owned())
+        );
+        let unquoted_input = valid_gates.replace("\"github.event.pull_request.title+body\"", "42");
+        assert_eq!(
+            validate_pr_hygiene_gates(&unquoted_input, valid_ruleset),
+            Err("invalid-pr-hygiene-input-contract".to_owned())
+        );
+    }
+    #[test]
+    fn governance_exceptions_validator_enforces_schema_owners_scopes_and_review_dates() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let identities = r#"
+[roles]
+registered = ["lead", "maintainer"]
+"#;
+        let valid = r#"
+schema_version = 1
+
+[[exceptions]]
+id = "ex-1"
+status = "accepted"
+owner = "lead"
+scope = [".github/workflows/ci.yml"]
+risk = "Temporary fast-feedback scope."
+compensating_controls = [
+  "Fail-closed gatekeeper enforcement."
+]
+review_by = "2026-12-20"
+"#;
+        assert_eq!(
+            validate_governance_exceptions(&root, valid, identities, (2026, 12, 7)),
+            Ok(())
+        );
+        // On exact review_by date is still allowed; one day past fails closed.
+        assert_eq!(
+            validate_governance_exceptions(&root, valid, identities, (2026, 12, 20)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_governance_exceptions(&root, valid, identities, (2026, 12, 21)),
+            Err("overdue-governance-exception".to_owned())
+        );
+        // Closed exceptions may have historical review_by dates.
+        let closed = valid.replace(r#"status = "accepted""#, r#"status = "closed""#);
+        assert_eq!(
+            validate_governance_exceptions(&root, &closed, identities, (2027, 1, 1)),
+            Ok(())
+        );
+        // Bad date, leap-year check, invalid status, unregistered owner, missing scope, traversal,
+        // empty controls, duplicate id.
+        assert_eq!(parse_iso_date_ymd("2020-01-01"), Ok((2020, 1, 1)));
+        assert_eq!(parse_iso_date_ymd("2024-02-29"), Ok((2024, 2, 29)));
+        assert_eq!(parse_iso_date_ymd("2400-02-29"), Ok((2400, 2, 29)));
+        assert_eq!(parse_iso_date_ymd("2026-02-28"), Ok((2026, 2, 28)));
+        assert_eq!(parse_iso_date_ymd("2026-04-30"), Ok((2026, 4, 30)));
+        for invalid_date in [
+            "2026-02-29",
+            "2100-02-29",
+            "2026-04-31",
+            "2019-12-31",
+            "2018-12-31",
+            "2026-01-00",
+            "2026-01-32",
+            "2026/12-20",
+            "2026-12/20",
+            "2026-12-200",
+        ] {
+            assert_eq!(
+                parse_iso_date_ymd(invalid_date),
+                Err("invalid-governance-exception-date".to_owned()),
+                "expected invalid date for {invalid_date}"
+            );
+        }
+        assert_eq!(civil_from_unix_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_unix_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_unix_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_unix_days(11_017), (2000, 3, 1));
+        assert_eq!(civil_from_unix_days(20_794), (2026, 12, 7));
+        assert_eq!(civil_from_unix_days(47_541), (2100, 3, 1));
+        assert_eq!(civil_from_unix_days(157_054), (2400, 1, 1));
+        let bad_date = valid.replace("2026-12-20", "2026-13-01");
+        assert_eq!(
+            validate_governance_exceptions(&root, &bad_date, identities, (2026, 12, 7)),
+            Err("invalid-governance-exception-date".to_owned())
+        );
+        let bad_status = valid.replace(r#"status = "accepted""#, r#"status = "waived""#);
+        assert_eq!(
+            validate_governance_exceptions(&root, &bad_status, identities, (2026, 12, 7)),
+            Err("invalid-governance-exception-status".to_owned())
+        );
+        let bad_owner = valid.replace(r#"owner = "lead""#, r#"owner = "ghost""#);
+        assert_eq!(
+            validate_governance_exceptions(&root, &bad_owner, identities, (2026, 12, 7)),
+            Err("unregistered-governance-exception-owner".to_owned())
+        );
+        for bad_scope_path in ["does/not/exist.toml", "../Cargo.toml", "", "/"] {
+            let bad_scope = valid.replace(".github/workflows/ci.yml", bad_scope_path);
+            assert_eq!(
+                validate_governance_exceptions(&root, &bad_scope, identities, (2026, 12, 7)),
+                Err("missing-governance-exception-scope-path".to_owned()),
+                "expected missing-governance-exception-scope-path for {bad_scope_path:?}"
+            );
+        }
+        let empty_controls = valid.replace(
+            "compensating_controls = [\n  \"Fail-closed gatekeeper enforcement.\"\n]",
+            "compensating_controls = []",
+        );
+        assert_eq!(
+            validate_governance_exceptions(&root, &empty_controls, identities, (2026, 12, 7)),
+            Err("empty-governance-exception-controls".to_owned())
+        );
+        let dup_id = format!(
+            "{valid}\n[[exceptions]]\nid = \"ex-1\"\nstatus = \"mitigated\"\nowner = \"lead\"\nscope = [\".github/workflows/ci.yml\"]\nrisk = \"Dup.\"\ncompensating_controls = [\"Ctrl\"]\nreview_by = \"2026-12-20\"\n"
+        );
+        assert_eq!(
+            validate_governance_exceptions(&root, &dup_id, identities, (2026, 12, 7)),
+            Err("duplicate-governance-exception-id".to_owned())
+        );
+
+        let empty_scope = valid.replace(r#"scope = [".github/workflows/ci.yml"]"#, "scope = []");
+        assert_eq!(
+            validate_governance_exceptions(&root, &empty_scope, identities, (2026, 12, 7)),
+            Err("empty-governance-exception-scope".to_owned())
+        );
+
+        // Multi-line scope array is supported.
+        let multiline_scope = valid.replace(
+            r#"scope = [".github/workflows/ci.yml"]"#,
+            "scope = [\n  \".github/workflows/ci.yml\"\n]",
+        );
+        assert_eq!(
+            validate_governance_exceptions(&root, &multiline_scope, identities, (2026, 12, 7)),
+            Ok(())
+        );
+
+        // Malformed schema variants all fail closed.
+        for bad in [
+            "schema_version = 2\n".to_owned(),
+            "[unexpected]\n".to_owned(),
+            "not_a_kv_line\n".to_owned(),
+            valid.replace("schema_version = 1", ""),
+            valid.replace(r#"id = "ex-1""#, "id = ex-1"),
+            valid.replace(r#"id = "ex-1""#, "id = \"ex-1\"\nid = \"ex-2\""),
+            valid.replace(r#"scope = [".github/workflows/ci.yml"]"#, "scope = \"ci.yml\""),
+            valid.replace(
+                r#"scope = [".github/workflows/ci.yml"]"#,
+                "scope = [\".github/workflows/ci.yml\"]\nscope = [\".github/workflows/ci.yml\"]",
+            ),
+            valid.replace(
+                r#"review_by = "2026-12-20""#,
+                "review_by = \"2026-12-20\"\nunknown_key = \"x\"",
+            ),
+            "schema_version = 1\n[[exceptions]]\nid = \"ex-unclosed\"\nscope = [\n  \".github/workflows/ci.yml\"\n".to_owned(),
+        ] {
+            assert_eq!(
+                validate_governance_exceptions(&root, &bad, identities, (2026, 12, 7)),
+                Err("malformed-governance-exception".to_owned()),
+                "expected malformed-governance-exception for {bad:?}"
+            );
+        }
+        let (utc_y, utc_m, utc_d) = current_utc_date().unwrap_or_default();
+        assert!((2026..=2100).contains(&utc_y));
+        assert!((1..=12).contains(&utc_m));
+        assert!((1..=31).contains(&utc_d));
+    }
+
+    #[test]
+    fn ruleset_invariants_reject_duplicate_rules_contexts_and_unbound_entries() -> Result<(), String>
+    {
+        let base_ruleset = r#"{
+            "name": "munio-main-protection",
+            "target": "branch",
+            "source_type": "Repository",
+            "enforcement": "active",
+            "conditions": { "ref_name": { "include": ["refs/heads/main"], "exclude": [] } },
+            "bypass_actors": [],
+            "rules": [
+                { "type": "deletion" },
+                { "type": "non_fast_forward" },
+                { "type": "required_signatures" },
+                {
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "strict_required_status_checks_policy": true,
+                        "required_status_checks": [
+                            { "context": "munio/gatekeeper", "integration_id": 5978459 },
+                            { "context": "Pull Request Neutrality", "integration_id": 15368 }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let parsed = crate::evidence::parse_json_strict(base_ruleset)?;
+        assert!(
+            validate_ruleset_invariants(&parsed, "Repository", "munio/gatekeeper", 5_978_459)
+                .is_ok()
+        );
+
+        // Duplicate required_status_checks rule must be rejected.
+        let dup_rule = base_ruleset.replace(
+            r#"{ "type": "required_signatures" },"#,
+            r#"{ "type": "required_signatures" }, { "type": "required_status_checks", "parameters": { "strict_required_status_checks_policy": true, "required_status_checks": [{ "context": "munio/gatekeeper", "integration_id": 5978459 }] } },"#,
+        );
+        let parsed_dup_rule = crate::evidence::parse_json_strict(&dup_rule)?;
+        assert_eq!(
+            validate_ruleset_invariants(
+                &parsed_dup_rule,
+                "Repository",
+                "munio/gatekeeper",
+                5_978_459
+            ),
+            Err("duplicate-required-status-checks-rule".to_owned())
+        );
+
+        // Duplicate context within required_status_checks must be rejected.
+        let dup_ctx = base_ruleset.replace(
+            r#"{ "context": "Pull Request Neutrality", "integration_id": 15368 }"#,
+            r#"{ "context": "munio/gatekeeper", "integration_id": 5978459 }"#,
+        );
+        let parsed_dup_ctx = crate::evidence::parse_json_strict(&dup_ctx)?;
+        assert_eq!(
+            validate_ruleset_invariants(
+                &parsed_dup_ctx,
+                "Repository",
+                "munio/gatekeeper",
+                5_978_459
+            ),
+            Err("duplicate-required-status-check-context".to_owned())
+        );
+
+        // Non-object entry, missing context, or blank context must be rejected.
+        for bad_entry in [
+            r#""not-an-object""#,
+            r#"{ "integration_id": 15368 }"#,
+            r#"{ "context": "   ", "integration_id": 15368 }"#,
+        ] {
+            let mutated = base_ruleset.replace(
+                r#"{ "context": "Pull Request Neutrality", "integration_id": 15368 }"#,
+                bad_entry,
+            );
+            let parsed_mut = crate::evidence::parse_json_strict(&mutated)?;
+            assert_eq!(
+                validate_ruleset_invariants(
+                    &parsed_mut,
+                    "Repository",
+                    "munio/gatekeeper",
+                    5_978_459
+                ),
+                Err("invalid-required-status-check-entry".to_owned())
+            );
+        }
+
+        // Missing, null, zero, or negative integration_id on ANY entry must be rejected.
+        for bad_id in [
+            r#"{ "context": "Pull Request Neutrality" }"#,
+            r#"{ "context": "Pull Request Neutrality", "integration_id": null }"#,
+            r#"{ "context": "Pull Request Neutrality", "integration_id": 0 }"#,
+            r#"{ "context": "Pull Request Neutrality", "integration_id": -1 }"#,
+        ] {
+            let mutated = base_ruleset.replace(
+                r#"{ "context": "Pull Request Neutrality", "integration_id": 15368 }"#,
+                bad_id,
+            );
+            let parsed_mut = crate::evidence::parse_json_strict(&mutated)?;
+            assert_eq!(
+                validate_ruleset_invariants(
+                    &parsed_mut,
+                    "Repository",
+                    "munio/gatekeeper",
+                    5_978_459
+                ),
+                Err("ruleset-integration-id-mismatch".to_owned())
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn extract_toml_array_is_quote_aware_for_hashes_and_closing_brackets() {
+        let single_line =
+            "[sec]\nitems = [\"a#1\", \"b\\\" ] c\", \"d\\\\\", 'e]f#2'] # trailing ] comment\n";
+        assert_eq!(
+            extract_toml_array(single_line, "sec", "items").as_deref(),
+            Some("\"a#1\", \"b\\\" ] c\", \"d\\\\\", 'e]f#2'")
+        );
+        let multi_line = concat!(
+            "[sec]\n",
+            "items = [\n",
+            "  \"first#hash\",\n",
+            "  \"with ] bracket\",\n",
+            "  \"escaped \\\"] inside\",\n",
+            "  \"escaped slash \\\\\",\n",
+            "  'single ] # quote',\n",
+            "] # trailing comment\n",
+        );
+        let extracted = extract_toml_array(multi_line, "sec", "items");
+        assert!(extracted.is_some());
+        let parsed = parse_string_list(&extracted.unwrap_or_default());
+        assert_eq!(
+            parsed,
+            vec![
+                "first#hash".to_owned(),
+                "with ] bracket".to_owned(),
+                "escaped \"] inside".to_owned(),
+                "escaped slash \\".to_owned(),
+            ]
+        );
+    }
+    #[test]
+    fn ruleset_invariants_enforce_deletion_non_fast_forward_uniqueness_and_allowlist() {
+        let base = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459}]}}]}"#;
+        let gk = sample_gatekeeper_policy();
+        assert_eq!(compare_ruleset_snapshot_for_policy(base, base, &gk), Ok(()));
+
+        // Removing deletion or non_fast_forward fails even when expected and observed match.
+        let missing_deletion = base.replace(r#"{"type":"deletion"},"#, "");
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&missing_deletion, &missing_deletion, &gk),
+            Err("ruleset-missing-deletion-protection".to_owned())
+        );
+        let missing_nff = base.replace(r#"{"type":"non_fast_forward"},"#, "");
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&missing_nff, &missing_nff, &gk),
+            Err("ruleset-missing-non-fast-forward-protection".to_owned())
+        );
+
+        // Duplicate rules of any type are rejected.
+        let dup_deletion = base.replace(
+            r#"{"type":"deletion"},"#,
+            r#"{"type":"deletion"},{"type":"deletion"},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&dup_deletion, &dup_deletion, &gk),
+            Err("duplicate-ruleset-rule-type".to_owned())
+        );
+        let dup_nff = base.replace(
+            r#"{"type":"non_fast_forward"},"#,
+            r#"{"type":"non_fast_forward"},{"type":"non_fast_forward"},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&dup_nff, &dup_nff, &gk),
+            Err("duplicate-ruleset-rule-type".to_owned())
+        );
+        let dup_sigs = base.replace(
+            r#"{"type":"required_signatures"},"#,
+            r#"{"type":"required_signatures"},{"type":"required_signatures"},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&dup_sigs, &dup_sigs, &gk),
+            Err("duplicate-ruleset-rule-type".to_owned())
+        );
+        let dup_status = base.replace(
+            r#"{"type":"required_signatures"},"#,
+            r#"{"type":"required_signatures"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459}]}},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&dup_status, &dup_status, &gk),
+            Err("duplicate-required-status-checks-rule".to_owned())
+        );
+
+        // Unsupported rule types and malformed rule entries fail closed.
+        let unsupported = base.replace(
+            r#"{"type":"deletion"},"#,
+            r#"{"type":"deletion"},{"type":"creation"},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&unsupported, &unsupported, &gk),
+            Err("unsupported-ruleset-rule-type".to_owned())
+        );
+        let non_object_rule = base.replace(r#"{"type":"deletion"},"#, r#""deletion","#);
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&non_object_rule, &non_object_rule, &gk),
+            Err("invalid-ruleset-json".to_owned())
+        );
+        let missing_type_rule = base.replace(r#"{"type":"deletion"},"#, r#"{},"#);
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&missing_type_rule, &missing_type_rule, &gk),
+            Err("invalid-ruleset-json".to_owned())
+        );
+    }
+    #[test]
+    fn kani_gate_policy_enforces_retired_zero_exemption_ceiling() {
+        let no_exemptions = "\
+[gates.kani_proofs]
+command = [\"cargo\", \"xtask\", \"verify-kani\"]
+network = \"none\"
+provisioning_network = \"declared-mirror\"
+precondition = \"locked-toolchain-and-kani-verifier-provisioned\"
+required_at = [\"every-change\", \"release\"]
+expected_exit = 0
+missing_input_result = \"blocked\"
+solver = \"cadical\"
+harness_timeout_seconds = 120
+harness_memory_limit_bytes = 1048576
+harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
+";
+        assert_eq!(validate_kani_gate_policy(no_exemptions), Ok(()));
+
+        let retired_zero_ceiling =
+            format!("{no_exemptions}cover_exempt_max_count = 0\ncover_exempt_harnesses = []\n");
+        assert_eq!(validate_kani_gate_policy(&retired_zero_ceiling), Ok(()));
+
+        let retired_triple = format!(
+            "{no_exemptions}\
+cover_exempt_max_count = 0
+cover_exempt_owner = \"safety\"
+cover_exempt_tracking_issue = \"#14\"
+cover_exempt_review_date = \"2027-03-01\"
+cover_exempt_harnesses = []
+"
+        );
+        for (bad, expected_err) in [
+            (retired_triple.as_str(), "retired key `cover_exempt_owner`"),
+            (
+                &format!("{retired_zero_ceiling}cover_exempt_owner = \"\"\n"),
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                &format!("{retired_zero_ceiling}cover_exempt_tracking_issue = \"\"\n"),
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                &format!("{retired_zero_ceiling}cover_exempt_review_date = \"\"\n"),
+                "retired key `cover_exempt_review_date`",
+            ),
+            (
+                &format!("{no_exemptions}cover_exempt_owner = \"safety\"\n"),
+                "retired key `cover_exempt_owner`",
+            ),
+            (
+                &format!("{no_exemptions}cover_exempt_tracking_issue = \"#14\"\n"),
+                "retired key `cover_exempt_tracking_issue`",
+            ),
+            (
+                &format!("{no_exemptions}cover_exempt_review_date = \"2027-03-01\"\n"),
+                "retired key `cover_exempt_review_date`",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}cover_exempt_max_count = 1\ncover_exempt_harnesses = []\n"
+                ),
+                "exceeds ceiling",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}cover_exempt_max_count = 0\ncover_exempt_harnesses = [\"munio_contracts::digest::kani_proofs::a\"]\n"
+                ),
+                "cover-witness exemptions are retired",
+            ),
+            (
+                &format!("{retired_zero_ceiling}\"cover_exempt_owner\" = \"\"\n"),
+                "quoted key `\"cover_exempt_owner\"` is forbidden",
+            ),
+            (
+                &format!("{retired_zero_ceiling}'cover_exempt_owner' = ''\n"),
+                "quoted key `'cover_exempt_owner'` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}\"cover_exempt_max_count\" = 1\n"),
+                "quoted key `\"cover_exempt_max_count\"` is forbidden",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}\"cover_exempt_harnesses\" = [\"munio_contracts::digest::kani_proofs::a\"]\n"
+                ),
+                "quoted key `\"cover_exempt_harnesses\"` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}cover_exempt.owner = \"\"\n"),
+                "dotted key `cover_exempt.owner` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}unknown_key = true\n"),
+                "unknown key `unknown_key` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}[gates.\"kani_proofs\"]\ncover_exempt_max_count = 0\n"),
+                "non-canonical table header",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}[gates.kani_proofs.cover_exempt_owner]\nnetwork = \"none\"\nvalue = \"safety\"\n"
+                ),
+                "child table `[gates.kani_proofs.cover_exempt_owner]` is forbidden",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}[[gates.kani_proofs.cover_exempt_owner]]\nnetwork = \"none\"\nvalue = \"safety\"\n"
+                ),
+                "child table `[[gates.kani_proofs.cover_exempt_owner]]` is forbidden",
+            ),
+            (
+                &format!(
+                    "{no_exemptions}[gates.kani_proofs.\"unknown_child\"]\nnetwork = \"none\"\n"
+                ),
+                "child table `[gates.kani_proofs.\"unknown_child\"]` is forbidden",
+            ),
+            (
+                &format!("{no_exemptions}[gates]\nkani_proofs.unknown = true\n"),
+                "dotted or inline table definition `kani_proofs.unknown` is forbidden",
+            ),
+            (
+                &format!("gates = {{ kani_proofs = {{ solver = \"x\" }} }}\n{no_exemptions}"),
+                "dotted or inline table definition `gates` is forbidden",
+            ),
+            (
+                &format!("note = \"\"\"\n[\n\"\"\"\n{no_exemptions}"),
+                "multiline TOML strings are unsupported",
+            ),
+            (
+                &no_exemptions.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [[\"cargo\"], [\"xtask\", \"verify-kani\"]]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
+                &no_exemptions.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\" \"xtask\",,, \"verify-kani\"]",
+                ),
+                "missing comma between elements",
+            ),
+            (
+                &no_exemptions.replace(
+                    "required_at = [\"every-change\", \"release\"]",
+                    "required_at = [[\"every-change\"], [\"release\"]]",
+                ),
+                "nested array is forbidden",
+            ),
+            (
+                &no_exemptions.replace(
+                    "command = [\"cargo\", \"xtask\", \"verify-kani\"]",
+                    "command = [\"cargo\", \"xtask\", \"noop\"]",
+                ),
+                "`command` must be",
+            ),
+            (
+                &no_exemptions.replace("expected_exit = 0", "expected_exit = 1"),
+                "`expected_exit` must be `0`",
+            ),
+            (
+                &no_exemptions.replace("network = \"none\"", "network = \"online\""),
+                "`network` must be `\"none\"`",
+            ),
+            (
+                &no_exemptions.replace(
+                    "required_at = [\"every-change\", \"release\"]",
+                    "required_at = [\"release\"]",
+                ),
+                "`required_at` must include `\"every-change\"`",
+            ),
+        ] {
+            let result = validate_kani_gate_policy(bad);
+            assert!(
+                matches!(result, Err(ref err) if err.contains(expected_err)),
+                "expected error containing `{expected_err}`, got `{result:?}` for:\n{bad}"
+            );
+        }
+    }
+}

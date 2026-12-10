@@ -27,6 +27,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
       - name: Verify pinned toolchain
         run: rustc --version && cargo --version
       - name: Install pinned cargo-nextest
@@ -61,7 +63,10 @@ jobs:
           cargo doc --workspace --no-deps --all-features --locked
       - name: Policy and hygiene gates
         run: |
-          cargo xtask policy-check
+          set -euo pipefail
+          cargo build --locked --profile dev --package xtask --bin xtask
+          xtask_bin="$(realpath "${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask")"
+          (cd /tmp && "${xtask_bin}" policy-check --root "${GITHUB_WORKSPACE}")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
 
   pr-neutrality:
@@ -75,6 +80,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
       - name: Check pull request tree and commit neutrality
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -94,6 +101,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
       - name: Install pinned cargo-deny and cargo-vet
         run: |
           cargo install --locked cargo-deny@0.22.2
@@ -115,6 +124,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
       - name: Install LLVM tools and pinned coverage runner
         run: |
           rustup component add llvm-tools-preview
@@ -137,6 +148,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
       - name: Compute digest-bound fail-closed mutation plan
         id: plan
         env:
@@ -195,6 +208,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
       - name: Install pinned mutation runner
         run: cargo install --locked cargo-mutants@27.1.0
       - name: Enforce zero surviving mutants (shard ${{ matrix.shard }})
@@ -263,6 +278,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
       - name: Install and initialize pinned kani-verifier
         run: |
           cargo install --locked kani-verifier@0.68.0

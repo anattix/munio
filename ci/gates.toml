@@ -5,7 +5,12 @@ owner = "lead"
 decision = "ADR-0006"
 paths = [
     "xtask/src/cli.rs",
-    "xtask/src/policy.rs",
+    "xtask/src/policy/mod.rs",
+    "xtask/src/policy/workflow.rs",
+    "xtask/src/policy/rust_lexer.rs",
+    "xtask/src/policy/custody_seal.rs",
+    "xtask/src/policy/cargo_config.rs",
+    "xtask/src/policy/unsafe_boundary.rs",
     "xtask/src/hygiene.rs",
     "xtask/src/evidence.rs",
     "xtask/src/mutants.rs",
@@ -126,11 +131,31 @@ required_at = ["every-change", "release"]
 expected_exit = 0
 missing_input_result = "blocked"
 
+# `xtask policy-check` validates repository-tracked `.cargo/config.toml`, `rust-toolchain.toml`,
+# shared pre-Cargo baseline (`ci/cargo-baseline.toml`), resolved workspace feature graphs,
+# unsafe-boundary rules, and custody-seal source-usage invariants (see `xtask/src/policy/`).
+# Ambient developer Cargo tooling (mirror registries, `build.rustc-wrapper`, `build.target-dir`,
+# `[net]`, `[target.<cfg>].{linker,ar,runner}`, `[term]`, and non-mutating env vars) is allowed
+# while graph-mutating overrides (`[patch]`, `[replace]`, `CARGO_PATCH_*`, `CARGO_CONFIG`, etc.)
+# fail closed. Because Cargo reads repository `.cargo/config*` before running a Cargo alias, CI
+# (including `.github/workflows/scheduled.yml`) validates `.cargo/config*` before any Cargo
+# invocation (via `.github/actions/verify-cargo-config`) and runs the compiled
+# `xtask policy-check --root` binary from a neutral working directory; authoritative enforcement on
+# untrusted PRs remains out of band in an independently controlled verifier pinned to a trusted
+# revision (`munio/gatekeeper`, currently declared `activation_enabled = false` in
+# `governance/gatekeeper.toml`).
 [gates.custody_seal_gate]
-command = ["cargo", "xtask", "policy-check"]
+status_context = "Governance & Rust Checks"
+pre_cargo_action = "./.github/actions/verify-cargo-config"
+build_command = ["cargo", "build", "--locked", "--profile", "dev", "--package", "xtask", "--bin", "xtask"]
+binary_placeholder = "${xtask_bin}"
+workspace_placeholder = "${GITHUB_WORKSPACE}"
+command = ["${xtask_bin}", "policy-check", "--root", "${GITHUB_WORKSPACE}"]
+neutral_working_directory = "/tmp"
 owner = "lead"
 network = "none"
 provisioning_network = "declared-mirror"
+precondition = "locked-toolchain-and-offline-metadata-cache"
 required_at = ["every-change", "release"]
 expected_exit = 0
 allowed_crates = []

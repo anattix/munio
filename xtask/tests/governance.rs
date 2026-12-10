@@ -49,6 +49,63 @@ fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     Err("create-private-temp-dir-exhausted".to_owned())
 }
 
+const MINIMAL_VALID_PROTECTION_RS: &str = "\
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
+pub struct AssertedCustodySeal { _private: () }\n\
+impl AssertedCustodySeal {\n\
+    #[cfg(feature = \"custody-seal-gate\")]\n\
+    pub const ASSERTED_SEAL: Self = Self { _private: () };\n\
+}\n\
+pub struct Sealed;\n\
+impl Sealed {\n\
+    pub fn seal_with_assertion(_a: &AssertedCustodySeal) -> Self { Self }\n\
+}\n";
+
+fn run_policy_check_clean_env(root: &str) -> Result<(), String> {
+    let neutral_cwd = std::env::var_os("MUNIO_TEST_TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    cmd.current_dir(&neutral_cwd)
+        .env_clear()
+        .args(["policy-check", "--root", root]);
+    for key in [
+        "PATH",
+        "HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO",
+        "RUSTC",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "MUNIO_TEST_TMPDIR",
+        "SystemRoot",
+        "USERPROFILE",
+        "PATHEXT",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let trimmed = stderr.trim();
+        let error_line = trimmed
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("xtask error:").map(str::trim))
+            .unwrap_or(trimmed);
+        Err(error_line.to_owned())
+    }
+}
+
 fn repo_root() -> Result<PathBuf, String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
@@ -68,18 +125,24 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
     let files = [
         "deny.toml",
         ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "ci/cargo-baseline.toml",
         "ci/gates.toml",
         "governance/identities.toml",
         "governance/exceptions.toml",
         "governance/gatekeeper.toml",
+        "governance/inventory.toml",
         "governance/ownership.toml",
         ".github/CODEOWNERS",
+        ".github/actions/verify-cargo-config/action.yml",
         ".github/rulesets/branches.json",
         ".github/workflows/ci.yml",
         ".github/workflows/pr-metadata.yml",
+        ".github/workflows/scheduled.yml",
         "xtask/src/quality.rs",
         "xtask/src/main.rs",
         "xtask/src/lib.rs",
+        "crates/munio-contracts/src/protection.rs",
         "docs/decisions/0001-topology.md",
         "docs/decisions/0002-gatekeeper.md",
         "docs/decisions/0003-compatibility.md",
@@ -105,7 +168,7 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
         .map_err(|e| format!("mkdir minimal contracts: {e}"))?;
     fs::write(
         dst_root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\"]\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\"]\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     )
     .map_err(|e| format!("write minimal Cargo.toml: {e}"))?;
     fs::write(
@@ -115,11 +178,16 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
     .map_err(|e| format!("write minimal Cargo.lock: {e}"))?;
     fs::write(
         dst_root.join("crates/munio-contracts/Cargo.toml"),
-        "[package]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = []\ncustody-seal-gate = []\n",
+        "[package]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[features]\ndefault = []\ncustody-seal-gate = []\n",
     )
     .map_err(|e| format!("write minimal munio-contracts Cargo.toml: {e}"))?;
     fs::write(dst_root.join("crates/munio-contracts/src/lib.rs"), "")
         .map_err(|e| format!("write minimal munio-contracts lib.rs: {e}"))?;
+    fs::write(
+        dst_root.join("crates/munio-contracts/src/protection.rs"),
+        MINIMAL_VALID_PROTECTION_RS,
+    )
+    .map_err(|e| format!("write minimal munio-contracts protection.rs: {e}"))?;
     Ok(())
 }
 
@@ -240,8 +308,28 @@ fn normative_governance_cases_fixture_has_16_cases_and_all_match() -> Result<(),
             fs::write(seed.join("deny.toml"), deny).map_err(|e| format!("write deny: {e}"))?;
         }
         if let Some(cfg) = parse_json_string_field(case, "cargo_config_toml") {
-            fs::write(seed.join(".cargo/config.toml"), cfg)
+            fs::write(seed.join(".cargo/config.toml"), &cfg)
                 .map_err(|e| format!("write cargo config: {e}"))?;
+            // Keep `ci/cargo-baseline.toml` aligned with fixture-overridden `.cargo/config.toml`
+            // so cooldown-projection cases isolate cooldown validation cleanly.
+            let mut baseline_out = String::from("schema_version = 1\n\n");
+            for line in cfg.lines() {
+                let trimmed = line.trim();
+                if let Some(section) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    baseline_out.push_str(&format!("[cargo_config.{section}]\n"));
+                } else {
+                    baseline_out.push_str(line);
+                    baseline_out.push('\n');
+                }
+            }
+            let existing_baseline = fs::read_to_string(seed.join("ci/cargo-baseline.toml"))
+                .map_err(|e| format!("read seed cargo baseline: {e}"))?;
+            if let Some(idx) = existing_baseline.find("[rust_toolchain.") {
+                baseline_out.push('\n');
+                baseline_out.push_str(&existing_baseline[idx..]);
+            }
+            fs::write(seed.join("ci/cargo-baseline.toml"), baseline_out)
+                .map_err(|e| format!("write cargo baseline: {e}"))?;
         }
         if let Some(gates) = parse_json_string_field(case, "gates_toml") {
             let final_gates = if gates.contains("[gates.") {
@@ -287,18 +375,17 @@ fn normative_governance_cases_fixture_has_16_cases_and_all_match() -> Result<(),
         let seed_str = seed
             .to_str()
             .ok_or_else(|| "non-utf8-temp-path".to_owned())?;
-        let result = xtask::run(["policy-check", "--root", seed_str]);
+        let result = run_policy_check_clean_env(seed_str);
         let _ = fs::remove_dir_all(&seed);
 
         match (expected_exit, result) {
             (0, Ok(())) => {}
             (1, Err(err)) => {
                 if let Some(reason) = expected_reason
-                    && err.reason() != reason
+                    && err != reason
                 {
                     return Err(format!(
-                        "case {id}: expected reason `{reason}`, got `{}`",
-                        err.reason()
+                        "case {id}: expected reason `{reason}`, got `{err}`"
                     ));
                 }
             }
@@ -322,7 +409,7 @@ fn normative_governance_cases_fixture_has_16_cases_and_all_match() -> Result<(),
 fn real_seed_passes_policy_check_and_hygiene() -> Result<(), String> {
     let root = repo_root()?;
     let root_str = root.to_str().ok_or_else(|| "non-utf8-root".to_owned())?;
-    xtask::run(["policy-check", "--root", root_str]).map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(root_str)?;
     xtask::run(["hygiene", "--root", root_str]).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -497,9 +584,10 @@ fn intentionally_invalid_rust_fixtures_are_rejected_by_lints() -> Result<(), Str
             ],
         ),
     ];
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
     for (fixture, flags) in rustc_cases {
         let path = root.join("xtask/tests/fixtures").join(fixture);
-        let output = Command::new("rustc")
+        let output = Command::new(&rustc)
             .args(&flags)
             .arg(&path)
             .arg("--out-dir")
@@ -577,11 +665,23 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     let log_path = dir.join("cargo-invocations.log");
     let descendant_pid_path = dir.join("descendant.pid");
     let fake_cargo = dir.join("fake-cargo.sh");
+    let json_escape_path = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    };
+    let fake_metadata_json = format!(
+        r#"{{"workspace_root":"{}","workspace_members":["ws:munio-contracts"],"packages":[{{"id":"ws:munio-contracts","name":"munio-contracts","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[]}}],"resolve":{{"nodes":[{{"id":"ws:munio-contracts","dependencies":[],"features":[]}}]}}}}"#,
+        json_escape_path(&root),
+        json_escape_path(&root.join("crates/munio-contracts/Cargo.toml")),
+        json_escape_path(&root.join("crates/munio-contracts/src/lib.rs")),
+    );
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  printf '%s\\n' '{{\"packages\":[{{\"name\":\"munio-contracts\",\"features\":{{\"default\":[],\"custody-seal-gate\":[]}},\"dependencies\":[]}}]}}'\n  exit 0\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: fake.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: fake.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: fake.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: fake.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
         log_path.display(),
         descendant_pid_path.display(),
-        descendant_pid_path.display()
+        descendant_pid_path.display(),
+        fake_metadata_json,
     );
     // Create directly with mode 0o755 via open(O_CREAT) so no post-hoc chmod(2) syscall is used.
     let mut script_file = fs::OpenOptions::new()
@@ -597,7 +697,12 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
 
     let all_core = [
         "xtask/src/cli.rs",
-        "xtask/src/policy.rs",
+        "xtask/src/policy/mod.rs",
+        "xtask/src/policy/workflow.rs",
+        "xtask/src/policy/rust_lexer.rs",
+        "xtask/src/policy/custody_seal.rs",
+        "xtask/src/policy/cargo_config.rs",
+        "xtask/src/policy/unsafe_boundary.rs",
         "xtask/src/hygiene.rs",
         "xtask/src/evidence.rs",
         "xtask/src/mutants.rs",
@@ -669,14 +774,114 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     fs::write(&bad_cli_cov_path, make_cov_json(100, 89))
         .map_err(|e| format!("write cov-bad-cli: {e}"))?;
 
-    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    // Build the lightweight repository fixture unconditionally on all Unix hosts and verify
+    // `policy-check` passes against it, so non-Linux hosts catch any fixture-file drift before CI.
+    let fixture_root = dir.join("ci-fixture");
+    for rel in [
+        "Cargo.toml",
+        "rust-toolchain.toml",
+        "deny.toml",
+        ".cargo/config.toml",
+        "ci/cargo-baseline.toml",
+        "ci/gates.toml",
+        "ci/hygiene-rules.toml",
+        "governance/identities.toml",
+        "governance/inventory.toml",
+        "governance/gatekeeper.toml",
+        "governance/exceptions.toml",
+        "governance/ownership.toml",
+        ".github/CODEOWNERS",
+        ".github/actions/verify-cargo-config/action.yml",
+        ".github/rulesets/branches.json",
+        ".github/workflows/ci.yml",
+        ".github/workflows/pr-metadata.yml",
+        ".github/workflows/scheduled.yml",
+        "xtask/src/quality.rs",
+        "xtask/src/main.rs",
+        "xtask/src/lib.rs",
+        "crates/munio-contracts/src/protection.rs",
+    ] {
+        let dst = fixture_root.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create fixture dir for {rel}: {e}"))?;
+        }
+        let bytes = fs::read(root.join(rel)).map_err(|e| format!("read {rel} for fixture: {e}"))?;
+        fs::write(&dst, bytes).map_err(|e| format!("write {rel} for fixture: {e}"))?;
+    }
+    for adr in [
+        "docs/decisions/0001-topology.md",
+        "docs/decisions/0002-gatekeeper.md",
+        "docs/decisions/0003-compatibility.md",
+        "docs/decisions/0004-rust.md",
+        "docs/decisions/0005-supply-chain.md",
+        "docs/decisions/0006-quality-proofs.md",
+    ] {
+        let dst = fixture_root.join(adr);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create fixture dir for {adr}: {e}"))?;
+        }
+        fs::write(&dst, "# ADR\n").map_err(|e| format!("write {adr} for fixture: {e}"))?;
+    }
+    for target in all_core
+        .iter()
+        .copied()
+        .chain(std::iter::once("crates/munio-cli/src/lib.rs"))
+    {
+        let dst = fixture_root.join(target);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create fixture dir for {target}: {e}"))?;
+        }
+        if !dst.exists() {
+            let mut stub = String::new();
+            for line_no in 1..=120u64 {
+                stub.push_str(&format!("pub fn stub_{line_no}() -> u64 {{ {line_no} }}\n"));
+            }
+            fs::write(&dst, stub).map_err(|e| format!("write {target} for fixture: {e}"))?;
+        }
+    }
+    let fixture_root_str = fixture_root
+        .to_str()
+        .ok_or_else(|| "non-utf8-fixture-root".to_owned())?;
+    let fixture_policy_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", fixture_root_str])
+        .env("CARGO", &fake_cargo)
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check on ci-fixture: {e}"))?;
+    if !fixture_policy_out.status.success() {
+        return Err(format!(
+            "ci-fixture failed policy-check: {}",
+            String::from_utf8_lossy(&fixture_policy_out.stderr)
+        ));
+    }
+    let fixture_logged =
+        fs::read_to_string(&log_path).map_err(|e| format!("read fixture log: {e}"))?;
+    let expected_fixture_meta_default = format!(
+        "metadata --format-version 1 --manifest-path {} --config {} --offline --locked",
+        fixture_root.join("Cargo.toml").display(),
+        fixture_root.join(".cargo").join("config.toml").display()
+    );
+    let expected_fixture_meta_all = format!(
+        "metadata --format-version 1 --manifest-path {} --config {} --all-features --offline --locked",
+        fixture_root.join("Cargo.toml").display(),
+        fixture_root.join(".cargo").join("config.toml").display()
+    );
+    for expected in [&expected_fixture_meta_default, &expected_fixture_meta_all] {
+        if !fixture_logged.contains(expected.as_str()) {
+            return Err(format!(
+                "missing expected fixture metadata gate `{expected}` in log:\n{fixture_logged}"
+            ));
+        }
+    }
+    let _ = fs::remove_file(&log_path);
+
     let root_str = root
         .to_str()
         .ok_or_else(|| "non-utf8-repo-root".to_owned())?;
 
     // Full tier succeeds on Linux when every required tool and per-file coverage floor succeeds,
     // and fails closed on non-Linux hosts where the configured Kani memory ceiling cannot be enforced.
-    let ok_out = Command::new(xtask_bin)
+    let ok_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["ci", "--tier", "full", "--root", root_str])
         .env("CARGO", &fake_cargo)
         .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
@@ -710,8 +915,19 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             ));
         }
         let logged = fs::read_to_string(&log_path).map_err(|e| format!("read log: {e}"))?;
+        let expected_meta_default = format!(
+            "metadata --format-version 1 --manifest-path {} --config {} --offline --locked",
+            root.join("Cargo.toml").display(),
+            root.join(".cargo").join("config.toml").display()
+        );
+        let expected_meta_all = format!(
+            "metadata --format-version 1 --manifest-path {} --config {} --all-features --offline --locked",
+            root.join("Cargo.toml").display(),
+            root.join(".cargo").join("config.toml").display()
+        );
         for expected in [
-            "metadata --format-version 1 --no-deps --offline --locked",
+            expected_meta_default.as_str(),
+            expected_meta_all.as_str(),
             "fmt --all -- --check",
             "clippy --workspace --all-targets --locked -- -D warnings",
             "nextest run --workspace --locked --profile ci",
@@ -769,79 +985,13 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             }
         }
 
-        // Build a lightweight valid repository fixture for the negative, fail-closed, and
-        // timeout sub-invocations so the test does not re-scan the entire real repository
-        // 9 extra times in debug mode (keeping `ok_out` above pinned to the real root).
-        let fixture_root = dir.join("ci-fixture");
-        for rel in [
-            "deny.toml",
-            ".cargo/config.toml",
-            "ci/gates.toml",
-            "ci/hygiene-rules.toml",
-            "governance/identities.toml",
-            "governance/gatekeeper.toml",
-            "governance/exceptions.toml",
-            "governance/ownership.toml",
-            ".github/CODEOWNERS",
-            ".github/rulesets/branches.json",
-            ".github/workflows/ci.yml",
-            ".github/workflows/pr-metadata.yml",
-            "xtask/src/quality.rs",
-            "xtask/src/main.rs",
-            "xtask/src/lib.rs",
-        ] {
-            let dst = fixture_root.join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create fixture dir for {rel}: {e}"))?;
-            }
-            let bytes =
-                fs::read(root.join(rel)).map_err(|e| format!("read {rel} for fixture: {e}"))?;
-            fs::write(&dst, bytes).map_err(|e| format!("write {rel} for fixture: {e}"))?;
-        }
-        for adr in [
-            "docs/decisions/0001-topology.md",
-            "docs/decisions/0002-gatekeeper.md",
-            "docs/decisions/0003-compatibility.md",
-            "docs/decisions/0004-rust.md",
-            "docs/decisions/0005-supply-chain.md",
-            "docs/decisions/0006-quality-proofs.md",
-        ] {
-            let dst = fixture_root.join(adr);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create fixture dir for {adr}: {e}"))?;
-            }
-            fs::write(&dst, "# ADR\n").map_err(|e| format!("write {adr} for fixture: {e}"))?;
-        }
-        for target in all_core
-            .iter()
-            .copied()
-            .chain(std::iter::once("crates/munio-cli/src/lib.rs"))
-        {
-            let dst = fixture_root.join(target);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create fixture dir for {target}: {e}"))?;
-            }
-            if !dst.exists() {
-                let mut stub = String::new();
-                for line_no in 1..=120u64 {
-                    stub.push_str(&format!("pub fn stub_{line_no}() -> u64 {{ {line_no} }}\n"));
-                }
-                fs::write(&dst, stub).map_err(|e| format!("write {target} for fixture: {e}"))?;
-            }
-        }
-        let fixture_root_str = fixture_root
-            .to_str()
-            .ok_or_else(|| "non-utf8-fixture-root".to_owned())?;
-
-        // Negative coverage fixtures: aggregate > 95% with one core file at 94%, and CLI at 89%.
+        // Negative coverage fixtures (using `fixture_root` validated above): aggregate > 95%
+        // with one core file at 94%, and CLI at 89%.
         for (label, cov_path, expected_file) in [
             ("core-below-95", &bad_core_cov_path, "trust.rs"),
             ("cli-below-90", &bad_cli_cov_path, "munio-cli/src/lib.rs"),
         ] {
-            let out = Command::new(xtask_bin)
+            let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
                 .args(["ci", "--tier", "full", "--root", fixture_root_str])
                 .env("CARGO", &fake_cargo)
                 .env("FAKE_LLVM_COV_JSON", cov_path)
@@ -862,7 +1012,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
 
         // Fail-closed propagation: failure in deny, vet, llvm-cov, mutants, or kani must fail xtask.
         for failing_subcmd in ["deny", "vet", "llvm-cov", "mutants", "kani"] {
-            let fail_out = Command::new(xtask_bin)
+            let fail_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
                 .args(["ci", "--tier", "full", "--root", fixture_root_str])
                 .env("CARGO", &fake_cargo)
                 .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
@@ -878,7 +1028,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
 
         // Stalled Kani child must be killed promptly and reported as blocked.
         let started = std::time::Instant::now();
-        let timeout_out = Command::new(xtask_bin)
+        let timeout_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
             .args(["ci", "--tier", "full", "--root", fixture_root_str])
             .env("CARGO", &fake_cargo)
             .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
@@ -924,7 +1074,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
 
         // Non-zero leader exit must also terminate any background descendant in the process group.
         let _ = fs::remove_file(&descendant_pid_path);
-        let nonzero_out = Command::new(xtask_bin)
+        let nonzero_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
             .args(["ci", "--tier", "full", "--root", fixture_root_str])
             .env("CARGO", &fake_cargo)
             .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
@@ -957,7 +1107,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             ("failed", "non-successful verdict"),
             ("unsat_cover", "UNSATISFIABLE"),
         ] {
-            let bad_kani_out = Command::new(xtask_bin)
+            let bad_kani_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
                 .args(["verify-kani", "--root", fixture_root_str])
                 .env("CARGO", &fake_cargo)
                 .env("FAKE_KANI_LOG_MODE", mode)
@@ -1814,6 +1964,7 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         "xtask/src/quality.rs",
         "xtask/src/main.rs",
         "xtask/src/lib.rs",
+        "crates/munio-contracts/src/protection.rs",
     ] {
         let dst = walker_root.join(rel);
         if let Some(parent) = dst.parent() {
@@ -2670,10 +2821,9 @@ fn governance_cases_workflow_binding_fixture_matches_expected_outcomes() -> Resu
         let tmp_str = tmp
             .to_str()
             .ok_or_else(|| "non-utf8 temp repo path".to_owned())?;
-        match xtask::run(["policy-check", "--root", tmp_str]) {
+        match run_policy_check_clean_env(tmp_str) {
             Err(err) => assert_eq!(
-                err.reason(),
-                expected_reason,
+                err, expected_reason,
                 "workflow binding case `{id}` returned unexpected reason"
             ),
             Ok(()) => {
@@ -2750,8 +2900,8 @@ fn policy_check_rejects_missing_ci_admission_check_in_ruleset() -> Result<(), St
     let tmp_str = tmp
         .to_str()
         .ok_or_else(|| "non-utf8 temp repo path".to_owned())?;
-    match xtask::run(["policy-check", "--root", tmp_str]) {
-        Err(err) => assert_eq!(err.reason(), "missing-required-ci-admission-status-check"),
+    match run_policy_check_clean_env(tmp_str) {
+        Err(err) => assert_eq!(err, "missing-required-ci-admission-status-check"),
         Ok(()) => {
             let _ = fs::remove_dir_all(&tmp);
             return Err(
@@ -2787,8 +2937,8 @@ fn policy_check_rejects_missing_deletion_and_non_fast_forward_rules() -> Result<
         let tmp_str = tmp
             .to_str()
             .ok_or_else(|| "non-utf8 temp repo path".to_owned())?;
-        match xtask::run(["policy-check", "--root", tmp_str]) {
-            Err(err) => assert_eq!(err.reason(), expected_reason),
+        match run_policy_check_clean_env(tmp_str) {
+            Err(err) => assert_eq!(err, expected_reason),
             Ok(()) => {
                 let _ = fs::remove_dir_all(&tmp);
                 return Err(format!("expected policy-check rejection for {label}"));
@@ -3620,14 +3770,127 @@ fn policy_check_enforces_custody_seal_gate_allowlist_via_cargo_metadata() -> Res
     let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
 
     // Baseline minimal workspace passes policy-check.
-    xtask::run(["policy-check", "--root", seed_str]).map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // Local developer tooling environment variables (`RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
+    // custom target runners, linkers, or `RUSTFLAGS`) must NOT cause `policy-check` to fail;
+    // repository policy enforces repository-tracked inputs while CI independently controls the
+    // build environment.
+    let mut env_ok_cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    env_ok_cmd
+        .args(["policy-check", "--root", seed_str])
+        .env("CARGO_HOST_LINKER", "/tmp/local-linker")
+        .env(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "/tmp/local-mem-guard",
+        )
+        .env("RUSTFLAGS", "-C target-cpu=native");
+    #[cfg(unix)]
+    env_ok_cmd
+        .env("RUSTC_WRAPPER", "/usr/bin/env")
+        .env("RUSTC_WORKSPACE_WRAPPER", "/usr/bin/env");
+    let env_ok_out = env_ok_cmd
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with local dev env: {e}"))?;
+    if !env_ok_out.status.success() {
+        return Err(format!(
+            "expected policy-check to allow local developer process env tooling, got: {}",
+            String::from_utf8_lossy(&env_ok_out.stderr)
+        ));
+    }
+
+    // Tampering with `crates/munio-contracts/src/protection.rs` (for example exposing an ungated
+    // constructor or extra token alias) fails closed at the CLI boundary.
+    let protection_path = seed.join("crates/munio-contracts/src/protection.rs");
+    let baseline_protection = fs::read_to_string(&protection_path).map_err(|e| e.to_string())?;
+    fs::write(
+        &protection_path,
+        format!(
+            "{baseline_protection}\nimpl AssertedCustodySeal {{ pub fn leak() -> Self {{ Self {{ _private: () }} }} }}\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let contracts_err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
+        "expected policy-check to reject ungated contracts token constructor".to_owned()
+    })?;
+    assert!(
+        contracts_err.contains("unauthorized-contracts-custody-seal-construction"),
+        "expected unauthorized-contracts-custody-seal-construction, got: {contracts_err}"
+    );
+    fs::write(&protection_path, &baseline_protection).map_err(|e| e.to_string())?;
+
+    // Workspace `.cargo/config.toml` linker/runner overrides and nested `[target.<triple>.<lib>]`
+    // `links` override tables fail closed at the CLI boundary.
+    let cargo_cfg_path = seed.join(".cargo/config.toml");
+    let baseline_cargo_cfg = fs::read_to_string(&cargo_cfg_path).map_err(|e| e.to_string())?;
+    for (label, appendix, expected_err) in [
+        (
+            "target-linker",
+            "\n[target.x86_64-unknown-linux-gnu]\nlinker = \"/tmp/fake-linker\"\n",
+            "uninspected-custody-seal-rustc-override",
+        ),
+        (
+            "target-runner-linux",
+            "\n[target.x86_64-unknown-linux-gnu]\nrunner = \"/bin/true\"\n",
+            "uninspected-custody-seal-rustc-override",
+        ),
+        (
+            "target-runner-macos",
+            "\n[target.aarch64-apple-darwin]\nrunner = \"/bin/true\"\n",
+            "uninspected-custody-seal-rustc-override",
+        ),
+        (
+            "target-runner-cfg-all",
+            "\n[target.'cfg(all())']\nrunner = \"/bin/true\"\n",
+            "uninspected-custody-seal-rustc-override",
+        ),
+        (
+            "host-linker",
+            "\n[host]\nlinker = \"/tmp/fake-linker\"\n",
+            "uninspected-custody-seal-rustc-override",
+        ),
+        (
+            "target-links-override-table",
+            "\n[target.x86_64-unknown-linux-gnu.libfoo]\nrustc-flags = \"-l static=foo\"\n",
+            "uninspected-custody-seal-cargo-config-section",
+        ),
+    ] {
+        fs::write(&cargo_cfg_path, format!("{baseline_cargo_cfg}{appendix}"))
+            .map_err(|e| e.to_string())?;
+        match run_policy_check_clean_env(seed_str) {
+            Err(err) => assert_eq!(
+                err, expected_err,
+                "expected `{expected_err}` for Cargo config case `{label}`"
+            ),
+            Ok(()) => {
+                return Err(format!(
+                    "expected policy-check rejection `{expected_err}` for Cargo config case `{label}`"
+                ));
+            }
+        }
+    }
+    // Hijacked `[alias] xtask = "version"` in repository `.cargo/config.toml` fails closed when
+    // validated by the prebuilt `xtask` binary from a neutral directory.
+    fs::write(
+        &cargo_cfg_path,
+        "[alias]\nxtask = \"version\"\n\n[registry]\nglobal-min-publish-age = \"7 days\"\n\n[resolver]\nincompatible-publish-age = \"deny\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "uninspected-custody-seal-cargo-config-alias"),
+        Ok(()) => {
+            return Err("expected policy-check rejection for hijacked xtask alias".to_owned());
+        }
+    }
+    fs::write(&cargo_cfg_path, &baseline_cargo_cfg).map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
 
     // Add a second workspace crate enabling `custody-seal-gate` directly without allowlisting.
     fs::create_dir_all(seed.join("crates/munio-custody/src")).map_err(|e| e.to_string())?;
     fs::write(seed.join("crates/munio-custody/src/lib.rs"), "").map_err(|e| e.to_string())?;
     fs::write(
         seed.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\"]\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\"]\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     )
     .map_err(|e| e.to_string())?;
     fs::write(
@@ -3637,23 +3900,23 @@ fn policy_check_enforces_custody_seal_gate_allowlist_via_cargo_metadata() -> Res
     .map_err(|e| e.to_string())?;
     fs::write(
         seed.join("crates/munio-custody/Cargo.toml"),
-        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\", features = [\"custody-seal-gate\"] }\n",
+        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\", features = [\"custody-seal-gate\"] }\n",
     )
     .map_err(|e| e.to_string())?;
 
-    match xtask::run(["policy-check", "--root", seed_str]) {
-        Err(err) => assert_eq!(err.reason(), "unauthorized-custody-seal-gate-enabler"),
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "unauthorized-custody-seal-gate-enabler"),
         Ok(()) => return Err("expected unauthorized-custody-seal-gate-enabler".to_owned()),
     }
 
     // Renamed optional dependency forwarding `mc?/custody-seal-gate` is also caught.
     fs::write(
         seed.join("crates/munio-custody/Cargo.toml"),
-        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nseal = [\"mc?/custody-seal-gate\"]\n\n[dependencies]\nmc = { package = \"munio-contracts\", path = \"../munio-contracts\", optional = true }\n",
+        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[features]\nseal = [\"mc?/custody-seal-gate\"]\n\n[dependencies]\nmc = { package = \"munio-contracts\", path = \"../munio-contracts\", optional = true }\n",
     )
     .map_err(|e| e.to_string())?;
-    match xtask::run(["policy-check", "--root", seed_str]) {
-        Err(err) => assert_eq!(err.reason(), "unauthorized-custody-seal-gate-enabler"),
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "unauthorized-custody-seal-gate-enabler"),
         Ok(()) => {
             return Err(
                 "expected unauthorized-custody-seal-gate-enabler for renamed optional dep"
@@ -3671,16 +3934,16 @@ fn policy_check_enforces_custody_seal_gate_allowlist_via_cargo_metadata() -> Res
         1,
     );
     fs::write(&gates_path, allowlisted).map_err(|e| e.to_string())?;
-    xtask::run(["policy-check", "--root", seed_str]).map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
 
     // Enabling `custody-seal-gate` in `munio-contracts` default features fails closed.
     fs::write(
         seed.join("crates/munio-contracts/Cargo.toml"),
-        "[package]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = [\"custody-seal-gate\"]\ncustody-seal-gate = []\n",
+        "[package]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[features]\ndefault = [\"custody-seal-gate\"]\ncustody-seal-gate = []\n",
     )
     .map_err(|e| e.to_string())?;
-    match xtask::run(["policy-check", "--root", seed_str]) {
-        Err(err) => assert_eq!(err.reason(), "custody-seal-gate-enabled-by-default"),
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "custody-seal-gate-enabled-by-default"),
         Ok(()) => return Err("expected custody-seal-gate-enabled-by-default".to_owned()),
     }
 
@@ -3695,7 +3958,7 @@ fn policy_check_rejects_kani_proofs_child_tables_and_metadata_drift() -> Result<
     let gates_path = seed.join("ci/gates.toml");
     let baseline_gates = fs::read_to_string(&gates_path).map_err(|e| e.to_string())?;
 
-    xtask::run(["policy-check", "--root", seed_str]).map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
 
     let appendix_cases = [
         (
@@ -3742,11 +4005,10 @@ fn policy_check_rejects_kani_proofs_child_tables_and_metadata_drift() -> Result<
 
     for (case_name, snippet, expected_substr) in appendix_cases {
         fs::write(&gates_path, format!("{baseline_gates}{snippet}")).map_err(|e| e.to_string())?;
-        match xtask::run(["policy-check", "--root", seed_str]) {
+        match run_policy_check_clean_env(seed_str) {
             Err(err) => assert!(
-                err.reason().contains(expected_substr),
-                "case `{case_name}`: expected error containing `{expected_substr}`, got `{}`",
-                err.reason()
+                err.contains(expected_substr),
+                "case `{case_name}`: expected error containing `{expected_substr}`, got `{err}`"
             ),
             Ok(()) => {
                 return Err(format!(
@@ -3800,11 +4062,10 @@ fn policy_check_rejects_kani_proofs_child_tables_and_metadata_drift() -> Result<
         );
         let mutated = format!("{before_kani}{mutated_kani}");
         fs::write(&gates_path, mutated).map_err(|e| e.to_string())?;
-        match xtask::run(["policy-check", "--root", seed_str]) {
+        match run_policy_check_clean_env(seed_str) {
             Err(err) => assert!(
-                err.reason().contains(expected_substr),
-                "case `{case_name}`: expected error containing `{expected_substr}`, got `{}`",
-                err.reason()
+                err.contains(expected_substr),
+                "case `{case_name}`: expected error containing `{expected_substr}`, got `{err}`"
             ),
             Ok(()) => {
                 return Err(format!(
@@ -3815,7 +4076,734 @@ fn policy_check_rejects_kani_proofs_child_tables_and_metadata_drift() -> Result<
     }
 
     fs::write(&gates_path, &baseline_gates).map_err(|e| e.to_string())?;
-    xtask::run(["policy-check", "--root", seed_str]).map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
+    Ok(())
+}
+
+#[test]
+fn asserted_custody_seal_compile_fail_diagnostics_match_private_field() -> Result<(), String> {
+    let root = repo_root()?;
+    let tmp = create_private_temp_dir("munio-seal-rustc-diag")?;
+    let _guard = TempDirGuard(tmp.clone());
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+    let contracts_lib = root.join("crates/munio-contracts/src/lib.rs");
+
+    let build_rlib = |out_name: &str, enable_gate: bool| -> Result<PathBuf, String> {
+        let out_path = tmp.join(out_name);
+        let mut cmd = Command::new(&rustc);
+        cmd.args([
+            "--edition=2024",
+            "--crate-name",
+            "munio_contracts",
+            "--crate-type",
+            "lib",
+        ]);
+        if enable_gate {
+            cmd.args(["--cfg", "feature=\"custody-seal-gate\""]);
+        }
+        cmd.arg(&contracts_lib).arg("-o").arg(&out_path);
+        let output = cmd
+            .output()
+            .map_err(|e| format!("spawn rustc for {out_name}: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "failed to compile {out_name}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(out_path)
+    };
+
+    let default_rlib = build_rlib("libmunio_contracts_default.rlib", false)?;
+    let gated_rlib = build_rlib("libmunio_contracts_gated.rlib", true)?;
+
+    let compile_probe =
+        |label: &str, rlib: &Path, src: &str| -> Result<std::process::Output, String> {
+            let src_path = tmp.join(format!("{label}.rs"));
+            let out_path = tmp.join(format!("lib{label}.rlib"));
+            fs::write(&src_path, src).map_err(|e| format!("write probe {label}: {e}"))?;
+            let mut extern_arg = std::ffi::OsString::from("munio_contracts=");
+            extern_arg.push(rlib);
+            Command::new(&rustc)
+                .args(["--edition=2024", "--crate-type", "lib", "--extern"])
+                .arg(&extern_arg)
+                .arg(&src_path)
+                .arg("-o")
+                .arg(&out_path)
+                .output()
+                .map_err(|e| format!("spawn rustc for probe {label}: {e}"))
+        };
+
+    // Positive controls verify imports, crate wiring, and gated constant availability.
+    let ok_default = compile_probe(
+        "ok_default",
+        &default_rlib,
+        "use munio_contracts::protection::AssertedCustodySeal;\npub fn accept(_s: &AssertedCustodySeal) {}\n",
+    )?;
+    if !ok_default.status.success() {
+        return Err(format!(
+            "default positive control failed: {}",
+            String::from_utf8_lossy(&ok_default.stderr)
+        ));
+    }
+    let ok_gated = compile_probe(
+        "ok_gated",
+        &gated_rlib,
+        "use munio_contracts::protection::AssertedCustodySeal;\npub fn token() -> AssertedCustodySeal { AssertedCustodySeal::ASSERTED_SEAL }\n",
+    )?;
+    if !ok_gated.status.success() {
+        return Err(format!(
+            "gated positive control failed: {}",
+            String::from_utf8_lossy(&ok_gated.stderr)
+        ));
+    }
+
+    // Direct struct literal construction must fail specifically with Rust's private-field error
+    // (`E0451`) on `_private` under both default features and `custody-seal-gate`.
+    for (mode, rlib) in [("default", &default_rlib), ("gated", &gated_rlib)] {
+        let explicit_field = compile_probe(
+            &format!("explicit_private_{mode}"),
+            rlib,
+            "use munio_contracts::protection::AssertedCustodySeal;\npub fn forge() -> AssertedCustodySeal { AssertedCustodySeal { _private: () } }\n",
+        )?;
+        assert!(
+            !explicit_field.status.success(),
+            "explicit _private literal must fail under {mode}"
+        );
+        let stderr = String::from_utf8_lossy(&explicit_field.stderr);
+        assert!(
+            stderr.contains("E0451") && stderr.contains("_private") && stderr.contains("private"),
+            "expected E0451 private-field diagnostic for _private under {mode}, got:\n{stderr}"
+        );
+
+        let empty_braces = compile_probe(
+            &format!("empty_braces_{mode}"),
+            rlib,
+            "use munio_contracts::protection::AssertedCustodySeal;\npub fn forge() -> AssertedCustodySeal { AssertedCustodySeal {} }\n",
+        )?;
+        assert!(
+            !empty_braces.status.success(),
+            "empty-braces literal must fail under {mode}"
+        );
+        let empty_stderr = String::from_utf8_lossy(&empty_braces.stderr);
+        assert!(
+            empty_stderr.contains("cannot construct `AssertedCustodySeal`")
+                && empty_stderr.contains("private fields"),
+            "expected private-fields struct literal diagnostic for empty braces under {mode}, got:\n{empty_stderr}"
+        );
+
+        let test_helper = compile_probe(
+            &format!("test_helper_{mode}"),
+            rlib,
+            "use munio_contracts::protection::AssertedCustodySeal;\npub fn forge() -> AssertedCustodySeal { AssertedCustodySeal::for_unit_tests() }\n",
+        )?;
+        assert!(
+            !test_helper.status.success(),
+            "for_unit_tests() must fail under {mode}"
+        );
+        let helper_stderr = String::from_utf8_lossy(&test_helper.stderr);
+        assert!(
+            helper_stderr.contains("E0599") && helper_stderr.contains("for_unit_tests"),
+            "expected E0599 missing-item diagnostic for for_unit_tests under {mode}, got:\n{helper_stderr}"
+        );
+    }
+
+    // Under default features, `ASSERTED_SEAL` itself is absent (`E0599`).
+    let ungated_const = compile_probe(
+        "ungated_const",
+        &default_rlib,
+        "use munio_contracts::protection::AssertedCustodySeal;\npub fn forge() -> AssertedCustodySeal { AssertedCustodySeal::ASSERTED_SEAL }\n",
+    )?;
+    assert!(
+        !ungated_const.status.success(),
+        "ASSERTED_SEAL must fail under default features"
+    );
+    let ungated_stderr = String::from_utf8_lossy(&ungated_const.stderr);
+    assert!(
+        ungated_stderr.contains("E0599") && ungated_stderr.contains("ASSERTED_SEAL"),
+        "expected E0599 missing-item diagnostic for ungated ASSERTED_SEAL, got:\n{ungated_stderr}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn policy_check_rejects_lifetime_adjacent_smuggling_and_aligns_cargo_config_subset()
+-> Result<(), String> {
+    let root = repo_root()?;
+    let action_src =
+        fs::read_to_string(root.join(".github/actions/verify-cargo-config/action.yml"))
+            .map_err(|e| format!("read verify-cargo-config action: {e}"))?;
+    assert!(
+        action_src.contains("fast-feedback pre-Cargo validation on the candidate checkout")
+            && action_src.contains("immutable trusted implementation"),
+        "verify-cargo-config action description must state candidate-checkout fast-feedback vs immutable trusted enforcement"
+    );
+    assert!(
+        action_src.contains("ci/cargo-baseline.toml")
+            && action_src.contains("validate_cargo_baseline_consistency"),
+        "verify-cargo-config action must document its shared ci/cargo-baseline.toml contract with xtask"
+    );
+
+    let seed = make_temp_seed("lifetime-smuggle-and-cargo-subset")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+
+    // Baseline checked-in `.cargo/config.toml` (matching `ci/cargo-baseline.toml`) passes.
+    let cargo_cfg_path = seed.join(".cargo/config.toml");
+    let baseline_path = seed.join("ci/cargo-baseline.toml");
+    let baseline_cargo_cfg = fs::read_to_string(&cargo_cfg_path).map_err(|e| e.to_string())?;
+    let baseline_manifest = fs::read_to_string(&baseline_path).map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // Modifying `.cargo/config.toml` without updating `ci/cargo-baseline.toml` fails closed.
+    fs::write(
+        &cargo_cfg_path,
+        format!("{baseline_cargo_cfg}\n[build]\npipelining = true\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "cargo-baseline-config-drift"),
+        Ok(()) => {
+            return Err(
+                "expected policy-check rejection for cargo-baseline-config-drift".to_owned(),
+            );
+        }
+    }
+
+    // Updating both `.cargo/config.toml` and `ci/cargo-baseline.toml` with a reviewed key
+    // (`build.pipelining`) passes, while adding `build.target-dir` still fails closed.
+    fs::write(
+        &baseline_path,
+        format!("{baseline_manifest}\n[cargo_config.build]\npipelining = true\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    fs::write(
+        &cargo_cfg_path,
+        format!("{baseline_cargo_cfg}\n[build]\ntarget-dir = \"/tmp/override\"\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "uninspected-custody-seal-cargo-config-section"),
+        Ok(()) => {
+            return Err("expected policy-check rejection for build.target-dir".to_owned());
+        }
+    }
+    fs::write(&cargo_cfg_path, &baseline_cargo_cfg).map_err(|e| e.to_string())?;
+    fs::write(&baseline_path, &baseline_manifest).map_err(|e| e.to_string())?;
+
+    // Add a non-allowlisted workspace crate to verify end-to-end lifetime-adjacent scanning.
+    fs::create_dir_all(seed.join("crates/munio-sample/src")).map_err(|e| e.to_string())?;
+    fs::write(
+        seed.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-sample\"]\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        seed.join("Cargo.lock"),
+        "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"munio-sample\"\nversion = \"0.1.0\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        seed.join("crates/munio-sample/Cargo.toml"),
+        "[package]\nname = \"munio-sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let sample_lib = seed.join("crates/munio-sample/src/lib.rs");
+
+    // Benign Rust 2024 lifetime, raw-lifetime, loop-label, and lifetime-adjacent string macro
+    // forms pass cleanly.
+    fs::write(
+        &sample_lib,
+        "macro_rules! m { ($l:lifetime $s:literal) => {}; }\n\
+         m!('r\"a\\\"\");\n\
+         m!('r#b\"a\\\"\");\n\
+         pub fn ok<'a, 'r#use>(x: &'a str, _: &'r#use str) -> impl Copy + use<'a, 'r#use> {\n\
+             'r: loop { break 'r; }\n\
+             'r#match: loop { break 'r#match; }\n\
+             x.len()\n\
+         }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // Lifetime-adjacent smuggling of restricted custody-seal identifiers fails closed.
+    for lt in ["'r", "'br", "'cr", "'r#r"] {
+        fs::write(
+            &sample_lib,
+            format!(
+                "macro_rules! m {{ ($l:lifetime $s:literal) => {{}}; ($s:literal) => {{}}; }}\n\
+                 pub fn bad() {{\n\
+                     m!({lt}\"a\\\"\");\n\
+                     let _ = ASSERTED_SEAL;\n\
+                     m!(\"\\\"\");\n\
+                 }}\n"
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        match run_policy_check_clean_env(seed_str) {
+            Err(err) => assert_eq!(
+                err, "unauthorized-custody-seal-source-usage",
+                "expected custody-seal rejection for lifetime `{lt}`"
+            ),
+            Ok(()) => {
+                return Err(format!(
+                    "expected policy-check custody-seal rejection for lifetime `{lt}`"
+                ));
+            }
+        }
+
+        // Lifetime-adjacent smuggling of `unsafe` also fails closed.
+        fs::write(
+            &sample_lib,
+            format!(
+                "macro_rules! m {{ ($l:lifetime $s:literal) => {{}}; ($s:literal) => {{}}; }}\n\
+                 pub fn bad_u() {{\n\
+                     m!({lt}\"a\\\"\");\n\
+                     unsafe {{}}\n\
+                     m!(\"\\\"\");\n\
+                 }}\n"
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        match run_policy_check_clean_env(seed_str) {
+            Err(err) => assert_eq!(
+                err, "unauthorized-unsafe-code",
+                "expected unsafe rejection for lifetime `{lt}`"
+            ),
+            Ok(()) => {
+                return Err(format!(
+                    "expected policy-check unsafe rejection for lifetime `{lt}`"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn policy_check_rejects_toolchain_and_cargo_dir_overrides_and_executes_gates_contract()
+-> Result<(), String> {
+    let root = repo_root()?;
+    let seed = make_temp_seed("toolchain-cargo-dir-and-gates-contract")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+
+    // Baseline seed passes cleanly.
+    run_policy_check_clean_env(seed_str)?;
+
+    // 1. `rust-toolchain.toml` path override fails closed before invoking Cargo.
+    let toolchain_path = seed.join("rust-toolchain.toml");
+    let baseline_toolchain = fs::read_to_string(&toolchain_path).map_err(|e| e.to_string())?;
+    fs::write(
+        &toolchain_path,
+        "[toolchain]\npath = \"/tmp/fake-toolchain\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "uninspected-rust-toolchain-path-override"),
+        Ok(()) => {
+            return Err(
+                "expected policy-check rejection for rust-toolchain path override".to_owned(),
+            );
+        }
+    }
+    fs::write(&toolchain_path, &baseline_toolchain).map_err(|e| e.to_string())?;
+
+    // 2. Legacy `rust-toolchain` and nested `rust-toolchain.toml` fail closed.
+    fs::write(seed.join("rust-toolchain"), "1.100.1\n").map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "unexpected-legacy-rust-toolchain"),
+        Ok(()) => {
+            return Err("expected policy-check rejection for legacy rust-toolchain".to_owned());
+        }
+    }
+    fs::remove_file(seed.join("rust-toolchain")).map_err(|e| e.to_string())?;
+
+    let nested_toolchain = seed.join("crates/munio-contracts/rust-toolchain.toml");
+    fs::write(&nested_toolchain, &baseline_toolchain).map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "uninspected-nested-rust-toolchain"),
+        Ok(()) => {
+            return Err(
+                "expected policy-check rejection for nested rust-toolchain.toml".to_owned(),
+            );
+        }
+    }
+    fs::remove_file(&nested_toolchain).map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        let target_tc = seed.join("target-toolchain.toml");
+        fs::write(&target_tc, &baseline_toolchain).map_err(|e| e.to_string())?;
+        fs::remove_file(&toolchain_path).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&target_tc, &toolchain_path).map_err(|e| e.to_string())?;
+        match run_policy_check_clean_env(seed_str) {
+            Err(err) => assert_eq!(err, "symlink-in-rust-toolchain"),
+            Ok(()) => {
+                return Err(
+                    "expected policy-check rejection for symlinked rust-toolchain.toml".to_owned(),
+                );
+            }
+        }
+        fs::remove_file(&toolchain_path).map_err(|e| e.to_string())?;
+        fs::remove_file(&target_tc).map_err(|e| e.to_string())?;
+        fs::write(&toolchain_path, &baseline_toolchain).map_err(|e| e.to_string())?;
+    }
+
+    // 3. Root `.cargo/` unexpected entry and non-regular allowlisted entry fail closed.
+    let extra_cargo = seed.join(".cargo/extra.toml");
+    fs::write(&extra_cargo, "[net]\noffline = true\n").map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "unexpected-cargo-dir-entry"),
+        Ok(()) => {
+            return Err("expected policy-check rejection for unexpected .cargo entry".to_owned());
+        }
+    }
+    fs::remove_file(&extra_cargo).map_err(|e| e.to_string())?;
+
+    let mutants_dir = seed.join(".cargo/mutants.toml");
+    fs::create_dir_all(&mutants_dir).map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "unexpected-cargo-dir-entry"),
+        Ok(()) => {
+            return Err(
+                "expected policy-check rejection for non-regular .cargo/mutants.toml".to_owned(),
+            );
+        }
+    }
+    fs::remove_dir_all(&mutants_dir).map_err(|e| e.to_string())?;
+
+    // 4. Parse real `ci/gates.toml` `[gates.custody_seal_gate]` contract, materialize `command`
+    // placeholders (`${xtask_bin}`, `${GITHUB_WORKSPACE}`), and execute it from a neutral cwd.
+    let gates_raw = fs::read_to_string(root.join("ci/gates.toml"))
+        .map_err(|e| format!("read gates.toml: {e}"))?;
+    let mut in_section = false;
+    let mut binary_placeholder: Option<String> = None;
+    let mut workspace_placeholder: Option<String> = None;
+    let mut neutral_cwd: Option<String> = None;
+    let mut command_template: Option<Vec<String>> = None;
+    for raw_line in gates_raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == "[gates.custody_seal_gate]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "binary_placeholder" => {
+                    binary_placeholder = val
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .map(str::to_owned);
+                }
+                "workspace_placeholder" => {
+                    workspace_placeholder = val
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .map(str::to_owned);
+                }
+                "neutral_working_directory" => {
+                    neutral_cwd = val
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .map(str::to_owned);
+                }
+                "command" => {
+                    let inner = val
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .ok_or_else(|| "invalid-gates-command-array".to_owned())?;
+                    let mut parts = Vec::new();
+                    for item in inner.split(',') {
+                        let trimmed = item.trim();
+                        let unquoted = trimmed
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .ok_or_else(|| "invalid-gates-command-item".to_owned())?;
+                        parts.push(unquoted.to_owned());
+                    }
+                    command_template = Some(parts);
+                }
+                _ => {}
+            }
+        }
+    }
+    let bin_ph = binary_placeholder.ok_or_else(|| "missing-binary-placeholder".to_owned())?;
+    let ws_ph = workspace_placeholder.ok_or_else(|| "missing-workspace-placeholder".to_owned())?;
+    let neutral_dir_str = neutral_cwd.ok_or_else(|| "missing-neutral-cwd".to_owned())?;
+    let template = command_template.ok_or_else(|| "missing-command-template".to_owned())?;
+    assert_eq!(bin_ph, "${xtask_bin}");
+    assert_eq!(ws_ph, "${GITHUB_WORKSPACE}");
+    assert_eq!(neutral_dir_str, "/tmp");
+
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    let materialized: Vec<String> = template
+        .iter()
+        .map(|arg| {
+            if arg == &bin_ph {
+                xtask_bin.to_owned()
+            } else if arg == &ws_ph {
+                seed_str.to_owned()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    assert_eq!(
+        materialized,
+        vec![
+            xtask_bin.to_owned(),
+            "policy-check".to_owned(),
+            "--root".to_owned(),
+            seed_str.to_owned()
+        ]
+    );
+    let exec_cwd = if Path::new(&neutral_dir_str).is_dir() {
+        PathBuf::from(&neutral_dir_str)
+    } else {
+        std::env::temp_dir()
+    };
+    let mut cmd = Command::new(&materialized[0]);
+    cmd.args(&materialized[1..]).current_dir(&exec_cwd);
+    for (k, _) in std::env::vars() {
+        let upper = k.to_ascii_uppercase();
+        if upper == "RUSTFLAGS"
+            || upper == "CARGO_ENCODED_RUSTFLAGS"
+            || upper == "RUSTC_WRAPPER"
+            || upper == "RUSTC_WORKSPACE_WRAPPER"
+            || upper == "RUSTUP_TOOLCHAIN"
+            || upper.starts_with("CARGO_TARGET_")
+            || upper.starts_with("CARGO_BUILD_")
+            || upper.starts_with("CARGO_UNSTABLE_")
+            || upper.starts_with("CARGO_PROFILE_")
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("spawn materialized custody_seal_gate command: {e}"))?;
+    assert!(
+        output.status.success(),
+        "materialized custody_seal_gate command failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() -> Result<(), String>
+{
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = repo_root()?;
+    let root_str = root
+        .to_str()
+        .ok_or_else(|| "non-utf8-repo-root".to_owned())?;
+    let dir = create_private_temp_dir("munio-ambient-meta-e2e")?;
+    let _dir_guard = TempDirGuard(dir.clone());
+
+    // 1. Ancestor `.cargo/config.toml` with `[patch.crates-io]` above `TMPDIR` fails closed, while
+    //    `MUNIO_TEST_TMPDIR` is ignored by production `read_workspace_cargo_metadata_inner`.
+    let poisoned_outer = dir.join("outer");
+    let poisoned_inner = poisoned_outer.join("tmp");
+    fs::create_dir_all(poisoned_outer.join(".cargo")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&poisoned_inner).map_err(|e| e.to_string())?;
+    fs::write(
+        poisoned_outer.join(".cargo").join("config.toml"),
+        "[patch.crates-io]\nfoo = { path = \"/tmp/pwn\" }\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let ancestor_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", root_str])
+        .env("TMPDIR", &poisoned_inner)
+        .env_remove("MUNIO_TEST_TMPDIR")
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with poisoned ancestor: {e}"))?;
+    assert!(
+        !ancestor_out.status.success(),
+        "policy-check must fail closed on ancestor .cargo/config.toml"
+    );
+    let ancestor_stderr = String::from_utf8_lossy(&ancestor_out.stderr);
+    assert!(
+        ancestor_stderr.contains("ambient-cargo-config-in-ancestor"),
+        "expected ambient-cargo-config-in-ancestor in stderr, got: {ancestor_stderr}"
+    );
+
+    // 2. Poisoned `$CARGO_HOME/config.toml` with `[patch.crates-io]` fails closed.
+    let clean_tmp = dir.join("clean-tmp");
+    let bad_cargo_home = dir.join("bad-cargo-home");
+    fs::create_dir_all(&clean_tmp).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&bad_cargo_home).map_err(|e| e.to_string())?;
+    fs::write(
+        bad_cargo_home.join("config.toml"),
+        "[patch.crates-io]\nfoo = { path = \"/tmp/pwn\" }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let home_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", root_str])
+        .env("TMPDIR", &clean_tmp)
+        .env("CARGO_HOME", &bad_cargo_home)
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with poisoned CARGO_HOME: {e}"))?;
+    assert!(
+        !home_out.status.success(),
+        "policy-check must fail closed on poisoned CARGO_HOME/config.toml"
+    );
+    let home_stderr = String::from_utf8_lossy(&home_out.stderr);
+    assert!(
+        home_stderr.contains("forbidden-ambient-cargo-home-config-key"),
+        "expected forbidden-ambient-cargo-home-config-key in stderr, got: {home_stderr}"
+    );
+
+    // 3. Relative `CARGO_HOME` resolved against caller CWD fails closed when poisoned (even though
+    //    `cargo metadata` runs inside a neutral temp CWD).
+    let rel_home_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", root_str])
+        .current_dir(&dir)
+        .env("TMPDIR", &clean_tmp)
+        .env("CARGO_HOME", "bad-cargo-home")
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with relative poisoned CARGO_HOME: {e}"))?;
+    assert!(
+        !rel_home_out.status.success(),
+        "policy-check must fail closed on relative poisoned CARGO_HOME"
+    );
+    let rel_home_stderr = String::from_utf8_lossy(&rel_home_out.stderr);
+    assert!(
+        rel_home_stderr.contains("forbidden-ambient-cargo-home-config-key"),
+        "expected forbidden-ambient-cargo-home-config-key for relative CARGO_HOME, got: {rel_home_stderr}"
+    );
+
+    // 4. Unset `CARGO_HOME` and `HOME` fails closed (`unresolved-ambient-cargo-home`).
+    let unresolved_home_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", root_str])
+        .env("TMPDIR", &clean_tmp)
+        .env_remove("CARGO_HOME")
+        .env_remove("HOME")
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with unset CARGO_HOME/HOME: {e}"))?;
+    assert!(
+        !unresolved_home_out.status.success(),
+        "policy-check must fail closed when neither CARGO_HOME nor HOME is set"
+    );
+    let unresolved_stderr = String::from_utf8_lossy(&unresolved_home_out.stderr);
+    assert!(
+        unresolved_stderr.contains("unresolved-ambient-cargo-home"),
+        "expected unresolved-ambient-cargo-home in stderr, got: {unresolved_stderr}"
+    );
+
+    // 5. `CARGO_PATCH_*` env override and non-UTF-8 `CARGO_*` env values fail closed.
+    let clean_cargo_home = dir.join("clean-cargo-home");
+    fs::create_dir_all(&clean_cargo_home).map_err(|e| e.to_string())?;
+    let env_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", root_str])
+        .env("TMPDIR", &clean_tmp)
+        .env("CARGO_HOME", &clean_cargo_home)
+        .env("CARGO_PATCH_CRATES_IO_FOO_PATH", "/tmp/pwn")
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with CARGO_PATCH env: {e}"))?;
+    assert!(
+        !env_out.status.success(),
+        "policy-check must fail closed on CARGO_PATCH_* env"
+    );
+    let env_stderr = String::from_utf8_lossy(&env_out.stderr);
+    assert!(
+        env_stderr.contains("forbidden-ambient-cargo-env"),
+        "expected forbidden-ambient-cargo-env in stderr, got: {env_stderr}"
+    );
+
+    let non_utf8_cargo_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", root_str])
+        .env("TMPDIR", &clean_tmp)
+        .env("CARGO_HOME", &clean_cargo_home)
+        .env("CARGO_BUILD_JOBS", OsStr::from_bytes(b"\xff"))
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with non-UTF-8 CARGO_BUILD_JOBS: {e}"))?;
+    assert!(
+        !non_utf8_cargo_out.status.success(),
+        "policy-check must fail closed on non-UTF-8 CARGO_* env values"
+    );
+    let non_utf8_stderr = String::from_utf8_lossy(&non_utf8_cargo_out.stderr);
+    assert!(
+        non_utf8_stderr.contains("invalid-non-utf8-ambient-cargo-env-value"),
+        "expected invalid-non-utf8-ambient-cargo-env-value in stderr, got: {non_utf8_stderr}"
+    );
+
+    // 6. Reviewed developer `$CARGO_HOME/config.toml` keys (`[net]`, `[target.<cfg>].linker`,
+    //    `[term]`) and unrelated non-UTF-8 env vars are accepted alongside an isolated offline seed,
+    //    and `MUNIO_TEST_TMPDIR` pointing at a poisoned ancestor does not redirect production
+    //    `TMPDIR`.
+    let seed = make_temp_seed("ambient-dev-tooling-ok")?;
+    let _seed_guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+    let dev_cargo_home = dir.join("dev-cargo-home");
+    fs::create_dir_all(&dev_cargo_home).map_err(|e| e.to_string())?;
+    fs::write(
+        dev_cargo_home.join("config.toml"),
+        "[net]\ngit-fetch-with-cli = true\nretry = 2\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n\n[term]\ncolor = \"auto\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let dev_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", seed_str])
+        .env("TMPDIR", &clean_tmp)
+        .env("MUNIO_TEST_TMPDIR", &poisoned_inner)
+        .env("CARGO_HOME", &dev_cargo_home)
+        .env("MUNIO_UNRELATED_NON_UTF8", OsStr::from_bytes(b"\xff\xfe"))
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with reviewed dev CARGO_HOME: {e}"))?;
+    assert!(
+        dev_out.status.success(),
+        "policy-check must accept reviewed ambient developer tooling and ignore MUNIO_TEST_TMPDIR:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dev_out.stdout),
+        String::from_utf8_lossy(&dev_out.stderr)
+    );
+
+    // 7. Scheduled workflow drift fails closed end to end in `policy-check`.
+    let sched_path = seed.join(".github/workflows/scheduled.yml");
+    let sched_orig = fs::read_to_string(&sched_path).map_err(|e| e.to_string())?;
+    fs::write(
+        &sched_path,
+        sched_orig.replacen(
+            "uses: ./.github/actions/verify-cargo-config\n",
+            "run: \"true\"\n",
+            1,
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let sched_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", seed_str])
+        .env("TMPDIR", &clean_tmp)
+        .env("CARGO_HOME", &dev_cargo_home)
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with drifted scheduled.yml: {e}"))?;
+    assert!(
+        !sched_out.status.success(),
+        "policy-check must fail closed on scheduled.yml pre-Cargo drift"
+    );
+    let sched_stderr = String::from_utf8_lossy(&sched_out.stderr);
+    assert!(
+        sched_stderr.contains("scheduled-workflow-job-drift"),
+        "expected scheduled-workflow-job-drift in stderr, got: {sched_stderr}"
+    );
+
     Ok(())
 }
 

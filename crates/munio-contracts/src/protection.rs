@@ -368,23 +368,39 @@ impl Unprotected for bool {}
 /// publicly across the unified Cargo feature graph. Because Cargo unifies crate features across a
 /// build, this token is a build-time API-surface caller assertion rather than a Rust-compiler
 /// crate-identity authorization barrier; cryptographic sealing authority belongs to the custody
-/// boundary. Within the workspace, `cargo xtask policy-check` enforces two distinct policy checks
-/// against `[gates.custody_seal_gate].allowed_crates` in `ci/gates.toml`:
-/// 1. Feature-activation policy: only allowlisted crates may activate `custody-seal-gate` directly
-///    or transitively in Cargo metadata.
-/// 2. Workspace source-usage policy: non-allowlisted workspace crates may not reference
-///    `ASSERTED_SEAL` or `seal_with_assertion` in Rust source code, even when an allowlisted crate
-///    enables `custody-seal-gate` in a shared Cargo feature graph.
+/// boundary.
 ///
-/// External downstream crates compiled against a unified feature graph remain outside workspace
-/// source inspection and must uphold the custody boundary through their own governance controls.
+/// Within the workspace, `cargo xtask policy-check` enforces feature-activation, repository
+/// `.cargo/config.toml`, workspace unsafe-boundary, and source-usage checks (including
+/// `munio-contracts` token-construction integrity) against `[gates.custody_seal_gate]` in
+/// `ci/gates.toml`; `xtask/src/policy/` is the authoritative specification for the inspected
+/// boundaries and exclusions. External downstream crates compiled against a unified feature graph
+/// remain outside workspace source inspection and must uphold the custody boundary through their
+/// own governance controls.
 ///
-/// Direct struct literal construction is always prevented by the private field:
+/// Direct struct literal construction is always prevented by the unconditional private field:
 ///
 /// ```compile_fail
 /// use munio_contracts::protection::AssertedCustodySeal;
 ///
 /// let _cap = AssertedCustodySeal { _private: () };
+/// ```
+///
+/// Empty-braced struct literal construction is also prevented under both default features and
+/// `custody-seal-gate`:
+///
+/// ```compile_fail
+/// use munio_contracts::protection::AssertedCustodySeal;
+///
+/// let _cap = AssertedCustodySeal {};
+/// ```
+///
+/// The private unit-test helper is unavailable in production and downstream builds:
+///
+/// ```compile_fail
+/// use munio_contracts::protection::AssertedCustodySeal;
+///
+/// let _cap = AssertedCustodySeal::for_unit_tests();
 /// ```
 #[cfg_attr(
     not(feature = "custody-seal-gate"),
