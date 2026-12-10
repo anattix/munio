@@ -6,6 +6,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ## [Unreleased]
 
 ### Added
+- `technical_compound_exemption` hygiene policy directive schema and pinned baseline entries in
+  `ci/hygiene-rules.toml` and `xtask/src/hygiene/policy.rs` (`b+tree+set`, `b+tree+map`, `c+str`,
+  `c+string`, `v+table`): parsed and validated under the strict exact `+`-delimited lowercase
+  ASCII grammar (leading letter, length `>= 2` on every subsequent segment, no internal
+  whitespace), baseline-pinned, narrowing-only subset-checked (`enforces_baseline`), non-widening
+  under `merge()`, and documented in `ADR-0002` as not yet consumed by text matching.
 - Native multi-platform CI runtime verification matrix (`ci/matrix.toml`,
   `.github/workflows/ci.yml`, `xtask/src/policy/matrix.rs`) executing workspace `cargo nextest`
   and doctests (default and `--all-features`) on `aarch64-unknown-linux-gnu` (`ubuntu-24.04-arm`),

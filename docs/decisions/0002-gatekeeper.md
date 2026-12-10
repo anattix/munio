@@ -85,6 +85,22 @@ attestation timestamp are owned by the external `anattix-munio-gatekeeper` servi
      current `main` scanner. Incompatible schema changes to those files must use an expand-and-contract
      two-PR sequence: land tolerant parser support in `xtask` on `main` first, then migrate the
      data file in a subsequent pull request.
+4. **Technical Compound Exemption Directive (`technical_compound_exemption`):**
+   - **Current status:** Parsed, validated, and baseline-pinned; **not yet consumed by matching**.
+     Landing the directive grammar and pinned entries in a dedicated baseline update allows
+     subsequent matcher changes to consume the pinned set without modifying `ci/hygiene-rules.toml`
+     in the same pull request.
+   - **Grammar:** `ci/hygiene-rules.toml` lists exact lowercase ASCII segment sequences via
+     `technical_compound_exemption = <single-letter>+<seg2>[+<seg3>...]`, where the leading
+     segment is a single lowercase ASCII letter and every subsequent segment has length `>= 2` and
+     contains only lowercase ASCII letters (`b+tree+set`, `b+tree+map`, `c+str`, `c+string`,
+     `v+table`). Standalone single-letter trailing segments (such as `b+tree+x`) are rejected by
+     the parser.
+   - **Narrowing-only baseline invariant:** `TextHygienePolicy::enforces_baseline` requires every
+     candidate policy's `technical_compound_exemptions` set to be a subset of the pinned baseline,
+     `TextHygienePolicy::merge` never widens exemptions from `--extra-rules-file`, and the exact
+     compiled-in exemption set is pinned by automated governance tests (`xtask/tests/governance.rs`)
+     and protected by `.github/CODEOWNERS` review on `ci/hygiene-rules.toml`.
 
 ## Alternatives Considered
 

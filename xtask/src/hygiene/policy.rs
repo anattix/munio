@@ -24,6 +24,15 @@ pub(crate) struct TextHygienePolicy {
     pub(crate) ratio_denominators: BTreeSet<u32>,
     /// Optional forbidden domain suffixes (supplied out-of-band via `--extra-rules-file`).
     pub(crate) forbidden_domains: BTreeSet<String>,
+    /// Exact lowercase technical compound segment sequences parsed from
+    /// `technical_compound_exemption = <single-letter>+<seg2>[+<seg3>...]` (where the leading
+    /// segment is a single lowercase ASCII letter and every subsequent segment has length `>= 2`
+    /// of lowercase ASCII letters).
+    ///
+    /// Parsed, validated, baseline-pinned, and narrowing-only subset-checked by
+    /// [`Self::enforces_baseline`] (and never widened by [`Self::merge`]); not yet consumed by
+    /// text matching.
+    pub(crate) technical_compound_exemptions: BTreeSet<Vec<String>>,
 }
 
 impl TextHygienePolicy {
@@ -100,10 +109,20 @@ impl TextHygienePolicy {
         {
             return Err("hygiene-rules-weakened".to_owned());
         }
+        // Exemptions can only be narrowed (or kept equal), never widened beyond baseline.
+        if !self
+            .technical_compound_exemptions
+            .is_subset(&baseline.technical_compound_exemptions)
+        {
+            return Err("hygiene-rules-weakened".to_owned());
+        }
         Ok(())
     }
 
     /// Merge additive rules from an out-of-band policy without weakening existing baseline rules.
+    ///
+    /// `technical_compound_exemptions` is intentionally not extended by `extra` so out-of-band
+    /// additive policies can never widen exemptions beyond the pinned baseline.
     pub(crate) fn merge(&mut self, extra: Self) {
         self.forbidden_terms.extend(extra.forbidden_terms);
         self.forbidden_term_sha256
@@ -132,6 +151,9 @@ impl TextHygienePolicy {
 /// - `numbered_prefix_sha256 = <64 lowercase hex>:<min_digits>` (1..=6)
 /// - `ratio_denominator = <positive u32>`
 /// - `forbidden_domain = <domain.suffix>` (out-of-band private domain suffixes)
+/// - `technical_compound_exemption = <single-letter>+<seg2>[+<seg3>...]` (exact lowercase ASCII
+///   segment sequences where every segment after the first has length `>= 2`; parsed and
+///   baseline-pinned, not yet consumed by matching)
 ///
 /// Fails closed if the resulting policy has no active rules.
 pub(crate) fn parse_text_hygiene_rules(raw: &str) -> Result<TextHygienePolicy, String> {
@@ -219,6 +241,19 @@ pub(crate) fn parse_text_hygiene_rules(raw: &str) -> Result<TextHygienePolicy, S
                 }
                 policy.forbidden_domains.insert(norm.to_owned());
             }
+            "technical_compound_exemption" => {
+                let segments: Vec<String> = val.split('+').map(str::to_owned).collect();
+                if segments.len() < 2
+                    || segments[0].len() != 1
+                    || !segments[1..].iter().all(|seg| seg.len() >= 2)
+                    || !segments
+                        .iter()
+                        .all(|seg| seg.bytes().all(|b| b.is_ascii_lowercase()))
+                {
+                    return Err("invalid-hygiene-rules".to_owned());
+                }
+                policy.technical_compound_exemptions.insert(segments);
+            }
             _ => return Err("invalid-hygiene-rules".to_owned()),
         }
     }
@@ -234,7 +269,7 @@ pub(crate) const DEFAULT_RULES_REL_PATH: &str = "ci/hygiene-rules.toml";
 /// Expected SHA-256 digest of LF-normalized `ci/hygiene-rules.toml` (local drift check;
 /// authoritative out-of-band PR enforcement is the target responsibility of `munio/gatekeeper`).
 pub(crate) const PINNED_HYGIENE_RULES_SHA256: &str =
-    "88155293cc719046f407d9a5894331890cc451ff7f9d9eaf781b6bab9e99cf1b";
+    "e9879b477552e601fead8560f2b1a3ffd1bb73a53702aa010efa4a31a12f8b03";
 
 pub(super) const PINNED_HYGIENE_RULES_RAW: &str = include_str!("../../../ci/hygiene-rules.toml");
 

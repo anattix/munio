@@ -8,7 +8,7 @@ use super::super::matching::{
 use super::super::normalize::validate_no_internal_endpoints;
 use super::super::policy::{
     TextHygienePolicy, canonical_cooldown_duration, parse_text_hygiene_rules,
-    plan_dependency_updates, render_codeowners, validate_codeowners_drift,
+    pinned_baseline_policy, plan_dependency_updates, render_codeowners, validate_codeowners_drift,
     validate_cooldown_projection, validate_glue_ownership,
 };
 use super::synthetic_policy;
@@ -189,6 +189,7 @@ ratio_denominator = 50
             numbered_prefix_sha256: BTreeMap::new(),
             ratio_denominators: BTreeSet::from([50]),
             forbidden_domains: BTreeSet::new(),
+            technical_compound_exemptions: BTreeSet::new(),
         })
     );
     assert_eq!(
@@ -489,4 +490,98 @@ fn glue_ownership_rejects_decision_tokens_and_parser_or_validator_definitions() 
             "expected glue ownership violation for: {forbidden}"
         );
     }
+}
+
+/// Verifies parser grammar (including rejection of single-letter trailing segments),
+/// narrowing-only baseline validation, non-widening merge, and exact baseline pinning.
+/// Matching consumption is intentionally out of scope for this directive baseline.
+#[test]
+fn technical_compound_exemption_parser_baseline_narrowing_and_pinned_set() -> Result<(), String> {
+    // Reject malformed exemption entries (including single-letter trailing segments and
+    // non-lowercase characters in any position) and exemption-only policies.
+    for bad in [
+        "term = cobalt\ntechnical_compound_exemption = b\n",
+        "term = cobalt\ntechnical_compound_exemption = ab+tree\n",
+        "term = cobalt\ntechnical_compound_exemption = +tree\n",
+        "term = cobalt\ntechnical_compound_exemption = B+tree\n",
+        "term = cobalt\ntechnical_compound_exemption = 1+tree\n",
+        "term = cobalt\ntechnical_compound_exemption = b+t\n",
+        "term = cobalt\ntechnical_compound_exemption = b++tree\n",
+        "term = cobalt\ntechnical_compound_exemption = b+tree+\n",
+        "term = cobalt\ntechnical_compound_exemption = b+tree+x\n",
+        "term = cobalt\ntechnical_compound_exemption = c+str+q\n",
+        "term = cobalt\ntechnical_compound_exemption = b+t+set\n",
+        "term = cobalt\ntechnical_compound_exemption = b+Tree\n",
+        "term = cobalt\ntechnical_compound_exemption = b+tree+Set\n",
+        "term = cobalt\ntechnical_compound_exemption = b+tree1\n",
+        "term = cobalt\ntechnical_compound_exemption = b+tree+set-extra\n",
+        "term = cobalt\ntechnical_compound_exemption = b + tr\n",
+        "term = cobalt\ntechnical_compound_exemption = b+ tr\n",
+        "term = cobalt\ntechnical_compound_exemption = b +tr\n",
+    ] {
+        assert_eq!(
+            parse_text_hygiene_rules(bad),
+            Err("invalid-hygiene-rules".to_owned()),
+            "expected malformed technical_compound_exemption rejection for `{bad}`"
+        );
+    }
+    assert_eq!(
+        parse_text_hygiene_rules("technical_compound_exemption = b+tree+set\n"),
+        Err("empty-hygiene-rules".to_owned())
+    );
+
+    // Valid exact boundaries (length-2 second and trailing segments) with outer-value trimming
+    // only (no internal whitespace around `+`).
+    let parsed = parse_text_hygiene_rules(
+        "term = cobalt\ntechnical_compound_exemption =   b+tr   \ntechnical_compound_exemption = b+tree+io\ntechnical_compound_exemption = b+tree+set\n",
+    )?;
+    assert_eq!(
+        parsed.technical_compound_exemptions,
+        BTreeSet::from([
+            vec!["b".to_owned(), "tr".to_owned()],
+            vec!["b".to_owned(), "tree".to_owned(), "io".to_owned()],
+            vec!["b".to_owned(), "tree".to_owned(), "set".to_owned()],
+        ])
+    );
+
+    // Narrowing-only baseline invariant: equal or subset passes; widening fails closed.
+    let base = parse_text_hygiene_rules(
+        "term = cobalt\ntechnical_compound_exemption = b+tree+set\ntechnical_compound_exemption = c+str\n",
+    )?;
+    let narrowed =
+        parse_text_hygiene_rules("term = cobalt\ntechnical_compound_exemption = b+tree+set\n")?;
+    let widened = parse_text_hygiene_rules(
+        "term = cobalt\ntechnical_compound_exemption = b+tree+set\ntechnical_compound_exemption = c+str\ntechnical_compound_exemption = v+table\n",
+    )?;
+    assert_eq!(base.enforces_baseline(&base), Ok(()));
+    assert_eq!(narrowed.enforces_baseline(&base), Ok(()));
+    assert_eq!(
+        widened.enforces_baseline(&base),
+        Err("hygiene-rules-weakened".to_owned())
+    );
+
+    // `merge` never widens `technical_compound_exemptions` from out-of-band policies.
+    let extra =
+        parse_text_hygiene_rules("term = bramble\ntechnical_compound_exemption = v+table\n")?;
+    let mut merged = narrowed.clone();
+    merged.merge(extra);
+    assert_eq!(
+        merged.technical_compound_exemptions,
+        narrowed.technical_compound_exemptions
+    );
+    assert_eq!(merged.enforces_baseline(&base), Ok(()));
+
+    // Pin the exact compiled-in exemption set in `ci/hygiene-rules.toml`.
+    let pinned = pinned_baseline_policy()?;
+    assert_eq!(
+        pinned.technical_compound_exemptions,
+        BTreeSet::from([
+            vec!["b".to_owned(), "tree".to_owned(), "map".to_owned()],
+            vec!["b".to_owned(), "tree".to_owned(), "set".to_owned()],
+            vec!["c".to_owned(), "str".to_owned()],
+            vec!["c".to_owned(), "string".to_owned()],
+            vec!["v".to_owned(), "table".to_owned()],
+        ])
+    );
+    Ok(())
 }

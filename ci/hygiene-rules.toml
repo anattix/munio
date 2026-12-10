@@ -14,7 +14,7 @@
 #   MUST NEVER be added here; supply them exclusively out-of-band via `--extra-rules-file`.
 #
 # Integrity boundary:
-# - `PINNED_HYGIENE_RULES_SHA256` in `xtask/src/hygiene.rs` is a local self-consistency drift check
+# - `PINNED_HYGIENE_RULES_SHA256` in `xtask/src/hygiene/policy.rs` is a local self-consistency drift check
 #   only; it cannot independently authorize a PR that modifies both this file and the compiled digest.
 # - GitHub Actions `Pull Request Neutrality` and `Pull Request Metadata Neutrality` run fast-feedback
 #   public-baseline checks with zero secrets against the candidate pull request.
@@ -88,3 +88,13 @@ numbered_prefix_sha256 = 3e64cc41cf8e07b43936d7bc4eaf8bdb8e2abcec1f44c7b915ac0a0
 
 ratio_denominator = 100
 ratio_denominator = 10
+
+# Exact lowercase technical compound segment sequences (`<single-letter>+<seg2>[+<seg3>...]`,
+# where every segment after the first has length >= 2). Parsed, validated, baseline-pinned,
+# and narrowing-only subset-checked by `xtask hygiene`; current matcher consumption status and
+# enforcement scope are documented in `docs/decisions/0002-gatekeeper.md`.
+technical_compound_exemption = b+tree+set
+technical_compound_exemption = b+tree+map
+technical_compound_exemption = c+str
+technical_compound_exemption = c+string
+technical_compound_exemption = v+table
