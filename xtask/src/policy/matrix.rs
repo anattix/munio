@@ -1893,6 +1893,16 @@ jobs:
                 "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
                 1,
             ),
+            SAMPLE_CI.replacen(
+                "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
+                "",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                "",
+                1,
+            ),
             // Primary `coverage-check` job & step drift.
             SAMPLE_CI.replace(
                 "  coverage-check:\n    runs-on: ubuntu-24.04\n",
