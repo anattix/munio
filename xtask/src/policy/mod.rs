@@ -1117,7 +1117,6 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &identity_registry,
     )?;
     validate_ci_workflow_bindings(&gates_toml, &ci_yml, &pr_metadata_yml)?;
-    validate_ci_matrix_bindings(&gates_toml, &matrix_toml, &tools_lock_toml, &ci_yml)?;
     validate_scheduled_workflow_bindings(&gates_toml, &scheduled_yml)?;
     validate_gatekeeper_ci_admission(
         &gatekeeper_toml,
@@ -1130,6 +1129,13 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_no_nested_cargo_configs(repo_root)?;
     validate_custody_seal_cargo_config_rustflags(&cargo_config)?;
     let toolchain_channel = validate_rust_toolchain_configs(repo_root)?;
+    validate_ci_matrix_bindings(
+        &gates_toml,
+        &matrix_toml,
+        &tools_lock_toml,
+        &ci_yml,
+        &toolchain_channel,
+    )?;
     validate_cargo_baseline_consistency(
         &cargo_baseline_toml,
         &cargo_config,

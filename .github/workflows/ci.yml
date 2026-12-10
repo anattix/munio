@@ -99,6 +99,11 @@ jobs:
         run: |
           set -euo pipefail
           rustc --version && cargo --version
+          actual_release="$(rustc -vV | tr -d '\r' | awk '/^release: / { print $2 }')"
+          if [ "${actual_release}" != "1.100.1" ]; then
+            echo "native-platform-tests: expected rustc release 1.100.1, got ${actual_release}" >&2
+            exit 1
+          fi
           actual_host="$(rustc -vV | tr -d '\r' | awk '/^host: / { print $2 }')"
           if [ "${actual_host}" != "${EXPECTED_TARGET}" ]; then
             echo "native-platform-tests: expected host ${EXPECTED_TARGET}, got ${actual_host}" >&2

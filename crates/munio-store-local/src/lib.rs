@@ -59,12 +59,15 @@
 //!   rewrites on unchanged reads and appends; because pure-std Windows lacks Unix `(dev, ino)`
 //!   identity, an external same-length, identical-byte replacement also matches the cached content
 //!   fingerprint and takes the no-op path without reloading or re-syncing, whereas any length or
-//!   content change invalidates the witness). Write-and-seek append handles open with
-//!   `FILE_SHARE_READ` to block concurrent writers and delete/rename replacement while active.
+//!   content change invalidates the witness; cross-handle peer growth falls back to a full
+//!   verified reload rather than Unix incremental tail sync). Write-and-seek append handles open
+//!   with `FILE_SHARE_READ` to block concurrent writers and delete/rename replacement while active.
 //!   However, directory-handle `fsync` (`sync_dir` / `sync_dir_identity`) and Unix `(dev, ino)`
 //!   inode identity checks are no-ops in `#![forbid(unsafe_code)]` Rust stdlib, so directory-flush
 //!   rename power-loss durability is **not** guaranteed on Windows and stronger Windows durability
-//!   requires a reviewed OS-specific implementation and native crash testing.
+//!   requires a reviewed OS-specific implementation and native crash testing. This accepted
+//!   platform boundary is explicitly tracked under
+//!   `windows-pure-std-local-store-durability-and-identity` in `governance/exceptions.toml`.
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
 //!

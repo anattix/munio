@@ -133,10 +133,12 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   (`macos-15`) alongside the primary `x86_64-unknown-linux-gnu` (`ubuntu-24.04`) governance job,
   aggregated under the required `Governance & Rust Checks` check (`rust-governance` with
   `if: always()`). Added `xtask/src/policy/matrix.rs` to cross-bind `ci/matrix.toml`,
-  `ci/tools.lock.toml`, `ci/gates.toml`, and `.github/workflows/ci.yml` fail-closed against runner,
-  target, tool-pin, or aggregate-dependency drift, and enforced
-  `MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE=1` plus NTFS directory-junction rejection tests on native
-  Windows CI.
+  `ci/tools.lock.toml`, `rust-toolchain.toml`, `ci/gates.toml`, and `.github/workflows/ci.yml`
+  fail-closed against runner, target, compiler-release, tool-pin, matrix metadata, or
+  aggregate-dependency drift; enforced `MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE=1` plus NTFS
+  directory-junction rejection tests on native Windows CI; and tracked the pure-std Windows
+  file-identity and directory-flush boundary under
+  `windows-pure-std-local-store-durability-and-identity` in `governance/exceptions.toml`.
 
 ## Alternatives Considered
 

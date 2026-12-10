@@ -1,3 +1,11 @@
+# Target execution matrix bound to `.github/workflows/ci.yml`, `ci/tools.lock.toml`, and
+# `ci/gates.toml` by `xtask policy-check` (`xtask/src/policy/matrix.rs`).
+#
+# Field semantics enforced fail-closed:
+# - `feature_profile`: recognized profile (`default`, `agent`, `agent-i686`, or `wasm`); every
+#   `active = true` target must use `default`, meaning workspace default plus `--all-features`.
+# - `activation_consumer`: canonical workspace package name; every `active = true` target must
+#   name a governed package present in `ci/gates.toml` coverage targets.
 schema_version = 1
 
 [[targets]]

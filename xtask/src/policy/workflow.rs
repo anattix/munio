@@ -1732,6 +1732,7 @@ fn validate_governance_aggregate_job(
     native_matrix_job: &str,
 ) -> bool {
     if job.if_expr.as_deref() != Some("always()")
+        || job.runs_on.as_deref() != Some("ubuntu-24.04")
         || is_failure_suppressed_flag(job.continue_on_error.as_deref())
         || !job_has_read_only_permissions(job)
         || !job.timeout_minutes.is_some_and(|mins| mins <= 15)
@@ -6181,6 +6182,7 @@ jobs:
             );
             WorkflowJob {
                 if_expr: Some("always()".to_owned()),
+                runs_on: Some("ubuntu-24.04".to_owned()),
                 timeout_minutes: Some(5),
                 needs: vec![
                     "rust-governance-linux".to_owned(),
@@ -6335,6 +6337,22 @@ jobs:
         let bad_matrix_ident = make_valid_job("GOV_RES", "1BAD_MATRIX");
         assert!(!validate_governance_aggregate_job(
             &bad_matrix_ident,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut without_runner = make_valid_job("GOV_RES", "MATRIX_RES");
+        without_runner.runs_on = None;
+        assert!(!validate_governance_aggregate_job(
+            &without_runner,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+
+        let mut drifted_runner = make_valid_job("GOV_RES", "MATRIX_RES");
+        drifted_runner.runs_on = Some("ubuntu-22.04".to_owned());
+        assert!(!validate_governance_aggregate_job(
+            &drifted_runner,
             "rust-governance-linux",
             "native-platform-tests"
         ));

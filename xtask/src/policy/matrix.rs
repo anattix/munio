@@ -106,6 +106,67 @@ fn parse_strict_toml_string_list(raw: &str) -> Result<Vec<String>, String> {
     Ok(items)
 }
 
+fn is_valid_crate_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes.last() != Some(&b'-')
+        && !name.contains("--")
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn collect_governed_packages(gates_toml: &str) -> BTreeSet<String> {
+    let mut packages = BTreeSet::new();
+    let mut in_coverage_section = false;
+    let mut collecting_paths = false;
+
+    let mut record_paths = |raw_fragment: &str| {
+        for rel in super::parse_string_list(raw_fragment) {
+            if rel.starts_with("xtask/") {
+                packages.insert("xtask".to_owned());
+            } else if let Some(rest) = rel.strip_prefix("crates/")
+                && let Some((pkg, _)) = rest.split_once('/')
+                && is_valid_crate_name(pkg)
+            {
+                packages.insert(pkg.to_owned());
+            }
+        }
+    };
+
+    for raw_line in gates_toml.lines() {
+        let line = crate::evidence::strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if collecting_paths {
+            record_paths(line);
+            if line.ends_with(']') {
+                collecting_paths = false;
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            in_coverage_section = section.starts_with("coverage.");
+            continue;
+        }
+        if in_coverage_section
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == "paths"
+        {
+            let val = rhs.trim();
+            if val.starts_with('[') {
+                record_paths(val);
+                if !val.ends_with(']') {
+                    collecting_paths = true;
+                }
+            }
+        }
+    }
+    packages
+}
+
 fn finalize_ci_matrix_target(
     draft: CiMatrixTargetDraft,
     seen_targets: &mut BTreeSet<String>,
@@ -149,10 +210,19 @@ fn finalize_ci_matrix_target(
         .feature_profile
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    if !matches!(
+        feature_profile.as_str(),
+        "default" | "agent" | "agent-i686" | "wasm"
+    ) {
+        return Err("invalid-ci-matrix-target".to_owned());
+    }
     let activation_consumer = draft
         .activation_consumer
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
+    if !is_valid_crate_name(&activation_consumer) {
+        return Err("invalid-ci-matrix-target".to_owned());
+    }
     let active = draft
         .active
         .ok_or_else(|| "malformed-ci-matrix".to_owned())?;
@@ -304,6 +374,20 @@ fn extract_toml_bool(toml_text: &str, section: &str, key: &str) -> Result<Option
     Ok(found)
 }
 
+fn extract_pinned_toolchain_channel(tools_lock_toml: &str) -> Result<String, String> {
+    let channel = extract_toml_string(tools_lock_toml, "toolchain", "channel")
+        .map_err(|_| "invalid-ci-matrix-toolchain-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-matrix-toolchain-pin".to_owned())?;
+    if channel.is_empty()
+        || !channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err("invalid-ci-matrix-toolchain-pin".to_owned());
+    }
+    Ok(channel)
+}
+
 fn extract_pinned_active_tool_version(
     tools_lock_toml: &str,
     section: &str,
@@ -342,7 +426,7 @@ fn step_clean_shell_lines(step: &WorkflowStep, require_explicit_bash: bool) -> O
     parse_exact_logical_shell_lines(script).ok()
 }
 
-fn step_verifies_native_host_target(step: &WorkflowStep) -> bool {
+fn step_verifies_native_host_target(step: &WorkflowStep, toolchain_channel: &str) -> bool {
     if step.env.len() != 1 {
         return false;
     }
@@ -358,6 +442,14 @@ fn step_verifies_native_host_target(step: &WorkflowStep) -> bool {
     let expected = [
         "set -euo pipefail".to_owned(),
         "rustc --version && cargo --version".to_owned(),
+        "actual_release=\"$(rustc -vV | tr -d '\\r' | awk '/^release: / { print $2 }')\""
+            .to_owned(),
+        format!("if [ \"${{actual_release}}\" != \"{toolchain_channel}\" ]; then"),
+        format!(
+            "echo \"native-platform-tests: expected rustc release {toolchain_channel}, got ${{actual_release}}\" >&2"
+        ),
+        "exit 1".to_owned(),
+        "fi".to_owned(),
         "actual_host=\"$(rustc -vV | tr -d '\\r' | awk '/^host: / { print $2 }')\"".to_owned(),
         format!("if [ \"${{actual_host}}\" != \"${{{target_var}}}\" ]; then"),
         format!(
@@ -673,6 +765,7 @@ fn validate_native_matrix_job(
     job: &WorkflowJob,
     expected_pairs: &BTreeSet<(String, String)>,
     pre_cargo_action: &str,
+    toolchain_channel: &str,
     nextest_version: &str,
 ) -> bool {
     if job.name.is_some()
@@ -717,22 +810,28 @@ fn validate_native_matrix_job(
     };
     step_is_pinned_checkout(checkout, None)
         && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
-        && step_verifies_native_host_target(host_check)
+        && step_verifies_native_host_target(host_check, toolchain_channel)
         && step_installs_pinned_nextest(install_nextest, nextest_version, true)
         && step_runs_native_nextest_suite(nextest)
         && step_runs_native_doctests(doctest)
 }
 
-/// Bind `ci/matrix.toml` active native targets and `ci/tools.lock.toml` tool pins to
+/// Bind `ci/matrix.toml` active native targets, metadata semantics (`feature_profile` and
+/// `activation_consumer`), `rust-toolchain.toml`, and `ci/tools.lock.toml` pins to
 /// `.github/workflows/ci.yml` (`rust-governance-linux`, `coverage-check`, `mutation-shards`,
-/// and `native-platform-tests`).
+/// `native-platform-tests`, and the `Governance & Rust Checks` aggregate job).
 pub(crate) fn validate_ci_matrix_bindings(
     gates_toml: &str,
     matrix_toml: &str,
     tools_lock_toml: &str,
     ci_yml: &str,
+    toolchain_channel: &str,
 ) -> Result<(), String> {
     let contract = parse_custody_seal_gate_contract(gates_toml)?;
+    let locked_toolchain_channel = extract_pinned_toolchain_channel(tools_lock_toml)?;
+    if locked_toolchain_channel != toolchain_channel {
+        return Err("ci-matrix-toolchain-drift".to_owned());
+    }
     let nextest_version =
         extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-nextest")?;
     let llvm_cov_version =
@@ -740,6 +839,7 @@ pub(crate) fn validate_ci_matrix_bindings(
     let mutants_version =
         extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-mutants")?;
     let targets = parse_ci_matrix(matrix_toml)?;
+    let governed_packages = collect_governed_packages(gates_toml);
 
     let primary = targets
         .iter()
@@ -748,12 +848,16 @@ pub(crate) fn validate_ci_matrix_bindings(
     if !primary.active
         || primary.execution_mode != "native"
         || primary.host_runner != PRIMARY_LINUX_RUNNER
+        || primary.feature_profile != "default"
         || !primary.tools.iter().any(|t| t == "nextest")
         || !primary.tools.iter().any(|t| t == "doctest")
         || !primary.tools.iter().any(|t| t == "llvm-cov")
         || !primary.tools.iter().any(|t| t == "mutants")
     {
         return Err("invalid-ci-matrix-primary-target".to_owned());
+    }
+    if !governed_packages.contains(&primary.activation_consumer) {
+        return Err("unknown-ci-matrix-activation-consumer".to_owned());
     }
 
     let mut expected_native_pairs = BTreeSet::new();
@@ -762,10 +866,14 @@ pub(crate) fn validate_ci_matrix_bindings(
         .filter(|t| t.active && t.target != PRIMARY_LINUX_TARGET)
     {
         if entry.execution_mode != "native"
+            || entry.feature_profile != "default"
             || !entry.tools.iter().any(|t| t == "nextest")
             || !entry.tools.iter().any(|t| t == "doctest")
         {
             return Err("invalid-ci-matrix-active-target".to_owned());
+        }
+        if !governed_packages.contains(&entry.activation_consumer) {
+            return Err("unknown-ci-matrix-activation-consumer".to_owned());
         }
         expected_native_pairs.insert((entry.target.clone(), entry.host_runner.clone()));
     }
@@ -777,6 +885,7 @@ pub(crate) fn validate_ci_matrix_bindings(
 
     let mut executor_job: Option<WorkflowJob> = None;
     let mut matrix_job: Option<WorkflowJob> = None;
+    let mut aggregate_job: Option<WorkflowJob> = None;
     let mut coverage_job: Option<WorkflowJob> = None;
     let mut mutation_shards_job: Option<WorkflowJob> = None;
     for (job_id, job, job_err) in parse_workflow_jobs_raw(ci_yml, JobParseMode::AllJobsEnvAudit)? {
@@ -790,6 +899,11 @@ pub(crate) fn validate_ci_matrix_bindings(
                 return Err(err);
             }
             matrix_job = Some(job);
+        } else if job.name.as_deref() == Some(contract.status_context.as_str()) {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            aggregate_job = Some(job);
         } else if job_id == COVERAGE_CHECK_JOB {
             if let Some(err) = job_err {
                 return Err(err);
@@ -810,6 +924,10 @@ pub(crate) fn validate_ci_matrix_bindings(
         &contract,
         &nextest_version,
     ) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let aggregate_job = aggregate_job.ok_or_else(|| "missing-ci-aggregate-job".to_owned())?;
+    if aggregate_job.runs_on.as_deref() != Some(primary.host_runner.as_str()) {
         return Err("ci-matrix-job-drift".to_owned());
     }
     let coverage_job =
@@ -837,6 +955,7 @@ pub(crate) fn validate_ci_matrix_bindings(
         &matrix_job,
         &expected_native_pairs,
         &contract.pre_cargo_action,
+        &locked_toolchain_channel,
         &nextest_version,
     ) {
         return Err("ci-matrix-job-drift".to_owned());
@@ -861,10 +980,30 @@ binary_placeholder = \"${xtask_bin}\"
 workspace_placeholder = \"${GITHUB_WORKSPACE}\"
 command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
 neutral_working_directory = \"/tmp\"
+
+[coverage.xtask_decisions]
+min_percent = 95.0
+paths = [\"xtask/src/cli.rs\"]
+
+[coverage.core_decisions]
+min_percent = 95.0
+paths = [
+  \"crates/munio-contracts/src/ids.rs\",
+  \"crates/munio-store-local/src/staging.rs\",
+]
+
+[coverage.other_notes]
+ignored = \"value\"
+
+[non_coverage]
+paths = [\"crates/ignored-crate/src/lib.rs\"]
 ";
 
     const SAMPLE_TOOLS_LOCK: &str = "\
 schema_version = 1
+
+[toolchain]
+channel = \"1.100.1\"
 
 [tools.cargo-nextest]
 version = \"0.9.152\"
@@ -1046,6 +1185,11 @@ jobs:
         run: |
           set -euo pipefail
           rustc --version && cargo --version
+          actual_release=\"$(rustc -vV | tr -d '\\r' | awk '/^release: / { print $2 }')\"
+          if [ \"${actual_release}\" != \"1.100.1\" ]; then
+            echo \"native-platform-tests: expected rustc release 1.100.1, got ${actual_release}\" >&2
+            exit 1
+          fi
           actual_host=\"$(rustc -vV | tr -d '\\r' | awk '/^host: / { print $2 }')\"
           if [ \"${actual_host}\" != \"${EXPECTED_TARGET}\" ]; then
             echo \"native-platform-tests: expected host ${EXPECTED_TARGET}, got ${actual_host}\" >&2
@@ -1068,12 +1212,27 @@ jobs:
           set -euo pipefail
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+  rust-governance:
+    name: Governance & Rust Checks
+    if: always()
+    needs: [rust-governance-linux, native-platform-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all governance and native platform checks succeeded
+        run: echo ok
 ";
 
     #[test]
     fn valid_ci_matrix_bindings_pass() {
         assert_eq!(
-            validate_ci_matrix_bindings(SAMPLE_GATES, SAMPLE_MATRIX, SAMPLE_TOOLS_LOCK, SAMPLE_CI),
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                SAMPLE_CI,
+                "1.100.1",
+            ),
             Ok(())
         );
     }
@@ -1199,6 +1358,14 @@ jobs:
                 "malformed-ci-matrix",
             ),
             (
+                SAMPLE_MATRIX.replacen(
+                    "feature_profile = \"default\"",
+                    "feature_profile = \"custom\"",
+                    1,
+                ),
+                "invalid-ci-matrix-target",
+            ),
+            (
                 SAMPLE_MATRIX.replacen("activation_consumer = \"xtask\"\n", "", 1),
                 "malformed-ci-matrix",
             ),
@@ -1209,6 +1376,46 @@ jobs:
                     1,
                 ),
                 "malformed-ci-matrix",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "activation_consumer = \"xtask\"",
+                    "activation_consumer = \"1bad\"",
+                    1,
+                ),
+                "invalid-ci-matrix-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "activation_consumer = \"xtask\"",
+                    "activation_consumer = \"munio-\"",
+                    1,
+                ),
+                "invalid-ci-matrix-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "activation_consumer = \"xtask\"",
+                    "activation_consumer = \"munio--agent\"",
+                    1,
+                ),
+                "invalid-ci-matrix-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "activation_consumer = \"xtask\"",
+                    "activation_consumer = \"munio_agent\"",
+                    1,
+                ),
+                "invalid-ci-matrix-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "activation_consumer = \"xtask\"",
+                    "activation_consumer = \"Munio\"",
+                    1,
+                ),
+                "invalid-ci-matrix-target",
             ),
             (
                 SAMPLE_MATRIX.replacen("active = true\n", "", 1),
@@ -1261,10 +1468,41 @@ jobs:
 
     #[test]
     fn ci_matrix_bindings_reject_tool_pin_matrix_and_workflow_drift() {
-        // Tool pin validation (nextest, llvm-cov, mutants + active = true).
+        // Tool and toolchain pin validation (toolchain channel, nextest, llvm-cov, mutants + active = true).
         for (bad_tools, expected) in [
             (
                 "schema_version = 1\n".to_owned(),
+                "missing-ci-matrix-toolchain-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace("[toolchain]\nchannel = \"1.100.1\"\n", ""),
+                "missing-ci-matrix-toolchain-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace("channel = \"1.100.1\"", "channel = 42"),
+                "invalid-ci-matrix-toolchain-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace("channel = \"1.100.1\"", "channel = \"\""),
+                "invalid-ci-matrix-toolchain-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace("channel = \"1.100.1\"", "channel = \"1.100.1;id\""),
+                "invalid-ci-matrix-toolchain-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "channel = \"1.100.1\"\n",
+                    "channel = \"1.100.1\"\nchannel = \"1.100.2\"\n",
+                ),
+                "invalid-ci-matrix-toolchain-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace("channel = \"1.100.1\"", "channel = \"1.99.0\""),
+                "ci-matrix-toolchain-drift",
+            ),
+            (
+                "schema_version = 1\n[toolchain]\nchannel = \"1.100.1\"\n".to_owned(),
                 "missing-ci-matrix-tool-pin",
             ),
             (
@@ -1307,7 +1545,13 @@ jobs:
             ),
         ] {
             assert_eq!(
-                validate_ci_matrix_bindings(SAMPLE_GATES, SAMPLE_MATRIX, &bad_tools, SAMPLE_CI),
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    SAMPLE_MATRIX,
+                    &bad_tools,
+                    SAMPLE_CI,
+                    "1.100.1",
+                ),
                 Err(expected.to_owned()),
                 "expected `{expected}` for tools.lock:\n{bad_tools}"
             );
@@ -1397,6 +1641,36 @@ jobs:
                 "invalid-ci-matrix-active-target",
             ),
             (
+                SAMPLE_MATRIX.replacen(
+                    "feature_profile = \"default\"",
+                    "feature_profile = \"agent\"",
+                    1,
+                ),
+                "invalid-ci-matrix-primary-target",
+            ),
+            (
+                SAMPLE_MATRIX.replacen(
+                    "activation_consumer = \"xtask\"",
+                    "activation_consumer = \"ignored-crate\"",
+                    1,
+                ),
+                "unknown-ci-matrix-activation-consumer",
+            ),
+            (
+                SAMPLE_MATRIX.replace(
+                    "target = \"aarch64-apple-darwin\"\nrust_tier = \"tier-1-host\"\nhost_runner = \"macos-15\"\nexecution_mode = \"native\"\ntools = [\"nextest\", \"doctest\"]\nfeature_profile = \"default\"",
+                    "target = \"aarch64-apple-darwin\"\nrust_tier = \"tier-1-host\"\nhost_runner = \"macos-15\"\nexecution_mode = \"native\"\ntools = [\"nextest\", \"doctest\"]\nfeature_profile = \"agent\"",
+                ),
+                "invalid-ci-matrix-active-target",
+            ),
+            (
+                SAMPLE_MATRIX.replace(
+                    "activation_consumer = \"munio-store-local\"\nactive = true",
+                    "activation_consumer = \"munio-agent-v2\"\nactive = true",
+                ),
+                "unknown-ci-matrix-activation-consumer",
+            ),
+            (
                 SAMPLE_MATRIX.replace(
                     "activation_consumer = \"munio-store-local\"\nactive = true",
                     "activation_consumer = \"munio-store-local\"\nactive = false",
@@ -1405,19 +1679,26 @@ jobs:
             ),
         ] {
             assert_eq!(
-                validate_ci_matrix_bindings(SAMPLE_GATES, &bad_matrix, SAMPLE_TOOLS_LOCK, SAMPLE_CI),
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    &bad_matrix,
+                    SAMPLE_TOOLS_LOCK,
+                    SAMPLE_CI,
+                    "1.100.1",
+                ),
                 Err(expected.to_owned()),
                 "expected `{expected}` for matrix:\n{bad_matrix}"
             );
         }
 
-        // Missing or malformed executor / primary-tool / matrix jobs in CI YAML.
+        // Missing or malformed executor / aggregate / primary-tool / matrix jobs in CI YAML.
         assert_eq!(
             validate_ci_matrix_bindings(
                 SAMPLE_GATES,
                 SAMPLE_MATRIX,
                 SAMPLE_TOOLS_LOCK,
                 &SAMPLE_CI.replace("  rust-governance-linux:\n", "  other-linux:\n"),
+                "1.100.1",
             ),
             Err("missing-ci-custody-seal-job".to_owned())
         );
@@ -1426,7 +1707,18 @@ jobs:
                 SAMPLE_GATES,
                 SAMPLE_MATRIX,
                 SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace("    name: Governance & Rust Checks\n", ""),
+                "1.100.1",
+            ),
+            Err("missing-ci-aggregate-job".to_owned())
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
                 &SAMPLE_CI.replace("  coverage-check:\n", "  other-coverage:\n"),
+                "1.100.1",
             ),
             Err("missing-ci-matrix-primary-tool-job".to_owned())
         );
@@ -1436,6 +1728,7 @@ jobs:
                 SAMPLE_MATRIX,
                 SAMPLE_TOOLS_LOCK,
                 &SAMPLE_CI.replace("  mutation-shards:\n", "  other-mutants:\n"),
+                "1.100.1",
             ),
             Err("missing-ci-matrix-primary-tool-job".to_owned())
         );
@@ -1445,6 +1738,7 @@ jobs:
                 SAMPLE_MATRIX,
                 SAMPLE_TOOLS_LOCK,
                 &SAMPLE_CI.replace("  native-platform-tests:\n", "  other-matrix:\n"),
+                "1.100.1",
             ),
             Err("missing-ci-matrix-job".to_owned())
         );
@@ -1452,6 +1746,11 @@ jobs:
             SAMPLE_CI.replacen(
                 "  rust-governance-linux:\n    runs-on: ubuntu-24.04\n",
                 "  rust-governance-linux:\n    runs-on: ubuntu-24.04\n    bogus: 1\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "  rust-governance:\n    name: Governance & Rust Checks\n",
+                "  rust-governance:\n    name: Governance & Rust Checks\n    bogus: 1\n",
                 1,
             ),
             SAMPLE_CI.replacen(
@@ -1475,6 +1774,7 @@ jobs:
                     SAMPLE_MATRIX,
                     SAMPLE_TOOLS_LOCK,
                     &malformed_job_ci,
+                    "1.100.1",
                 ),
                 Err("unsupported-hygiene-job-property".to_owned())
             );
@@ -1808,8 +2108,20 @@ jobs:
                 "1BAD: ${{ matrix.target }}",
             ),
             SAMPLE_CI.replace(
+                "          actual_release=\"$(rustc -vV | tr -d '\\r' | awk '/^release: / { print $2 }')\"\n",
+                "          actual_release=\"$(rustc -vV | awk '/^release: / { print $2 }')\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          if [ \"${actual_release}\" != \"1.100.1\" ]; then\n",
+                "          if [ \"${actual_release}\" != \"1.99.0\" ]; then\n",
+            ),
+            SAMPLE_CI.replace(
                 "          actual_host=\"$(rustc -vV | tr -d '\\r' | awk '/^host: / { print $2 }')\"\n",
                 "          actual_host=\"$(rustc -vV | awk '/^host: / { print $2 }')\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [rust-governance-linux, native-platform-tests]\n    runs-on: ubuntu-24.04\n",
+                "    needs: [rust-governance-linux, native-platform-tests]\n    runs-on: ubuntu-22.04\n",
             ),
             SAMPLE_CI.replace("cargo-nextest@0.9.152", "cargo-nextest@0.9.999"),
             SAMPLE_CI.replace(
@@ -1850,14 +2162,52 @@ jobs:
             ),
         ] {
             assert_eq!(
-                validate_ci_matrix_bindings(SAMPLE_GATES, SAMPLE_MATRIX, SAMPLE_TOOLS_LOCK, &bad_ci),
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    SAMPLE_MATRIX,
+                    SAMPLE_TOOLS_LOCK,
+                    &bad_ci,
+                    "1.100.1",
+                ),
                 Err("ci-matrix-job-drift".to_owned()),
                 "expected ci-matrix-job-drift for:\n{bad_ci}"
             );
         }
 
+        // Direct crate-name and governed-package extractor checks (single-line, multi-line,
+        // non-coverage section isolation, invalid crate paths, and digits/hyphens).
+        assert!(is_valid_crate_name("munio-v2"));
+        assert!(is_valid_crate_name("x"));
+        assert!(!is_valid_crate_name(""));
+        assert!(!is_valid_crate_name("2bad"));
+        assert!(!is_valid_crate_name("bad-"));
+        assert!(!is_valid_crate_name("bad--name"));
+        assert!(!is_valid_crate_name("bad_name"));
+        assert_eq!(
+            collect_governed_packages(
+                "[coverage.one]\n\
+                 min_percent = 95.0\n\
+                 paths = [\"xtask/src/cli.rs\", \"docs/readme.md\", \"crates/no-slash\", \"crates/Bad_Crate/src/lib.rs\"]\n\
+                 [coverage.two]\n\
+                 paths = [\n\
+                   \"crates/munio-contracts/src/ids.rs\",\n\
+                   \"crates/munio-tool-2/src/lib.rs\",\n\
+                 ]\n\
+                 not_paths = [\"crates/ignored-key/src/lib.rs\"]\n\
+                 [coverage.three]\n\
+                 paths = \"not-a-list\"\n\
+                 [other]\n\
+                 paths = [\"crates/ignored-section/src/lib.rs\"]\n"
+            ),
+            BTreeSet::from([
+                "xtask".to_owned(),
+                "munio-contracts".to_owned(),
+                "munio-tool-2".to_owned(),
+            ])
+        );
+
         // Direct step predicate guards for non-run / id / uses / if / continue-on-error / dangling line.
-        let base_host_step = WorkflowStep {
+        let base_host_entry = WorkflowStep {
             id: None,
             if_expr: None,
             continue_on_error: None,
@@ -1869,6 +2219,11 @@ jobs:
             run: Some(
                 "set -euo pipefail\n\
                  rustc --version && cargo --version\n\
+                 actual_release=\"$(rustc -vV | tr -d '\\r' | awk '/^release: / { print $2 }')\"\n\
+                 if [ \"${actual_release}\" != \"1.100.1\" ]; then\n\
+                 echo \"native-platform-tests: expected rustc release 1.100.1, got ${actual_release}\" >&2\n\
+                 exit 1\n\
+                 fi\n\
                  actual_host=\"$(rustc -vV | tr -d '\\r' | awk '/^host: / { print $2 }')\"\n\
                  if [ \"${actual_host}\" != \"${EXPECTED_TARGET}\" ]; then\n\
                  echo \"native-platform-tests: expected host ${EXPECTED_TARGET}, got ${actual_host}\" >&2\n\
@@ -1877,38 +2232,45 @@ jobs:
                     .to_owned(),
             ),
         };
-        assert!(step_verifies_native_host_target(&base_host_step));
+        assert!(step_verifies_native_host_target(
+            &base_host_entry,
+            "1.100.1"
+        ));
+        assert!(!step_verifies_native_host_target(
+            &base_host_entry,
+            "1.99.0"
+        ));
         for invalid_entry in [
             WorkflowStep {
                 id: Some("h".to_owned()),
-                ..base_host_step.clone()
+                ..base_host_entry.clone()
             },
             WorkflowStep {
                 uses: Some("a/b@c".to_owned()),
-                ..base_host_step.clone()
+                ..base_host_entry.clone()
             },
             WorkflowStep {
                 if_expr: Some("always()".to_owned()),
-                ..base_host_step.clone()
+                ..base_host_entry.clone()
             },
             WorkflowStep {
                 continue_on_error: Some("true".to_owned()),
-                ..base_host_step.clone()
+                ..base_host_entry.clone()
             },
             WorkflowStep {
                 env: BTreeMap::new(),
-                ..base_host_step.clone()
+                ..base_host_entry.clone()
             },
             WorkflowStep {
                 run: None,
-                ..base_host_step.clone()
+                ..base_host_entry.clone()
             },
             WorkflowStep {
                 run: Some("set -euo pipefail \\\n".to_owned()),
-                ..base_host_step
+                ..base_host_entry
             },
         ] {
-            assert!(!step_verifies_native_host_target(&invalid_entry));
+            assert!(!step_verifies_native_host_target(&invalid_entry, "1.100.1"));
         }
 
         let base_install = WorkflowStep {
@@ -2164,7 +2526,8 @@ jobs:
                     SAMPLE_GATES,
                     SAMPLE_MATRIX,
                     &bad_tools_lock,
-                    SAMPLE_CI
+                    SAMPLE_CI,
+                    "1.100.1",
                 ),
                 Err("invalid-ci-matrix-tool-pin".to_owned()),
                 "expected invalid-ci-matrix-tool-pin for:\n{bad_tools_lock}"
@@ -2181,6 +2544,7 @@ jobs:
                     "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
                     "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n        exclude:\n          - shard: \"1/1\"\n",
                 ),
+                "1.100.1",
             ),
             Err("malformed-workflow-yaml".to_owned())
         );
@@ -2315,6 +2679,7 @@ jobs:
                         "  native-platform-tests:\n",
                         "  native-platform-tests:\n    permissions:\n      contents: read\n",
                     ),
+                "1.100.1",
             ),
             Ok(())
         );

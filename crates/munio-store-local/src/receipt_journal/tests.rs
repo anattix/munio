@@ -6147,3 +6147,120 @@ fn shared_witness_absent_returns_false_and_poisoned_dir_mutex_fails_closed()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn multi_handle_alternating_append_reload_cost_matches_platform_contract()
+-> Result<(), LocalStoreError> {
+    let dir = temp_dir("multi-handle-reload-cost");
+    let tenant_id = tenant("77")?;
+    let mut handle_a = DurableReceiptJournal::open(&dir)?;
+    let mut handle_b = DurableReceiptJournal::open(&dir)?;
+
+    // Seed enough receipts via `handle_a` so `receipts.journal` exceeds `VERIFICATION_CHUNK_BYTES`
+    // (4 KiB), making Unix chunked no-op verification strictly cheaper than a full-file read.
+    for idx in 1..=28_u64 {
+        let rec = sample_receipt_for(
+            &tenant_id,
+            &format!("rc-seed-{idx:02}"),
+            idx,
+            (idx as u8).wrapping_add(1),
+        );
+        assert!(handle_a.append_idempotent(rec)?);
+    }
+
+    // First observation from `handle_b` performs one full reload of the seeded journal.
+    assert!(handle_b.contains(&tenant_id, &rid("rc-seed-28"))?);
+    let seeded_len = fs::symlink_metadata(dir.join(RECEIPTS_JOURNAL_FILE))?.len();
+    assert!(
+        seeded_len > crate::staging::VERIFICATION_CHUNK_BYTES,
+        "seeded journal must exceed one verification chunk ({seeded_len} bytes)"
+    );
+    assert_eq!(handle_b.lock_state_for_test().active_full_reloads, 1);
+    assert_eq!(handle_b.lock_state_for_test().active_incremental_syncs, 0);
+    assert_eq!(handle_b.last_sync_bytes_read(), seeded_len);
+
+    // Three alternating cross-handle append cycles:
+    // - `handle_b` appends -> `handle_a` observes peer growth
+    // - `handle_a` appends -> `handle_b` observes peer growth
+    let cycles: usize = 3;
+    for cycle in 1..=cycles {
+        let cycle_u64 = cycle as u64;
+        let b_id = format!("rc-alt-b-{cycle}");
+        let b_rec = sample_receipt_for(&tenant_id, &b_id, 100 + cycle_u64 * 2, 0xA0 + cycle as u8);
+        assert!(handle_b.append_idempotent(b_rec)?);
+
+        assert!(handle_a.contains(&tenant_id, &rid(&b_id))?);
+        let len_after_b = fs::symlink_metadata(dir.join(RECEIPTS_JOURNAL_FILE))?.len();
+        let expected_a_incremental = if cfg!(unix) { cycle } else { 0 };
+        let expected_a_full_reloads = if cfg!(unix) { 0 } else { cycle };
+        assert_eq!(
+            handle_a.lock_state_for_test().active_incremental_syncs,
+            expected_a_incremental
+        );
+        assert_eq!(
+            handle_a.lock_state_for_test().active_full_reloads,
+            expected_a_full_reloads
+        );
+        assert_eq!(handle_a.last_sync_bytes_read(), len_after_b);
+
+        let a_id = format!("rc-alt-a-{cycle}");
+        let a_rec = sample_receipt_for(&tenant_id, &a_id, 101 + cycle_u64 * 2, 0xB0 + cycle as u8);
+        assert!(handle_a.append_idempotent(a_rec)?);
+
+        assert!(handle_b.contains(&tenant_id, &rid(&a_id))?);
+        let len_after_a = fs::symlink_metadata(dir.join(RECEIPTS_JOURNAL_FILE))?.len();
+        let expected_b_incremental = if cfg!(unix) { cycle } else { 0 };
+        let expected_b_full_reloads = if cfg!(unix) { 1 } else { 1 + cycle };
+        assert_eq!(
+            handle_b.lock_state_for_test().active_incremental_syncs,
+            expected_b_incremental
+        );
+        assert_eq!(
+            handle_b.lock_state_for_test().active_full_reloads,
+            expected_b_full_reloads
+        );
+        assert_eq!(handle_b.last_sync_bytes_read(), len_after_a);
+    }
+
+    // Unchanged follow-up reads must take the no-op durability path without full reloads:
+    // Unix scrubs a single `<= 4 KiB` chunk, whereas pure-std non-Unix hashes the full file
+    // against its cached content fingerprint without reparsing or reloading.
+    let final_len = fs::symlink_metadata(dir.join(RECEIPTS_JOURNAL_FILE))?.len();
+    let expected_a_full_reloads = if cfg!(unix) { 0 } else { cycles };
+    let expected_b_full_reloads = if cfg!(unix) { 1 } else { 1 + cycles };
+    let a_noops_before = handle_a.lock_state_for_test().active_noop_syncs;
+    let b_noops_before = handle_b.lock_state_for_test().active_noop_syncs;
+    assert_eq!(handle_a.list_receipts(&tenant_id)?.len(), 34);
+    assert_eq!(handle_b.list_receipts(&tenant_id)?.len(), 34);
+    assert_eq!(
+        handle_a.lock_state_for_test().active_noop_syncs,
+        a_noops_before + 1
+    );
+    assert_eq!(
+        handle_b.lock_state_for_test().active_noop_syncs,
+        b_noops_before + 1
+    );
+    assert_eq!(
+        handle_a.lock_state_for_test().active_full_reloads,
+        expected_a_full_reloads
+    );
+    assert_eq!(
+        handle_b.lock_state_for_test().active_full_reloads,
+        expected_b_full_reloads
+    );
+    #[cfg(unix)]
+    {
+        assert!(handle_a.last_sync_bytes_read() <= crate::staging::VERIFICATION_CHUNK_BYTES);
+        assert!(handle_b.last_sync_bytes_read() <= crate::staging::VERIFICATION_CHUNK_BYTES);
+        assert!(handle_a.last_sync_bytes_read() < final_len);
+        assert!(handle_b.last_sync_bytes_read() < final_len);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(handle_a.last_sync_bytes_read(), final_len);
+        assert_eq!(handle_b.last_sync_bytes_read(), final_len);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

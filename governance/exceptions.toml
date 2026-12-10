@@ -16,3 +16,18 @@ compensating_controls = [
   "Narrowed on 2026-12-10 after migrating PR neutrality workflows to base-revision scanner and rules execution; residual workflow-definition trust boundary tracked on a quarterly risk-review cadence pending RFC-0002 external gatekeeper activation."
 ]
 review_by = "2027-03-07"
+
+[[exceptions]]
+id = "windows-pure-std-local-store-durability-and-identity"
+status = "accepted"
+owner = "lead"
+scope = ["crates/munio-store-local/src/lib.rs", "crates/munio-store-local/src/staging.rs", "crates/munio-store-local/src/receipt_journal/state.rs", "crates/munio-store-local/src/floor_store/mod.rs", "ci/matrix.toml"]
+risk = "In #![forbid(unsafe_code)] Rust standard library code on Windows (x86_64-pc-windows-msvc), directory-handle fsync (sync_dir / sync_dir_identity) and NTFS file identity (volume serial number plus file index) are unavailable without Win32 FFI. Consequently, power-loss rename durability across directory metadata is not guaranteed on Windows, an external same-length identical-byte file replacement matches the cached SHA-256 content fingerprint without triggering a re-sync, and cross-handle active journal growth falls back to full verified reloads instead of Unix incremental tail syncs."
+compensating_controls = [
+  "File contents are flushed with File::sync_all() before fs::rename replacement, write-and-seek append handles open with FILE_SHARE_READ to block concurrent writers and delete/rename replacement while active, and store directories require trusted OS ACLs.",
+  "Store opens run a once-per-process reparse-point capability check (enforced fail-closed in native Windows CI via MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE=1), pre-check symlink_metadata against symlinks and NTFS junctions, open with FILE_FLAG_OPEN_REPARSE_POINT, and reject non-regular or reparse-tagged handles.",
+  "Unchanged journal and pending-intent reads retain verified durability via length plus domain-separated SHA-256 content fingerprints, invalidating witnesses immediately on any byte or length change.",
+  "Native x86_64-pc-windows-msvc CI executes workspace cargo nextest and doctests (default and --all-features), including symlink/junction rejection and multi-handle reload-cost regression tests, under the required Governance & Rust Checks aggregate check.",
+  "Tracked on a quarterly risk-review cadence until an audited isolated OS-FFI crate or standard-library Windows file-identity and directory-flush API is introduced."
+]
+review_by = "2027-03-07"
