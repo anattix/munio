@@ -337,6 +337,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `pointer_arithmetic`, `pointer_dereference`, `pointer_primitives`, `undefined_shift`, `unwind`)
   and non-harness callee checks are admitted when `UNREACHABLE` alongside satisfied `kani::cover!`
   witnesses.
+- Restructured `munio-store-local` `floor_store` and `receipt_journal` into private,
+  responsibility-aligned internal submodules (`floor_store/{mod,wal,pending,compaction,repair,tests}.rs`
+  and `receipt_journal/{mod,witness,wal,state,repair,tests}.rs`) with invariant documentation,
+  unchanged public API and persisted formats, preserved test and Kani harness paths, and updated
+  `[coverage.core_decisions]` targets in `ci/gates.toml`.
 
 ### Removed
 - Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper

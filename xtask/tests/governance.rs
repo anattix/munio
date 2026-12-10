@@ -728,8 +728,16 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-kernel/src/quorum.rs",
         "crates/munio-kernel/src/trust.rs",
         "crates/munio-store-local/src/error.rs",
-        "crates/munio-store-local/src/floor_store.rs",
-        "crates/munio-store-local/src/receipt_journal.rs",
+        "crates/munio-store-local/src/floor_store/compaction.rs",
+        "crates/munio-store-local/src/floor_store/mod.rs",
+        "crates/munio-store-local/src/floor_store/pending.rs",
+        "crates/munio-store-local/src/floor_store/repair.rs",
+        "crates/munio-store-local/src/floor_store/wal.rs",
+        "crates/munio-store-local/src/receipt_journal/mod.rs",
+        "crates/munio-store-local/src/receipt_journal/repair.rs",
+        "crates/munio-store-local/src/receipt_journal/state.rs",
+        "crates/munio-store-local/src/receipt_journal/wal.rs",
+        "crates/munio-store-local/src/receipt_journal/witness.rs",
         "crates/munio-store-local/src/staging.rs",
         "crates/munio-support-profiles/src/register.rs",
         "crates/munio-support-profiles/src/resolver.rs",
@@ -1162,6 +1170,72 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     }
 }
 
+fn collect_kani_harnesses_under(
+    dir: &Path,
+    module_prefix: &str,
+    is_crate_root: bool,
+    discovered: &mut std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    for entry_res in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let entry = entry_res.map_err(|e| format!("src entry: {e}"))?;
+        let entry_path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("file_type {}: {e}", entry_path.display()))?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "symlink-in-kani-harness-scan: {}",
+                entry_path.display()
+            ));
+        }
+        if file_type.is_dir() {
+            let Some(sub_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let next_prefix = format!("{module_prefix}::{sub_name}");
+            collect_kani_harnesses_under(&entry_path, &next_prefix, false, discovered)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        if entry_path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let Some(stem) = entry_path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let mod_path = if stem == "mod" || (is_crate_root && matches!(stem, "lib" | "main")) {
+            module_prefix.to_owned()
+        } else {
+            format!("{module_prefix}::{stem}")
+        };
+        let content =
+            fs::read_to_string(&entry_path).map_err(|e| format!("read {entry_path:?}: {e}"))?;
+        let lines: Vec<&str> = content.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if line.trim() == "#[kani::proof]" {
+                // Find the next `fn <name>(` line (skipping additional #[kani::...] attributes).
+                let fn_name = lines[idx + 1..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| l.starts_with("fn "))
+                    .and_then(|l| l.strip_prefix("fn "))
+                    .and_then(|l| l.split('(').next())
+                    .map(str::trim)
+                    .ok_or_else(|| {
+                        format!(
+                            "could not locate fn after #[kani::proof] in {}",
+                            entry_path.display()
+                        )
+                    })?;
+                discovered.insert(format!("{mod_path}::kani_proofs::{fn_name}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
     use std::collections::BTreeSet;
@@ -1203,12 +1277,23 @@ fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
         }
     }
 
-    // Discover every #[kani::proof] function under crates/*/src/*.rs.
+    // Discover every #[kani::proof] function recursively under crates/*/src/**/*.rs without
+    // following symlinks.
     let mut discovered = BTreeSet::new();
     let crates_dir = root.join("crates");
-    for entry in fs::read_dir(&crates_dir).map_err(|e| format!("read crates/: {e}"))? {
-        let crate_dir = entry.map_err(|e| format!("crates entry: {e}"))?.path();
-        if !crate_dir.is_dir() {
+    for entry_res in fs::read_dir(&crates_dir).map_err(|e| format!("read crates/: {e}"))? {
+        let entry = entry_res.map_err(|e| format!("crates entry: {e}"))?;
+        let crate_dir = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("file_type {}: {e}", crate_dir.display()))?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "symlink-in-kani-harness-scan: {}",
+                crate_dir.display()
+            ));
+        }
+        if !file_type.is_dir() {
             continue;
         }
         let Some(crate_dir_name) = crate_dir.file_name().and_then(|s| s.to_str()) else {
@@ -1216,40 +1301,19 @@ fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
         };
         let crate_ident = crate_dir_name.replace('-', "_");
         let src_dir = crate_dir.join("src");
-        if !src_dir.is_dir() {
+        let Ok(src_meta) = fs::symlink_metadata(&src_dir) else {
+            continue;
+        };
+        if src_meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink-in-kani-harness-scan: {}",
+                src_dir.display()
+            ));
+        }
+        if !src_meta.is_dir() {
             continue;
         }
-        for src_entry in fs::read_dir(&src_dir).map_err(|e| format!("read src/: {e}"))? {
-            let file_path = src_entry.map_err(|e| format!("src entry: {e}"))?.path();
-            if file_path.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
-            }
-            let Some(mod_name) = file_path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let content =
-                fs::read_to_string(&file_path).map_err(|e| format!("read {file_path:?}: {e}"))?;
-            let lines: Vec<&str> = content.lines().collect();
-            for (idx, line) in lines.iter().enumerate() {
-                if line.trim() == "#[kani::proof]" {
-                    // Find the next `fn <name>(` line (skipping additional #[kani::...] attributes).
-                    let fn_name = lines[idx + 1..]
-                        .iter()
-                        .map(|l| l.trim())
-                        .find(|l| l.starts_with("fn "))
-                        .and_then(|l| l.strip_prefix("fn "))
-                        .and_then(|l| l.split('(').next())
-                        .map(str::trim)
-                        .ok_or_else(|| {
-                            format!(
-                                "could not locate fn after #[kani::proof] in {}",
-                                file_path.display()
-                            )
-                        })?;
-                    discovered.insert(format!("{crate_ident}::{mod_name}::kani_proofs::{fn_name}"));
-                }
-            }
-        }
+        collect_kani_harnesses_under(&src_dir, &crate_ident, true, &mut discovered)?;
     }
 
     if declared != discovered {
@@ -1257,6 +1321,75 @@ fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
             "ci/gates.toml [gates.kani_proofs].harnesses mismatch:\n  declared:   {declared:?}\n  discovered: {discovered:?}"
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn kani_harness_discovery_preserves_nested_stems_and_rejects_symlinks() -> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    let tmp = create_private_temp_dir("munio-kani-discovery-test")?;
+    let _guard = TempDirGuard(tmp.clone());
+    let src_dir = tmp.join("src");
+    let nested_dir = src_dir.join("sub");
+    fs::create_dir_all(&nested_dir).map_err(|e| e.to_string())?;
+
+    fs::write(
+        src_dir.join("lib.rs"),
+        "#[kani::proof]\nfn root_lib_proof() {}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        src_dir.join("main.rs"),
+        "#[kani::proof]\nfn root_main_proof() {}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        nested_dir.join("mod.rs"),
+        "#[kani::proof]\nfn nested_mod_proof() {}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        nested_dir.join("main.rs"),
+        "#[kani::proof]\nfn nested_main_proof() {}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        nested_dir.join("lib.rs"),
+        "#[kani::proof]\nfn nested_lib_proof() {}\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut discovered = BTreeSet::new();
+    collect_kani_harnesses_under(&src_dir, "demo_crate", true, &mut discovered)?;
+    let expected: BTreeSet<String> = [
+        "demo_crate::kani_proofs::root_lib_proof",
+        "demo_crate::kani_proofs::root_main_proof",
+        "demo_crate::sub::kani_proofs::nested_mod_proof",
+        "demo_crate::sub::main::kani_proofs::nested_main_proof",
+        "demo_crate::sub::lib::kani_proofs::nested_lib_proof",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(discovered, expected);
+
+    #[cfg(unix)]
+    {
+        let link_path = nested_dir.join("loop_link");
+        std::os::unix::fs::symlink(&src_dir, &link_path).map_err(|e| e.to_string())?;
+        let mut symlink_discovered = BTreeSet::new();
+        let Err(err) =
+            collect_kani_harnesses_under(&src_dir, "demo_crate", true, &mut symlink_discovered)
+        else {
+            return Err("expected symlink inside src/ to fail closed".to_owned());
+        };
+        assert!(
+            err.contains("symlink-in-kani-harness-scan"),
+            "unexpected symlink error: {err}"
+        );
+    }
+
     Ok(())
 }
 
