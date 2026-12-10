@@ -1063,34 +1063,53 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
     })
 }
 
-fn is_kani_cover_property_id(property: &str) -> bool {
-    property
-        .rsplit_once(".cover.")
-        .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn is_harness_assertion_property_id(harness: &str, property: &str) -> bool {
-    let Some((owner, suffix)) = property.rsplit_once(".assertion.") else {
-        return false;
-    };
-    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+fn parse_kani_property_id(property: &str) -> Option<(&str, &str)> {
+    let (owner_and_class, index) = property.rsplit_once('.')?;
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    owner == harness
-        || owner
-            .strip_suffix(harness)
-            .is_some_and(|prefix| prefix.ends_with("::"))
+    let (owner, class) = owner_and_class.rsplit_once('.')?;
+    if owner.is_empty() || class.is_empty() {
+        return None;
+    }
+    Some((owner, class))
 }
 
-fn is_known_compiler_check_description(desc: &str) -> bool {
-    desc.starts_with("index out of bounds:")
-        || desc.starts_with("attempt to ")
-        || desc.starts_with("range start index ")
-        || desc.starts_with("range end index ")
-        || desc.starts_with("slice index ")
-        || desc == "internal error: entered unreachable code"
-        || desc.starts_with("misaligned pointer dereference")
-        || desc.starts_with("unsafe precondition(s) violated")
+fn is_harness_property_owner(harness: &str, owner: &str) -> bool {
+    fn matches_harness_root(harness: &str, candidate: &str) -> bool {
+        candidate == harness
+            || candidate
+                .strip_suffix(harness)
+                .is_some_and(|prefix| prefix.ends_with("::"))
+    }
+
+    matches_harness_root(harness, owner)
+        || owner
+            .split_once("::{closure#")
+            .is_some_and(|(before, _)| matches_harness_root(harness, before))
+}
+
+/// Return `true` only for structured CBMC/Kani compiler-instrumentation property classes that
+/// cannot be produced by user assertions or user-callable Kani check APIs (`assert!`,
+/// `assert_eq!`, `kani::assert`, `kani::safety_check`, `panic!`, or `unreachable!`).
+fn is_structured_compiler_property_class(class: &str) -> bool {
+    matches!(
+        class,
+        "arithmetic_overflow"
+            | "array_bounds"
+            | "bit_count"
+            | "bounds_check"
+            | "division-by-zero"
+            | "exact_div"
+            | "finite_check"
+            | "overflow"
+            | "pointer"
+            | "pointer_arithmetic"
+            | "pointer_dereference"
+            | "pointer_primitives"
+            | "undefined_shift"
+            | "unwind"
+    )
 }
 
 fn parse_kani_cover_summary_line(trimmed: &str) -> Option<Result<(usize, usize), String>> {
@@ -1112,7 +1131,9 @@ fn parse_kani_cover_summary_line(trimmed: &str) -> Option<Result<(usize, usize),
 
 enum PendingKaniCheck {
     Cover { id: String },
-    HarnessAssertion { id: String, unreachable: bool },
+    HarnessAssertion { id: String },
+    HarnessStructuredCompilerCheck { id: String },
+    HarnessOtherCheck { id: String },
 }
 
 fn flush_pending_kani_check(
@@ -1124,22 +1145,23 @@ fn flush_pending_kani_check(
         Some(PendingKaniCheck::Cover { id }) => Err(format!(
             "kani harness `{harness}` cover check `{id}` missing status before {context}"
         )),
-        Some(PendingKaniCheck::HarnessAssertion {
-            id,
-            unreachable: true,
-        }) => Err(format!(
-            "kani harness `{harness}` assertion `{id}` reported UNREACHABLE without description before {context}"
+        Some(PendingKaniCheck::HarnessAssertion { id }) => Err(format!(
+            "kani harness `{harness}` assertion `{id}` missing status before {context}"
         )),
-        Some(PendingKaniCheck::HarnessAssertion {
-            unreachable: false, ..
-        })
-        | None => Ok(()),
+        Some(PendingKaniCheck::HarnessStructuredCompilerCheck { id }) => Err(format!(
+            "kani harness `{harness}` compiler check `{id}` missing status before {context}"
+        )),
+        Some(PendingKaniCheck::HarnessOtherCheck { id }) => Err(format!(
+            "kani harness `{harness}` check `{id}` missing status before {context}"
+        )),
+        None => Ok(()),
     }
 }
 
 /// Verify Kani `--output-format regular --log-file` output for a single harness, rejecting
 /// missing verification success, unsatisfied/unreachable/mismatched `kani::cover!` properties,
-/// missing `kani::cover!` properties, and unreachable harness user assertions.
+/// missing `kani::cover!` properties, unreachable harness assertions (regardless of description
+/// text), and unreachable harness checks without a recognized structured compiler property class.
 pub(crate) fn verify_kani_log_output(harness: &str, log_text: &str) -> Result<(), String> {
     let mut in_summary = false;
     let mut pending_check: Option<PendingKaniCheck> = None;
@@ -1164,15 +1186,26 @@ pub(crate) fn verify_kani_log_output(harness: &str, log_text: &str) -> Result<()
                 && let Some((_, prop)) = rest.split_once(": ")
             {
                 flush_pending_kani_check(harness, pending_check.take(), "next check")?;
-                if is_kani_cover_property_id(prop) {
-                    pending_check = Some(PendingKaniCheck::Cover {
-                        id: prop.to_owned(),
-                    });
-                } else if is_harness_assertion_property_id(harness, prop) {
-                    pending_check = Some(PendingKaniCheck::HarnessAssertion {
-                        id: prop.to_owned(),
-                        unreachable: false,
-                    });
+                if let Some((owner, class)) = parse_kani_property_id(prop) {
+                    if class == "cover" {
+                        pending_check = Some(PendingKaniCheck::Cover {
+                            id: prop.to_owned(),
+                        });
+                    } else if is_harness_property_owner(harness, owner) {
+                        pending_check = Some(if is_structured_compiler_property_class(class) {
+                            PendingKaniCheck::HarnessStructuredCompilerCheck {
+                                id: prop.to_owned(),
+                            }
+                        } else if class == "assertion" {
+                            PendingKaniCheck::HarnessAssertion {
+                                id: prop.to_owned(),
+                            }
+                        } else {
+                            PendingKaniCheck::HarnessOtherCheck {
+                                id: prop.to_owned(),
+                            }
+                        });
+                    }
                 }
                 continue;
             }
@@ -1187,42 +1220,40 @@ pub(crate) fn verify_kani_log_output(harness: &str, log_text: &str) -> Result<()
                         }
                         satisfied_covers += 1;
                     }
-                    Some(PendingKaniCheck::HarnessAssertion { id, .. }) => {
+                    Some(PendingKaniCheck::HarnessAssertion { id }) => {
                         if status == "UNREACHABLE" {
-                            pending_check = Some(PendingKaniCheck::HarnessAssertion {
-                                id,
-                                unreachable: true,
-                            });
-                        } else if status != "SUCCESS" {
+                            return Err(format!(
+                                "kani harness `{harness}` assertion `{id}` is UNREACHABLE (assertion checks lack structured compiler provenance; description text cannot exempt unreachable assertions)"
+                            ));
+                        }
+                        if status != "SUCCESS" {
                             return Err(format!(
                                 "kani harness `{harness}` assertion `{id}` reported `{status}` (expected `SUCCESS`)"
+                            ));
+                        }
+                    }
+                    Some(PendingKaniCheck::HarnessStructuredCompilerCheck { id }) => {
+                        if status != "SUCCESS" && status != "UNREACHABLE" {
+                            return Err(format!(
+                                "kani harness `{harness}` compiler check `{id}` reported `{status}` (expected `SUCCESS` or `UNREACHABLE`)"
+                            ));
+                        }
+                    }
+                    Some(PendingKaniCheck::HarnessOtherCheck { id }) => {
+                        if status == "UNREACHABLE" {
+                            return Err(format!(
+                                "kani harness `{harness}` unclassified check `{id}` is UNREACHABLE (origin is ambiguous without a recognized compiler property class)"
+                            ));
+                        }
+                        if status != "SUCCESS" {
+                            return Err(format!(
+                                "kani harness `{harness}` unclassified check `{id}` reported `{status}` (expected `SUCCESS`)"
                             ));
                         }
                     }
                     None => {}
                 }
                 continue;
-            }
-            if let Some(desc_raw) = trimmed.strip_prefix("- Description:")
-                && let Some(PendingKaniCheck::HarnessAssertion {
-                    id,
-                    unreachable: true,
-                }) = pending_check.take()
-            {
-                let quoted = desc_raw.trim();
-                let desc = quoted
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .ok_or_else(|| {
-                        format!(
-                            "kani harness `{harness}` unreachable assertion `{id}` had unquoted description `{quoted}`"
-                        )
-                    })?;
-                if !is_known_compiler_check_description(desc) {
-                    return Err(format!(
-                        "kani harness `{harness}` user assertion `{id}` is UNREACHABLE (`{desc}`)"
-                    ));
-                }
             }
             continue;
         }
@@ -7929,8 +7960,8 @@ name = \"third\"
     #[test]
     fn verify_kani_log_output_enforces_success_and_cover_satisfiability() {
         // Every harness unconditionally requires at least one satisfied `kani::cover!` witness;
-        // compiler-generated unreachable checks and non-harness checks are allowed only when a
-        // satisfied cover witness is also present.
+        // unreachable harness checks are allowed only when their structured property class
+        // proves compiler/CBMC instrumentation origin (never for `.assertion.` checks).
         let compiler_checks_prefix = "\
 SAT checker: instance is UNSATISFIABLE
 Check 1: foo::bar.assertion.1
@@ -7951,42 +7982,63 @@ Check 6: other::helper.assertion.1
 Check 7: notfoo::bar.assertion.1
 \t - Status: UNREACHABLE
 \t - Description: \"assertion failed: mismatched prefix\"
-Check 8: crate_name::foo::bar.assertion.2
+Check 8: pointer_dereference.1
 \t - Status: UNREACHABLE
-\t - Description: \"index out of bounds: the length is 4 but the index is 4\"
-Check 9: foo::bar.assertion.3
+\t - Description: \"dereference failure: pointer NULL\"
+Check 9: .cover.1
+\t - Status: SATISFIED
+Check 10: foo::bar..1
 \t - Status: UNREACHABLE
-\t - Description: \"attempt to add with overflow\"
-Check 10: foo::bar.assertion.4
+Check 11: foo::bar.unsupported_construct.1
+\t - Status: SUCCESS
+Check 12: crate_name::foo::bar.array_bounds.1
+\t - Status: SUCCESS
+Check 13: foo::bar.unreachable.1
+\t - Status: SUCCESS
+Check 14: other::helper::{closure#0}.assertion.1
 \t - Status: UNREACHABLE
-\t - Description: \"range start index 5 out of range for slice of length 4\"
-Check 11: foo::bar.assertion.5
+Check 15: foo::bar_other::{closure#0}.assertion.1
 \t - Status: UNREACHABLE
-\t - Description: \"range end index 5 out of range for slice of length 4\"
-Check 12: foo::bar.assertion.6
-\t - Status: UNREACHABLE
-\t - Description: \"slice index starts at 4 but ends at 2\"
-Check 13: foo::bar.assertion.7
-\t - Status: UNREACHABLE
-\t - Description: \"internal error: entered unreachable code\"
-Check 14: foo::bar.assertion.8
-\t - Status: UNREACHABLE
-\t - Description: \"misaligned pointer dereference: address must be a multiple of 8\"
-Check 15: foo::bar.assertion.9
-\t - Status: UNREACHABLE
-\t - Description: \"unsafe precondition(s) violated: ptr::read requires alignment\"
 ";
         let no_cover = format!(
-            "{compiler_checks_prefix}SUMMARY:\n ** 0 of 15 failed (12 unreachable)\n\nVERIFICATION:- SUCCESSFUL\n"
+            "{compiler_checks_prefix}SUMMARY:\n ** 0 of 15 failed (8 unreachable)\n\nVERIFICATION:- SUCCESSFUL\n"
         );
         let no_cover_err = verify_kani_log_output("foo::bar", &no_cover);
         assert!(
             matches!(no_cover_err, Err(ref err) if err.contains("requires at least one satisfied `kani::cover!`")),
-            "expected unconditional no-cover rejection, got {no_cover_err:?}"
+            "expected unconditional no-cover rejection (malformed `.cover.1` must not count), got {no_cover_err:?}"
         );
 
+        let mut structured_compiler_block = String::from(compiler_checks_prefix);
+        let structured_classes = [
+            "arithmetic_overflow",
+            "array_bounds",
+            "bit_count",
+            "bounds_check",
+            "division-by-zero",
+            "exact_div",
+            "finite_check",
+            "overflow",
+            "pointer",
+            "pointer_arithmetic",
+            "pointer_dereference",
+            "pointer_primitives",
+            "undefined_shift",
+            "unwind",
+        ];
+        for (idx, class) in structured_classes.iter().enumerate() {
+            let check_num = 16 + idx;
+            let owner = match idx % 3 {
+                0 => "crate_name::foo::bar",
+                1 => "foo::bar",
+                _ => "crate_name::foo::bar::{closure#0}",
+            };
+            structured_compiler_block.push_str(&format!(
+                "Check {check_num}: {owner}.{class}.1\n\t - Status: UNREACHABLE\n\t - Description: \"compiler check ({class})\"\n"
+            ));
+        }
         let compiler_checks_with_cover = format!(
-            "{compiler_checks_prefix}Check 16: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 0 of 15 failed (12 unreachable)\n ** 1 of 1 cover property satisfied\n\nVERIFICATION:- SUCCESSFUL\n"
+            "{structured_compiler_block}Check 99: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 0 of 29 failed (22 unreachable)\n ** 1 of 1 cover property satisfied\n\nVERIFICATION:- SUCCESSFUL\n"
         );
         assert_eq!(
             verify_kani_log_output("foo::bar", &compiler_checks_with_cover),
@@ -8037,11 +8089,35 @@ VERIFICATION:- SUCCESSFUL
             ),
             (
                 "Check 1: foo::bar.cover.1\nCheck 2: foo::bar.assertion.1\n\t - Status: SUCCESS\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-                "missing status before next check",
+                "cover check `foo::bar.cover.1` missing status before next check",
             ),
             (
                 "Check 1: foo::bar.cover.1\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-                "missing status before SUMMARY",
+                "cover check `foo::bar.cover.1` missing status before SUMMARY",
+            ),
+            (
+                "Check 1: foo::bar.assertion.1\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "assertion `foo::bar.assertion.1` missing status before next check",
+            ),
+            (
+                "Check 1: foo::bar.assertion.1\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+                "assertion `foo::bar.assertion.1` missing status before SUMMARY",
+            ),
+            (
+                "Check 1: foo::bar.array_bounds.1\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "compiler check `foo::bar.array_bounds.1` missing status before next check",
+            ),
+            (
+                "Check 1: foo::bar.array_bounds.1\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+                "compiler check `foo::bar.array_bounds.1` missing status before SUMMARY",
+            ),
+            (
+                "Check 1: foo::bar.unsupported_construct.1\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "check `foo::bar.unsupported_construct.1` missing status before next check",
+            ),
+            (
+                "Check 1: foo::bar.unsupported_construct.1\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
+                "check `foo::bar.unsupported_construct.1` missing status before SUMMARY",
             ),
             (
                 "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
@@ -8069,27 +8145,57 @@ VERIFICATION:- SUCCESSFUL
             ),
             (
                 "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"assertion failed: parsed.is_ok()\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
-                "user assertion `foo::bar.assertion.1` is UNREACHABLE",
+                "assertion `foo::bar.assertion.1` is UNREACHABLE",
             ),
             (
                 "Check 1: my_crate::foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"assertion `left == right` failed\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
-                "user assertion `my_crate::foo::bar.assertion.1` is UNREACHABLE",
+                "assertion `my_crate::foo::bar.assertion.1` is UNREACHABLE",
+            ),
+            // User assertion spoofing a compiler prefix must fail closed.
+            (
+                "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"attempt to spoof compiler check\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "lack structured compiler provenance",
+            ),
+            // Exact compiler description text on an `.assertion.` check is insufficient without structured provenance.
+            (
+                "Check 1: crate_name::foo::bar.assertion.2\n\t - Status: UNREACHABLE\n\t - Description: \"attempt to add with overflow\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "lack structured compiler provenance",
             ),
             (
-                "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
-                "without description before next check",
-            ),
-            (
-                "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-                "without description before SUMMARY",
-            ),
-            (
-                "Check 1: foo::bar.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: attempt to add with overflow\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-                "unquoted description",
+                "Check 1: foo::bar.assertion.3\n\t - Status: UNREACHABLE\n\t - Description: \"index out of bounds: the length is 4 but the index is 4\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "lack structured compiler provenance",
             ),
             (
                 "Check 1: foo::bar.assertion.1\n\t - Status: FAILURE\nSUMMARY:\nVERIFICATION:- SUCCESSFUL\n",
-                "reported `FAILURE`",
+                "assertion `foo::bar.assertion.1` reported `FAILURE`",
+            ),
+            (
+                "Check 1: foo::bar.array_bounds.1\n\t - Status: FAILURE\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "compiler check `foo::bar.array_bounds.1` reported `FAILURE`",
+            ),
+            (
+                "Check 1: foo::bar.unsupported_construct.1\n\t - Status: UNREACHABLE\n\t - Description: \"attempt to add with overflow\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "unclassified check `foo::bar.unsupported_construct.1` is UNREACHABLE",
+            ),
+            (
+                "Check 1: foo::bar.safety_check.1\n\t - Status: UNREACHABLE\n\t - Description: \"user-callable safety check\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "unclassified check `foo::bar.safety_check.1` is UNREACHABLE",
+            ),
+            (
+                "Check 1: foo::bar.unreachable.1\n\t - Status: UNREACHABLE\n\t - Description: \"internal error: entered unreachable code\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "unclassified check `foo::bar.unreachable.1` is UNREACHABLE",
+            ),
+            (
+                "Check 1: foo::bar::{closure#0}.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"attempt to add with overflow\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "assertion `foo::bar::{closure#0}.assertion.1` is UNREACHABLE",
+            ),
+            (
+                "Check 1: crate_name::foo::bar::{closure#0}.assertion.1\n\t - Status: UNREACHABLE\n\t - Description: \"assertion failed\"\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "assertion `crate_name::foo::bar::{closure#0}.assertion.1` is UNREACHABLE",
+            ),
+            (
+                "Check 1: foo::bar.unsupported_construct.1\n\t - Status: FAILURE\nCheck 2: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 cover property satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                "unclassified check `foo::bar.unsupported_construct.1` reported `FAILURE`",
             ),
             (
                 "Check 1: foo::bar.cover.1\n\t - Status: SATISFIED\nSUMMARY:\n ** 1 of 1 failed\n ** 1 of 1 cover property satisfied\nVERIFICATION:- FAILED\n",

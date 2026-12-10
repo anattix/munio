@@ -112,6 +112,19 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   mutants still fail closed, and raised the `mutation-shards` job `timeout-minutes` in
   `.github/workflows/ci.yml` from `35` to `60`. No mutation targets, digest checks, or zero-missed
   / zero-timeout gates are relaxed.
+- **2026-12-10 (Structured Kani Unreachable-Check Classification):** Replaced description-prefix
+  exemptions in `xtask/src/evidence.rs` (`verify_kani_log_output`) with structured CBMC/Kani
+  property-class classification (`<owner>.<class>.<index>`). Harness-owned assertions
+  (`<harness>.assertion.<N>`, including harness closures `<harness>::{closure#...}`) fail closed
+  whenever reported `UNREACHABLE` regardless of description text, because Kani `--output-format
+  regular` and `--export-json` assign identical property class and description text to user
+  assertions and compiler MIR assertions. Only structured CBMC/Kani compiler-instrumentation
+  property classes (`arithmetic_overflow`, `array_bounds`, `bit_count`, `bounds_check`,
+  `division-by-zero`, `exact_div`, `finite_check`, `overflow`, `pointer`, `pointer_arithmetic`,
+  `pointer_dereference`, `pointer_primitives`, `undefined_shift`, `unwind`) and non-harness callee
+  checks are admitted when `UNREACHABLE` alongside satisfied `kani::cover!` properties;
+  user-callable `safety_check` and all unclassified harness check classes fail closed on
+  `UNREACHABLE`.
 
 ## Alternatives Considered
 
