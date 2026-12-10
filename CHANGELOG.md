@@ -258,6 +258,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   pair (differing in their final character) and a symbolic 64-byte anchor `Sha512Digest` (with the
   candidate either equal or flipping the LSB at one symbolic byte index `< 64`), with accepted and
   rejected `kani::cover!` witnesses.
+- Scaled mutation-testing execution headroom without relaxing zero-missed or zero-timeout
+  enforcement: raised default round-robin shard counts in `xtask/src/cli.rs` (`4 -> 8` scoped PR,
+  `12 -> 24` full workspace), increased `cargo mutants --timeout` from `60` to `120` seconds
+  (`DEFAULT_MUTANTS_TIMEOUT_SECONDS` in `xtask/src/mutants.rs`), and raised the `mutation-shards`
+  CI job ceiling from `35` to `60` minutes in `.github/workflows/ci.yml` (`ADR-0006`).
 
 ### Removed
 - Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper

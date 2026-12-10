@@ -103,6 +103,14 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   conditionally applying `cfg`/`cfg_attr`/`test`, unsupported labeled targets or block-expression
   continuations, unclosed generic angle brackets, nesting depth overflow, dangling attributes,
   unterminated items/literals/comments, and unbalanced delimiters — fail closed.
+- **2026-12-10 (Mutation Shard and Timeout Scaling):** Raised default round-robin mutation shard
+  counts in `xtask/src/cli.rs` from `4` to `8` for scoped pull-request plans and from `12` to `24`
+  for full-workspace plans, increased the `cargo mutants --timeout` ceiling in
+  `xtask/src/mutants.rs` (`DEFAULT_MUTANTS_TIMEOUT_SECONDS`) from `60` to `120` seconds so the
+  unmutated workspace baseline has reliable headroom on standard 4-vCPU runners while infinite-loop
+  mutants still fail closed, and raised the `mutation-shards` job `timeout-minutes` in
+  `.github/workflows/ci.yml` from `35` to `60`. No mutation targets, digest checks, or zero-missed
+  / zero-timeout gates are relaxed.
 
 ## Alternatives Considered
 

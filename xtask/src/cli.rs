@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 
 /// Default round-robin shard count for diff-scoped pull request mutation runs.
-pub(crate) const DEFAULT_PR_MUTANT_SHARDS: u32 = 4;
+pub(crate) const DEFAULT_PR_MUTANT_SHARDS: u32 = 8;
 /// Default round-robin shard count for full-workspace mutation runs.
-pub(crate) const DEFAULT_FULL_MUTANT_SHARDS: u32 = 12;
+pub(crate) const DEFAULT_FULL_MUTANT_SHARDS: u32 = 24;
 /// Upper bound on round-robin mutation shards accepted by `xtask verify-mutants`.
 pub(crate) const MAX_MUTANT_SHARDS: u32 = 64;
 
@@ -780,6 +780,8 @@ mod tests {
             );
         }
 
+        assert_eq!(DEFAULT_PR_MUTANT_SHARDS, 8);
+        assert_eq!(DEFAULT_FULL_MUTANT_SHARDS, 24);
         assert_eq!(
             parse_verify_mutants_args(&[], def),
             Ok(VerifyMutantsArgs {
@@ -789,8 +791,8 @@ mod tests {
                 plan: false,
                 plan_file: None,
                 expected_plan_digest: None,
-                pr_shards: DEFAULT_PR_MUTANT_SHARDS,
-                full_shards: DEFAULT_FULL_MUTANT_SHARDS,
+                pr_shards: 8,
+                full_shards: 24,
             })
         );
         assert_eq!(
