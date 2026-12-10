@@ -6503,3 +6503,79 @@ fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), Str
     run_policy_check_clean_env(seed_str)?;
     Ok(())
 }
+
+/// Verifies exact pinned entries in `ci/hygiene-rules.toml` and CLI `--rules-file` policy-loading
+/// enforcement (narrowing accepted, widening rejected). Does not claim matcher consumption, which
+/// is deferred to a separate change.
+#[test]
+fn pinned_hygiene_rules_technical_compound_exemptions_match_exact_set() -> Result<(), String> {
+    let root = repo_root()?;
+    let rules_raw = fs::read_to_string(root.join("ci/hygiene-rules.toml"))
+        .map_err(|e| format!("read ci/hygiene-rules.toml: {e}"))?;
+    let mut configured: Vec<String> = rules_raw
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            let (key, val) = line.split_once('=')?;
+            (key.trim() == "technical_compound_exemption").then(|| val.trim().to_owned())
+        })
+        .collect();
+    configured.sort();
+    assert_eq!(
+        configured,
+        vec![
+            "b+tree+map".to_owned(),
+            "b+tree+set".to_owned(),
+            "c+str".to_owned(),
+            "c+string".to_owned(),
+            "v+table".to_owned(),
+        ],
+        "ci/hygiene-rules.toml technical_compound_exemption set must stay explicitly pinned"
+    );
+
+    // Narrowing exemptions via `--rules-file` succeeds; widening fails closed with
+    // `hygiene-rules-weakened`. Using `--check-text` avoids any child stdin-pipe race when
+    // baseline enforcement exits before reading text input.
+    let tmp = create_private_temp_dir("munio-hygiene-exemption-baseline")?;
+    let _guard = TempDirGuard(tmp.clone());
+
+    let narrowed_path = tmp.join("narrowed.toml");
+    let narrowed_rules = rules_raw.replace("technical_compound_exemption = v+table\n", "");
+    assert_ne!(narrowed_rules, rules_raw);
+    fs::write(&narrowed_path, &narrowed_rules).map_err(|e| format!("write narrowed rules: {e}"))?;
+
+    let widened_path = tmp.join("widened.toml");
+    let widened_rules = format!("{rules_raw}\ntechnical_compound_exemption = x+custom\n");
+    fs::write(&widened_path, &widened_rules).map_err(|e| format!("write widened rules: {e}"))?;
+
+    let run_check_text = |rules_file: &Path| -> Result<std::process::Output, String> {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args([
+                "hygiene",
+                "--check-text",
+                "clean public documentation",
+                "--rules-file",
+            ])
+            .arg(rules_file)
+            .output()
+            .map_err(|e| format!("run xtask hygiene: {e}"))
+    };
+
+    let narrowed_out = run_check_text(&narrowed_path)?;
+    assert!(
+        narrowed_out.status.success(),
+        "narrowed technical_compound_exemption set must pass baseline check: {}",
+        String::from_utf8_lossy(&narrowed_out.stderr)
+    );
+    let widened_out = run_check_text(&widened_path)?;
+    assert!(
+        !widened_out.status.success(),
+        "widened technical_compound_exemption set must fail closed"
+    );
+    let widened_stderr = String::from_utf8_lossy(&widened_out.stderr);
+    assert!(
+        widened_stderr.contains("hygiene-rules-weakened"),
+        "expected hygiene-rules-weakened, got: {widened_stderr}"
+    );
+    Ok(())
+}

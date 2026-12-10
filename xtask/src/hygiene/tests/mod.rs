@@ -55,5 +55,6 @@ pub(super) fn synthetic_policy() -> TextHygienePolicy {
         numbered_prefix_sha256: BTreeMap::new(),
         ratio_denominators: BTreeSet::from([50]),
         forbidden_domains: BTreeSet::new(),
+        technical_compound_exemptions: BTreeSet::new(),
     }
 }
