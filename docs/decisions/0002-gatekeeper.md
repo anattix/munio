@@ -60,7 +60,7 @@ attestation timestamp are owned by the external `anattix-munio-gatekeeper` servi
      `persist-credentials: false`, runs base `./.github/actions/verify-cargo-config`, verifies
      `HEAD == PR_BASE_SHA`, builds base `xtask`, and pipes the pull request title and body
      strictly as stdin data.
-   - Coordinated pull request edits to `.github/actions/verify-cargo-config`, `xtask/src/hygiene.rs`,
+   - Coordinated pull request edits to `.github/actions/verify-cargo-config`, `xtask/src/hygiene/`,
      and `ci/hygiene-rules.toml` cannot alter the neutrality evaluation of that same pull request
      when workflow YAML files are unchanged.
 2. **Authoritative Workflow Definition Boundary:** GitHub Actions loads `on: pull_request`

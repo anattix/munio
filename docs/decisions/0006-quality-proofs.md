@@ -10,7 +10,9 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
 
 - **Task Decision Scope (`coverage.xtask_decisions`):** `xtask/src/cli.rs`,
   `xtask/src/policy/` (`mod.rs`, `workflow.rs`, `rust_lexer.rs`, `custody_seal.rs`,
-  `cargo_config.rs`, `unsafe_boundary.rs`), `xtask/src/hygiene.rs`, `xtask/src/evidence.rs`,
+  `cargo_config.rs`, `unsafe_boundary.rs`), `xtask/src/hygiene/` (`mod.rs`, `budget.rs`,
+  `policy.rs`, `markup.rs`, `normalize.rs`, `ratios.rs`, `matching.rs`, `git.rs`),
+  `xtask/src/evidence.rs`,
   `xtask/src/mutants.rs`, and `xtask/src/supervisor.rs` each require `>= 95%` line coverage
   (`cargo-llvm-cov`) and `0` surviving viable non-equivalent mutants (`cargo-mutants`).
 - **Core Decision Scope (`coverage.core_decisions`):** All core domain, cryptographic primitive,

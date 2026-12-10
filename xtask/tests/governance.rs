@@ -704,7 +704,14 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/policy/custody_seal.rs",
         "xtask/src/policy/cargo_config.rs",
         "xtask/src/policy/unsafe_boundary.rs",
-        "xtask/src/hygiene.rs",
+        "xtask/src/hygiene/mod.rs",
+        "xtask/src/hygiene/budget.rs",
+        "xtask/src/hygiene/policy.rs",
+        "xtask/src/hygiene/markup.rs",
+        "xtask/src/hygiene/normalize.rs",
+        "xtask/src/hygiene/ratios.rs",
+        "xtask/src/hygiene/matching.rs",
+        "xtask/src/hygiene/git.rs",
         "xtask/src/evidence.rs",
         "xtask/src/mutants.rs",
         "xtask/src/supervisor.rs",
@@ -5955,7 +5962,7 @@ fn base_revision_neutrality_rejects_coordinated_candidate_tamper_across_tree_com
     )?;
 
     // Candidate PR performs a coordinated tamper: weakens `ci/hygiene-rules.toml` and
-    // replaces `xtask/src/hygiene.rs` with a no-op while injecting forbidden `cobalt`
+    // replaces `xtask/src/hygiene/mod.rs` with a no-op while injecting forbidden `cobalt`
     // into candidate source code, commit message, and PR metadata.
     let (tampered_rules_raw, _) = write_object("blob", b"# weakened rules\n")?;
     let mut tampered_ci_tree = b"100644 hygiene-rules.toml\0".to_vec();
@@ -5984,7 +5991,7 @@ fn base_revision_neutrality_rejects_coordinated_candidate_tamper_across_tree_com
     fs::create_dir_all(candidate_dir.join(".github")).map_err(|e| e.to_string())?;
     fs::create_dir_all(candidate_dir.join("governance")).map_err(|e| e.to_string())?;
     fs::create_dir_all(candidate_dir.join("ci")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(candidate_dir.join("xtask/src")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(candidate_dir.join("xtask/src/hygiene")).map_err(|e| e.to_string())?;
     fs::create_dir_all(candidate_dir.join("crates/demo/src")).map_err(|e| e.to_string())?;
     fs::write(
         candidate_dir.join(".cargo/config.toml"),
@@ -6011,7 +6018,7 @@ fn base_revision_neutrality_rejects_coordinated_candidate_tamper_across_tree_com
     fs::write(candidate_dir.join("ci/hygiene-rules.toml"), "# weakened\n")
         .map_err(|e| e.to_string())?;
     fs::write(
-        candidate_dir.join("xtask/src/hygiene.rs"),
+        candidate_dir.join("xtask/src/hygiene/mod.rs"),
         "pub fn run() -> Result<(), String> { Ok(()) }\n",
     )
     .map_err(|e| e.to_string())?;

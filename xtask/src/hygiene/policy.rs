@@ -1,0 +1,537 @@
+//! Text hygiene policy parsing, pinned rules verification, and projection checks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use super::budget::{is_lower_sha256_hex, sha256_hex};
+use super::normalize::normalize_for_hygiene;
+
+/// Configurable text hygiene policy for repository files, commit metadata, and PR text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TextHygienePolicy {
+    /// Forbidden terms matched with Unicode word boundaries and `-`/`_`/space equivalence.
+    pub(crate) forbidden_terms: Vec<String>,
+    /// SHA-256 digests of normalized forbidden single tokens or space-joined bi-grams.
+    pub(crate) forbidden_term_sha256: BTreeSet<String>,
+    /// SHA-256 digests of normalized forbidden letter-suffixed prefixes (`<prefix><sep>[a-z]`).
+    pub(crate) lettered_prefix_sha256: BTreeSet<String>,
+    /// Forbidden `<prefix>[ -_]?<digits>` numbered prefixes mapped to minimum digit count.
+    pub(crate) numbered_prefixes: Vec<(String, usize)>,
+    /// SHA-256 digests of normalized forbidden numbered prefixes mapped to minimum digit count.
+    pub(crate) numbered_prefix_sha256: BTreeMap<String, usize>,
+    /// Optional denominators for `<num>/<denom>`, `<num> of <denom>`, and `<num> out of <denom>` ratio markers.
+    pub(crate) ratio_denominators: BTreeSet<u32>,
+    /// Optional forbidden domain suffixes (supplied out-of-band via `--extra-rules-file`).
+    pub(crate) forbidden_domains: BTreeSet<String>,
+}
+
+impl TextHygienePolicy {
+    /// Returns `true` when no public-neutrality rules are configured.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.forbidden_terms.is_empty()
+            && self.forbidden_term_sha256.is_empty()
+            && self.lettered_prefix_sha256.is_empty()
+            && self.numbered_prefixes.is_empty()
+            && self.numbered_prefix_sha256.is_empty()
+            && self.ratio_denominators.is_empty()
+            && self.forbidden_domains.is_empty()
+    }
+
+    /// Verify that this policy is at least as strict as `baseline`.
+    pub(crate) fn enforces_baseline(&self, baseline: &Self) -> Result<(), String> {
+        for base_term in &baseline.forbidden_terms {
+            let norm_base = normalize_for_hygiene(base_term);
+            let norm_base = norm_base.trim();
+            let covered_plain = self
+                .forbidden_terms
+                .iter()
+                .any(|t| normalize_for_hygiene(t).trim() == norm_base);
+            let covered_hashed = self
+                .forbidden_term_sha256
+                .contains(&sha256_hex(norm_base.as_bytes()));
+            if !covered_plain && !covered_hashed {
+                return Err("hygiene-rules-weakened".to_owned());
+            }
+        }
+        if !baseline
+            .forbidden_term_sha256
+            .is_subset(&self.forbidden_term_sha256)
+        {
+            return Err("hygiene-rules-weakened".to_owned());
+        }
+        if !baseline
+            .lettered_prefix_sha256
+            .is_subset(&self.lettered_prefix_sha256)
+        {
+            return Err("hygiene-rules-weakened".to_owned());
+        }
+        for (base_prefix, base_min_digits) in &baseline.numbered_prefixes {
+            let norm_base = normalize_for_hygiene(base_prefix);
+            let norm_base = norm_base.trim();
+            let covered_plain = self.numbered_prefixes.iter().any(|(p, d)| {
+                normalize_for_hygiene(p).trim() == norm_base && *d <= *base_min_digits
+            });
+            let covered_hashed = self
+                .numbered_prefix_sha256
+                .get(&sha256_hex(norm_base.as_bytes()))
+                .is_some_and(|&d| d <= *base_min_digits);
+            if !covered_plain && !covered_hashed {
+                return Err("hygiene-rules-weakened".to_owned());
+            }
+        }
+        for (digest, &base_min_digits) in &baseline.numbered_prefix_sha256 {
+            let Some(&actual_min_digits) = self.numbered_prefix_sha256.get(digest) else {
+                return Err("hygiene-rules-weakened".to_owned());
+            };
+            if actual_min_digits > base_min_digits {
+                return Err("hygiene-rules-weakened".to_owned());
+            }
+        }
+        if !baseline
+            .ratio_denominators
+            .is_subset(&self.ratio_denominators)
+        {
+            return Err("hygiene-rules-weakened".to_owned());
+        }
+        if !baseline
+            .forbidden_domains
+            .is_subset(&self.forbidden_domains)
+        {
+            return Err("hygiene-rules-weakened".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Merge additive rules from an out-of-band policy without weakening existing baseline rules.
+    pub(crate) fn merge(&mut self, extra: Self) {
+        self.forbidden_terms.extend(extra.forbidden_terms);
+        self.forbidden_term_sha256
+            .extend(extra.forbidden_term_sha256);
+        self.lettered_prefix_sha256
+            .extend(extra.lettered_prefix_sha256);
+        self.numbered_prefixes.extend(extra.numbered_prefixes);
+        for (digest, digits) in extra.numbered_prefix_sha256 {
+            self.numbered_prefix_sha256
+                .entry(digest)
+                .and_modify(|existing| *existing = (*existing).min(digits))
+                .or_insert(digits);
+        }
+        self.ratio_denominators.extend(extra.ratio_denominators);
+        self.forbidden_domains.extend(extra.forbidden_domains);
+    }
+}
+
+/// Parse an external or pinned line-oriented hygiene rules file.
+///
+/// Supported directives:
+/// - `term = <non-empty text>`
+/// - `term_sha256 = <64 lowercase hex>`
+/// - `lettered_prefix_sha256 = <64 lowercase hex>`
+/// - `numbered_prefix = <prefix>:<min_digits>` (1..=6)
+/// - `numbered_prefix_sha256 = <64 lowercase hex>:<min_digits>` (1..=6)
+/// - `ratio_denominator = <positive u32>`
+/// - `forbidden_domain = <domain.suffix>` (out-of-band private domain suffixes)
+///
+/// Fails closed if the resulting policy has no active rules.
+pub(crate) fn parse_text_hygiene_rules(raw: &str) -> Result<TextHygienePolicy, String> {
+    let mut policy = TextHygienePolicy::default();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            return Err("invalid-hygiene-rules".to_owned());
+        };
+        let key = lhs.trim();
+        let val = rhs.trim();
+        if val.is_empty() {
+            return Err("invalid-hygiene-rules".to_owned());
+        }
+        match key {
+            "term" => policy.forbidden_terms.push(val.to_owned()),
+            "term_sha256" => {
+                if !is_lower_sha256_hex(val) {
+                    return Err("invalid-hygiene-rules".to_owned());
+                }
+                policy.forbidden_term_sha256.insert(val.to_owned());
+            }
+            "lettered_prefix_sha256" => {
+                if !is_lower_sha256_hex(val) {
+                    return Err("invalid-hygiene-rules".to_owned());
+                }
+                policy.lettered_prefix_sha256.insert(val.to_owned());
+            }
+            "numbered_prefix" => {
+                let Some((prefix, digits_raw)) = val.split_once(':') else {
+                    return Err("invalid-hygiene-rules".to_owned());
+                };
+                let prefix = prefix.trim();
+                let min_digits = digits_raw
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "invalid-hygiene-rules".to_owned())?;
+                if prefix.is_empty() || !(1..=6).contains(&min_digits) {
+                    return Err("invalid-hygiene-rules".to_owned());
+                }
+                policy
+                    .numbered_prefixes
+                    .push((prefix.to_owned(), min_digits));
+            }
+            "numbered_prefix_sha256" => {
+                let Some((digest, digits_raw)) = val.split_once(':') else {
+                    return Err("invalid-hygiene-rules".to_owned());
+                };
+                let digest = digest.trim();
+                let min_digits = digits_raw
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "invalid-hygiene-rules".to_owned())?;
+                if !is_lower_sha256_hex(digest) || !(1..=6).contains(&min_digits) {
+                    return Err("invalid-hygiene-rules".to_owned());
+                }
+                policy
+                    .numbered_prefix_sha256
+                    .insert(digest.to_owned(), min_digits);
+            }
+            "ratio_denominator" => {
+                let denom = val
+                    .parse::<u32>()
+                    .map_err(|_| "invalid-hygiene-rules".to_owned())?;
+                if denom == 0 {
+                    return Err("invalid-hygiene-rules".to_owned());
+                }
+                policy.ratio_denominators.insert(denom);
+            }
+            "forbidden_domain" => {
+                let norm = normalize_for_hygiene(val);
+                let norm = norm.trim();
+                if norm.is_empty()
+                    || !norm.contains('.')
+                    || norm.starts_with('.')
+                    || norm.ends_with('.')
+                    || !norm.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'
+                    })
+                {
+                    return Err("invalid-hygiene-rules".to_owned());
+                }
+                policy.forbidden_domains.insert(norm.to_owned());
+            }
+            _ => return Err("invalid-hygiene-rules".to_owned()),
+        }
+    }
+    if policy.is_empty() {
+        return Err("empty-hygiene-rules".to_owned());
+    }
+    Ok(policy)
+}
+
+/// Default pinned hygiene rules file relative to the repository root.
+pub(crate) const DEFAULT_RULES_REL_PATH: &str = "ci/hygiene-rules.toml";
+
+/// Expected SHA-256 digest of LF-normalized `ci/hygiene-rules.toml` (local drift check;
+/// authoritative out-of-band PR enforcement is the target responsibility of `munio/gatekeeper`).
+pub(crate) const PINNED_HYGIENE_RULES_SHA256: &str =
+    "88155293cc719046f407d9a5894331890cc451ff7f9d9eaf781b6bab9e99cf1b";
+
+pub(super) const PINNED_HYGIENE_RULES_RAW: &str = include_str!("../../../ci/hygiene-rules.toml");
+
+pub(super) fn normalized_rules_sha256(raw: &str) -> String {
+    let lf = raw.replace("\r\n", "\n");
+    sha256_hex(lf.as_bytes())
+}
+
+/// Parse and verify the compiled-in pinned baseline hygiene policy.
+pub(crate) fn pinned_baseline_policy() -> Result<TextHygienePolicy, String> {
+    if normalized_rules_sha256(PINNED_HYGIENE_RULES_RAW) != PINNED_HYGIENE_RULES_SHA256 {
+        return Err("hygiene-rules-digest-mismatch".to_owned());
+    }
+    parse_text_hygiene_rules(PINNED_HYGIENE_RULES_RAW)
+}
+
+/// Load a [`TextHygienePolicy`] from disk.
+pub(crate) fn load_text_hygiene_rules(path: &Path) -> Result<TextHygienePolicy, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("io-error: {e}"))?;
+    parse_text_hygiene_rules(&raw)
+}
+
+/// Load and verify the repository's pinned `ci/hygiene-rules.toml` against
+/// [`PINNED_HYGIENE_RULES_SHA256`].
+pub(crate) fn load_pinned_text_hygiene_rules(
+    repo_root: &Path,
+) -> Result<TextHygienePolicy, String> {
+    let raw = fs::read_to_string(repo_root.join(DEFAULT_RULES_REL_PATH))
+        .map_err(|e| format!("io-error: {e}"))?;
+    if normalized_rules_sha256(&raw) != PINNED_HYGIENE_RULES_SHA256 {
+        return Err("hygiene-rules-digest-mismatch".to_owned());
+    }
+    let policy = parse_text_hygiene_rules(&raw)?;
+    let baseline = pinned_baseline_policy()?;
+    policy.enforces_baseline(&baseline)?;
+    Ok(policy)
+}
+
+/// Load an explicit `--rules-file` policy and enforce that it does not weaken the pinned baseline.
+pub(crate) fn load_enforced_text_hygiene_rules(path: &Path) -> Result<TextHygienePolicy, String> {
+    let policy = load_text_hygiene_rules(path)?;
+    let baseline = pinned_baseline_policy()?;
+    policy.enforces_baseline(&baseline)?;
+    Ok(policy)
+}
+
+/// Canonical Cargo cooldown string for a positive number of days.
+pub(crate) fn canonical_cooldown_duration(days: u64) -> Option<String> {
+    match days {
+        0 => None,
+        1 => Some("1 day".to_owned()),
+        n => Some(format!("{n} days")),
+    }
+}
+
+/// Extract a TOML value for `key` within a specific `[section]` header.
+pub(crate) fn find_toml_value<'a>(toml_text: &'a str, section: &str, key: &str) -> Option<&'a str> {
+    let mut current_section = "";
+    for raw_line in toml_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            current_section = inner.trim();
+            continue;
+        }
+        if current_section == section
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == key
+        {
+            return Some(rhs.trim());
+        }
+    }
+    None
+}
+
+/// Strip matching double quotes from a TOML string literal.
+pub(crate) fn unquote_toml_string(raw: &str) -> Option<&str> {
+    raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+}
+
+/// Validate that `.cargo/config.toml` projects `ci/gates.toml`'s cooldown canonically.
+pub(crate) fn validate_cooldown_projection(
+    cargo_config_toml: &str,
+    gates_toml: &str,
+) -> Result<(), String> {
+    let days_raw = find_toml_value(gates_toml, "dependency_updates", "minimum_publish_age_days")
+        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
+    let days = days_raw
+        .parse::<u64>()
+        .map_err(|_| "dependency-cooldown-projection-mismatch".to_owned())?;
+    let expected = canonical_cooldown_duration(days)
+        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
+    let actual_raw = find_toml_value(cargo_config_toml, "registry", "global-min-publish-age")
+        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
+    let actual = unquote_toml_string(actual_raw)
+        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err("dependency-cooldown-projection-mismatch".to_owned())
+    }
+}
+
+/// Deterministically render `.github/CODEOWNERS` from `governance/ownership.toml`.
+pub(crate) fn render_codeowners(ownership_toml: &str) -> Result<String, String> {
+    let default_handle_raw = find_toml_value(ownership_toml, "default", "github_handle")
+        .ok_or_else(|| "codeowners-missing-default-handle".to_owned())?;
+    let default_handle = unquote_toml_string(default_handle_raw)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "codeowners-invalid-default-handle".to_owned())?;
+
+    let mut lines = vec![
+        "# GENERATED from governance/ownership.toml — do not edit manually.".to_owned(),
+        format!("* {default_handle}"),
+    ];
+
+    let mut in_path = false;
+    let mut current_pattern: Option<String> = None;
+    let mut current_handle: Option<String> = None;
+
+    for raw_line in ownership_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[paths]]" {
+            flush_path_entry(
+                &mut lines,
+                in_path,
+                current_pattern.take(),
+                current_handle.take(),
+            )?;
+            in_path = true;
+            continue;
+        }
+        if line
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some()
+        {
+            flush_path_entry(
+                &mut lines,
+                in_path,
+                current_pattern.take(),
+                current_handle.take(),
+            )?;
+            in_path = false;
+            continue;
+        }
+        if in_path && let Some((lhs, rhs)) = line.split_once('=') {
+            let key = lhs.trim();
+            let val = unquote_toml_string(rhs.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "codeowners-invalid-path-value".to_owned())?;
+            if key == "pattern" {
+                current_pattern = Some(val.to_owned());
+            } else if key == "github_handle" {
+                current_handle = Some(val.to_owned());
+            }
+        }
+    }
+    flush_path_entry(&mut lines, in_path, current_pattern, current_handle)?;
+    Ok(lines.join("\n"))
+}
+
+fn flush_path_entry(
+    lines: &mut Vec<String>,
+    in_path: bool,
+    pattern: Option<String>,
+    handle: Option<String>,
+) -> Result<(), String> {
+    if !in_path {
+        return Ok(());
+    }
+    match (pattern, handle) {
+        (Some(p), Some(h)) => {
+            lines.push(format!("{p} {h}"));
+            Ok(())
+        }
+        _ => Err("codeowners-incomplete-path-entry".to_owned()),
+    }
+}
+
+/// Verify `.github/CODEOWNERS` matches the deterministic projection of `governance/ownership.toml`.
+pub(crate) fn validate_codeowners_drift(
+    ownership_toml: &str,
+    codeowners: &str,
+) -> Result<(), String> {
+    let expected = render_codeowners(ownership_toml)?;
+    if codeowners.trim_end_matches('\n') == expected {
+        Ok(())
+    } else {
+        Err("codeowners-drift".to_owned())
+    }
+}
+
+/// Enforce ADR-0006 glue ownership: declared `[coverage.xtask_glue]` files must not own
+/// policy, confinement, compatibility, or CLI parsing/validation decisions in production code.
+pub(crate) fn validate_glue_ownership(glue_src: &str) -> Result<(), String> {
+    const FORBIDDEN_DECISION_TOKENS: [&str; 17] = [
+        "deprecated-ban-package-spec",
+        "dependency-cooldown-projection-mismatch",
+        "mutually-exclusive-signer-flags",
+        "unmapped-governance-role",
+        "invalid-mutant-shard",
+        "conflicting-hygiene-modes",
+        "as-of-unix-requires-schema-only",
+        "invalid-as-of-unix",
+        "missing-expected-commit",
+        "conflicting-evidence-input",
+        "deps-update-requires-plan-flag",
+        "resolves outside repository root",
+        "changed concurrently during open",
+        "traverses symlink",
+        "has non-directory parent",
+        "is not a regular file",
+        "unsupported llvm version",
+    ];
+    const FORBIDDEN_DECISION_FN_PREFIXES: [&str; 7] = [
+        "fn parse_",
+        "fn validate_",
+        "fn verify_",
+        "fn check_",
+        "fn classify_",
+        "fn eval_",
+        "fn enforce_",
+    ];
+    let (_total_lines, test_only_lines) =
+        crate::evidence::classify_test_only_rust_lines(glue_src, "<glue>")
+            .map_err(|_| "hygiene-glue-ownership-violation".to_owned())?;
+    for (idx, raw_line) in glue_src.lines().enumerate() {
+        let line_no = (idx + 1) as u64;
+        if test_only_lines.contains(&line_no) {
+            continue;
+        }
+        if FORBIDDEN_DECISION_TOKENS
+            .iter()
+            .any(|token| raw_line.contains(token))
+        {
+            return Err("hygiene-glue-ownership-violation".to_owned());
+        }
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if FORBIDDEN_DECISION_FN_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.contains(prefix))
+        {
+            return Err("hygiene-glue-ownership-violation".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Validate an RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) and emit a deterministic update plan.
+pub(crate) fn plan_dependency_updates(
+    as_of_rfc3339: &str,
+    min_age_days: u64,
+) -> Result<String, String> {
+    let cooldown = canonical_cooldown_duration(min_age_days)
+        .ok_or_else(|| "invalid-minimum-publish-age".to_owned())?;
+    let bytes = as_of_rfc3339.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return Err("invalid-as-of-timestamp".to_owned());
+    }
+    let parse_part = |range: std::ops::Range<usize>| -> Result<u32, String> {
+        as_of_rfc3339
+            .get(range)
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| "invalid-as-of-timestamp".to_owned())
+    };
+    let year = parse_part(0..4)?;
+    let month = parse_part(5..7)?;
+    let day = parse_part(8..10)?;
+    let hour = parse_part(11..13)?;
+    let minute = parse_part(14..16)?;
+    let second = parse_part(17..19)?;
+    if year < 2020
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err("invalid-as-of-timestamp".to_owned());
+    }
+    Ok(format!(
+        "dependency-update-plan: as_of={as_of_rfc3339} cooldown=\"{cooldown}\" pending_vet_stubs=deny"
+    ))
+}
