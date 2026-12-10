@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -15,11 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{resolve_input_path, validate_mutant_shard};
 use crate::evidence::{
-    ConfinedEntryKind, MAX_COVERAGE_SOURCE_BYTES, mutation_target_paths, parse_coverage_rules,
-    parse_kani_gate_config, validate_bootstrap_tree_digest, validate_confined_open_target,
+    MAX_COVERAGE_SOURCE_BYTES, confined_entry_kind_from_flags, mutation_target_paths,
+    parse_coverage_rules, parse_kani_gate_config, plan_confined_traversal,
+    select_confined_final_inode, validate_bootstrap_tree_digest, validate_confined_open_target,
     validate_confined_opened_file, validate_confined_path_entry, validate_confined_read_bytes,
-    validate_confined_segment_count, validate_coverage_rule_path, validate_supported_llvm_version,
-    verify_kani_log_output, verify_llvm_cov_json,
+    validate_supported_llvm_version, verify_kani_log_output, verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
@@ -541,18 +541,6 @@ fn rustc_bin() -> String {
     std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned())
 }
 
-fn entry_kind_from_file_type(file_type: fs::FileType) -> ConfinedEntryKind {
-    if file_type.is_symlink() {
-        ConfinedEntryKind::Symlink
-    } else if file_type.is_dir() {
-        ConfinedEntryKind::Directory
-    } else if file_type.is_file() {
-        ConfinedEntryKind::RegularFile
-    } else {
-        ConfinedEntryKind::Other
-    }
-}
-
 #[cfg(unix)]
 fn inode_pair(meta: &fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -585,40 +573,35 @@ fn read_confined_coverage_source_with_limit(
     section: &str,
     max_bytes: u64,
 ) -> Result<String, String> {
-    validate_coverage_rule_path(rel_path, section)?;
+    let steps = plan_confined_traversal(rel_path, section)?;
     let canonical_root = fs::canonicalize(repo_root).map_err(|e| {
         format!(
             "failed to canonicalize repository root `{}`: {e}",
             repo_root.display()
         )
     })?;
-    let segments: Vec<_> = Path::new(rel_path)
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(seg) => Some(seg),
-            _ => None,
-        })
-        .collect();
-    validate_confined_segment_count(rel_path, section, segments.len())?;
     let mut cursor = canonical_root.clone();
     let mut expected_inode: Option<(u64, u64)> = None;
-    for (idx, seg) in segments.iter().enumerate() {
-        cursor.push(seg);
+    for step in &steps {
+        cursor.push(&step.segment);
         let meta = fs::symlink_metadata(&cursor).map_err(|_| {
             format!(
                 "blocked: coverage target `{rel_path}` declared in ci/gates.toml does not exist"
             )
         })?;
-        let is_final = idx + 1 == segments.len();
+        let file_type = meta.file_type();
         validate_confined_path_entry(
             rel_path,
             &cursor.display().to_string(),
-            entry_kind_from_file_type(meta.file_type()),
-            is_final,
+            confined_entry_kind_from_flags(
+                file_type.is_symlink(),
+                file_type.is_dir(),
+                file_type.is_file(),
+            ),
+            step.is_final,
         )?;
-        if is_final {
-            expected_inode = inode_pair(&meta);
-        }
+        expected_inode =
+            select_confined_final_inode(expected_inode, step.is_final, inode_pair(&meta));
     }
     let canonical_target = fs::canonicalize(&cursor)
         .map_err(|e| format!("failed to canonicalize coverage target `{rel_path}`: {e}"))?;

@@ -4152,3 +4152,248 @@ fn verify_coverage_real_llvm_blocks_test_only_header_block_inflation() -> Result
 
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_coverage_real_llvm_keeps_macro_input_in_production_and_excludes_outer_cfg_test_macro()
+-> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let sysroot_out = Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|e| format!("invoke rustc --print sysroot: {e}"))?;
+    if !sysroot_out.status.success() {
+        return Err(format!(
+            "rustc --print sysroot failed: {}",
+            String::from_utf8_lossy(&sysroot_out.stderr)
+        ));
+    }
+    let sysroot = String::from_utf8_lossy(&sysroot_out.stdout)
+        .trim()
+        .to_owned();
+
+    let vv_out = Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .map_err(|e| format!("invoke rustc -vV: {e}"))?;
+    if !vv_out.status.success() {
+        return Err(format!(
+            "rustc -vV failed: {}",
+            String::from_utf8_lossy(&vv_out.stderr)
+        ));
+    }
+    let vv_text = String::from_utf8_lossy(&vv_out.stdout);
+    let host_triple = vv_text
+        .lines()
+        .find_map(|line| line.strip_prefix("host:"))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("missing host triple in rustc -vV:\n{vv_text}"))?;
+
+    let llvm_bin_dir = PathBuf::from(&sysroot)
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple)
+        .join("bin");
+    let llvm_profdata = llvm_bin_dir.join("llvm-profdata");
+    let llvm_cov = llvm_bin_dir.join("llvm-cov");
+    if !llvm_profdata.is_file() || !llvm_cov.is_file() {
+        return Err(format!(
+            "llvm-tools binaries missing under {}",
+            llvm_bin_dir.display()
+        ));
+    }
+
+    let seed = make_temp_seed("verify-coverage-real-llvm-macro")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+
+    let demo_dir = seed.join("crates/munio-macro-demo/src");
+    fs::create_dir_all(&demo_dir).map_err(|e| format!("create demo dir: {e}"))?;
+    let demo_src_path = demo_dir.join("lib.rs");
+
+    // `emit_prod!` strips its input `#[cfg(test)]` marker and emits a real production function,
+    // while `#[cfg(test)] emit_test_only! { ... }` is genuinely test-only and never executed.
+    let mut demo_src = String::from(
+        "macro_rules! emit_prod {\n\
+             (#[cfg(test)] $i:item) => { $i };\n\
+         }\n\
+         macro_rules! emit_test_only {\n\
+             ($body:block) => {\n\
+                 #[allow(dead_code)]\n\
+                 pub fn never_called_test_macro() -> u32 $body\n\
+             };\n\
+         }\n\
+         pub fn base_prod(x: u32) -> u32 {\n\
+             x.wrapping_add(1)\n\
+         }\n\
+         emit_prod! {\n\
+             #[cfg(test)]\n\
+             pub fn macro_emitted_prod(x: u32) -> u32 {\n\
+                 let a = x.wrapping_add(1);\n\
+                 let b = a.wrapping_mul(3);\n\
+                 b.wrapping_add(7)\n\
+             }\n\
+         }\n\
+         #[cfg(test)]\n\
+         emit_test_only! {\n\
+             {\n\
+                 let mut acc = 0u32;\n",
+    );
+    for i in 1..=20u32 {
+        demo_src.push_str(&format!("        acc = acc.wrapping_add({i});\n"));
+    }
+    demo_src.push_str(
+        "        acc\n\
+             }\n\
+         }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             use super::*;\n\
+             #[test]\n\
+             fn exercises_macro_paths() {\n\
+                 assert_eq!(base_prod(1), 2);\n\
+                 #[cfg(feature = \"full_prod\")]\n\
+                 assert_eq!(macro_emitted_prod(2), 16);\n\
+             }\n\
+         }\n",
+    );
+    fs::write(&demo_src_path, &demo_src).map_err(|e| format!("write macro demo lib.rs: {e}"))?;
+
+    fs::write(
+        seed.join("ci/gates.toml"),
+        "[coverage.core_decisions]\n\
+         minimum_line_percent_per_file = 95\n\
+         paths = [\"crates/munio-macro-demo/src/lib.rs\"]\n",
+    )
+    .map_err(|e| format!("write macro demo ci/gates.toml: {e}"))?;
+
+    let export_real_llvm_json = |label: &str, full_prod: bool| -> Result<PathBuf, String> {
+        let bin_path = seed.join(format!("macro_demo_test_{label}"));
+        let profraw_path = seed.join(format!("macro_demo_{label}.profraw"));
+        let profdata_path = seed.join(format!("macro_demo_{label}.profdata"));
+        let json_path = seed.join(format!("macro_demo_{label}.json"));
+
+        let mut rustc_cmd = Command::new(&rustc);
+        rustc_cmd
+            .args(["--edition=2024", "--test", "-C", "instrument-coverage"])
+            .arg("-o")
+            .arg(&bin_path)
+            .arg(&demo_src_path)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        if full_prod {
+            rustc_cmd.args(["--cfg", "feature=\"full_prod\""]);
+        }
+        let compile = rustc_cmd
+            .output()
+            .map_err(|e| format!("compile macro-llvm fixture `{label}`: {e}"))?;
+        if !compile.status.success() {
+            return Err(format!(
+                "rustc failed on macro fixture `{label}`: {}",
+                String::from_utf8_lossy(&compile.stderr)
+            ));
+        }
+
+        let run_test = Command::new(&bin_path)
+            .env("LLVM_PROFILE_FILE", &profraw_path)
+            .output()
+            .map_err(|e| format!("run macro-llvm fixture binary `{label}`: {e}"))?;
+        if !run_test.status.success() {
+            return Err(format!(
+                "macro-llvm fixture test `{label}` failed: {}",
+                String::from_utf8_lossy(&run_test.stderr)
+            ));
+        }
+
+        let merge = Command::new(&llvm_profdata)
+            .args(["merge", "-sparse"])
+            .arg(&profraw_path)
+            .arg("-o")
+            .arg(&profdata_path)
+            .output()
+            .map_err(|e| format!("run llvm-profdata merge `{label}`: {e}"))?;
+        if !merge.status.success() {
+            return Err(format!(
+                "llvm-profdata merge failed `{label}`: {}",
+                String::from_utf8_lossy(&merge.stderr)
+            ));
+        }
+
+        let export = Command::new(&llvm_cov)
+            .args(["export", "--format=text"])
+            .arg(format!("--instr-profile={}", profdata_path.display()))
+            .arg(&bin_path)
+            .output()
+            .map_err(|e| format!("run llvm-cov export `{label}`: {e}"))?;
+        if !export.status.success() {
+            return Err(format!(
+                "llvm-cov export failed `{label}`: {}",
+                String::from_utf8_lossy(&export.stderr)
+            ));
+        }
+
+        fs::write(&json_path, &export.stdout).map_err(|e| format!("write {label} json: {e}"))?;
+        Ok(json_path)
+    };
+
+    let partial_json_path = export_real_llvm_json("partial", false)?;
+    let full_json_path = export_real_llvm_json("full", true)?;
+
+    let fake_cargo = seed.join("fake-cargo-llvm.sh");
+    let script = "#!/bin/sh\nif [ \"$1\" = \"llvm-cov\" ]; then\n  cat \"$REAL_LLVM_COV_JSON\"\n  exit 0\nfi\nexit 1\n";
+    let mut script_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o755)
+        .open(&fake_cargo)
+        .map_err(|e| format!("create fake-cargo-llvm: {e}"))?;
+    script_file
+        .write_all(script.as_bytes())
+        .map_err(|e| format!("write fake-cargo-llvm: {e}"))?;
+    drop(script_file);
+
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+
+    // Without `full_prod`, `macro_emitted_prod` inside `emit_prod! { #[cfg(test)] ... }` is
+    // uncovered production code and MUST fail the 95% floor.
+    let partial_out = Command::new(xtask_bin)
+        .args(["verify-coverage", "--root", seed_str])
+        .env("CARGO", &fake_cargo)
+        .env("REAL_LLVM_COV_JSON", &partial_json_path)
+        .output()
+        .map_err(|e| format!("spawn xtask verify-coverage (macro partial): {e}"))?;
+    if partial_out.status.success() {
+        return Err(
+            "expected verify-coverage to reject uncovered macro-emitted production function preceded by #[cfg(test)] inside macro input"
+                .to_owned(),
+        );
+    }
+    let partial_stderr = String::from_utf8_lossy(&partial_out.stderr);
+    assert!(
+        partial_stderr.contains("crates/munio-macro-demo/src/lib.rs")
+            && partial_stderr.contains("production line coverage")
+            && partial_stderr.contains("is below 95%"),
+        "expected per-file floor failure on crates/munio-macro-demo/src/lib.rs, got:\n{partial_stderr}"
+    );
+
+    // With `full_prod`, both `base_prod` and `macro_emitted_prod` are 100% covered while the
+    // uncalled outer `#[cfg(test)] emit_test_only! { ... }` macro invocation is excluded.
+    let full_out = Command::new(xtask_bin)
+        .args(["verify-coverage", "--root", seed_str])
+        .env("CARGO", &fake_cargo)
+        .env("REAL_LLVM_COV_JSON", &full_json_path)
+        .output()
+        .map_err(|e| format!("spawn xtask verify-coverage (macro full): {e}"))?;
+    if !full_out.status.success() {
+        return Err(format!(
+            "expected verify-coverage to pass when macro-emitted production lines are covered and outer #[cfg(test)] macro is excluded, got:\n{}",
+            String::from_utf8_lossy(&full_out.stderr)
+        ));
+    }
+
+    Ok(())
+}

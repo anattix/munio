@@ -8494,6 +8494,7 @@ diff --git a/README.md b/README.md
             "fn eval_policy_flag() {}",
             "fn enforce_limit() {}",
             "#[cfg(test)]\nmod tests {}\nfn verify_after_test_mod() {}",
+            "macro_rules! emit_prod { (#[cfg(test)] $i:item) => { $i }; }\nemit_prod! {\n    #[cfg(test)]\n    fn verify_hidden_inside_macro_input() {}\n}\n",
             "fn unclosed( {",
         ] {
             assert_eq!(

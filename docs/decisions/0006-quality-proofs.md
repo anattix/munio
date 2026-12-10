@@ -88,7 +88,7 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   `segments`, zero-hit polarity contradictions, unsorted or non-positive segment coordinates, and
   mapped lines past EOF), loads each declared coverage target through repository-root-confined
   source reading (rejecting path traversal, absolute paths, symlinks, non-regular files, concurrent
-  inode replacement, and oversized/non-UTF-8 files), classifies each source file's lines with a
+  inode replacement on Unix through device/inode parity, and oversized/non-UTF-8 files), classifies each source file's lines with a
   linear-time, depth-bounded, fail-closed Rust lexical and attribute classifier (covering labeled
   blocks and loops, balanced generic angle lists in turbofish/qualified paths/item headers/type
   fields, and `#[cfg(...)]` / `#![cfg(...)]` / `#[test]` scoping), and excludes lines belonging

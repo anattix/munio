@@ -47,18 +47,58 @@ pub(crate) enum ConfinedEntryKind {
     Other,
 }
 
-/// Verify that a coverage rule path produced at least one normal path segment.
-pub(crate) fn validate_confined_segment_count(
+/// Map observed filesystem entry flags into a [`ConfinedEntryKind`], checking symlink status
+/// first so symlinks are always rejected regardless of target type.
+pub(crate) fn confined_entry_kind_from_flags(
+    is_symlink: bool,
+    is_dir: bool,
+    is_file: bool,
+) -> ConfinedEntryKind {
+    if is_symlink {
+        ConfinedEntryKind::Symlink
+    } else if is_dir {
+        ConfinedEntryKind::Directory
+    } else if is_file {
+        ConfinedEntryKind::RegularFile
+    } else {
+        ConfinedEntryKind::Other
+    }
+}
+
+/// One traversal step produced by [`plan_confined_traversal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfinedTraversalStep {
+    pub(crate) segment: String,
+    pub(crate) is_final: bool,
+}
+
+/// Validate `rel_path` and plan each repository-confined traversal step with its `is_final`
+/// marker so callers perform only mechanical filesystem probes.
+pub(crate) fn plan_confined_traversal(
     rel_path: &str,
     section: &str,
-    segment_count: usize,
-) -> Result<(), String> {
-    if segment_count == 0 {
-        return Err(format!(
-            "coverage section [{section}] declares empty path `{rel_path}`"
-        ));
-    }
-    Ok(())
+) -> Result<Vec<ConfinedTraversalStep>, String> {
+    validate_coverage_rule_path(rel_path, section)?;
+    let segments: Vec<String> = rel_path.split('/').map(str::to_owned).collect();
+    let last_idx = segments.len() - 1;
+    Ok(segments
+        .into_iter()
+        .enumerate()
+        .map(|(idx, segment)| ConfinedTraversalStep {
+            segment,
+            is_final: idx == last_idx,
+        })
+        .collect())
+}
+
+/// Retain the device/inode pair observed on the final regular-file probe during confined
+/// traversal, leaving `current` unchanged for intermediate directory entries.
+pub(crate) fn select_confined_final_inode(
+    current: Option<(u64, u64)>,
+    is_final: bool,
+    observed: Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    if is_final { observed } else { current }
 }
 
 /// Validate a single traversed path entry during confined coverage-source loading.
@@ -2626,7 +2666,7 @@ fn is_macro_rules_def_at(scope: &[RustToken], idx: usize) -> bool {
                 ..
             },
             RustToken {
-                kind: RustTokKind::Ident(_),
+                kind: RustTokKind::Ident(_) | RustTokKind::RawIdent(_),
                 ..
             },
             RustToken {
@@ -2635,6 +2675,74 @@ fn is_macro_rules_def_at(scope: &[RustToken], idx: usize) -> bool {
             },
         ]) if w == "macro_rules"
     )
+}
+
+fn is_strict_rust_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "gen"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "yield"
+    )
+}
+
+fn is_macro_invocation_at(scope: &[RustToken], idx: usize) -> bool {
+    match scope.get(idx..idx + 3) {
+        Some(
+            [
+                RustToken { kind: head, .. },
+                RustToken {
+                    kind: RustTokKind::Bang,
+                    ..
+                },
+                RustToken {
+                    kind: RustTokKind::LBrace | RustTokKind::LParen | RustTokKind::LBracket,
+                    ..
+                },
+            ],
+        ) => match head {
+            RustTokKind::Ident(w) => !is_strict_rust_keyword(w),
+            RustTokKind::RawIdent(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3464,6 +3572,17 @@ impl RustScopeScan<'_> {
             // pattern metavariables like `#[cfg($x:meta)]` are never misread as real cfg attributes.
             if is_macro_rules_def_at(scope, idx) {
                 let close = matching_delim(self.match_delim, self.tokens, idx + 3, end, path)?;
+                mark_lines(self.has_prod, scope[idx].start_line, scope[close].end_line);
+                skip_until = close;
+                pending_item_kw = None;
+                continue;
+            }
+
+            // Skip macro invocation token trees (`path! { ... }`, `path!(...)`, `path![...]`) as
+            // opaque production tokens so attribute-looking inputs such as `#[cfg(test)]` inside a
+            // macro invocation cannot shrink production coverage or hide glue-ownership violations.
+            if is_macro_invocation_at(scope, idx) {
+                let close = matching_delim(self.match_delim, self.tokens, idx + 2, end, path)?;
                 mark_lines(self.has_prod, scope[idx].start_line, scope[close].end_line);
                 skip_until = close;
                 pending_item_kw = None;
@@ -9215,12 +9334,133 @@ fn f() {\n\
     }
 
     #[test]
-    fn confinement_and_llvm_version_predicates_fail_closed() {
-        assert!(validate_confined_segment_count("src/lib.rs", "coverage.demo", 2).is_ok());
-        assert!(
-            validate_confined_segment_count("", "coverage.demo", 0)
-                .is_err_and(|e| e.contains("empty path"))
+    fn macro_invocation_token_trees_stay_opaque_while_preserving_outer_cfg_and_never_types() {
+        // Production macro invocations across all three delimiter forms, path-qualified names,
+        // and raw-identifier names treat inner `#[cfg(test)]` tokens as opaque production input.
+        let opaque_macros = concat!(
+            "emit! {\n",                           // 1: prod
+            "    #[cfg(test)]\n",                  // 2: prod (macro input)
+            "    pub fn gen_brace() {}\n",         // 3: prod (macro input)
+            "}\n",                                 // 4: prod
+            "crate::m::emit!(\n",                  // 5: prod
+            "    #[cfg(test)]\n",                  // 6: prod (macro input)
+            "    pub fn gen_paren() {}\n",         // 7: prod (macro input)
+            ");\n",                                // 8: prod
+            "r#match![\n",                         // 9: prod
+            "    #[cfg(test)]\n",                  // 10: prod (macro input)
+            "    pub fn gen_bracket() {}\n",       // 11: prod (macro input)
+            "];\n",                                // 12: prod
+            "macro_rules! r#type {\n",             // 13: prod
+            "    (#[cfg(test)] $i:item) => {};\n", // 14: prod
+            "}\n",                                 // 15: prod
         );
+        assert_eq!(
+            classify_test_only_rust_lines(opaque_macros, "macros.rs"),
+            Ok((15, BTreeSet::new()))
+        );
+
+        // Genuine outer `#[cfg(test)]` attributes on macro invocations remain excluded across all
+        // three delimiter forms, and never-type `!` / unary `!` after strict keywords still scan
+        // inner blocks normally.
+        let mixed = concat!(
+            "#[cfg(test)]\n",               // 1: test
+            "emit! {\n",                    // 2: test
+            "    fn only_in_test() {}\n",   // 3: test
+            "}\n",                          // 4: test
+            "#[cfg(test)]\n",               // 5: test
+            "emit!(\n",                     // 6: test
+            "    fn only_in_test_p() {}\n", // 7: test
+            ");\n",                         // 8: test
+            "#[cfg(test)]\n",               // 9: test
+            "emit![\n",                     // 10: test
+            "    fn only_in_test_b() {}\n", // 11: test
+            "];\n",                         // 12: test
+            "fn diverge() -> ! {\n",        // 13: prod
+            "    #[cfg(test)]\n",           // 14: test
+            "    fn helper_diverge() {}\n", // 15: test
+            "    loop {}\n",                // 16: prod
+            "}\n",                          // 17: prod
+            "trait T {}\n",                 // 18: prod
+            "impl T for ! {\n",             // 19: prod
+            "    #[cfg(test)]\n",           // 20: test
+            "    fn helper_never() {}\n",   // 21: test
+            "}\n",                          // 22: prod
+            "fn unary(flag: bool) {\n",     // 23: prod
+            "    if !({\n",                 // 24: prod
+            "        #[cfg(test)]\n",       // 25: test
+            "        let _t = 1;\n",        // 26: test
+            "        flag\n",               // 27: prod
+            "    }) {}\n",                  // 28: prod
+            "}\n",                          // 29: prod
+        );
+        assert_eq!(
+            classify_test_only_rust_lines(mixed, "mixed_macros.rs"),
+            Ok((
+                29,
+                BTreeSet::from([
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 20, 21, 25, 26
+                ])
+            ))
+        );
+    }
+
+    #[test]
+    fn confinement_and_llvm_version_predicates_fail_closed() {
+        assert_eq!(
+            confined_entry_kind_from_flags(true, true, true),
+            ConfinedEntryKind::Symlink
+        );
+        assert_eq!(
+            confined_entry_kind_from_flags(false, true, false),
+            ConfinedEntryKind::Directory
+        );
+        assert_eq!(
+            confined_entry_kind_from_flags(false, false, true),
+            ConfinedEntryKind::RegularFile
+        );
+        assert_eq!(
+            confined_entry_kind_from_flags(false, false, false),
+            ConfinedEntryKind::Other
+        );
+
+        assert_eq!(
+            plan_confined_traversal("src/lib.rs", "coverage.demo"),
+            Ok(vec![
+                ConfinedTraversalStep {
+                    segment: "src".to_owned(),
+                    is_final: false,
+                },
+                ConfinedTraversalStep {
+                    segment: "lib.rs".to_owned(),
+                    is_final: true,
+                },
+            ])
+        );
+        assert_eq!(
+            plan_confined_traversal("lib.rs", "coverage.demo"),
+            Ok(vec![ConfinedTraversalStep {
+                segment: "lib.rs".to_owned(),
+                is_final: true,
+            }])
+        );
+        assert!(
+            plan_confined_traversal("", "coverage.demo")
+                .is_err_and(|e| e.contains("non-relative or malformed path"))
+        );
+        assert!(
+            plan_confined_traversal("../escape.rs", "coverage.demo")
+                .is_err_and(|e| e.contains("unsafe path traversal"))
+        );
+
+        assert_eq!(
+            select_confined_final_inode(Some((1, 2)), false, Some((3, 4))),
+            Some((1, 2))
+        );
+        assert_eq!(
+            select_confined_final_inode(Some((1, 2)), true, Some((3, 4))),
+            Some((3, 4))
+        );
+        assert_eq!(select_confined_final_inode(None, true, None), None);
 
         assert!(
             validate_confined_path_entry("src/lib.rs", "src", ConfinedEntryKind::Directory, false)

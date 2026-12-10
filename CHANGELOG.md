@@ -169,7 +169,8 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `LineCoverageStats` semantics (including wrapped counted gap segments and separate region-entry
   mapping), enforcing structural consistency against `summary.lines`, loading target files through
   repository-root-confined source reading (rejecting path traversal, absolute paths, symlinks,
-  non-regular files, concurrent inode swaps, and oversized/non-UTF-8 files), excluding `#[test]`
+  non-regular files, concurrent inode swaps on Unix through device/inode parity, and
+  oversized/non-UTF-8 files), excluding `#[test]`
   and test-only `#[cfg(...)]` / `#![cfg(...)]` regions via a linear-time, depth-bounded Rust
   lexical and attribute classifier (covering labeled blocks/loops and balanced generic angle lists
   in turbofish, qualified paths, item headers, and type fields) while retaining production-compiled
