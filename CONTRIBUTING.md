@@ -54,17 +54,30 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
 6. **UTF-8 Text-Only Repository Policy:** The repository hygiene scanner (`cargo xtask hygiene`)
    fails closed on all binary files, non-UTF-8 files, and control characters (other than TAB, LF,
    and CR) so every tracked file remains directly auditable.
-7. **Fast-Feedback Public Baseline vs. Authoritative Out-of-Band Enforcement:**
+7. **Base-Revision PR Neutrality vs. Authoritative Out-of-Band Enforcement:**
    - The compiled-in digest (`PINNED_HYGIENE_RULES_SHA256`) is a local self-consistency drift
      check only.
-   - GitHub Actions `Pull Request Neutrality` and `Pull Request Metadata Neutrality` execute
-     fast-feedback public-baseline checks (`cargo xtask hygiene --rules-file ci/hygiene-rules.toml`)
-     with zero repository secrets so contributors get immediate local-equivalent feedback.
-   - Authoritative tamper-resistant enforcement (evaluating candidate PRs strictly as untrusted
-     data against immutable `main` policy, applying any out-of-band extra vocabulary via
-     `--extra-rules-file`, verifying DCO and cryptographic signatures, and enforcing independent
-     maintainer approval) is assigned exclusively to the out-of-band `munio/gatekeeper`
-     controller (`integration_id: 5978459`, `ADR-0002`).
+   - GitHub Actions `Pull Request Neutrality` and `Pull Request Metadata Neutrality` check out
+     the immutable pull request base revision (`github.event.pull_request.base.sha`) first with
+     zero repository secrets (`persist-credentials: false`), execute base
+     `./.github/actions/verify-cargo-config`, build `xtask`, and load `ci/hygiene-rules.toml` by
+     absolute path before any candidate tree is fetched, inspecting the pull request tree
+     (`--root`), commit range, and metadata strictly as data from `/tmp`. Coordinated PR edits to
+     `.github/actions/verify-cargo-config`, `xtask`, and `ci/hygiene-rules.toml` cannot weaken
+     neutrality enforcement for that same PR when workflow files are unchanged.
+   - Because GitHub Actions loads `on: pull_request` workflow YAML from the candidate revision,
+     candidate-loaded workflows still cannot independently defeat pull request edits to
+     `.github/workflows/**`. Authoritative tamper-resistant enforcement (evaluating candidate PRs
+     from a trusted workflow/controller definition against immutable `main` policy, applying any
+     out-of-band extra vocabulary via `--extra-rules-file`, verifying DCO and cryptographic
+     signatures, and enforcing independent maintainer approval) remains assigned exclusively to
+     the out-of-band `munio/gatekeeper` controller (`integration_id: 5978459`, `ADR-0002`).
+   - **Scanner & Rule-Format Compatibility:** Changes to `ci/hygiene-rules.toml` (including schema
+     bumps) can land in a single PR because base-revision neutrality parses only the base rules
+     file while `Governance & Rust Checks` validates the candidate scanner against candidate rules.
+     Breaking schema changes to files parsed by `xtask hygiene --root` (`.cargo/config.toml`,
+     `ci/gates.toml`, `governance/ownership.toml`, `.github/CODEOWNERS`) must land parser support
+     on `main` first, then migrate the file in a follow-up PR (`ADR-0002`).
    - In the current repository configuration (`governance/gatekeeper.toml`), `activation_enabled`
      remains `false` and authenticated evidence verification fails closed (`xtask evidence-check`)
      until cryptographic signature verification is provisioned and gatekeeper activation criteria

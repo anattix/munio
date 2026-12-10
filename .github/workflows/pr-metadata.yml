@@ -18,18 +18,29 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Checkout immutable revision
+      - name: Checkout immutable base revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
       - name: Check pull request title and description neutrality
         env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" \
-            | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin
+          printf '%s' "${PR_BASE_SHA}" | grep -Eq '^[0-9a-f]{40}$'
+          test "$(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C "${GITHUB_WORKSPACE}" rev-parse HEAD)" = "${PR_BASE_SHA}"
+          test ! -L "${GITHUB_WORKSPACE}/ci/hygiene-rules.toml"
+          test -f "${GITHUB_WORKSPACE}/ci/hygiene-rules.toml"
+          base_rules="$(realpath "${GITHUB_WORKSPACE}/ci/hygiene-rules.toml")"
+          xtask_target_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/munio-xtask-metadata.XXXXXX")"
+          trap 'rm -rf "${xtask_target_dir}"' EXIT
+          cargo build --locked --profile dev --target-dir "${xtask_target_dir}" --package xtask --bin xtask
+          xtask_bin="$(realpath "${xtask_target_dir}/debug/xtask")"
+          printf '%s\n%s\n' "${PR_TITLE}" "${PR_BODY}" \
+            | (cd /tmp && "${xtask_bin}" hygiene --rules-file "${base_rules}" --check-text-stdin)

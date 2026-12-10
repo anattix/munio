@@ -581,12 +581,69 @@ pub(super) fn require_ruleset_status_check(
     Ok(())
 }
 
+const PR_HYGIENE_BASE_REVISION_SOURCE: &str = "github.event.pull_request.base.sha";
+const PR_HYGIENE_RULES_PATH_MODE: &str = "absolute-base-path";
+const PR_HYGIENE_BINARY_PLACEHOLDER: &str = "${xtask_bin}";
+const PR_HYGIENE_WORKSPACE_PLACEHOLDER: &str = "${GITHUB_WORKSPACE}";
+const PR_HYGIENE_RULES_PLACEHOLDER: &str = "${base_rules}";
+
+struct PrHygieneGateSpec {
+    section: &'static str,
+    expected_checkout_mode: &'static str,
+    expected_tree_cmd: Option<&'static [&'static str]>,
+    expected_cmd: &'static [&'static str],
+    input_key: &'static str,
+    expected_input: &'static str,
+    context: &'static str,
+}
+
+const PR_TREE_NEUTRALITY_GATE_SPEC: PrHygieneGateSpec = PrHygieneGateSpec {
+    section: "gates.pr_tree_and_commits_neutrality",
+    expected_checkout_mode: "base-first-then-candidate-data",
+    expected_tree_cmd: Some(&[
+        PR_HYGIENE_BINARY_PLACEHOLDER,
+        "hygiene",
+        "--root",
+        PR_HYGIENE_WORKSPACE_PLACEHOLDER,
+        "--rules-file",
+        PR_HYGIENE_RULES_PLACEHOLDER,
+    ]),
+    expected_cmd: &[
+        PR_HYGIENE_BINARY_PLACEHOLDER,
+        "hygiene",
+        "--root",
+        PR_HYGIENE_WORKSPACE_PLACEHOLDER,
+        "--rules-file",
+        PR_HYGIENE_RULES_PLACEHOLDER,
+        "--check-git-range",
+    ],
+    input_key: "operand_source",
+    expected_input: "github.event.pull_request.base.sha..github.event.pull_request.head.sha",
+    context: "Pull Request Neutrality",
+};
+
+const PR_METADATA_NEUTRALITY_GATE_SPEC: PrHygieneGateSpec = PrHygieneGateSpec {
+    section: "gates.pr_metadata_neutrality",
+    expected_checkout_mode: "base-only-no-credentials",
+    expected_tree_cmd: None,
+    expected_cmd: &[
+        PR_HYGIENE_BINARY_PLACEHOLDER,
+        "hygiene",
+        "--rules-file",
+        PR_HYGIENE_RULES_PLACEHOLDER,
+        "--check-text-stdin",
+    ],
+    input_key: "stdin_source",
+    expected_input: "github.event.pull_request.title+body",
+    context: "Pull Request Metadata Neutrality",
+};
+
 /// Validate that both pull-request neutrality gates are registered in `ci/gates.toml`
 /// with `required_at` including `"every-change"` and required as status checks inside
 /// `.github/rulesets/branches.json` under `rules[type=required_status_checks]` alongside
 /// the authoritative out-of-band gatekeeper controller configured in `governance/gatekeeper.toml`
 /// and `governance/identities.toml`.
-pub(crate) fn validate_pr_hygiene_gates_for_policy(
+fn validate_pr_hygiene_gates_for_policy(
     gates_toml: &str,
     ruleset_json: &str,
     gatekeeper_policy: &crate::evidence::GatekeeperPolicy,
@@ -599,35 +656,9 @@ pub(crate) fn validate_pr_hygiene_gates_for_policy(
     {
         return Err("gatekeeper-identity-mismatch".to_owned());
     }
-    let required_gates: [(&str, &[&str], &str, &str, &str); 2] = [
-        (
-            "gates.pr_tree_and_commits_neutrality",
-            &[
-                "cargo",
-                "xtask",
-                "hygiene",
-                "--rules-file",
-                "ci/hygiene-rules.toml",
-                "--check-git-range",
-            ],
-            "operand_source",
-            "github.event.pull_request.base.sha..github.event.pull_request.head.sha",
-            "Pull Request Neutrality",
-        ),
-        (
-            "gates.pr_metadata_neutrality",
-            &[
-                "cargo",
-                "xtask",
-                "hygiene",
-                "--rules-file",
-                "ci/hygiene-rules.toml",
-                "--check-text-stdin",
-            ],
-            "stdin_source",
-            "github.event.pull_request.title+body",
-            "Pull Request Metadata Neutrality",
-        ),
+    let required_gates = [
+        &PR_TREE_NEUTRALITY_GATE_SPEC,
+        &PR_METADATA_NEUTRALITY_GATE_SPEC,
     ];
 
     let parsed = crate::evidence::parse_json_strict(ruleset_json)
@@ -639,7 +670,42 @@ pub(crate) fn validate_pr_hygiene_gates_for_policy(
         gatekeeper_policy.expected_app_id,
     )?;
 
-    for (section, expected_cmd, input_key, expected_input, context) in required_gates {
+    for &PrHygieneGateSpec {
+        section,
+        expected_checkout_mode,
+        expected_tree_cmd,
+        expected_cmd,
+        input_key,
+        expected_input,
+        context,
+    } in required_gates
+    {
+        let base_rev = extract_toml_string(gates_toml, section, "base_revision_source")
+            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
+            .ok_or_else(|| "missing-pr-hygiene-base-contract".to_owned())?;
+        if base_rev != PR_HYGIENE_BASE_REVISION_SOURCE {
+            return Err("invalid-pr-hygiene-base-contract".to_owned());
+        }
+        let checkout_mode = extract_toml_string(gates_toml, section, "checkout_mode")
+            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
+            .ok_or_else(|| "missing-pr-hygiene-base-contract".to_owned())?;
+        if checkout_mode != expected_checkout_mode {
+            return Err("invalid-pr-hygiene-base-contract".to_owned());
+        }
+        let rules_path_mode = extract_toml_string(gates_toml, section, "rules_path_mode")
+            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
+            .ok_or_else(|| "missing-pr-hygiene-base-contract".to_owned())?;
+        if rules_path_mode != PR_HYGIENE_RULES_PATH_MODE {
+            return Err("invalid-pr-hygiene-base-contract".to_owned());
+        }
+        if let Some(expected_tree) = expected_tree_cmd {
+            let tree_cmd_body = extract_toml_array(gates_toml, section, "tree_command")
+                .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
+            let tree_cmd = parse_string_list(&tree_cmd_body);
+            if tree_cmd != expected_tree {
+                return Err("invalid-pr-hygiene-gate-command".to_owned());
+            }
+        }
         let cmd_body = extract_toml_array(gates_toml, section, "command")
             .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
         let cmd = parse_string_list(&cmd_body);
@@ -1386,12 +1452,19 @@ mod tests {
     fn pr_hygiene_gates_validation_enforces_registrations_and_ruleset_contexts() {
         let valid_gates = "\
 [gates.pr_tree_and_commits_neutrality]
-command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rules.toml\", \"--check-git-range\"]
+base_revision_source = \"github.event.pull_request.base.sha\"
+checkout_mode = \"base-first-then-candidate-data\"
+rules_path_mode = \"absolute-base-path\"
+tree_command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\"]
+command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\", \"--check-git-range\"]
 operand_source = \"github.event.pull_request.base.sha..github.event.pull_request.head.sha\"
 required_at = [\"every-change\"]
 
 [gates.pr_metadata_neutrality]
-command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rules.toml\", \"--check-text-stdin\"]
+base_revision_source = \"github.event.pull_request.base.sha\"
+checkout_mode = \"base-only-no-credentials\"
+rules_path_mode = \"absolute-base-path\"
+command = [\"${xtask_bin}\", \"hygiene\", \"--rules-file\", \"${base_rules}\", \"--check-text-stdin\"]
 stdin_source = \"github.event.pull_request.title+body\"
 required_at = [\"every-change\"]
 ";
@@ -1461,6 +1534,104 @@ required_at = [\"every-change\"]
             Err("gatekeeper-identity-mismatch".to_owned())
         );
 
+        // Base-revision contract declarations fail closed when missing, malformed, or altered.
+        for (mutated, expected) in [
+            (
+                valid_gates.replacen(
+                    "base_revision_source = \"github.event.pull_request.base.sha\"\n",
+                    "",
+                    1,
+                ),
+                "missing-pr-hygiene-base-contract",
+            ),
+            (
+                valid_gates.replacen(
+                    "base_revision_source = \"github.event.pull_request.base.sha\"",
+                    "base_revision_source = 42",
+                    1,
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                valid_gates.replacen(
+                    "base_revision_source = \"github.event.pull_request.base.sha\"",
+                    "base_revision_source = \"github.event.pull_request.head.sha\"",
+                    1,
+                ),
+                "invalid-pr-hygiene-base-contract",
+            ),
+            (
+                valid_gates.replacen("checkout_mode = \"base-first-then-candidate-data\"\n", "", 1),
+                "missing-pr-hygiene-base-contract",
+            ),
+            (
+                valid_gates.replacen(
+                    "checkout_mode = \"base-first-then-candidate-data\"",
+                    "checkout_mode = 42",
+                    1,
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                valid_gates.replacen(
+                    "checkout_mode = \"base-first-then-candidate-data\"",
+                    "checkout_mode = \"candidate-only\"",
+                    1,
+                ),
+                "invalid-pr-hygiene-base-contract",
+            ),
+            (
+                valid_gates.replacen(
+                    "checkout_mode = \"base-only-no-credentials\"",
+                    "checkout_mode = \"base-first-then-candidate-data\"",
+                    1,
+                ),
+                "invalid-pr-hygiene-base-contract",
+            ),
+            (
+                valid_gates.replacen("rules_path_mode = \"absolute-base-path\"\n", "", 1),
+                "missing-pr-hygiene-base-contract",
+            ),
+            (
+                valid_gates.replacen(
+                    "rules_path_mode = \"absolute-base-path\"",
+                    "rules_path_mode = 42",
+                    1,
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                valid_gates.replacen(
+                    "rules_path_mode = \"absolute-base-path\"",
+                    "rules_path_mode = \"relative-candidate-path\"",
+                    1,
+                ),
+                "invalid-pr-hygiene-base-contract",
+            ),
+            (
+                valid_gates.replacen(
+                    "tree_command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\"]\n",
+                    "",
+                    1,
+                ),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                valid_gates.replacen(
+                    "tree_command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\"]",
+                    "tree_command = [\"cargo\", \"xtask\", \"hygiene\"]",
+                    1,
+                ),
+                "invalid-pr-hygiene-gate-command",
+            ),
+        ] {
+            assert_eq!(
+                validate_pr_hygiene_gates(&mutated, valid_ruleset),
+                Err(expected.to_owned()),
+                "expected `{expected}` for:\n{mutated}"
+            );
+        }
+
         let missing_input = valid_gates.replace("operand_source =", "other_key =");
         assert_eq!(
             validate_pr_hygiene_gates(&missing_input, valid_ruleset),
@@ -1478,14 +1649,14 @@ required_at = [\"every-change\"]
         );
         assert_eq!(
             validate_pr_hygiene_gates("[gates.other]\ncommand = [\"x\"]\n", valid_ruleset),
-            Err("missing-pr-hygiene-gate".to_owned())
+            Err("missing-pr-hygiene-base-contract".to_owned())
         );
         let bad_cmd = valid_gates.replace("--check-git-range", "--wrong-flag");
         assert_eq!(
             validate_pr_hygiene_gates(&bad_cmd, valid_ruleset),
             Err("invalid-pr-hygiene-gate-command".to_owned())
         );
-        let bad_rules_path = valid_gates.replace("ci/hygiene-rules.toml", "other.toml");
+        let bad_rules_path = valid_gates.replace("${base_rules}", "ci/hygiene-rules.toml");
         assert_eq!(
             validate_pr_hygiene_gates(&bad_rules_path, valid_ruleset),
             Err("invalid-pr-hygiene-gate-command".to_owned())

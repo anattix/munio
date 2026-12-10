@@ -40,11 +40,57 @@ attestation timestamp are owned by the external `anattix-munio-gatekeeper` servi
 - **Rationale:** Keeps private review-environment details separate from the public repository
   while preserving verifiable multi-reviewer quorum and strict separation of duties.
 
+## Pull Request Neutrality Trust Boundary & Scanner Compatibility Policy
+
+1. **Base-Revision Action, Scanner & Rules Execution:** Both `Pull Request Neutrality`
+   (`.github/workflows/ci.yml`) and `Pull Request Metadata Neutrality`
+   (`.github/workflows/pr-metadata.yml`) check out the immutable pull request base commit
+   (`github.event.pull_request.base.sha`) first with `persist-credentials: false`, execute the
+   base revision's `./.github/actions/verify-cargo-config` before invoking Cargo, build `xtask`
+   from that base commit into an isolated `--target-dir`, load the base revision's
+   `ci/hygiene-rules.toml` by absolute path, and execute the resulting binary from the neutral
+   working directory `/tmp`:
+   - `Pull Request Neutrality` checks out `pull_request.base.sha` first, runs base
+     `./.github/actions/verify-cargo-config`, verifies `HEAD == PR_BASE_SHA`, copies base
+     `ci/hygiene-rules.toml` and builds base `xtask` into an isolated temporary directory under
+     `RUNNER_TEMP` before fetching the candidate pull request revision into `${GITHUB_WORKSPACE}`
+     strictly as data, and then inspects the candidate workspace and `base..head` commit range via
+     `--root` without executing any candidate-controlled action or binary.
+   - `Pull Request Metadata Neutrality` checks out only `pull_request.base.sha` with
+     `persist-credentials: false`, runs base `./.github/actions/verify-cargo-config`, verifies
+     `HEAD == PR_BASE_SHA`, builds base `xtask`, and pipes the pull request title and body
+     strictly as stdin data.
+   - Coordinated pull request edits to `.github/actions/verify-cargo-config`, `xtask/src/hygiene.rs`,
+     and `ci/hygiene-rules.toml` cannot alter the neutrality evaluation of that same pull request
+     when workflow YAML files are unchanged.
+2. **Authoritative Workflow Definition Boundary:** GitHub Actions loads `on: pull_request`
+   workflow definitions from the candidate pull request revision rather than from the base branch.
+   Consequently, base-revision execution inside `.github/workflows/ci.yml` and
+   `.github/workflows/pr-metadata.yml` closes candidate scanner/rules tampering when workflows are
+   unchanged, but a workflow loaded from the candidate revision is **not** independently
+   authoritative against pull request edits to `.github/workflows/**`. Authoritative enforcement
+   requires workflow definitions and attestation signing owned by a trusted base or the out-of-band
+   `munio/gatekeeper` controller (`integration_id: 5978459`), reinforced by code-owner review on
+   workflow and governance files (`.github/rulesets/branches.json`).
+3. **Compatibility Policy for Scanner & Rule-Format Changes:**
+   - **Rule-content or rule-schema changes (`ci/hygiene-rules.toml`):** Because base-revision PR
+     neutrality reads only the base revision's `ci/hygiene-rules.toml` as rules and inspects the
+     candidate `ci/hygiene-rules.toml` strictly as UTF-8 text data, tightening rules or evolving
+     the `ci/hygiene-rules.toml` schema works in a single pull request as long as the modified
+     file passes base text hygiene; the candidate's own `Governance & Rust Checks` job validates
+     self-consistency between the new scanner and new rules before merge.
+   - **Repository data files inspected by base `xtask hygiene`:** Structural files read by
+     `run_hygiene_with_policy` against `--root` (`.cargo/config.toml`, `ci/gates.toml`,
+     `governance/ownership.toml`, `.github/CODEOWNERS`) must remain backward-compatible with the
+     current `main` scanner. Incompatible schema changes to those files must use an expand-and-contract
+     two-PR sequence: land tolerant parser support in `xtask` on `main` first, then migrate the
+     data file in a subsequent pull request.
+
 ## Alternatives Considered
 
 - Direct push to `main` by execution agents: rejected (violates separation of duties).
-- GitHub Actions CI as required authoritative check: rejected (PR scripts cannot be trusted
-  with publication authority).
+- GitHub Actions CI as required authoritative check: rejected (candidate-loaded `on: pull_request`
+  workflow scripts cannot be trusted with publication authority).
 
 ## Migration & Rollback
 
