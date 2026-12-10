@@ -86,21 +86,27 @@ attestation timestamp are owned by the external `anattix-munio-gatekeeper` servi
      two-PR sequence: land tolerant parser support in `xtask` on `main` first, then migrate the
      data file in a subsequent pull request.
 4. **Technical Compound Exemption Directive (`technical_compound_exemption`):**
-   - **Current status:** Parsed, validated, and baseline-pinned; **not yet consumed by matching**.
-     Landing the directive grammar and pinned entries in a dedicated baseline update allows
-     subsequent matcher changes to consume the pinned set without modifying `ci/hygiene-rules.toml`
-     in the same pull request.
+   - **Enforcement scope:** Actively consumed by single-letter qualifier matching in
+     `xtask/src/hygiene/` strictly for exact cross-token single-line code contexts (`<prefix>: CStr`,
+     `<prefix>: BTreeSet<String>`, `<prefix> -> CStr`, `<prefix>, BTreeSet<String>`, assignment `=`,
+     and balanced outer `<...>`/`[...]` forms). Glued intra-token identifiers (`<prefix>BTreeSet`),
+     `::` path segments (`<prefix>::CStr`), bare prose (`<prefix> CStr`), multiline breaks, partial
+     stems, and longer continuations (`BTreeSetHelper`) remain rejected.
    - **Grammar:** `ci/hygiene-rules.toml` lists exact lowercase ASCII segment sequences via
      `technical_compound_exemption = <single-letter>+<seg2>[+<seg3>...]`, where the leading
      segment is a single lowercase ASCII letter and every subsequent segment has length `>= 2` and
      contains only lowercase ASCII letters (`b+tree+set`, `b+tree+map`, `c+str`, `c+string`,
-     `v+table`). Standalone single-letter trailing segments (such as `b+tree+x`) are rejected by
-     the parser.
+     `v+table`). Standalone single-letter trailing segments (such as `b+tree+x`) and internal
+     whitespace are rejected by the parser.
    - **Narrowing-only baseline invariant:** `TextHygienePolicy::enforces_baseline` requires every
      candidate policy's `technical_compound_exemptions` set to be a subset of the pinned baseline,
-     `TextHygienePolicy::merge` never widens exemptions from `--extra-rules-file`, and the exact
-     compiled-in exemption set is pinned by automated governance tests (`xtask/tests/governance.rs`)
-     and protected by `.github/CODEOWNERS` review on `ci/hygiene-rules.toml`.
+     `TextHygienePolicy::merge` never widens exemptions from `--extra-rules-file`, and automated
+     tests verify both the compiled-in pinned set
+     (`technical_compound_exemption_parser_baseline_narrowing_and_pinned_set` in
+     `xtask/src/hygiene/tests/policy.rs`) and on-disk policy / CLI `--rules-file` narrowing,
+     widening, and runtime matcher enforcement
+     (`pinned_hygiene_rules_technical_compound_exemptions_match_exact_set` in
+     `xtask/tests/governance.rs`), alongside `.github/CODEOWNERS` review on `ci/hygiene-rules.toml`.
 
 ## Alternatives Considered
 

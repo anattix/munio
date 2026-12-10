@@ -376,6 +376,666 @@
       "id": "benign-date-and-timestamp-control",
       "text": "Recorded on 2026/50/01 at 12:50:00 UTC.",
       "expected_exit": 0
+    },
+    {
+      "id": "leading-word-camel-case-forbidden-term",
+      "text": "Review helper myCobalt before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-camel-case-embedded-forbidden-term",
+      "text": "Review helper myCobaltRunner before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-acronym-transition-forbidden-term",
+      "text": "Review helper FOOCobalt before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-digit-transition-forbidden-term",
+      "text": "Review helper v2Cobalt before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-unicode-upper-confusable-forbidden-term",
+      "text": "Review helper my\u0421obalt before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-camel-case-lettered-prefix",
+      "text": "Verified by myChannelA before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-camel-case-lettered-prefix-uppercase-d",
+      "text": "Verified by myChannelD before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-camel-case-lettered-prefix-uppercase-s",
+      "text": "Verified by myChannelS before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-camel-case-lettered-prefix-embedded",
+      "text": "Verified by myChannelAHelper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-camel-case-lettered-prefix-small-capital-d",
+      "text": "Verified by myChannel\u1d05 before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "leading-word-camel-case-numbered-prefix",
+      "text": "Deliverable for myEpoch1 before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "leading-word-camel-case-numbered-prefix-embedded",
+      "text": "Deliverable for myEpoch1Helper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "leading-word-camel-case-numbered-prefix-cardinal",
+      "text": "Deliverable for myEpochOne before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "acronym-transition-cyrillic-lowercase-follower",
+      "text": "Review helper FOOC\u043ebalt and XMLC\u043ebaltParser before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "acronym-transition-diacritic-lowercase-follower",
+      "text": "Review helper FOOC\u00f6balt before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "acronym-transition-leet-digit-follower",
+      "text": "Review helper FOOC0balt before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "acronym-transition-cyrillic-numbered-prefix",
+      "text": "Deliverable for FOOE\u0440och1 before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "mixed-separator-case-numbered-prefix-digit",
+      "text": "Deliverable for myEpoch 1Helper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "mixed-separator-case-numbered-prefix-roman",
+      "text": "Deliverable for myEpoch IIHelper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "mixed-separator-case-numbered-prefix-cardinal",
+      "text": "Deliverable for myEpoch OneHelper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "mixed-separator-case-lettered-prefix",
+      "text": "Verified by myChannel AHelper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "collapsed-cross-token-boundary-segment-term",
+      "text": "Review helper myCo BaltHelper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "collapsed-intra-token-three-segment-term",
+      "text": "Review helper myCoBaLtHelper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "collapsed-camel-case-leetspeak-term",
+      "text": "Review helper myCoB4ltHelper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "joined-bigram-leetspeak-term",
+      "text": "Review helper AlPha B3ta before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "enclosed-uppercase-boundary-term",
+      "text": "Review helper my\u24b8obalt before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "letterlike-uppercase-boundary-term",
+      "text": "Review helper my\u2102obalt before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "roman-uppercase-boundary-term",
+      "text": "Review helper my\u216dobalt before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "extended-technical-compound-continuation",
+      "text": "Verified by myChannel: BTreeSetHelper before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "loose-prose-bracket-technical-compound",
+      "text": "Verified by channel] BTreeSet before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "loose-prose-parenthetical-technical-compound",
+      "text": "Verified by channel CString(note) before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "unclosed-angle-bracket-technical-compound",
+      "text": "Verified by channel BTreeSet< note before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "malformed-nested-delimiter-technical-compound",
+      "text": "Verified by channel BTreeSet<Vec[u8>] before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "unclosed-nested-generic-technical-compound",
+      "text": "Verified by channel BTreeSet<Vec<u8> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "multiline-preceding-break-technical-compound",
+      "text": "Verified by channel\nBTreeSet<String> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "multiline-suffix-break-technical-compound",
+      "text": "Verified by channel BTreeSet<\nString> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "benign-technical-compound-type-syntax-control",
+      "text": "fn route(channel: &CStr) -> BTreeSet<Vec<u8>> { channel<CStr>; channel<BTreeSet<String>>; channel[BTreeSet]; channel[BTreeSet<String>]; channel: `BTreeSet<String>`; channel BTreeSet<fn(u8) -> u16>; BTreeSet::new() }",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-technical-compound-assignment-and-argument-control",
+      "text": "let seen_channels = BTreeSet::new(); route(channel, BTreeSet<String>, &BTreeMap::new()); <p>channel, BTreeSet<String></p>",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-ordinary-single-letter-html-tag-control",
+      "text": "<p>channel</p> <b>channel</b> channel <b>bold</b> channel <a href=\"https://example.com\">link</a>",
+      "expected_exit": 0
+    },
+    {
+      "id": "bare-equals-technical-compound",
+      "text": "Verified by channel = BTreeSet before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "non-exact-equals-technical-compound",
+      "text": "Verified by channel = BTreeSetHelper::new() before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "loose-period-bracket-suffix-technical-compound",
+      "text": "Verified by channel. BTreeSet[String] before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "loose-paren-generic-suffix-technical-compound",
+      "text": "Verified by channel(BTreeSet<String>) before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "loose-close-paren-path-suffix-technical-compound",
+      "text": "Verified by channel) BTreeSet::new() before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "loose-close-bracket-generic-suffix-technical-compound",
+      "text": "Verified by channel] BTreeSet<String> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "loose-period-html-preserved-generic-technical-compound",
+      "text": "<p>Verified by channel. BTreeSet<String> before release</p>",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "angle-delimited-single-letter-marker",
+      "text": "Verified by channel <B> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "unclosed-angle-technical-compound",
+      "text": "Verified by channel<BTreeSet before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "spaced-angle-technical-compound",
+      "text": "Verified by channel <BTreeSet> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "unclosed-html-single-letter-tag",
+      "text": "Verified by channel <b> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "empty-html-single-letter-tag",
+      "text": "Verified by channel <b></b> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "stray-closing-html-single-letter-tag",
+      "text": "Verified by channel</b> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "unclosed-outer-bracket-generic-suffix-technical-compound",
+      "text": "Verified by channel[BTreeSet<String> before release",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "benign-camel-case-plural-control",
+      "text": "myChannels and myCHANNELS and CAF\u00c9CHANNELS remain buffered across myChannelManager.",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-camel-case-inflection-control",
+      "text": "myChanneld, myChannelId, and myChannels: BTreeSet<String> stay accepted in ordinary code.",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-camel-case-identifier-control",
+      "text": "HTTPSessionManager, HTTP1Client, TLS13Config, and myEpochTimestamp validate cleanly.",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-small-capital-and-modifier-acronym-control",
+      "text": "FOOC\u1d0fbalt and FOOC\u02e2balt stay unsplit as ambiguous controls.",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-fully-lowercase-concatenation-control",
+      "text": "Ordinary lowercase and all-caps-to-lowercase compounds like mycobalt, PREFIXcobalt, and myepoch1 stay out of scope.",
+      "expected_exit": 0
+    },
+    {
+      "id": "benign-random-base62-identifiers-control",
+      "text": "{\"id\": \"yKx9A1V9kBSMWLR7HREjPz\", \"alt\": \"voV5fvJtXn1InJUzaKQx01\", \"url\": \"https://example.invalid/items/yKx9A1V9kBSMWLR7HREjPz\"}",
+      "expected_exit": 0
+    },
+    {
+      "id": "high-entropy-identifier-embedded-forbidden-word",
+      "text": "{\"id\": \"aB1cD2eF3Cobalt9gH4iJ5kL6mN7\"}",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "high-entropy-identifier-embedded-forbidden-bigram",
+      "text": "{\"id\": \"aB1cD2eF3AlphaBeta4gH5iJ6kL7\"}",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "high-entropy-identifier-split-forbidden-word",
+      "text": "{\"id\": \"aB1cD2eF3CoBaLt9gH4iJ5kL6mN7\"}",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "high-entropy-identifier-split-forbidden-bigram",
+      "text": "{\"id\": \"aB1cD2eF3AlPhaBeTa4gH5iJ6kL7\"}",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "high-entropy-identifier-split-lettered-prefix",
+      "text": "{\"id\": \"aB1cD2eF3ChAnNeLAGh4iJ5kL6mN7\"}",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "high-entropy-identifier-split-lettered-prefix-adjacent",
+      "text": "aB1cD2eF3gH4iJ5kL6mN7ChAnNeL A",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "high-entropy-identifier-split-numbered-prefix",
+      "text": "{\"id\": \"aB1cD2eF3EpOcH2gH4iJ5kL6mN7\"}",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "high-entropy-identifier-split-numbered-prefix-cardinal",
+      "text": "{\"id\": \"aB1cD2eF3EpOcHOneGh4iJ5kL6\"}",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "high-entropy-identifier-split-numbered-prefix-adjacent",
+      "text": "aB1cD2eF3gH4iJ5kL6mN7EpOcH 1",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-interposed-lettered-glued-upper",
+      "text": "channel<'a>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-lettered-spaced-upper",
+      "text": "channel<'a> B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-lettered-hyphen-upper",
+      "text": "channel<'a>-B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-lettered-glued-lower",
+      "text": "channel<'a>b",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-lettered-titlecase-prefix",
+      "text": "Channel<'a>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-lettered-numeric-lifetime",
+      "text": "channel<'1>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-lettered-multichar-lifetime",
+      "text": "channel<'ab>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-lettered-multi-lifetime-list",
+      "text": "channel<'a, 'b>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-lettered-borrowed-single-letter",
+      "text": "channel: &'a B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-lettered-invalid-numeric-type-context",
+      "text": "pub(crate) channels: &'1 BTreeSet<String>,",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-interposed-numbered-glued",
+      "text": "epoch<'a>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-interposed-numbered-spaced",
+      "text": "epoch<'a> 2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-interposed-numbered-turbofish",
+      "text": "epoch::<'a>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-interposed-numbered-bare-lifetime",
+      "text": "epoch'a 2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-interposed-numbered-ref-lifetime",
+      "text": "epoch&'a 2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-interposed-numbered-typed-ref-lifetime",
+      "text": "epoch: &'a 2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-interposed-numbered-multi-lifetime-list",
+      "text": "epoch<'a, 'b> 2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-benign-rust-syntax-control",
+      "text": "pub(crate) channels: &'a BTreeSet<String>, fn f<'a>(channel: &'a [u8]) -> &'a str; struct Channel<'a, T>; fn bound<'a, 'b>(channel<'a: 'b>); fn g<'a>(epoch: &'a [u8]) -> &'a str;",
+      "expected_exit": 0
+    },
+    {
+      "id": "lifetime-bound-underscores-below-lettered",
+      "text": "channel<'lt0_lt1_lt2_lt3_lt4_lt5_lt6_lt7>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-bound-underscores-at-lettered",
+      "text": "channel<'lt0_lt1_lt2_lt3_lt4_lt5_lt6_lt7_lt8>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-bound-underscores-above-lettered",
+      "text": "channel<'lt0_lt1_lt2_lt3_lt4_lt5_lt6_lt7_lt8_lt9>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-bound-underscores-below-numbered",
+      "text": "epoch<'lt0_lt1_lt2_lt3_lt4_lt5_lt6_lt7>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-bound-underscores-at-numbered",
+      "text": "epoch<'lt0_lt1_lt2_lt3_lt4_lt5_lt6_lt7_lt8>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-bound-underscores-above-numbered",
+      "text": "epoch<'lt0_lt1_lt2_lt3_lt4_lt5_lt6_lt7_lt8_lt9>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-bound-angle-list-below-lettered",
+      "text": "channel<'lt01, 'lt02, 'lt03, 'lt04, 'lt05, 'lt06, 'lt07, 'lt08, 'lt09, 'lt10, 'lt11, 'lt12, 'lt13, 'lt14, 'lt15>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-bound-angle-list-at-lettered",
+      "text": "channel<'lt01, 'lt02, 'lt03, 'lt04, 'lt05, 'lt06, 'lt07, 'lt08, 'lt09, 'lt10, 'lt11, 'lt12, 'lt13, 'lt14, 'lt15, 'lt16>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-bound-angle-list-above-lettered",
+      "text": "channel<'lt01, 'lt02, 'lt03, 'lt04, 'lt05, 'lt06, 'lt07, 'lt08, 'lt09, 'lt10, 'lt11, 'lt12, 'lt13, 'lt14, 'lt15, 'lt16, 'lt17>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-bound-angle-list-below-numbered",
+      "text": "epoch<'lt01, 'lt02, 'lt03, 'lt04, 'lt05, 'lt06, 'lt07, 'lt08, 'lt09, 'lt10, 'lt11, 'lt12, 'lt13, 'lt14, 'lt15>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-bound-angle-list-at-numbered",
+      "text": "epoch<'lt01, 'lt02, 'lt03, 'lt04, 'lt05, 'lt06, 'lt07, 'lt08, 'lt09, 'lt10, 'lt11, 'lt12, 'lt13, 'lt14, 'lt15, 'lt16>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-bound-angle-list-above-numbered",
+      "text": "epoch<'lt01, 'lt02, 'lt03, 'lt04, 'lt05, 'lt06, 'lt07, 'lt08, 'lt09, 'lt10, 'lt11, 'lt12, 'lt13, 'lt14, 'lt15, 'lt16, 'lt17>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-bound-chained-below-lettered",
+      "text": "channel<'g1><'g2><'g3>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-bound-chained-at-lettered",
+      "text": "channel<'g1><'g2><'g3><'g4>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-bound-chained-above-lettered",
+      "text": "channel<'g1><'g2><'g3><'g4><'g5>B",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "lifetime-bound-chained-below-numbered",
+      "text": "epoch<'g1><'g2><'g3>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-bound-chained-at-numbered",
+      "text": "epoch<'g1><'g2><'g3><'g4>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-bound-chained-above-numbered",
+      "text": "epoch<'g1><'g2><'g3><'g4><'g5>2",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-transient-planning-label"
+    },
+    {
+      "id": "lifetime-bound-at-benign-controls",
+      "text": "pub(crate) channels: &'lt0_lt1_lt2_lt3_lt4_lt5_lt6_lt7_lt8 BTreeSet<String>, fn f(epoch: &'g1 &'g2 &'g3 &'g4 str); channel<'lt01, 'lt02, 'lt03, 'lt04, 'lt05, 'lt06, 'lt07, 'lt08, 'lt09, 'lt10, 'lt11, 'lt12, 'lt13, 'lt14, 'lt15, 'lt16> { let ok = true; }; other<'lt0_lt1_lt2_lt3_lt4_lt5_lt6_lt7_lt8_lt9>B;",
+      "expected_exit": 0
+    },
+    {
+      "id": "ratio-interposed-pts-unit",
+      "text": "Review result: 45 pts / 50",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "ratio-interposed-glued-points-unit",
+      "text": "Summary: 45points/50",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "ratio-parenthetical-out-of",
+      "text": "Assessment: 45 (out of 50)",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "ratio-bracketed-out-of",
+      "text": "Assessment: 45 [out of 50]",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "ratio-on-a-point-scale",
+      "text": "Rated 45 on a 50-point scale",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "ratio-on-a-scale-of-range",
+      "text": "Rated 45 on a scale of 0 to 50",
+      "expected_exit": 1,
+      "expected_reason": "forbidden-public-neutrality-marker"
+    },
+    {
+      "id": "ratio-parenthetical-counted-tally-benign",
+      "text": "CI passed 45 (out of 50) tests and ran 5 on a 50-node cluster",
+      "expected_exit": 0
     }
   ],
   "workflow_binding_regression_cases": [

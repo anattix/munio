@@ -1,4 +1,4 @@
-//! Bounded Git range, patch, historical blob, DCO, and repository tree scanning.
+//! Git range, DCO, patch, historical blob, identity, and repository tree hygiene scanners.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -9,11 +9,19 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::budget::{
-    DEFAULT_GIT_COMMAND_TIMEOUT, MAX_GIT_STDERR_BYTES, MAX_HYGIENE_AGGREGATE_BYTES,
-    MAX_HYGIENE_FILE_BYTES, read_bounded, read_file_bounded,
+    MAX_HYGIENE_AGGREGATE_BYTES, MAX_HYGIENE_FILE_BYTES, read_bounded, read_file_bounded,
 };
-use super::matching::validate_text_neutrality_with_policy;
+use super::matching::{
+    TreeScanCache, validate_text_neutrality_with_policy,
+    validate_text_neutrality_with_policy_cached,
+};
 use super::policy::TextHygienePolicy;
+
+/// Maximum stderr bytes collected from a single bounded Git subprocess (1 MiB).
+pub(super) const MAX_GIT_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Default wall-clock timeout for a single bounded Git subprocess.
+pub(super) const DEFAULT_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) fn parse_dco_signoff_line<'a>(
     line: &'a str,
@@ -464,10 +472,11 @@ pub(super) fn validate_git_patch_added_content_with_limit(
     let mut current_added = String::new();
     let mut total_added_bytes: usize = 0;
     let mut new_rem: usize = 0;
+    let mut scan_cache = TreeScanCache::default();
 
-    let flush_file = |added: &mut String| -> Result<(), String> {
+    let mut flush_file = |added: &mut String| -> Result<(), String> {
         if !added.is_empty() {
-            validate_text_neutrality_with_policy(added, policy)?;
+            validate_text_neutrality_with_policy_cached(added, policy, &mut scan_cache)?;
             added.clear();
         }
         Ok(())
@@ -845,6 +854,7 @@ pub(super) fn validate_git_historical_blobs_with_budget(
 ) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     let mut total_bytes = 0usize;
+    let mut scan_cache = TreeScanCache::default();
     for (new_mode, new_oid, path) in entries {
         if new_mode == "160000" {
             return Err("unsupported-gitlink-entry".to_owned());
@@ -869,9 +879,14 @@ pub(super) fn validate_git_historical_blobs_with_budget(
         if new_mode == "120000" {
             let target = std::str::from_utf8(&blob_bytes)
                 .map_err(|_| "invalid-utf8-repository-file".to_owned())?;
-            validate_text_neutrality_with_policy(target, policy)?;
+            validate_text_neutrality_with_policy_cached(target, policy, &mut scan_cache)?;
         } else {
-            validate_file_bytes_content(Path::new(path), &blob_bytes, policy)?;
+            validate_file_bytes_content_cached(
+                Path::new(path),
+                &blob_bytes,
+                policy,
+                &mut scan_cache,
+            )?;
         }
     }
     Ok(())
@@ -907,9 +922,19 @@ pub(super) fn has_valid_binary_magic(path: &Path, bytes: &[u8]) -> bool {
 
 /// Extract printable ASCII runs (`>= 3` bytes) from raw binary bytes and validate them
 /// against the public-text hygiene policy before failing closed on unverifiable binary formats.
+#[cfg(test)]
 pub(super) fn scan_printable_ascii_runs(
     bytes: &[u8],
     policy: &TextHygienePolicy,
+) -> Result<(), String> {
+    let mut scan_cache = TreeScanCache::default();
+    scan_printable_ascii_runs_cached(bytes, policy, &mut scan_cache)
+}
+
+fn scan_printable_ascii_runs_cached(
+    bytes: &[u8],
+    policy: &TextHygienePolicy,
+    scan_cache: &mut TreeScanCache,
 ) -> Result<(), String> {
     let mut run = String::new();
     for &b in bytes {
@@ -917,26 +942,27 @@ pub(super) fn scan_printable_ascii_runs(
             run.push(char::from(b));
         } else {
             if run.len() >= 3 {
-                validate_text_neutrality_with_policy(&run, policy)?;
+                validate_text_neutrality_with_policy_cached(&run, policy, scan_cache)?;
             }
             run.clear();
         }
     }
     if run.len() >= 3 {
-        validate_text_neutrality_with_policy(&run, policy)?;
+        validate_text_neutrality_with_policy_cached(&run, policy, scan_cache)?;
     }
     Ok(())
 }
 
 /// Validate raw file bytes against the full repository file policy: text neutrality,
 /// bidi controls, binary file rejection, strict UTF-8, and control-character rejection.
-pub(super) fn validate_file_bytes_content(
+fn validate_file_bytes_content_cached(
     path: &Path,
     bytes: &[u8],
     policy: &TextHygienePolicy,
+    scan_cache: &mut TreeScanCache,
 ) -> Result<(), String> {
     if let Ok(content) = std::str::from_utf8(bytes) {
-        validate_text_neutrality_with_policy(content, policy)?;
+        validate_text_neutrality_with_policy_cached(content, policy, scan_cache)?;
         if is_known_binary_extension(path) {
             if has_valid_binary_magic(path, bytes) {
                 return Err("unverifiable-binary-file".to_owned());
@@ -951,7 +977,7 @@ pub(super) fn validate_file_bytes_content(
         }
         return Ok(());
     }
-    scan_printable_ascii_runs(bytes, policy)?;
+    scan_printable_ascii_runs_cached(bytes, policy, scan_cache)?;
     if is_known_binary_extension(path) && has_valid_binary_magic(path, bytes) {
         return Err("unverifiable-binary-file".to_owned());
     }
@@ -960,6 +986,7 @@ pub(super) fn validate_file_bytes_content(
 
 /// Scan a repository file against the text hygiene policy, failing closed on oversized
 /// files, binary files, non-UTF-8 files, and control characters (other than TAB, LF, and CR).
+#[cfg(test)]
 pub(super) fn scan_file_bytes_with_budget(
     path: &Path,
     policy: &TextHygienePolicy,
@@ -967,12 +994,31 @@ pub(super) fn scan_file_bytes_with_budget(
     max_file_bytes: usize,
     max_aggregate_bytes: usize,
 ) -> Result<(), String> {
+    let mut scan_cache = TreeScanCache::default();
+    scan_file_bytes_with_budget_cached(
+        path,
+        policy,
+        total_bytes,
+        max_file_bytes,
+        max_aggregate_bytes,
+        &mut scan_cache,
+    )
+}
+
+fn scan_file_bytes_with_budget_cached(
+    path: &Path,
+    policy: &TextHygienePolicy,
+    total_bytes: &mut usize,
+    max_file_bytes: usize,
+    max_aggregate_bytes: usize,
+    scan_cache: &mut TreeScanCache,
+) -> Result<(), String> {
     let bytes = read_file_bounded(path, max_file_bytes)?;
     *total_bytes = total_bytes.saturating_add(bytes.len());
     if *total_bytes > max_aggregate_bytes {
         return Err("oversized-hygiene-input".to_owned());
     }
-    validate_file_bytes_content(path, &bytes, policy)
+    validate_file_bytes_content_cached(path, &bytes, policy, scan_cache)
 }
 
 #[cfg(test)]
@@ -995,12 +1041,13 @@ pub(super) fn scan_git_ls_files_output(
     policy: &TextHygienePolicy,
 ) -> Result<(), String> {
     let mut total_bytes = 0usize;
+    let mut scan_cache = TreeScanCache::default();
     for raw_rel in raw_nul_paths.split(|&b| b == 0) {
         if raw_rel.is_empty() {
             continue;
         }
         let rel = std::str::from_utf8(raw_rel).map_err(|_| "non-utf8-tracked-path".to_owned())?;
-        validate_text_neutrality_with_policy(rel, policy)?;
+        validate_text_neutrality_with_policy_cached(rel, policy, &mut scan_cache)?;
         let full = dir.join(rel);
         let meta = match fs::symlink_metadata(&full) {
             Ok(m) => m,
@@ -1011,14 +1058,19 @@ pub(super) fn scan_git_ls_files_output(
         };
         if meta.file_type().is_symlink() {
             let target = fs::read_link(&full).map_err(|e| format!("io-error: {e}"))?;
-            validate_text_neutrality_with_policy(&target.to_string_lossy(), policy)?;
+            validate_text_neutrality_with_policy_cached(
+                &target.to_string_lossy(),
+                policy,
+                &mut scan_cache,
+            )?;
         } else if meta.file_type().is_file() {
-            scan_file_bytes_with_budget(
+            scan_file_bytes_with_budget_cached(
                 &full,
                 policy,
                 &mut total_bytes,
                 MAX_HYGIENE_FILE_BYTES,
                 MAX_HYGIENE_AGGREGATE_BYTES,
+                &mut scan_cache,
             )?;
         } else if meta.file_type().is_dir() {
             return Err("unsupported-gitlink-entry".to_owned());
@@ -1063,7 +1115,8 @@ pub(super) fn scan_tree_for_internal_endpoints_with_git(
         return scan_git_ls_files_output(dir, &stdout, policy);
     }
     let mut total_bytes = 0usize;
-    scan_dir_no_symlinks_with_budget(dir, policy, true, &mut total_bytes)
+    let mut scan_cache = TreeScanCache::default();
+    scan_dir_no_symlinks_with_budget_cached(dir, policy, true, &mut total_bytes, &mut scan_cache)
 }
 
 #[cfg(test)]
@@ -1073,14 +1126,16 @@ pub(super) fn scan_dir_no_symlinks(
     is_root: bool,
 ) -> Result<(), String> {
     let mut total_bytes = 0usize;
-    scan_dir_no_symlinks_with_budget(dir, policy, is_root, &mut total_bytes)
+    let mut scan_cache = TreeScanCache::default();
+    scan_dir_no_symlinks_with_budget_cached(dir, policy, is_root, &mut total_bytes, &mut scan_cache)
 }
 
-pub(super) fn scan_dir_no_symlinks_with_budget(
+fn scan_dir_no_symlinks_with_budget_cached(
     dir: &Path,
     policy: &TextHygienePolicy,
     is_root: bool,
     total_bytes: &mut usize,
+    scan_cache: &mut TreeScanCache,
 ) -> Result<(), String> {
     let mut entries: Vec<fs::DirEntry> = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| format!("io-error: {e}"))? {
@@ -1092,23 +1147,28 @@ pub(super) fn scan_dir_no_symlinks_with_budget(
         if is_root && (name == ".git" || name == "target") {
             continue;
         }
-        validate_text_neutrality_with_policy(&name.to_string_lossy(), policy)?;
+        validate_text_neutrality_with_policy_cached(&name.to_string_lossy(), policy, scan_cache)?;
         let file_type = entry.file_type().map_err(|e| format!("io-error: {e}"))?;
         let path = entry.path();
         if file_type.is_symlink() {
             let target = fs::read_link(&path).map_err(|e| format!("io-error: {e}"))?;
-            validate_text_neutrality_with_policy(&target.to_string_lossy(), policy)?;
+            validate_text_neutrality_with_policy_cached(
+                &target.to_string_lossy(),
+                policy,
+                scan_cache,
+            )?;
             continue;
         }
         if file_type.is_dir() {
-            scan_dir_no_symlinks_with_budget(&path, policy, false, total_bytes)?;
+            scan_dir_no_symlinks_with_budget_cached(&path, policy, false, total_bytes, scan_cache)?;
         } else if file_type.is_file() {
-            scan_file_bytes_with_budget(
+            scan_file_bytes_with_budget_cached(
                 &path,
                 policy,
                 total_bytes,
                 MAX_HYGIENE_FILE_BYTES,
                 MAX_HYGIENE_AGGREGATE_BYTES,
+                scan_cache,
             )?;
         }
     }

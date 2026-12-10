@@ -717,6 +717,8 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/hygiene/markup.rs",
         "xtask/src/hygiene/normalize.rs",
         "xtask/src/hygiene/ratios.rs",
+        "xtask/src/hygiene/encoded.rs",
+        "xtask/src/hygiene/lifetimes.rs",
         "xtask/src/hygiene/matching.rs",
         "xtask/src/hygiene/git.rs",
         "xtask/src/evidence.rs",
@@ -2062,8 +2064,10 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         .map_err(|e| format!("read pinned rules: {e}"))?;
     let rules_path = tmp.join("synthetic-regression-rules.toml");
     let synthetic_extra = format!(
-        "{pinned_raw}\nterm_sha256 = {}\nlettered_prefix_sha256 = {}\nnumbered_prefix_sha256 = {}:1\nforbidden_domain = corp.example.invalid\nratio_denominator = 50\n",
+        "{pinned_raw}\nterm_sha256 = {}\nterm_sha256 = {}\nterm_sha256 = {}\nlettered_prefix_sha256 = {}\nnumbered_prefix_sha256 = {}:1\nforbidden_domain = corp.example.invalid\nratio_denominator = 50\n",
         munio_crypto::digest::sha256(b"cobalt").to_hex(),
+        munio_crypto::digest::sha256(b"bramble").to_hex(),
+        munio_crypto::digest::sha256(b"alpha beta").to_hex(),
         munio_crypto::digest::sha256(b"channel").to_hex(),
         munio_crypto::digest::sha256(b"epoch").to_hex(),
     );
@@ -2072,10 +2076,27 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         .to_str()
         .ok_or_else(|| "non-utf8-regression-rules-path".to_owned())?;
 
+    let fixture_case_file = tmp.join("fixture-case.txt");
+    let fixture_case_file_str = fixture_case_file
+        .to_str()
+        .ok_or_else(|| "non-utf8-fixture-case-file".to_owned())?;
     for (id, text, expected_exit, expected_reason) in &cases {
         let res = xtask::run(["hygiene", "--rules-file", rules_str, "--check-text", text]);
+        fs::write(&fixture_case_file, text).map_err(|e| e.to_string())?;
+        let file_res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            rules_str,
+            "--check-text-file",
+            fixture_case_file_str,
+        ]);
         if *expected_exit == 0 {
             assert_eq!(res, Ok(()), "expected benign fixture `{id}` to pass");
+            assert_eq!(
+                file_res,
+                Ok(()),
+                "expected benign fixture `{id}` to pass via --check-text-file"
+            );
         } else {
             let reason = expected_reason
                 .as_deref()
@@ -2087,6 +2108,18 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
                     "unexpected error reason for fixture `{id}`"
                 ),
                 Ok(()) => return Err(format!("expected negative fixture `{id}` to fail")),
+            }
+            match file_res {
+                Err(err) => assert_eq!(
+                    err.reason(),
+                    reason,
+                    "unexpected --check-text-file error reason for fixture `{id}`"
+                ),
+                Ok(()) => {
+                    return Err(format!(
+                        "expected negative fixture `{id}` to fail via --check-text-file"
+                    ));
+                }
             }
         }
     }
@@ -2145,6 +2178,293 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         Ok(()) => return Err("expected root-relative --check-text-file rejection".to_owned()),
     }
 
+    // Leading-word camelCase concatenations must be rejected through BOTH `--check-text-file`
+    // and `--check-text-stdin`, while benign camelCase identifiers pass both modes.
+    let camel_bad_input = tmp.join("camel-bad.md");
+    fs::write(&camel_bad_input, "Review helper myCobalt and myChannelA\n")
+        .map_err(|e| e.to_string())?;
+    match xtask::run([
+        "hygiene",
+        "--root",
+        tmp_str,
+        "--rules-file",
+        "synthetic-regression-rules.toml",
+        "--check-text-file",
+        "camel-bad.md",
+    ]) {
+        Err(err) => assert_eq!(err.reason(), "forbidden-public-neutrality-marker"),
+        Ok(()) => {
+            return Err(
+                "expected --check-text-file rejection for leading-word camelCase label".to_owned(),
+            );
+        }
+    }
+    let camel_good_input = tmp.join("camel-good.md");
+    fs::write(
+        &camel_good_input,
+        "myChannels and myChannelId and myEpochTimestamp stay clean.\n",
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        xtask::run([
+            "hygiene",
+            "--root",
+            tmp_str,
+            "--rules-file",
+            "synthetic-regression-rules.toml",
+            "--check-text-file",
+            "camel-good.md",
+        ]),
+        Ok(())
+    );
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    let run_stdin = |payload: &str| -> Result<std::process::Output, String> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(xtask_bin)
+            .args([
+                "hygiene",
+                "--root",
+                tmp_str,
+                "--rules-file",
+                "synthetic-regression-rules.toml",
+                "--check-text-stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn xtask --check-text-stdin: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(payload.as_bytes())
+                .map_err(|e| format!("write xtask stdin: {e}"))?;
+        }
+        child
+            .wait_with_output()
+            .map_err(|e| format!("wait xtask --check-text-stdin: {e}"))
+    };
+    let bad_stdin = run_stdin("Review helper myCobalt before release\n")?;
+    assert!(
+        !bad_stdin.status.success(),
+        "expected --check-text-stdin rejection for leading-word camelCase label"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_stdin.stderr).contains("forbidden-public-neutrality-marker"),
+        "expected neutrality marker reason on stderr, got: {}",
+        String::from_utf8_lossy(&bad_stdin.stderr)
+    );
+    let bad_stdin_numbered = run_stdin("Deliverable for myEpoch1 before release\n")?;
+    assert!(
+        !bad_stdin_numbered.status.success(),
+        "expected --check-text-stdin rejection for leading-word camelCase numbered label"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_stdin_numbered.stderr)
+            .contains("forbidden-transient-planning-label"),
+        "expected transient planning reason on stderr, got: {}",
+        String::from_utf8_lossy(&bad_stdin_numbered.stderr)
+    );
+    let good_stdin = run_stdin("myChannels, myChanneld, and myEpochTimestamp stay clean.\n")?;
+    assert!(
+        good_stdin.status.success(),
+        "expected --check-text-stdin acceptance for benign camelCase controls, stderr: {}",
+        String::from_utf8_lossy(&good_stdin.stderr)
+    );
+    // Mixed separator + case operands and collapsed case-segment probes must also reject through
+    // BOTH `--check-text-file` and `--check-text-stdin`, while paired benign controls pass.
+    for (file_name, payload, expected_reason) in [
+        (
+            "mixed-epoch-1helper.md",
+            "Deliverable for myEpoch 1Helper before release\n",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "mixed-channel-ahelper.md",
+            "Verified by myChannel AHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "collapsed-boundary-term.md",
+            "Review helper myCo BaltHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "collapsed-tri-segment-term.md",
+            "Review helper myCoBaLtHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "acronym-cyrillic-term.md",
+            "Review helper FOOC\u{043E}balt before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "collapsed-leetspeak-term.md",
+            "Review helper myCoB4ltHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "bigram-leetspeak-term.md",
+            "Review helper AlPha B3ta before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "enclosed-uppercase-term.md",
+            "Review helper my\u{24B8}obalt before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "extended-technical-compound.md",
+            "Verified by myChannel: BTreeSetHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "multiword-right-split.md",
+            "Review helper myAlpha BeTaHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "multiword-left-split.md",
+            "Review helper myAlPha BetaHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "multiword-both-split.md",
+            "Review helper myAlPha BeTaHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "collapsed-four-segment-term.md",
+            "Review helper myBrAmBlEHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "collapsed-acronym-split-term.md",
+            "Review helper myBrAmBLe and fooBRaMbLe before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "intratoken-multiword-left-split.md",
+            "Review helper myAlPhaBetaHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "intratoken-multiword-right-split.md",
+            "Review helper myAlphaBeTaHelper before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "split-lettered-prefix-inline.md",
+            "Verified by myChanNelA before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "split-lettered-prefix-spaced.md",
+            "Verified by myChanNel A before release\n",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "split-numbered-prefix-inline.md",
+            "Deliverable for myEpOch1 before release\n",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "split-numbered-prefix-spaced.md",
+            "Deliverable for myEpOch 1 before release\n",
+            "forbidden-transient-planning-label",
+        ),
+    ] {
+        let p = tmp.join(file_name);
+        fs::write(&p, payload).map_err(|e| e.to_string())?;
+        match xtask::run([
+            "hygiene",
+            "--root",
+            tmp_str,
+            "--rules-file",
+            "synthetic-regression-rules.toml",
+            "--check-text-file",
+            file_name,
+        ]) {
+            Err(err) => assert_eq!(
+                err.reason(),
+                expected_reason,
+                "unexpected reason for --check-text-file {file_name}"
+            ),
+            Ok(()) => {
+                return Err(format!(
+                    "expected --check-text-file rejection for `{file_name}`"
+                ));
+            }
+        }
+        let out = run_stdin(payload)?;
+        assert!(
+            !out.status.success(),
+            "expected --check-text-stdin rejection for `{file_name}`"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected_reason),
+            "expected `{expected_reason}` on stderr for `{file_name}`, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Exercise every lifetime-interposition fixture case (both negative and benign control)
+    // through `--check-text-stdin` in addition to `--check-text` and `--check-text-file` above.
+    let mut lifetime_stdin_checked = 0usize;
+    for (id, text, expected_exit, expected_reason) in &cases {
+        if !id.starts_with("lifetime-") {
+            continue;
+        }
+        lifetime_stdin_checked += 1;
+        let out = run_stdin(text)?;
+        if *expected_exit == 0 {
+            assert!(
+                out.status.success(),
+                "expected --check-text-stdin acceptance for `{id}`, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            let reason = expected_reason
+                .as_deref()
+                .ok_or_else(|| format!("missing expected_reason for `{id}`"))?;
+            assert!(
+                !out.status.success(),
+                "expected --check-text-stdin rejection for `{id}`"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(reason),
+                "expected `{reason}` on stderr for `{id}`, got: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    assert!(
+        lifetime_stdin_checked >= 37,
+        "expected >= 37 lifetime fixture cases verified through stdin, got {lifetime_stdin_checked}"
+    );
+
+    let mixed_good_input = tmp.join("mixed-good.md");
+    let mixed_good_payload = "gardenHelper, myAlphaGammaHelper, myChanNels, myCHANNELS, myChanNel: BTreeSet<String>, myEpochTimestamp, myChannelId, HTTPSessionManager, and CAF\u{00C9}CHANNELS stay clean.\n";
+    fs::write(&mixed_good_input, mixed_good_payload).map_err(|e| e.to_string())?;
+    assert_eq!(
+        xtask::run([
+            "hygiene",
+            "--root",
+            tmp_str,
+            "--rules-file",
+            "synthetic-regression-rules.toml",
+            "--check-text-file",
+            "mixed-good.md",
+        ]),
+        Ok(())
+    );
+    let mixed_good_stdin = run_stdin(mixed_good_payload)?;
+    assert!(
+        mixed_good_stdin.status.success(),
+        "expected --check-text-stdin acceptance for paired benign controls, stderr: {}",
+        String::from_utf8_lossy(&mixed_good_stdin.stderr)
+    );
+
     // Repository walker also catches forbidden content inside HTML comments.
     let walker_root = tmp.join("walker-markup");
     for rel in [
@@ -2192,6 +2512,69 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
     match xtask::run(["hygiene", "--check-text", &family_probe]) {
         Err(err) => assert_eq!(err.reason(), "forbidden-public-neutrality-marker"),
         Ok(()) => return Err("expected CLI rejection for public product family".to_owned()),
+    }
+
+    // Production rules accept seeded high-entropy base64/PEM fixtures at 1.6 KB, 16 KB, and
+    // 64 KB via `--check-text-file` without false positives or work-budget exhaustion.
+    const B64_ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (label, raw_bytes, seed) in [
+        ("b64-1600.pem", 1_200usize, 7u64),
+        ("b64-16k.pem", 12_000, 1),
+        ("b64-64k.pem", 48_000, 2),
+    ] {
+        let mut st = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut raw = Vec::with_capacity(raw_bytes);
+        for _ in 0..raw_bytes {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            raw.push((st & 0xFF) as u8);
+        }
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        let mut col = 0usize;
+        for chunk in raw.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            let quad = [
+                B64_ALPHABET[((triple >> 18) & 0x3F) as usize] as char,
+                B64_ALPHABET[((triple >> 12) & 0x3F) as usize] as char,
+                if chunk.len() > 1 {
+                    B64_ALPHABET[((triple >> 6) & 0x3F) as usize] as char
+                } else {
+                    '='
+                },
+                if chunk.len() > 2 {
+                    B64_ALPHABET[(triple & 0x3F) as usize] as char
+                } else {
+                    '='
+                },
+            ];
+            for ch in quad {
+                pem.push(ch);
+                col += 1;
+                if col == 64 {
+                    pem.push('\n');
+                    col = 0;
+                }
+            }
+        }
+        if col > 0 {
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        let pem_path = tmp.join(label);
+        fs::write(&pem_path, &pem).map_err(|e| e.to_string())?;
+        let pem_str = pem_path
+            .to_str()
+            .ok_or_else(|| "non-utf8-pem-path".to_owned())?;
+        assert_eq!(
+            xtask::run(["hygiene", "--check-text-file", pem_str]),
+            Ok(()),
+            "expected production hygiene --check-text-file to accept high-entropy PEM `{label}`"
+        );
     }
 
     let _ = fs::remove_dir_all(&tmp);
@@ -6505,8 +6888,8 @@ fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), Str
 }
 
 /// Verifies exact pinned entries in `ci/hygiene-rules.toml` and CLI `--rules-file` policy-loading
-/// enforcement (narrowing accepted, widening rejected). Does not claim matcher consumption, which
-/// is deferred to a separate change.
+/// and runtime matcher enforcement (narrowing accepted and actively revokes exempted compounds;
+/// widening rejected).
 #[test]
 fn pinned_hygiene_rules_technical_compound_exemptions_match_exact_set() -> Result<(), String> {
     let root = repo_root()?;
@@ -6533,41 +6916,71 @@ fn pinned_hygiene_rules_technical_compound_exemptions_match_exact_set() -> Resul
         "ci/hygiene-rules.toml technical_compound_exemption set must stay explicitly pinned"
     );
 
-    // Narrowing exemptions via `--rules-file` succeeds; widening fails closed with
-    // `hygiene-rules-weakened`. Using `--check-text` avoids any child stdin-pipe race when
-    // baseline enforcement exits before reading text input.
+    // Narrowing exemptions via `--rules-file` succeeds and actively revokes the removed exemption
+    // during matching; widening fails closed with `hygiene-rules-weakened`. Using `--check-text`
+    // avoids any child stdin-pipe race when baseline enforcement exits before reading text input.
     let tmp = create_private_temp_dir("munio-hygiene-exemption-baseline")?;
     let _guard = TempDirGuard(tmp.clone());
 
+    let synthetic_prefix = munio_crypto::digest::sha256(b"channel").to_hex();
+    let baseline_plus_synthetic =
+        format!("{rules_raw}\nlettered_prefix_sha256 = {synthetic_prefix}\n");
+    let baseline_path = tmp.join("baseline_synthetic.toml");
+    fs::write(&baseline_path, &baseline_plus_synthetic)
+        .map_err(|e| format!("write baseline synthetic rules: {e}"))?;
+
     let narrowed_path = tmp.join("narrowed.toml");
-    let narrowed_rules = rules_raw.replace("technical_compound_exemption = v+table\n", "");
-    assert_ne!(narrowed_rules, rules_raw);
+    let narrowed_rules =
+        baseline_plus_synthetic.replace("technical_compound_exemption = v+table\n", "");
+    assert_ne!(narrowed_rules, baseline_plus_synthetic);
     fs::write(&narrowed_path, &narrowed_rules).map_err(|e| format!("write narrowed rules: {e}"))?;
 
     let widened_path = tmp.join("widened.toml");
     let widened_rules = format!("{rules_raw}\ntechnical_compound_exemption = x+custom\n");
     fs::write(&widened_path, &widened_rules).map_err(|e| format!("write widened rules: {e}"))?;
 
-    let run_check_text = |rules_file: &Path| -> Result<std::process::Output, String> {
+    let run_check_text = |text: &str, rules_file: &Path| -> Result<std::process::Output, String> {
         Command::new(env!("CARGO_BIN_EXE_xtask"))
-            .args([
-                "hygiene",
-                "--check-text",
-                "clean public documentation",
-                "--rules-file",
-            ])
+            .args(["hygiene", "--check-text", text, "--rules-file"])
             .arg(rules_file)
             .output()
             .map_err(|e| format!("run xtask hygiene: {e}"))
     };
 
-    let narrowed_out = run_check_text(&narrowed_path)?;
+    // Baseline policy accepts `channel: VTable` because `v+table` is exempted in single-line code.
+    let baseline_vtable = run_check_text("channel: VTable", &baseline_path)?;
     assert!(
-        narrowed_out.status.success(),
-        "narrowed technical_compound_exemption set must pass baseline check: {}",
-        String::from_utf8_lossy(&narrowed_out.stderr)
+        baseline_vtable.status.success(),
+        "baseline technical_compound_exemption must exempt `channel: VTable`: {}",
+        String::from_utf8_lossy(&baseline_vtable.stderr)
     );
-    let widened_out = run_check_text(&widened_path)?;
+
+    // Narrowed policy (without `v+table`) passes baseline loading on clean text, still exempts
+    // `channel: CStr`, and rejects `channel: VTable` at runtime.
+    let narrowed_clean = run_check_text("clean public documentation", &narrowed_path)?;
+    assert!(
+        narrowed_clean.status.success(),
+        "narrowed technical_compound_exemption set must pass baseline check: {}",
+        String::from_utf8_lossy(&narrowed_clean.stderr)
+    );
+    let narrowed_cstr = run_check_text("channel: CStr", &narrowed_path)?;
+    assert!(
+        narrowed_cstr.status.success(),
+        "remaining technical_compound_exemption must still exempt `channel: CStr`: {}",
+        String::from_utf8_lossy(&narrowed_cstr.stderr)
+    );
+    let narrowed_vtable = run_check_text("channel: VTable", &narrowed_path)?;
+    assert!(
+        !narrowed_vtable.status.success(),
+        "removing v+table via --rules-file must reject `channel: VTable` at runtime"
+    );
+    let narrowed_vtable_stderr = String::from_utf8_lossy(&narrowed_vtable.stderr);
+    assert!(
+        narrowed_vtable_stderr.contains("forbidden-public-neutrality-marker"),
+        "expected forbidden-public-neutrality-marker, got: {narrowed_vtable_stderr}"
+    );
+
+    let widened_out = run_check_text("clean public documentation", &widened_path)?;
     assert!(
         !widened_out.status.success(),
         "widened technical_compound_exemption set must fail closed"
@@ -6578,4 +6991,796 @@ fn pinned_hygiene_rules_technical_compound_exemptions_match_exact_set() -> Resul
         "expected hygiene-rules-weakened, got: {widened_stderr}"
     );
     Ok(())
+}
+
+#[test]
+fn hygiene_cli_file_and_stdin_enforce_oversegmented_encoded_and_prose_boundaries()
+-> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = create_private_temp_dir("munio-hygiene-cli-boundaries")?;
+    let _guard = TempDirGuard(tmp.clone());
+
+    let root = repo_root()?;
+    let pinned_rules = root.join("ci/hygiene-rules.toml");
+    let pinned_rules_str = pinned_rules
+        .to_str()
+        .ok_or_else(|| "non-utf8-pinned-rules-path".to_owned())?;
+    let pinned_raw = fs::read_to_string(&pinned_rules).map_err(|e| e.to_string())?;
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+
+    // Synthetic additive rules extending unmodified ci/hygiene-rules.toml without embedding or
+    // reconstructing any real prohibited terms in executable test fixtures:
+    // - `zzzq` (4-byte short term): SHA-256 = e6c3c6f2... (computed below via rules file or known digest)
+    // - `channel` (lettered prefix), `epoch:1` (numbered prefix), `cobalt` (term), `alpha beta` (multiword).
+    // Use plaintext terms/prefixes where applicable and synthetic SHA-256 digests matching the
+    // pinned baseline format.
+    let ext_rules_path = tmp.join("extended-boundary-rules.toml");
+    fs::write(
+        &ext_rules_path,
+        format!(
+            "{pinned_raw}\n\
+term = zzzq\n\
+term = alpha beta\n\
+term_sha256 = a2bdc78162b620e9e831d1943a8320b320affa98a52441155013b6d6f0f95246\n\
+lettered_prefix_sha256 = 69e36568cd8b4659389b9fcfbe1167547f6421e78168bfb439dada2ffddb0146\n\
+numbered_prefix_sha256 = afc9b31d9f3f3645ae563606e1ddbe4b0e72b247e3bc9dff6251f5ee8961ae48:1\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let ext_rules_str = ext_rules_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-ext-rules-path".to_owned())?;
+
+    let run_file_and_stdin = |rules: &str, payload: &str| -> Result<(bool, bool, String), String> {
+        let sample_path = tmp.join("sample.txt");
+        fs::write(&sample_path, payload).map_err(|e| e.to_string())?;
+        let sample_str = sample_path
+            .to_str()
+            .ok_or_else(|| "non-utf8-sample-path".to_owned())?;
+        let file_out = Command::new(xtask_bin)
+            .args([
+                "hygiene",
+                "--rules-file",
+                rules,
+                "--check-text-file",
+                sample_str,
+            ])
+            .output()
+            .map_err(|e| format!("spawn xtask hygiene --check-text-file: {e}"))?;
+
+        let mut child = Command::new(xtask_bin)
+            .args(["hygiene", "--rules-file", rules, "--check-text-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn xtask hygiene --check-text-stdin: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(payload.as_bytes())
+                .map_err(|e| format!("write stdin: {e}"))?;
+        }
+        let stdin_out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait xtask hygiene --check-text-stdin: {e}"))?;
+        let stderr = format!(
+            "file={} stdin={}",
+            String::from_utf8_lossy(&file_out.stderr).trim(),
+            String::from_utf8_lossy(&stdin_out.stderr).trim()
+        );
+        Ok((
+            file_out.status.success(),
+            stdin_out.status.success(),
+            stderr,
+        ))
+    };
+
+    // Unmodified production policy accepts valid PEM blocks, canonical base64 runs, and code-syntax
+    // technical compounds via both `--check-text-file` and `--check-text-stdin`.
+    for benign in [
+        "-----BEGIN CERTIFICATE-----\naB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV\n1wX2yZ3aB4cD5eF6gH7iJ8kL9mN0oP1q\n-----END CERTIFICATE-----\n",
+        "digest=aB1cD2eF3gH4+iJ5kL6mN7oP8/qR9sT0uV1wXw==\n",
+        "myChannels: BTreeSet<String>\n",
+        "channel: VTable\n",
+        "let seen_channels = BTreeSet::new();\n",
+        "route(channel, BTreeMap::new());\n",
+    ] {
+        let (file_ok, stdin_ok, stderr) = run_file_and_stdin(pinned_rules_str, benign)?;
+        if !file_ok || !stdin_ok {
+            return Err(format!(
+                "expected unmodified ci/hygiene-rules.toml to accept `{benign}` via file/stdin: {stderr}"
+            ));
+        }
+    }
+
+    // Synthetic policy accepts valid angle-delimited technical compounds, assignment/argument
+    // technical compounds, and ordinary paired single-letter HTML tags via both CLI paths.
+    for benign_ext in [
+        "channel<BTreeSet>\n",
+        "channel<BTreeSet<String>>\n",
+        "let seen_channels = BTreeSet::new();\n",
+        "foo(channel, BTreeMap::new());\n",
+        "<p>channel</p>\n",
+        "<b>channel</b>\n",
+        "channel <b>bold</b>\n",
+        "channel <a href=\"https://example.com\">link</a>\n",
+    ] {
+        let (file_ok, stdin_ok, stderr) = run_file_and_stdin(ext_rules_str, benign_ext)?;
+        if !file_ok || !stdin_ok {
+            return Err(format!(
+                "expected extended rules to accept `{benign_ext}` via file/stdin: {stderr}"
+            ));
+        }
+    }
+
+    // Over-segmented (>16 segments) trailing prefixes, bare dense alphanumeric identifiers,
+    // markers glued after `=` padding, start/end short markers on validated base64 runs, and
+    // prose comma/period punctuation before technical compounds must fail closed via both paths.
+    let seg16_chan =
+        "OneTwoThreeFourFiveSixSevenEightNineTenElevenTwelveThirteenFourteenFifteenChannel";
+    let seg17_chan =
+        "OneTwoThreeFourFiveSixSevenEightNineTenElevenTwelveThirteenFourteenFifteenSixteenChannel";
+    let seg18_chan = "OneTwoThreeFourFiveSixSevenEightNineTenElevenTwelveThirteenFourteenFifteenSixteenSeventeenChannel";
+    let seg16_epoch =
+        "OneTwoThreeFourFiveSixSevenEightNineTenElevenTwelveThirteenFourteenFifteenEpoch";
+    let seg17_epoch =
+        "OneTwoThreeFourFiveSixSevenEightNineTenElevenTwelveThirteenFourteenFifteenSixteenEpoch";
+    let seg18_epoch = "OneTwoThreeFourFiveSixSevenEightNineTenElevenTwelveThirteenFourteenFifteenSixteenSeventeenEpoch";
+
+    for (label, payload, expected_reason) in [
+        (
+            "16-seg-lettered",
+            format!("{seg16_chan} A"),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "17-seg-lettered",
+            format!("{seg17_chan} A"),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "18-seg-lettered-helper",
+            format!("{seg18_chan} AHelper"),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "16-seg-numbered",
+            format!("{seg16_epoch} 1"),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "17-seg-numbered",
+            format!("{seg17_epoch} 1"),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "18-seg-numbered-spelled",
+            format!("{seg18_epoch} One"),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "bare-dense-short",
+            "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1Zzzq".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "bare-dense-long",
+            "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1Cobalt".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "bare-dense-two-word",
+            "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1AlphaBeta".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "bare-dense-numbered-spelled",
+            "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1EpochOne".to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "post-pad-short",
+            "aB1cD2eF3gH4+iJ5kL6mN7oP8/qR9sT0uV1wXw==Zzzq".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "b64-start-short",
+            "ZzzqAeF3gH4+iJ5kL6mN7oP8/qR9sT0uV1wX".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "b64-end-short",
+            "aB1cD2eF3gH4+iJ5kL6mN7oP8/qR9sT0Zzzq".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "prose-comma-btreeset",
+            "channel, BTreeSet".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "prose-period-btreeset",
+            "channel. BTreeSet".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "prose-dot-vtable",
+            "channel.VTable".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "assignment-cstring",
+            "channel = CString".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "parenthetical-btreeset",
+            "channel (BTreeSet)".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "17-seg-split-term",
+            "OneTwoThreeFourFiveSixSevenEightNineTenElevenTwelveThirteenFourteenFifteenCoBalt"
+                .to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "17-seg-split-lettered",
+            "OneTwoThreeFourFiveSixSevenEightNineTenElevenTwelveThirteenFourteenFifteenChanNel A"
+                .to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "17-seg-split-numbered",
+            "OneTwoThreeFourFiveSixSevenEightNineTenElevenTwelveThirteenFourteenFifteenEpOch1"
+                .to_owned(),
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "leetspeak-lettered-spaced",
+            "ch4nn3l A".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "leetspeak-lettered-glued",
+            "Ch4nn3lA".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "angle-spaced-single-letter",
+            "channel <B>".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "angle-glued-single-letter",
+            "channel<B>".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "angle-spaced-technical-compound",
+            "channel <BTreeSet>".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "angle-unclosed-technical-compound",
+            "channel<BTreeSet".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "angle-non-exact-technical-compound",
+            "channel<BTreeSetHelper>".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "html-unclosed-single-letter",
+            "channel <b>".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "html-empty-single-letter",
+            "channel <b></b>".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "html-uppercase-single-letter",
+            "channel <B>bold</B>".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "html-stray-closing-single-letter",
+            "channel</b>".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "arrow-single-letter",
+            "channel -> B".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "ref-single-letter",
+            "channel: &B".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "bare-assignment-btreeset",
+            "channel = BTreeSet".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "non-exact-assignment-btreeset",
+            "channel = BTreeSetHelper::new()".to_owned(),
+            "forbidden-public-neutrality-marker",
+        ),
+    ] {
+        let (file_ok, stdin_ok, stderr) = run_file_and_stdin(ext_rules_str, &payload)?;
+        if file_ok || stdin_ok {
+            return Err(format!(
+                "case `{label}` unexpectedly passed (file_ok={file_ok}, stdin_ok={stdin_ok}): {stderr}"
+            ));
+        }
+        if !stderr.contains(expected_reason) {
+            return Err(format!(
+                "case `{label}` did not report `{expected_reason}`: {stderr}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn governance_near_4_mib_single_char_alphabet_passes_check_text_file() -> Result<(), String> {
+    let tmp = create_private_temp_dir("near-4mib-single-char-alpha")?;
+    let alpha_line = "a b c d e f g h i j k l m n o p q r s t u v w x y z\n";
+    let near_4mib_path = tmp.join("near-4mib-alpha.txt");
+    let near_4mib_payload = alpha_line.repeat(4_188_132 / alpha_line.len());
+    assert_eq!(near_4mib_payload.len(), 4_188_132);
+    fs::write(&near_4mib_path, &near_4mib_payload).map_err(|e| e.to_string())?;
+    let pinned_rules_path = repo_root()?.join("ci/hygiene-rules.toml");
+    let pinned_rules_str = pinned_rules_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-pinned-rules-path".to_owned())?;
+    let near_4mib_str = near_4mib_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-near-4mib-path".to_owned())?;
+    let res = xtask::run([
+        "hygiene",
+        "--rules-file",
+        pinned_rules_str,
+        "--check-text-file",
+        near_4mib_str,
+    ]);
+    let _ = fs::remove_dir_all(&tmp);
+    assert_eq!(
+        res,
+        Ok(()),
+        "near-4 MiB benign repeated alphabet file must pass --check-text-file under pinned rules"
+    );
+    Ok(())
+}
+
+#[test]
+fn governance_plaintext_rules_enforce_lifetime_plural_leet_and_exhaustion_parity()
+-> Result<(), String> {
+    let tmp = create_private_temp_dir("plaintext-rules-parity")?;
+    let pinned_rules_raw = fs::read_to_string(repo_root()?.join("ci/hygiene-rules.toml"))
+        .map_err(|e| e.to_string())?;
+    let ext_rules_path = tmp.join("plaintext-rules.toml");
+    let ext_rules_content = format!(
+        "{pinned_rules_raw}\nterm = bramble\nterm = quux-agent\nterm = alpha beta gamma\nnumbered_prefix = lot:1\n"
+    );
+    fs::write(&ext_rules_path, &ext_rules_content).map_err(|e| e.to_string())?;
+    let ext_rules_str = ext_rules_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-ext-rules-path".to_owned())?;
+    let exe = env!("CARGO_BIN_EXE_xtask");
+
+    for (label, payload, expected_reason) in [
+        (
+            "lifetime-glued",
+            "lot<'a>1",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "lifetime-spaced",
+            "lot<'a> 1",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "turbofish-lifetime",
+            "lot::<'a>1",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "ref-lifetime",
+            "lot: &'a 1",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "bare-lifetime",
+            "lot 'a 1",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "multi-lifetime",
+            "lot<'a, 'b>1",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "long-lifetime",
+            "lot<'a_b_c_d_e_f_g_h_i_j>1",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "lifetime-exhausted-count",
+            "lot<'a, 'b, 'c, 'd, 'e, 'f, 'g, 'h, 'i>1",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "lifetime-exhausted-bytes",
+            "lot<'a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u_v_w_x_y_z_0_1_2_3_4_5_6>1",
+            "forbidden-transient-planning-label",
+        ),
+        (
+            "plain-plural-lower",
+            "brambles",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "plain-plural-title",
+            "Brambles",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "plain-plural-upper",
+            "BRAMBLES",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "plain-leet",
+            "br4mble",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "plain-2seg-plural",
+            "quux-agents",
+            "forbidden-public-neutrality-marker",
+        ),
+        (
+            "plain-3seg-leet",
+            "alpha b3ta gammas",
+            "forbidden-public-neutrality-marker",
+        ),
+    ] {
+        let text_res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            ext_rules_str,
+            "--check-text",
+            payload,
+        ]);
+        match text_res {
+            Err(err) if err.reason() == expected_reason => {}
+            other => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(format!(
+                    "--check-text case `{label}` expected `{expected_reason}`, got `{other:?}`"
+                ));
+            }
+        }
+
+        let payload_path = tmp.join(format!("{label}.txt"));
+        fs::write(&payload_path, payload).map_err(|e| e.to_string())?;
+        let payload_str = payload_path
+            .to_str()
+            .ok_or_else(|| "non-utf8-payload-path".to_owned())?;
+        let file_res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            ext_rules_str,
+            "--check-text-file",
+            payload_str,
+        ]);
+        match file_res {
+            Err(err) if err.reason() == expected_reason => {}
+            other => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(format!(
+                    "--check-text-file case `{label}` expected `{expected_reason}`, got `{other:?}`"
+                ));
+            }
+        }
+
+        let mut child = Command::new(exe)
+            .args([
+                "hygiene",
+                "--rules-file",
+                ext_rules_str,
+                "--check-text-stdin",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            std::io::Write::write_all(&mut stdin, payload.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() || !stderr.contains(expected_reason) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!(
+                "--check-text-stdin case `{label}` expected `{expected_reason}` failure, got status={} stderr={stderr}",
+                output.status
+            ));
+        }
+    }
+
+    for benign in [
+        "lot<'a>config",
+        "lot: VTable",
+        "lot: VTable<x>",
+        "lot: &'a VTable",
+        "mybramble",
+        "quuxagent",
+        "alpha^beta gamma",
+    ] {
+        let res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            ext_rules_str,
+            "--check-text",
+            benign,
+        ]);
+        if res.is_err() {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!(
+                "benign control `{benign}` unexpectedly failed: {res:?}"
+            ));
+        }
+    }
+
+    // Bare prose, glued, extended, and connector-interposed `VTable` forms must remain rejected
+    // for numbered prefixes, and removing `v+table` from the rules file must reject `lot: VTable`.
+    for rejected in [
+        "lot V",
+        "lot VTable",
+        "lotVTable",
+        "lot: VTableEntry",
+        "lot no VTable",
+    ] {
+        let res = xtask::run([
+            "hygiene",
+            "--rules-file",
+            ext_rules_str,
+            "--check-text",
+            rejected,
+        ]);
+        match res {
+            Err(err) if err.reason() == "forbidden-transient-planning-label" => {}
+            other => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(format!(
+                    "expected forbidden-transient-planning-label for `{rejected}`, got `{other:?}`"
+                ));
+            }
+        }
+    }
+
+    let rules_without_vtable = ext_rules_content
+        .lines()
+        .filter(|line| line.trim() != "technical_compound_exemption = v+table")
+        .collect::<Vec<_>>()
+        .join("\n");
+    let no_vtable_rules_path = tmp.join("no-vtable-rules.toml");
+    fs::write(&no_vtable_rules_path, &rules_without_vtable).map_err(|e| e.to_string())?;
+    let no_vtable_rules_str = no_vtable_rules_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-no-vtable-rules-path".to_owned())?;
+    match xtask::run([
+        "hygiene",
+        "--rules-file",
+        no_vtable_rules_str,
+        "--check-text",
+        "lot: VTable",
+    ]) {
+        Err(err) if err.reason() == "forbidden-transient-planning-label" => {}
+        other => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!(
+                "removing `v+table` exemption must reject `lot: VTable`, got `{other:?}`"
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+fn run_pinned_check_text_file(label: &str, payload: &str) -> Result<(), String> {
+    let tmp = TempDirGuard(create_private_temp_dir(label)?);
+    let payload_path = tmp.0.join("corpus.txt");
+    fs::write(&payload_path, payload).map_err(|e| e.to_string())?;
+    let pinned_rules_path = repo_root()?.join("ci/hygiene-rules.toml");
+    let pinned_rules_str = pinned_rules_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-pinned-rules-path".to_owned())?;
+    let payload_str = payload_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-payload-path".to_owned())?;
+    xtask::run([
+        "hygiene",
+        "--rules-file",
+        pinned_rules_str,
+        "--check-text-file",
+        payload_str,
+    ])
+    .map_err(|err| format!("{label} failed under pinned rules: {err}"))
+}
+
+#[test]
+fn governance_uppercase_hex_64kib_fixture_passes_file_and_repo_scan() -> Result<(), String> {
+    let hex_digits = b"0123456789ABCDEF";
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next_from = |alphabet: &[u8]| -> char {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        alphabet[(state as usize) % alphabet.len()] as char
+    };
+    let mut hex_corpus = String::with_capacity(72_000);
+    while hex_corpus.len() < 66_000 {
+        hex_corpus.push_str("0X");
+        for _ in 0..64 {
+            hex_corpus.push(next_from(hex_digits));
+        }
+        hex_corpus.push(' ');
+        for _ in 0..128 {
+            hex_corpus.push(next_from(hex_digits));
+        }
+        hex_corpus.push('\n');
+    }
+    assert!(hex_corpus.len() >= 65_536);
+    run_pinned_check_text_file("scale-upper-hex-file", &hex_corpus)?;
+
+    let seed = TempDirGuard(make_temp_seed("scale-upper-hex-repo")?);
+    let hex_fixture = seed.0.join("digests.txt");
+    fs::write(&hex_fixture, &hex_corpus).map_err(|e| e.to_string())?;
+    let pinned_rules_path = repo_root()?.join("ci/hygiene-rules.toml");
+    let pinned_rules_str = pinned_rules_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-pinned-rules-path".to_owned())?;
+    let seed_str = seed
+        .0
+        .to_str()
+        .ok_or_else(|| "non-utf8-seed-path".to_owned())?;
+    xtask::run([
+        "hygiene",
+        "--rules-file",
+        pinned_rules_str,
+        "--root",
+        seed_str,
+    ])
+    .map_err(|err| format!("uppercase hex fixture failed repo scan: {err}"))
+}
+
+#[test]
+fn governance_uppercase_alternating_letter_digit_64kib_passes_check_text_file() -> Result<(), String>
+{
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next_from = |alphabet: &[u8]| -> char {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        alphabet[(state as usize) % alphabet.len()] as char
+    };
+    let mut upper_alt = String::with_capacity(70_000);
+    let upper_letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let digits = b"0123456789";
+    while upper_alt.len() < 66_000 {
+        for _ in 0..24 {
+            upper_alt.push(next_from(upper_letters));
+            upper_alt.push(next_from(digits));
+        }
+        upper_alt.push(' ');
+    }
+    assert!(upper_alt.len() >= 65_536);
+    run_pinned_check_text_file("scale-upper-alt", &upper_alt)
+}
+
+#[test]
+fn governance_short_mixed_case_leet_tokens_stay_within_budget() -> Result<(), String> {
+    let mut short_mixed_leet = String::with_capacity(70_000);
+    let safe_consonants = b"DGHJNQXZ";
+    for idx in 0..3_500usize {
+        let a = safe_consonants[idx % safe_consonants.len()] as char;
+        let b = safe_consonants[(idx / safe_consonants.len()) % safe_consonants.len()] as char;
+        let c = safe_consonants
+            [(idx / (safe_consonants.len() * safe_consonants.len())) % safe_consonants.len()]
+            as char;
+        let d = safe_consonants[(idx / 512) % safe_consonants.len()] as char;
+        short_mixed_leet.push_str(&format!("q{a}1{b}1{c}1{d}1G1H1J1N1Q1 "));
+    }
+    assert!(short_mixed_leet.len() >= 65_536);
+    run_pinned_check_text_file("scale-short-mixed-leet", &short_mixed_leet)
+}
+
+#[test]
+fn governance_pure_alpha_alternating_case_64kib_passes_check_text_file() -> Result<(), String> {
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next_from = |alphabet: &[u8]| -> char {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        alphabet[(state as usize) % alphabet.len()] as char
+    };
+    let mut alpha_alt = String::with_capacity(70_000);
+    let safe_lower = b"dghjnqxz";
+    let safe_upper = b"DGHJNQXZ";
+    while alpha_alt.len() < 66_000 {
+        for _ in 0..16 {
+            alpha_alt.push(next_from(safe_lower));
+            alpha_alt.push(next_from(safe_upper));
+        }
+        alpha_alt.push(' ');
+    }
+    assert!(alpha_alt.len() >= 65_536);
+    run_pinned_check_text_file("scale-alpha-alt", &alpha_alt)
+}
+
+#[test]
+fn governance_bare_high_entropy_alnum_64kib_passes_check_text_file() -> Result<(), String> {
+    let mixed_alphabet = b"aAbBcC1D";
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_byte = |alpha: &[u8]| -> char {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        alpha[(state as usize) % alpha.len()] as char
+    };
+    let mut big_mixed = String::with_capacity(70_000);
+    while big_mixed.len() < 66_000 {
+        if !big_mixed.is_empty() {
+            big_mixed.push(' ');
+        }
+        for _ in 0..30 {
+            big_mixed.push(next_byte(mixed_alphabet));
+        }
+    }
+    assert!(big_mixed.len() >= 65_536);
+    run_pinned_check_text_file("scale-bare-high-entropy", &big_mixed)
+}
+
+#[test]
+fn governance_benign_unique_digit_identifiers_200kib_pass_check_text_file() -> Result<(), String> {
+    let mut benign_rows = String::with_capacity(260_000);
+    for idx in 0..25_000usize {
+        use std::fmt::Write as _;
+        let _ = write!(benign_rows, "row{idx}, ");
+    }
+    assert!(benign_rows.len() >= 200_000);
+    run_pinned_check_text_file("scale-benign-rows-200kib", &benign_rows)
+}
+
+#[test]
+fn governance_repetitive_4_mib_camel_case_corpus_passes_check_text_file() -> Result<(), String> {
+    let unit = "XqZvJkWpYbQhFm ";
+    assert_eq!(unit.len(), 15);
+    let reps = 4_194_240 / unit.len();
+    assert_eq!(reps * unit.len(), 4_194_240);
+    let large_corpus = unit.repeat(reps);
+    run_pinned_check_text_file("scale-repetitive-4mib-camel", &large_corpus)
+}
+
+#[test]
+fn governance_three_view_256kib_single_char_alphabet_passes_check_text_file() -> Result<(), String>
+{
+    let alpha_line = "a b c d e f g h i j k l m n o p q r s t u v w x y z\n";
+    let mut three_view_256k = String::with_capacity(256 * 1024);
+    three_view_256k.push_str("<b>ok</b> _ok_\n");
+    while three_view_256k.len() + alpha_line.len() <= 256 * 1024 {
+        three_view_256k.push_str(alpha_line);
+    }
+    run_pinned_check_text_file("scale-three-view-256kib", &three_view_256k)
 }

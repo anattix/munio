@@ -18,6 +18,8 @@ paths = [
     "xtask/src/hygiene/markup.rs",
     "xtask/src/hygiene/normalize.rs",
     "xtask/src/hygiene/ratios.rs",
+    "xtask/src/hygiene/encoded.rs",
+    "xtask/src/hygiene/lifetimes.rs",
     "xtask/src/hygiene/matching.rs",
     "xtask/src/hygiene/git.rs",
     "xtask/src/evidence.rs",
