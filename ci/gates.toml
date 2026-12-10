@@ -37,10 +37,20 @@ required_at = ["bootstrap", "every-change", "release"]
 expected_exit = 0
 
 [gates.pr_tree_and_commits_neutrality]
-command = ["cargo", "xtask", "hygiene", "--rules-file", "ci/hygiene-rules.toml", "--check-git-range"]
+base_revision_source = "github.event.pull_request.base.sha"
+checkout_mode = "base-first-then-candidate-data"
+target_dir_placeholder = "${xtask_target_dir}"
+build_command = ["cargo", "build", "--locked", "--profile", "dev", "--target-dir", "${xtask_target_dir}", "--package", "xtask", "--bin", "xtask"]
+binary_placeholder = "${xtask_bin}"
+workspace_placeholder = "${GITHUB_WORKSPACE}"
+rules_placeholder = "${base_rules}"
+rules_path_mode = "absolute-base-path"
+neutral_working_directory = "/tmp"
+tree_command = ["${xtask_bin}", "hygiene", "--root", "${GITHUB_WORKSPACE}", "--rules-file", "${base_rules}"]
+command = ["${xtask_bin}", "hygiene", "--root", "${GITHUB_WORKSPACE}", "--rules-file", "${base_rules}", "--check-git-range"]
 operand_source = "github.event.pull_request.base.sha..github.event.pull_request.head.sha"
 status_context = "Pull Request Neutrality"
-trust_role = "fast-feedback-public-baseline"
+trust_role = "base-revision-scanner-in-candidate-workflow"
 authoritative_controller = "munio/gatekeeper"
 network = "none"
 provisioning_network = "declared-mirror"
@@ -49,10 +59,18 @@ required_at = ["every-change"]
 expected_exit = 0
 
 [gates.pr_metadata_neutrality]
-command = ["cargo", "xtask", "hygiene", "--rules-file", "ci/hygiene-rules.toml", "--check-text-stdin"]
+base_revision_source = "github.event.pull_request.base.sha"
+checkout_mode = "base-only-no-credentials"
+target_dir_placeholder = "${xtask_target_dir}"
+build_command = ["cargo", "build", "--locked", "--profile", "dev", "--target-dir", "${xtask_target_dir}", "--package", "xtask", "--bin", "xtask"]
+binary_placeholder = "${xtask_bin}"
+rules_placeholder = "${base_rules}"
+rules_path_mode = "absolute-base-path"
+neutral_working_directory = "/tmp"
+command = ["${xtask_bin}", "hygiene", "--rules-file", "${base_rules}", "--check-text-stdin"]
 stdin_source = "github.event.pull_request.title+body"
 status_context = "Pull Request Metadata Neutrality"
-trust_role = "fast-feedback-public-baseline"
+trust_role = "base-revision-scanner-in-candidate-workflow"
 authoritative_controller = "munio/gatekeeper"
 network = "none"
 provisioning_network = "declared-mirror"

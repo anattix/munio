@@ -5,12 +5,14 @@ id = "pre-activation-candidate-ci-neutrality-feedback"
 status = "accepted"
 owner = "lead"
 scope = [".github/workflows/ci.yml", ".github/workflows/pr-metadata.yml"]
-risk = "GitHub Actions neutrality workflows execute xtask hygiene from the pull request head revision as fast-feedback public-baseline checks only; candidate-revision CI cannot independently authorize changes to its own scanner, rules, or compiled digest. Meanwhile governance/gatekeeper.toml has activation_enabled = false and authenticated evidence verification unconditionally fails closed until RFC-0002 provisions cryptographic signature verification."
+risk = "Pull request neutrality workflows now check out pull_request.base.sha first, execute ./.github/actions/verify-cargo-config and build xtask strictly from that immutable base revision before fetching candidate data, and load base ci/hygiene-rules.toml by absolute path (inspecting the candidate tree, commit range, and metadata strictly as data), closing coordinated candidate action/scanner/rules tampering when workflow files are unchanged. However, GitHub Actions loads on: pull_request workflow YAML from the candidate revision itself, so a pull request modifying .github/workflows/ci.yml or .github/workflows/pr-metadata.yml could replace those steps in candidate CI. Meanwhile governance/gatekeeper.toml keeps activation_enabled = false and authenticated evidence verification fails closed until RFC-0002 provisions cryptographic signature verification and external out-of-band workflow authority."
 compensating_controls = [
+  "Pull Request Neutrality checks out pull_request.base.sha first (persist-credentials = false, fetch-depth = 0), runs base ./.github/actions/verify-cargo-config, copies base ci/hygiene-rules.toml and compiles base xtask into an isolated RUNNER_TEMP directory before checking out the candidate revision as data, and inspects the candidate tree and commit range only as data via --root from /tmp.",
+  "Pull Request Metadata Neutrality performs a base-only checkout (ref = pull_request.base.sha, persist-credentials = false), builds base xtask, loads base ci/hygiene-rules.toml by absolute path, and inspects title and body strictly as stdin data.",
   "governance/gatekeeper.toml keeps activation_enabled = false and verify_authenticated_evidence fails closed on every invocation until cryptographic verification is provisioned.",
-  ".github/rulesets/branches.json declares munio/gatekeeper as a required status check; where those branch rules are enforced on the remote host, an unposted required check blocks merging rather than granting active content verification.",
-  "xtask policy-check binds ci/gates.toml declarations to .github/workflows/ci.yml and .github/workflows/pr-metadata.yml job names, commands, inputs, and events.",
+  ".github/rulesets/branches.json requires code-owner review on workflow files and declares munio/gatekeeper as a required status check; where enforced on the remote host, an unposted required check blocks merging rather than granting active content verification.",
+  "xtask policy-check binds ci/gates.toml base-revision scanner declarations to .github/workflows/ci.yml and .github/workflows/pr-metadata.yml job names, checkout settings, commands, inputs, and events.",
   "All commits require cryptographic signatures and DCO sign-off.",
-  "Renewed on 2026-12-07 on a 90-day quarterly risk-review cadence pending RFC-0002 cryptographic verifier and base-revision scanner provisioning."
+  "Narrowed on 2026-12-10 after migrating PR neutrality workflows to base-revision scanner and rules execution; residual workflow-definition trust boundary tracked on a quarterly risk-review cadence pending RFC-0002 external gatekeeper activation."
 ]
 review_by = "2027-03-07"

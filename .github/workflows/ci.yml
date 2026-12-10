@@ -77,21 +77,64 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Checkout immutable revision
+      - name: Checkout immutable base revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
+      - name: Build base revision neutrality scanner
+        id: base-scanner
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${PR_BASE_SHA}" | grep -Eq '^[0-9a-f]{40}$'
+          git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C "${GITHUB_WORKSPACE}")
+          test "$("${git_safe[@]}" rev-parse --is-shallow-repository)" = "false"
+          test "$("${git_safe[@]}" rev-parse HEAD)" = "${PR_BASE_SHA}"
+          test ! -L "${GITHUB_WORKSPACE}/ci/hygiene-rules.toml"
+          test -f "${GITHUB_WORKSPACE}/ci/hygiene-rules.toml"
+          base_work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/munio-base-neutrality.XXXXXX")"
+          xtask_target_dir="${base_work}/target"
+          cp -- "${GITHUB_WORKSPACE}/ci/hygiene-rules.toml" "${base_work}/hygiene-rules.toml"
+          base_rules="$(realpath "${base_work}/hygiene-rules.toml")"
+          cargo build --locked --profile dev --target-dir "${xtask_target_dir}" --package xtask --bin xtask
+          xtask_bin="$(realpath "${xtask_target_dir}/debug/xtask")"
+          printf 'base_work=%s\n' "${base_work}" >> "${GITHUB_OUTPUT}"
+          printf 'base_rules=%s\n' "${base_rules}" >> "${GITHUB_OUTPUT}"
+          printf 'xtask_bin=%s\n' "${xtask_bin}" >> "${GITHUB_OUTPUT}"
+      - name: Checkout candidate pull request revision as data
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Check pull request tree and commit neutrality
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_WORK: ${{ steps.base-scanner.outputs.base_work }}
+          BASE_RULES: ${{ steps.base-scanner.outputs.base_rules }}
+          XTASK_BIN: ${{ steps.base-scanner.outputs.xtask_bin }}
         run: |
           set -euo pipefail
-          cargo xtask hygiene --rules-file ci/hygiene-rules.toml
-          cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range "${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          trap 'rm -rf "${BASE_WORK}"' EXIT
+          printf '%s' "${PR_BASE_SHA}" | grep -Eq '^[0-9a-f]{40}$'
+          printf '%s' "${PR_HEAD_SHA}" | grep -Eq '^[0-9a-f]{40}$'
+          test -n "${BASE_WORK}"
+          xtask_bin="${XTASK_BIN}"
+          base_rules="${BASE_RULES}"
+          test -x "${xtask_bin}"
+          test ! -L "${base_rules}"
+          test -f "${base_rules}"
+          git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C "${GITHUB_WORKSPACE}")
+          test "$("${git_safe[@]}" rev-parse --is-shallow-repository)" = "false"
+          "${git_safe[@]}" rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null
+          "${git_safe[@]}" rev-parse --verify "${PR_HEAD_SHA}^{commit}" >/dev/null
+          (cd /tmp && "${xtask_bin}" hygiene --root "${GITHUB_WORKSPACE}" --rules-file "${base_rules}")
+          (cd /tmp && "${xtask_bin}" hygiene --root "${GITHUB_WORKSPACE}" --rules-file "${base_rules}" --check-git-range "${PR_BASE_SHA}..${PR_HEAD_SHA}")
 
   supply-chain:
     name: Supply-Chain Gates

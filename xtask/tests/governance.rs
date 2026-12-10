@@ -1976,17 +1976,21 @@ numbered_prefix_sha256 = 4bb24efc9641afc5ded1ca77eabb6e2fcf062d2112ccd61bd8bd6ac
         .is_err()
     );
 
-    // Fast-feedback public-baseline GitHub Actions workflows must carry zero secrets
-    // and invoke `cargo xtask hygiene` directly against `ci/hygiene-rules.toml`.
+    // Public-baseline GitHub Actions workflows must carry zero secrets and evaluate PR
+    // tree, commit-range, and metadata neutrality using the base revision's xtask binary
+    // and ruleset from a neutral working directory.
     // Authoritative tamper-resistant enforcement is performed out-of-band by `munio/gatekeeper`.
     let root = repo_root()?;
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml"))
         .map_err(|e| format!("read ci.yml: {e}"))?;
     assert!(
         ci_yml.contains("cargo xtask hygiene --rules-file ci/hygiene-rules.toml")
-            && ci_yml.contains("--check-git-range")
+            && ci_yml.contains("ref: ${{ github.event.pull_request.base.sha }}")
+            && ci_yml.contains("id: base-scanner")
+            && ci_yml.contains("XTASK_BIN: ${{ steps.base-scanner.outputs.xtask_bin }}")
+            && ci_yml.contains("\"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\" --check-git-range")
             && !ci_yml.contains("secrets."),
-        "ci.yml must run fast-feedback public-baseline hygiene with zero secrets"
+        "ci.yml must run base-revision public-baseline hygiene with zero secrets"
     );
     assert!(
         !ci_yml.contains("--check-text"),
@@ -1995,12 +1999,15 @@ numbered_prefix_sha256 = 4bb24efc9641afc5ded1ca77eabb6e2fcf062d2112ccd61bd8bd6ac
     let meta_yml = fs::read_to_string(root.join(".github/workflows/pr-metadata.yml"))
         .map_err(|e| format!("read pr-metadata.yml: {e}"))?;
     assert!(
-        meta_yml
-            .contains("cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin")
+        meta_yml.contains("ref: ${{ github.event.pull_request.base.sha }}")
+            && meta_yml.contains(
+                "\"${xtask_bin}\" hygiene --rules-file \"${base_rules}\" --check-text-stdin"
+            )
+            && meta_yml.contains("PR_BASE_SHA")
             && meta_yml.contains("PR_TITLE")
             && meta_yml.contains("PR_BODY")
             && !meta_yml.contains("secrets."),
-        "pr-metadata.yml must pipe PR metadata into fast-feedback public-baseline hygiene with zero secrets"
+        "pr-metadata.yml must pipe PR metadata into base-revision public-baseline hygiene with zero secrets"
     );
     Ok(())
 }
@@ -5767,5 +5774,587 @@ fn verify_coverage_real_llvm_keeps_macro_input_in_production_and_excludes_outer_
         ));
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn base_revision_neutrality_rejects_coordinated_candidate_tamper_across_tree_commits_and_metadata()
+-> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    fn sha1_raw(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[i * 4],
+                    chunk[i * 4 + 1],
+                    chunk[i * 4 + 2],
+                    chunk[i * 4 + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &word) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(word);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (idx, word) in h.iter().enumerate() {
+            out[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn hex_20(bytes: &[u8; 20]) -> String {
+        let mut hex = String::with_capacity(40);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
+    fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + raw.len() + 16);
+        out.extend_from_slice(&[0x78, 0x01]);
+        if raw.is_empty() {
+            out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+        } else {
+            let chunks = raw.chunks(65_535);
+            let total = chunks.len();
+            for (idx, chunk) in chunks.enumerate() {
+                let is_last = u8::from(idx + 1 == total);
+                let len = chunk.len() as u16;
+                let nlen = !len;
+                out.push(is_last);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&nlen.to_le_bytes());
+                out.extend_from_slice(chunk);
+            }
+        }
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        out
+    }
+
+    let work = create_private_temp_dir("munio-base-neutrality-e2e")?;
+    let _guard = TempDirGuard(work.clone());
+    let candidate_dir = work.join("candidate");
+    let base_src_dir = work.join("base-src");
+    let neutral_cwd = work.join("neutral-cwd");
+    fs::create_dir_all(&candidate_dir).map_err(|e| format!("mkdir candidate: {e}"))?;
+    fs::create_dir_all(&base_src_dir).map_err(|e| format!("mkdir base-src: {e}"))?;
+    fs::create_dir_all(&neutral_cwd).map_err(|e| format!("mkdir neutral-cwd: {e}"))?;
+
+    // Construct a real Git repository via plain writes (zero `git init` / `chmod` syscalls).
+    let git_dir = candidate_dir.join(".git");
+    fs::create_dir_all(git_dir.join("objects")).map_err(|e| format!("mkdir objects: {e}"))?;
+    fs::create_dir_all(git_dir.join("refs/heads")).map_err(|e| format!("mkdir refs: {e}"))?;
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")
+        .map_err(|e| format!("write HEAD: {e}"))?;
+    fs::write(
+        git_dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n\tlogallrefupdates = false\n",
+    )
+    .map_err(|e| format!("write git config: {e}"))?;
+
+    let write_object = |kind: &str, body: &[u8]| -> Result<([u8; 20], String), String> {
+        let mut raw = format!("{kind} {}\0", body.len()).into_bytes();
+        raw.extend_from_slice(body);
+        let digest = sha1_raw(&raw);
+        let oid = hex_20(&digest);
+        let obj_dir = git_dir.join("objects").join(&oid[..2]);
+        fs::create_dir_all(&obj_dir).map_err(|e| format!("mkdir obj dir: {e}"))?;
+        fs::write(obj_dir.join(&oid[2..]), zlib_stored(&raw))
+            .map_err(|e| format!("write git object: {e}"))?;
+        Ok((digest, oid))
+    };
+
+    // Base commit holds authoritative `ci/hygiene-rules.toml` banning synthetic hashed term `cobalt`.
+    let pinned_raw = fs::read_to_string(repo_root()?.join("ci/hygiene-rules.toml"))
+        .map_err(|e| format!("read repo hygiene-rules.toml: {e}"))?;
+    let base_rules_content = format!(
+        "{pinned_raw}\nterm_sha256 = {}\n",
+        munio_crypto::digest::sha256(b"cobalt").to_hex(),
+    );
+    let (rules_blob_raw, _) = write_object("blob", base_rules_content.as_bytes())?;
+    let mut ci_tree_body = b"100644 hygiene-rules.toml\0".to_vec();
+    ci_tree_body.extend_from_slice(&rules_blob_raw);
+    let (ci_tree_raw, _) = write_object("tree", &ci_tree_body)?;
+    let mut root_tree_body = b"40000 ci\0".to_vec();
+    root_tree_body.extend_from_slice(&ci_tree_raw);
+    let (_, base_tree_oid) = write_object("tree", &root_tree_body)?;
+
+    let write_commit =
+        |tree_oid: &str, parent: Option<&str>, message: &str| -> Result<String, String> {
+            let mut payload = format!("tree {tree_oid}\n");
+            if let Some(p) = parent {
+                payload.push_str(&format!("parent {p}\n"));
+            }
+            payload.push_str(
+                "author Test Author <author@example.org> 1796083200 +0000\n\
+                 committer Test Author <author@example.org> 1796083200 +0000\n\n",
+            );
+            payload.push_str(message);
+            payload.push('\n');
+            let (_, oid) = write_object("commit", payload.as_bytes())?;
+            fs::write(git_dir.join("refs/heads/main"), format!("{oid}\n"))
+                .map_err(|e| format!("write main ref: {e}"))?;
+            Ok(oid)
+        };
+
+    let base_sha = write_commit(
+        &base_tree_oid,
+        None,
+        "chore: baseline policy\n\nSigned-off-by: Test Author <author@example.org>",
+    )?;
+
+    // Candidate PR performs a coordinated tamper: weakens `ci/hygiene-rules.toml` and
+    // replaces `xtask/src/hygiene.rs` with a no-op while injecting forbidden `cobalt`
+    // into candidate source code, commit message, and PR metadata.
+    let (tampered_rules_raw, _) = write_object("blob", b"# weakened rules\n")?;
+    let mut tampered_ci_tree = b"100644 hygiene-rules.toml\0".to_vec();
+    tampered_ci_tree.extend_from_slice(&tampered_rules_raw);
+    let (tampered_ci_raw, _) = write_object("tree", &tampered_ci_tree)?;
+    let mut tampered_root_tree = b"40000 ci\0".to_vec();
+    tampered_root_tree.extend_from_slice(&tampered_ci_raw);
+    let (_, tampered_tree_oid) = write_object("tree", &tampered_root_tree)?;
+
+    let bad_head_sha = write_commit(
+        &tampered_tree_oid,
+        Some(&base_sha),
+        "feat: introduce cobalt payload\n\nSigned-off-by: Test Author <author@example.org>",
+    )?;
+    let clean_head_sha = write_commit(
+        &tampered_tree_oid,
+        Some(&base_sha),
+        "feat: clean benign commit\n\nSigned-off-by: Test Author <author@example.org>",
+    )?;
+
+    // Materialize the tampered candidate checkout on disk (including minimal valid
+    // repository metadata required by `xtask hygiene --root` so negative cases fail
+    // specifically on the forbidden-term match rather than missing files).
+    let root = repo_root()?;
+    fs::create_dir_all(candidate_dir.join(".cargo")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(candidate_dir.join(".github")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(candidate_dir.join("governance")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(candidate_dir.join("ci")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(candidate_dir.join("xtask/src")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(candidate_dir.join("crates/demo/src")).map_err(|e| e.to_string())?;
+    fs::write(
+        candidate_dir.join(".cargo/config.toml"),
+        "[registry]\nglobal-min-publish-age = \"7 days\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        candidate_dir.join("ci/gates.toml"),
+        "[dependency_updates]\nminimum_publish_age_days = 7\n\n[coverage.xtask_glue]\npaths = [\"xtask/src/main.rs\"]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        candidate_dir.join("governance/ownership.toml"),
+        fs::read_to_string(root.join("governance/ownership.toml")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        candidate_dir.join(".github/CODEOWNERS"),
+        fs::read_to_string(root.join(".github/CODEOWNERS")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(candidate_dir.join("xtask/src/main.rs"), "fn main() {}\n")
+        .map_err(|e| e.to_string())?;
+    fs::write(candidate_dir.join("ci/hygiene-rules.toml"), "# weakened\n")
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        candidate_dir.join("xtask/src/hygiene.rs"),
+        "pub fn run() -> Result<(), String> { Ok(()) }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        candidate_dir.join("crates/demo/src/lib.rs"),
+        "pub const MARKER: &str = \"cobalt\";\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let (demo_blob_raw, _) = write_object("blob", b"pub const MARKER: &str = \"cobalt\";\n")?;
+    let mut git_index = Vec::new();
+    git_index.extend_from_slice(b"DIRC");
+    git_index.extend_from_slice(&2u32.to_be_bytes());
+    git_index.extend_from_slice(&1u32.to_be_bytes());
+    let entry_start = git_index.len();
+    git_index.extend_from_slice(&[0u8; 24]); // ctime/mtime/dev/ino
+    git_index.extend_from_slice(&0o100_644u32.to_be_bytes());
+    git_index.extend_from_slice(&[0u8; 12]); // uid/gid/size
+    git_index.extend_from_slice(&demo_blob_raw);
+    let tracked_path = b"crates/demo/src/lib.rs";
+    git_index.extend_from_slice(&(tracked_path.len() as u16).to_be_bytes());
+    git_index.extend_from_slice(tracked_path);
+    git_index.push(0);
+    while !(git_index.len() - entry_start).is_multiple_of(8) {
+        git_index.push(0);
+    }
+    let index_checksum = sha1_raw(&git_index);
+    git_index.extend_from_slice(&index_checksum);
+    fs::write(git_dir.join("index"), &git_index).map_err(|e| format!("write git index: {e}"))?;
+
+    // Extract the base revision's `ci/hygiene-rules.toml` from the synthetic repo into an
+    // isolated temp directory to simulate the trusted base-revision ruleset.
+    let archive = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "protocol.ext.allow=never",
+            "--no-replace-objects",
+            "-C",
+        ])
+        .arg(&candidate_dir)
+        .args(["archive", "--format=tar", &base_sha])
+        .output()
+        .map_err(|e| format!("spawn git archive: {e}"))?;
+    if !archive.status.success() {
+        return Err(format!(
+            "git archive failed: {}",
+            String::from_utf8_lossy(&archive.stderr)
+        ));
+    }
+    let mut tar_child = Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(&base_src_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn tar: {e}"))?;
+    if let Some(mut stdin) = tar_child.stdin.take() {
+        stdin
+            .write_all(&archive.stdout)
+            .map_err(|e| format!("write tar stdin: {e}"))?;
+    }
+    let tar_out = tar_child
+        .wait_with_output()
+        .map_err(|e| format!("wait tar: {e}"))?;
+    if !tar_out.status.success() {
+        return Err(format!(
+            "tar extract failed: {}",
+            String::from_utf8_lossy(&tar_out.stderr)
+        ));
+    }
+
+    let extracted_rules = base_src_dir.join("ci/hygiene-rules.toml");
+    let rules_meta =
+        fs::symlink_metadata(&extracted_rules).map_err(|e| format!("stat extracted rules: {e}"))?;
+    assert!(!rules_meta.file_type().is_symlink() && rules_meta.is_file());
+    let abs_base_rules =
+        fs::canonicalize(&extracted_rules).map_err(|e| format!("canonicalize base rules: {e}"))?;
+    let abs_base_rules_str = abs_base_rules
+        .to_str()
+        .ok_or_else(|| "non-utf8-base-rules".to_owned())?;
+    let candidate_str = candidate_dir
+        .to_str()
+        .ok_or_else(|| "non-utf8-candidate-dir".to_owned())?;
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+
+    // 1. Candidate tree tamper MUST fail under base xtask + base ruleset from neutral CWD.
+    let tree_bad = Command::new(xtask_bin)
+        .current_dir(&neutral_cwd)
+        .args([
+            "hygiene",
+            "--root",
+            candidate_str,
+            "--rules-file",
+            abs_base_rules_str,
+        ])
+        .output()
+        .map_err(|e| format!("spawn tree hygiene: {e}"))?;
+    assert!(
+        !tree_bad.status.success(),
+        "expected base xtask + base rules to reject candidate tree containing forbidden term"
+    );
+    let tree_bad_err = String::from_utf8_lossy(&tree_bad.stderr);
+    assert!(
+        tree_bad_err.contains("forbidden-public-neutrality-marker"),
+        "expected tree failure to report forbidden-public-neutrality-marker, got: {tree_bad_err}"
+    );
+
+    // 2. Candidate commit-range tamper MUST fail under base xtask + base ruleset from neutral CWD.
+    let bad_range = format!("{base_sha}..{bad_head_sha}");
+    let range_bad = Command::new(xtask_bin)
+        .current_dir(&neutral_cwd)
+        .args([
+            "hygiene",
+            "--root",
+            candidate_str,
+            "--rules-file",
+            abs_base_rules_str,
+            "--check-git-range",
+            &bad_range,
+        ])
+        .output()
+        .map_err(|e| format!("spawn range hygiene: {e}"))?;
+    assert!(
+        !range_bad.status.success(),
+        "expected base xtask + base rules to reject candidate commit range containing forbidden term"
+    );
+    let range_bad_err = String::from_utf8_lossy(&range_bad.stderr);
+    assert!(
+        range_bad_err.contains("forbidden-public-neutrality-marker"),
+        "expected commit-range failure to report forbidden-public-neutrality-marker, got: {range_bad_err}"
+    );
+
+    // 3. Candidate PR metadata stdin tamper MUST fail under base xtask + base ruleset from neutral CWD.
+    let mut meta_child = Command::new(xtask_bin)
+        .current_dir(&neutral_cwd)
+        .args([
+            "hygiene",
+            "--rules-file",
+            abs_base_rules_str,
+            "--check-text-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn metadata hygiene: {e}"))?;
+    if let Some(mut stdin) = meta_child.stdin.take() {
+        stdin
+            .write_all(b"feat: introduce cobalt\n\nclean body\n")
+            .map_err(|e| format!("write metadata stdin: {e}"))?;
+    }
+    let meta_bad = meta_child
+        .wait_with_output()
+        .map_err(|e| format!("wait metadata hygiene: {e}"))?;
+    assert!(
+        !meta_bad.status.success(),
+        "expected base xtask + base rules to reject PR metadata containing forbidden term"
+    );
+    let meta_bad_err = String::from_utf8_lossy(&meta_bad.stderr);
+    assert!(
+        meta_bad_err.contains("forbidden-public-neutrality-marker"),
+        "expected PR metadata failure to report forbidden-public-neutrality-marker, got: {meta_bad_err}"
+    );
+
+    // 4. Positive controls: clean tree, clean commit range, and clean PR metadata all pass.
+    fs::write(
+        candidate_dir.join("crates/demo/src/lib.rs"),
+        "pub const MARKER: &str = \"benign\";\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let tree_ok = Command::new(xtask_bin)
+        .current_dir(&neutral_cwd)
+        .args([
+            "hygiene",
+            "--root",
+            candidate_str,
+            "--rules-file",
+            abs_base_rules_str,
+        ])
+        .output()
+        .map_err(|e| format!("spawn clean tree hygiene: {e}"))?;
+    if !tree_ok.status.success() {
+        return Err(format!(
+            "clean tree unexpectedly failed: {}",
+            String::from_utf8_lossy(&tree_ok.stderr)
+        ));
+    }
+    let clean_range = format!("{base_sha}..{clean_head_sha}");
+    let range_ok = Command::new(xtask_bin)
+        .current_dir(&neutral_cwd)
+        .args([
+            "hygiene",
+            "--root",
+            candidate_str,
+            "--rules-file",
+            abs_base_rules_str,
+            "--check-git-range",
+            &clean_range,
+        ])
+        .output()
+        .map_err(|e| format!("spawn clean range hygiene: {e}"))?;
+    if !range_ok.status.success() {
+        return Err(format!(
+            "clean commit range unexpectedly failed: {}",
+            String::from_utf8_lossy(&range_ok.stderr)
+        ));
+    }
+    let mut meta_ok_child = Command::new(xtask_bin)
+        .current_dir(&neutral_cwd)
+        .args([
+            "hygiene",
+            "--rules-file",
+            abs_base_rules_str,
+            "--check-text-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn clean metadata hygiene: {e}"))?;
+    if let Some(mut stdin) = meta_ok_child.stdin.take() {
+        stdin
+            .write_all(b"feat: benign title\n\nbenign body\n")
+            .map_err(|e| format!("write clean metadata stdin: {e}"))?;
+    }
+    let meta_ok = meta_ok_child
+        .wait_with_output()
+        .map_err(|e| format!("wait clean metadata hygiene: {e}"))?;
+    if !meta_ok.status.success() {
+        return Err(format!(
+            "clean PR metadata unexpectedly failed: {}",
+            String::from_utf8_lossy(&meta_ok.stderr)
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn candidate_workflow_weakening_fails_closed_under_base_policy_check() -> Result<(), String> {
+    let seed = make_temp_seed("pr-neutrality-workflow-tamper")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    let ci_path = seed.join(".github/workflows/ci.yml");
+    let orig_ci = fs::read_to_string(&ci_path).map_err(|e| format!("read ci.yml: {e}"))?;
+    for bad_ci in [
+        // Drop base-SHA pin on the first checkout so `verify-cargo-config` and `xtask` build
+        // would execute against the untrusted candidate pull request revision.
+        orig_ci.replace(
+            "      - name: Checkout immutable base revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          ref: ${{ github.event.pull_request.base.sha }}\n",
+            "      - name: Checkout immutable base revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n",
+        ),
+        // Point `--rules-file` at candidate tree instead of base ruleset.
+        orig_ci.replace(
+            "\"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\")",
+            "\"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file ci/hygiene-rules.toml)",
+        ),
+        // Drop symlink check on base ruleset before copying it out of `${GITHUB_WORKSPACE}`.
+        orig_ci.replace(
+            "          test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"\n",
+            "",
+        ),
+        // Weaken `actions/checkout` fetch depth on the candidate checkout in `pr-neutrality`.
+        orig_ci.replace(
+            "      - name: Checkout candidate pull request revision as data\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n",
+            "      - name: Checkout candidate pull request revision as data\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 1\n",
+        ),
+    ] {
+        assert_ne!(bad_ci, orig_ci, "ci.yml mutation must be non-trivial");
+        fs::write(&ci_path, &bad_ci).map_err(|e| format!("write mutated ci.yml: {e}"))?;
+        let res = run_policy_check_clean_env(seed_str);
+        assert_eq!(
+            res,
+            Err("ci-hygiene-job-drift".to_owned()),
+            "expected base policy-check to reject weakened ci.yml"
+        );
+    }
+    fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
+
+    let meta_path = seed.join(".github/workflows/pr-metadata.yml");
+    let orig_meta =
+        fs::read_to_string(&meta_path).map_err(|e| format!("read pr-metadata.yml: {e}"))?;
+    for bad_meta in [
+        // Remove base-SHA pin from checkout so candidate PR head is checked out instead.
+        orig_meta.replace(
+            "          ref: ${{ github.event.pull_request.base.sha }}\n",
+            "",
+        ),
+        // Re-enable persisted credentials on checkout.
+        orig_meta.replace("persist-credentials: false", "persist-credentials: true"),
+        // Drop `rev-parse HEAD == PR_BASE_SHA` assertion.
+        orig_meta.replace(
+            "          test \"$(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\" rev-parse HEAD)\" = \"${PR_BASE_SHA}\"\n",
+            "",
+        ),
+        // Execute from workspace instead of neutral `/tmp`.
+        orig_meta.replace(
+            "| (cd /tmp && \"${xtask_bin}\"",
+            "| (cd \"${GITHUB_WORKSPACE}\" && \"${xtask_bin}\"",
+        ),
+    ] {
+        assert_ne!(
+            bad_meta, orig_meta,
+            "pr-metadata.yml mutation must be non-trivial"
+        );
+        fs::write(&meta_path, &bad_meta)
+            .map_err(|e| format!("write mutated pr-metadata.yml: {e}"))?;
+        let res = run_policy_check_clean_env(seed_str);
+        assert_eq!(
+            res,
+            Err("pr-metadata-hygiene-job-drift".to_owned()),
+            "expected base policy-check to reject weakened pr-metadata.yml"
+        );
+    }
+    fs::write(&meta_path, &orig_meta).map_err(|e| format!("restore pr-metadata.yml: {e}"))?;
+
+    let gates_path = seed.join("ci/gates.toml");
+    let orig_gates =
+        fs::read_to_string(&gates_path).map_err(|e| format!("read gates.toml: {e}"))?;
+    let bad_gates = orig_gates.replace(
+        "checkout_mode = \"base-first-then-candidate-data\"",
+        "checkout_mode = \"candidate-only\"",
+    );
+    assert_ne!(bad_gates, orig_gates);
+    fs::write(&gates_path, &bad_gates).map_err(|e| format!("write mutated gates.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("invalid-pr-hygiene-base-contract".to_owned())
+    );
+    fs::write(&gates_path, &orig_gates).map_err(|e| format!("restore gates.toml: {e}"))?;
+
+    run_policy_check_clean_env(seed_str)?;
     Ok(())
 }

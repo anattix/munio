@@ -322,6 +322,17 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   pair (differing in their final character) and a symbolic 64-byte anchor `Sha512Digest` (with the
   candidate either equal or flipping the LSB at one symbolic byte index `< 64`), with accepted and
   rejected `kani::cover!` witnesses.
+- Hardened pull request neutrality workflows (`.github/workflows/ci.yml`,
+  `.github/workflows/pr-metadata.yml`, `ci/gates.toml`, `governance/exceptions.toml`,
+  `xtask/src/policy/`, `docs/decisions/0002-gatekeeper.md`, `CONTRIBUTING.md`) so both
+  `Pull Request Neutrality` and `Pull Request Metadata Neutrality` check out
+  `github.event.pull_request.base.sha` first (`persist-credentials: false`, `fetch-depth: 0`),
+  execute base `./.github/actions/verify-cargo-config`, compile `xtask` and copy/load base
+  `ci/hygiene-rules.toml` by regular non-symlink absolute path before any candidate data is
+  fetched, and inspect the candidate pull request tree, commit range, and metadata strictly as
+  data from neutral `/tmp`, with deduplicated fail-closed `xtask policy-check` workflow/contract
+  bindings, strict allowlist validation of `neutral_working_directory`, and end-to-end
+  coordinated-tamper regression tests.
 - Scaled mutation-testing execution headroom without relaxing zero-missed or zero-timeout
   enforcement: raised default round-robin shard counts in `xtask/src/cli.rs` (`4 -> 8` scoped PR,
   `12 -> 24` full workspace), increased `cargo mutants --timeout` from `60` to `120` seconds

@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    extract_toml_array, extract_toml_string, parse_string_list, require_ruleset_status_check,
+    PR_HYGIENE_BASE_REVISION_SOURCE, PR_HYGIENE_BINARY_PLACEHOLDER, PR_HYGIENE_RULES_PATH_MODE,
+    PR_HYGIENE_RULES_PLACEHOLDER, PR_HYGIENE_WORKSPACE_PLACEHOLDER,
+    PR_METADATA_NEUTRALITY_GATE_SPEC, PR_TREE_NEUTRALITY_GATE_SPEC, extract_toml_array,
+    extract_toml_string, parse_string_list, require_ruleset_status_check,
     validate_ruleset_invariants,
 };
 
@@ -323,10 +326,12 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct WorkflowStep {
+    id: Option<String>,
     if_expr: Option<String>,
     continue_on_error: Option<String>,
     uses: Option<String>,
     has_with: bool,
+    with: BTreeMap<String, String>,
     env: BTreeMap<String, String>,
     run: Option<String>,
 }
@@ -404,7 +409,6 @@ fn parse_workflow_jobs_raw(
     let mut seen_job_ids = BTreeSet::new();
     let mut seen_job_keys = BTreeSet::new();
     let mut seen_step_keys = BTreeSet::new();
-    let mut seen_with_keys = BTreeSet::new();
     let mut in_job = false;
     let mut in_steps = false;
     let mut in_job_permissions = false;
@@ -498,7 +502,6 @@ fn parse_workflow_jobs_raw(
             step_section = StepNestedSection::None;
             seen_job_keys.clear();
             seen_step_keys.clear();
-            seen_with_keys.clear();
             let Some((job_id, job_val)) = parse_yaml_kv_strict(trimmed)? else {
                 return Err("malformed-workflow-yaml".to_owned());
             };
@@ -609,7 +612,6 @@ fn parse_workflow_jobs_raw(
         let (eff_indent, body) = if indent == 6 && trimmed == "-" {
             current_job.steps.push(WorkflowStep::default());
             seen_step_keys.clear();
-            seen_with_keys.clear();
             step_section = StepNestedSection::None;
             continue;
         } else if indent == 6
@@ -617,7 +619,6 @@ fn parse_workflow_jobs_raw(
         {
             current_job.steps.push(WorkflowStep::default());
             seen_step_keys.clear();
-            seen_with_keys.clear();
             step_section = StepNestedSection::None;
             (8, rest.trim())
         } else {
@@ -651,11 +652,10 @@ fn parse_workflow_jobs_raw(
                         record_err(&mut current_job_err, &err);
                     }
                 }
-                "id" if mode == JobParseMode::AllJobsEnvAudit => {
-                    if let Err(err) = unquote_yaml_scalar_strict(val) {
-                        record_err(&mut current_job_err, &err);
-                    }
-                }
+                "id" => match unquote_yaml_scalar_strict(val) {
+                    Ok(id) => step.id = Some(id),
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
                 "uses" => match unquote_yaml_scalar_strict(val) {
                     Ok(action) => step.uses = Some(action),
                     Err(err) => record_err(&mut current_job_err, &err),
@@ -716,13 +716,14 @@ fn parse_workflow_jobs_raw(
             }
         } else if eff_indent == 10 && step_section == StepNestedSection::With {
             match parse_yaml_kv_strict(body) {
-                Ok(Some((k, v))) => {
-                    if !seen_with_keys.insert(k) {
-                        record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
-                    } else if let Err(err) = unquote_yaml_scalar_strict(v) {
-                        record_err(&mut current_job_err, &err);
+                Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
+                    Ok(val) => {
+                        if step.with.insert(k, val).is_some() {
+                            record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                        }
                     }
-                }
+                    Err(err) => record_err(&mut current_job_err, &err),
+                },
                 Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
                 Err(err) => record_err(&mut current_job_err, &err),
             }
@@ -748,81 +749,8 @@ fn is_allowed_pr_job_condition(val: Option<&str>) -> bool {
     val.is_none_or(|v| v == "github.event_name == 'pull_request'")
 }
 
-fn parse_shell_statements(script: &str) -> Result<Vec<String>, ()> {
-    let mut logical_lines = Vec::new();
-    let mut current = String::new();
-    for raw_line in script.lines() {
-        let no_comment = strip_comment_outside_quotes(raw_line).trim();
-        if no_comment.is_empty() {
-            continue;
-        }
-        if let Some(prefix) = no_comment.strip_suffix('\\') {
-            current.push_str(prefix.trim_end());
-            current.push(' ');
-        } else {
-            current.push_str(no_comment);
-            logical_lines.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        return Err(());
-    }
-
-    let mut statements = Vec::new();
-    for line in logical_lines {
-        if line.contains("||") {
-            return Err(());
-        }
-        let mut buf = String::new();
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut chars = line.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\'' && !in_double {
-                in_single = !in_single;
-                buf.push(ch);
-            } else if ch == '"' && !in_single {
-                in_double = !in_double;
-                buf.push(ch);
-            } else if !in_single && !in_double && ch == ';' {
-                let stmt = buf.trim().to_owned();
-                if !stmt.is_empty() {
-                    statements.push(stmt);
-                }
-                buf.clear();
-            } else if !in_single && !in_double && ch == '&' && chars.peek() == Some(&'&') {
-                let _ = chars.next();
-                let stmt = buf.trim().to_owned();
-                if !stmt.is_empty() {
-                    statements.push(stmt);
-                }
-                buf.clear();
-            } else {
-                buf.push(ch);
-            }
-        }
-        if in_single || in_double {
-            return Err(());
-        }
-        let stmt = buf.trim().to_owned();
-        if !stmt.is_empty() {
-            statements.push(stmt);
-        }
-    }
-
-    for stmt in &statements {
-        if stmt.starts_with('!')
-            || stmt == "true"
-            || stmt == ":"
-            || stmt == "exit 0"
-            || stmt.contains("set +e")
-            || stmt.contains("set +o pipefail")
-        {
-            return Err(());
-        }
-    }
-    Ok(statements)
-}
+const PINNED_CHECKOUT_ACTION: &str = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683";
+const LOCAL_TREE_HYGIENE_CMD: &str = "cargo xtask hygiene --rules-file ci/hygiene-rules.toml";
 
 fn find_env_var_for_expr<'a>(env: &'a BTreeMap<String, String>, expr: &str) -> Option<&'a str> {
     let expected = format!("${{{{ {expr} }}}}");
@@ -837,86 +765,233 @@ fn is_valid_shell_ident(ident: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn is_shell_var_expr(expr: &str, var: &str) -> bool {
-    expr.strip_prefix('$').is_some_and(|rest| {
-        rest == var || rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) == Some(var)
-    })
+fn is_valid_step_id(ident: &str) -> bool {
+    let mut bytes = ident.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn is_double_quoted_shell_var(token: &str, var: &str) -> bool {
-    token
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .is_some_and(|inner| is_shell_var_expr(inner, var))
-}
-
-fn is_canonical_git_range_arg(arg: &str, base_var: &str, head_var: &str) -> bool {
-    arg.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .and_then(|inner| inner.split_once(".."))
-        .is_some_and(|(lhs, rhs)| {
-            is_shell_var_expr(lhs, base_var) && is_shell_var_expr(rhs, head_var)
-        })
-}
-
-fn step_enforces_tree_and_range_gate(step: &WorkflowStep, range_cmd_prefix: &str) -> bool {
-    if step.uses.is_some()
+fn step_is_pinned_checkout(step: &WorkflowStep, required_ref: Option<&str>) -> bool {
+    if step.id.is_some()
+        || step.uses.as_deref() != Some(PINNED_CHECKOUT_ACTION)
         || step.if_expr.is_some()
         || is_failure_suppressed_flag(step.continue_on_error.as_deref())
-        || step.env.len() != 2
+        || step.run.is_some()
+        || !step.env.is_empty()
+        || step.with.get("persist-credentials").map(String::as_str) != Some("false")
+        || step.with.get("fetch-depth").map(String::as_str) != Some("0")
     {
         return false;
     }
-    let Some(base_var) = find_env_var_for_expr(&step.env, "github.event.pull_request.base.sha")
+    match required_ref {
+        Some(expected_ref) => {
+            step.with.len() == 3 && step.with.get("ref").map(String::as_str) == Some(expected_ref)
+        }
+        None => step.with.len() == 2,
+    }
+}
+
+fn step_is_exact_pre_cargo_action(step: &WorkflowStep, pre_cargo_action: &str) -> bool {
+    step.id.is_none()
+        && step.uses.as_deref() == Some(pre_cargo_action)
+        && step.if_expr.is_none()
+        && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        && step.run.is_none()
+        && !step.has_with
+        && step.with.is_empty()
+        && step.env.is_empty()
+}
+
+fn job_enforces_pr_tree_neutrality(
+    job: &WorkflowJob,
+    pre_cargo_action: &str,
+    tree_contract: &PrTreeNeutralityContract,
+) -> bool {
+    let [
+        base_checkout,
+        verify_cargo,
+        build_scanner,
+        candidate_checkout,
+        run_hygiene,
+    ] = job.steps.as_slice()
     else {
+        return false;
+    };
+    let expected_base_ref = format!("${{{{ {} }}}}", tree_contract.base_revision_source);
+    if !step_is_pinned_checkout(base_checkout, Some(&expected_base_ref))
+        || !step_is_exact_pre_cargo_action(verify_cargo, pre_cargo_action)
+    {
+        return false;
+    }
+    let Some(build_step_id) = step_builds_base_tree_scanner(build_scanner, tree_contract) else {
+        return false;
+    };
+    step_is_pinned_checkout(candidate_checkout, None)
+        && step_enforces_tree_and_range_gate(run_hygiene, tree_contract, build_step_id)
+}
+
+fn job_enforces_pr_metadata_neutrality(
+    job: &WorkflowJob,
+    pre_cargo_action: &str,
+    meta_contract: &PrMetadataNeutralityContract,
+) -> bool {
+    let [base_checkout, verify_cargo, run_metadata] = job.steps.as_slice() else {
+        return false;
+    };
+    let expected_base_ref = format!("${{{{ {} }}}}", meta_contract.base_revision_source);
+    step_is_pinned_checkout(base_checkout, Some(&expected_base_ref))
+        && step_is_exact_pre_cargo_action(verify_cargo, pre_cargo_action)
+        && step_enforces_metadata_gate(run_metadata, meta_contract)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PrTreeNeutralityContract {
+    status_context: String,
+    base_revision_source: String,
+    build_joined: String,
+    tree_shell_invoke: String,
+    range_shell_invoke: String,
+    neutral_dir: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PrMetadataNeutralityContract {
+    status_context: String,
+    base_revision_source: String,
+    build_joined: String,
+    shell_invoke: String,
+    neutral_dir: String,
+}
+
+fn step_builds_base_tree_scanner<'a>(
+    step: &'a WorkflowStep,
+    contract: &PrTreeNeutralityContract,
+) -> Option<&'a str> {
+    if step.uses.is_some()
+        || step.if_expr.is_some()
+        || is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        || step.env.len() != 1
+    {
+        return None;
+    }
+    let step_id = step.id.as_deref()?;
+    if !is_valid_step_id(step_id) {
+        return None;
+    }
+    let base_var = find_env_var_for_expr(&step.env, &contract.base_revision_source)?;
+    if !is_valid_shell_ident(base_var) {
+        return None;
+    }
+    let script = step.run.as_deref()?;
+    let lines = parse_exact_logical_shell_lines(script).ok()?;
+    let expected = [
+        "set -euo pipefail".to_owned(),
+        format!("printf '%s' \"${{{base_var}}}\" | grep -Eq '^[0-9a-f]{{40}}$'"),
+        "git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\")".to_owned(),
+        "test \"$(\"${git_safe[@]}\" rev-parse --is-shallow-repository)\" = \"false\"".to_owned(),
+        format!("test \"$(\"${{git_safe[@]}}\" rev-parse HEAD)\" = \"${{{base_var}}}\""),
+        "test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"".to_owned(),
+        "test -f \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"".to_owned(),
+        "base_work=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-base-neutrality.XXXXXX\")\""
+            .to_owned(),
+        "xtask_target_dir=\"${base_work}/target\"".to_owned(),
+        "cp -- \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\" \"${base_work}/hygiene-rules.toml\""
+            .to_owned(),
+        "base_rules=\"$(realpath \"${base_work}/hygiene-rules.toml\")\"".to_owned(),
+        contract.build_joined.clone(),
+        "xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"".to_owned(),
+        "printf 'base_work=%s\\n' \"${base_work}\" >> \"${GITHUB_OUTPUT}\"".to_owned(),
+        "printf 'base_rules=%s\\n' \"${base_rules}\" >> \"${GITHUB_OUTPUT}\"".to_owned(),
+        "printf 'xtask_bin=%s\\n' \"${xtask_bin}\" >> \"${GITHUB_OUTPUT}\"".to_owned(),
+    ];
+    (lines == expected).then_some(step_id)
+}
+
+fn step_enforces_tree_and_range_gate(
+    step: &WorkflowStep,
+    contract: &PrTreeNeutralityContract,
+    build_step_id: &str,
+) -> bool {
+    if step.id.is_some()
+        || step.uses.is_some()
+        || step.if_expr.is_some()
+        || is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        || step.env.len() != 5
+    {
+        return false;
+    }
+    let work_expr = format!("steps.{build_step_id}.outputs.base_work");
+    let rules_expr = format!("steps.{build_step_id}.outputs.base_rules");
+    let bin_expr = format!("steps.{build_step_id}.outputs.xtask_bin");
+    let Some(base_var) = find_env_var_for_expr(&step.env, &contract.base_revision_source) else {
         return false;
     };
     let Some(head_var) = find_env_var_for_expr(&step.env, "github.event.pull_request.head.sha")
     else {
         return false;
     };
-    if !is_valid_shell_ident(base_var) || !is_valid_shell_ident(head_var) {
+    let Some(work_var) = find_env_var_for_expr(&step.env, &work_expr) else {
+        return false;
+    };
+    let Some(rules_var) = find_env_var_for_expr(&step.env, &rules_expr) else {
+        return false;
+    };
+    let Some(bin_var) = find_env_var_for_expr(&step.env, &bin_expr) else {
+        return false;
+    };
+    if !is_valid_shell_ident(base_var)
+        || !is_valid_shell_ident(head_var)
+        || !is_valid_shell_ident(work_var)
+        || !is_valid_shell_ident(rules_var)
+        || !is_valid_shell_ident(bin_var)
+    {
         return false;
     }
     let Some(script) = step.run.as_deref() else {
         return false;
     };
-    let Ok(statements) = parse_shell_statements(script) else {
+    let Ok(lines) = parse_exact_logical_shell_lines(script) else {
         return false;
     };
-    let Some(tree_cmd) = range_cmd_prefix.strip_suffix(" --check-git-range") else {
-        return false;
-    };
-    let range_prefix = format!("{range_cmd_prefix} ");
-    let mut has_tree_scan = false;
-    let mut has_range_scan = false;
-    for stmt in &statements {
-        if stmt == "set -euo pipefail" || stmt == "set -o pipefail" {
-            continue;
-        }
-        if stmt == tree_cmd {
-            has_tree_scan = true;
-            continue;
-        }
-        if let Some(arg) = stmt.strip_prefix(&range_prefix)
-            && is_canonical_git_range_arg(arg, base_var, head_var)
-        {
-            has_range_scan = true;
-            continue;
-        }
-        return false;
-    }
-    has_tree_scan && has_range_scan
+    let expected = [
+        "set -euo pipefail".to_owned(),
+        format!("trap 'rm -rf \"${{{work_var}}}\"' EXIT"),
+        format!("printf '%s' \"${{{base_var}}}\" | grep -Eq '^[0-9a-f]{{40}}$'"),
+        format!("printf '%s' \"${{{head_var}}}\" | grep -Eq '^[0-9a-f]{{40}}$'"),
+        format!("test -n \"${{{work_var}}}\""),
+        format!("xtask_bin=\"${{{bin_var}}}\""),
+        format!("base_rules=\"${{{rules_var}}}\""),
+        "test -x \"${xtask_bin}\"".to_owned(),
+        "test ! -L \"${base_rules}\"".to_owned(),
+        "test -f \"${base_rules}\"".to_owned(),
+        "git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\")".to_owned(),
+        "test \"$(\"${git_safe[@]}\" rev-parse --is-shallow-repository)\" = \"false\"".to_owned(),
+        format!("\"${{git_safe[@]}}\" rev-parse --verify \"${{{base_var}}}^{{commit}}\" >/dev/null"),
+        format!("\"${{git_safe[@]}}\" rev-parse --verify \"${{{head_var}}}^{{commit}}\" >/dev/null"),
+        format!("(cd {} && {})", contract.neutral_dir, contract.tree_shell_invoke),
+        format!(
+            "(cd {} && {} \"${{{base_var}}}..${{{head_var}}}\")",
+            contract.neutral_dir, contract.range_shell_invoke
+        ),
+    ];
+    lines == expected
 }
 
-fn step_enforces_metadata_gate(step: &WorkflowStep, meta_cmd: &str) -> bool {
-    if step.uses.is_some()
+fn step_enforces_metadata_gate(
+    step: &WorkflowStep,
+    contract: &PrMetadataNeutralityContract,
+) -> bool {
+    if step.id.is_some()
+        || step.uses.is_some()
         || step.if_expr.is_some()
         || is_failure_suppressed_flag(step.continue_on_error.as_deref())
-        || step.env.len() != 2
+        || step.env.len() != 3
     {
         return false;
     }
+    let Some(base_var) = find_env_var_for_expr(&step.env, &contract.base_revision_source) else {
+        return false;
+    };
     let Some(title_var) = find_env_var_for_expr(&step.env, "github.event.pull_request.title")
     else {
         return false;
@@ -924,51 +999,38 @@ fn step_enforces_metadata_gate(step: &WorkflowStep, meta_cmd: &str) -> bool {
     let Some(body_var) = find_env_var_for_expr(&step.env, "github.event.pull_request.body") else {
         return false;
     };
-    if !is_valid_shell_ident(title_var) || !is_valid_shell_ident(body_var) {
+    if !is_valid_shell_ident(base_var)
+        || !is_valid_shell_ident(title_var)
+        || !is_valid_shell_ident(body_var)
+    {
         return false;
     }
     let Some(script) = step.run.as_deref() else {
         return false;
     };
-    let Ok(statements) = parse_shell_statements(script) else {
+    let Ok(lines) = parse_exact_logical_shell_lines(script) else {
         return false;
     };
-    let mut pipefail_active = false;
-    let mut has_meta_pipe = false;
-    for stmt in &statements {
-        if stmt == "set -euo pipefail" || stmt == "set -o pipefail" {
-            pipefail_active = true;
-            continue;
-        }
-        if !pipefail_active {
-            return false;
-        }
-        let mut parts = stmt.split('|');
-        let (Some(producer), Some(consumer), None) = (parts.next(), parts.next(), parts.next())
-        else {
-            return false;
-        };
-        if consumer.trim() != meta_cmd {
-            return false;
-        }
-        let tokens: Vec<&str> = producer
-            .split([' ', '\t'])
-            .filter(|s| !s.is_empty())
-            .collect();
-        if tokens.len() != 4
-            || tokens[0] != "printf"
-            || !matches!(
-                tokens[1],
-                "'%s\\n%s\\n'" | "'%s\\n\\n%s\\n'" | "\"%s\\n%s\\n\"" | "\"%s\\n\\n%s\\n\""
-            )
-            || !is_double_quoted_shell_var(tokens[2], title_var)
-            || !is_double_quoted_shell_var(tokens[3], body_var)
-        {
-            return false;
-        }
-        has_meta_pipe = true;
-    }
-    has_meta_pipe
+    let expected = [
+        "set -euo pipefail".to_owned(),
+        format!("printf '%s' \"${{{base_var}}}\" | grep -Eq '^[0-9a-f]{{40}}$'"),
+        format!(
+            "test \"$(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${{GITHUB_WORKSPACE}}\" rev-parse HEAD)\" = \"${{{base_var}}}\""
+        ),
+        "test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"".to_owned(),
+        "test -f \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"".to_owned(),
+        "base_rules=\"$(realpath \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\")\"".to_owned(),
+        "xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-metadata.XXXXXX\")\""
+            .to_owned(),
+        "trap 'rm -rf \"${xtask_target_dir}\"' EXIT".to_owned(),
+        contract.build_joined.clone(),
+        "xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"".to_owned(),
+        format!(
+            "printf '%s\\n%s\\n' \"${{{title_var}}}\" \"${{{body_var}}}\" | (cd {} && {})",
+            contract.neutral_dir, contract.shell_invoke
+        ),
+    ];
+    lines == expected
 }
 
 fn parse_exact_logical_shell_lines(script: &str) -> Result<Vec<String>, ()> {
@@ -1020,9 +1082,10 @@ pub(crate) fn materialize_custody_seal_command(
     ])
 }
 
-fn render_custody_seal_build_command(
+fn render_xtask_build_command(
     build_template: &[String],
     target_dir_placeholder: &str,
+    invalid_err: &str,
 ) -> Result<String, String> {
     if target_dir_placeholder != "${xtask_target_dir}"
         || build_template
@@ -1040,11 +1103,27 @@ fn render_custody_seal_build_command(
                 "xtask",
             ]
     {
-        return Err("invalid-custody-seal-gate-contract".to_owned());
+        return Err(invalid_err.to_owned());
     }
     Ok(format!(
         "cargo build --locked --profile dev --target-dir \"{target_dir_placeholder}\" --package xtask --bin xtask"
     ))
+}
+
+fn validate_neutral_working_directory(neutral_dir: &str, invalid_err: &str) -> Result<(), String> {
+    if !neutral_dir.starts_with('/')
+        || neutral_dir.ends_with('/')
+        || !neutral_dir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        || neutral_dir
+            .split('/')
+            .skip(1)
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(invalid_err.to_owned());
+    }
+    Ok(())
 }
 
 fn validate_workflow_env_map(env: &BTreeMap<String, String>) -> Result<(), String> {
@@ -1130,7 +1209,8 @@ fn step_enforces_custody_seal_gate(
     neutral_dir: &str,
     optional_tree_hygiene_cmd: &str,
 ) -> bool {
-    if step.uses.is_some()
+    if step.id.is_some()
+        || step.uses.is_some()
         || step.if_expr.is_some()
         || is_failure_suppressed_flag(step.continue_on_error.as_deref())
         || !step.env.is_empty()
@@ -1172,31 +1252,166 @@ struct CustodySealGateContract {
     build_joined: String,
     shell_invoke: String,
     neutral_dir: String,
-    tree_hygiene_only_cmd: String,
-    tree_cmd_joined: String,
-    tree_ctx: String,
+}
+
+fn parse_pr_tree_neutrality_contract(gates_toml: &str) -> Result<PrTreeNeutralityContract, String> {
+    const SPEC: &super::PrHygieneGateSpec = &PR_TREE_NEUTRALITY_GATE_SPEC;
+    const MISSING: &str = "missing-pr-hygiene-gate";
+    const INVALID: &str = "invalid-pr-hygiene-input-contract";
+
+    let status_context = extract_toml_string(gates_toml, SPEC.section, "status_context")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    let base_revision_source =
+        extract_toml_string(gates_toml, SPEC.section, "base_revision_source")
+            .map_err(|_| INVALID.to_owned())?
+            .ok_or_else(|| MISSING.to_owned())?;
+    if base_revision_source != PR_HYGIENE_BASE_REVISION_SOURCE {
+        return Err(INVALID.to_owned());
+    }
+    let checkout_mode = extract_toml_string(gates_toml, SPEC.section, "checkout_mode")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    if checkout_mode != SPEC.expected_checkout_mode {
+        return Err(INVALID.to_owned());
+    }
+    let rules_path_mode = extract_toml_string(gates_toml, SPEC.section, "rules_path_mode")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    if rules_path_mode != PR_HYGIENE_RULES_PATH_MODE {
+        return Err(INVALID.to_owned());
+    }
+    let target_dir_placeholder =
+        extract_toml_string(gates_toml, SPEC.section, "target_dir_placeholder")
+            .map_err(|_| INVALID.to_owned())?
+            .ok_or_else(|| MISSING.to_owned())?;
+    let build_cmd = extract_toml_array(gates_toml, SPEC.section, "build_command")
+        .ok_or_else(|| MISSING.to_owned())?;
+    let build_joined = render_xtask_build_command(
+        &parse_string_list(&build_cmd),
+        &target_dir_placeholder,
+        INVALID,
+    )?;
+    let binary_placeholder = extract_toml_string(gates_toml, SPEC.section, "binary_placeholder")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    let workspace_placeholder =
+        extract_toml_string(gates_toml, SPEC.section, "workspace_placeholder")
+            .map_err(|_| INVALID.to_owned())?
+            .ok_or_else(|| MISSING.to_owned())?;
+    let rules_placeholder = extract_toml_string(gates_toml, SPEC.section, "rules_placeholder")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    if binary_placeholder != PR_HYGIENE_BINARY_PLACEHOLDER
+        || workspace_placeholder != PR_HYGIENE_WORKSPACE_PLACEHOLDER
+        || rules_placeholder != PR_HYGIENE_RULES_PLACEHOLDER
+    {
+        return Err(INVALID.to_owned());
+    }
+    let tree_cmd = extract_toml_array(gates_toml, SPEC.section, "tree_command")
+        .ok_or_else(|| MISSING.to_owned())?;
+    if SPEC
+        .expected_tree_cmd
+        .is_none_or(|expected| parse_string_list(&tree_cmd) != expected)
+    {
+        return Err(INVALID.to_owned());
+    }
+    let range_cmd = extract_toml_array(gates_toml, SPEC.section, "command")
+        .ok_or_else(|| MISSING.to_owned())?;
+    if parse_string_list(&range_cmd) != SPEC.expected_cmd {
+        return Err(INVALID.to_owned());
+    }
+    let neutral_dir = extract_toml_string(gates_toml, SPEC.section, "neutral_working_directory")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    validate_neutral_working_directory(&neutral_dir, INVALID)?;
+    let tree_shell_invoke = format!(
+        "\"{binary_placeholder}\" hygiene --root \"{workspace_placeholder}\" --rules-file \"{rules_placeholder}\""
+    );
+    let range_shell_invoke = format!("{tree_shell_invoke} --check-git-range");
+    Ok(PrTreeNeutralityContract {
+        status_context,
+        base_revision_source,
+        build_joined,
+        tree_shell_invoke,
+        range_shell_invoke,
+        neutral_dir,
+    })
+}
+
+fn parse_pr_metadata_neutrality_contract(
+    gates_toml: &str,
+) -> Result<PrMetadataNeutralityContract, String> {
+    const SPEC: &super::PrHygieneGateSpec = &PR_METADATA_NEUTRALITY_GATE_SPEC;
+    const MISSING: &str = "missing-pr-hygiene-gate";
+    const INVALID: &str = "invalid-pr-hygiene-input-contract";
+
+    let status_context = extract_toml_string(gates_toml, SPEC.section, "status_context")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    let base_revision_source =
+        extract_toml_string(gates_toml, SPEC.section, "base_revision_source")
+            .map_err(|_| INVALID.to_owned())?
+            .ok_or_else(|| MISSING.to_owned())?;
+    if base_revision_source != PR_HYGIENE_BASE_REVISION_SOURCE {
+        return Err(INVALID.to_owned());
+    }
+    let checkout_mode = extract_toml_string(gates_toml, SPEC.section, "checkout_mode")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    if checkout_mode != SPEC.expected_checkout_mode {
+        return Err(INVALID.to_owned());
+    }
+    let rules_path_mode = extract_toml_string(gates_toml, SPEC.section, "rules_path_mode")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    if rules_path_mode != PR_HYGIENE_RULES_PATH_MODE {
+        return Err(INVALID.to_owned());
+    }
+    let target_dir_placeholder =
+        extract_toml_string(gates_toml, SPEC.section, "target_dir_placeholder")
+            .map_err(|_| INVALID.to_owned())?
+            .ok_or_else(|| MISSING.to_owned())?;
+    let build_cmd = extract_toml_array(gates_toml, SPEC.section, "build_command")
+        .ok_or_else(|| MISSING.to_owned())?;
+    let build_joined = render_xtask_build_command(
+        &parse_string_list(&build_cmd),
+        &target_dir_placeholder,
+        INVALID,
+    )?;
+    let binary_placeholder = extract_toml_string(gates_toml, SPEC.section, "binary_placeholder")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    let rules_placeholder = extract_toml_string(gates_toml, SPEC.section, "rules_placeholder")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    if binary_placeholder != PR_HYGIENE_BINARY_PLACEHOLDER
+        || rules_placeholder != PR_HYGIENE_RULES_PLACEHOLDER
+    {
+        return Err(INVALID.to_owned());
+    }
+    let meta_cmd = extract_toml_array(gates_toml, SPEC.section, "command")
+        .ok_or_else(|| MISSING.to_owned())?;
+    if parse_string_list(&meta_cmd) != SPEC.expected_cmd {
+        return Err(INVALID.to_owned());
+    }
+    let neutral_dir = extract_toml_string(gates_toml, SPEC.section, "neutral_working_directory")
+        .map_err(|_| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    validate_neutral_working_directory(&neutral_dir, INVALID)?;
+    let shell_invoke = format!(
+        "\"{binary_placeholder}\" hygiene --rules-file \"{rules_placeholder}\" --check-text-stdin"
+    );
+    Ok(PrMetadataNeutralityContract {
+        status_context,
+        base_revision_source,
+        build_joined,
+        shell_invoke,
+        neutral_dir,
+    })
 }
 
 fn parse_custody_seal_gate_contract(gates_toml: &str) -> Result<CustodySealGateContract, String> {
-    let tree_ctx = extract_toml_string(
-        gates_toml,
-        "gates.pr_tree_and_commits_neutrality",
-        "status_context",
-    )
-    .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
-    .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
-    let tree_cmd = extract_toml_array(
-        gates_toml,
-        "gates.pr_tree_and_commits_neutrality",
-        "command",
-    )
-    .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
-    let tree_cmd_joined = parse_string_list(&tree_cmd).join(" ");
-    let Some(tree_hygiene_only_cmd) = tree_cmd_joined.strip_suffix(" --check-git-range") else {
-        return Err("invalid-pr-hygiene-input-contract".to_owned());
-    };
-    let tree_hygiene_only_cmd = tree_hygiene_only_cmd.to_owned();
-
     let status_context =
         extract_toml_string(gates_toml, "gates.custody_seal_gate", "status_context")
             .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
@@ -1216,7 +1431,11 @@ fn parse_custody_seal_gate_contract(gates_toml: &str) -> Result<CustodySealGateC
         extract_toml_array(gates_toml, "gates.custody_seal_gate", "build_command")
             .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
     let build_tokens = parse_string_list(&custody_build_cmd);
-    let build_joined = render_custody_seal_build_command(&build_tokens, &target_dir_placeholder)?;
+    let build_joined = render_xtask_build_command(
+        &build_tokens,
+        &target_dir_placeholder,
+        "invalid-custody-seal-gate-contract",
+    )?;
     let binary_placeholder =
         extract_toml_string(gates_toml, "gates.custody_seal_gate", "binary_placeholder")
             .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
@@ -1243,22 +1462,13 @@ fn parse_custody_seal_gate_contract(gates_toml: &str) -> Result<CustodySealGateC
     )
     .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
     .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    if !neutral_dir.starts_with('/')
-        || neutral_dir
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|'))
-    {
-        return Err("invalid-custody-seal-gate-contract".to_owned());
-    }
+    validate_neutral_working_directory(&neutral_dir, "invalid-custody-seal-gate-contract")?;
     Ok(CustodySealGateContract {
         status_context,
         pre_cargo_action,
         build_joined,
         shell_invoke,
         neutral_dir,
-        tree_hygiene_only_cmd,
-        tree_cmd_joined,
-        tree_ctx,
     })
 }
 
@@ -1268,24 +1478,20 @@ fn parse_custody_seal_gate_contract(gates_toml: &str) -> Result<CustodySealGateC
 ///
 /// This local drift check strictly parses canonicalized workflow YAML (rejecting quoted-key
 /// bypasses, duplicate keys, anchors/aliases, execution overrides, and trigger filter drift)
-/// to verify `pull_request` and `push` branch/event triggers, active enforcement across every job
-/// step, unconditional pre-Cargo verification ahead of any `run:` step in all bound Cargo jobs,
-/// neutral-directory policy invocation, and consumption of PR inputs; authoritative merge
-/// enforcement remains outside candidate-controlled CI in `munio/gatekeeper`.
+/// to verify `pull_request` and `push` branch/event triggers, pinned non-credentialed checkouts
+/// (including base-only checkout for PR metadata), active enforcement across every job step,
+/// unconditional pre-Cargo verification ahead of any `run:` step in all bound Cargo jobs,
+/// base-revision neutrality execution, neutral-directory policy invocation, and consumption of
+/// PR inputs; authoritative merge enforcement remains outside candidate-controlled CI in
+/// `munio/gatekeeper`.
 pub(crate) fn validate_ci_workflow_bindings(
     gates_toml: &str,
     ci_yml: &str,
     pr_metadata_yml: &str,
 ) -> Result<(), String> {
+    let tree_contract = parse_pr_tree_neutrality_contract(gates_toml)?;
+    let meta_contract = parse_pr_metadata_neutrality_contract(gates_toml)?;
     let contract = parse_custody_seal_gate_contract(gates_toml)?;
-
-    let meta_ctx =
-        extract_toml_string(gates_toml, "gates.pr_metadata_neutrality", "status_context")
-            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
-            .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
-    let meta_cmd = extract_toml_array(gates_toml, "gates.pr_metadata_neutrality", "command")
-        .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
-    let meta_cmd_joined = parse_string_list(&meta_cmd).join(" ");
 
     let ci_trigger = parse_workflow_top_level_and_triggers(ci_yml)?;
     if ci_trigger.pr_branches.as_deref() != Some(&["main".to_owned()][..]) {
@@ -1304,19 +1510,13 @@ pub(crate) fn validate_ci_workflow_bindings(
         return Err("invalid-ci-push-branch-filter".to_owned());
     }
 
-    let tree_job = parse_workflow_job(ci_yml, &contract.tree_ctx)?
+    let tree_job = parse_workflow_job(ci_yml, &tree_contract.status_context)?
         .ok_or_else(|| "missing-ci-hygiene-job".to_owned())?;
-    let all_tree_steps_active = tree_job.steps.iter().all(|step| {
-        step.if_expr.is_none() && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
-    });
-    let tree_step_pos = tree_job
-        .steps
-        .iter()
-        .position(|step| step_enforces_tree_and_range_gate(step, &contract.tree_cmd_joined));
+    // `job_enforces_pr_tree_neutrality` binds an exact 5-step sequence and requires every step to
+    // have no `if` condition and no `continue-on-error` failure suppression.
     if !is_allowed_pr_job_condition(tree_job.if_expr.as_deref())
         || is_failure_suppressed_flag(tree_job.continue_on_error.as_deref())
-        || !all_tree_steps_active
-        || !job_enforces_pre_cargo_action(&tree_job, &contract.pre_cargo_action, tree_step_pos)
+        || !job_enforces_pr_tree_neutrality(&tree_job, &contract.pre_cargo_action, &tree_contract)
     {
         return Err("ci-hygiene-job-drift".to_owned());
     }
@@ -1332,7 +1532,7 @@ pub(crate) fn validate_ci_workflow_bindings(
             &contract.build_joined,
             &contract.shell_invoke,
             &contract.neutral_dir,
-            &contract.tree_hygiene_only_cmd,
+            LOCAL_TREE_HYGIENE_CMD,
         )
     });
     if custody_job.if_expr.is_some()
@@ -1357,19 +1557,17 @@ pub(crate) fn validate_ci_workflow_bindings(
             return Err("missing-pr-metadata-edited-trigger".to_owned());
         }
     }
-    let meta_job = parse_workflow_job(pr_metadata_yml, &meta_ctx)?
+    let meta_job = parse_workflow_job(pr_metadata_yml, &meta_contract.status_context)?
         .ok_or_else(|| "missing-pr-metadata-hygiene-job".to_owned())?;
-    let all_meta_steps_active = meta_job.steps.iter().all(|step| {
-        step.if_expr.is_none() && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
-    });
-    let meta_step_pos = meta_job
-        .steps
-        .iter()
-        .position(|step| step_enforces_metadata_gate(step, &meta_cmd_joined));
+    // `job_enforces_pr_metadata_neutrality` binds an exact 3-step sequence and requires every step
+    // to have no `if` condition and no `continue-on-error` failure suppression.
     if !is_allowed_pr_job_condition(meta_job.if_expr.as_deref())
         || is_failure_suppressed_flag(meta_job.continue_on_error.as_deref())
-        || !all_meta_steps_active
-        || !job_enforces_pre_cargo_action(&meta_job, &contract.pre_cargo_action, meta_step_pos)
+        || !job_enforces_pr_metadata_neutrality(
+            &meta_job,
+            &contract.pre_cargo_action,
+            &meta_contract,
+        )
     {
         return Err("pr-metadata-hygiene-job-drift".to_owned());
     }
@@ -1467,7 +1665,7 @@ pub(crate) fn validate_scheduled_workflow_bindings(
                     &contract.build_joined,
                     &contract.shell_invoke,
                     &contract.neutral_dir,
-                    &contract.tree_hygiene_only_cmd,
+                    LOCAL_TREE_HYGIENE_CMD,
                 )
             });
             if !job_enforces_pre_cargo_action(&job, &contract.pre_cargo_action, custody_step_pos) {
@@ -1587,14 +1785,30 @@ mod tests {
         validate_gate_network_declarations,
     };
 
-    #[test]
-    fn ci_workflow_bindings_detect_renamed_jobs_weakened_commands_and_missing_events() {
-        let valid_gates = "\
+    const SAMPLE_VALID_GATES: &str = "\
 [gates.pr_tree_and_commits_neutrality]
-command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rules.toml\", \"--check-git-range\"]
+base_revision_source = \"github.event.pull_request.base.sha\"
+checkout_mode = \"base-first-then-candidate-data\"
+target_dir_placeholder = \"${xtask_target_dir}\"
+build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
+binary_placeholder = \"${xtask_bin}\"
+workspace_placeholder = \"${GITHUB_WORKSPACE}\"
+rules_placeholder = \"${base_rules}\"
+rules_path_mode = \"absolute-base-path\"
+neutral_working_directory = \"/tmp\"
+tree_command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\"]
+command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\", \"--check-git-range\"]
 status_context = \"Pull Request Neutrality\"
 [gates.pr_metadata_neutrality]
-command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rules.toml\", \"--check-text-stdin\"]
+base_revision_source = \"github.event.pull_request.base.sha\"
+checkout_mode = \"base-only-no-credentials\"
+target_dir_placeholder = \"${xtask_target_dir}\"
+build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
+binary_placeholder = \"${xtask_bin}\"
+rules_placeholder = \"${base_rules}\"
+rules_path_mode = \"absolute-base-path\"
+neutral_working_directory = \"/tmp\"
+command = [\"${xtask_bin}\", \"hygiene\", \"--rules-file\", \"${base_rules}\", \"--check-text-stdin\"]
 status_context = \"Pull Request Metadata Neutrality\"
 [gates.custody_seal_gate]
 status_context = \"Governance & Rust Checks\"
@@ -1606,6 +1820,84 @@ workspace_placeholder = \"${GITHUB_WORKSPACE}\"
 command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
 neutral_working_directory = \"/tmp\"
 ";
+
+    const SAMPLE_VALID_TREE_BUILD_SCRIPT: &str = "\
+set -euo pipefail
+printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\")
+test \"$(\"${git_safe[@]}\" rev-parse --is-shallow-repository)\" = \"false\"
+test \"$(\"${git_safe[@]}\" rev-parse HEAD)\" = \"${PR_BASE_SHA}\"
+test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+test -f \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+base_work=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-base-neutrality.XXXXXX\")\"
+xtask_target_dir=\"${base_work}/target\"
+cp -- \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\" \"${base_work}/hygiene-rules.toml\"
+base_rules=\"$(realpath \"${base_work}/hygiene-rules.toml\")\"
+cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
+printf 'base_work=%s\\n' \"${base_work}\" >> \"${GITHUB_OUTPUT}\"
+printf 'base_rules=%s\\n' \"${base_rules}\" >> \"${GITHUB_OUTPUT}\"
+printf 'xtask_bin=%s\\n' \"${xtask_bin}\" >> \"${GITHUB_OUTPUT}\"
+";
+
+    const SAMPLE_VALID_TREE_SCRIPT: &str = "\
+set -euo pipefail
+trap 'rm -rf \"${BASE_WORK}\"' EXIT
+printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+printf '%s' \"${PR_HEAD_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+test -n \"${BASE_WORK}\"
+xtask_bin=\"${XTASK_BIN}\"
+base_rules=\"${BASE_RULES}\"
+test -x \"${xtask_bin}\"
+test ! -L \"${base_rules}\"
+test -f \"${base_rules}\"
+git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\")
+test \"$(\"${git_safe[@]}\" rev-parse --is-shallow-repository)\" = \"false\"
+\"${git_safe[@]}\" rev-parse --verify \"${PR_BASE_SHA}^{commit}\" >/dev/null
+\"${git_safe[@]}\" rev-parse --verify \"${PR_HEAD_SHA}^{commit}\" >/dev/null
+(cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\")
+(cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\" --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\")
+";
+
+    const SAMPLE_VALID_META_SCRIPT: &str = "\
+set -euo pipefail
+printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+test \"$(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\" rev-parse HEAD)\" = \"${PR_BASE_SHA}\"
+test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+test -f \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+base_rules=\"$(realpath \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\")\"
+xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-metadata.XXXXXX\")\"
+trap 'rm -rf \"${xtask_target_dir}\"' EXIT
+cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
+printf '%s\\n%s\\n' \"${PR_TITLE}\" \"${PR_BODY}\" \\
+  | (cd /tmp && \"${xtask_bin}\" hygiene --rules-file \"${base_rules}\" --check-text-stdin)
+";
+
+    fn sample_tree_contract() -> PrTreeNeutralityContract {
+        PrTreeNeutralityContract {
+            status_context: "Pull Request Neutrality".to_owned(),
+            base_revision_source: "github.event.pull_request.base.sha".to_owned(),
+            build_joined: "cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask".to_owned(),
+            tree_shell_invoke: "\"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\"".to_owned(),
+            range_shell_invoke: "\"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\" --check-git-range".to_owned(),
+            neutral_dir: "/tmp".to_owned(),
+        }
+    }
+
+    fn sample_meta_contract() -> PrMetadataNeutralityContract {
+        PrMetadataNeutralityContract {
+            status_context: "Pull Request Metadata Neutrality".to_owned(),
+            base_revision_source: "github.event.pull_request.base.sha".to_owned(),
+            build_joined: "cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask".to_owned(),
+            shell_invoke: "\"${xtask_bin}\" hygiene --rules-file \"${base_rules}\" --check-text-stdin".to_owned(),
+            neutral_dir: "/tmp".to_owned(),
+        }
+    }
+
+    #[test]
+    fn ci_workflow_bindings_detect_renamed_jobs_weakened_commands_and_missing_events() {
+        let valid_gates = SAMPLE_VALID_GATES;
         let valid_ci = "\
 name: CI
 on:
@@ -1637,17 +1929,65 @@ jobs:
     if: github.event_name == 'pull_request'
     continue-on-error: false
     steps:
+      - name: Checkout immutable base revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
+      - name: Build base revision neutrality scanner
+        id: base-scanner
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+          git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\")
+          test \"$(\"${git_safe[@]}\" rev-parse --is-shallow-repository)\" = \"false\"
+          test \"$(\"${git_safe[@]}\" rev-parse HEAD)\" = \"${PR_BASE_SHA}\"
+          test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+          test -f \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+          base_work=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-base-neutrality.XXXXXX\")\"
+          xtask_target_dir=\"${base_work}/target\"
+          cp -- \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\" \"${base_work}/hygiene-rules.toml\"
+          base_rules=\"$(realpath \"${base_work}/hygiene-rules.toml\")\"
+          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
+          printf 'base_work=%s\\n' \"${base_work}\" >> \"${GITHUB_OUTPUT}\"
+          printf 'base_rules=%s\\n' \"${base_rules}\" >> \"${GITHUB_OUTPUT}\"
+          printf 'xtask_bin=%s\\n' \"${xtask_bin}\" >> \"${GITHUB_OUTPUT}\"
+      - name: Checkout candidate pull request revision as data
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Check neutrality
         continue-on-error: false
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_WORK: ${{ steps.base-scanner.outputs.base_work }}
+          BASE_RULES: ${{ steps.base-scanner.outputs.base_rules }}
+          XTASK_BIN: ${{ steps.base-scanner.outputs.xtask_bin }}
         run: |
           set -euo pipefail
-          cargo xtask hygiene --rules-file ci/hygiene-rules.toml
-          cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"
+          trap 'rm -rf \"${BASE_WORK}\"' EXIT
+          printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+          printf '%s' \"${PR_HEAD_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+          test -n \"${BASE_WORK}\"
+          xtask_bin=\"${XTASK_BIN}\"
+          base_rules=\"${BASE_RULES}\"
+          test -x \"${xtask_bin}\"
+          test ! -L \"${base_rules}\"
+          test -f \"${base_rules}\"
+          git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\")
+          test \"$(\"${git_safe[@]}\" rev-parse --is-shallow-repository)\" = \"false\"
+          \"${git_safe[@]}\" rev-parse --verify \"${PR_BASE_SHA}^{commit}\" >/dev/null
+          \"${git_safe[@]}\" rev-parse --verify \"${PR_HEAD_SHA}^{commit}\" >/dev/null
+          (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\")
+          (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\" --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\")
   other:
     name: Other Job
     steps:
@@ -1663,27 +2003,34 @@ jobs:
   pr-metadata-neutrality:
     name: Pull Request Metadata Neutrality
     steps:
+      - name: Checkout immutable base revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
       - env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          printf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" \\
-            | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin
+          printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+          test \"$(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\" rev-parse HEAD)\" = \"${PR_BASE_SHA}\"
+          test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+          test -f \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+          base_rules=\"$(realpath \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\")\"
+          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-metadata.XXXXXX\")\"
+          trap 'rm -rf \"${xtask_target_dir}\"' EXIT
+          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
+          printf '%s\\n%s\\n' \"${PR_TITLE}\" \"${PR_BODY}\" \\
+            | (cd /tmp && \"${xtask_bin}\" hygiene --rules-file \"${base_rules}\" --check-text-stdin)
 ";
         assert_eq!(
             validate_ci_workflow_bindings(valid_gates, valid_ci, valid_meta),
-            Ok(())
-        );
-        // Single-line `run:` with `&&` also works when pipefail is active.
-        let single_line_meta = valid_meta.replace(
-            "        run: |\n          set -euo pipefail\n          printf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" \\\n            | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin\n",
-            "        run: set -o pipefail && printf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin\n",
-        );
-        assert_eq!(
-            validate_ci_workflow_bindings(valid_gates, valid_ci, &single_line_meta),
             Ok(())
         );
         // Renamed job in ci.yml fails closed.
@@ -1703,21 +2050,21 @@ jobs:
             validate_ci_workflow_bindings(valid_gates, &missing_sha_ci, valid_meta),
             Err("ci-hygiene-job-drift".to_owned())
         );
-        // Commented-out command, inert echo text, unused SHA bindings, disabling conditions,
-        // and failure suppression in ci.yml all fail closed.
+        // Commented-out command, inert echo text, unused SHA bindings, checkout drift, disabling
+        // conditions, and failure suppression in ci.yml all fail closed.
         for bad_ci in [
             valid_ci.replace(
-                "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range",
-                "          # cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range",
+                "          (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\" --check-git-range",
+                "          # (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\" --check-git-range",
             ),
             valid_ci.replace(
-                "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range",
-                "          echo \"cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range\"",
+                "          (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\" --check-git-range",
+                "          echo \"${xtask_bin} hygiene --check-git-range",
             ),
             valid_ci.replace("\"${PR_BASE_SHA}..${PR_HEAD_SHA}\"", "\"HEAD~1..HEAD\""),
             valid_ci.replace("\"${PR_BASE_SHA}..${PR_HEAD_SHA}\"", "\"${PR_BASE_SHA}..HEAD\""),
             valid_ci.replace(
-                "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+                "          (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\")\n",
                 "",
             ),
             valid_ci.replace("github.event.pull_request.base.sha", "github.sha"),
@@ -1732,20 +2079,58 @@ jobs:
                 "        if: false",
             ),
             valid_ci.replace(
-                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
-                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\" || true",
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\")",
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\" || true)",
             ),
             valid_ci.replace(
                 "set -euo pipefail",
                 "set +e",
             ),
             valid_ci.replace(
-                "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
-                "          ! cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+                "          (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\")\n",
+                "          ! (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\")\n",
             ),
             valid_ci.replace(
-                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
-                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\"; true",
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\")",
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\"; true)",
+            ),
+            valid_ci.replace("persist-credentials: false", "persist-credentials: true"),
+            valid_ci.replace("fetch-depth: 0", "fetch-depth: 1"),
+            valid_ci.replace(
+                "          ref: ${{ github.event.pull_request.base.sha }}\n",
+                "",
+            ),
+            valid_ci.replace(
+                "          ref: ${{ github.event.pull_request.base.sha }}",
+                "          ref: ${{ github.event.pull_request.head.sha }}",
+            ),
+            valid_ci.replace(
+                "      - name: Checkout candidate pull request revision as data\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n",
+                "      - name: Checkout candidate pull request revision as data\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n          ref: main\n",
+            ),
+            valid_ci.replace(
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Build base revision neutrality scanner",
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Sneaky local action\n        uses: ./.github/actions/other\n      - name: Build base revision neutrality scanner",
+            ),
+            valid_ci.replace(
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Build base revision neutrality scanner",
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n        with:\n          extra: true\n      - name: Build base revision neutrality scanner",
+            ),
+            valid_ci.replace(
+                "test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"",
+                "test -e \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"",
+            ),
+            valid_ci.replace(
+                "steps.base-scanner.outputs.xtask_bin",
+                "steps.other-scanner.outputs.xtask_bin",
+            ),
+            valid_ci.replace(
+                "        id: base-scanner\n",
+                "        id: 1bad-id\n",
+            ),
+            valid_ci.replace(
+                "        id: base-scanner\n",
+                "",
             ),
         ] {
             assert_eq!(
@@ -1769,12 +2154,12 @@ jobs:
             validate_ci_workflow_bindings(valid_gates, valid_ci, &renamed_meta),
             Err("missing-pr-metadata-hygiene-job".to_owned())
         );
-        // Weakened command, unused env bindings, inert text, missing pipefail, disabling
-        // conditions, and failure suppression in pr-metadata.yml all fail closed.
+        // Weakened command, base checkout drift, unused env bindings, inert text, missing
+        // pipefail, disabling conditions, and failure suppression in pr-metadata.yml fail closed.
         for bad_meta in [
             valid_meta.replace("--check-text-stdin", ""),
             valid_meta.replace("github.event.pull_request.body", "unused"),
-            valid_meta.replace("\"$PR_TITLE\" \"$PR_BODY\"", "\"static\" \"text\""),
+            valid_meta.replace("\"${PR_TITLE}\" \"${PR_BODY}\"", "\"static\" \"text\""),
             valid_meta.replace("          set -euo pipefail\n", ""),
             valid_meta.replace("set -euo pipefail", "set +o pipefail"),
             valid_meta.replace(
@@ -1794,16 +2179,39 @@ jobs:
                 "      - continue-on-error: true\n        env:",
             ),
             valid_meta.replace(
-                "--check-text-stdin",
-                "--check-text-stdin || true",
+                "--check-text-stdin)",
+                "--check-text-stdin || true)",
             ),
             valid_meta.replace(
-                "            | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-                "            # | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+                "            | (cd /tmp && \"${xtask_bin}\" hygiene --rules-file \"${base_rules}\" --check-text-stdin)",
+                "            # | (cd /tmp && \"${xtask_bin}\" hygiene --rules-file \"${base_rules}\" --check-text-stdin)",
             ),
             valid_meta.replace(
-                "printf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" \\\n            | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-                "echo \"cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin\"",
+                "printf '%s\\n%s\\n' \"${PR_TITLE}\" \"${PR_BODY}\" \\\n            | (cd /tmp && \"${xtask_bin}\" hygiene --rules-file \"${base_rules}\" --check-text-stdin)",
+                "echo \"${xtask_bin} hygiene --check-text-stdin\"",
+            ),
+            valid_meta.replace("          ref: ${{ github.event.pull_request.base.sha }}\n", ""),
+            valid_meta.replace(
+                "ref: ${{ github.event.pull_request.base.sha }}",
+                "ref: ${{ github.event.pull_request.head.sha }}",
+            ),
+            valid_meta.replace("persist-credentials: false", "persist-credentials: true"),
+            valid_meta.replace("fetch-depth: 0", "fetch-depth: 1"),
+            valid_meta.replace(
+                "          fetch-depth: 0\n",
+                "          fetch-depth: 0\n          submodules: false\n",
+            ),
+            valid_meta.replace(
+                "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+                "actions/checkout@v4",
+            ),
+            valid_meta.replace(
+                "test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"",
+                "test -e \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"",
+            ),
+            valid_meta.replace(
+                "      - env:\n",
+                "      - name: Second checkout\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - env:\n",
             ),
         ] {
             assert_eq!(
@@ -1829,7 +2237,7 @@ jobs:
             Err("pr-metadata-hygiene-job-drift".to_owned())
         );
 
-        // Direct checks for comment stripping and shell statement parsing edge cases.
+        // Direct checks for comment stripping and logical shell line parsing edge cases.
         assert_eq!(
             strip_comment_outside_quotes("echo 'a \" # kept' # dropped"),
             "echo 'a \" # kept' "
@@ -1844,25 +2252,10 @@ jobs:
         );
         assert_eq!(strip_comment_outside_quotes("# full comment"), "");
         assert_eq!(
-            parse_shell_statements("printf 'a\"b;c&&d' && echo \"x'y;z\""),
-            Ok(vec![
-                "printf 'a\"b;c&&d'".to_owned(),
-                "echo \"x'y;z\"".to_owned(),
-            ])
+            parse_exact_logical_shell_lines("printf 'a' \\\n  | cat\n# comment\necho ok\n"),
+            Ok(vec!["printf 'a' | cat".to_owned(), "echo ok".to_owned()])
         );
-        assert_eq!(
-            parse_shell_statements("echo a; echo b"),
-            Ok(vec!["echo a".to_owned(), "echo b".to_owned()])
-        );
-        assert_eq!(parse_shell_statements("echo ok \\"), Err(()));
-        assert_eq!(parse_shell_statements("! echo ok"), Err(()));
-        assert_eq!(parse_shell_statements("echo ok; true"), Err(()));
-        assert_eq!(parse_shell_statements("echo ok; :"), Err(()));
-        assert_eq!(parse_shell_statements("echo ok; exit 0"), Err(()));
-        assert_eq!(parse_shell_statements("set +e; echo ok"), Err(()));
-        assert_eq!(parse_shell_statements("set +o pipefail; echo ok"), Err(()));
-        assert_eq!(parse_shell_statements("echo ok; set +e"), Err(()));
-        assert_eq!(parse_shell_statements("echo ok; set +o pipefail"), Err(()));
+        assert_eq!(parse_exact_logical_shell_lines("echo ok \\"), Err(()));
         assert_eq!(
             parse_yaml_kv_strict(": missing-key"),
             Err("malformed-workflow-yaml".to_owned())
@@ -2724,67 +3117,324 @@ jobs:
             );
         }
 
-        // Direct step predicate checks for if_expr, continue_on_error, uses, env, and run.
-        let mut tree_env = BTreeMap::new();
-        tree_env.insert(
+        // Direct step predicate checks for checkout, if_expr, continue_on_error, uses, env, and run.
+        let valid_checkout = WorkflowStep {
+            uses: Some(PINNED_CHECKOUT_ACTION.to_owned()),
+            has_with: true,
+            with: BTreeMap::from([
+                ("persist-credentials".to_owned(), "false".to_owned()),
+                ("fetch-depth".to_owned(), "0".to_owned()),
+            ]),
+            ..WorkflowStep::default()
+        };
+        assert!(step_is_pinned_checkout(&valid_checkout, None));
+        assert!(!step_is_pinned_checkout(
+            &WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..valid_checkout.clone()
+            },
+            None
+        ));
+        assert!(!step_is_pinned_checkout(
+            &WorkflowStep {
+                continue_on_error: Some("true".to_owned()),
+                ..valid_checkout.clone()
+            },
+            None
+        ));
+        assert!(!step_is_pinned_checkout(
+            &WorkflowStep {
+                run: Some("echo hi".to_owned()),
+                ..valid_checkout.clone()
+            },
+            None
+        ));
+        assert!(!step_is_pinned_checkout(
+            &WorkflowStep {
+                env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+                ..valid_checkout.clone()
+            },
+            None
+        ));
+        let pre_action = "./.github/actions/verify-cargo-config";
+        let base_checkout = WorkflowStep {
+            with: BTreeMap::from([
+                (
+                    "ref".to_owned(),
+                    "${{ github.event.pull_request.base.sha }}".to_owned(),
+                ),
+                ("persist-credentials".to_owned(), "false".to_owned()),
+                ("fetch-depth".to_owned(), "0".to_owned()),
+            ]),
+            ..valid_checkout.clone()
+        };
+        assert!(!step_is_pinned_checkout(
+            &WorkflowStep {
+                id: Some("chk".to_owned()),
+                ..valid_checkout.clone()
+            },
+            None
+        ));
+        let valid_pre_step = WorkflowStep {
+            uses: Some(pre_action.to_owned()),
+            ..WorkflowStep::default()
+        };
+        assert!(step_is_exact_pre_cargo_action(&valid_pre_step, pre_action));
+        assert!(!step_is_exact_pre_cargo_action(
+            &WorkflowStep {
+                id: Some("pre".to_owned()),
+                ..valid_pre_step.clone()
+            },
+            pre_action
+        ));
+        assert!(!step_is_exact_pre_cargo_action(
+            &WorkflowStep {
+                has_with: true,
+                ..valid_pre_step.clone()
+            },
+            pre_action
+        ));
+        assert!(!step_is_exact_pre_cargo_action(
+            &WorkflowStep {
+                env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+                ..valid_pre_step.clone()
+            },
+            pre_action
+        ));
+
+        let tree_contract = sample_tree_contract();
+        let build_env = BTreeMap::from([(
             "PR_BASE_SHA".to_owned(),
             "${{ github.event.pull_request.base.sha }}".to_owned(),
-        );
-        tree_env.insert(
-            "PR_HEAD_SHA".to_owned(),
-            "${{ github.event.pull_request.head.sha }}".to_owned(),
-        );
-        let valid_tree_step = WorkflowStep {
+        )]);
+        let valid_build_step = WorkflowStep {
+            id: Some("base-scanner".to_owned()),
             if_expr: None,
             continue_on_error: None,
             uses: None,
             has_with: false,
-            env: tree_env,
-            run: Some(
-                "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\""
-                    .to_owned(),
-            ),
+            with: BTreeMap::new(),
+            env: build_env,
+            run: Some(SAMPLE_VALID_TREE_BUILD_SCRIPT.to_owned()),
         };
-        let tree_prefix =
-            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range";
+        assert_eq!(
+            step_builds_base_tree_scanner(&valid_build_step, &tree_contract),
+            Some("base-scanner")
+        );
+        assert_eq!(
+            step_builds_base_tree_scanner(
+                &WorkflowStep {
+                    id: None,
+                    ..valid_build_step.clone()
+                },
+                &tree_contract
+            ),
+            None
+        );
+        assert_eq!(
+            step_builds_base_tree_scanner(
+                &WorkflowStep {
+                    id: Some("bad$id".to_owned()),
+                    ..valid_build_step.clone()
+                },
+                &tree_contract
+            ),
+            None
+        );
+        assert_eq!(
+            step_builds_base_tree_scanner(
+                &WorkflowStep {
+                    if_expr: Some("always()".to_owned()),
+                    ..valid_build_step.clone()
+                },
+                &tree_contract
+            ),
+            None
+        );
+        assert_eq!(
+            step_builds_base_tree_scanner(
+                &WorkflowStep {
+                    continue_on_error: Some("true".to_owned()),
+                    ..valid_build_step.clone()
+                },
+                &tree_contract
+            ),
+            None
+        );
+        assert_eq!(
+            step_builds_base_tree_scanner(
+                &WorkflowStep {
+                    uses: Some("actions/checkout@abc".to_owned()),
+                    ..valid_build_step.clone()
+                },
+                &tree_contract
+            ),
+            None
+        );
+        assert_eq!(
+            step_builds_base_tree_scanner(
+                &WorkflowStep {
+                    env: BTreeMap::from([(
+                        "1BAD".to_owned(),
+                        "${{ github.event.pull_request.base.sha }}".to_owned(),
+                    )]),
+                    ..valid_build_step.clone()
+                },
+                &tree_contract
+            ),
+            None
+        );
+        assert_eq!(
+            step_builds_base_tree_scanner(
+                &WorkflowStep {
+                    run: None,
+                    ..valid_build_step.clone()
+                },
+                &tree_contract
+            ),
+            None
+        );
+        assert_eq!(
+            step_builds_base_tree_scanner(
+                &WorkflowStep {
+                    run: Some("set -euo pipefail \\".to_owned()),
+                    ..valid_build_step.clone()
+                },
+                &tree_contract
+            ),
+            None
+        );
+
+        let tree_env = BTreeMap::from([
+            (
+                "PR_BASE_SHA".to_owned(),
+                "${{ github.event.pull_request.base.sha }}".to_owned(),
+            ),
+            (
+                "PR_HEAD_SHA".to_owned(),
+                "${{ github.event.pull_request.head.sha }}".to_owned(),
+            ),
+            (
+                "BASE_WORK".to_owned(),
+                "${{ steps.base-scanner.outputs.base_work }}".to_owned(),
+            ),
+            (
+                "BASE_RULES".to_owned(),
+                "${{ steps.base-scanner.outputs.base_rules }}".to_owned(),
+            ),
+            (
+                "XTASK_BIN".to_owned(),
+                "${{ steps.base-scanner.outputs.xtask_bin }}".to_owned(),
+            ),
+        ]);
+        let valid_tree_step = WorkflowStep {
+            id: None,
+            if_expr: None,
+            continue_on_error: None,
+            uses: None,
+            has_with: false,
+            with: BTreeMap::new(),
+            env: tree_env,
+            run: Some(SAMPLE_VALID_TREE_SCRIPT.to_owned()),
+        };
         assert!(step_enforces_tree_and_range_gate(
             &valid_tree_step,
-            tree_prefix
+            &tree_contract,
+            "base-scanner",
+        ));
+        assert!(!step_enforces_tree_and_range_gate(
+            &WorkflowStep {
+                id: Some("scan".to_owned()),
+                ..valid_tree_step.clone()
+            },
+            &tree_contract,
+            "base-scanner",
         ));
         assert!(!step_enforces_tree_and_range_gate(
             &WorkflowStep {
                 if_expr: Some("always()".to_owned()),
                 ..valid_tree_step.clone()
             },
-            tree_prefix
+            &tree_contract,
+            "base-scanner",
         ));
         assert!(!step_enforces_tree_and_range_gate(
             &WorkflowStep {
                 continue_on_error: Some("true".to_owned()),
                 ..valid_tree_step.clone()
             },
-            tree_prefix
+            &tree_contract,
+            "base-scanner",
         ));
         assert!(!step_enforces_tree_and_range_gate(
             &WorkflowStep {
                 uses: Some("actions/checkout@abc".to_owned()),
                 ..valid_tree_step.clone()
             },
-            tree_prefix
+            &tree_contract,
+            "base-scanner",
         ));
         assert!(!step_enforces_tree_and_range_gate(
             &WorkflowStep {
                 run: None,
                 ..valid_tree_step.clone()
             },
-            tree_prefix
+            &tree_contract,
+            "base-scanner",
         ));
         assert!(!step_enforces_tree_and_range_gate(
-            &valid_tree_step,
-            "cargo xtask hygiene"
+            &WorkflowStep {
+                run: Some("set -euo pipefail \\".to_owned()),
+                ..valid_tree_step.clone()
+            },
+            &tree_contract,
+            "base-scanner",
+        ));
+        // Base-first ordering guard rejects candidate checkout before verify-cargo-config and
+        // wrong step counts or step ordering.
+        assert!(job_enforces_pr_tree_neutrality(
+            &WorkflowJob {
+                steps: vec![
+                    base_checkout.clone(),
+                    valid_pre_step.clone(),
+                    valid_build_step.clone(),
+                    valid_checkout.clone(),
+                    valid_tree_step.clone(),
+                ],
+                ..WorkflowJob::default()
+            },
+            pre_action,
+            &tree_contract,
+        ));
+        assert!(!job_enforces_pr_tree_neutrality(
+            &WorkflowJob {
+                steps: vec![
+                    valid_checkout.clone(),
+                    valid_pre_step.clone(),
+                    valid_build_step.clone(),
+                    valid_checkout.clone(),
+                    valid_tree_step.clone(),
+                ],
+                ..WorkflowJob::default()
+            },
+            pre_action,
+            &tree_contract,
+        ));
+        assert!(!job_enforces_pr_tree_neutrality(
+            &WorkflowJob {
+                steps: vec![base_checkout.clone(), valid_pre_step.clone()],
+                ..WorkflowJob::default()
+            },
+            pre_action,
+            &tree_contract,
         ));
 
+        let meta_contract = sample_meta_contract();
         let mut meta_env = BTreeMap::new();
+        meta_env.insert(
+            "PR_BASE_SHA".to_owned(),
+            "${{ github.event.pull_request.base.sha }}".to_owned(),
+        );
         meta_env.insert(
             "PR_TITLE".to_owned(),
             "${{ github.event.pull_request.title }}".to_owned(),
@@ -2794,45 +3444,73 @@ jobs:
             "${{ github.event.pull_request.body }}".to_owned(),
         );
         let valid_meta_step = WorkflowStep {
+            id: None,
             if_expr: None,
             continue_on_error: None,
             uses: None,
             has_with: false,
+            with: BTreeMap::new(),
             env: meta_env,
-            run: Some(
-                "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-stdin"
-                    .to_owned(),
-            ),
+            run: Some(SAMPLE_VALID_META_SCRIPT.to_owned()),
         };
-        let meta_cmd = "cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-stdin";
-        assert!(step_enforces_metadata_gate(&valid_meta_step, meta_cmd));
+        assert!(job_enforces_pr_metadata_neutrality(
+            &WorkflowJob {
+                steps: vec![
+                    base_checkout.clone(),
+                    valid_pre_step.clone(),
+                    valid_meta_step.clone(),
+                ],
+                ..WorkflowJob::default()
+            },
+            pre_action,
+            &meta_contract,
+        ));
+        assert!(!job_enforces_pr_metadata_neutrality(
+            &WorkflowJob {
+                steps: vec![valid_checkout, valid_pre_step, valid_meta_step.clone()],
+                ..WorkflowJob::default()
+            },
+            pre_action,
+            &meta_contract,
+        ));
+        assert!(step_enforces_metadata_gate(
+            &valid_meta_step,
+            &meta_contract
+        ));
         assert!(!step_enforces_metadata_gate(
             &WorkflowStep {
                 if_expr: Some("always()".to_owned()),
                 ..valid_meta_step.clone()
             },
-            meta_cmd
+            &meta_contract
         ));
         assert!(!step_enforces_metadata_gate(
             &WorkflowStep {
                 continue_on_error: Some("true".to_owned()),
                 ..valid_meta_step.clone()
             },
-            meta_cmd
+            &meta_contract
         ));
         assert!(!step_enforces_metadata_gate(
             &WorkflowStep {
                 uses: Some("actions/checkout@abc".to_owned()),
                 ..valid_meta_step.clone()
             },
-            meta_cmd
+            &meta_contract
         ));
         assert!(!step_enforces_metadata_gate(
             &WorkflowStep {
                 run: None,
                 ..valid_meta_step.clone()
             },
-            meta_cmd
+            &meta_contract
+        ));
+        assert!(!step_enforces_metadata_gate(
+            &WorkflowStep {
+                run: Some("set -euo pipefail \\".to_owned()),
+                ..valid_meta_step.clone()
+            },
+            &meta_contract
         ));
 
         // Metadata workflow checkout step with if or continue-on-error must fail closed.
@@ -2845,9 +3523,10 @@ jobs:
             std::fs::read_to_string(repo_root.join(".github/workflows/ci.yml")).unwrap_or_default();
         let pr_meta = std::fs::read_to_string(repo_root.join(".github/workflows/pr-metadata.yml"))
             .unwrap_or_default();
+        assert_eq!(validate_ci_workflow_bindings(&gates, &ci, &pr_meta), Ok(()));
         let meta_step_if = pr_meta.replacen(
-            "      - name: Checkout immutable revision\n",
-            "      - name: Checkout immutable revision\n        if: always()\n",
+            "      - name: Checkout immutable base revision\n",
+            "      - name: Checkout immutable base revision\n        if: always()\n",
             1,
         );
         assert_eq!(
@@ -2855,8 +3534,8 @@ jobs:
             Err("pr-metadata-hygiene-job-drift".to_owned())
         );
         let meta_step_coe = pr_meta.replacen(
-            "      - name: Checkout immutable revision\n",
-            "      - name: Checkout immutable revision\n        continue-on-error: true\n",
+            "      - name: Checkout immutable base revision\n",
+            "      - name: Checkout immutable base revision\n        continue-on-error: true\n",
             1,
         );
         assert_eq!(
@@ -2866,13 +3545,8 @@ jobs:
     }
     #[test]
     fn shell_forwarding_validators_enforce_strict_allowlist_and_reject_bypasses() {
-        let tree_prefix =
-            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range";
-        let meta_cmd = "cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin";
-
-        // Unclosed quotes fail closed in parse_shell_statements.
-        assert_eq!(parse_shell_statements("printf '%s"), Err(()));
-        assert_eq!(parse_shell_statements("printf \"%s"), Err(()));
+        let tree_contract = sample_tree_contract();
+        let meta_contract = sample_meta_contract();
 
         // Shell identifier validation covers valid and invalid forms.
         assert!(is_valid_shell_ident("PR_BASE_SHA"));
@@ -2881,72 +3555,137 @@ jobs:
         assert!(!is_valid_shell_ident("1BAD"));
         assert!(!is_valid_shell_ident("BAD-VAR"));
 
-        let mut tree_env = BTreeMap::new();
-        tree_env.insert(
-            "PR_BASE_SHA".to_owned(),
-            "${{ github.event.pull_request.base.sha }}".to_owned(),
-        );
-        tree_env.insert(
-            "PR_HEAD_SHA".to_owned(),
-            "${{ github.event.pull_request.head.sha }}".to_owned(),
-        );
-
-        // Positive forms: plain $VAR and ${VAR}, with set -euo pipefail or set -o pipefail.
-        for valid_script in [
-            "set -euo pipefail\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"$PR_BASE_SHA..$PR_HEAD_SHA\"",
-            "set -o pipefail\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
-        ] {
-            let step = WorkflowStep {
-                env: tree_env.clone(),
-                run: Some(valid_script.to_owned()),
-                ..WorkflowStep::default()
-            };
-            assert!(
-                step_enforces_tree_and_range_gate(&step, tree_prefix),
-                "expected valid tree/range script: {valid_script}"
-            );
-        }
+        let tree_env = BTreeMap::from([
+            (
+                "PR_BASE_SHA".to_owned(),
+                "${{ github.event.pull_request.base.sha }}".to_owned(),
+            ),
+            (
+                "PR_HEAD_SHA".to_owned(),
+                "${{ github.event.pull_request.head.sha }}".to_owned(),
+            ),
+            (
+                "BASE_WORK".to_owned(),
+                "${{ steps.base-scanner.outputs.base_work }}".to_owned(),
+            ),
+            (
+                "BASE_RULES".to_owned(),
+                "${{ steps.base-scanner.outputs.base_rules }}".to_owned(),
+            ),
+            (
+                "XTASK_BIN".to_owned(),
+                "${{ steps.base-scanner.outputs.xtask_bin }}".to_owned(),
+            ),
+        ]);
 
         // Negative tree/range bypasses: reassignment, unset, single quotes, extra args, redirections.
         for bad_script in [
-            "PR_BASE_SHA=HEAD\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
-            "unset PR_HEAD_SHA\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
-            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range '${PR_BASE_SHA}..${PR_HEAD_SHA}'",
-            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\" --extra",
-            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\" >/dev/null",
-            "cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_BASE_SHA}\"",
+            format!("PR_BASE_SHA=HEAD\n{SAMPLE_VALID_TREE_SCRIPT}"),
+            format!("unset PR_HEAD_SHA\n{SAMPLE_VALID_TREE_SCRIPT}"),
+            SAMPLE_VALID_TREE_SCRIPT.replace(
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
+                "'${PR_BASE_SHA}..${PR_HEAD_SHA}'",
+            ),
+            SAMPLE_VALID_TREE_SCRIPT.replace(
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\")",
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\" --extra)",
+            ),
+            SAMPLE_VALID_TREE_SCRIPT.replace(
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\")",
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\" >/dev/null)",
+            ),
+            SAMPLE_VALID_TREE_SCRIPT.replace(
+                "\"${PR_BASE_SHA}..${PR_HEAD_SHA}\"",
+                "\"${PR_BASE_SHA}..${PR_BASE_SHA}\"",
+            ),
         ] {
             let step = WorkflowStep {
                 env: tree_env.clone(),
-                run: Some(bad_script.to_owned()),
+                run: Some(bad_script.clone()),
                 ..WorkflowStep::default()
             };
             assert!(
-                !step_enforces_tree_and_range_gate(&step, tree_prefix),
+                !step_enforces_tree_and_range_gate(&step, &tree_contract, "base-scanner"),
                 "expected tree/range bypass rejection: {bad_script}"
             );
         }
 
-        // Invalid shell identifier in env key must fail closed.
-        let mut bad_ident_tree_env = BTreeMap::new();
-        bad_ident_tree_env.insert(
-            "BAD-BASE".to_owned(),
-            "${{ github.event.pull_request.base.sha }}".to_owned(),
-        );
-        bad_ident_tree_env.insert(
-            "PR_HEAD_SHA".to_owned(),
-            "${{ github.event.pull_request.head.sha }}".to_owned(),
-        );
-        assert!(!step_enforces_tree_and_range_gate(
-            &WorkflowStep {
-                env: bad_ident_tree_env,
-                run: Some("cargo xtask hygiene --rules-file ci/hygiene-rules.toml\ncargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${BAD-BASE}..${PR_HEAD_SHA}\"".to_owned()),
-                ..WorkflowStep::default()
-            },
-            tree_prefix
-        ));
+        // Invalid shell identifier in any tree-step env key must fail closed.
+        for (k1, k2, k3, k4, k5) in [
+            (
+                "BAD-BASE",
+                "PR_HEAD_SHA",
+                "BASE_WORK",
+                "BASE_RULES",
+                "XTASK_BIN",
+            ),
+            (
+                "PR_BASE_SHA",
+                "BAD-HEAD",
+                "BASE_WORK",
+                "BASE_RULES",
+                "XTASK_BIN",
+            ),
+            (
+                "PR_BASE_SHA",
+                "PR_HEAD_SHA",
+                "BAD-WORK",
+                "BASE_RULES",
+                "XTASK_BIN",
+            ),
+            (
+                "PR_BASE_SHA",
+                "PR_HEAD_SHA",
+                "BASE_WORK",
+                "BAD-RULES",
+                "XTASK_BIN",
+            ),
+            (
+                "PR_BASE_SHA",
+                "PR_HEAD_SHA",
+                "BASE_WORK",
+                "BASE_RULES",
+                "BAD-BIN",
+            ),
+        ] {
+            let bad_ident_tree_env = BTreeMap::from([
+                (
+                    k1.to_owned(),
+                    "${{ github.event.pull_request.base.sha }}".to_owned(),
+                ),
+                (
+                    k2.to_owned(),
+                    "${{ github.event.pull_request.head.sha }}".to_owned(),
+                ),
+                (
+                    k3.to_owned(),
+                    "${{ steps.base-scanner.outputs.base_work }}".to_owned(),
+                ),
+                (
+                    k4.to_owned(),
+                    "${{ steps.base-scanner.outputs.base_rules }}".to_owned(),
+                ),
+                (
+                    k5.to_owned(),
+                    "${{ steps.base-scanner.outputs.xtask_bin }}".to_owned(),
+                ),
+            ]);
+            assert!(!step_enforces_tree_and_range_gate(
+                &WorkflowStep {
+                    env: bad_ident_tree_env,
+                    run: Some(SAMPLE_VALID_TREE_SCRIPT.to_owned()),
+                    ..WorkflowStep::default()
+                },
+                &tree_contract,
+                "base-scanner",
+            ));
+        }
 
         let mut meta_env = BTreeMap::new();
+        meta_env.insert(
+            "PR_BASE_SHA".to_owned(),
+            "${{ github.event.pull_request.base.sha }}".to_owned(),
+        );
         meta_env.insert(
             "PR_TITLE".to_owned(),
             "${{ github.event.pull_request.title }}".to_owned(),
@@ -2956,69 +3695,77 @@ jobs:
             "${{ github.event.pull_request.body }}".to_owned(),
         );
 
-        // Positive metadata forms: single/double quoted formats and $VAR/${VAR}.
-        for valid_script in [
-            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -o pipefail\nprintf '%s\\n\\n%s\\n' \"${PR_TITLE}\" \"${PR_BODY}\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail\nprintf \"%s\\n%s\\n\" \"$PR_TITLE\" \"${PR_BODY}\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail\nprintf \"%s\\n\\n%s\\n\" \"${PR_TITLE}\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-        ] {
-            let step = WorkflowStep {
-                env: meta_env.clone(),
-                run: Some(valid_script.to_owned()),
-                ..WorkflowStep::default()
-            };
-            assert!(
-                step_enforces_metadata_gate(&step, meta_cmd),
-                "expected valid metadata script: {valid_script}"
-            );
-        }
-
         // Negative metadata bypasses: wrong producer, truncating format, single quotes,
         // redirections, extra pipes, variable clobbering, missing pipefail, trailing command.
         for bad_script in [
-            "set -euo pipefail\ntrue \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail\nprintf '%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail\nprintf '%s\\n%s\\n' '$PR_TITLE' \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" '$PR_BODY' | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" </dev/null | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cat | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin >/dev/null",
-            "PR_TITLE=clean\nset -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail\nunset PR_BODY\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "printf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
-            "set -euo pipefail",
-            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin\necho done",
-            "set -euo pipefail\nprintf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_TITLE\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin",
+            SAMPLE_VALID_META_SCRIPT.replace("printf '%s\\n%s\\n'", "true"),
+            SAMPLE_VALID_META_SCRIPT.replace("printf '%s\\n%s\\n'", "printf '%s\\n'"),
+            SAMPLE_VALID_META_SCRIPT.replace("\"${PR_TITLE}\"", "'${PR_TITLE}'"),
+            SAMPLE_VALID_META_SCRIPT.replace("\"${PR_BODY}\"", "'${PR_BODY}'"),
+            SAMPLE_VALID_META_SCRIPT.replace("\"${PR_BODY}\"", "\"${PR_BODY}\" </dev/null"),
+            SAMPLE_VALID_META_SCRIPT.replace("| (cd /tmp", "| cat | (cd /tmp"),
+            SAMPLE_VALID_META_SCRIPT
+                .replace("--check-text-stdin)", "--check-text-stdin) >/dev/null"),
+            format!("PR_TITLE=clean\n{SAMPLE_VALID_META_SCRIPT}"),
+            format!("unset PR_BODY\n{SAMPLE_VALID_META_SCRIPT}"),
+            SAMPLE_VALID_META_SCRIPT.replace("set -euo pipefail\n", ""),
+            "set -euo pipefail".to_owned(),
+            format!("{SAMPLE_VALID_META_SCRIPT}echo done\n"),
+            SAMPLE_VALID_META_SCRIPT.replace("\"${PR_BODY}\"", "\"${PR_TITLE}\""),
         ] {
             let step = WorkflowStep {
                 env: meta_env.clone(),
-                run: Some(bad_script.to_owned()),
+                run: Some(bad_script.clone()),
                 ..WorkflowStep::default()
             };
             assert!(
-                !step_enforces_metadata_gate(&step, meta_cmd),
+                !step_enforces_metadata_gate(&step, &meta_contract),
                 "expected metadata bypass rejection: {bad_script}"
             );
         }
 
-        let mut bad_ident_meta_env = BTreeMap::new();
-        bad_ident_meta_env.insert(
-            "BAD-TITLE".to_owned(),
-            "${{ github.event.pull_request.title }}".to_owned(),
-        );
-        bad_ident_meta_env.insert(
-            "PR_BODY".to_owned(),
-            "${{ github.event.pull_request.body }}".to_owned(),
-        );
-        assert!(!step_enforces_metadata_gate(
-            &WorkflowStep {
-                env: bad_ident_meta_env,
-                run: Some("set -euo pipefail\nprintf '%s\\n%s\\n' \"$BAD-TITLE\" \"$PR_BODY\" | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin".to_owned()),
-                ..WorkflowStep::default()
-            },
-            meta_cmd
-        ));
+        // Missing or invalid shell identifiers in metadata env keys fail closed.
+        for (k_base, k_title, k_body) in [
+            ("BAD-BASE", "PR_TITLE", "PR_BODY"),
+            ("PR_BASE_SHA", "BAD-TITLE", "PR_BODY"),
+            ("PR_BASE_SHA", "PR_TITLE", "BAD-BODY"),
+        ] {
+            let mut bad_ident_meta_env = BTreeMap::new();
+            bad_ident_meta_env.insert(
+                k_base.to_owned(),
+                "${{ github.event.pull_request.base.sha }}".to_owned(),
+            );
+            bad_ident_meta_env.insert(
+                k_title.to_owned(),
+                "${{ github.event.pull_request.title }}".to_owned(),
+            );
+            bad_ident_meta_env.insert(
+                k_body.to_owned(),
+                "${{ github.event.pull_request.body }}".to_owned(),
+            );
+            assert!(!step_enforces_metadata_gate(
+                &WorkflowStep {
+                    env: bad_ident_meta_env,
+                    run: Some(SAMPLE_VALID_META_SCRIPT.to_owned()),
+                    ..WorkflowStep::default()
+                },
+                &meta_contract
+            ));
+        }
+        // Missing each required metadata env expression fails closed.
+        for drop_key in ["PR_BASE_SHA", "PR_TITLE", "PR_BODY"] {
+            let mut missing_env = meta_env.clone();
+            missing_env.remove(drop_key);
+            missing_env.insert("OTHER".to_owned(), "x".to_owned());
+            assert!(!step_enforces_metadata_gate(
+                &WorkflowStep {
+                    env: missing_env,
+                    run: Some(SAMPLE_VALID_META_SCRIPT.to_owned()),
+                    ..WorkflowStep::default()
+                },
+                &meta_contract
+            ));
+        }
     }
     #[test]
     fn parse_workflow_job_terminates_run_block_before_indent_8_sibling_property() {
@@ -3064,43 +3811,8 @@ jobs:
         }
     }
     #[test]
-    fn parse_shell_statements_rejects_every_exit_masking_or_errexit_bypass_form() {
-        assert!(parse_shell_statements("set -euo pipefail\ncargo xtask policy-check").is_ok());
-        for bypass in [
-            "! cargo xtask policy-check",
-            "true",
-            ":",
-            "exit 0",
-            "set +e\ncargo xtask policy-check",
-            "set +o pipefail\ncargo xtask policy-check",
-        ] {
-            assert_eq!(
-                parse_shell_statements(bypass),
-                Err(()),
-                "expected shell statement bypass to be rejected: {bypass:?}"
-            );
-        }
-    }
-
-    #[test]
     fn custody_seal_ci_workflow_binding_enforces_pre_cargo_build_and_neutral_dir() {
-        let valid_gates = "\
-[gates.pr_tree_and_commits_neutrality]
-command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rules.toml\", \"--check-git-range\"]
-status_context = \"Pull Request Neutrality\"
-[gates.pr_metadata_neutrality]
-command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rules.toml\", \"--check-text-stdin\"]
-status_context = \"Pull Request Metadata Neutrality\"
-[gates.custody_seal_gate]
-status_context = \"Governance & Rust Checks\"
-pre_cargo_action = \"./.github/actions/verify-cargo-config\"
-target_dir_placeholder = \"${xtask_target_dir}\"
-build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
-binary_placeholder = \"${xtask_bin}\"
-workspace_placeholder = \"${GITHUB_WORKSPACE}\"
-command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
-neutral_working_directory = \"/tmp\"
-";
+        let valid_gates = SAMPLE_VALID_GATES;
         let valid_ci = "\
 name: CI
 on:
@@ -3138,15 +3850,64 @@ jobs:
     name: Pull Request Neutrality
     if: github.event_name == 'pull_request'
     steps:
+      - name: Checkout immutable base revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
-      - env:
+      - name: Build base revision neutrality scanner
+        id: base-scanner
+        env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          cargo xtask hygiene --rules-file ci/hygiene-rules.toml
-          cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"
+          printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+          git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\")
+          test \"$(\"${git_safe[@]}\" rev-parse --is-shallow-repository)\" = \"false\"
+          test \"$(\"${git_safe[@]}\" rev-parse HEAD)\" = \"${PR_BASE_SHA}\"
+          test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+          test -f \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+          base_work=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-base-neutrality.XXXXXX\")\"
+          xtask_target_dir=\"${base_work}/target\"
+          cp -- \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\" \"${base_work}/hygiene-rules.toml\"
+          base_rules=\"$(realpath \"${base_work}/hygiene-rules.toml\")\"
+          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
+          printf 'base_work=%s\\n' \"${base_work}\" >> \"${GITHUB_OUTPUT}\"
+          printf 'base_rules=%s\\n' \"${base_rules}\" >> \"${GITHUB_OUTPUT}\"
+          printf 'xtask_bin=%s\\n' \"${xtask_bin}\" >> \"${GITHUB_OUTPUT}\"
+      - name: Checkout candidate pull request revision as data
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check pull request tree and commit neutrality
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_WORK: ${{ steps.base-scanner.outputs.base_work }}
+          BASE_RULES: ${{ steps.base-scanner.outputs.base_rules }}
+          XTASK_BIN: ${{ steps.base-scanner.outputs.xtask_bin }}
+        run: |
+          set -euo pipefail
+          trap 'rm -rf \"${BASE_WORK}\"' EXIT
+          printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+          printf '%s' \"${PR_HEAD_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+          test -n \"${BASE_WORK}\"
+          xtask_bin=\"${XTASK_BIN}\"
+          base_rules=\"${BASE_RULES}\"
+          test -x \"${xtask_bin}\"
+          test ! -L \"${base_rules}\"
+          test -f \"${base_rules}\"
+          git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\")
+          test \"$(\"${git_safe[@]}\" rev-parse --is-shallow-repository)\" = \"false\"
+          \"${git_safe[@]}\" rev-parse --verify \"${PR_BASE_SHA}^{commit}\" >/dev/null
+          \"${git_safe[@]}\" rev-parse --verify \"${PR_HEAD_SHA}^{commit}\" >/dev/null
+          (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\")
+          (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\" --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\")
 ";
         let valid_meta = "\
 name: PR Metadata Hygiene
@@ -3158,15 +3919,31 @@ jobs:
   pr-metadata-neutrality:
     name: Pull Request Metadata Neutrality
     steps:
+      - name: Checkout immutable base revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
       - env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          printf '%s\\n%s\\n' \"$PR_TITLE\" \"$PR_BODY\" \\
-            | cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-text-stdin
+          printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+          test \"$(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${GITHUB_WORKSPACE}\" rev-parse HEAD)\" = \"${PR_BASE_SHA}\"
+          test ! -L \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+          test -f \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\"
+          base_rules=\"$(realpath \"${GITHUB_WORKSPACE}/ci/hygiene-rules.toml\")\"
+          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-metadata.XXXXXX\")\"
+          trap 'rm -rf \"${xtask_target_dir}\"' EXIT
+          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
+          printf '%s\\n%s\\n' \"${PR_TITLE}\" \"${PR_BODY}\" \\
+            | (cd /tmp && \"${xtask_bin}\" hygiene --rules-file \"${base_rules}\" --check-text-stdin)
 ";
         assert_eq!(
             validate_ci_workflow_bindings(valid_gates, valid_ci, valid_meta),
@@ -3265,26 +4042,30 @@ jobs:
 
         // Pre-Cargo action removal, reordering, early `run:`, or conditional execution fails
         // closed in `Pull Request Neutrality` and `Pull Request Metadata Neutrality` as well.
+        let pr_neutrality_pre = "          fetch-depth: 0\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Build base revision neutrality scanner\n";
         for bad_tree_ci in [
             valid_ci.replace(
-                "    steps:\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - env:\n",
-                "    steps:\n      - env:\n",
+                pr_neutrality_pre,
+                "          fetch-depth: 0\n      - name: Build base revision neutrality scanner\n",
             ),
             valid_ci.replace(
-                "    steps:\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - env:\n",
-                "    steps:\n      - run: echo early\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - env:\n",
+                pr_neutrality_pre,
+                "          fetch-depth: 0\n      - run: echo early\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Build base revision neutrality scanner\n",
             ),
             valid_ci.replace(
-                "    steps:\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - env:\n",
-                "    steps:\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n        if: always()\n      - env:\n",
+                pr_neutrality_pre,
+                "          fetch-depth: 0\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n        if: always()\n      - name: Build base revision neutrality scanner\n",
             ),
             valid_ci.replace(
-                "    steps:\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - env:\n",
-                "    steps:\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n        continue-on-error: true\n      - env:\n",
+                pr_neutrality_pre,
+                "          fetch-depth: 0\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n        continue-on-error: true\n      - name: Build base revision neutrality scanner\n",
             ),
-            valid_ci.replace(
-                "    steps:\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - env:\n          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n        run: |\n          set -euo pipefail\n          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n          cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"\n",
-                "    steps:\n      - env:\n          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n        run: |\n          set -euo pipefail\n          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n          cargo xtask hygiene --rules-file ci/hygiene-rules.toml --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\"\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+            format!(
+                "{}      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                valid_ci.replace(
+                    pr_neutrality_pre,
+                    "          fetch-depth: 0\n      - name: Build base revision neutrality scanner\n",
+                ),
             ),
         ] {
             assert_eq!(
@@ -3413,111 +4194,147 @@ jobs:
         }
 
         // Missing or invalid `[gates.custody_seal_gate]` binding declarations fail closed.
+        let custody_section_pos = valid_gates.find("[gates.custody_seal_gate]").unwrap_or(0);
+        assert!(custody_section_pos > 0);
+        let mutate_custody = |needle: &str, replacement: &str| -> String {
+            let (prefix, suffix) = valid_gates.split_at(custody_section_pos);
+            format!("{prefix}{}", suffix.replacen(needle, replacement, 1))
+        };
         for (mutated, expected) in [
             (
-                valid_gates.replace("status_context = \"Governance & Rust Checks\"\n", ""),
+                mutate_custody("status_context = \"Governance & Rust Checks\"\n", ""),
                 "missing-custody-seal-gate-binding",
             ),
             (
-                valid_gates.replace("pre_cargo_action = \"./.github/actions/verify-cargo-config\"\n", ""),
+                mutate_custody(
+                    "pre_cargo_action = \"./.github/actions/verify-cargo-config\"\n",
+                    "",
+                ),
                 "missing-custody-seal-gate-binding",
             ),
             (
-                valid_gates.replace("target_dir_placeholder = \"${xtask_target_dir}\"\n", ""),
+                mutate_custody("target_dir_placeholder = \"${xtask_target_dir}\"\n", ""),
                 "missing-custody-seal-gate-binding",
             ),
             (
-                valid_gates.replace(
+                mutate_custody(
                     "build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]\n",
                     "",
                 ),
                 "missing-custody-seal-gate-binding",
             ),
             (
-                valid_gates.replace(
+                mutate_custody(
                     "target_dir_placeholder = \"${xtask_target_dir}\"",
                     "target_dir_placeholder = 42",
                 ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace(
+                mutate_custody(
                     "target_dir_placeholder = \"${xtask_target_dir}\"",
                     "target_dir_placeholder = \"${other_target_dir}\"",
                 ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace(
-                    "\"--target-dir\", \"${xtask_target_dir}\", ",
+                mutate_custody("\"--target-dir\", \"${xtask_target_dir}\", ", ""),
+                "invalid-custody-seal-gate-contract",
+            ),
+            (
+                mutate_custody("binary_placeholder = \"${xtask_bin}\"\n", ""),
+                "missing-custody-seal-gate-binding",
+            ),
+            (
+                mutate_custody("workspace_placeholder = \"${GITHUB_WORKSPACE}\"\n", ""),
+                "missing-custody-seal-gate-binding",
+            ),
+            (
+                mutate_custody(
+                    "command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]\n",
                     "",
+                ),
+                "missing-custody-seal-gate-binding",
+            ),
+            (
+                mutate_custody("neutral_working_directory = \"/tmp\"\n", ""),
+                "missing-custody-seal-gate-binding",
+            ),
+            (
+                mutate_custody(
+                    "status_context = \"Governance & Rust Checks\"",
+                    "status_context = 42",
                 ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace("binary_placeholder = \"${xtask_bin}\"\n", ""),
-                "missing-custody-seal-gate-binding",
-            ),
-            (
-                valid_gates.replace("workspace_placeholder = \"${GITHUB_WORKSPACE}\"\n", ""),
-                "missing-custody-seal-gate-binding",
-            ),
-            (
-                valid_gates.replace("command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]\n", ""),
-                "missing-custody-seal-gate-binding",
-            ),
-            (
-                valid_gates.replace("neutral_working_directory = \"/tmp\"\n", ""),
-                "missing-custody-seal-gate-binding",
-            ),
-            (
-                valid_gates.replace("status_context = \"Governance & Rust Checks\"", "status_context = 42"),
-                "invalid-custody-seal-gate-contract",
-            ),
-            (
-                valid_gates.replace(
+                mutate_custody(
                     "pre_cargo_action = \"./.github/actions/verify-cargo-config\"",
                     "pre_cargo_action = 42",
                 ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace("binary_placeholder = \"${xtask_bin}\"", "binary_placeholder = 42"),
+                mutate_custody(
+                    "binary_placeholder = \"${xtask_bin}\"",
+                    "binary_placeholder = 42",
+                ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace("workspace_placeholder = \"${GITHUB_WORKSPACE}\"", "workspace_placeholder = 42"),
+                mutate_custody(
+                    "workspace_placeholder = \"${GITHUB_WORKSPACE}\"",
+                    "workspace_placeholder = 42",
+                ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace("neutral_working_directory = \"/tmp\"", "neutral_working_directory = 42"),
+                mutate_custody(
+                    "neutral_working_directory = \"/tmp\"",
+                    "neutral_working_directory = 42",
+                ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace(
+                mutate_custody(
                     "command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]",
                     "command = [\"cargo\", \"xtask\", \"policy-check\"]",
                 ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace("neutral_working_directory = \"/tmp\"", "neutral_working_directory = \"tmp\""),
+                mutate_custody(
+                    "neutral_working_directory = \"/tmp\"",
+                    "neutral_working_directory = \"tmp\"",
+                ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace("neutral_working_directory = \"/tmp\"", "neutral_working_directory = \"/tmp dir\""),
+                mutate_custody(
+                    "neutral_working_directory = \"/tmp\"",
+                    "neutral_working_directory = \"/tmp dir\"",
+                ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace("neutral_working_directory = \"/tmp\"", "neutral_working_directory = \"/tmp;id\""),
+                mutate_custody(
+                    "neutral_working_directory = \"/tmp\"",
+                    "neutral_working_directory = \"/tmp;id\"",
+                ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace("neutral_working_directory = \"/tmp\"", "neutral_working_directory = \"/tmp&id\""),
+                mutate_custody(
+                    "neutral_working_directory = \"/tmp\"",
+                    "neutral_working_directory = \"/tmp&id\"",
+                ),
                 "invalid-custody-seal-gate-contract",
             ),
             (
-                valid_gates.replace("neutral_working_directory = \"/tmp\"", "neutral_working_directory = \"/tmp|id\""),
+                mutate_custody(
+                    "neutral_working_directory = \"/tmp\"",
+                    "neutral_working_directory = \"/tmp|id\"",
+                ),
                 "invalid-custody-seal-gate-contract",
             ),
         ] {
@@ -3547,21 +4364,25 @@ jobs:
                 "    name: Governance & Rust Checks\n",
                 "    name: Governance & Rust Checks\n    continue-on-error: true\n",
             ),
-            valid_ci.replace(
+            valid_ci.replacen(
                 "      - name: Checkout immutable revision\n",
                 "      - name: Checkout immutable revision\n        if: always()\n",
+                1,
             ),
-            valid_ci.replace(
+            valid_ci.replacen(
                 "      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Validate repository Cargo configuration before invoking Cargo\n",
                 "      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Validate repository Cargo configuration before invoking Cargo\n        continue-on-error: true\n",
+                1,
             ),
-            valid_ci.replace(
+            valid_ci.replacen(
                 "      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
                 "      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Early shell step\n        run: echo before-precheck\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                1,
             ),
-            valid_ci.replace(
+            valid_ci.replacen(
                 "      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
                 "      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/other-action\n",
+                1,
             ),
             valid_ci.replace(
                 "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Windows cross-target check\n",
@@ -3576,31 +4397,36 @@ jobs:
                 "          trap 'rm -rf \"${xtask_target_dir}\"' EXIT\n",
                 "",
             ),
-            valid_ci.replace(
+            valid_ci.replacen(
                 "cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask",
                 "cargo build --package xtask --bin xtask",
+                1,
             ),
-            valid_ci.replace(
+            valid_ci.replacen(
                 "xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"",
                 "xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"",
+                1,
             ),
-            valid_ci.replace("(cd /tmp &&", "(cd /var/tmp &&"),
-            valid_ci.replace("(cd /tmp &&", "(cd /tmp;"),
+            valid_ci.replacen("(cd /tmp &&", "(cd /var/tmp &&", 1),
+            valid_ci.replacen("(cd /tmp &&", "(cd /tmp;", 1),
             valid_ci.replace(
                 "\"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")",
                 "\"${xtask_bin}\" policy-check)",
             ),
-            valid_ci.replace(
+            valid_ci.replacen(
                 "          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n",
                 "          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n",
+                1,
             ),
-            valid_ci.replace(
+            valid_ci.replacen(
                 "          (cd /tmp &&",
                 "          xtask_bin=/bin/true\n          (cd /tmp &&",
+                1,
             ),
-            valid_ci.replace(
+            valid_ci.replacen(
                 "          (cd /tmp &&",
                 "          GITHUB_WORKSPACE=/tmp\n          (cd /tmp &&",
+                1,
             ),
             valid_ci.replacen(
                 "          set -euo pipefail\n",
@@ -3732,6 +4558,13 @@ jobs:
                     "      - name: Policy and hygiene gates\n        run: |\n",
                     "      - id: policy_gate\n        name: Policy and hygiene gates\n        run: |\n",
                 ),
+                "ci-custody-seal-job-drift",
+            ),
+            (
+                valid_ci.replace(
+                    "      - name: Policy and hygiene gates\n        run: |\n",
+                    "      - shell: bash\n        name: Policy and hygiene gates\n        run: |\n",
+                ),
                 "unsupported-hygiene-step-property",
             ),
         ] {
@@ -3748,8 +4581,10 @@ jobs:
         let expected_invoke = "\"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\"";
         let tree_hygiene_cmd = "cargo xtask hygiene --rules-file ci/hygiene-rules.toml";
         let valid_step = WorkflowStep {
+            id: None,
             uses: None,
             has_with: false,
+            with: BTreeMap::new(),
             if_expr: None,
             continue_on_error: None,
             env: BTreeMap::new(),
@@ -3892,8 +4727,10 @@ jobs:
         let pre_action = "./.github/actions/verify-cargo-config";
         let single_pre_job = WorkflowJob {
             steps: vec![WorkflowStep {
+                id: None,
                 uses: Some(pre_action.to_owned()),
                 has_with: false,
+                with: BTreeMap::new(),
                 if_expr: None,
                 continue_on_error: None,
                 env: BTreeMap::new(),
@@ -3906,6 +4743,564 @@ jobs:
             pre_action,
             Some(0),
         ));
+    }
+
+    #[test]
+    fn pr_neutrality_gate_contracts_reject_missing_and_invalid_fields() {
+        let tree_section_end = SAMPLE_VALID_GATES
+            .find("[gates.pr_metadata_neutrality]")
+            .unwrap_or(0);
+        assert!(tree_section_end > 0);
+        let meta_section_end = SAMPLE_VALID_GATES
+            .find("[gates.custody_seal_gate]")
+            .unwrap_or(0);
+        assert!(meta_section_end > tree_section_end);
+
+        let mutate_tree = |needle: &str, replacement: &str| -> String {
+            let (tree_part, rest) = SAMPLE_VALID_GATES.split_at(tree_section_end);
+            format!("{}{rest}", tree_part.replacen(needle, replacement, 1))
+        };
+        let mutate_tree_all = |needle: &str, replacement: &str| -> String {
+            let (tree_part, rest) = SAMPLE_VALID_GATES.split_at(tree_section_end);
+            format!("{}{rest}", tree_part.replace(needle, replacement))
+        };
+        let mutate_meta = |needle: &str, replacement: &str| -> String {
+            let prefix = &SAMPLE_VALID_GATES[..tree_section_end];
+            let meta_part = &SAMPLE_VALID_GATES[tree_section_end..meta_section_end];
+            let suffix = &SAMPLE_VALID_GATES[meta_section_end..];
+            format!(
+                "{prefix}{}{suffix}",
+                meta_part.replacen(needle, replacement, 1)
+            )
+        };
+        let mutate_meta_all = |needle: &str, replacement: &str| -> String {
+            let prefix = &SAMPLE_VALID_GATES[..tree_section_end];
+            let meta_part = &SAMPLE_VALID_GATES[tree_section_end..meta_section_end];
+            let suffix = &SAMPLE_VALID_GATES[meta_section_end..];
+            format!("{prefix}{}{suffix}", meta_part.replace(needle, replacement))
+        };
+
+        assert_eq!(
+            parse_pr_tree_neutrality_contract(SAMPLE_VALID_GATES),
+            Ok(sample_tree_contract())
+        );
+        assert_eq!(
+            parse_pr_metadata_neutrality_contract(SAMPLE_VALID_GATES),
+            Ok(sample_meta_contract())
+        );
+
+        for (mutated, expected) in [
+            (
+                mutate_tree("status_context = \"Pull Request Neutrality\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree(
+                    "status_context = \"Pull Request Neutrality\"",
+                    "status_context = 42",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree(
+                    "base_revision_source = \"github.event.pull_request.base.sha\"\n",
+                    "",
+                ),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree(
+                    "base_revision_source = \"github.event.pull_request.base.sha\"",
+                    "base_revision_source = \"github.sha\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree("checkout_mode = \"base-first-then-candidate-data\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree(
+                    "checkout_mode = \"base-first-then-candidate-data\"",
+                    "checkout_mode = \"candidate-only\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree("rules_path_mode = \"absolute-base-path\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree(
+                    "rules_path_mode = \"absolute-base-path\"",
+                    "rules_path_mode = \"relative\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree("target_dir_placeholder = \"${xtask_target_dir}\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree(
+                    "target_dir_placeholder = \"${xtask_target_dir}\"",
+                    "target_dir_placeholder = \"${other}\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree(
+                    "build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]\n",
+                    "",
+                ),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree("\"--target-dir\", \"${xtask_target_dir}\", ", ""),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree("binary_placeholder = \"${xtask_bin}\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree_all("${xtask_bin}", "${other_bin}"),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree(
+                    "binary_placeholder = \"${xtask_bin}\"",
+                    "binary_placeholder = \"${other_bin}\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree("workspace_placeholder = \"${GITHUB_WORKSPACE}\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree_all("${GITHUB_WORKSPACE}", "${OTHER_WS}"),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree(
+                    "workspace_placeholder = \"${GITHUB_WORKSPACE}\"",
+                    "workspace_placeholder = \"${OTHER_WS}\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree("rules_placeholder = \"${base_rules}\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree_all("${base_rules}", "${other_rules}"),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree(
+                    "rules_placeholder = \"${base_rules}\"",
+                    "rules_placeholder = \"${other_rules}\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree(
+                    "tree_command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\"]\n",
+                    "",
+                ),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree(
+                    "tree_command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\"]",
+                    "tree_command = [\"cargo\", \"xtask\", \"hygiene\"]",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree(
+                    "command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\", \"--check-git-range\"]\n",
+                    "",
+                ),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree(
+                    "command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\", \"--check-git-range\"]",
+                    "command = [\"cargo\", \"xtask\", \"hygiene\", \"--check-git-range\"]",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_tree("neutral_working_directory = \"/tmp\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_tree(
+                    "neutral_working_directory = \"/tmp\"",
+                    "neutral_working_directory = \"tmp\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+        ] {
+            assert_eq!(
+                parse_pr_tree_neutrality_contract(&mutated),
+                Err(expected.to_owned()),
+                "expected `{expected}` for tree neutrality contract mutation:\n{mutated}"
+            );
+        }
+
+        for (mutated, expected) in [
+            (
+                mutate_meta(
+                    "status_context = \"Pull Request Metadata Neutrality\"\n",
+                    "",
+                ),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta(
+                    "status_context = \"Pull Request Metadata Neutrality\"",
+                    "status_context = 42",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta(
+                    "base_revision_source = \"github.event.pull_request.base.sha\"\n",
+                    "",
+                ),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta(
+                    "base_revision_source = \"github.event.pull_request.base.sha\"",
+                    "base_revision_source = \"github.sha\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta("checkout_mode = \"base-only-no-credentials\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta(
+                    "checkout_mode = \"base-only-no-credentials\"",
+                    "checkout_mode = \"candidate\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta("rules_path_mode = \"absolute-base-path\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta(
+                    "rules_path_mode = \"absolute-base-path\"",
+                    "rules_path_mode = \"relative\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta("target_dir_placeholder = \"${xtask_target_dir}\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta(
+                    "target_dir_placeholder = \"${xtask_target_dir}\"",
+                    "target_dir_placeholder = \"${other}\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta(
+                    "build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]\n",
+                    "",
+                ),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta("\"--target-dir\", \"${xtask_target_dir}\", ", ""),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta("binary_placeholder = \"${xtask_bin}\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta_all("${xtask_bin}", "${other_bin}"),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta(
+                    "binary_placeholder = \"${xtask_bin}\"",
+                    "binary_placeholder = \"${other_bin}\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta("rules_placeholder = \"${base_rules}\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta_all("${base_rules}", "${other_rules}"),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta(
+                    "rules_placeholder = \"${base_rules}\"",
+                    "rules_placeholder = \"${other_rules}\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta(
+                    "command = [\"${xtask_bin}\", \"hygiene\", \"--rules-file\", \"${base_rules}\", \"--check-text-stdin\"]\n",
+                    "",
+                ),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta(
+                    "command = [\"${xtask_bin}\", \"hygiene\", \"--rules-file\", \"${base_rules}\", \"--check-text-stdin\"]",
+                    "command = [\"cargo\", \"xtask\", \"hygiene\", \"--check-text-stdin\"]",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+            (
+                mutate_meta("neutral_working_directory = \"/tmp\"\n", ""),
+                "missing-pr-hygiene-gate",
+            ),
+            (
+                mutate_meta(
+                    "neutral_working_directory = \"/tmp\"",
+                    "neutral_working_directory = \"/tmp;id\"",
+                ),
+                "invalid-pr-hygiene-input-contract",
+            ),
+        ] {
+            assert_eq!(
+                parse_pr_metadata_neutrality_contract(&mutated),
+                Err(expected.to_owned()),
+                "expected `{expected}` for metadata neutrality contract mutation:\n{mutated}"
+            );
+        }
+
+        // Duplicate `with:` keys in a workflow step fail closed.
+        let dup_with = "\
+jobs:
+  g:
+    name: Gate
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          fetch-depth: 1
+";
+        assert_eq!(
+            parse_workflow_job(dup_with, "Gate"),
+            Err("duplicate-workflow-yaml-key".to_owned())
+        );
+
+        // Strict safe-path allowlist for neutral_working_directory rejects root, trailing slash,
+        // empty/dot/parent segments, and shell metacharacters.
+        for valid_dir in ["/a", "/tmp", "/var/tmp", "/tmp/munio_work-1.0"] {
+            assert_eq!(
+                validate_neutral_working_directory(valid_dir, "bad-dir"),
+                Ok(()),
+                "expected valid neutral working directory: {valid_dir}"
+            );
+        }
+        for invalid_dir in [
+            "",
+            "/",
+            "tmp",
+            "/tmp/",
+            "/tmp//sub",
+            "/tmp/.",
+            "/tmp/..",
+            "/tmp/$(id)",
+            "/tmp/`id`",
+            "/tmp/'a'",
+            "/tmp/\"a\"",
+            "/tmp/(a)",
+            "/tmp/a>b",
+            "/tmp/a<b",
+            "/tmp/a\\b",
+            "/tmp/a*b",
+            "/tmp/a?b",
+            "/tmp/a;b",
+            "/tmp/a&b",
+            "/tmp/a|b",
+            "/tmp/a b",
+        ] {
+            assert_eq!(
+                validate_neutral_working_directory(invalid_dir, "bad-dir"),
+                Err("bad-dir".to_owned()),
+                "expected neutral working directory rejection: {invalid_dir}"
+            );
+        }
+
+        // Invalid shell identifiers for any single metadata env binding must fail closed.
+        let meta_contract = sample_meta_contract();
+        for (base_name, title_name, body_name) in [
+            ("1BAD_BASE", "PR_TITLE", "PR_BODY"),
+            ("PR_BASE_SHA", "1BAD_TITLE", "PR_BODY"),
+            ("PR_BASE_SHA", "PR_TITLE", "1BAD_BODY"),
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert(
+                base_name.to_owned(),
+                "${{ github.event.pull_request.base.sha }}".to_owned(),
+            );
+            env.insert(
+                title_name.to_owned(),
+                "${{ github.event.pull_request.title }}".to_owned(),
+            );
+            env.insert(
+                body_name.to_owned(),
+                "${{ github.event.pull_request.body }}".to_owned(),
+            );
+            let bad_step = WorkflowStep {
+                id: None,
+                uses: None,
+                has_with: false,
+                with: BTreeMap::new(),
+                if_expr: None,
+                continue_on_error: None,
+                env,
+                run: Some(format!(
+                    "set -euo pipefail\n\
+                     printf '%s' \"${{{base_name}}}\" | grep -Eq '^[0-9a-f]{{40}}$'\n\
+                     test \"$(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${{GITHUB_WORKSPACE}}\" rev-parse HEAD)\" = \"${{{base_name}}}\"\n\
+                     test ! -L \"${{GITHUB_WORKSPACE}}/ci/hygiene-rules.toml\"\n\
+                     test -f \"${{GITHUB_WORKSPACE}}/ci/hygiene-rules.toml\"\n\
+                     base_rules=\"$(realpath \"${{GITHUB_WORKSPACE}}/ci/hygiene-rules.toml\")\"\n\
+                     xtask_target_dir=\"$(mktemp -d \"${{RUNNER_TEMP:-/tmp}}/munio-xtask-metadata.XXXXXX\")\"\n\
+                     trap 'rm -rf \"${{xtask_target_dir}}\"' EXIT\n\
+                     cargo build --locked --profile dev --target-dir \"${{xtask_target_dir}}\" --package xtask --bin xtask\n\
+                     xtask_bin=\"$(realpath \"${{xtask_target_dir}}/debug/xtask\")\"\n\
+                     printf '%s\\n%s\\n' \"${{{title_name}}}\" \"${{{body_name}}}\" | (cd /tmp && \"${{xtask_bin}}\" hygiene --rules-file \"${{base_rules}}\" --check-text-stdin)\n"
+                )),
+            };
+            assert!(
+                !step_enforces_metadata_gate(&bad_step, &meta_contract),
+                "expected invalid env identifier ({base_name}, {title_name}, {body_name}) to fail closed"
+            );
+        }
+
+        // Invalid shell identifiers for any single tree+range env binding must fail closed.
+        let tree_contract = sample_tree_contract();
+        let make_tree_step = |base_name: &str,
+                              head_name: &str,
+                              work_name: &str,
+                              rules_name: &str,
+                              bin_name: &str|
+         -> WorkflowStep {
+            let mut env = BTreeMap::new();
+            env.insert(
+                base_name.to_owned(),
+                "${{ github.event.pull_request.base.sha }}".to_owned(),
+            );
+            env.insert(
+                head_name.to_owned(),
+                "${{ github.event.pull_request.head.sha }}".to_owned(),
+            );
+            env.insert(
+                work_name.to_owned(),
+                "${{ steps.base-scanner.outputs.base_work }}".to_owned(),
+            );
+            env.insert(
+                rules_name.to_owned(),
+                "${{ steps.base-scanner.outputs.base_rules }}".to_owned(),
+            );
+            env.insert(
+                bin_name.to_owned(),
+                "${{ steps.base-scanner.outputs.xtask_bin }}".to_owned(),
+            );
+            WorkflowStep {
+                id: None,
+                uses: None,
+                has_with: false,
+                with: BTreeMap::new(),
+                if_expr: None,
+                continue_on_error: None,
+                env,
+                run: Some(format!(
+                    "set -euo pipefail\n\
+                     trap 'rm -rf \"${{{work_name}}}\"' EXIT\n\
+                     printf '%s' \"${{{base_name}}}\" | grep -Eq '^[0-9a-f]{{40}}$'\n\
+                     printf '%s' \"${{{head_name}}}\" | grep -Eq '^[0-9a-f]{{40}}$'\n\
+                     test -n \"${{{work_name}}}\"\n\
+                     xtask_bin=\"${{{bin_name}}}\"\n\
+                     base_rules=\"${{{rules_name}}}\"\n\
+                     test -x \"${{xtask_bin}}\"\n\
+                     test ! -L \"${{base_rules}}\"\n\
+                     test -f \"${{base_rules}}\"\n\
+                     git_safe=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never --no-replace-objects -C \"${{GITHUB_WORKSPACE}}\")\n\
+                     test \"$(\"${{git_safe[@]}}\" rev-parse --is-shallow-repository)\" = \"false\"\n\
+                     \"${{git_safe[@]}}\" rev-parse --verify \"${{{base_name}}}^{{commit}}\" >/dev/null\n\
+                     \"${{git_safe[@]}}\" rev-parse --verify \"${{{head_name}}}^{{commit}}\" >/dev/null\n\
+                     (cd /tmp && \"${{xtask_bin}}\" hygiene --root \"${{GITHUB_WORKSPACE}}\" --rules-file \"${{base_rules}}\")\n\
+                     (cd /tmp && \"${{xtask_bin}}\" hygiene --root \"${{GITHUB_WORKSPACE}}\" --rules-file \"${{base_rules}}\" --check-git-range \"${{{base_name}}}..${{{head_name}}}\")\n"
+                )),
+            }
+        };
+        assert!(step_enforces_tree_and_range_gate(
+            &make_tree_step(
+                "PR_BASE_SHA",
+                "PR_HEAD_SHA",
+                "BASE_SCANNER_WORK",
+                "BASE_RULES",
+                "BASE_XTASK_BIN",
+            ),
+            &tree_contract,
+            "base-scanner",
+        ));
+        for (base_name, head_name, work_name, rules_name, bin_name) in [
+            (
+                "1BAD_BASE",
+                "PR_HEAD_SHA",
+                "BASE_SCANNER_WORK",
+                "BASE_RULES",
+                "BASE_XTASK_BIN",
+            ),
+            (
+                "PR_BASE_SHA",
+                "1BAD_HEAD",
+                "BASE_SCANNER_WORK",
+                "BASE_RULES",
+                "BASE_XTASK_BIN",
+            ),
+            (
+                "PR_BASE_SHA",
+                "PR_HEAD_SHA",
+                "1BAD_WORK",
+                "BASE_RULES",
+                "BASE_XTASK_BIN",
+            ),
+            (
+                "PR_BASE_SHA",
+                "PR_HEAD_SHA",
+                "BASE_SCANNER_WORK",
+                "1BAD_RULES",
+                "BASE_XTASK_BIN",
+            ),
+            (
+                "PR_BASE_SHA",
+                "PR_HEAD_SHA",
+                "BASE_SCANNER_WORK",
+                "BASE_RULES",
+                "1BAD_BIN",
+            ),
+        ] {
+            let bad_step = make_tree_step(base_name, head_name, work_name, rules_name, bin_name);
+            assert!(
+                !step_enforces_tree_and_range_gate(&bad_step, &tree_contract, "base-scanner"),
+                "expected invalid tree env identifier ({base_name}, {head_name}, {work_name}, {rules_name}, {bin_name}) to fail closed"
+            );
+        }
     }
 
     #[test]
