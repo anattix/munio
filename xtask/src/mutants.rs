@@ -11,6 +11,8 @@ use crate::hygiene::sha256_hex;
 
 /// Schema version for canonical mutation plan JSON artifacts.
 pub(crate) const MUTATION_PLAN_SCHEMA_VERSION: u64 = 1;
+/// Per-command wall-clock timeout in seconds passed to `cargo mutants --timeout`.
+pub(crate) const DEFAULT_MUTANTS_TIMEOUT_SECONDS: u32 = 120;
 
 /// Execution interface for invoking `git` during mutation planning and worker verification.
 pub(crate) trait GitRunner {
@@ -683,7 +685,7 @@ pub(crate) fn build_cargo_mutants_args(
         "mutants".to_owned(),
         "--no-times".to_owned(),
         "--timeout".to_owned(),
-        "60".to_owned(),
+        DEFAULT_MUTANTS_TIMEOUT_SECONDS.to_string(),
         "-o".to_owned(),
         mutants_out_str.to_owned(),
     ];
@@ -1725,6 +1727,7 @@ members = [
 
     #[test]
     fn build_cargo_mutants_args_omits_in_diff_and_targets_requested_files() {
+        assert_eq!(DEFAULT_MUTANTS_TIMEOUT_SECONDS, 120);
         let targets = vec_s(&["crates/munio-kernel/src/trust.rs"]);
         assert_eq!(
             build_cargo_mutants_args("/tmp/out", None, &targets),
@@ -1732,7 +1735,7 @@ members = [
                 "mutants",
                 "--no-times",
                 "--timeout",
-                "60",
+                "120",
                 "-o",
                 "/tmp/out",
                 "-f",
@@ -1745,7 +1748,7 @@ members = [
                 "mutants",
                 "--no-times",
                 "--timeout",
-                "60",
+                "120",
                 "-o",
                 "/tmp/out",
                 "--shard",
