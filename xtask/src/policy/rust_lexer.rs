@@ -186,8 +186,10 @@ pub(super) fn take_rust_ident_prefix(input: &str) -> Option<(&str, &str)> {
     if is_ascii_ident_start(first) {
         let end = bytes
             .iter()
-            .take_while(|&&b| is_ascii_ident_continue(b))
-            .count();
+            .enumerate()
+            .skip(1)
+            .find(|&(_, &b)| !is_ascii_ident_continue(b))
+            .map_or(bytes.len(), |(idx, _)| idx);
         Some(input.split_at(end))
     } else {
         None
@@ -222,11 +224,13 @@ pub(super) fn consume_rust_literal_suffix(rest: &str) -> Result<&str, String> {
     if !is_ascii_ident_start(first) {
         return Ok(rest);
     }
-    let end = rest
-        .as_bytes()
+    let bytes = rest.as_bytes();
+    let end = bytes
         .iter()
-        .take_while(|&&b| is_ascii_ident_continue(b))
-        .count();
+        .enumerate()
+        .skip(1)
+        .find(|&(_, &b)| !is_ascii_ident_continue(b))
+        .map_or(bytes.len(), |(idx, _)| idx);
     let tail = &rest[end..];
     if tail.as_bytes().first().is_some_and(|b| !b.is_ascii()) {
         return Err("uninspected-non-ascii-rust-token".to_owned());

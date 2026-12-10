@@ -3450,6 +3450,9 @@ width = 80
         assert_eq!(
             validate_ambient_cargo_env([
                 ("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "mirror"),
+                ("CARGO_REGISTRIES_CRATES_IO_PROTOCOL", "sparse"),
+                ("CARGO_CUSTOM_INDEX", "file:///tmp/not-a-registry"),
+                ("CARGO_CUSTOM_REGISTRY", "http://not-a-source-registry"),
                 (
                     "CARGO_REGISTRIES_MIRROR_INDEX",
                     "sparse+https://mirror.example.test/"
