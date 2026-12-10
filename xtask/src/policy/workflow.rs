@@ -371,9 +371,16 @@ enum StepNestedSection {
     With,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobParseMode {
+    HygieneStrict,
+    ScheduledStrict,
+    AllJobsEnvAudit,
+}
+
 fn parse_workflow_job(yaml: &str, expected_name: &str) -> Result<Option<WorkflowJob>, String> {
     let mut matched_job: Option<WorkflowJob> = None;
-    for (_, job, job_err) in parse_workflow_jobs_raw(yaml, false)? {
+    for (_, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::HygieneStrict)? {
         if job.name.as_deref() != Some(expected_name) {
             continue;
         }
@@ -390,8 +397,9 @@ fn parse_workflow_job(yaml: &str, expected_name: &str) -> Result<Option<Workflow
 
 fn parse_workflow_jobs_raw(
     yaml: &str,
-    allow_job_env: bool,
+    mode: JobParseMode,
 ) -> Result<Vec<(String, WorkflowJob, Option<String>)>, String> {
+    let allow_job_env = mode != JobParseMode::HygieneStrict;
     let mut in_jobs = false;
     let mut seen_job_ids = BTreeSet::new();
     let mut seen_job_keys = BTreeSet::new();
@@ -562,6 +570,7 @@ fn parse_workflow_jobs_raw(
                         in_job_env = true;
                     }
                 }
+                "needs" | "outputs" | "strategy" if mode == JobParseMode::AllJobsEnvAudit => {}
                 "steps" => {
                     if !val.is_empty() {
                         record_err(&mut current_job_err, "malformed-workflow-yaml");
@@ -638,6 +647,11 @@ fn parse_workflow_jobs_raw(
             }
             match key.as_str() {
                 "name" => {
+                    if let Err(err) = unquote_yaml_scalar_strict(val) {
+                        record_err(&mut current_job_err, &err);
+                    }
+                }
+                "id" if mode == JobParseMode::AllJobsEnvAudit => {
                     if let Err(err) = unquote_yaml_scalar_strict(val) {
                         record_err(&mut current_job_err, &err);
                     }
@@ -1006,6 +1020,75 @@ pub(crate) fn materialize_custody_seal_command(
     ])
 }
 
+fn render_custody_seal_build_command(
+    build_template: &[String],
+    target_dir_placeholder: &str,
+) -> Result<String, String> {
+    if target_dir_placeholder != "${xtask_target_dir}"
+        || build_template
+            != [
+                "cargo",
+                "build",
+                "--locked",
+                "--profile",
+                "dev",
+                "--target-dir",
+                target_dir_placeholder,
+                "--package",
+                "xtask",
+                "--bin",
+                "xtask",
+            ]
+    {
+        return Err("invalid-custody-seal-gate-contract".to_owned());
+    }
+    Ok(format!(
+        "cargo build --locked --profile dev --target-dir \"{target_dir_placeholder}\" --package xtask --bin xtask"
+    ))
+}
+
+fn validate_workflow_env_map(env: &BTreeMap<String, String>) -> Result<(), String> {
+    for (key, val) in env {
+        let upper = key.to_ascii_uppercase();
+        if super::cargo_config::is_rustc_override_env_var(&upper) {
+            return Err("uninspected-workflow-rustc-override".to_owned());
+        }
+        if matches!(
+            upper.as_str(),
+            "CARGO_HOME"
+                | "RUSTUP_HOME"
+                | "RUSTUP_TOOLCHAIN"
+                | "CARGO_TARGET_DIR"
+                | "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "DYLD_INSERT_LIBRARIES"
+                | "DYLD_LIBRARY_PATH"
+                | "BASH_ENV"
+                | "PATH"
+        ) {
+            return Err(format!("forbidden-workflow-env: {key}"));
+        }
+        super::cargo_config::validate_ambient_cargo_env_os([(
+            std::ffi::OsStr::new(key),
+            std::ffi::OsStr::new(val),
+        )])?;
+    }
+    Ok(())
+}
+
+fn validate_workflow_jobs_env(yaml: &str) -> Result<(), String> {
+    for (_, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::AllJobsEnvAudit)? {
+        if let Some(err) = job_err {
+            return Err(err);
+        }
+        validate_workflow_env_map(&job.env)?;
+        for step in &job.steps {
+            validate_workflow_env_map(&step.env)?;
+        }
+    }
+    Ok(())
+}
+
 fn render_custody_seal_shell_invoke(
     command_template: &[String],
     binary_placeholder: &str,
@@ -1060,20 +1143,24 @@ fn step_enforces_custody_seal_gate(
     let Ok(lines) = parse_exact_logical_shell_lines(script) else {
         return false;
     };
-    let expected_bin =
-        "xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"";
+    let expected_mktemp =
+        "xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"";
+    let expected_trap = "trap 'rm -rf \"${xtask_target_dir}\"' EXIT";
+    let expected_bin = "xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"";
     let expected_subshell = format!("(cd {neutral_dir} && {expected_shell_invoke})");
-    if lines.len() != 4 && lines.len() != 5 {
+    if lines.len() != 6 && lines.len() != 7 {
         return false;
     }
     if lines[0] != "set -euo pipefail"
-        || lines[1] != build_cmd
-        || lines[2] != expected_bin
-        || lines[3] != expected_subshell
+        || lines[1] != expected_mktemp
+        || lines[2] != expected_trap
+        || lines[3] != build_cmd
+        || lines[4] != expected_bin
+        || lines[5] != expected_subshell
     {
         return false;
     }
-    if lines.len() == 5 && lines[4] != optional_tree_hygiene_cmd {
+    if lines.len() == 7 && lines[6] != optional_tree_hygiene_cmd {
         return false;
     }
     true
@@ -1118,10 +1205,18 @@ fn parse_custody_seal_gate_contract(gates_toml: &str) -> Result<CustodySealGateC
         extract_toml_string(gates_toml, "gates.custody_seal_gate", "pre_cargo_action")
             .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
             .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
+    let target_dir_placeholder = extract_toml_string(
+        gates_toml,
+        "gates.custody_seal_gate",
+        "target_dir_placeholder",
+    )
+    .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
+    .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
     let custody_build_cmd =
         extract_toml_array(gates_toml, "gates.custody_seal_gate", "build_command")
             .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let build_joined = parse_string_list(&custody_build_cmd).join(" ");
+    let build_tokens = parse_string_list(&custody_build_cmd);
+    let build_joined = render_custody_seal_build_command(&build_tokens, &target_dir_placeholder)?;
     let binary_placeholder =
         extract_toml_string(gates_toml, "gates.custody_seal_gate", "binary_placeholder")
             .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
@@ -1278,6 +1373,8 @@ pub(crate) fn validate_ci_workflow_bindings(
     {
         return Err("pr-metadata-hygiene-job-drift".to_owned());
     }
+    validate_workflow_jobs_env(ci_yml)?;
+    validate_workflow_jobs_env(pr_metadata_yml)?;
     Ok(())
 }
 
@@ -1336,7 +1433,7 @@ pub(crate) fn validate_scheduled_workflow_bindings(
         return Err("missing-scheduled-trigger".to_owned());
     }
 
-    let jobs = parse_workflow_jobs_raw(scheduled_yml, true)?;
+    let jobs = parse_workflow_jobs_raw(scheduled_yml, JobParseMode::ScheduledStrict)?;
     let mut saw_governance_job = false;
     for (job_id, job, job_err) in jobs {
         if let Some(err) = job_err {
@@ -1502,7 +1599,8 @@ status_context = \"Pull Request Metadata Neutrality\"
 [gates.custody_seal_gate]
 status_context = \"Governance & Rust Checks\"
 pre_cargo_action = \"./.github/actions/verify-cargo-config\"
-build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
+target_dir_placeholder = \"${xtask_target_dir}\"
+build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
 binary_placeholder = \"${xtask_bin}\"
 workspace_placeholder = \"${GITHUB_WORKSPACE}\"
 command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
@@ -1528,8 +1626,10 @@ jobs:
       - name: Policy and hygiene gates
         run: |
           set -euo pipefail
-          cargo build --locked --profile dev --package xtask --bin xtask
-          xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"
+          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"
+          trap 'rm -rf \"${xtask_target_dir}\"' EXIT
+          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
           (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
   pr-neutrality:
@@ -2059,6 +2159,7 @@ jobs:
     { "type": "deletion" },
     { "type": "non_fast_forward" },
     { "type": "required_signatures" },
+    { "type": "pull_request", "parameters": { "dismiss_stale_reviews_on_push": true, "require_code_owner_review": true } },
     { "type": "required_status_checks", "parameters": { "strict_required_status_checks_policy": true, "required_status_checks": [
       { "context": "munio/gatekeeper", "integration_id": 5978459 },
       { "context": "Governance & Rust Checks", "integration_id": 15368 },
@@ -2217,6 +2318,13 @@ jobs:
     { "type": "deletion" },
     { "type": "non_fast_forward" },
     { "type": "required_signatures" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": true
+      }
+    },
     {
       "type": "required_status_checks",
       "parameters": {
@@ -2986,7 +3094,8 @@ status_context = \"Pull Request Metadata Neutrality\"
 [gates.custody_seal_gate]
 status_context = \"Governance & Rust Checks\"
 pre_cargo_action = \"./.github/actions/verify-cargo-config\"
-build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
+target_dir_placeholder = \"${xtask_target_dir}\"
+build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
 binary_placeholder = \"${xtask_bin}\"
 workspace_placeholder = \"${GITHUB_WORKSPACE}\"
 command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
@@ -3008,11 +3117,21 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
+      - name: Windows cross-target check
+        env:
+          RUSTFLAGS: \"-D warnings\"
+        run: cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc
+      - name: Rustdoc warnings check
+        env:
+          RUSTDOCFLAGS: \"-D warnings\"
+        run: cargo doc --workspace --no-deps --locked
       - name: Policy and hygiene gates
         run: |
           set -euo pipefail
-          cargo build --locked --profile dev --package xtask --bin xtask
-          xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"
+          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"
+          trap 'rm -rf \"${xtask_target_dir}\"' EXIT
+          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
           (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
   pr-neutrality:
@@ -3304,11 +3423,36 @@ jobs:
                 "missing-custody-seal-gate-binding",
             ),
             (
+                valid_gates.replace("target_dir_placeholder = \"${xtask_target_dir}\"\n", ""),
+                "missing-custody-seal-gate-binding",
+            ),
+            (
                 valid_gates.replace(
-                    "build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]\n",
+                    "build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]\n",
                     "",
                 ),
                 "missing-custody-seal-gate-binding",
+            ),
+            (
+                valid_gates.replace(
+                    "target_dir_placeholder = \"${xtask_target_dir}\"",
+                    "target_dir_placeholder = 42",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
+            (
+                valid_gates.replace(
+                    "target_dir_placeholder = \"${xtask_target_dir}\"",
+                    "target_dir_placeholder = \"${other_target_dir}\"",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
+            (
+                valid_gates.replace(
+                    "\"--target-dir\", \"${xtask_target_dir}\", ",
+                    "",
+                ),
+                "invalid-custody-seal-gate-contract",
             ),
             (
                 valid_gates.replace("binary_placeholder = \"${xtask_bin}\"\n", ""),
@@ -3420,17 +3564,25 @@ jobs:
                 "      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/other-action\n",
             ),
             valid_ci.replace(
-                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Policy and hygiene gates\n        run: |\n          set -euo pipefail\n          cargo build --locked --profile dev --package xtask --bin xtask\n          xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"\n          (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")\n          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
-                "      - name: Policy and hygiene gates\n        run: |\n          set -euo pipefail\n          cargo build --locked --profile dev --package xtask --bin xtask\n          xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"\n          (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Windows cross-target check\n",
+                "      - name: Windows cross-target check\n",
             ),
             valid_ci.replacen("          set -euo pipefail\n", "", 1),
             valid_ci.replace(
-                "cargo build --locked --profile dev --package xtask --bin xtask",
+                "          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"\n",
+                "          xtask_target_dir=\"/tmp/static\"\n",
+            ),
+            valid_ci.replace(
+                "          trap 'rm -rf \"${xtask_target_dir}\"' EXIT\n",
+                "",
+            ),
+            valid_ci.replace(
+                "cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask",
                 "cargo build --package xtask --bin xtask",
             ),
             valid_ci.replace(
+                "xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"",
                 "xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"",
-                "xtask_bin=\"${GITHUB_WORKSPACE}/target/debug/xtask\"",
             ),
             valid_ci.replace("(cd /tmp &&", "(cd /var/tmp &&"),
             valid_ci.replace("(cd /tmp &&", "(cd /tmp;"),
@@ -3439,8 +3591,8 @@ jobs:
                 "\"${xtask_bin}\" policy-check)",
             ),
             valid_ci.replace(
-                "          cargo build --locked --profile dev --package xtask --bin xtask\n          xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"\n",
-                "          xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"\n          cargo build --locked --profile dev --package xtask --bin xtask\n",
+                "          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n",
+                "          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n",
             ),
             valid_ci.replace(
                 "          (cd /tmp &&",
@@ -3497,9 +3649,102 @@ jobs:
             );
         }
 
+        // Workflow-level and step-level RUSTFLAGS / RUSTDOCFLAGS / Cargo override env injection
+        // across all CI jobs (including non-hygiene jobs and step-level build envs) fails closed.
+        for (bad_env_ci, expected) in [
+            (
+                valid_ci.replace(
+                    "RUSTFLAGS: \"-D warnings\"",
+                    "RUSTFLAGS: '--cfg feature=\"custody-seal-gate\"'",
+                ),
+                "unauthorized-custody-seal-rustflags-cfg",
+            ),
+            (
+                valid_ci.replace(
+                    "RUSTFLAGS: \"-D warnings\"",
+                    "RUSTFLAGS: \"-C linker=/tmp/evil\"",
+                ),
+                "uninspected-custody-seal-rustflag",
+            ),
+            (
+                valid_ci.replace(
+                    "RUSTFLAGS: \"-D warnings\"",
+                    "CARGO_BUILD_RUSTFLAGS: \"--cap-lints=allow\"",
+                ),
+                "unauthorized-unsafe-lint-override",
+            ),
+            (
+                valid_ci.replace(
+                    "RUSTFLAGS: \"-D warnings\"",
+                    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: \"-C link-arg=-Wl,--evil\"",
+                ),
+                "uninspected-custody-seal-rustflag",
+            ),
+            (
+                valid_ci.replace(
+                    "RUSTFLAGS: \"-D warnings\"",
+                    "CARGO_ENCODED_RUSTFLAGS: '--cfg\x1ffeature=\"custody-seal-gate\"'",
+                ),
+                "unauthorized-custody-seal-rustflags-cfg",
+            ),
+            (
+                valid_ci.replace(
+                    "RUSTDOCFLAGS: \"-D warnings\"",
+                    "RUSTDOCFLAGS: \"-C linker=/tmp/evil\"",
+                ),
+                "uninspected-custody-seal-rustflag",
+            ),
+            (
+                valid_ci.replace("RUSTFLAGS: \"-D warnings\"", "RUSTC_WRAPPER: \"/tmp/evil\""),
+                "uninspected-workflow-rustc-override",
+            ),
+            (
+                valid_ci.replace("RUSTFLAGS: \"-D warnings\"", "CARGO_HOME: \"/tmp/evil\""),
+                "forbidden-workflow-env: CARGO_HOME",
+            ),
+            (
+                valid_ci.replace(
+                    "RUSTFLAGS: \"-D warnings\"",
+                    "CARGO_PROFILE_DEV_RUSTFLAGS: \"-A unsafe_code\"",
+                ),
+                "uninspected-workflow-rustc-override",
+            ),
+            (
+                format!(
+                    "{valid_ci}  sibling:\n    needs: [rust-governance]\n    env:\n      RUSTFLAGS: '--cfg feature=\"custody-seal-gate\"'\n    steps:\n      - id: s1\n        run: cargo test\n"
+                ),
+                "unauthorized-custody-seal-rustflags-cfg",
+            ),
+            (
+                format!(
+                    "{valid_ci}  sibling:\n    needs: [rust-governance]\n    steps:\n      - id: s1\n        env:\n          CARGO_PATCH_CRATES_IO_FOO_PATH: \"/tmp/pwn\"\n        run: cargo test\n"
+                ),
+                "forbidden-ambient-cargo-env: CARGO_PATCH_CRATES_IO_FOO_PATH",
+            ),
+            (
+                format!(
+                    "{valid_ci}  sibling:\n    needs: [rust-governance]\n    steps:\n      - id: \"unclosed\n        run: cargo test\n"
+                ),
+                "malformed-workflow-yaml",
+            ),
+            (
+                valid_ci.replace(
+                    "      - name: Policy and hygiene gates\n        run: |\n",
+                    "      - id: policy_gate\n        name: Policy and hygiene gates\n        run: |\n",
+                ),
+                "unsupported-hygiene-step-property",
+            ),
+        ] {
+            assert_eq!(
+                validate_ci_workflow_bindings(valid_gates, &bad_env_ci, valid_meta),
+                Err(expected.to_owned()),
+                "expected `{expected}` for workflow env mutation:\n{bad_env_ci}"
+            );
+        }
+
         // Direct step predicate guards (`uses`, `if`, `continue-on-error`, `env`, missing `run`,
-        // dangling continuation, bad shell, exact 4-line and 5-line forms).
-        let build_cmd = "cargo build --locked --profile dev --package xtask --bin xtask";
+        // dangling continuation, bad shell, exact 6-line and 7-line forms).
+        let build_cmd = "cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask";
         let expected_invoke = "\"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\"";
         let tree_hygiene_cmd = "cargo xtask hygiene --rules-file ci/hygiene-rules.toml";
         let valid_step = WorkflowStep {
@@ -3510,8 +3755,10 @@ jobs:
             env: BTreeMap::new(),
             run: Some(
                 "set -euo pipefail\n\
-                 cargo build --locked --profile dev --package xtask --bin xtask\n\
-                 xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"\n\
+                 xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"\n\
+                 trap 'rm -rf \"${xtask_target_dir}\"' EXIT\n\
+                 cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n\
+                 xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n\
                  (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")\n"
                     .to_owned(),
             ),
@@ -3671,7 +3918,8 @@ command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rul
 [gates.custody_seal_gate]
 status_context = \"Governance & Rust Checks\"
 pre_cargo_action = \"./.github/actions/verify-cargo-config\"
-build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
+target_dir_placeholder = \"${xtask_target_dir}\"
+build_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]
 binary_placeholder = \"${xtask_bin}\"
 workspace_placeholder = \"${GITHUB_WORKSPACE}\"
 command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
@@ -3700,8 +3948,10 @@ jobs:
       - name: Policy and hygiene gates
         run: |
           set -euo pipefail
-          cargo build --locked --profile dev --package xtask --bin xtask
-          xtask_bin=\"$(realpath \"${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask\")\"
+          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"
+          trap 'rm -rf \"${xtask_target_dir}\"' EXIT
+          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
           (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
   parser-property-targets:

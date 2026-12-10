@@ -373,10 +373,11 @@ impl Unprotected for bool {}
 /// Within the workspace, `cargo xtask policy-check` enforces feature-activation, repository
 /// `.cargo/config.toml`, workspace unsafe-boundary, and source-usage checks (including
 /// `munio-contracts` token-construction integrity) against `[gates.custody_seal_gate]` in
-/// `ci/gates.toml`; `xtask/src/policy/` is the authoritative specification for the inspected
-/// boundaries and exclusions. External downstream crates compiled against a unified feature graph
-/// remain outside workspace source inspection and must uphold the custody boundary through their
-/// own governance controls.
+/// `ci/gates.toml`; `xtask/src/policy/` specifies the inspected boundaries and exclusions, while
+/// candidate-checkout CI remains a fast-feedback check subject to the trust-boundary limitations
+/// documented in `CONTRIBUTING.md`. External downstream crates compiled against a unified feature
+/// graph remain outside workspace source inspection and must uphold the custody boundary through
+/// their own governance controls.
 ///
 /// Direct struct literal construction is always prevented by the unconditional private field:
 ///

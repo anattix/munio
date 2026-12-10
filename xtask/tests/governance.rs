@@ -128,6 +128,7 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "rust-toolchain.toml",
         "ci/cargo-baseline.toml",
         "ci/gates.toml",
+        "ci/scripts/verify-cargo-config.py",
         "governance/identities.toml",
         "governance/exceptions.toml",
         "governance/gatekeeper.toml",
@@ -784,6 +785,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         ".cargo/config.toml",
         "ci/cargo-baseline.toml",
         "ci/gates.toml",
+        "ci/scripts/verify-cargo-config.py",
         "ci/hygiene-rules.toml",
         "governance/identities.toml",
         "governance/inventory.toml",
@@ -4235,28 +4237,172 @@ fn policy_check_rejects_lifetime_adjacent_smuggling_and_aligns_cargo_config_subs
         fs::read_to_string(root.join(".github/actions/verify-cargo-config/action.yml"))
             .map_err(|e| format!("read verify-cargo-config action: {e}"))?;
     assert!(
-        action_src.contains("fast-feedback pre-Cargo validation on the candidate checkout")
-            && action_src.contains("immutable trusted implementation"),
-        "verify-cargo-config action description must state candidate-checkout fast-feedback vs immutable trusted enforcement"
-    );
-    assert!(
-        action_src.contains("ci/cargo-baseline.toml")
-            && action_src.contains("validate_cargo_baseline_consistency"),
-        "verify-cargo-config action must document its shared ci/cargo-baseline.toml contract with xtask"
+        action_src.contains("immutable pull request base commit")
+            && action_src.contains("ci/scripts/verify-cargo-config.py")
+            && action_src.contains("ci/cargo-baseline.toml")
+            && action_src.contains("munio/gatekeeper"),
+        "verify-cargo-config action description must document base-commit loading of verifier/baseline and out-of-band gatekeeper authority"
     );
 
     let seed = make_temp_seed("lifetime-smuggle-and-cargo-subset")?;
     let _guard = TempDirGuard(seed.clone());
     let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
 
+    // Behavioral execution tests for `ci/scripts/verify-cargo-config.py` (neutral cwd,
+    // separate trusted `--baseline` outside the candidate workspace, and negative meta-test).
+    let run_pre_cargo_script = |script: &Path,
+                                workspace: &Path,
+                                baseline: &Path|
+     -> Result<std::process::Output, String> {
+        let neutral_cwd = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        Command::new(python)
+            .current_dir(&neutral_cwd)
+            .arg(script)
+            .arg("--workspace")
+            .arg(workspace)
+            .arg("--baseline")
+            .arg(baseline)
+            .output()
+            .map_err(|e| format!("spawn {python} verify-cargo-config.py: {e}"))
+    };
+    let trusted_script = root.join("ci/scripts/verify-cargo-config.py");
+    let trusted_baseline = root.join("ci/cargo-baseline.toml");
+    let ok_py = run_pre_cargo_script(&trusted_script, &seed, &trusted_baseline)?;
+    assert!(
+        ok_py.status.success(),
+        "verify-cargo-config.py must pass on clean seed workspace: {}",
+        String::from_utf8_lossy(&ok_py.stderr)
+    );
+
     // Baseline checked-in `.cargo/config.toml` (matching `ci/cargo-baseline.toml`) passes.
     let cargo_cfg_path = seed.join(".cargo/config.toml");
+    let toolchain_path = seed.join("rust-toolchain.toml");
     let baseline_path = seed.join("ci/cargo-baseline.toml");
     let baseline_cargo_cfg = fs::read_to_string(&cargo_cfg_path).map_err(|e| e.to_string())?;
+    let baseline_toolchain = fs::read_to_string(&toolchain_path).map_err(|e| e.to_string())?;
     let baseline_manifest = fs::read_to_string(&baseline_path).map_err(|e| e.to_string())?;
     run_policy_check_clean_env(seed_str)?;
 
-    // Modifying `.cargo/config.toml` without updating `ci/cargo-baseline.toml` fails closed.
+    // Modifying `.cargo/config.toml` without updating `ci/cargo-baseline.toml` fails closed
+    // in both `xtask policy-check` and `verify-cargo-config.py`.
+    fs::write(
+        &cargo_cfg_path,
+        format!("{baseline_cargo_cfg}\n[build]\npipelining = true\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    let drifted_cfg_py = run_pre_cargo_script(&trusted_script, &seed, &trusted_baseline)?;
+    assert!(
+        !drifted_cfg_py.status.success()
+            && String::from_utf8_lossy(&drifted_cfg_py.stderr).contains(".cargo/config.toml"),
+        "verify-cargo-config.py must reject drifted .cargo/config.toml"
+    );
+
+    // Negative meta-test: disabling comparison in a tampered script causes the drifted workspace
+    // to wrongly pass, and `xtask policy-check` rejects the tampered script via pinned digest.
+    let script_path_in_seed = seed.join("ci/scripts/verify-cargo-config.py");
+    let original_script_src =
+        fs::read_to_string(&script_path_in_seed).map_err(|e| e.to_string())?;
+    let tampered_script_src = original_script_src.replace(
+        "if parsed_config != baseline[\"cargo_config\"]:",
+        "if False:",
+    );
+    assert_ne!(
+        tampered_script_src, original_script_src,
+        "expected verify-cargo-config.py comparison branch to exist"
+    );
+    let tampered_script_dir = create_private_temp_dir("munio-tampered-pre-cargo")?;
+    let _tampered_guard = TempDirGuard(tampered_script_dir.clone());
+    let tampered_script_file = tampered_script_dir.join("verify-cargo-config.py");
+    fs::write(&tampered_script_file, &tampered_script_src).map_err(|e| e.to_string())?;
+    let tampered_py = run_pre_cargo_script(&tampered_script_file, &seed, &trusted_baseline)?;
+    assert!(
+        tampered_py.status.success(),
+        "negative meta-test expects disabled-comparison script to miss drifted .cargo/config.toml"
+    );
+    fs::write(&cargo_cfg_path, &baseline_cargo_cfg).map_err(|e| e.to_string())?;
+    fs::write(&script_path_in_seed, &tampered_script_src).map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert_eq!(err, "pre-cargo-script-digest-mismatch"),
+        Ok(()) => {
+            return Err(
+                "expected policy-check rejection for tampered verify-cargo-config.py".to_owned(),
+            );
+        }
+    }
+    fs::write(&script_path_in_seed, &original_script_src).map_err(|e| e.to_string())?;
+
+    // Behavioral rejections in `verify-cargo-config.py`: drifted toolchain, drifted candidate
+    // baseline, nested `.cargo`, legacy `rust-toolchain`, and symlinked `.cargo/config.toml`.
+    fs::write(
+        &toolchain_path,
+        baseline_toolchain.replace("1.100.1", "1.99.0"),
+    )
+    .map_err(|e| e.to_string())?;
+    let drifted_tc_py = run_pre_cargo_script(&trusted_script, &seed, &trusted_baseline)?;
+    assert!(
+        !drifted_tc_py.status.success()
+            && String::from_utf8_lossy(&drifted_tc_py.stderr).contains("rust-toolchain.toml"),
+        "verify-cargo-config.py must reject drifted rust-toolchain.toml"
+    );
+    fs::write(&toolchain_path, &baseline_toolchain).map_err(|e| e.to_string())?;
+
+    fs::write(
+        &baseline_path,
+        baseline_manifest.replace("7 days", "14 days"),
+    )
+    .map_err(|e| e.to_string())?;
+    let drifted_cand_bl_py = run_pre_cargo_script(&trusted_script, &seed, &trusted_baseline)?;
+    assert!(
+        !drifted_cand_bl_py.status.success()
+            && String::from_utf8_lossy(&drifted_cand_bl_py.stderr)
+                .contains("ci/cargo-baseline.toml"),
+        "verify-cargo-config.py must reject drifted candidate ci/cargo-baseline.toml against trusted baseline"
+    );
+    fs::write(&baseline_path, &baseline_manifest).map_err(|e| e.to_string())?;
+
+    let nested_cargo_dir = seed.join("crates/.cargo");
+    fs::create_dir_all(&nested_cargo_dir).map_err(|e| e.to_string())?;
+    fs::write(nested_cargo_dir.join("config.toml"), "[alias]\n").map_err(|e| e.to_string())?;
+    let nested_py = run_pre_cargo_script(&trusted_script, &seed, &trusted_baseline)?;
+    assert!(
+        !nested_py.status.success()
+            && String::from_utf8_lossy(&nested_py.stderr).contains("unexpected .cargo"),
+        "verify-cargo-config.py must reject nested .cargo directory"
+    );
+    fs::remove_dir_all(&nested_cargo_dir).map_err(|e| e.to_string())?;
+
+    let legacy_tc = seed.join("rust-toolchain");
+    fs::write(&legacy_tc, "1.100.1\n").map_err(|e| e.to_string())?;
+    let legacy_py = run_pre_cargo_script(&trusted_script, &seed, &trusted_baseline)?;
+    assert!(
+        !legacy_py.status.success()
+            && String::from_utf8_lossy(&legacy_py.stderr).contains("legacy rust-toolchain"),
+        "verify-cargo-config.py must reject legacy rust-toolchain file"
+    );
+    fs::remove_file(&legacy_tc).map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        let symlink_target = tampered_script_dir.join("target-config.toml");
+        fs::write(&symlink_target, &baseline_cargo_cfg).map_err(|e| e.to_string())?;
+        fs::remove_file(&cargo_cfg_path).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&symlink_target, &cargo_cfg_path)
+            .map_err(|e| format!("create symlink: {e}"))?;
+        let symlink_py = run_pre_cargo_script(&trusted_script, &seed, &trusted_baseline)?;
+        assert!(
+            !symlink_py.status.success()
+                && String::from_utf8_lossy(&symlink_py.stderr).contains("regular non-symlink"),
+            "verify-cargo-config.py must reject symlinked .cargo/config.toml"
+        );
+        fs::remove_file(&cargo_cfg_path).map_err(|e| e.to_string())?;
+        fs::write(&cargo_cfg_path, &baseline_cargo_cfg).map_err(|e| e.to_string())?;
+    }
+
+    // Re-apply `.cargo/config.toml` drift to confirm `xtask policy-check` also fails closed.
     fs::write(
         &cargo_cfg_path,
         format!("{baseline_cargo_cfg}\n[build]\npipelining = true\n"),
@@ -4482,6 +4628,8 @@ fn policy_check_rejects_toolchain_and_cargo_dir_overrides_and_executes_gates_con
     let gates_raw = fs::read_to_string(root.join("ci/gates.toml"))
         .map_err(|e| format!("read gates.toml: {e}"))?;
     let mut in_section = false;
+    let mut target_dir_placeholder: Option<String> = None;
+    let mut build_command_template: Option<Vec<String>> = None;
     let mut binary_placeholder: Option<String> = None;
     let mut workspace_placeholder: Option<String> = None;
     let mut neutral_cwd: Option<String> = None;
@@ -4502,6 +4650,28 @@ fn policy_check_rejects_toolchain_and_cargo_dir_overrides_and_executes_gates_con
             let key = k.trim();
             let val = v.trim();
             match key {
+                "target_dir_placeholder" => {
+                    target_dir_placeholder = val
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .map(str::to_owned);
+                }
+                "build_command" => {
+                    let inner = val
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .ok_or_else(|| "invalid-gates-build-command-array".to_owned())?;
+                    let mut parts = Vec::new();
+                    for item in inner.split(',') {
+                        let trimmed = item.trim();
+                        let unquoted = trimmed
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .ok_or_else(|| "invalid-gates-build-command-item".to_owned())?;
+                        parts.push(unquoted.to_owned());
+                    }
+                    build_command_template = Some(parts);
+                }
                 "binary_placeholder" => {
                     binary_placeholder = val
                         .strip_prefix('"')
@@ -4540,10 +4710,31 @@ fn policy_check_rejects_toolchain_and_cargo_dir_overrides_and_executes_gates_con
             }
         }
     }
+    let target_dir_ph =
+        target_dir_placeholder.ok_or_else(|| "missing-target-dir-placeholder".to_owned())?;
+    let build_template =
+        build_command_template.ok_or_else(|| "missing-build-command-template".to_owned())?;
     let bin_ph = binary_placeholder.ok_or_else(|| "missing-binary-placeholder".to_owned())?;
     let ws_ph = workspace_placeholder.ok_or_else(|| "missing-workspace-placeholder".to_owned())?;
     let neutral_dir_str = neutral_cwd.ok_or_else(|| "missing-neutral-cwd".to_owned())?;
     let template = command_template.ok_or_else(|| "missing-command-template".to_owned())?;
+    assert_eq!(target_dir_ph, "${xtask_target_dir}");
+    assert_eq!(
+        build_template,
+        vec![
+            "cargo",
+            "build",
+            "--locked",
+            "--profile",
+            "dev",
+            "--target-dir",
+            "${xtask_target_dir}",
+            "--package",
+            "xtask",
+            "--bin",
+            "xtask",
+        ]
+    );
     assert_eq!(bin_ph, "${xtask_bin}");
     assert_eq!(ws_ph, "${GITHUB_WORKSPACE}");
     assert_eq!(neutral_dir_str, "/tmp");

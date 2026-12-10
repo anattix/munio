@@ -458,7 +458,7 @@ pub(super) fn parse_cargo_config_entries(
     Ok(entries)
 }
 
-fn is_rustflags_env_var(name: &str) -> bool {
+pub(super) fn is_rustflags_env_var(name: &str) -> bool {
     if !name.is_ascii() {
         return false;
     }
@@ -477,7 +477,21 @@ fn is_rustflags_env_var(name: &str) -> bool {
             .is_some_and(|mid| !mid.is_empty())
 }
 
-fn is_rustc_override_env_var(name: &str) -> bool {
+pub(super) fn is_rustdocflags_env_var(name: &str) -> bool {
+    if !name.is_ascii() {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    upper == "RUSTDOCFLAGS"
+        || upper == "CARGO_ENCODED_RUSTDOCFLAGS"
+        || upper == "CARGO_BUILD_RUSTDOCFLAGS"
+        || upper
+            .strip_prefix("CARGO_TARGET_")
+            .and_then(|s| s.strip_suffix("_RUSTDOCFLAGS"))
+            .is_some_and(|mid| !mid.is_empty())
+}
+
+pub(super) fn is_rustc_override_env_var(name: &str) -> bool {
     if !name.is_ascii() {
         return false;
     }
@@ -795,7 +809,9 @@ fn validate_rustflags_tokens(tokens: &[&str]) -> Result<(), String> {
 }
 
 pub(super) fn validate_rustflags_env_value(var_name: &str, value: &str) -> Result<(), String> {
-    if var_name.eq_ignore_ascii_case("CARGO_ENCODED_RUSTFLAGS") {
+    if var_name.eq_ignore_ascii_case("CARGO_ENCODED_RUSTFLAGS")
+        || var_name.eq_ignore_ascii_case("CARGO_ENCODED_RUSTDOCFLAGS")
+    {
         if value.is_empty() {
             return Ok(());
         }
@@ -962,7 +978,9 @@ pub(crate) fn validate_custody_seal_cargo_config_rustflags(
             [a, var, ..] if a == "env" && is_rustc_override_env_var(var) => {
                 return Err("uninspected-custody-seal-rustc-override".to_owned());
             }
-            [a, var] if a == "env" && is_rustflags_env_var(var) => {
+            [a, var]
+                if a == "env" && (is_rustflags_env_var(var) || is_rustdocflags_env_var(var)) =>
+            {
                 if *val == CargoConfigValue::Table {
                     continue;
                 }
@@ -971,7 +989,11 @@ pub(crate) fn validate_custody_seal_cargo_config_rustflags(
                 };
                 validate_rustflags_env_value(var, raw)?;
             }
-            [a, var, field] if a == "env" && is_rustflags_env_var(var) && field == "value" => {
+            [a, var, field]
+                if a == "env"
+                    && (is_rustflags_env_var(var) || is_rustdocflags_env_var(var))
+                    && field == "value" =>
+            {
                 let CargoConfigValue::Str(raw) = val else {
                     return Err("invalid-cargo-config-rustflags".to_owned());
                 };
@@ -979,10 +1001,12 @@ pub(crate) fn validate_custody_seal_cargo_config_rustflags(
             }
             [a, var, field]
                 if a == "env"
-                    && is_rustflags_env_var(var)
+                    && (is_rustflags_env_var(var) || is_rustdocflags_env_var(var))
                     && field == "force"
                     && matches!(val, CargoConfigValue::Bool(_)) => {}
-            [a, var, ..] if a == "env" && is_rustflags_env_var(var) => {
+            [a, var, ..]
+                if a == "env" && (is_rustflags_env_var(var) || is_rustdocflags_env_var(var)) =>
+            {
                 return Err("invalid-cargo-config-rustflags".to_owned());
             }
             [a, var]
@@ -1569,9 +1593,11 @@ pub(super) fn is_relevant_cargo_or_rust_env_key(upper: &str) -> bool {
 }
 
 /// Fail closed on forbidden Cargo dependency-override environment variables (`CARGO_PATHS`,
-/// `CARGO_PATCH_*`, `CARGO_UNSTABLE_*`, local/git `CARGO_SOURCE_*`, non-HTTPS registry index
-/// overrides) or non-UTF-8 values on relevant `CARGO`/`CARGO_*`/`RUST*` settings, while ignoring
-/// unrelated environment variables even when their names or values contain opaque non-UTF-8 bytes.
+/// `CARGO_PATCH_*`, `CARGO_UNSTABLE_*`, `CARGO_PROFILE_*_RUSTFLAGS`, local/git `CARGO_SOURCE_*`,
+/// non-HTTPS registry/source index overrides), uninspected `RUSTFLAGS`/`CARGO_*_RUSTFLAGS`/
+/// `RUSTDOCFLAGS` values, or non-UTF-8 values on relevant `CARGO`/`CARGO_*`/`RUST*` settings,
+/// while ignoring unrelated environment variables even when their names or values contain opaque
+/// non-UTF-8 bytes.
 pub(crate) fn validate_ambient_cargo_env_os<'a>(
     vars: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
 ) -> Result<(), String> {
@@ -1589,6 +1615,10 @@ pub(crate) fn validate_ambient_cargo_env_os<'a>(
         if upper == "CARGO_PATHS"
             || upper.starts_with("CARGO_PATCH_")
             || upper.starts_with("CARGO_UNSTABLE_")
+            || upper
+                .strip_prefix("CARGO_PROFILE_")
+                .and_then(|s| s.strip_suffix("_RUSTFLAGS"))
+                .is_some_and(|mid| !mid.is_empty())
         {
             return Err(format!("forbidden-ambient-cargo-env: {name}"));
         }
@@ -1610,6 +1640,9 @@ pub(crate) fn validate_ambient_cargo_env_os<'a>(
             && !is_allowed_ambient_registry_index(val)
         {
             return Err(format!("forbidden-ambient-cargo-env: {name}"));
+        }
+        if is_rustflags_env_var(&upper) || is_rustdocflags_env_var(&upper) {
+            validate_rustflags_env_value(&upper, val)?;
         }
     }
     Ok(())
@@ -1640,13 +1673,28 @@ fn collect_non_table_entries(
     Ok(leaves)
 }
 
-/// Cross-check that the shared pre-Cargo baseline (`ci/cargo-baseline.toml`) has `schema_version = 1`,
-/// matches the checked-in `.cargo/config.toml` and `rust-toolchain.toml` exactly, and is consumed by
-/// `.github/actions/verify-cargo-config/action.yml` without re-hardcoding a divergent baseline.
+/// Pinned LF-normalized SHA-256 digest of `ci/scripts/verify-cargo-config.py`.
+pub(crate) const PINNED_VERIFY_CARGO_CONFIG_SCRIPT_SHA256: &str =
+    "e3668c71a3660537d965a3d2f8bb5d263960464eb5c0c7ea7f62649103312dd6";
+
+/// Pinned LF-normalized SHA-256 digest of `.github/actions/verify-cargo-config/action.yml`.
+pub(crate) const PINNED_VERIFY_CARGO_CONFIG_ACTION_SHA256: &str =
+    "4fe4f08a415775b61b041276e491b7b5e847bb1fe6c2c2c9de9d341133469405";
+
+fn normalized_text_sha256_hex(raw: &str) -> String {
+    let lf = raw.replace("\r\n", "\n");
+    crate::hygiene::sha256_hex(lf.as_bytes())
+}
+
+/// Cross-check that the shared pre-Cargo baseline (`ci/cargo-baseline.toml`) has
+/// `schema_version = 1`, matches the checked-in `.cargo/config.toml` and `rust-toolchain.toml`
+/// exactly, and that both `ci/scripts/verify-cargo-config.py` and
+/// `.github/actions/verify-cargo-config/action.yml` match their reviewed pinned SHA-256 digests.
 pub(crate) fn validate_cargo_baseline_consistency(
     baseline_toml: &str,
     cargo_config_toml: &str,
     rust_toolchain_toml: &str,
+    pre_cargo_script_py: &str,
     pre_cargo_action_yml: &str,
 ) -> Result<(), String> {
     let mut has_schema_v1 = false;
@@ -1703,11 +1751,12 @@ pub(crate) fn validate_cargo_baseline_consistency(
         return Err("cargo-baseline-toolchain-drift".to_owned());
     }
 
-    if !pre_cargo_action_yml.contains("\"ci\" / \"cargo-baseline.toml\"")
-        || !pre_cargo_action_yml.contains("baseline[\"cargo_config\"]")
-        || !pre_cargo_action_yml.contains("baseline[\"rust_toolchain\"]")
+    if normalized_text_sha256_hex(pre_cargo_script_py) != PINNED_VERIFY_CARGO_CONFIG_SCRIPT_SHA256 {
+        return Err("pre-cargo-script-digest-mismatch".to_owned());
+    }
+    if normalized_text_sha256_hex(pre_cargo_action_yml) != PINNED_VERIFY_CARGO_CONFIG_ACTION_SHA256
     {
-        return Err("pre-cargo-action-baseline-drift".to_owned());
+        return Err("pre-cargo-action-digest-mismatch".to_owned());
     }
     Ok(())
 }
@@ -1909,7 +1958,6 @@ color = \"always\"
             "[env]\nCARGO_HOME = \"/tmp/cargo\"\n",
             "[env]\nRUSTUP_HOME = \"/tmp/rustup\"\n",
             "[env]\nRUSTUP_TOOLCHAIN = \"nightly\"\n",
-            "[env]\nRUSTDOCFLAGS = \"-D warnings\"\n",
             "[env]\nRUSTC_LOG = \"debug\"\n",
             "[env]\nCC = \"/tmp/evil-cc\"\n",
             "[env]\nLD = \"/tmp/evil-ld\"\n",
@@ -1928,11 +1976,43 @@ color = \"always\"
                 "unreviewed [env] entry in Cargo config must fail closed:\n{bad_env}"
             );
         }
-        // Unreviewed subkeys on rustflags `[env]` tables (such as `relative = true`) fail closed.
+        // Unreviewed subkeys on rustflags/rustdocflags `[env]` tables (such as `relative = true`) fail closed,
+        // while benign rustdocflags values pass and malicious rustdocflags values fail closed.
+        for ok_env_rd in [
+            "[env]\nRUSTDOCFLAGS = \"-D warnings\"\n",
+            "[env]\nCARGO_ENCODED_RUSTDOCFLAGS = \"-D\x1fwarnings\"\n",
+            "[env]\nCARGO_BUILD_RUSTDOCFLAGS = { value = \"-D warnings\", force = true }\n",
+            "[env]\nCARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTDOCFLAGS = \"-D warnings\"\n",
+        ] {
+            assert_eq!(
+                validate_custody_seal_cargo_config_rustflags(ok_env_rd),
+                Ok(()),
+                "benign [env] rustdocflags must pass:\n{ok_env_rd}"
+            );
+        }
+        assert_eq!(
+            validate_custody_seal_cargo_config_rustflags(
+                "[env]\nRUSTDOCFLAGS = \"--cfg feature=\\\"custody-seal-gate\\\"\"\n"
+            ),
+            Err("unauthorized-custody-seal-rustflags-cfg".to_owned())
+        );
+        assert_eq!(
+            validate_custody_seal_cargo_config_rustflags(
+                "[env]\nCARGO_ENCODED_RUSTDOCFLAGS = \"--cfg\x1ffeature=\\\"custody-seal-gate\\\"\"\n"
+            ),
+            Err("unauthorized-custody-seal-rustflags-cfg".to_owned())
+        );
+        assert_eq!(
+            validate_custody_seal_cargo_config_rustflags(
+                "[env]\nRUSTDOCFLAGS = \"-C linker=/tmp/evil\"\n"
+            ),
+            Err("uninspected-custody-seal-rustflag".to_owned())
+        );
         for bad_env_rf in [
             "[env]\nRUSTFLAGS = { value = \"-D warnings\", relative = true }\n",
             "[env]\nRUSTFLAGS = { force = \"true\" }\n",
             "[env.RUSTFLAGS]\nextra = \"x\"\n",
+            "[env]\nRUSTDOCFLAGS = { value = \"-D warnings\", relative = true }\n",
         ] {
             assert_eq!(
                 validate_custody_seal_cargo_config_rustflags(bad_env_rf),
@@ -3001,6 +3081,9 @@ targets = [\"x86_64-pc-windows-msvc\"]
             .parent()
             .ok_or_else(|| "missing-repo-root".to_owned())?;
         let baseline_toml = io_ok(fs::read_to_string(repo_root.join("ci/cargo-baseline.toml")))?;
+        let script_py = io_ok(fs::read_to_string(
+            repo_root.join("ci/scripts/verify-cargo-config.py"),
+        ))?;
         let action_yml = io_ok(fs::read_to_string(
             repo_root.join(".github/actions/verify-cargo-config/action.yml"),
         ))?;
@@ -3013,7 +3096,19 @@ targets = [\"x86_64-pc-windows-msvc\"]
                 &baseline_toml,
                 &checked_in_toml,
                 &checked_in_toolchain,
+                &script_py,
                 &action_yml,
+            ),
+            Ok(())
+        );
+        // CRLF line endings in checked-out verifier files normalize to the same pinned digest.
+        assert_eq!(
+            validate_cargo_baseline_consistency(
+                &baseline_toml,
+                &checked_in_toml,
+                &checked_in_toolchain,
+                &script_py.replace('\n', "\r\n"),
+                &action_yml.replace('\n', "\r\n"),
             ),
             Ok(())
         );
@@ -3024,18 +3119,18 @@ targets = [\"x86_64-pc-windows-msvc\"]
         let validated_channel = validate_rust_toolchain_toml(&checked_in_toolchain)?;
         assert!(is_pinned_rust_release_channel(&validated_channel));
 
-        // Verify parity between action `allowed_entries` and `ALLOWED_ROOT_CARGO_DIR_ENTRIES`.
-        let action_allowed_entries = extract_pre_cargo_action_allowed_entries(&action_yml)?;
+        // Verify parity between verifier script `allowed_entries` and `ALLOWED_ROOT_CARGO_DIR_ENTRIES`.
+        let action_allowed_entries = extract_pre_cargo_action_allowed_entries(&script_py)?;
         let policy_allowed_entries: BTreeSet<String> = ALLOWED_ROOT_CARGO_DIR_ENTRIES
             .iter()
             .map(|entry| (*entry).to_owned())
             .collect();
         assert_eq!(
             action_allowed_entries, policy_allowed_entries,
-            ".github/actions/verify-cargo-config allowed_entries drifted from ALLOWED_ROOT_CARGO_DIR_ENTRIES"
+            "ci/scripts/verify-cargo-config.py allowed_entries drifted from ALLOWED_ROOT_CARGO_DIR_ENTRIES"
         );
 
-        // Drift in baseline schema, Cargo config, toolchain, or action consumption fails closed.
+        // Drift in baseline schema, Cargo config, toolchain, or verifier script/action fails closed.
         for bad_schema in [
             baseline_toml.replace("schema_version = 1", "schema_version = 2"),
             baseline_toml.replace("schema_version = 1\n", ""),
@@ -3053,6 +3148,7 @@ targets = [\"x86_64-pc-windows-msvc\"]
                     &bad_schema,
                     &checked_in_toml,
                     &checked_in_toolchain,
+                    &script_py,
                     &action_yml,
                 ),
                 Err("invalid-cargo-baseline-schema".to_owned()),
@@ -3064,6 +3160,7 @@ targets = [\"x86_64-pc-windows-msvc\"]
                 "schema_version = 1\n[cargo_config\n",
                 &checked_in_toml,
                 &checked_in_toolchain,
+                &script_py,
                 &action_yml,
             ),
             Err("invalid-cargo-baseline-toml".to_owned())
@@ -3073,6 +3170,7 @@ targets = [\"x86_64-pc-windows-msvc\"]
                 &baseline_toml.replace("\"7 days\"", "\"14 days\""),
                 &checked_in_toml,
                 &checked_in_toolchain,
+                &script_py,
                 &action_yml,
             ),
             Err("cargo-baseline-config-drift".to_owned())
@@ -3082,6 +3180,7 @@ targets = [\"x86_64-pc-windows-msvc\"]
                 "schema_version = 1\n[rust_toolchain.toolchain]\nchannel = \"1.100.1\"\n",
                 "",
                 &checked_in_toolchain,
+                &script_py,
                 &action_yml,
             ),
             Err("cargo-baseline-config-drift".to_owned())
@@ -3091,6 +3190,7 @@ targets = [\"x86_64-pc-windows-msvc\"]
                 &baseline_toml,
                 "[alias\n",
                 &checked_in_toolchain,
+                &script_py,
                 &action_yml,
             ),
             Err("invalid-cargo-config-toml".to_owned())
@@ -3100,6 +3200,7 @@ targets = [\"x86_64-pc-windows-msvc\"]
                 &baseline_toml.replace("\"minimal\"", "\"complete\""),
                 &checked_in_toml,
                 &checked_in_toolchain,
+                &script_py,
                 &action_yml,
             ),
             Err("cargo-baseline-toolchain-drift".to_owned())
@@ -3109,6 +3210,7 @@ targets = [\"x86_64-pc-windows-msvc\"]
                 "schema_version = 1\n[cargo_config.alias]\nxtask = \"run --locked --package xtask --\"\n",
                 "[alias]\nxtask = \"run --locked --package xtask --\"\n",
                 "",
+                &script_py,
                 &action_yml,
             ),
             Err("cargo-baseline-toolchain-drift".to_owned())
@@ -3118,29 +3220,46 @@ targets = [\"x86_64-pc-windows-msvc\"]
                 &baseline_toml,
                 &checked_in_toml,
                 "[toolchain\n",
+                &script_py,
                 &action_yml,
             ),
             Err("invalid-rust-toolchain-toml".to_owned())
         );
-        for drifted_action in [
-            action_yml.replace(
-                "\"ci\" / \"cargo-baseline.toml\"",
-                "\"ci\" / \"other.toml\"",
+        for drifted_script in [
+            script_py.replace(
+                "if parsed_config != baseline[\"cargo_config\"]:",
+                "if False:",
             ),
-            action_yml.replace("baseline[\"cargo_config\"]", "baseline[\"other_config\"]"),
-            action_yml.replace(
-                "baseline[\"rust_toolchain\"]",
-                "baseline[\"other_toolchain\"]",
+            script_py.replace(
+                "if parsed_toolchain != baseline[\"rust_toolchain\"]:",
+                "if False:",
             ),
+            format!("{script_py}# tampered\n"),
         ] {
             assert_eq!(
                 validate_cargo_baseline_consistency(
                     &baseline_toml,
                     &checked_in_toml,
                     &checked_in_toolchain,
+                    &drifted_script,
+                    &action_yml,
+                ),
+                Err("pre-cargo-script-digest-mismatch".to_owned())
+            );
+        }
+        for drifted_action in [
+            action_yml.replace("PR_BASE_SHA", "PR_HEAD_SHA"),
+            format!("{action_yml}# tampered\n"),
+        ] {
+            assert_eq!(
+                validate_cargo_baseline_consistency(
+                    &baseline_toml,
+                    &checked_in_toml,
+                    &checked_in_toolchain,
+                    &script_py,
                     &drifted_action,
                 ),
-                Err("pre-cargo-action-baseline-drift".to_owned())
+                Err("pre-cargo-action-digest-mismatch".to_owned())
             );
         }
         Ok(())
@@ -3462,6 +3581,21 @@ width = 80
                     "https://mirror.example.test/git"
                 ),
                 ("CARGO_BUILD_JOBS", "4"),
+                ("RUSTFLAGS", "-D warnings -C instrument-coverage"),
+                ("CARGO_ENCODED_RUSTFLAGS", "-D\x1fwarnings"),
+                ("CARGO_BUILD_RUSTFLAGS", "-D warnings"),
+                ("CARGO_HOST_RUSTFLAGS", "-D warnings"),
+                (
+                    "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
+                    "-D warnings",
+                ),
+                ("RUSTDOCFLAGS", "-D warnings"),
+                ("CARGO_ENCODED_RUSTDOCFLAGS", "-D\x1fwarnings"),
+                ("CARGO_BUILD_RUSTDOCFLAGS", "-D warnings"),
+                (
+                    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTDOCFLAGS",
+                    "-D warnings",
+                ),
                 ("NON_ASCII_\u{00E9}", "1"),
             ]),
             Ok(())
@@ -3471,6 +3605,7 @@ width = 80
             ("CARGO_PATCH_CRATES_IO_FOO_PATH", "/tmp/pwn"),
             ("cargo_patch_crates_io_foo_path", "/tmp/pwn"),
             ("CARGO_UNSTABLE_BUILD_STD", "true"),
+            ("CARGO_PROFILE_DEV_RUSTFLAGS", "-A unsafe_code"),
             ("CARGO_SOURCE_EVIL_DIRECTORY", "/tmp/pwn"),
             ("CARGO_SOURCE_EVIL_LOCAL_REGISTRY", "/tmp/pwn"),
             ("CARGO_SOURCE_EVIL_GIT", "https://example.test/repo"),
@@ -3488,6 +3623,59 @@ width = 80
                 err,
                 Err(format!("forbidden-ambient-cargo-env: {bad_var}")),
                 "expected rejection for env var {bad_var}"
+            );
+        }
+        for (bad_rf_var, bad_rf_val, expected_err) in [
+            (
+                "RUSTFLAGS",
+                "--cfg feature=\"custody-seal-gate\"",
+                "unauthorized-custody-seal-rustflags-cfg",
+            ),
+            (
+                "CARGO_ENCODED_RUSTFLAGS",
+                "--cfg\x1ffeature=\"custody-seal-gate\"",
+                "unauthorized-custody-seal-rustflags-cfg",
+            ),
+            (
+                "CARGO_BUILD_RUSTFLAGS",
+                "--cap-lints=allow",
+                "unauthorized-unsafe-lint-override",
+            ),
+            (
+                "CARGO_HOST_RUSTFLAGS",
+                "-C linker=/tmp/evil",
+                "uninspected-custody-seal-rustflag",
+            ),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+                "@/tmp/flags.rsp",
+                "uninspected-custody-seal-rustflags-argfile",
+            ),
+            (
+                "RUSTDOCFLAGS",
+                "--cfg feature=\"custody-seal-gate\"",
+                "unauthorized-custody-seal-rustflags-cfg",
+            ),
+            (
+                "CARGO_ENCODED_RUSTDOCFLAGS",
+                "--cfg\x1ffeature=\"custody-seal-gate\"",
+                "unauthorized-custody-seal-rustflags-cfg",
+            ),
+            (
+                "CARGO_BUILD_RUSTDOCFLAGS",
+                "-C linker=/tmp/evil",
+                "uninspected-custody-seal-rustflag",
+            ),
+            (
+                "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTDOCFLAGS",
+                "--cap-lints=allow",
+                "unauthorized-unsafe-lint-override",
+            ),
+        ] {
+            assert_eq!(
+                validate_ambient_cargo_env([(bad_rf_var, bad_rf_val)]),
+                Err(expected_err.to_owned()),
+                "expected `{expected_err}` for ambient {bad_rf_var}={bad_rf_val}"
             );
         }
 

@@ -132,22 +132,29 @@ expected_exit = 0
 missing_input_result = "blocked"
 
 # `xtask policy-check` validates repository-tracked `.cargo/config.toml`, `rust-toolchain.toml`,
-# shared pre-Cargo baseline (`ci/cargo-baseline.toml`), resolved workspace feature graphs,
-# unsafe-boundary rules, and custody-seal source-usage invariants (see `xtask/src/policy/`).
-# Ambient developer Cargo tooling (mirror registries, `build.rustc-wrapper`, `build.target-dir`,
-# `[net]`, `[target.<cfg>].{linker,ar,runner}`, `[term]`, and non-mutating env vars) is allowed
-# while graph-mutating overrides (`[patch]`, `[replace]`, `CARGO_PATCH_*`, `CARGO_CONFIG`, etc.)
-# fail closed. Because Cargo reads repository `.cargo/config*` before running a Cargo alias, CI
+# shared pre-Cargo baseline (`ci/cargo-baseline.toml`), pinned pre-Cargo verifier assets
+# (`ci/scripts/verify-cargo-config.py` and `.github/actions/verify-cargo-config/action.yml`),
+# resolved workspace feature graphs, unsafe-boundary rules, and custody-seal source-usage
+# invariants (see `xtask/src/policy/`). Ambient developer Cargo tooling (mirror registries,
+# `build.rustc-wrapper`, `build.target-dir`, `[net]`, `[target.<cfg>].{linker,ar,runner}`,
+# `[term]`, and benign env vars) is allowed while graph-mutating and uninspected compiler-flag
+# overrides (`[patch]`, `[replace]`, `CARGO_PATHS`, `CARGO_PATCH_*`, `CARGO_UNSTABLE_*`,
+# `CARGO_PROFILE_*_RUSTFLAGS`, local/git `CARGO_SOURCE_*` settings, non-HTTPS registry/source
+# index overrides, and uninspected `RUSTFLAGS`/`CARGO_*_RUSTFLAGS`/`RUSTDOCFLAGS` values) fail
+# closed. Because Cargo reads repository `.cargo/config*` before running a Cargo alias, CI
 # (including `.github/workflows/scheduled.yml`) validates `.cargo/config*` before any Cargo
-# invocation (via `.github/actions/verify-cargo-config`) and runs the compiled
-# `xtask policy-check --root` binary from a neutral working directory; authoritative enforcement on
-# untrusted PRs remains out of band in an independently controlled verifier pinned to a trusted
-# revision (`munio/gatekeeper`, currently declared `activation_enabled = false` in
-# `governance/gatekeeper.toml`).
+# invocation via `.github/actions/verify-cargo-config` (which extracts
+# `ci/scripts/verify-cargo-config.py` and `ci/cargo-baseline.toml` from `pull_request.base.sha`
+# on pull requests once present in base history), builds `xtask` into an isolated `--target-dir`,
+# and runs the resulting binary from a neutral working directory; `.github/rulesets/branches.json`
+# requires code-owner review, and authoritative enforcement on untrusted PRs remains out of band
+# in an independently controlled verifier pinned to a trusted revision (`munio/gatekeeper`,
+# currently declared `activation_enabled = false` in `governance/gatekeeper.toml`).
 [gates.custody_seal_gate]
 status_context = "Governance & Rust Checks"
 pre_cargo_action = "./.github/actions/verify-cargo-config"
-build_command = ["cargo", "build", "--locked", "--profile", "dev", "--package", "xtask", "--bin", "xtask"]
+target_dir_placeholder = "${xtask_target_dir}"
+build_command = ["cargo", "build", "--locked", "--profile", "dev", "--target-dir", "${xtask_target_dir}", "--package", "xtask", "--bin", "xtask"]
 binary_placeholder = "${xtask_bin}"
 workspace_placeholder = "${GITHUB_WORKSPACE}"
 command = ["${xtask_bin}", "policy-check", "--root", "${GITHUB_WORKSPACE}"]

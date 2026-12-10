@@ -372,6 +372,7 @@ pub(super) fn validate_ruleset_invariants<'a>(
         return Err("invalid-ruleset-json".to_owned());
     };
     let mut seen_rule_types = BTreeSet::new();
+    let mut pr_rule = None;
     let mut status_rule = None;
     for rule in rules {
         let JsonValue::Object(map) = rule else {
@@ -385,6 +386,12 @@ pub(super) fn validate_ruleset_invariants<'a>(
                 if !seen_rule_types.insert(rule_type.as_str()) {
                     return Err("duplicate-ruleset-rule-type".to_owned());
                 }
+            }
+            "pull_request" => {
+                if !seen_rule_types.insert(rule_type.as_str()) {
+                    return Err("duplicate-pull-request-rule".to_owned());
+                }
+                pr_rule = Some(map);
             }
             "required_status_checks" => {
                 if !seen_rule_types.insert(rule_type.as_str()) {
@@ -403,6 +410,24 @@ pub(super) fn validate_ruleset_invariants<'a>(
     }
     if !seen_rule_types.contains("required_signatures") {
         return Err("ruleset-missing-required-signatures".to_owned());
+    }
+    let Some(pr_rule) = pr_rule else {
+        return Err("ruleset-missing-pull-request-rule".to_owned());
+    };
+    let Some(JsonValue::Object(pr_params)) = pr_rule.get("parameters") else {
+        return Err("ruleset-missing-pull-request-rule".to_owned());
+    };
+    if !matches!(
+        pr_params.get("require_code_owner_review"),
+        Some(JsonValue::Bool(true))
+    ) {
+        return Err("ruleset-missing-code-owner-review".to_owned());
+    }
+    if !matches!(
+        pr_params.get("dismiss_stale_reviews_on_push"),
+        Some(JsonValue::Bool(true))
+    ) {
+        return Err("ruleset-missing-dismiss-stale-reviews".to_owned());
     }
     let Some(status_rule) = status_rule else {
         return Err("missing-required-pr-hygiene-status-check".to_owned());
@@ -983,6 +1008,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let cargo_config = read_text(repo_root, ".cargo/config.toml")?;
     let rust_toolchain_toml = read_text(repo_root, "rust-toolchain.toml")?;
     let cargo_baseline_toml = read_text(repo_root, "ci/cargo-baseline.toml")?;
+    let pre_cargo_script_py = read_text(repo_root, "ci/scripts/verify-cargo-config.py")?;
     let pre_cargo_action_yml =
         read_text(repo_root, ".github/actions/verify-cargo-config/action.yml")?;
     let gates_toml = read_text(repo_root, "ci/gates.toml")?;
@@ -1027,6 +1053,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &cargo_baseline_toml,
         &cargo_config,
         &rust_toolchain_toml,
+        &pre_cargo_script_py,
         &pre_cargo_action_yml,
     )?;
     let cargo_metadata_json =
@@ -1262,6 +1289,16 @@ mod tests {
     { "type": "non_fast_forward" },
     { "type": "required_signatures" },
     {
+      "type": "pull_request",
+      "parameters": {
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": true,
+        "require_last_push_approval": false,
+        "required_approving_review_count": 0,
+        "required_review_thread_resolution": false
+      }
+    },
+    {
       "type": "required_status_checks",
       "parameters": {
         "strict_required_status_checks_policy": true,
@@ -1273,7 +1310,7 @@ mod tests {
   ]
 }"#;
         // Reordered keys and compact whitespace are semantically equal.
-        let reordered = r#"{"enforcement":"active","target":"branch","source_type":"Repository","bypass_actors":[],"conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
+        let reordered = r#"{"enforcement":"active","target":"branch","source_type":"Repository","bypass_actors":[],"conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"parameters":{"required_review_thread_resolution":false,"required_approving_review_count":0,"require_last_push_approval":false,"require_code_owner_review":true,"dismiss_stale_reviews_on_push":true},"type":"pull_request"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
         assert_eq!(compare_ruleset_snapshot(valid, reordered), Ok(()));
 
         let wrong_source = valid.replace("\"Repository\"", "\"Organization\"");
@@ -1358,13 +1395,13 @@ command = [\"cargo\", \"xtask\", \"hygiene\", \"--rules-file\", \"ci/hygiene-rul
 stdin_source = \"github.event.pull_request.title+body\"
 required_at = [\"every-change\"]
 ";
-        let valid_ruleset = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459},{"context":"Pull Request Neutrality","integration_id":15368},{"context":"Pull Request Metadata Neutrality","integration_id":15368}]}}]}"#;
+        let valid_ruleset = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true,"require_code_owner_review":true,"require_last_push_approval":false,"required_approving_review_count":0,"required_review_thread_resolution":false}},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459},{"context":"Pull Request Neutrality","integration_id":15368},{"context":"Pull Request Metadata Neutrality","integration_id":15368}]}}]}"#;
         assert_eq!(
             validate_pr_hygiene_gates(valid_gates, valid_ruleset),
             Ok(())
         );
         // Reordered keys in compare_ruleset_snapshot pass structural AST equality.
-        let reordered_ruleset = r#"{"enforcement":"active","target":"branch","source_type":"Repository","conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"bypass_actors":[],"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"},{"integration_id":15368,"context":"Pull Request Neutrality"},{"integration_id":15368,"context":"Pull Request Metadata Neutrality"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
+        let reordered_ruleset = r#"{"enforcement":"active","target":"branch","source_type":"Repository","conditions":{"ref_name":{"exclude":[],"include":["refs/heads/main"]}},"bypass_actors":[],"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"parameters":{"required_review_thread_resolution":false,"required_approving_review_count":0,"require_last_push_approval":false,"require_code_owner_review":true,"dismiss_stale_reviews_on_push":true},"type":"pull_request"},{"parameters":{"required_status_checks":[{"integration_id":5978459,"context":"munio/gatekeeper"},{"integration_id":15368,"context":"Pull Request Neutrality"},{"integration_id":15368,"context":"Pull Request Metadata Neutrality"}],"strict_required_status_checks_policy":true},"type":"required_status_checks"}]}"#;
         assert_eq!(
             compare_ruleset_snapshot(valid_ruleset, reordered_ruleset),
             Ok(())
@@ -1479,7 +1516,7 @@ required_at = [\"every-change\"]
             validate_pr_hygiene_gates(valid_gates, &missing_ctx),
             Err("missing-required-pr-hygiene-status-check".to_owned())
         );
-        let misplaced_ctx = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"description":"{\"context\":\"Pull Request Neutrality\"}","rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"}]}"#;
+        let misplaced_ctx = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"description":"{\"context\":\"Pull Request Neutrality\"}","rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true,"require_code_owner_review":true}}]}"#;
         assert_eq!(
             validate_pr_hygiene_gates(valid_gates, misplaced_ctx),
             Err("missing-required-pr-hygiene-status-check".to_owned())
@@ -1698,6 +1735,13 @@ review_by = "2026-12-20"
                 { "type": "non_fast_forward" },
                 { "type": "required_signatures" },
                 {
+                    "type": "pull_request",
+                    "parameters": {
+                        "dismiss_stale_reviews_on_push": true,
+                        "require_code_owner_review": true
+                    }
+                },
+                {
                     "type": "required_status_checks",
                     "parameters": {
                         "strict_required_status_checks_policy": true,
@@ -1826,9 +1870,51 @@ review_by = "2026-12-20"
     }
     #[test]
     fn ruleset_invariants_enforce_deletion_non_fast_forward_uniqueness_and_allowlist() {
-        let base = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459}]}}]}"#;
+        let base = r#"{"target":"branch","source_type":"Repository","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_signatures"},{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true,"require_code_owner_review":true}},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"munio/gatekeeper","integration_id":5978459}]}}]}"#;
         let gk = sample_gatekeeper_policy();
         assert_eq!(compare_ruleset_snapshot_for_policy(base, base, &gk), Ok(()));
+
+        // Missing, duplicate, or weakened pull_request code-owner protection fails closed.
+        let missing_pr = base.replace(
+            r#"{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true,"require_code_owner_review":true}},"#,
+            "",
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&missing_pr, &missing_pr, &gk),
+            Err("ruleset-missing-pull-request-rule".to_owned())
+        );
+        let missing_pr_params = base.replace(
+            r#"{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true,"require_code_owner_review":true}}"#,
+            r#"{"type":"pull_request"}"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&missing_pr_params, &missing_pr_params, &gk),
+            Err("ruleset-missing-pull-request-rule".to_owned())
+        );
+        let dup_pr = base.replace(
+            r#"{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true,"require_code_owner_review":true}},"#,
+            r#"{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true,"require_code_owner_review":true}},{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true,"require_code_owner_review":true}},"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&dup_pr, &dup_pr, &gk),
+            Err("duplicate-pull-request-rule".to_owned())
+        );
+        let no_codeowner = base.replace(
+            r#""require_code_owner_review":true"#,
+            r#""require_code_owner_review":false"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&no_codeowner, &no_codeowner, &gk),
+            Err("ruleset-missing-code-owner-review".to_owned())
+        );
+        let no_dismiss = base.replace(
+            r#""dismiss_stale_reviews_on_push":true"#,
+            r#""dismiss_stale_reviews_on_push":false"#,
+        );
+        assert_eq!(
+            compare_ruleset_snapshot_for_policy(&no_dismiss, &no_dismiss, &gk),
+            Err("ruleset-missing-dismiss-stale-reviews".to_owned())
+        );
 
         // Removing deletion or non_fast_forward fails even when expected and observed match.
         let missing_deletion = base.replace(r#"{"type":"deletion"},"#, "");

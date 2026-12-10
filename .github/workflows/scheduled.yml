@@ -23,8 +23,10 @@ jobs:
       - name: Policy and hygiene gates
         run: |
           set -euo pipefail
-          cargo build --locked --profile dev --package xtask --bin xtask
-          xtask_bin="$(realpath "${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/xtask")"
+          xtask_target_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX")"
+          trap 'rm -rf "${xtask_target_dir}"' EXIT
+          cargo build --locked --profile dev --target-dir "${xtask_target_dir}" --package xtask --bin xtask
+          xtask_bin="$(realpath "${xtask_target_dir}/debug/xtask")"
           (cd /tmp && "${xtask_bin}" policy-check --root "${GITHUB_WORKSPACE}")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
       - name: Run governance format, lint, and test checks
