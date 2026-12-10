@@ -15,9 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{resolve_input_path, validate_mutant_shard};
 use crate::evidence::{
-    mutation_target_paths, parse_coverage_rules, parse_kani_gate_config,
-    validate_bootstrap_tree_digest, validate_coverage_rule_path, verify_kani_log_output,
-    verify_llvm_cov_json,
+    ConfinedEntryKind, MAX_COVERAGE_SOURCE_BYTES, mutation_target_paths, parse_coverage_rules,
+    parse_kani_gate_config, validate_bootstrap_tree_digest, validate_confined_open_target,
+    validate_confined_opened_file, validate_confined_path_entry, validate_confined_read_bytes,
+    validate_confined_segment_count, validate_coverage_rule_path, validate_supported_llvm_version,
+    verify_kani_log_output, verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
@@ -535,39 +537,35 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     create_exclusive_temp_dir_with_override(prefix, None)
 }
 
-const MAX_COVERAGE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+fn rustc_bin() -> String {
+    std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned())
+}
 
-fn verify_confined_open_target(
-    canonical_root: &Path,
-    canonical_target: &Path,
-    rel_path: &str,
-) -> Result<(), String> {
-    if !canonical_target.starts_with(canonical_root) {
-        return Err(format!(
-            "blocked: coverage target `{rel_path}` resolves outside repository root"
-        ));
+fn entry_kind_from_file_type(file_type: fs::FileType) -> ConfinedEntryKind {
+    if file_type.is_symlink() {
+        ConfinedEntryKind::Symlink
+    } else if file_type.is_dir() {
+        ConfinedEntryKind::Directory
+    } else if file_type.is_file() {
+        ConfinedEntryKind::RegularFile
+    } else {
+        ConfinedEntryKind::Other
     }
-    Ok(())
 }
 
 #[cfg(unix)]
-fn verify_same_inode(
-    expected: (u64, u64),
-    actual: (u64, u64),
-    rel_path: &str,
-) -> Result<(), String> {
-    if actual != expected {
-        return Err(format!(
-            "blocked: coverage target `{rel_path}` changed concurrently during open"
-        ));
-    }
-    Ok(())
+fn inode_pair(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
 }
 
-/// Read a coverage-gated source file strictly confined to `repo_root`: validates the normalized
-/// relative path, walks every path component via `symlink_metadata` rejecting symlinks and
-/// non-directory parents, verifies canonical root containment, checks the opened handle is a
-/// regular file matching the inspected inode on Unix, and enforces a bounded UTF-8 read.
+#[cfg(not(unix))]
+fn inode_pair(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// Read a coverage-gated source file strictly confined to `repo_root`: performs filesystem
+/// traversal and bounded reads while delegating all confinement decisions to `crate::evidence`.
 pub(crate) fn read_confined_coverage_source(
     repo_root: &Path,
     rel_path: &str,
@@ -601,8 +599,9 @@ fn read_confined_coverage_source_with_limit(
             _ => None,
         })
         .collect();
+    validate_confined_segment_count(rel_path, section, segments.len())?;
     let mut cursor = canonical_root.clone();
-    let mut final_meta = None;
+    let mut expected_inode: Option<(u64, u64)> = None;
     for (idx, seg) in segments.iter().enumerate() {
         cursor.push(seg);
         let meta = fs::symlink_metadata(&cursor).map_err(|_| {
@@ -610,73 +609,45 @@ fn read_confined_coverage_source_with_limit(
                 "blocked: coverage target `{rel_path}` declared in ci/gates.toml does not exist"
             )
         })?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "blocked: coverage target `{rel_path}` declared in ci/gates.toml traverses symlink `{}`",
-                cursor.display()
-            ));
-        }
-        if idx + 1 < segments.len() {
-            if !meta.file_type().is_dir() {
-                return Err(format!(
-                    "blocked: coverage target `{rel_path}` declared in ci/gates.toml has non-directory parent `{}`",
-                    cursor.display()
-                ));
-            }
-        } else {
-            if !meta.file_type().is_file() {
-                return Err(format!(
-                    "blocked: coverage target `{rel_path}` declared in ci/gates.toml is not a regular file"
-                ));
-            }
-            final_meta = Some(meta);
+        let is_final = idx + 1 == segments.len();
+        validate_confined_path_entry(
+            rel_path,
+            &cursor.display().to_string(),
+            entry_kind_from_file_type(meta.file_type()),
+            is_final,
+        )?;
+        if is_final {
+            expected_inode = inode_pair(&meta);
         }
     }
-    let Some(final_meta) = final_meta else {
-        return Err(format!(
-            "coverage section [{section}] declares empty path `{rel_path}`"
-        ));
-    };
     let canonical_target = fs::canonicalize(&cursor)
         .map_err(|e| format!("failed to canonicalize coverage target `{rel_path}`: {e}"))?;
-    verify_confined_open_target(&canonical_root, &canonical_target, rel_path)?;
+    validate_confined_open_target(&canonical_root, &canonical_target, rel_path)?;
     let file = fs::File::open(&canonical_target)
         .map_err(|e| format!("failed to open coverage target `{rel_path}`: {e}"))?;
     let opened_meta = file
         .metadata()
         .map_err(|e| format!("failed to stat opened coverage target `{rel_path}`: {e}"))?;
-    if !opened_meta.is_file() {
-        return Err(format!(
-            "blocked: coverage target `{rel_path}` declared in ci/gates.toml is not a regular file"
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        verify_same_inode(
-            (final_meta.dev(), final_meta.ino()),
-            (opened_meta.dev(), opened_meta.ino()),
-            rel_path,
-        )?;
-    }
-    #[cfg(not(unix))]
-    let _ = &final_meta;
+    let actual_inode = inode_pair(&opened_meta);
+    validate_confined_opened_file(
+        rel_path,
+        opened_meta.is_file(),
+        expected_inode,
+        actual_inode,
+    )?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("failed to read coverage target `{rel_path}`: {e}"))?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(format!(
-            "blocked: coverage target `{rel_path}` exceeds {max_bytes} byte limit"
-        ));
-    }
-    String::from_utf8(bytes)
-        .map_err(|e| format!("coverage target `{rel_path}` is not valid UTF-8: {e}"))
+    validate_confined_read_bytes(rel_path, bytes, max_bytes)
 }
 
 /// Run `cargo llvm-cov` and verify per-file production-only coverage floors declared in
 /// `ci/gates.toml`.
 pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
+    let rustc = rustc_bin();
+    let rustc_vv = run_step_capture_stdout(repo_root, &rustc, &["-vV"])?;
+    validate_supported_llvm_version(&rustc_vv)?;
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
     let mut source_files = BTreeMap::new();
@@ -1686,18 +1657,18 @@ mod tests {
                 .ok_or_else(|| "invalid utf8 must fail closed".to_owned())?;
         assert!(utf8_err.contains("not valid UTF-8"));
 
-        // Direct confinement helper checks.
+        // Direct confinement helper checks (delegated to `crate::evidence`).
         let canonical_root =
             fs::canonicalize(&root).map_err(|e| format!("canonicalize root: {e}"))?;
         let canonical_outside =
             fs::canonicalize(&outside).map_err(|e| format!("canonicalize outside: {e}"))?;
-        verify_confined_open_target(
+        validate_confined_open_target(
             &canonical_root,
             &canonical_root.join("crates/demo/src/lib.rs"),
             "crates/demo/src/lib.rs",
         )?;
         let outside_err =
-            verify_confined_open_target(&canonical_root, &canonical_outside, "escape.rs")
+            validate_confined_open_target(&canonical_root, &canonical_outside, "escape.rs")
                 .err()
                 .ok_or_else(|| "outside canonical target must fail closed".to_owned())?;
         assert!(outside_err.contains("resolves outside repository root"));
@@ -1706,10 +1677,20 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
-            verify_same_inode((1, 2), (1, 2), "crates/demo/src/lib.rs")?;
-            let inode_err = verify_same_inode((1, 2), (1, 3), "crates/demo/src/lib.rs")
-                .err()
-                .ok_or_else(|| "inode drift must fail closed".to_owned())?;
+            validate_confined_opened_file(
+                "crates/demo/src/lib.rs",
+                true,
+                Some((1, 2)),
+                Some((1, 2)),
+            )?;
+            let inode_err = validate_confined_opened_file(
+                "crates/demo/src/lib.rs",
+                true,
+                Some((1, 2)),
+                Some((1, 3)),
+            )
+            .err()
+            .ok_or_else(|| "inode drift must fail closed".to_owned())?;
             assert!(inode_err.contains("changed concurrently during open"));
 
             let file_link = root.join("crates/demo/src/link.rs");

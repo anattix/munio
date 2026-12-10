@@ -3945,9 +3945,9 @@ fn validate_git_historical_blobs_with_budget(
 }
 
 /// Enforce ADR-0006 glue ownership: declared `[coverage.xtask_glue]` files must not own
-/// policy or CLI parsing/validation decisions.
+/// policy, confinement, compatibility, or CLI parsing/validation decisions in production code.
 pub(crate) fn validate_glue_ownership(glue_src: &str) -> Result<(), String> {
-    const FORBIDDEN_DECISION_TOKENS: [&str; 11] = [
+    const FORBIDDEN_DECISION_TOKENS: [&str; 17] = [
         "deprecated-ban-package-spec",
         "dependency-cooldown-projection-mismatch",
         "mutually-exclusive-signer-flags",
@@ -3959,18 +3959,44 @@ pub(crate) fn validate_glue_ownership(glue_src: &str) -> Result<(), String> {
         "missing-expected-commit",
         "conflicting-evidence-input",
         "deps-update-requires-plan-flag",
+        "resolves outside repository root",
+        "changed concurrently during open",
+        "traverses symlink",
+        "has non-directory parent",
+        "is not a regular file",
+        "unsupported llvm version",
     ];
-    for token in FORBIDDEN_DECISION_TOKENS {
-        if glue_src.contains(token) {
+    const FORBIDDEN_DECISION_FN_PREFIXES: [&str; 7] = [
+        "fn parse_",
+        "fn validate_",
+        "fn verify_",
+        "fn check_",
+        "fn classify_",
+        "fn eval_",
+        "fn enforce_",
+    ];
+    let (_total_lines, test_only_lines) =
+        crate::evidence::classify_test_only_rust_lines(glue_src, "<glue>")
+            .map_err(|_| "hygiene-glue-ownership-violation".to_owned())?;
+    for (idx, raw_line) in glue_src.lines().enumerate() {
+        let line_no = (idx + 1) as u64;
+        if test_only_lines.contains(&line_no) {
+            continue;
+        }
+        if FORBIDDEN_DECISION_TOKENS
+            .iter()
+            .any(|token| raw_line.contains(token))
+        {
             return Err("hygiene-glue-ownership-violation".to_owned());
         }
-    }
-    for raw_line in glue_src.lines() {
         let trimmed = raw_line.trim_start();
         if trimmed.starts_with("//") {
             continue;
         }
-        if trimmed.contains("fn parse_") || trimmed.contains("fn validate_") {
+        if FORBIDDEN_DECISION_FN_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.contains(prefix))
+        {
             return Err("hygiene-glue-ownership-violation".to_owned());
         }
     }
@@ -8441,7 +8467,9 @@ diff --git a/README.md b/README.md
     #[test]
     fn glue_ownership_rejects_decision_tokens_and_parser_or_validator_definitions() {
         assert_eq!(
-            validate_glue_ownership("// delegates to fn parse_cli and fn validate_x\nfn main() {}"),
+            validate_glue_ownership(
+                "// delegates to fn parse_cli and fn verify_x\nfn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() { let _ = \"resolves outside repository root\"; }\n}\n"
+            ),
             Ok(())
         );
         for forbidden in [
@@ -8452,8 +8480,21 @@ diff --git a/README.md b/README.md
             "let _ = \"missing-expected-commit\";",
             "let _ = \"conflicting-evidence-input\";",
             "let _ = \"deps-update-requires-plan-flag\";",
+            "let _ = \"resolves outside repository root\";",
+            "let _ = \"changed concurrently during open\";",
+            "let _ = \"traverses symlink\";",
+            "let _ = \"has non-directory parent\";",
+            "let _ = \"is not a regular file\";",
+            "let _ = \"unsupported llvm version\";",
             "fn parse_extra_flags(args: &[String]) {}",
             "pub(crate) fn validate_extra_rule(x: &str) -> bool { !x.is_empty() }",
+            "fn verify_confined_open_target() {}",
+            "fn check_confinement() {}",
+            "fn classify_target_entry() {}",
+            "fn eval_policy_flag() {}",
+            "fn enforce_limit() {}",
+            "#[cfg(test)]\nmod tests {}\nfn verify_after_test_mod() {}",
+            "fn unclosed( {",
         ] {
             assert_eq!(
                 validate_glue_ownership(forbidden),

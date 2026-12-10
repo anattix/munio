@@ -30,6 +30,135 @@ pub(crate) fn validate_coverage_rule_path(path: &str, section: &str) -> Result<(
     Ok(())
 }
 
+/// Maximum byte size permitted when reading a coverage-gated source file (16 MiB).
+pub(crate) const MAX_COVERAGE_SOURCE_BYTES: u64 = 16_777_216;
+
+/// LLVM toolchain versions whose `LineCoverageStats` segment-reconstruction semantics have been
+/// explicitly verified against `reconstruct_mapped_lines`. Revalidate segment semantics whenever
+/// updating the pinned Rust toolchain before adding a new LLVM version here.
+pub(crate) const SUPPORTED_LLVM_VERSIONS: &[&str] = &["23.1.5"];
+
+/// Observed filesystem entry kind during confined coverage-source traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfinedEntryKind {
+    Directory,
+    RegularFile,
+    Symlink,
+    Other,
+}
+
+/// Verify that a coverage rule path produced at least one normal path segment.
+pub(crate) fn validate_confined_segment_count(
+    rel_path: &str,
+    section: &str,
+    segment_count: usize,
+) -> Result<(), String> {
+    if segment_count == 0 {
+        return Err(format!(
+            "coverage section [{section}] declares empty path `{rel_path}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a single traversed path entry during confined coverage-source loading.
+pub(crate) fn validate_confined_path_entry(
+    rel_path: &str,
+    entry_display: &str,
+    kind: ConfinedEntryKind,
+    is_final: bool,
+) -> Result<(), String> {
+    match kind {
+        ConfinedEntryKind::Symlink => Err(format!(
+            "blocked: coverage target `{rel_path}` declared in ci/gates.toml traverses symlink `{entry_display}`"
+        )),
+        ConfinedEntryKind::Directory if !is_final => Ok(()),
+        ConfinedEntryKind::RegularFile if is_final => Ok(()),
+        _ if !is_final => Err(format!(
+            "blocked: coverage target `{rel_path}` declared in ci/gates.toml has non-directory parent `{entry_display}`"
+        )),
+        _ => Err(format!(
+            "blocked: coverage target `{rel_path}` declared in ci/gates.toml is not a regular file"
+        )),
+    }
+}
+
+/// Validate that a canonicalized coverage target remains strictly inside the canonicalized
+/// repository root.
+pub(crate) fn validate_confined_open_target(
+    canonical_root: &Path,
+    canonical_target: &Path,
+    rel_path: &str,
+) -> Result<(), String> {
+    if !canonical_target.starts_with(canonical_root) {
+        return Err(format!(
+            "blocked: coverage target `{rel_path}` resolves outside repository root"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate metadata of an opened coverage target handle (regular file + unchanged device/inode
+/// when available on Unix).
+pub(crate) fn validate_confined_opened_file(
+    rel_path: &str,
+    is_regular_file: bool,
+    expected_inode: Option<(u64, u64)>,
+    actual_inode: Option<(u64, u64)>,
+) -> Result<(), String> {
+    if !is_regular_file {
+        return Err(format!(
+            "blocked: coverage target `{rel_path}` declared in ci/gates.toml is not a regular file"
+        ));
+    }
+    if expected_inode != actual_inode {
+        return Err(format!(
+            "blocked: coverage target `{rel_path}` changed concurrently during open"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate bounded UTF-8 bytes read from a confined coverage target.
+pub(crate) fn validate_confined_read_bytes(
+    rel_path: &str,
+    bytes: Vec<u8>,
+    max_bytes: u64,
+) -> Result<String, String> {
+    if (bytes.len() as u64) > max_bytes {
+        return Err(format!(
+            "blocked: coverage target `{rel_path}` exceeds {max_bytes} byte limit"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("coverage target `{rel_path}` is not valid UTF-8: {e}"))
+}
+
+/// Validate that the active compiler's LLVM version (`rustc -vV`) is in [`SUPPORTED_LLVM_VERSIONS`]
+/// before reconstructing per-line coverage from `llvm-cov` segments.
+pub(crate) fn validate_supported_llvm_version(rustc_vv: &str) -> Result<String, String> {
+    let mut found: Option<&str> = None;
+    for line in rustc_vv.lines() {
+        if let Some(raw_ver) = line.strip_prefix("LLVM version:") {
+            let trimmed = raw_ver.trim();
+            if !trimmed.is_empty() {
+                found = Some(trimmed);
+                break;
+            }
+        }
+    }
+    let Some(version) = found else {
+        return Err("blocked: unable to determine active LLVM version from `rustc -vV`".to_owned());
+    };
+    if !SUPPORTED_LLVM_VERSIONS.contains(&version) {
+        return Err(format!(
+            "blocked: unsupported llvm version `{version}` (supported: {}); revalidate LineCoverageStats segment semantics before updating SUPPORTED_LLVM_VERSIONS",
+            SUPPORTED_LLVM_VERSIONS.join(", ")
+        ));
+    }
+    Ok(version.to_owned())
+}
+
 /// A per-file coverage and mutation policy entry parsed from `ci/gates.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CoverageRule {
@@ -1711,6 +1840,7 @@ enum RustTokKind {
     Pipe,
     Amp,
     At,
+    Question,
     ContinuationOp,
     Lifetime,
     Ident(String),
@@ -2052,7 +2182,8 @@ fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, Stri
             '|' => RustTokKind::Pipe,
             '&' => RustTokKind::Amp,
             '@' => RustTokKind::At,
-            '?' | '+' | '/' | '%' | '^' => RustTokKind::ContinuationOp,
+            '?' => RustTokKind::Question,
+            '+' | '*' | '/' | '%' | '^' => RustTokKind::ContinuationOp,
             _ => RustTokKind::Other,
         };
         tokens.push(RustToken {
@@ -2156,7 +2287,7 @@ fn split_top_level_comma_ranges(
     parts
 }
 
-fn parse_leading_rust_path(tokens: &[RustToken]) -> (Option<&str>, usize) {
+fn parse_leading_rust_path(tokens: &[RustToken]) -> (Vec<&str>, usize) {
     let mut rest = match tokens {
         [
             RustToken {
@@ -2171,12 +2302,12 @@ fn parse_leading_rust_path(tokens: &[RustToken]) -> (Option<&str>, usize) {
         ] => tail,
         _ => tokens,
     };
-    let mut last_seg = None;
+    let mut segments = Vec::new();
     while let Some((first, after_seg)) = rest.split_first() {
         let Some(seg) = first.kind.ident_name() else {
             break;
         };
-        last_seg = Some(seg);
+        segments.push(seg);
         rest = after_seg;
         if let [
             RustToken {
@@ -2195,7 +2326,32 @@ fn parse_leading_rust_path(tokens: &[RustToken]) -> (Option<&str>, usize) {
             break;
         }
     }
-    (last_seg, tokens.len() - rest.len())
+    (segments, tokens.len() - rest.len())
+}
+
+fn is_std_prelude_path(segments: &[&str], leaf: &str) -> bool {
+    matches!(
+        segments,
+        [
+            "core" | "std",
+            "prelude",
+            "v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024",
+            end,
+        ] if *end == leaf
+    )
+}
+
+fn is_allowed_test_attribute_path(segments: &[&str]) -> bool {
+    matches!(segments, ["test"]) || is_std_prelude_path(segments, "test")
+}
+
+fn is_allowed_cfg_attribute_path(segments: &[&str]) -> bool {
+    matches!(segments, ["cfg"] | ["core" | "std", "cfg"]) || is_std_prelude_path(segments, "cfg")
+}
+
+fn is_allowed_cfg_attr_attribute_path(segments: &[&str]) -> bool {
+    matches!(segments, ["cfg_attr"] | ["core" | "std", "cfg_attr"])
+        || is_std_prelude_path(segments, "cfg_attr")
 }
 
 fn eval_cfg_predicate(
@@ -2335,19 +2491,24 @@ fn classify_attribute_body(
     path: &str,
 ) -> Result<AttrTestEffect, String> {
     let body = &tokens[body_start..body_end];
-    let (Some(last_seg), rel_pos) = parse_leading_rust_path(body) else {
+    let (segments, rel_pos) = parse_leading_rust_path(body);
+    if segments.is_empty() {
         return Ok(AttrTestEffect::IncludesProduction);
-    };
+    }
     let pos = body_start + rel_pos;
     let next_kind = tokens.get(pos).filter(|_| pos < body_end).map(|t| &t.kind);
 
-    // `#[test]` or `#[::core::prelude::v1::test]` (bare or parenthesized test attribute).
-    if last_seg == "test" && matches!(next_kind, None | Some(RustTokKind::LParen)) {
+    // Bare `#[test]` or standard-library prelude test paths (`::core::prelude::v1::test`, etc.).
+    // Arbitrary macro paths such as `#[my_crate::test]` are counted as production so a proc-macro
+    // emitting production code cannot shrink the production denominator.
+    if is_allowed_test_attribute_path(&segments)
+        && matches!(next_kind, None | Some(RustTokKind::LParen))
+    {
         return Ok(AttrTestEffect::TestOnly);
     }
 
-    // `#[cfg(...)]` or `#[::core::cfg(...)]`.
-    if last_seg == "cfg" && matches!(next_kind, Some(RustTokKind::LParen)) {
+    // Bare `#[cfg(...)]` or standard-library `cfg` paths.
+    if is_allowed_cfg_attribute_path(&segments) && matches!(next_kind, Some(RustTokKind::LParen)) {
         let close = matching_delim(match_delim, tokens, pos, body_end, path)?;
         if close + 1 != body_end {
             return Err(format!(
@@ -2363,9 +2524,12 @@ fn classify_attribute_body(
         });
     }
 
-    // `#[cfg_attr(pred, attr1, attr2, ...)]`: fail closed if a nested attribute expands to `cfg`,
-    // `cfg_attr`, or `test` so test-only gating cannot be smuggled through `cfg_attr`.
-    if last_seg == "cfg_attr" && matches!(next_kind, Some(RustTokKind::LParen)) {
+    // `#[cfg_attr(pred, attr1, attr2, ...)]`: fail closed if a nested attribute expands to an
+    // allowed `cfg`, `cfg_attr`, or `test` path so test-only gating cannot be smuggled through
+    // `cfg_attr`.
+    if is_allowed_cfg_attr_attribute_path(&segments)
+        && matches!(next_kind, Some(RustTokKind::LParen))
+    {
         let close = matching_delim(match_delim, tokens, pos, body_end, path)?;
         if close + 1 != body_end {
             return Err(format!(
@@ -2376,9 +2540,12 @@ fn classify_attribute_body(
         let args = split_top_level_comma_ranges(tokens, match_delim, pos + 1, close);
         if let Some((_, nested_attrs)) = args.split_first() {
             for &(sub_start, sub_end) in nested_attrs {
-                if let (Some(seg), _) = parse_leading_rust_path(&tokens[sub_start..sub_end])
-                    && matches!(seg, "cfg" | "cfg_attr" | "test")
+                let (sub_segs, _) = parse_leading_rust_path(&tokens[sub_start..sub_end]);
+                if is_allowed_cfg_attribute_path(&sub_segs)
+                    || is_allowed_cfg_attr_attribute_path(&sub_segs)
+                    || is_allowed_test_attribute_path(&sub_segs)
                 {
+                    let seg = sub_segs.last().copied().unwrap_or("attr");
                     return Err(format!(
                         "ambiguous `#[cfg_attr(..., {seg})]` at line {} in `{path}`",
                         body[0].start_line
@@ -2480,7 +2647,12 @@ enum ScopeKind {
 fn finish_block_expr_end(scope: &[RustToken], end: usize, path: &str) -> Result<usize, String> {
     let next = scope.get(end);
     let is_unsupported_continuation = match next.map(|t| &t.kind) {
-        Some(RustTokKind::ContinuationOp | RustTokKind::Eq | RustTokKind::RAngle) => true,
+        Some(
+            RustTokKind::ContinuationOp
+            | RustTokKind::Question
+            | RustTokKind::Eq
+            | RustTokKind::RAngle,
+        ) => true,
         Some(RustTokKind::Ident(w)) if w == "as" => true,
         Some(RustTokKind::Dot) => {
             !matches!(scope.get(end + 1).map(|t| &t.kind), Some(RustTokKind::Dot))
@@ -2533,7 +2705,7 @@ fn is_prefix_qpath_position(scope: &[RustToken], base: usize, idx: usize) -> boo
         RustTokKind::Ident(w) => {
             matches!(
                 w.as_str(),
-                "mut" | "ref" | "if" | "in" | "return" | "break" | "else"
+                "let" | "mut" | "ref" | "if" | "in" | "return" | "break" | "else"
             )
         }
         _ => false,
@@ -2637,6 +2809,350 @@ fn skip_delim_group(
     path: &str,
 ) -> Result<usize, String> {
     Ok(matching_delim(match_delim, tokens, open_idx, limit, path)? + 1)
+}
+
+fn is_label_colon_at(scope: &[RustToken], idx: usize) -> bool {
+    matches!(
+        scope.get(idx..idx + 2),
+        Some([
+            RustToken {
+                kind: RustTokKind::Lifetime,
+                ..
+            },
+            RustToken {
+                kind: RustTokKind::Colon,
+                ..
+            },
+        ])
+    ) && !matches!(
+        scope.get(idx + 2).map(|t| &t.kind),
+        Some(RustTokKind::Colon)
+    )
+}
+
+/// Parse a control-flow header expression (`if <cond>`, `while <cond>`, `match <scrutinee>`,
+/// `for <pat> in <iter>`) starting at `header_start`, skipping brace-delimited header expressions
+/// (inline `const { ... }`, `unsafe { ... }`, `async [move] { ... }`, `gen [move] { ... }`,
+/// `try { ... }`, bare `{ ... }`, labeled `'a: { ... }`, brace macro invocations `m! { ... }`,
+/// nested control-flow headers, and `let <struct_pat> = ...` patterns) until the real body's
+/// opening `{`.
+fn find_control_header_body_brace(
+    tokens: &[RustToken],
+    match_delim: &[Option<usize>],
+    header_start: usize,
+    limit: usize,
+    depth: usize,
+    path: &str,
+) -> Result<usize, String> {
+    let scope = &tokens[..limit];
+    let mut expect_expr = true;
+    let mut in_let_pattern = false;
+    let mut skip_until = header_start;
+
+    for (idx, tok) in scope.iter().enumerate().skip(header_start) {
+        if idx < skip_until {
+            continue;
+        }
+        if is_turbofish_at(scope, idx) {
+            skip_until = skip_balanced_angles(tokens, match_delim, idx + 2, limit, false, path)?;
+            expect_expr = false;
+            continue;
+        }
+        if in_let_pattern {
+            match tok.kind {
+                RustTokKind::LParen | RustTokKind::LBracket | RustTokKind::LBrace => {
+                    skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
+                }
+                RustTokKind::LAngle if is_prefix_qpath_position(scope, header_start, idx) => {
+                    skip_until = skip_balanced_angles(tokens, match_delim, idx, limit, true, path)?;
+                }
+                RustTokKind::Eq => {
+                    in_let_pattern = false;
+                    expect_expr = true;
+                }
+                RustTokKind::Semi => {
+                    return Err(format!(
+                        "malformed rust source `{path}`: unterminated `let` pattern in control-flow header at line {}",
+                        tok.start_line
+                    ));
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if is_outer_attr_at(scope, idx) {
+            skip_until = skip_delim_group(tokens, match_delim, idx + 1, limit, path)?;
+            continue;
+        }
+
+        if expect_expr && is_label_colon_at(scope, idx) {
+            match scope.get(idx + 2).map(|t| &t.kind) {
+                Some(RustTokKind::LBrace) => {
+                    skip_until = skip_delim_group(tokens, match_delim, idx + 2, limit, path)?;
+                    expect_expr = false;
+                    continue;
+                }
+                Some(RustTokKind::Ident(w)) if matches!(w.as_str(), "loop" | "while" | "for") => {
+                    skip_until = find_control_flow_body_end(
+                        tokens,
+                        match_delim,
+                        idx + 2,
+                        limit,
+                        depth + 1,
+                        path,
+                    )?;
+                    expect_expr = false;
+                    continue;
+                }
+                _ => {
+                    return Err(format!(
+                        "malformed rust source `{path}`: unsupported labeled expression in control-flow header at line {}",
+                        tok.start_line
+                    ));
+                }
+            }
+        }
+
+        match &tok.kind {
+            RustTokKind::LBrace => {
+                if expect_expr {
+                    skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
+                    expect_expr = false;
+                } else {
+                    return Ok(idx);
+                }
+            }
+            RustTokKind::LParen | RustTokKind::LBracket => {
+                skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
+                expect_expr = false;
+            }
+            RustTokKind::LAngle if is_prefix_qpath_position(scope, header_start, idx) => {
+                skip_until = skip_balanced_angles(tokens, match_delim, idx, limit, true, path)?;
+                expect_expr = true;
+            }
+            RustTokKind::Ident(w)
+                if expect_expr
+                    && matches!(w.as_str(), "if" | "match" | "for" | "while" | "loop") =>
+            {
+                skip_until =
+                    find_control_flow_body_end(tokens, match_delim, idx, limit, depth + 1, path)?;
+                expect_expr = false;
+            }
+            RustTokKind::Ident(w) if expect_expr && w == "let" => {
+                in_let_pattern = true;
+            }
+            RustTokKind::Ident(w)
+                if matches!(
+                    w.as_str(),
+                    "const"
+                        | "unsafe"
+                        | "async"
+                        | "move"
+                        | "try"
+                        | "gen"
+                        | "mut"
+                        | "ref"
+                        | "raw"
+                        | "as"
+                        | "return"
+                        | "break"
+                        | "yield"
+                        | "dyn"
+                        | "impl"
+                ) =>
+            {
+                expect_expr = true;
+            }
+            RustTokKind::Ident(_)
+            | RustTokKind::RawIdent(_)
+            | RustTokKind::StringLit
+            | RustTokKind::Other
+            | RustTokKind::Question => {
+                expect_expr = false;
+            }
+            RustTokKind::Dot => {
+                if matches!(scope.get(idx + 1).map(|t| &t.kind), Some(RustTokKind::Dot)) {
+                    skip_until = idx + 2;
+                    // `..` ends a range expression (`match 0.. { ... }`), whereas `..=` falls
+                    // through to the `=` token at `idx + 2`, restoring `expect_expr = true`.
+                    expect_expr = false;
+                } else {
+                    expect_expr = true;
+                }
+            }
+            RustTokKind::Colon
+            | RustTokKind::Bang
+            | RustTokKind::Eq
+            | RustTokKind::LAngle
+            | RustTokKind::RAngle
+            | RustTokKind::Minus
+            | RustTokKind::Pipe
+            | RustTokKind::Amp
+            | RustTokKind::ContinuationOp
+            | RustTokKind::Comma => {
+                expect_expr = true;
+            }
+            RustTokKind::Semi
+            | RustTokKind::Hash
+            | RustTokKind::At
+            | RustTokKind::Lifetime
+            | RustTokKind::RBrace
+            | RustTokKind::RParen
+            | RustTokKind::RBracket => {
+                return Err(format!(
+                    "malformed rust source `{path}`: unexpected token in control-flow header at line {}",
+                    tok.start_line
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "malformed rust source `{path}`: unterminated control-flow header at line {}",
+        tokens
+            .get(header_start.saturating_sub(1))
+            .map_or(0, |tok| tok.start_line)
+    ))
+}
+
+/// Find the token index immediately after a control-flow expression (`if ... { ... } [else ...]`,
+/// `match ... { ... }`, `for <pat> in <iter> { ... }`, `while ... { ... }`, `loop { ... }`).
+fn find_control_flow_body_end(
+    tokens: &[RustToken],
+    match_delim: &[Option<usize>],
+    kw_idx: usize,
+    limit: usize,
+    depth: usize,
+    path: &str,
+) -> Result<usize, String> {
+    if depth > MAX_RUST_SCOPE_DEPTH {
+        return Err(format!(
+            "malformed rust source `{path}`: control-flow nesting depth exceeds {MAX_RUST_SCOPE_DEPTH} at line {}",
+            tokens[kw_idx].start_line
+        ));
+    }
+    let scope = &tokens[..limit];
+    let after_kw = kw_idx + 1;
+    let kw = scope
+        .get(kw_idx)
+        .and_then(|t| match &t.kind {
+            RustTokKind::Ident(w) => Some(w.as_str()),
+            _ => None,
+        })
+        .unwrap_or("control");
+
+    match kw {
+        "loop" => {
+            if !matches!(
+                scope.get(after_kw).map(|t| &t.kind),
+                Some(RustTokKind::LBrace)
+            ) {
+                return Err(format!(
+                    "malformed rust source `{path}`: expected `{{` after `loop` at line {}",
+                    scope[kw_idx].start_line
+                ));
+            }
+            skip_delim_group(tokens, match_delim, after_kw, limit, path)
+        }
+        "for" => {
+            // Scan `<pattern>` up to top-level `in` keyword so struct patterns like
+            // `for Foo { x } in items { ... }` do not terminate on the pattern braces.
+            let mut in_idx = None;
+            let mut skip_until = 0usize;
+            for (idx, tok) in scope.iter().enumerate().skip(after_kw) {
+                if idx < skip_until {
+                    continue;
+                }
+                if is_turbofish_at(scope, idx) {
+                    skip_until =
+                        skip_balanced_angles(tokens, match_delim, idx + 2, limit, false, path)?;
+                    continue;
+                }
+                match &tok.kind {
+                    RustTokKind::LParen | RustTokKind::LBracket | RustTokKind::LBrace => {
+                        skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
+                    }
+                    RustTokKind::LAngle if is_prefix_qpath_position(scope, after_kw, idx) => {
+                        skip_until =
+                            skip_balanced_angles(tokens, match_delim, idx, limit, true, path)?;
+                    }
+                    RustTokKind::Ident(w) if w == "in" => {
+                        in_idx = Some(idx);
+                        break;
+                    }
+                    RustTokKind::Semi => {
+                        return Err(format!(
+                            "malformed rust source `{path}`: unterminated `for` pattern at line {}",
+                            scope[kw_idx].start_line
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let Some(in_idx) = in_idx else {
+                return Err(format!(
+                    "malformed rust source `{path}`: missing `in` in `for` expression at line {}",
+                    scope[kw_idx].start_line
+                ));
+            };
+            let body_lbrace = find_control_header_body_brace(
+                tokens,
+                match_delim,
+                in_idx + 1,
+                limit,
+                depth,
+                path,
+            )?;
+            skip_delim_group(tokens, match_delim, body_lbrace, limit, path)
+        }
+        "while" | "match" => {
+            let body_lbrace =
+                find_control_header_body_brace(tokens, match_delim, after_kw, limit, depth, path)?;
+            skip_delim_group(tokens, match_delim, body_lbrace, limit, path)
+        }
+        "if" => {
+            let body_lbrace =
+                find_control_header_body_brace(tokens, match_delim, after_kw, limit, depth, path)?;
+            let mut after = skip_delim_group(tokens, match_delim, body_lbrace, limit, path)?;
+            for _ in kw_idx..limit {
+                if !matches!(
+                    scope.get(after).map(|t| &t.kind),
+                    Some(RustTokKind::Ident(w)) if w == "else"
+                ) {
+                    break;
+                }
+                match scope.get(after + 1).map(|t| &t.kind) {
+                    Some(RustTokKind::Ident(w)) if w == "if" => {
+                        let next_body = find_control_header_body_brace(
+                            tokens,
+                            match_delim,
+                            after + 2,
+                            limit,
+                            depth,
+                            path,
+                        )?;
+                        after = skip_delim_group(tokens, match_delim, next_body, limit, path)?;
+                    }
+                    Some(RustTokKind::LBrace) => {
+                        after = skip_delim_group(tokens, match_delim, after + 1, limit, path)?;
+                        break;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "malformed rust source `{path}`: expected `if` or `{{` after `else` at line {}",
+                            scope[after].start_line
+                        ));
+                    }
+                }
+            }
+            Ok(after)
+        }
+        _ => Err(format!(
+            "malformed rust source `{path}`: unsupported control-flow keyword `{kw}` at line {}",
+            scope[kw_idx].start_line
+        )),
+    }
 }
 
 fn find_item_end(
@@ -2806,14 +3322,6 @@ fn find_item_end(
                 RustTokKind::LParen | RustTokKind::LBracket => {
                     skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
                 }
-                RustTokKind::Minus
-                    if matches!(
-                        scope.get(idx + 1).map(|t| &t.kind),
-                        Some(RustTokKind::RAngle)
-                    ) =>
-                {
-                    skip_until = idx + 2;
-                }
                 RustTokKind::LAngle => {
                     skip_until =
                         skip_balanced_angles(tokens, match_delim, idx, limit, false, path)?;
@@ -2834,44 +3342,8 @@ fn find_item_end(
 
     // Control-flow expression statements (`if ... { ... } else ...`, `match`, `for`, `while`, `loop`).
     if matches!(leading_kw, Some("if" | "match" | "for" | "while" | "loop")) {
-        let mut skip_until = scan;
-        for (idx, tok) in scope.iter().enumerate().skip(scan) {
-            if idx < skip_until {
-                continue;
-            }
-            if is_turbofish_at(scope, idx) {
-                skip_until =
-                    skip_balanced_angles(tokens, match_delim, idx + 2, limit, false, path)?;
-                continue;
-            }
-            match tok.kind {
-                RustTokKind::LParen | RustTokKind::LBracket => {
-                    skip_until = skip_delim_group(tokens, match_delim, idx, limit, path)?;
-                }
-                RustTokKind::LAngle if is_prefix_qpath_position(scope, scan, idx) => {
-                    skip_until = skip_balanced_angles(tokens, match_delim, idx, limit, true, path)?;
-                }
-                RustTokKind::LBrace => {
-                    let after_brace = skip_delim_group(tokens, match_delim, idx, limit, path)?;
-                    if leading_kw == Some("if")
-                        && matches!(
-                            scope.get(after_brace).map(|t| &t.kind),
-                            Some(RustTokKind::Ident(w)) if w == "else"
-                        )
-                    {
-                        skip_until = after_brace;
-                        continue;
-                    }
-                    return finish_block_expr_end(scope, after_brace, path);
-                }
-                _ => {}
-            }
-        }
-        return Err(format!(
-            "malformed rust source `{path}`: unterminated `{}` expression at line {}",
-            leading_kw.unwrap_or("control"),
-            scope[start].start_line
-        ));
+        let after = find_control_flow_body_end(tokens, match_delim, scan, limit, depth, path)?;
+        return finish_block_expr_end(scope, after, path);
     }
 
     // Expression statements, struct/param fields, enum variants, match arms, or macro invocations.
@@ -2984,7 +3456,7 @@ impl RustScopeScan<'_> {
             if is_inner_attr_at(scope, idx) {
                 let close = matching_delim(self.match_delim, self.tokens, idx + 2, end, path)?;
                 mark_lines(self.has_prod, scope[idx].start_line, scope[close].end_line);
-                skip_until = close + 1;
+                skip_until = close;
                 continue;
             }
 
@@ -2993,7 +3465,7 @@ impl RustScopeScan<'_> {
             if is_macro_rules_def_at(scope, idx) {
                 let close = matching_delim(self.match_delim, self.tokens, idx + 3, end, path)?;
                 mark_lines(self.has_prod, scope[idx].start_line, scope[close].end_line);
-                skip_until = close + 1;
+                skip_until = close;
                 pending_item_kw = None;
                 continue;
             }
@@ -3004,7 +3476,10 @@ impl RustScopeScan<'_> {
                 let mut attr_idx = idx;
                 let mut group_end_line = scope[group_start].end_line;
                 let mut is_test_only = false;
-                while is_outer_attr_at(scope, attr_idx) {
+                for _ in idx..end {
+                    if !is_outer_attr_at(scope, attr_idx) {
+                        break;
+                    }
                     let close =
                         matching_delim(self.match_delim, self.tokens, attr_idx + 1, end, path)?;
                     if classify_attribute_body(
@@ -3145,7 +3620,7 @@ impl RustScopeScan<'_> {
 /// three-valued logic, `#![cfg(...)]` with the same property, or `#[test]`). Any line containing
 /// production tokens or ambiguous/platform-mixed `cfg` predicates (e.g. `#[cfg(any(unix, test))]`)
 /// remains classified as production.
-fn classify_test_only_rust_lines(
+pub(crate) fn classify_test_only_rust_lines(
     source: &str,
     path: &str,
 ) -> Result<(usize, BTreeSet<u64>), String> {
@@ -7838,8 +8313,18 @@ VERIFICATION:- SUCCESSFUL
             Ok(AttrTestEffect::TestOnly)
         );
         assert_eq!(
-            classify_attr("tokio::test(flavor = \"multi_thread\")"),
+            classify_attr("::std::prelude::rust_2024::test"),
             Ok(AttrTestEffect::TestOnly)
+        );
+        // External proc-macro test attributes are counted as production unless enclosed in
+        // `#[cfg(test)]` so an arbitrary macro cannot shrink the production denominator.
+        assert_eq!(
+            classify_attr("tokio::test(flavor = \"multi_thread\")"),
+            Ok(AttrTestEffect::IncludesProduction)
+        );
+        assert_eq!(
+            classify_attr("custom_macro::cfg(test)"),
+            Ok(AttrTestEffect::IncludesProduction)
         );
         assert_eq!(
             classify_attr("test = \"not-a-test-attr\""),
@@ -8190,10 +8675,7 @@ VERIFICATION:- SUCCESSFUL
                 "fn f() { #[cfg(test)] { 1 } != 0; }",
                 "unsupported continuation after attributed block expression",
             ),
-            (
-                "fn f() { #[cfg(test)] loop; }",
-                "unterminated `loop` expression",
-            ),
+            ("fn f() { #[cfg(test)] loop; }", "expected `{` after `loop`"),
             (
                 "fn f(x: u8) { match x { #[cfg(test)] Pair::<u8, u8 => {} } }",
                 "unclosed generic angle bracket",
@@ -8210,6 +8692,34 @@ VERIFICATION:- SUCCESSFUL
                 "fn f() { #[cfg(test)] Pair::<u8; }",
                 "unclosed generic angle bracket",
             ),
+            (
+                "fn f() { #[cfg(test)] if < T as Trait {} }",
+                "unclosed generic angle bracket",
+            ),
+            (
+                "fn f() { #[cfg(test)] if let x; {} }",
+                "unterminated `let` pattern in control-flow header",
+            ),
+            (
+                "fn f() { #[cfg(test)] if let < T as Trait = x {} }",
+                "unclosed generic angle bracket",
+            ),
+            (
+                "fn f() { #[cfg(test)] if 'a: bogus {} }",
+                "unsupported labeled expression in control-flow header",
+            ),
+            (
+                "fn f() { #[cfg(test)] for x; in items {} }",
+                "unterminated `for` pattern",
+            ),
+            (
+                "fn f() { #[cfg(test)] for < T as Trait in items {} }",
+                "unclosed generic angle bracket",
+            ),
+            (
+                "fn f() { #[cfg(test)] if cond {} else bogus {} }",
+                "expected `if` or `{` after `else`",
+            ),
         ] {
             let err = classify_test_only_rust_lines(bad_src, "bad.rs");
             assert!(
@@ -8217,6 +8727,95 @@ VERIFICATION:- SUCCESSFUL
                 "expected `{bad_src}` to fail with `{expected_substr}`, got {err:?}"
             );
         }
+
+        // Control-flow header edge cases: qualified paths in headers and patterns, `for` with
+        // turbofish/bracketed-semicolon/block-iter, `if let` with non-qpath `<`, and exact
+        // `MAX_RUST_SCOPE_DEPTH` recursion boundaries for both unlabeled and labeled nested
+        // control-flow headers.
+        assert_eq!(MAX_COVERAGE_SOURCE_BYTES, 16_777_216);
+        let control_edge_src = "\
+fn f() {\n\
+    #[cfg(test)]\n\
+    if <T as Trait<{ 1 }>>::flag() {\n\
+        let a = 1;\n\
+    }\n\
+    #[cfg(test)]\n\
+    if let Foo < Bar = x {\n\
+        let b = 2;\n\
+    }\n\
+    #[cfg(test)]\n\
+    if let [0; 4] = x {\n\
+        let h = 7;\n\
+    }\n\
+    #[cfg(test)]\n\
+    for Foo::<A<B>> in items {\n\
+        let c = 3;\n\
+    }\n\
+    #[cfg(test)]\n\
+    for [0; 4] in items {\n\
+        let d = 4;\n\
+    }\n\
+    #[cfg(test)]\n\
+    for Foo < Bar in items {\n\
+        let e = 5;\n\
+    }\n\
+    #[cfg(test)]\n\
+    for pat in { items } {\n\
+        let g = 6;\n\
+    }\n\
+    let prod = 8;\n\
+}\n";
+        let (ce_total, ce_test_only) =
+            classify_test_only_rust_lines(control_edge_src, "control_edges.rs")
+                .unwrap_or_else(|_| (0, BTreeSet::new()));
+        assert_eq!(ce_total, 31);
+        for line in 2u64..=29u64 {
+            assert!(
+                ce_test_only.contains(&line),
+                "expected attributed control-flow line {line} to be test-only"
+            );
+        }
+        assert!(
+            !ce_test_only.contains(&30),
+            "production line after attributed control-flow statements must remain production"
+        );
+
+        // Exact control-flow header recursion depth (`find_item_end` starts at depth 0, so 129
+        // nested header `if`s reach depth 128 == MAX_RUST_SCOPE_DEPTH and 130 reaches 129).
+        let nested_header_if = |count: usize| -> String {
+            let mut s = String::from("fn f() { #[cfg(test)] ");
+            for _ in 0..count {
+                s.push_str("if ");
+            }
+            s.push_str("true");
+            for _ in 0..count {
+                s.push_str(" { true }");
+            }
+            s.push_str(" }\n");
+            s
+        };
+        assert!(classify_test_only_rust_lines(&nested_header_if(129), "cf_ok.rs").is_ok());
+        assert!(matches!(
+            classify_test_only_rust_lines(&nested_header_if(130), "cf_deep.rs"),
+            Err(ref msg) if msg.contains("control-flow nesting depth exceeds")
+        ));
+        let nested_labeled_header = |count: usize| -> String {
+            let mut s = String::from("fn f() { #[cfg(test)] if ");
+            for _ in 0..count {
+                s.push_str("'a: while ");
+            }
+            s.push_str("true");
+            for _ in 0..count {
+                s.push_str(" {}");
+            }
+            s.push_str(" {} }\n");
+            s
+        };
+        assert!(classify_test_only_rust_lines(&nested_labeled_header(128), "lcf_ok.rs").is_ok());
+        assert!(matches!(
+            classify_test_only_rust_lines(&nested_labeled_header(129), "lcf_deep.rs"),
+            Err(ref msg) if msg.contains("control-flow nesting depth exceeds")
+        ));
 
         // Exact recursion and delimiter nesting boundaries (MAX_CFG_PREDICATE_DEPTH = 64,
         // MAX_RUST_SCOPE_DEPTH = 128).
@@ -8497,6 +9096,237 @@ VERIFICATION:- SUCCESSFUL
                     40,
                 ])
             ))
+        );
+    }
+
+    #[test]
+    fn control_flow_header_blocks_and_patterns_exclude_full_test_only_spans() {
+        // Exact probes from review plus sibling header-block, macro-brace, labeled-block,
+        // nested control-flow, `if let` struct pattern, `for` struct pattern, open range,
+        // and `else if` header-block chains.
+        for (label, header) in [
+            ("if-const-block", "if const { true }"),
+            ("if-bare-block", "if { true }"),
+            ("match-unsafe-block", "match unsafe { g() }"),
+            ("if-paren-block", "if ({ true })"),
+            ("if-async-move-block", "if async move { true }.await"),
+            ("if-labeled-block", "if 'a: { break 'a true }"),
+            ("if-macro-brace", "if check! { 1 }"),
+            ("if-nested-match", "if match x { 1 => true, _ => false }"),
+            (
+                "if-let-struct-pat",
+                "if let Foo { x } = const { Foo { x: 1 } } && { x > 0 }",
+            ),
+            ("while-const-block", "while const { false }"),
+            ("while-let-struct-pat", "while let Foo { x } = { next() }"),
+            ("for-struct-pat-and-block", "for Foo { x } in { items }"),
+            ("for-open-range", "for x in 0.."),
+            ("for-inclusive-range-block", "for x in 0..=const { 4 }"),
+            ("if-postfix-try", "if fallible()?"),
+            ("match-closure-block", "match |x: u8| { x }"),
+            ("if-attr-const-block", "if #[allow(unused)] const { true }"),
+            (
+                "if-labeled-loop-in-header",
+                "if 'lp: loop { break 'lp true }",
+            ),
+            ("if-qpath-plus-block", "if <T as Tr>::VAL == { 1 }"),
+            ("if-turbofish-plus-block", "if f::<u8>() == { 1 }"),
+            ("if-not-block", "if !{ false }"),
+        ] {
+            let src = format!(
+                "fn prod() {{\n    #[cfg(test)]\n    {header} {{\n        a();\n        b();\n    }}\n    keep();\n}}\n"
+            );
+            assert_eq!(
+                classify_test_only_rust_lines(&src, "hdr.rs"),
+                Ok((8, BTreeSet::from([2, 3, 4, 5, 6]))),
+                "header probe `{label}` must exclude full body lines 2..=6"
+            );
+        }
+
+        // `if ... else if const { ... } { ... } else { ... }` chain.
+        let else_chain = concat!(
+            "fn prod() {\n",                     // 1
+            "    #[cfg(test)]\n",                // 2
+            "    if { true } {\n",               // 3
+            "        a();\n",                    // 4
+            "    } else if const { false } {\n", // 5
+            "        b();\n",                    // 6
+            "    } else {\n",                    // 7
+            "        c();\n",                    // 8
+            "    }\n",                           // 9
+            "    keep();\n",                     // 10
+            "}\n",                               // 11
+        );
+        assert_eq!(
+            classify_test_only_rust_lines(else_chain, "chain.rs"),
+            Ok((11, BTreeSet::from([2, 3, 4, 5, 6, 7, 8, 9])))
+        );
+
+        // Fail closed on malformed / unterminated control-flow headers and `else` clauses.
+        for bad in [
+            "fn f() {\n    #[cfg(test)]\n    if const { true }\n}\n",
+            "fn f() {\n    #[cfg(test)]\n    if { true } { a(); } else bogus();\n}\n",
+            "fn f() {\n    #[cfg(test)]\n    loop bogus();\n}\n",
+            "fn f() {\n    #[cfg(test)]\n    for x ;\n}\n",
+            "fn f() {\n    #[cfg(test)]\n    for x\n}\n",
+            "fn f() {\n    #[cfg(test)]\n    if let Foo { x };\n}\n",
+            "fn f() {\n    #[cfg(test)]\n    if a; { b(); }\n}\n",
+            "fn f() {\n    #[cfg(test)]\n    if 'a: bogus() { b(); }\n}\n",
+            "fn f() {\n    #[cfg(test)]\n    if 'a { b(); }\n}\n",
+        ] {
+            assert!(
+                classify_test_only_rust_lines(bad, "bad.rs").is_err(),
+                "malformed control-flow header must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_attribute_paths_ending_in_test_or_cfg_remain_production() {
+        let src = concat!(
+            "#[my_crate::test]\n",                 // 1: prod (not std/core test)
+            "fn macro_prod_fn() {}\n",             // 2: prod
+            "#[my_crate::cfg(test)]\n",            // 3: prod
+            "fn macro_cfg_fn() {}\n",              // 4: prod
+            "#[my_crate::cfg_attr(test, test)]\n", // 5: prod (custom macro, not std cfg_attr)
+            "fn macro_cfg_attr_fn() {}\n",         // 6: prod
+            "#[test]\n",                           // 7: test
+            "fn bare_test() {}\n",                 // 8: test
+            "#[::core::prelude::v1::test]\n",      // 9: test
+            "fn core_v1_test() {}\n",              // 10: test
+            "#[std::prelude::rust_2024::test]\n",  // 11: test
+            "fn std_2024_test() {}\n",             // 12: test
+            "#[core::cfg(test)]\n",                // 13: test
+            "fn core_cfg_test() {}\n",             // 14: test
+            "#[::std::prelude::v1::cfg(test)]\n",  // 15: test
+            "fn std_prelude_cfg_test() {}\n",      // 16: test
+        );
+        assert_eq!(
+            classify_test_only_rust_lines(src, "attrs.rs"),
+            Ok((16, BTreeSet::from([7, 8, 9, 10, 11, 12, 13, 14, 15, 16])))
+        );
+        assert!(
+            classify_test_only_rust_lines(
+                "#[std::cfg_attr(test, ::core::prelude::v1::test)]\nfn f() {}\n",
+                "attrs.rs"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn confinement_and_llvm_version_predicates_fail_closed() {
+        assert!(validate_confined_segment_count("src/lib.rs", "coverage.demo", 2).is_ok());
+        assert!(
+            validate_confined_segment_count("", "coverage.demo", 0)
+                .is_err_and(|e| e.contains("empty path"))
+        );
+
+        assert!(
+            validate_confined_path_entry("src/lib.rs", "src", ConfinedEntryKind::Directory, false)
+                .is_ok()
+        );
+        assert!(
+            validate_confined_path_entry(
+                "src/lib.rs",
+                "src/lib.rs",
+                ConfinedEntryKind::RegularFile,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_confined_path_entry("src/lib.rs", "src", ConfinedEntryKind::Symlink, false)
+                .is_err_and(|e| e.contains("traverses symlink"))
+        );
+        assert!(
+            validate_confined_path_entry(
+                "src/lib.rs",
+                "src/lib.rs",
+                ConfinedEntryKind::Symlink,
+                true
+            )
+            .is_err_and(|e| e.contains("traverses symlink"))
+        );
+        assert!(
+            validate_confined_path_entry(
+                "src/lib.rs",
+                "src",
+                ConfinedEntryKind::RegularFile,
+                false
+            )
+            .is_err_and(|e| e.contains("non-directory parent"))
+        );
+        assert!(
+            validate_confined_path_entry("src/lib.rs", "src", ConfinedEntryKind::Other, false)
+                .is_err_and(|e| e.contains("non-directory parent"))
+        );
+        assert!(
+            validate_confined_path_entry(
+                "src/lib.rs",
+                "src/lib.rs",
+                ConfinedEntryKind::Directory,
+                true
+            )
+            .is_err_and(|e| e.contains("not a regular file"))
+        );
+
+        assert!(
+            validate_confined_open_target(
+                Path::new("/repo"),
+                Path::new("/repo/src/lib.rs"),
+                "src/lib.rs"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_confined_open_target(Path::new("/repo"), Path::new("/elsewhere"), "escape.rs")
+                .is_err_and(|e| e.contains("resolves outside repository root"))
+        );
+
+        assert!(
+            validate_confined_opened_file("src/lib.rs", true, Some((1, 2)), Some((1, 2))).is_ok()
+        );
+        assert!(validate_confined_opened_file("src/lib.rs", true, None, None).is_ok());
+        assert!(
+            validate_confined_opened_file("src/lib.rs", false, Some((1, 2)), Some((1, 2)))
+                .is_err_and(|e| e.contains("not a regular file"))
+        );
+        assert!(
+            validate_confined_opened_file("src/lib.rs", true, Some((1, 2)), Some((1, 3)))
+                .is_err_and(|e| e.contains("changed concurrently during open"))
+        );
+
+        assert_eq!(
+            validate_confined_read_bytes("src/lib.rs", b"abcd".to_vec(), 4),
+            Ok("abcd".to_owned())
+        );
+        assert!(
+            validate_confined_read_bytes("src/lib.rs", b"abcde".to_vec(), 4)
+                .is_err_and(|e| e.contains("exceeds 4 byte limit"))
+        );
+        assert!(
+            validate_confined_read_bytes("src/lib.rs", vec![0xFF, 0xFE], 4)
+                .is_err_and(|e| e.contains("not valid UTF-8"))
+        );
+
+        assert_eq!(
+            validate_supported_llvm_version(
+                "rustc 1.100.1\nhost: x86_64-unknown-linux-gnu\nLLVM version: 23.1.5\n"
+            ),
+            Ok("23.1.5".to_owned())
+        );
+        assert!(
+            validate_supported_llvm_version("rustc 1.100.1\nLLVM version:   \n")
+                .is_err_and(|e| e.contains("unable to determine active LLVM version"))
+        );
+        assert!(
+            validate_supported_llvm_version("rustc 1.100.1\n")
+                .is_err_and(|e| e.contains("unable to determine active LLVM version"))
+        );
+        assert!(
+            validate_supported_llvm_version("rustc 1.100.1\nLLVM version: 24.0.0\n")
+                .is_err_and(|e| e.contains("unsupported llvm version `24.0.0`"))
         );
     }
 }

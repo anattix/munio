@@ -3871,3 +3871,284 @@ fn verify_coverage_rejects_traversal_and_symlink_targets_before_running_llvm_cov
 
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_coverage_real_llvm_blocks_test_only_header_block_inflation() -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let sysroot_out = Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|e| format!("invoke rustc --print sysroot: {e}"))?;
+    if !sysroot_out.status.success() {
+        return Err(format!(
+            "rustc --print sysroot failed: {}",
+            String::from_utf8_lossy(&sysroot_out.stderr)
+        ));
+    }
+    let sysroot = String::from_utf8_lossy(&sysroot_out.stdout)
+        .trim()
+        .to_owned();
+
+    let vv_out = Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .map_err(|e| format!("invoke rustc -vV: {e}"))?;
+    if !vv_out.status.success() {
+        return Err(format!(
+            "rustc -vV failed: {}",
+            String::from_utf8_lossy(&vv_out.stderr)
+        ));
+    }
+    let vv_text = String::from_utf8_lossy(&vv_out.stdout);
+    let host_triple = vv_text
+        .lines()
+        .find_map(|line| line.strip_prefix("host:"))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("missing host triple in rustc -vV:\n{vv_text}"))?;
+
+    let llvm_bin_dir = PathBuf::from(&sysroot)
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple)
+        .join("bin");
+    let llvm_profdata = llvm_bin_dir.join("llvm-profdata");
+    let llvm_cov = llvm_bin_dir.join("llvm-cov");
+    if !llvm_profdata.is_file() || !llvm_cov.is_file() {
+        return Err(format!(
+            "llvm-tools binaries missing under {}",
+            llvm_bin_dir.display()
+        ));
+    }
+
+    let seed = make_temp_seed("verify-coverage-real-llvm")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+
+    let demo_dir = seed.join("crates/munio-demo/src");
+    fs::create_dir_all(&demo_dir).map_err(|e| format!("create demo dir: {e}"))?;
+    let demo_src_path = demo_dir.join("lib.rs");
+
+    // 5 executable production lines (only 2 covered when `full_prod` cfg is absent -> 40%),
+    // paired with >100 covered lines inside `#[cfg(test)]` control-flow header blocks
+    // (`if const { true }`, `if { true }`, `match unsafe { true }`) so raw LLVM coverage exceeds
+    // 95% and a buggy header-block span terminator would falsely pass the floor.
+    let mut demo_src = String::from(
+        "pub fn classify(x: u32) -> u32 {\n\
+             if x == 0 {\n\
+                 #[cfg(test)]\n\
+                 if const { true } {\n\
+                     let mut acc = 0u32;\n",
+    );
+    for i in 1..=60u32 {
+        demo_src.push_str(&format!("            acc = acc.wrapping_add({i});\n"));
+    }
+    demo_src.push_str(
+        "            let _ = acc;\n\
+                 }\n\
+                 #[cfg(test)]\n\
+                 if { true } {\n\
+                     let mut acc = 0u32;\n",
+    );
+    for i in 1..=50u32 {
+        demo_src.push_str(&format!("            acc = acc.wrapping_add({i});\n"));
+    }
+    demo_src.push_str(
+        "            let _ = acc;\n\
+                 }\n\
+                 #[cfg(test)]\n\
+                 match unsafe { true } {\n\
+                     true => {\n\
+                         let mut acc = 0u32;\n",
+    );
+    for i in 1..=50u32 {
+        demo_src.push_str(&format!("                acc = acc.wrapping_add({i});\n"));
+    }
+    demo_src.push_str(
+        "                let _ = acc;\n\
+                     }\n\
+                     false => {}\n\
+                 }\n\
+                 return 1;\n\
+             }\n\
+             let a = x.wrapping_add(1);\n\
+             let b = a.wrapping_mul(3);\n\
+             b.wrapping_add(7)\n\
+         }\n\
+         \n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             use super::*;\n\
+             #[test]\n\
+             fn exercises_header_blocks_and_partial_production() {\n\
+                 assert_eq!(classify(0), 1);\n\
+                 #[cfg(feature = \"full_prod\")]\n\
+                 assert_eq!(classify(2), 16);\n\
+             }\n\
+         }\n",
+    );
+    fs::write(&demo_src_path, &demo_src).map_err(|e| format!("write demo lib.rs: {e}"))?;
+
+    fs::write(
+        seed.join("ci/gates.toml"),
+        "[coverage.core_decisions]\n\
+         minimum_line_percent_per_file = 95\n\
+         paths = [\"crates/munio-demo/src/lib.rs\"]\n",
+    )
+    .map_err(|e| format!("write demo ci/gates.toml: {e}"))?;
+
+    let export_real_llvm_json = |label: &str, full_prod: bool| -> Result<PathBuf, String> {
+        let bin_path = seed.join(format!("demo_test_{label}"));
+        let profraw_path = seed.join(format!("demo_{label}.profraw"));
+        let profdata_path = seed.join(format!("demo_{label}.profdata"));
+        let json_path = seed.join(format!("demo_{label}.json"));
+
+        let mut rustc_cmd = Command::new(&rustc);
+        rustc_cmd
+            .args(["--edition=2024", "--test", "-C", "instrument-coverage"])
+            .arg("-o")
+            .arg(&bin_path)
+            .arg(&demo_src_path)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        if full_prod {
+            rustc_cmd.args(["--cfg", "feature=\"full_prod\""]);
+        }
+        let compile = rustc_cmd
+            .output()
+            .map_err(|e| format!("compile real-llvm fixture `{label}`: {e}"))?;
+        if !compile.status.success() {
+            return Err(format!(
+                "rustc failed on `{label}`: {}",
+                String::from_utf8_lossy(&compile.stderr)
+            ));
+        }
+
+        let run_test = Command::new(&bin_path)
+            .env("LLVM_PROFILE_FILE", &profraw_path)
+            .output()
+            .map_err(|e| format!("run real-llvm fixture binary `{label}`: {e}"))?;
+        if !run_test.status.success() {
+            return Err(format!(
+                "real-llvm fixture test `{label}` failed: {}",
+                String::from_utf8_lossy(&run_test.stderr)
+            ));
+        }
+
+        let merge = Command::new(&llvm_profdata)
+            .args(["merge", "-sparse"])
+            .arg(&profraw_path)
+            .arg("-o")
+            .arg(&profdata_path)
+            .output()
+            .map_err(|e| format!("run llvm-profdata merge `{label}`: {e}"))?;
+        if !merge.status.success() {
+            return Err(format!(
+                "llvm-profdata merge failed `{label}`: {}",
+                String::from_utf8_lossy(&merge.stderr)
+            ));
+        }
+
+        let export = Command::new(&llvm_cov)
+            .args(["export", "--format=text"])
+            .arg(format!("--instr-profile={}", profdata_path.display()))
+            .arg(&bin_path)
+            .output()
+            .map_err(|e| format!("run llvm-cov export `{label}`: {e}"))?;
+        if !export.status.success() {
+            return Err(format!(
+                "llvm-cov export failed `{label}`: {}",
+                String::from_utf8_lossy(&export.stderr)
+            ));
+        }
+
+        fs::write(&json_path, &export.stdout).map_err(|e| format!("write {label} json: {e}"))?;
+        Ok(json_path)
+    };
+
+    let partial_json_path = export_real_llvm_json("partial", false)?;
+    let partial_json =
+        fs::read_to_string(&partial_json_path).map_err(|e| format!("read partial json: {e}"))?;
+    // Sanity-check that raw LLVM summary line percent is >= 95% due to covered `#[cfg(test)]`
+    // control-flow header blocks, proving raw LLVM summary alone would falsely pass the 95% floor.
+    let lines_pos = partial_json
+        .find("\"lines\":{")
+        .ok_or_else(|| "missing summary lines object in real llvm-cov JSON".to_owned())?;
+    let lines_tail = &partial_json[lines_pos..];
+    let pct_pos = lines_tail
+        .find("\"percent\":")
+        .ok_or_else(|| "missing summary.lines.percent in real llvm-cov JSON".to_owned())?;
+    let pct_slice = &lines_tail[pct_pos + "\"percent\":".len()..];
+    let pct_end = pct_slice
+        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+        .unwrap_or(pct_slice.len());
+    let raw_percent: f64 = pct_slice[..pct_end].parse().map_err(|e| {
+        format!(
+            "parse raw llvm-cov percent `{}`: {e}",
+            &pct_slice[..pct_end]
+        )
+    })?;
+    assert!(
+        raw_percent >= 95.0,
+        "expected raw LLVM coverage >= 95% from covered #[cfg(test)] header blocks, got {raw_percent:.2}%"
+    );
+
+    let full_json_path = export_real_llvm_json("full", true)?;
+
+    let fake_cargo = seed.join("fake-cargo-llvm.sh");
+    let script = "#!/bin/sh\nif [ \"$1\" = \"llvm-cov\" ]; then\n  cat \"$REAL_LLVM_COV_JSON\"\n  exit 0\nfi\nexit 1\n";
+    let mut script_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o755)
+        .open(&fake_cargo)
+        .map_err(|e| format!("create fake-cargo-llvm: {e}"))?;
+    script_file
+        .write_all(script.as_bytes())
+        .map_err(|e| format!("write fake-cargo-llvm: {e}"))?;
+    drop(script_file);
+
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+
+    // Partial production coverage (2/5 = 40%) MUST fail closed below the 95% floor even though
+    // raw LLVM summary coverage exceeds 95% thanks to covered `#[cfg(test)]` header blocks.
+    let partial_out = Command::new(xtask_bin)
+        .args(["verify-coverage", "--root", seed_str])
+        .env("CARGO", &fake_cargo)
+        .env("REAL_LLVM_COV_JSON", &partial_json_path)
+        .output()
+        .map_err(|e| format!("spawn xtask verify-coverage (partial): {e}"))?;
+    if partial_out.status.success() {
+        return Err(
+            "expected verify-coverage to reject 40% production coverage despite >95% raw LLVM coverage"
+                .to_owned(),
+        );
+    }
+    let partial_stderr = String::from_utf8_lossy(&partial_out.stderr);
+    assert!(
+        partial_stderr.contains("crates/munio-demo/src/lib.rs")
+            && partial_stderr.contains("production line coverage")
+            && partial_stderr.contains("is below 95%"),
+        "expected per-file floor failure on crates/munio-demo/src/lib.rs, got:\n{partial_stderr}"
+    );
+
+    // Full production coverage (5/5 = 100%) MUST pass cleanly through the exact same pipeline.
+    let full_out = Command::new(xtask_bin)
+        .args(["verify-coverage", "--root", seed_str])
+        .env("CARGO", &fake_cargo)
+        .env("REAL_LLVM_COV_JSON", &full_json_path)
+        .output()
+        .map_err(|e| format!("spawn xtask verify-coverage (full): {e}"))?;
+    if !full_out.status.success() {
+        return Err(format!(
+            "expected verify-coverage to pass when all production lines are covered, got:\n{}",
+            String::from_utf8_lossy(&full_out.stderr)
+        ));
+    }
+
+    Ok(())
+}
