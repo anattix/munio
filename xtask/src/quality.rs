@@ -3,6 +3,7 @@
 //! All supervisor protocol, flag-selection, process-state parsing, and completion-outcome
 //! decisions live in `crate::supervisor`.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
@@ -14,8 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{resolve_input_path, validate_mutant_shard};
 use crate::evidence::{
-    mutation_target_paths, parse_kani_gate_config, validate_bootstrap_tree_digest,
-    verify_kani_log_output, verify_llvm_cov_json,
+    MAX_COVERAGE_SOURCE_BYTES, confined_entry_kind_from_flags, mutation_target_paths,
+    parse_coverage_rules, parse_kani_gate_config, plan_confined_traversal,
+    select_confined_final_inode, validate_bootstrap_tree_digest, validate_confined_open_target,
+    validate_confined_opened_file, validate_confined_path_entry, validate_confined_read_bytes,
+    validate_supported_llvm_version, verify_kani_log_output, verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
@@ -533,31 +537,114 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     create_exclusive_temp_dir_with_override(prefix, None)
 }
 
-/// Run `cargo llvm-cov` and verify per-file coverage floors declared in `ci/gates.toml`.
+fn rustc_bin() -> String {
+    std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned())
+}
+
+#[cfg(unix)]
+fn inode_pair(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn inode_pair(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// Read a coverage-gated source file strictly confined to `repo_root`: performs filesystem
+/// traversal and bounded reads while delegating all confinement decisions to `crate::evidence`.
+pub(crate) fn read_confined_coverage_source(
+    repo_root: &Path,
+    rel_path: &str,
+    section: &str,
+) -> Result<String, String> {
+    read_confined_coverage_source_with_limit(
+        repo_root,
+        rel_path,
+        section,
+        MAX_COVERAGE_SOURCE_BYTES,
+    )
+}
+
+fn read_confined_coverage_source_with_limit(
+    repo_root: &Path,
+    rel_path: &str,
+    section: &str,
+    max_bytes: u64,
+) -> Result<String, String> {
+    let steps = plan_confined_traversal(rel_path, section)?;
+    let canonical_root = fs::canonicalize(repo_root).map_err(|e| {
+        format!(
+            "failed to canonicalize repository root `{}`: {e}",
+            repo_root.display()
+        )
+    })?;
+    let mut cursor = canonical_root.clone();
+    let mut expected_inode: Option<(u64, u64)> = None;
+    for step in &steps {
+        cursor.push(&step.segment);
+        let meta = fs::symlink_metadata(&cursor).map_err(|_| {
+            format!(
+                "blocked: coverage target `{rel_path}` declared in ci/gates.toml does not exist"
+            )
+        })?;
+        let file_type = meta.file_type();
+        validate_confined_path_entry(
+            rel_path,
+            &cursor.display().to_string(),
+            confined_entry_kind_from_flags(
+                file_type.is_symlink(),
+                file_type.is_dir(),
+                file_type.is_file(),
+            ),
+            step.is_final,
+        )?;
+        expected_inode =
+            select_confined_final_inode(expected_inode, step.is_final, inode_pair(&meta));
+    }
+    let canonical_target = fs::canonicalize(&cursor)
+        .map_err(|e| format!("failed to canonicalize coverage target `{rel_path}`: {e}"))?;
+    validate_confined_open_target(&canonical_root, &canonical_target, rel_path)?;
+    let file = fs::File::open(&canonical_target)
+        .map_err(|e| format!("failed to open coverage target `{rel_path}`: {e}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat opened coverage target `{rel_path}`: {e}"))?;
+    let actual_inode = inode_pair(&opened_meta);
+    validate_confined_opened_file(
+        rel_path,
+        opened_meta.is_file(),
+        expected_inode,
+        actual_inode,
+    )?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read coverage target `{rel_path}`: {e}"))?;
+    validate_confined_read_bytes(rel_path, bytes, max_bytes)
+}
+
+/// Run `cargo llvm-cov` and verify per-file production-only coverage floors declared in
+/// `ci/gates.toml`.
 pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
+    let rustc = rustc_bin();
+    let rustc_vv = run_step_capture_stdout(repo_root, &rustc, &["-vV"])?;
+    validate_supported_llvm_version(&rustc_vv)?;
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
-    for rule in crate::evidence::parse_coverage_rules(&gates_toml)? {
-        if !repo_root.join(&rule.path).is_file() {
-            return Err(format!(
-                "blocked: coverage target `{}` declared in ci/gates.toml does not exist",
-                rule.path
-            ));
-        }
+    let mut source_files = BTreeMap::new();
+    for rule in parse_coverage_rules(&gates_toml)? {
+        let source = read_confined_coverage_source(repo_root, &rule.path, &rule.section)?;
+        source_files.insert(rule.path, source);
     }
     let cargo = cargo_bin();
     let cov_json = run_step_capture_stdout(
         repo_root,
         &cargo,
-        &[
-            "llvm-cov",
-            "--workspace",
-            "--locked",
-            "--json",
-            "--summary-only",
-        ],
+        &["llvm-cov", "--workspace", "--locked", "--json"],
     )?;
-    verify_llvm_cov_json(&gates_toml, &cov_json)
+    verify_llvm_cov_json(&gates_toml, &cov_json, &source_files)
 }
 
 fn run_step_capture_stdout_bytes(
@@ -1464,6 +1551,154 @@ mod tests {
             .err()
             .ok_or_else(|| "missing file must fail closed".to_owned())?;
         assert!(missing_err.contains("failed to open"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_confined_coverage_source_enforces_root_confinement_symlinks_and_limits()
+    -> Result<(), String> {
+        let workspace = create_exclusive_temp_dir_with_override(
+            "munio-xtask-confined-src",
+            test_temp_dir_override(),
+        )?;
+        let _guard = TempDirCleanup(workspace.clone());
+        let root = workspace.join("repo");
+        let outside = workspace.join("outside.rs");
+        fs::create_dir_all(root.join("crates/demo/src"))
+            .map_err(|e| format!("mkdir demo src: {e}"))?;
+        fs::write(&outside, "fn secret() {}\n").map_err(|e| format!("write outside: {e}"))?;
+
+        let valid = root.join("crates/demo/src/lib.rs");
+        fs::write(&valid, "fn ok() {}\n").map_err(|e| format!("write valid: {e}"))?;
+        assert_eq!(
+            read_confined_coverage_source(&root, "crates/demo/src/lib.rs", "coverage.demo")?,
+            "fn ok() {}\n"
+        );
+
+        // Path validation rejects traversal and absolute paths before touching disk.
+        let trav_err = read_confined_coverage_source(&root, "../outside.rs", "coverage.demo")
+            .err()
+            .ok_or_else(|| "traversal must fail closed".to_owned())?;
+        assert!(trav_err.contains("unsafe path traversal"));
+        let abs_err = read_confined_coverage_source(&root, "/etc/passwd", "coverage.demo")
+            .err()
+            .ok_or_else(|| "absolute path must fail closed".to_owned())?;
+        assert!(abs_err.contains("non-relative"));
+
+        // Missing file, directory target, and non-directory intermediate component fail closed.
+        let missing_err =
+            read_confined_coverage_source(&root, "crates/demo/src/missing.rs", "coverage.demo")
+                .err()
+                .ok_or_else(|| "missing target must fail closed".to_owned())?;
+        assert!(missing_err.contains("does not exist"));
+
+        let dir_err = read_confined_coverage_source(&root, "crates/demo/src", "coverage.demo")
+            .err()
+            .ok_or_else(|| "directory target must fail closed".to_owned())?;
+        assert!(dir_err.contains("not a regular file"));
+
+        let non_dir_parent_err = read_confined_coverage_source(
+            &root,
+            "crates/demo/src/lib.rs/child.rs",
+            "coverage.demo",
+        )
+        .err()
+        .ok_or_else(|| "non-directory parent must fail closed".to_owned())?;
+        assert!(
+            non_dir_parent_err.contains("non-directory parent")
+                || non_dir_parent_err.contains("does not exist")
+        );
+
+        // Exact size boundary and UTF-8 enforcement.
+        let exact = root.join("crates/demo/src/exact.rs");
+        fs::write(&exact, b"abcd").map_err(|e| format!("write exact: {e}"))?;
+        assert_eq!(
+            read_confined_coverage_source_with_limit(
+                &root,
+                "crates/demo/src/exact.rs",
+                "coverage.demo",
+                4
+            )?,
+            "abcd"
+        );
+        let over_err = read_confined_coverage_source_with_limit(
+            &root,
+            "crates/demo/src/exact.rs",
+            "coverage.demo",
+            3,
+        )
+        .err()
+        .ok_or_else(|| "oversized source must fail closed".to_owned())?;
+        assert!(over_err.contains("exceeds 3 byte limit"));
+
+        let bad_utf8 = root.join("crates/demo/src/bad_utf8.rs");
+        fs::write(&bad_utf8, [0xFFu8, 0xFE]).map_err(|e| format!("write bad utf8: {e}"))?;
+        let utf8_err =
+            read_confined_coverage_source(&root, "crates/demo/src/bad_utf8.rs", "coverage.demo")
+                .err()
+                .ok_or_else(|| "invalid utf8 must fail closed".to_owned())?;
+        assert!(utf8_err.contains("not valid UTF-8"));
+
+        // Direct confinement helper checks (delegated to `crate::evidence`).
+        let canonical_root =
+            fs::canonicalize(&root).map_err(|e| format!("canonicalize root: {e}"))?;
+        let canonical_outside =
+            fs::canonicalize(&outside).map_err(|e| format!("canonicalize outside: {e}"))?;
+        validate_confined_open_target(
+            &canonical_root,
+            &canonical_root.join("crates/demo/src/lib.rs"),
+            "crates/demo/src/lib.rs",
+        )?;
+        let outside_err =
+            validate_confined_open_target(&canonical_root, &canonical_outside, "escape.rs")
+                .err()
+                .ok_or_else(|| "outside canonical target must fail closed".to_owned())?;
+        assert!(outside_err.contains("resolves outside repository root"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            validate_confined_opened_file(
+                "crates/demo/src/lib.rs",
+                true,
+                Some((1, 2)),
+                Some((1, 2)),
+            )?;
+            let inode_err = validate_confined_opened_file(
+                "crates/demo/src/lib.rs",
+                true,
+                Some((1, 2)),
+                Some((1, 3)),
+            )
+            .err()
+            .ok_or_else(|| "inode drift must fail closed".to_owned())?;
+            assert!(inode_err.contains("changed concurrently during open"));
+
+            let file_link = root.join("crates/demo/src/link.rs");
+            symlink(&outside, &file_link).map_err(|e| format!("symlink file: {e}"))?;
+            let link_err =
+                read_confined_coverage_source(&root, "crates/demo/src/link.rs", "coverage.demo")
+                    .err()
+                    .ok_or_else(|| "file symlink must fail closed".to_owned())?;
+            assert!(link_err.contains("traverses symlink"));
+
+            let outside_dir = workspace.join("outside-dir");
+            fs::create_dir_all(&outside_dir).map_err(|e| format!("mkdir outside dir: {e}"))?;
+            fs::write(outside_dir.join("leaf.rs"), "fn escaped() {}\n")
+                .map_err(|e| format!("write outside leaf: {e}"))?;
+            let dir_link = root.join("crates/demo/linked-dir");
+            symlink(&outside_dir, &dir_link).map_err(|e| format!("symlink dir: {e}"))?;
+            let dir_link_err = read_confined_coverage_source(
+                &root,
+                "crates/demo/linked-dir/leaf.rs",
+                "coverage.demo",
+            )
+            .err()
+            .ok_or_else(|| "intermediate directory symlink must fail closed".to_owned())?;
+            assert!(dir_link_err.contains("traverses symlink"));
+        }
 
         Ok(())
     }
