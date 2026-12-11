@@ -149,12 +149,17 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   descendants calling `setsid()`/`setpgid()` escape group-directed teardown (`setpgid(0, 0)` /
   negative-PGID signaling). Hardened the bounded Git runner in `xtask/src/hygiene/git.rs` without
   `unsafe` code to isolate Unix Git invocations in dedicated process groups (`CommandExt::process_group(0)`),
-  detach bounded stdout/stderr pipe readers so finite wall-clock deadlines are enforced even when
-  descendants keep pipes open or outlive the direct child, tear down the process group before
-  reaping the direct child, explicitly disable lazy object fetching and remote transports
-  (`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=""`), bind repository discovery with
-  `GIT_CEILING_DIRECTORIES`, and fail closed with explicit `missing-git-object` and
-  `git-repository-not-found` errors on missing history or unbound paths.
+  start detached bounded stdout/stderr pipe readers fallibly via `std::thread::Builder::spawn`,
+  guard spawned children with an armed RAII teardown guard so early returns and unwinds tear down
+  the child before drop, preserve teardown errors alongside pipe-overflow, timeout, reader-start,
+  probe, and cleanup failures, tear down the Unix process group before reaping the direct child,
+  explicitly disable lazy object fetching and remote transports (`GIT_NO_LAZY_FETCH=1`,
+  `GIT_ALLOW_PROTOCOL=""`), bind repository discovery with `GIT_CEILING_DIRECTORIES`, and fail
+  closed with explicit `missing-git-object` and `git-repository-not-found` errors on missing
+  history or unbound paths. On Windows/non-Unix targets, the pure-std runner uses no Job Object
+  and teardown kills and waits for only the direct child (surviving descendants are not explicitly
+  terminated and can keep detached pipe readers blocked until their pipes close or they exit;
+  stronger Windows containment would require a reviewed safe Job Object wrapper).
 
 ## Alternatives Considered
 

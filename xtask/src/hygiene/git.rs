@@ -379,14 +379,91 @@ pub(super) fn format_teardown_error(base: String, teardown_res: Result<(), Strin
     }
 }
 
-fn teardown_git_child(child: &mut Child) -> Result<(), String> {
+type PipeReaderTask = Box<dyn FnOnce() + Send + 'static>;
+
+pub(super) struct GitRunnerOps<'a> {
+    pub(super) spawn_reader: &'a mut dyn FnMut(PipeReaderTask) -> std::io::Result<()>,
     #[cfg(unix)]
-    let pg_res = crate::quality::terminate_process_group(child.id());
-    #[cfg(not(unix))]
-    let pg_res: Result<(), String> = Ok(());
+    pub(super) probe_state: &'a mut dyn FnMut(u32) -> Result<ProcessState, String>,
+    #[cfg(unix)]
+    pub(super) cleanup_exited_group: &'a mut dyn FnMut(u32) -> Result<(), String>,
+    pub(super) terminate_group: &'a mut dyn FnMut(u32) -> Result<(), String>,
+}
+
+pub(super) fn spawn_detached_thread(task: PipeReaderTask) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(task).map(|_| ())
+}
+
+/// Tear down the spawned Git child.
+///
+/// On Unix, `terminate_group` targets the child's dedicated process group (`setpgid(0, 0)`)
+/// before killing and reaping the direct child (descendants that call `setsid()`/`setpgid()`
+/// escape the process-group boundary). On Windows/non-Unix targets, no Job Object is used and
+/// teardown attempts to kill and wait for only the direct child.
+fn teardown_git_child(
+    child: &mut Child,
+    terminate_group: &mut dyn FnMut(u32) -> Result<(), String>,
+) -> Result<(), String> {
+    let pg_res = terminate_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
     pg_res
+}
+
+pub(super) struct GitChildGuard<'a> {
+    child: Child,
+    terminate_group: &'a mut dyn FnMut(u32) -> Result<(), String>,
+    armed: bool,
+}
+
+impl<'a> GitChildGuard<'a> {
+    pub(super) fn new(
+        child: Child,
+        terminate_group: &'a mut dyn FnMut(u32) -> Result<(), String>,
+    ) -> Self {
+        Self {
+            child,
+            terminate_group,
+            armed: true,
+        }
+    }
+
+    #[cfg(unix)]
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    fn teardown_in_place(&mut self) -> Result<(), String> {
+        if !self.armed {
+            return Ok(());
+        }
+        self.armed = false;
+        teardown_git_child(&mut self.child, self.terminate_group)
+    }
+
+    pub(super) fn teardown(mut self) -> Result<(), String> {
+        self.teardown_in_place()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.armed = false;
+        self.child.wait()
+    }
+}
+
+impl Drop for GitChildGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.teardown_in_place();
+    }
 }
 
 fn spawn_pipe_reader<R>(
@@ -394,10 +471,12 @@ fn spawn_pipe_reader<R>(
     max_bytes: usize,
     pipes: Arc<(Mutex<PipeReadState>, Condvar)>,
     is_stdout: bool,
-) where
+    spawn_reader: &mut dyn FnMut(PipeReaderTask) -> std::io::Result<()>,
+) -> std::io::Result<()>
+where
     R: std::io::Read + Send + 'static,
 {
-    std::thread::spawn(move || {
+    spawn_reader(Box::new(move || {
         let res = read_bounded(pipe, max_bytes);
         let (lock, cvar) = &*pipes;
         let mut guard = lock
@@ -409,12 +488,17 @@ fn spawn_pipe_reader<R>(
             guard.stderr = Some(res);
         }
         cvar.notify_all();
-    });
+    }))
 }
 
-/// Spawn `cmd` in its own Unix process group with null stdin and detached bounded stdout/stderr
-/// readers, tearing down the child process group on overflow, timeout, or direct-child exit so
-/// descendants holding pipes open cannot block beyond the wall-clock deadline.
+/// Spawn `cmd` with null stdin and detached bounded stdout/stderr readers.
+///
+/// On Unix, the command runs in its own process group (`setpgid(0, 0)`) and overflow, timeout,
+/// reader-start failure, probe/cleanup failure, or direct-child exit tears down members of that
+/// process group before reaping the leader (descendants calling `setsid()`/`setpgid()` escape
+/// the process-group boundary). On Windows/non-Unix targets, no Job Object is used and teardown
+/// kills and waits for only the direct child; surviving descendants holding stdout or stderr
+/// can keep a detached reader blocked until the pipe closes or the descendant exits.
 pub(super) fn run_git_command_bounded(
     cmd: &mut Command,
     max_stdout_bytes: usize,
@@ -434,21 +518,24 @@ pub(super) fn run_git_command_bounded_with_timeout(
     max_stderr_bytes: usize,
     timeout: Duration,
 ) -> Result<BoundedCommandOutput, String> {
+    let mut spawn_reader = spawn_detached_thread;
     #[cfg(unix)]
-    {
-        run_git_command_bounded_with_ops(
-            cmd,
-            max_stdout_bytes,
-            max_stderr_bytes,
-            timeout,
-            &mut crate::quality::probe_process_state,
-            &mut crate::quality::kill_process_group_immediate,
-        )
-    }
+    let mut probe_state = crate::quality::probe_process_state;
+    #[cfg(unix)]
+    let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+    #[cfg(unix)]
+    let mut terminate_group = crate::quality::terminate_process_group;
     #[cfg(not(unix))]
-    {
-        run_git_command_bounded_with_ops(cmd, max_stdout_bytes, max_stderr_bytes, timeout)
-    }
+    let mut terminate_group = |_pid: u32| Ok(());
+    let mut ops = GitRunnerOps {
+        spawn_reader: &mut spawn_reader,
+        #[cfg(unix)]
+        probe_state: &mut probe_state,
+        #[cfg(unix)]
+        cleanup_exited_group: &mut cleanup_exited_group,
+        terminate_group: &mut terminate_group,
+    };
+    run_git_command_bounded_with_ops(cmd, max_stdout_bytes, max_stderr_bytes, timeout, &mut ops)
 }
 
 pub(super) fn run_git_command_bounded_with_ops(
@@ -456,8 +543,7 @@ pub(super) fn run_git_command_bounded_with_ops(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
     timeout: Duration,
-    #[cfg(unix)] probe_state: &mut impl FnMut(u32) -> Result<ProcessState, String>,
-    #[cfg(unix)] cleanup_exited_group: &mut impl FnMut(u32) -> Result<(), String>,
+    ops: &mut GitRunnerOps<'_>,
 ) -> Result<BoundedCommandOutput, String> {
     let deadline = Instant::now() + timeout;
     cmd.stdin(Stdio::null())
@@ -468,16 +554,17 @@ pub(super) fn run_git_command_bounded_with_ops(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("io-error: {e}"))?;
-    let Some(stdout_pipe) = child.stdout.take() else {
-        let teardown_res = teardown_git_child(&mut child);
+    let child = cmd.spawn().map_err(|e| format!("io-error: {e}"))?;
+    let mut child_guard = GitChildGuard::new(child, ops.terminate_group);
+    let Some(stdout_pipe) = child_guard.take_stdout() else {
+        let teardown_res = child_guard.teardown();
         return Err(format_teardown_error(
             "io-error: missing-child-stdout".to_owned(),
             teardown_res,
         ));
     };
-    let Some(stderr_pipe) = child.stderr.take() else {
-        let teardown_res = teardown_git_child(&mut child);
+    let Some(stderr_pipe) = child_guard.take_stderr() else {
+        let teardown_res = child_guard.teardown();
         return Err(format_teardown_error(
             "io-error: missing-child-stderr".to_owned(),
             teardown_res,
@@ -491,8 +578,32 @@ pub(super) fn run_git_command_bounded_with_ops(
         }),
         Condvar::new(),
     ));
-    spawn_pipe_reader(stdout_pipe, max_stdout_bytes, Arc::clone(&pipes), true);
-    spawn_pipe_reader(stderr_pipe, max_stderr_bytes, Arc::clone(&pipes), false);
+    if let Err(err) = spawn_pipe_reader(
+        stdout_pipe,
+        max_stdout_bytes,
+        Arc::clone(&pipes),
+        true,
+        ops.spawn_reader,
+    ) {
+        let teardown_res = child_guard.teardown();
+        return Err(format_teardown_error(
+            format!("io-error: pipe-reader-spawn-failed: {err}"),
+            teardown_res,
+        ));
+    }
+    if let Err(err) = spawn_pipe_reader(
+        stderr_pipe,
+        max_stderr_bytes,
+        Arc::clone(&pipes),
+        false,
+        ops.spawn_reader,
+    ) {
+        let teardown_res = child_guard.teardown();
+        return Err(format_teardown_error(
+            format!("io-error: pipe-reader-spawn-failed: {err}"),
+            teardown_res,
+        ));
+    }
 
     #[cfg(unix)]
     let mut group_terminated = false;
@@ -505,8 +616,8 @@ pub(super) fn run_git_command_bounded_with_ops(
         match (guard.stdout.take(), guard.stderr.take()) {
             (Some(Err(err)), _) | (Some(Ok(_)) | None, Some(Err(err))) => {
                 drop(guard);
-                let _ = teardown_git_child(&mut child);
-                return Err(err);
+                let teardown_res = child_guard.teardown();
+                return Err(format_teardown_error(err, teardown_res));
             }
             (Some(Ok(stdout)), Some(Ok(stderr))) => {
                 break (stdout, stderr);
@@ -521,8 +632,11 @@ pub(super) fn run_git_command_bounded_with_ops(
         let now = Instant::now();
         if now >= deadline {
             drop(guard);
-            let _ = teardown_git_child(&mut child);
-            return Err("git-command-timed-out".to_owned());
+            let teardown_res = child_guard.teardown();
+            return Err(format_teardown_error(
+                "git-command-timed-out".to_owned(),
+                teardown_res,
+            ));
         }
         let wait_for = deadline
             .saturating_duration_since(now)
@@ -534,10 +648,10 @@ pub(super) fn run_git_command_bounded_with_ops(
 
         #[cfg(unix)]
         if !group_terminated {
-            match probe_state(child.id()) {
+            match (ops.probe_state)(child_guard.id()) {
                 Ok(ProcessState::Terminated) => {
-                    if let Err(cleanup_err) = cleanup_exited_group(child.id()) {
-                        let teardown_res = teardown_git_child(&mut child);
+                    if let Err(cleanup_err) = (ops.cleanup_exited_group)(child_guard.id()) {
+                        let teardown_res = child_guard.teardown();
                         return Err(format_teardown_error(
                             format!("io-error: process-group-cleanup-failed: {cleanup_err}"),
                             teardown_res,
@@ -547,7 +661,7 @@ pub(super) fn run_git_command_bounded_with_ops(
                 }
                 Ok(ProcessState::Alive) => {}
                 Err(probe_err) => {
-                    let teardown_res = teardown_git_child(&mut child);
+                    let teardown_res = child_guard.teardown();
                     return Err(format_teardown_error(
                         format!("io-error: {probe_err}"),
                         teardown_res,
@@ -559,16 +673,18 @@ pub(super) fn run_git_command_bounded_with_ops(
 
     loop {
         #[cfg(unix)]
-        match probe_state(child.id()) {
+        match (ops.probe_state)(child_guard.id()) {
             Ok(ProcessState::Terminated) => {
-                if !group_terminated && let Err(cleanup_err) = cleanup_exited_group(child.id()) {
-                    let teardown_res = teardown_git_child(&mut child);
+                if !group_terminated
+                    && let Err(cleanup_err) = (ops.cleanup_exited_group)(child_guard.id())
+                {
+                    let teardown_res = child_guard.teardown();
                     return Err(format_teardown_error(
                         format!("io-error: process-group-cleanup-failed: {cleanup_err}"),
                         teardown_res,
                     ));
                 }
-                let status = child.wait().map_err(|e| format!("io-error: {e}"))?;
+                let status = child_guard.wait().map_err(|e| format!("io-error: {e}"))?;
                 return Ok(BoundedCommandOutput {
                     success: status.success(),
                     stdout,
@@ -577,7 +693,7 @@ pub(super) fn run_git_command_bounded_with_ops(
             }
             Ok(ProcessState::Alive) => {}
             Err(probe_err) => {
-                let teardown_res = teardown_git_child(&mut child);
+                let teardown_res = child_guard.teardown();
                 return Err(format_teardown_error(
                     format!("io-error: {probe_err}"),
                     teardown_res,
@@ -585,8 +701,9 @@ pub(super) fn run_git_command_bounded_with_ops(
             }
         }
         #[cfg(not(unix))]
-        match child.try_wait() {
+        match child_guard.child.try_wait() {
             Ok(Some(status)) => {
+                child_guard.armed = false;
                 return Ok(BoundedCommandOutput {
                     success: status.success(),
                     stdout,
@@ -595,7 +712,7 @@ pub(super) fn run_git_command_bounded_with_ops(
             }
             Ok(None) => {}
             Err(e) => {
-                let teardown_res = teardown_git_child(&mut child);
+                let teardown_res = child_guard.teardown();
                 return Err(format_teardown_error(
                     format!("io-error: {e}"),
                     teardown_res,
@@ -604,8 +721,11 @@ pub(super) fn run_git_command_bounded_with_ops(
         }
         let now = Instant::now();
         if now >= deadline {
-            let _ = teardown_git_child(&mut child);
-            return Err("git-command-timed-out".to_owned());
+            let teardown_res = child_guard.teardown();
+            return Err(format_teardown_error(
+                "git-command-timed-out".to_owned(),
+                teardown_res,
+            ));
         }
         let remaining = deadline.saturating_duration_since(now);
         std::thread::sleep(remaining.min(GIT_POLL_INTERVAL));

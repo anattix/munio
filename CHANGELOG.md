@@ -6,19 +6,20 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ## [Unreleased]
 
 ### Fixed
-- Contained `xtask/src/hygiene/git.rs` Git subprocess trees in dedicated Unix process groups with
-  detached bounded pipe readers, immediate single-pass exited-leader process-group cleanup (no
-  redundant grace sleeps), and fail-closed process-state probing and process-group cleanup error
-  propagation (preserving teardown diagnostics while reaping the leader) so descendant-held
-  stdout/stderr pipes, direct-child exit before descendant exit, byte overflows, cleanup failures,
-  and timeouts always tear down process-group descendants and return within a finite deadline
-  without `unsafe` code; explicitly disabled lazy object fetching and remote transports
-  (`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=""`), enforced fallible platform-aware
-  `GIT_CEILING_DIRECTORIES` validation before spawning Git (rejecting unrepresentable `:` on Unix
-  or `;` on Windows instead of omitting the ceiling), surfaced explicit `missing-git-object`
-  (object-kind/OID-anchored diagnostics only) and `git-repository-not-found` errors on missing
-  history, and documented the quality-gate runner's per-process address-space (`ulimit -v`) and
-  `setsid()`/`setpgid()` containment limits in `docs/decisions/0006-quality-proofs.md`.
+- Contained `xtask/src/hygiene/git.rs` Git subprocess trees on Unix in dedicated process groups
+  (`setpgid(0, 0)`, excluding descendants that call `setsid()`/`setpgid()`) with fallible
+  `std::thread::Builder::spawn` detached bounded pipe readers, an armed RAII child-teardown guard,
+  immediate single-pass exited-leader process-group cleanup (no redundant grace sleeps), and
+  fail-closed error propagation preserving teardown diagnostics across reader-start, pipe-overflow,
+  timeout, process-state probe, and process-group cleanup failures while reaping the leader (on
+  Windows/non-Unix targets, no Job Object is used and teardown kills and waits for only the direct
+  child); explicitly disabled lazy object fetching and remote transports (`GIT_NO_LAZY_FETCH=1`,
+  `GIT_ALLOW_PROTOCOL=""`), enforced fallible platform-aware `GIT_CEILING_DIRECTORIES` validation
+  before spawning Git (rejecting unrepresentable `:` on Unix or `;` on Windows instead of omitting
+  the ceiling), surfaced explicit `missing-git-object` (object-kind/OID-anchored diagnostics only)
+  and `git-repository-not-found` errors on missing history, and documented the quality-gate
+  runner's per-process address-space (`ulimit -v`), Unix `setsid()`/`setpgid()`, and Windows
+  direct-child containment boundaries in `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
 - Active matcher consumption of the pinned `technical_compound_exemption` rules from

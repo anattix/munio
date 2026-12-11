@@ -6,19 +6,22 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::{
-    DEFAULT_GIT_COMMAND_TIMEOUT, DEFAULT_RULES_REL_PATH, TempDirGuard, TextHygienePolicy,
-    classify_git_command_failure, collect_commit_range_identities, create_private_temp_dir,
-    format_teardown_error, handle_git_log_output, handle_git_name_only_output,
-    handle_git_patch_output, handle_git_patch_output_with_limits, has_valid_dco_signoff,
-    load_pinned_text_hygiene_rules, normalize_for_hygiene, parse_commit_identities,
-    parse_git_raw_added_blobs, parse_text_hygiene_rules, pinned_baseline_policy,
-    run_git_command_bounded, run_git_command_bounded_with_timeout, scan_dir_no_symlinks,
-    scan_file_bytes, scan_git_ls_files_output, scan_tree_for_internal_endpoints,
+    DEFAULT_GIT_COMMAND_TIMEOUT, DEFAULT_RULES_REL_PATH, GitRunnerOps, TempDirGuard,
+    TextHygienePolicy, classify_git_command_failure, collect_commit_range_identities,
+    create_private_temp_dir, format_teardown_error, handle_git_log_output,
+    handle_git_name_only_output, handle_git_patch_output, handle_git_patch_output_with_limits,
+    has_valid_dco_signoff, load_pinned_text_hygiene_rules, normalize_for_hygiene,
+    parse_commit_identities, parse_git_raw_added_blobs, parse_text_hygiene_rules,
+    pinned_baseline_policy, run_git_command_bounded, run_git_command_bounded_with_ops,
+    run_git_command_bounded_with_timeout, scan_dir_no_symlinks, scan_file_bytes,
+    scan_git_ls_files_output, scan_tree_for_internal_endpoints,
     scan_tree_for_internal_endpoints_with_git, sha256_hex, split_dco_trailer_lines,
     synthetic_policy, validate_git_commit_range_with_policy, validate_git_log_records,
     validate_git_patch_added_content_with_limit, validate_git_range_syntax,
     validate_public_neutrality_with_policy,
 };
+#[cfg(unix)]
+use super::{GitChildGuard, spawn_detached_thread};
 
 #[test]
 fn git_range_syntax_dco_and_identity_records_fail_closed() -> Result<(), String> {
@@ -1271,6 +1274,39 @@ fn bounded_git_subprocess_enforces_output_limits_and_timeouts() -> Result<(), St
     );
     assert!(start_timeout.elapsed() < Duration::from_secs(2));
 
+    // Cross-platform verification of injectable reader-start failure and teardown-error
+    // propagation via `GitRunnerOps`.
+    {
+        let mut spawn_fail = |_task| Err(std::io::Error::other("simulated-cross-platform-spawn"));
+        #[cfg(unix)]
+        let mut probe_state = crate::quality::probe_process_state;
+        #[cfg(unix)]
+        let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+        let mut terminate_group = |pgid: u32| -> Result<(), String> {
+            #[cfg(unix)]
+            let _ = crate::quality::terminate_process_group(pgid);
+            #[cfg(not(unix))]
+            let _ = pgid;
+            Err("simulated-cross-platform-teardown".to_owned())
+        };
+        let mut ops = GitRunnerOps {
+            spawn_reader: &mut spawn_fail,
+            #[cfg(unix)]
+            probe_state: &mut probe_state,
+            #[cfg(unix)]
+            cleanup_exited_group: &mut cleanup_exited_group,
+            terminate_group: &mut terminate_group,
+        };
+        let mut cmd = helper_cmd("sleep");
+        assert_eq!(
+            run_git_command_bounded_with_ops(&mut cmd, 512, 512, Duration::from_secs(2), &mut ops),
+            Err(
+                "io-error: pipe-reader-spawn-failed: simulated-cross-platform-spawn; teardown: simulated-cross-platform-teardown"
+                    .to_owned()
+            )
+        );
+    }
+
     #[cfg(unix)]
     {
         let start_post_eof = Instant::now();
@@ -1633,39 +1669,72 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
         assert!(t6.elapsed() < Duration::from_secs(3));
         assert_pid_terminated(read_pid(&pid_overflow_err)?, "overflow-stderr-descendant")?;
 
+        let wait_for_pid_file = |path: &Path, label: &str| -> Result<(), String> {
+            let wait_until = Instant::now() + Duration::from_secs(2);
+            while !path.exists() {
+                if Instant::now() >= wait_until {
+                    return Err(format!("timed out waiting for pid file for {label}"));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        };
+
         // 9. Exited-leader cleanup runs exactly once (never repeated in the completion loop) on
         //    both direct-child-exit-before-descendant and fast normal completion paths.
         let mut descendant_cleanups = 0usize;
         let mut once_descendant = Command::new("/bin/sh");
         once_descendant.args(["-c", "sleep 5 & printf 'once'; exit 0"]);
-        let once_out = super::run_git_command_bounded_with_ops(
-            &mut once_descendant,
-            64,
-            64,
-            Duration::from_secs(4),
-            &mut crate::quality::probe_process_state,
-            &mut |pgid| {
+        let once_out = {
+            let mut spawn_reader = spawn_detached_thread;
+            let mut probe_state = crate::quality::probe_process_state;
+            let mut cleanup_exited_group = |pgid| {
                 descendant_cleanups += 1;
                 crate::quality::kill_process_group_immediate(pgid)
-            },
-        )?;
+            };
+            let mut terminate_group = crate::quality::terminate_process_group;
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            run_git_command_bounded_with_ops(
+                &mut once_descendant,
+                64,
+                64,
+                Duration::from_secs(4),
+                &mut ops,
+            )?
+        };
         assert!(once_out.success && once_out.stdout == b"once");
         assert_eq!(descendant_cleanups, 1);
 
         let mut fast_cleanups = 0usize;
         let mut fast_once = Command::new("/bin/sh");
         fast_once.args(["-c", "printf 'fast'; exit 0"]);
-        let fast_out = super::run_git_command_bounded_with_ops(
-            &mut fast_once,
-            64,
-            64,
-            Duration::from_secs(4),
-            &mut crate::quality::probe_process_state,
-            &mut |pgid| {
+        let fast_out = {
+            let mut spawn_reader = spawn_detached_thread;
+            let mut probe_state = crate::quality::probe_process_state;
+            let mut cleanup_exited_group = |pgid| {
                 fast_cleanups += 1;
                 crate::quality::kill_process_group_immediate(pgid)
-            },
-        )?;
+            };
+            let mut terminate_group = crate::quality::terminate_process_group;
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            run_git_command_bounded_with_ops(
+                &mut fast_once,
+                64,
+                64,
+                Duration::from_secs(4),
+                &mut ops,
+            )?
+        };
         assert!(fast_out.success && fast_out.stdout == b"fast");
         assert_eq!(fast_cleanups, 1);
 
@@ -1674,17 +1743,28 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
         let t_probe1 = Instant::now();
         let mut probe_err_loop1 = Command::new("/bin/sh");
         probe_err_loop1.args(["-c", "sleep 5"]);
-        assert_eq!(
-            super::run_git_command_bounded_with_ops(
-                &mut probe_err_loop1,
-                64,
-                64,
-                Duration::from_secs(4),
-                &mut |_| Err("simulated-loop1-probe-error".to_owned()),
-                &mut crate::quality::kill_process_group_immediate,
-            ),
-            Err("io-error: simulated-loop1-probe-error".to_owned())
-        );
+        {
+            let mut spawn_reader = spawn_detached_thread;
+            let mut probe_state = |_| Err("simulated-loop1-probe-error".to_owned());
+            let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+            let mut terminate_group = crate::quality::terminate_process_group;
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            assert_eq!(
+                run_git_command_bounded_with_ops(
+                    &mut probe_err_loop1,
+                    64,
+                    64,
+                    Duration::from_secs(4),
+                    &mut ops,
+                ),
+                Err("io-error: simulated-loop1-probe-error".to_owned())
+            );
+        }
         assert!(t_probe1.elapsed() < Duration::from_secs(3));
 
         let loop2_marker = scratch.0.join("loop2-probe-marker");
@@ -1697,23 +1777,34 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
                 "_",
             ])
             .arg(&loop2_marker);
-        assert_eq!(
-            super::run_git_command_bounded_with_ops(
-                &mut probe_err_loop2,
-                64,
-                64,
-                Duration::from_secs(4),
-                &mut |_| {
-                    if loop2_marker.exists() {
-                        Err("simulated-loop2-probe-error".to_owned())
-                    } else {
-                        Ok(ProcessState::Alive)
-                    }
-                },
-                &mut crate::quality::kill_process_group_immediate,
-            ),
-            Err("io-error: simulated-loop2-probe-error".to_owned())
-        );
+        {
+            let mut spawn_reader = spawn_detached_thread;
+            let mut probe_state = |_| {
+                if loop2_marker.exists() {
+                    Err("simulated-loop2-probe-error".to_owned())
+                } else {
+                    Ok(ProcessState::Alive)
+                }
+            };
+            let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+            let mut terminate_group = crate::quality::terminate_process_group;
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            assert_eq!(
+                run_git_command_bounded_with_ops(
+                    &mut probe_err_loop2,
+                    64,
+                    64,
+                    Duration::from_secs(4),
+                    &mut ops,
+                ),
+                Err("io-error: simulated-loop2-probe-error".to_owned())
+            );
+        }
         assert!(t_probe2.elapsed() < Duration::from_secs(3));
 
         // 11. Exited-leader process-group cleanup failures fail closed in both Loop 1
@@ -1730,21 +1821,35 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
                 "_",
             ])
             .arg(&pid_cleanup_err1);
-        assert_eq!(
-            super::run_git_command_bounded_with_ops(
-                &mut cleanup_err_loop1,
-                64,
-                64,
-                Duration::from_secs(4),
-                &mut crate::quality::probe_process_state,
-                &mut |pgid| {
-                    cleanup_err1_calls += 1;
-                    cleanup_err1_leader = Some(pgid);
-                    Err("simulated-loop1-cleanup-error".to_owned())
-                },
-            ),
-            Err("io-error: process-group-cleanup-failed: simulated-loop1-cleanup-error".to_owned())
-        );
+        {
+            let mut spawn_reader = spawn_detached_thread;
+            let mut probe_state = crate::quality::probe_process_state;
+            let mut cleanup_exited_group = |pgid| {
+                cleanup_err1_calls += 1;
+                cleanup_err1_leader = Some(pgid);
+                Err("simulated-loop1-cleanup-error".to_owned())
+            };
+            let mut terminate_group = crate::quality::terminate_process_group;
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            assert_eq!(
+                run_git_command_bounded_with_ops(
+                    &mut cleanup_err_loop1,
+                    64,
+                    64,
+                    Duration::from_secs(4),
+                    &mut ops,
+                ),
+                Err(
+                    "io-error: process-group-cleanup-failed: simulated-loop1-cleanup-error"
+                        .to_owned()
+                )
+            );
+        }
         assert_eq!(cleanup_err1_calls, 1);
         assert_pid_terminated(read_pid(&pid_cleanup_err1)?, "loop1-cleanup-err-descendant")?;
         let loop1_leader = cleanup_err1_leader.ok_or("missing-loop1-cleanup-leader-pid")?;
@@ -1763,33 +1868,369 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
             ])
             .arg(&pid_cleanup_err2)
             .arg(&loop2_cleanup_marker);
-        assert_eq!(
-            super::run_git_command_bounded_with_ops(
-                &mut cleanup_err_loop2,
-                64,
-                64,
-                Duration::from_secs(4),
-                &mut |pid| {
-                    if loop2_cleanup_marker.exists() {
-                        crate::quality::probe_process_state(pid)
-                    } else {
-                        Ok(ProcessState::Alive)
-                    }
-                },
-                &mut |pgid| {
-                    cleanup_err2_calls += 1;
-                    cleanup_err2_leader = Some(pgid);
-                    Err("simulated-loop2-cleanup-error".to_owned())
-                },
-            ),
-            Err("io-error: process-group-cleanup-failed: simulated-loop2-cleanup-error".to_owned())
-        );
+        {
+            let mut spawn_reader = spawn_detached_thread;
+            let mut probe_state = |pid| {
+                if loop2_cleanup_marker.exists() {
+                    crate::quality::probe_process_state(pid)
+                } else {
+                    Ok(ProcessState::Alive)
+                }
+            };
+            let mut cleanup_exited_group = |pgid| {
+                cleanup_err2_calls += 1;
+                cleanup_err2_leader = Some(pgid);
+                Err("simulated-loop2-cleanup-error".to_owned())
+            };
+            let mut terminate_group = crate::quality::terminate_process_group;
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            assert_eq!(
+                run_git_command_bounded_with_ops(
+                    &mut cleanup_err_loop2,
+                    64,
+                    64,
+                    Duration::from_secs(4),
+                    &mut ops,
+                ),
+                Err(
+                    "io-error: process-group-cleanup-failed: simulated-loop2-cleanup-error"
+                        .to_owned()
+                )
+            );
+        }
         assert_eq!(cleanup_err2_calls, 1);
         assert_pid_terminated(read_pid(&pid_cleanup_err2)?, "loop2-cleanup-err-descendant")?;
         let loop2_leader = cleanup_err2_leader.ok_or("missing-loop2-cleanup-leader-pid")?;
         assert_pid_reaped(loop2_leader, "loop2-cleanup-err-leader")?;
 
-        // 12. Batch of ordinary fast commands completes cleanly under a generous load-safe
+        // 12. Fallible pipe-reader startup tears down the process group and reaps the leader
+        //     on both first-start (stdout) and second-start (stderr) failures without panicking,
+        //     and preserves teardown diagnostics when teardown also fails.
+        let pid_reader_first = scratch.0.join("desc-reader-first-fail.pid");
+        let mut reader_first_spawns = 0usize;
+        let mut reader_first_leader: Option<u32> = None;
+        let mut reader_first_cmd = Command::new("/bin/sh");
+        reader_first_cmd
+            .args([
+                "-c",
+                "sleep 5 & pid=$!; printf '%s\\n' \"$pid\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec sleep 5",
+                "_",
+            ])
+            .arg(&pid_reader_first);
+        {
+            let mut spawn_reader = |_task| {
+                reader_first_spawns += 1;
+                let _ = wait_for_pid_file(&pid_reader_first, "reader-first-fail");
+                Err(std::io::Error::other("simulated-stdout-reader-spawn-error"))
+            };
+            let mut probe_state = crate::quality::probe_process_state;
+            let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+            let mut terminate_group = |pgid| {
+                reader_first_leader = Some(pgid);
+                crate::quality::terminate_process_group(pgid)
+            };
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            assert_eq!(
+                run_git_command_bounded_with_ops(
+                    &mut reader_first_cmd,
+                    64,
+                    64,
+                    Duration::from_secs(4),
+                    &mut ops,
+                ),
+                Err(
+                    "io-error: pipe-reader-spawn-failed: simulated-stdout-reader-spawn-error"
+                        .to_owned()
+                )
+            );
+        }
+        assert_eq!(reader_first_spawns, 1);
+        assert_pid_terminated(read_pid(&pid_reader_first)?, "reader-first-fail-descendant")?;
+        let first_leader = reader_first_leader.ok_or("missing-reader-first-leader-pid")?;
+        assert_pid_reaped(first_leader, "reader-first-fail-leader")?;
+
+        let pid_reader_second = scratch.0.join("desc-reader-second-fail.pid");
+        let mut reader_second_spawns = 0usize;
+        let mut reader_second_leader: Option<u32> = None;
+        let mut reader_second_cmd = Command::new("/bin/sh");
+        reader_second_cmd
+            .args([
+                "-c",
+                "sleep 5 & pid=$!; printf '%s\\n' \"$pid\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec sleep 5",
+                "_",
+            ])
+            .arg(&pid_reader_second);
+        {
+            let mut spawn_reader = |task| {
+                reader_second_spawns += 1;
+                if reader_second_spawns == 1 {
+                    spawn_detached_thread(task)
+                } else {
+                    let _ = wait_for_pid_file(&pid_reader_second, "reader-second-fail");
+                    Err(std::io::Error::other("simulated-stderr-reader-spawn-error"))
+                }
+            };
+            let mut probe_state = crate::quality::probe_process_state;
+            let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+            let mut terminate_group = |pgid| {
+                reader_second_leader = Some(pgid);
+                let _ = crate::quality::terminate_process_group(pgid);
+                Err("simulated-stderr-reader-teardown-error".to_owned())
+            };
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            assert_eq!(
+                run_git_command_bounded_with_ops(
+                    &mut reader_second_cmd,
+                    64,
+                    64,
+                    Duration::from_secs(4),
+                    &mut ops,
+                ),
+                Err(
+                    "io-error: pipe-reader-spawn-failed: simulated-stderr-reader-spawn-error; teardown: simulated-stderr-reader-teardown-error"
+                        .to_owned()
+                )
+            );
+        }
+        assert_eq!(reader_second_spawns, 2);
+        assert_pid_terminated(
+            read_pid(&pid_reader_second)?,
+            "reader-second-fail-descendant",
+        )?;
+        let second_leader = reader_second_leader.ok_or("missing-reader-second-leader-pid")?;
+        assert_pid_reaped(second_leader, "reader-second-fail-leader")?;
+
+        // 13. Pipe-overflow and both timeout branches preserve both the original failure cause
+        //     and any process-group teardown error.
+        let pid_overflow_td = scratch.0.join("desc-overflow-teardown-err.pid");
+        let mut overflow_td_calls = 0usize;
+        let mut overflow_td_leader: Option<u32> = None;
+        let mut overflow_td_cmd = Command::new("/bin/sh");
+        overflow_td_cmd
+            .args([
+                "-c",
+                "(sleep 5 >&2) & pid=$!; printf '%s\\n' \"$pid\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; head -c 256 /dev/zero; sleep 5",
+                "_",
+            ])
+            .arg(&pid_overflow_td);
+        {
+            let mut spawn_reader = spawn_detached_thread;
+            let mut probe_state = crate::quality::probe_process_state;
+            let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+            let mut terminate_group = |pgid| {
+                overflow_td_calls += 1;
+                overflow_td_leader = Some(pgid);
+                let _ = crate::quality::terminate_process_group(pgid);
+                Err("simulated-overflow-teardown-error".to_owned())
+            };
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            assert_eq!(
+                run_git_command_bounded_with_ops(
+                    &mut overflow_td_cmd,
+                    64,
+                    64,
+                    Duration::from_secs(4),
+                    &mut ops,
+                ),
+                Err(
+                    "oversized-hygiene-input; teardown: simulated-overflow-teardown-error"
+                        .to_owned()
+                )
+            );
+        }
+        assert_eq!(overflow_td_calls, 1);
+        assert_pid_terminated(read_pid(&pid_overflow_td)?, "overflow-td-descendant")?;
+        let overflow_leader = overflow_td_leader.ok_or("missing-overflow-td-leader-pid")?;
+        assert_pid_reaped(overflow_leader, "overflow-td-leader")?;
+
+        let pid_to1_td = scratch.0.join("desc-loop1-timeout-teardown-err.pid");
+        let mut to1_td_calls = 0usize;
+        let mut to1_td_leader: Option<u32> = None;
+        let mut to1_td_cmd = Command::new("/bin/sh");
+        to1_td_cmd
+            .args([
+                "-c",
+                "sleep 5 & pid=$!; printf '%s\\n' \"$pid\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec sleep 5",
+                "_",
+            ])
+            .arg(&pid_to1_td);
+        {
+            let mut spawn_reader = spawn_detached_thread;
+            let mut probe_state = crate::quality::probe_process_state;
+            let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+            let mut terminate_group = |pgid| {
+                to1_td_calls += 1;
+                to1_td_leader = Some(pgid);
+                let _ = crate::quality::terminate_process_group(pgid);
+                Err("simulated-loop1-timeout-teardown-error".to_owned())
+            };
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            assert_eq!(
+                run_git_command_bounded_with_ops(
+                    &mut to1_td_cmd,
+                    64,
+                    64,
+                    Duration::from_millis(200),
+                    &mut ops,
+                ),
+                Err(
+                    "git-command-timed-out; teardown: simulated-loop1-timeout-teardown-error"
+                        .to_owned()
+                )
+            );
+        }
+        assert_eq!(to1_td_calls, 1);
+        assert_pid_terminated(read_pid(&pid_to1_td)?, "loop1-timeout-td-descendant")?;
+        let to1_leader = to1_td_leader.ok_or("missing-loop1-timeout-td-leader-pid")?;
+        assert_pid_reaped(to1_leader, "loop1-timeout-td-leader")?;
+
+        let pid_to2_td = scratch.0.join("desc-loop2-timeout-teardown-err.pid");
+        let mut to2_td_calls = 0usize;
+        let mut to2_td_leader: Option<u32> = None;
+        let mut to2_td_cmd = Command::new("/bin/sh");
+        to2_td_cmd
+            .args([
+                "-c",
+                "(exec 1>&- 2>&-; exec sleep 5) & pid=$!; printf '%s\\n' \"$pid\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec 1>&- 2>&-; exec sleep 5",
+                "_",
+            ])
+            .arg(&pid_to2_td);
+        {
+            let mut spawn_reader = spawn_detached_thread;
+            let mut probe_state = crate::quality::probe_process_state;
+            let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+            let mut terminate_group = |pgid| {
+                to2_td_calls += 1;
+                to2_td_leader = Some(pgid);
+                let _ = crate::quality::terminate_process_group(pgid);
+                Err("simulated-loop2-timeout-teardown-error".to_owned())
+            };
+            let mut ops = GitRunnerOps {
+                spawn_reader: &mut spawn_reader,
+                probe_state: &mut probe_state,
+                cleanup_exited_group: &mut cleanup_exited_group,
+                terminate_group: &mut terminate_group,
+            };
+            assert_eq!(
+                run_git_command_bounded_with_ops(
+                    &mut to2_td_cmd,
+                    64,
+                    64,
+                    Duration::from_millis(200),
+                    &mut ops,
+                ),
+                Err(
+                    "git-command-timed-out; teardown: simulated-loop2-timeout-teardown-error"
+                        .to_owned()
+                )
+            );
+        }
+        assert_eq!(to2_td_calls, 1);
+        assert_pid_terminated(read_pid(&pid_to2_td)?, "loop2-timeout-td-descendant")?;
+        let to2_leader = to2_td_leader.ok_or("missing-loop2-timeout-td-leader-pid")?;
+        assert_pid_reaped(to2_leader, "loop2-timeout-td-leader")?;
+
+        // 14. `GitChildGuard` tears down and reaps on armed `Drop`, disarms after explicit
+        //     `teardown()` (never running twice), and disarms on `wait()`.
+        {
+            use std::os::unix::process::CommandExt;
+
+            let pid_drop = scratch.0.join("desc-guard-drop.pid");
+            let mut drop_cmd = Command::new("/bin/sh");
+            drop_cmd
+                .args([
+                    "-c",
+                    "sleep 5 & pid=$!; printf '%s\\n' \"$pid\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec sleep 5",
+                    "_",
+                ])
+                .arg(&pid_drop)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0);
+            let child = drop_cmd.spawn().map_err(|e| e.to_string())?;
+            let leader_pid = child.id();
+            wait_for_pid_file(&pid_drop, "guard-drop")?;
+            let mut drop_calls = 0usize;
+            {
+                let mut term = |pgid| {
+                    drop_calls += 1;
+                    crate::quality::terminate_process_group(pgid)
+                };
+                let _guard = GitChildGuard::new(child, &mut term);
+            }
+            assert_eq!(drop_calls, 1);
+            assert_pid_terminated(read_pid(&pid_drop)?, "guard-drop-descendant")?;
+            assert_pid_reaped(leader_pid, "guard-drop-leader")?;
+
+            let mut td_cmd = Command::new("/bin/sh");
+            td_cmd
+                .args(["-c", "exec sleep 5"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0);
+            let td_child = td_cmd.spawn().map_err(|e| e.to_string())?;
+            let td_leader = td_child.id();
+            let mut td_calls = 0usize;
+            {
+                let mut term = |pgid| {
+                    td_calls += 1;
+                    crate::quality::terminate_process_group(pgid)
+                };
+                let guard = GitChildGuard::new(td_child, &mut term);
+                assert_eq!(guard.teardown(), Ok(()));
+            }
+            assert_eq!(td_calls, 1);
+            assert_pid_reaped(td_leader, "guard-teardown-leader")?;
+
+            let mut wait_cmd = Command::new("/bin/sh");
+            wait_cmd
+                .args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0);
+            let wait_child = wait_cmd.spawn().map_err(|e| e.to_string())?;
+            let mut wait_calls = 0usize;
+            {
+                let mut term = |pgid| {
+                    wait_calls += 1;
+                    crate::quality::terminate_process_group(pgid)
+                };
+                let guard = GitChildGuard::new(wait_child, &mut term);
+                let status = guard.wait().map_err(|e| e.to_string())?;
+                assert!(status.success());
+            }
+            assert_eq!(wait_calls, 0);
+        }
+
+        // 15. Batch of ordinary fast commands completes cleanly under a generous load-safe
         //     outer hang ceiling (single-pass cleanup is structurally asserted in case 9 above).
         let batch_start = Instant::now();
         for _ in 0..8 {
