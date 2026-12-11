@@ -1,8 +1,18 @@
 //! Command-line composition root for Munio.
 //!
-//! `munio-cli` wires `munio-contracts`, `munio-kernel`, `munio-crypto`, `munio-evidence`, and
-//! `munio-support-profiles` behind a stable command tree and [`GatedCommandModule`] extension
-//! boundary so feature modules remain decoupled from the thin `munio` binary root.
+//! `munio-cli` wires `munio-contracts`, `munio-kernel`, `munio-crypto`, `munio-evidence`,
+//! `munio-authz`, and `munio-support-profiles` behind a stable command tree and
+//! [`GatedCommandModule`] extension boundary so feature modules remain decoupled from the thin
+//! `munio` binary root.
+//!
+//! # Security
+//!
+//! `munio self plan validate --authz-input ...` operates as a **caller-attested preflight gate**:
+//! it enforces fail-closed cryptographic consistency between the supplied authorization snapshot,
+//! the explicit `--expected-policy-sha256` / `--expected-schema-sha256` /
+//! `--expected-entities-sha256` pins, and the target plan identity, action, and tenant. Callers
+//! MUST source the expected digest pins from a trusted channel (such as signed policy metadata or
+//! CI configuration) and authenticate the principal and environment at their own trust boundary.
 
 #![forbid(unsafe_code)]
 
@@ -11,15 +21,18 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
+use munio_authz::{AuthzInput, EntityUid, SnapshotRevisions, evaluate as evaluate_authz};
+use munio_contracts::authz::{AuthzDecision, AuthzDenyReason};
 use munio_contracts::digest::{
-    CAS_OBJECT_DIGEST_PROFILE, PLAN_CANONICAL_DIGEST_PROFILE, Sha512Digest,
+    CAS_OBJECT_DIGEST_PROFILE, PLAN_CANONICAL_DIGEST_PROFILE, Sha256Digest, Sha512Digest,
 };
 use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
-use munio_crypto::digest::{digest_cas_object, digest_plan_canonical};
+use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, try_sha256_domain};
 use munio_evidence::ocsf::{JsonBudgetUsage, measure_object_budget, project_to_ocsf};
 use munio_evidence::verifier::validate_evidence_schema_bytes;
+use munio_kernel::authz_gate::decide_record;
 use munio_kernel::planner::validate_plan_bytes;
 use munio_support_profiles::register::{
     IntegrationContext, MdmPrerequisiteState, OperatingMode, TargetDescriptor, TargetError,
@@ -28,8 +41,15 @@ use munio_support_profiles::resolver::{
     ResolutionOutcome, resolve_capability_for_target_with_profile, resolve_capability_with_profile,
 };
 
-/// Maximum plan input size accepted from a file or stdin (16 MiB).
+/// Maximum plan or evidence input size accepted from a file or stdin (16 MiB).
 pub const MAX_PLAN_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum authorization input size accepted from a file or stdin (512 KiB, twice the hard
+/// canonical MCJ-1 authorization input budget to accommodate whitespace and pretty-printed JSON).
+pub const MAX_AUTHZ_INPUT_BYTES: u64 = (munio_authz::HARD_MAX_INPUT_BYTES as u64) * 2;
+
+/// Required authorization action identifier for `self plan validate --authz-input`.
+const PLAN_VALIDATE_AUTHZ_ACTION_ID: &str = "validate";
 
 /// Borrowed IO streams passed into CLI command handlers for deterministic testing.
 pub struct CliIo<'a> {
@@ -156,7 +176,7 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self plan validate [--expected-sha512 <hex>] [--] <path|->  Validate a plan (domain-separated {PLAN_CANONICAL_DIGEST_PROFILE} SHA-512)"
+        "  self plan validate [--expected-sha512 <hex>] [--authz-input <path|-> --expected-policy-sha256 <hex> --expected-schema-sha256 <hex> --expected-entities-sha256 <hex>] [--] <path|->  Validate a plan (domain-separated {PLAN_CANONICAL_DIGEST_PROFILE} SHA-512; --authz-input is a caller-attested preflight requiring trusted expected pins)"
     )?;
     writeln!(
         out,
@@ -411,19 +431,20 @@ fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
 fn read_input_bytes(
     path_arg: &str,
     input_kind: &str,
+    max_bytes: u64,
     io: &mut CliIo<'_>,
 ) -> Result<Vec<u8>, MunioExitCode> {
     if path_arg == "-" {
         let mut buf = Vec::new();
-        let mut limited = (&mut io.stdin).take(MAX_PLAN_INPUT_BYTES + 1);
+        let mut limited = (&mut io.stdin).take(max_bytes.saturating_add(1));
         if let Err(err) = limited.read_to_end(&mut buf) {
             let _ = writeln!(io.stderr, "error: failed to read stdin: {err}");
             return Err(MunioExitCode::GeneralError);
         }
-        if (buf.len() as u64) > MAX_PLAN_INPUT_BYTES {
+        if (buf.len() as u64) > max_bytes {
             let _ = writeln!(
                 io.stderr,
-                "error: {input_kind} input from stdin exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+                "error: {input_kind} input from stdin exceeds maximum size of {max_bytes} bytes"
             );
             return Err(MunioExitCode::ValidationError);
         }
@@ -470,24 +491,24 @@ fn read_input_bytes(
         );
         return Err(MunioExitCode::ValidationError);
     }
-    if metadata.len() > MAX_PLAN_INPUT_BYTES {
+    if metadata.len() > max_bytes {
         let _ = writeln!(
             io.stderr,
-            "error: {input_kind} file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+            "error: {input_kind} file `{safe_path}` exceeds maximum size of {max_bytes} bytes"
         );
         return Err(MunioExitCode::ValidationError);
     }
 
     let mut buf = Vec::new();
-    let mut limited = file.take(MAX_PLAN_INPUT_BYTES + 1);
+    let mut limited = file.take(max_bytes.saturating_add(1));
     if let Err(err) = limited.read_to_end(&mut buf) {
         let _ = writeln!(io.stderr, "error: failed to read `{safe_path}`: {err}");
         return Err(MunioExitCode::GeneralError);
     }
-    if (buf.len() as u64) > MAX_PLAN_INPUT_BYTES {
+    if (buf.len() as u64) > max_bytes {
         let _ = writeln!(
             io.stderr,
-            "error: {input_kind} file `{safe_path}` exceeds maximum size of {MAX_PLAN_INPUT_BYTES} bytes"
+            "error: {input_kind} file `{safe_path}` exceeds maximum size of {max_bytes} bytes"
         );
         return Err(MunioExitCode::ValidationError);
     }
@@ -506,7 +527,7 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
             return MunioExitCode::UsageError;
         }
     };
-    let raw = match read_input_bytes(path_arg, "plan", io) {
+    let raw = match read_input_bytes(path_arg, "plan", MAX_PLAN_INPUT_BYTES, io) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -574,9 +595,35 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     write_json_line_with_max_string_bytes(io, &JsonValue::Object(obj), envelope_max_string_bytes)
 }
 
+fn parse_sha256_flag(
+    flag_name: &str,
+    hex: &str,
+    slot: &mut Option<Sha256Digest>,
+    stderr: &mut dyn Write,
+) -> Result<(), MunioExitCode> {
+    if slot.is_some() {
+        let _ = writeln!(stderr, "error: duplicate {flag_name} flag");
+        return Err(MunioExitCode::UsageError);
+    }
+    match Sha256Digest::from_hex(hex) {
+        Ok(digest) => {
+            *slot = Some(digest);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "error: invalid {flag_name}: {err}");
+            Err(MunioExitCode::UsageError)
+        }
+    }
+}
+
 fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let mut path_arg: Option<&str> = None;
     let mut expected_sha512: Option<Sha512Digest> = None;
+    let mut authz_input_arg: Option<&str> = None;
+    let mut expected_policy_sha256: Option<Sha256Digest> = None;
+    let mut expected_schema_sha256: Option<Sha256Digest> = None;
+    let mut expected_entities_sha256: Option<Sha256Digest> = None;
     let mut end_of_options = false;
     let mut idx = 0usize;
 
@@ -615,6 +662,114 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
                 }
             }
             idx += 1;
+        } else if !end_of_options && arg == "--authz-input" {
+            if authz_input_arg.is_some() {
+                let _ = writeln!(io.stderr, "error: duplicate --authz-input flag");
+                return MunioExitCode::UsageError;
+            }
+            let Some(val) = args.get(idx + 1) else {
+                let _ = writeln!(io.stderr, "error: missing value for --authz-input");
+                return MunioExitCode::UsageError;
+            };
+            if val.is_empty() {
+                let _ = writeln!(io.stderr, "error: empty value for --authz-input");
+                return MunioExitCode::UsageError;
+            }
+            authz_input_arg = Some(val.as_str());
+            idx += 2;
+        } else if !end_of_options && let Some(val) = arg.strip_prefix("--authz-input=") {
+            if authz_input_arg.is_some() {
+                let _ = writeln!(io.stderr, "error: duplicate --authz-input flag");
+                return MunioExitCode::UsageError;
+            }
+            if val.is_empty() {
+                let _ = writeln!(io.stderr, "error: empty value for --authz-input");
+                return MunioExitCode::UsageError;
+            }
+            authz_input_arg = Some(val);
+            idx += 1;
+        } else if !end_of_options && arg == "--expected-policy-sha256" {
+            let Some(hex) = args.get(idx + 1) else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: missing value for --expected-policy-sha256"
+                );
+                return MunioExitCode::UsageError;
+            };
+            if let Err(code) = parse_sha256_flag(
+                "--expected-policy-sha256",
+                hex,
+                &mut expected_policy_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 2;
+        } else if !end_of_options && let Some(hex) = arg.strip_prefix("--expected-policy-sha256=") {
+            if let Err(code) = parse_sha256_flag(
+                "--expected-policy-sha256",
+                hex,
+                &mut expected_policy_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 1;
+        } else if !end_of_options && arg == "--expected-schema-sha256" {
+            let Some(hex) = args.get(idx + 1) else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: missing value for --expected-schema-sha256"
+                );
+                return MunioExitCode::UsageError;
+            };
+            if let Err(code) = parse_sha256_flag(
+                "--expected-schema-sha256",
+                hex,
+                &mut expected_schema_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 2;
+        } else if !end_of_options && let Some(hex) = arg.strip_prefix("--expected-schema-sha256=") {
+            if let Err(code) = parse_sha256_flag(
+                "--expected-schema-sha256",
+                hex,
+                &mut expected_schema_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 1;
+        } else if !end_of_options && arg == "--expected-entities-sha256" {
+            let Some(hex) = args.get(idx + 1) else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: missing value for --expected-entities-sha256"
+                );
+                return MunioExitCode::UsageError;
+            };
+            if let Err(code) = parse_sha256_flag(
+                "--expected-entities-sha256",
+                hex,
+                &mut expected_entities_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 2;
+        } else if !end_of_options && let Some(hex) = arg.strip_prefix("--expected-entities-sha256=")
+        {
+            if let Err(code) = parse_sha256_flag(
+                "--expected-entities-sha256",
+                hex,
+                &mut expected_entities_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 1;
         } else if !end_of_options && arg != "-" && arg.starts_with('-') {
             let safe = format_escaped_bounded(arg, 128);
             let _ = writeln!(io.stderr, "error: unexpected argument `{safe}`");
@@ -633,12 +788,46 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let Some(path_arg) = path_arg else {
         let _ = writeln!(
             io.stderr,
-            "error: usage: munio self plan validate [--expected-sha512 <hex>] [--] <path|->"
+            "error: usage: munio self plan validate [--expected-sha512 <hex>] [--authz-input <path|-> --expected-policy-sha256 <hex> --expected-schema-sha256 <hex> --expected-entities-sha256 <hex>] [--] <path|->"
         );
         return MunioExitCode::UsageError;
     };
 
-    let raw = match read_input_bytes(path_arg, "plan", io) {
+    let authz_gate = match (
+        authz_input_arg,
+        expected_policy_sha256,
+        expected_schema_sha256,
+        expected_entities_sha256,
+    ) {
+        (None, None, None, None) => None,
+        (Some(path), Some(policy_digest), Some(schema_digest), Some(entities_digest)) => {
+            Some((path, policy_digest, schema_digest, entities_digest))
+        }
+        (Some(_), _, _, _) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: --authz-input requires --expected-policy-sha256, --expected-schema-sha256, and --expected-entities-sha256"
+            );
+            return MunioExitCode::UsageError;
+        }
+        (None, _, _, _) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: --expected-policy-sha256, --expected-schema-sha256, and --expected-entities-sha256 require --authz-input"
+            );
+            return MunioExitCode::UsageError;
+        }
+    };
+
+    if authz_input_arg == Some("-") && path_arg == "-" {
+        let _ = writeln!(
+            io.stderr,
+            "error: --authz-input and plan path cannot both read from stdin ('-')"
+        );
+        return MunioExitCode::UsageError;
+    }
+
+    let raw = match read_input_bytes(path_arg, "plan", MAX_PLAN_INPUT_BYTES, io) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -665,8 +854,8 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     }
 
     let (snapshot, _) = compiled.into_parts();
+    let plan_id = snapshot.plan_id.clone();
     let mut obj = BTreeMap::new();
-    obj.insert("status".to_owned(), JsonValue::String("valid".to_owned()));
     obj.insert("plan_id".to_owned(), JsonValue::String(snapshot.plan_id));
     obj.insert(
         "digest_profile".to_owned(),
@@ -676,6 +865,102 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         "plan_canonical_sha512".to_owned(),
         JsonValue::String(computed.to_hex()),
     );
+
+    if let Some((
+        authz_path,
+        expected_policy_digest,
+        expected_schema_digest,
+        expected_entities_digest,
+    )) = authz_gate
+    {
+        let authz_bytes = match read_input_bytes(authz_path, "authz", MAX_AUTHZ_INPUT_BYTES, io) {
+            Ok(bytes) => bytes,
+            Err(code) => return code,
+        };
+        let Ok(authz_str) = std::str::from_utf8(&authz_bytes) else {
+            let _ = writeln!(io.stderr, "error: authorization input is not valid UTF-8");
+            return MunioExitCode::ValidationError;
+        };
+        let mut authz_input = match AuthzInput::from_json_str(authz_str) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let _ = writeln!(io.stderr, "error: invalid authorization input: {err}");
+                return MunioExitCode::ValidationError;
+            }
+        };
+        // Pin snapshot digests from explicit CLI expectations and clamp caller budgets to hard ceilings.
+        authz_input.revisions = SnapshotRevisions {
+            expected_policy_digest,
+            expected_schema_digest,
+            expected_entities_digest,
+        };
+        authz_input.budget = authz_input.budget.clamped();
+
+        let record = evaluate_authz(&authz_input, try_sha256_domain);
+        let gate_decision = decide_record(&record);
+        let plan_tenant_matches = record.principal_tenant.as_ref() == Some(&snapshot.tenant_id)
+            && record.resource_tenant.as_ref() == Some(&snapshot.tenant_id);
+        let plan_resource_matches =
+            authz_input.request.resource == EntityUid::new("Plan", &plan_id);
+        let plan_action_matches =
+            authz_input.request.action == EntityUid::new("Action", PLAN_VALIDATE_AUTHZ_ACTION_ID);
+        let allowed = gate_decision == AuthzDecision::Allow
+            && plan_tenant_matches
+            && plan_resource_matches
+            && plan_action_matches;
+
+        obj.insert(
+            "status".to_owned(),
+            JsonValue::String(if allowed { "valid" } else { "denied" }.to_owned()),
+        );
+        obj.insert(
+            "principal_authenticated_by_cli".to_owned(),
+            JsonValue::Bool(false),
+        );
+        obj.insert(
+            "plan_tenant_match".to_owned(),
+            JsonValue::Bool(plan_tenant_matches),
+        );
+        obj.insert(
+            "plan_resource_match".to_owned(),
+            JsonValue::Bool(plan_resource_matches),
+        );
+        obj.insert(
+            "plan_action_match".to_owned(),
+            JsonValue::Bool(plan_action_matches),
+        );
+        obj.insert("authz_decision".to_owned(), record.to_json_value());
+
+        let write_code = write_json_line(io, &JsonValue::Object(obj));
+        if write_code != MunioExitCode::Ok {
+            return write_code;
+        }
+        if !allowed {
+            if gate_decision != AuthzDecision::Allow {
+                let reason = record.deny_reason.map_or("denied", AuthzDenyReason::as_str);
+                let _ = writeln!(io.stderr, "error: authorization denied ({reason})");
+            } else if !plan_tenant_matches {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: authorization tenant mismatch with plan tenant"
+                );
+            } else if !plan_resource_matches {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: authorization resource mismatch with target plan"
+                );
+            } else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: authorization action mismatch (expected Action::{PLAN_VALIDATE_AUTHZ_ACTION_ID})"
+                );
+            }
+            return MunioExitCode::AuthDenied;
+        }
+        return MunioExitCode::Ok;
+    }
+
+    obj.insert("status".to_owned(), JsonValue::String("valid".to_owned()));
     write_json_line(io, &JsonValue::Object(obj))
 }
 
@@ -736,7 +1021,7 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         return MunioExitCode::PolicyRefused;
     }
 
-    let raw = match read_input_bytes(path_arg, "evidence", io) {
+    let raw = match read_input_bytes(path_arg, "evidence", MAX_PLAN_INPUT_BYTES, io) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -1389,6 +1674,76 @@ mod tests {
             .is_err()
         );
         assert!(!too_small.contains_key("ocsf_projection"));
+        Ok(())
+    }
+
+    #[test]
+    fn read_input_bytes_enforces_exact_size_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(MAX_AUTHZ_INPUT_BYTES, 512 * 1024);
+
+        // Exact boundary on stdin succeeds; +1 byte fails closed with ValidationError.
+        let mut stdin_exact: &[u8] = b"1234";
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut io_exact = CliIo {
+            stdin: &mut stdin_exact,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
+        assert_eq!(
+            read_input_bytes("-", "authz", 4, &mut io_exact),
+            Ok(b"1234".to_vec())
+        );
+
+        let mut stdin_over: &[u8] = b"12345";
+        let mut stdout2 = Vec::new();
+        let mut stderr2 = Vec::new();
+        let mut io_over = CliIo {
+            stdin: &mut stdin_over,
+            stdout: &mut stdout2,
+            stderr: &mut stderr2,
+        };
+        assert_eq!(
+            read_input_bytes("-", "authz", 4, &mut io_over),
+            Err(MunioExitCode::ValidationError)
+        );
+
+        // Exact boundary on a regular file succeeds; +1 byte fails closed.
+        let tmp_root = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let base_name = format!(
+            "munio-cli-read-boundary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let exact_path = tmp_root.join(format!("{base_name}-exact.json"));
+        let over_path = tmp_root.join(format!("{base_name}-over.json"));
+        std::fs::write(&exact_path, b"1234")?;
+        std::fs::write(&over_path, b"12345")?;
+
+        let exact_str = exact_path
+            .to_str()
+            .ok_or("non-utf8 temp path for exact file")?;
+        let over_str = over_path
+            .to_str()
+            .ok_or("non-utf8 temp path for over file")?;
+        let mut empty_stdin: &[u8] = b"";
+        let mut stdout3 = Vec::new();
+        let mut stderr3 = Vec::new();
+        let mut io_file = CliIo {
+            stdin: &mut empty_stdin,
+            stdout: &mut stdout3,
+            stderr: &mut stderr3,
+        };
+        let exact_res = read_input_bytes(exact_str, "authz", 4, &mut io_file);
+        let over_res = read_input_bytes(over_str, "authz", 4, &mut io_file);
+        let _ = std::fs::remove_file(&exact_path);
+        let _ = std::fs::remove_file(&over_path);
+        assert_eq!(exact_res, Ok(b"1234".to_vec()));
+        assert_eq!(over_res, Err(MunioExitCode::ValidationError));
         Ok(())
     }
 }

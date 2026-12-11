@@ -53,6 +53,18 @@ impl TenantId {
         Ok(Self(String::from(raw)))
     }
 
+    /// Return the canonical all-zero nil tenant identifier (`00000000-0000-0000-0000-000000000000`).
+    #[must_use]
+    pub fn nil() -> Self {
+        Self(String::from("00000000-0000-0000-0000-000000000000"))
+    }
+
+    /// Return `true` iff this identifier is the all-zero nil UUID sentinel.
+    #[must_use]
+    pub fn is_nil(&self) -> bool {
+        self.0 == "00000000-0000-0000-0000-000000000000"
+    }
+
     /// Return the canonical string representation.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -373,5 +385,13 @@ mod tests {
         assert!(err.source().is_none());
         let perr: &dyn core::error::Error = &PrincipalIdError::InvalidFormat;
         assert!(perr.source().is_none());
+
+        let nil = TenantId::nil();
+        assert_eq!(nil.as_str(), "00000000-0000-0000-0000-000000000000");
+        assert!(nil.is_nil());
+        assert_eq!(TenantId::parse(nil.as_str()), Ok(nil));
+        if let Ok(non_nil) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab") {
+            assert!(!non_nil.is_nil());
+        }
     }
 }

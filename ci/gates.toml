@@ -111,6 +111,10 @@ missing_input_result = "blocked"
 owner = "lead"
 decision = "ADR-0006"
 paths = [
+    "crates/munio-authz/src/admissibility.rs",
+    "crates/munio-authz/src/evaluator.rs",
+    "crates/munio-authz/src/model.rs",
+    "crates/munio-contracts/src/authz.rs",
     "crates/munio-contracts/src/digest.rs",
     "crates/munio-contracts/src/envelope_frame.rs",
     "crates/munio-contracts/src/ids.rs",

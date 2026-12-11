@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+munio-authz = { version = "0.1.0", path = "../munio-authz" }
 munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
 munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
 munio-evidence = { version = "0.1.0", path = "../munio-evidence" }
