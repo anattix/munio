@@ -19,6 +19,8 @@ use super::encoded::{
     is_ascii_alnum_token, is_high_entropy_range, is_valid_canonical_base64_slice,
     mark_validated_pem_blocks_counted,
 };
+#[cfg(unix)]
+use super::git::run_git_command_bounded_with_ops;
 use super::git::{
     DEFAULT_GIT_COMMAND_TIMEOUT, MAX_GIT_STDERR_BYTES, classify_git_command_failure,
     collect_commit_range_identities, git_ceiling_directory, git_command, handle_git_log_output,
@@ -29,9 +31,9 @@ use super::git::{
     scan_file_bytes_with_budget, scan_git_ls_files_output, scan_printable_ascii_runs,
     scan_tree_for_internal_endpoints, scan_tree_for_internal_endpoints_with_git,
     select_effective_git_range, split_dco_trailer_lines, strip_windows_verbatim_prefix,
-    validate_git_commit_range_with_policy, validate_git_historical_blobs_with_budget,
-    validate_git_log_records, validate_git_patch_added_content_with_limit,
-    validate_git_range_syntax, verify_git_commit_rev,
+    validate_git_ceiling_entry, validate_git_commit_range_with_policy,
+    validate_git_historical_blobs_with_budget, validate_git_log_records,
+    validate_git_patch_added_content_with_limit, validate_git_range_syntax, verify_git_commit_rev,
 };
 use super::lifetimes::{
     LifetimeTraversal, MAX_CLOSED_DELIM_NESTING_DEPTH, MAX_CLOSED_DELIM_SUFFIX_BYTES,

@@ -280,6 +280,34 @@ pub(crate) fn terminate_process_group(pgid: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Immediately terminate any remaining members of Unix process group `pgid` with `SIGKILL`
+/// without a `SIGTERM` grace sleep.
+///
+/// Use once the direct child process has already exited (zombie state), where its authentic exit
+/// status is locked in and any stray descendants holding pipes open should be cleaned up promptly
+/// before reaping.
+#[cfg(unix)]
+pub(crate) fn kill_process_group_immediate(pgid: u32) -> Result<(), String> {
+    let target = format!("-{pgid}");
+    let kill_out = Command::new("/bin/kill")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["-s", "KILL", "--", &target])
+        .output()
+        .map_err(|e| format!("failed to spawn `/bin/kill -s KILL -- {target}`: {e}"))?;
+    if !kill_out.status.success() {
+        let stderr = String::from_utf8_lossy(&kill_out.stderr);
+        if !is_benign_pgid_kill_error(pgid, &stderr)? {
+            return Err(format!(
+                "`/bin/kill -s KILL -- {target}` failed with {}: {}",
+                kill_out.status,
+                stderr.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(unix, test))]
 struct TempDirCleanup(PathBuf);
 
@@ -1250,6 +1278,53 @@ mod tests {
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_process_group_immediate_terminates_live_group_and_avoids_zombie_grace_sleep()
+    -> Result<(), String> {
+        use std::os::unix::process::CommandExt as _;
+
+        // 1. Live process group ignoring SIGTERM is still killed immediately via SIGKILL.
+        let mut live_cmd = Command::new("/bin/sh");
+        live_cmd.args(["-c", "trap '' TERM; sleep 30"]);
+        live_cmd.process_group(0);
+        let mut live = live_cmd
+            .spawn()
+            .map_err(|e| format!("spawn live process group: {e}"))?;
+        let live_pgid = live.id();
+        kill_process_group_immediate(live_pgid)?;
+        let term_res = wait_for_process_terminated(live_pgid, Duration::from_secs(2));
+        let _ = live.wait();
+        term_res?;
+
+        // 2. Repeated immediate cleanup on an unreaped zombie leader must not incur 50 ms
+        //    SIGTERM grace sleeps (12 * 50 ms = 600 ms).
+        let mut zombie_cmd = Command::new("/bin/sh");
+        zombie_cmd.args(["-c", "exit 0"]);
+        zombie_cmd.process_group(0);
+        let mut zombie = zombie_cmd
+            .spawn()
+            .map_err(|e| format!("spawn zombie leader: {e}"))?;
+        let zombie_pgid = zombie.id();
+        let zombie_ready = wait_for_process_terminated(zombie_pgid, Duration::from_secs(2));
+        if let Err(err) = zombie_ready {
+            let _ = zombie.kill();
+            let _ = zombie.wait();
+            return Err(err);
+        }
+        let start = Instant::now();
+        for _ in 0..12 {
+            kill_process_group_immediate(zombie_pgid)?;
+        }
+        let elapsed = start.elapsed();
+        let _ = zombie.wait();
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "12 immediate zombie-leader cleanups took {elapsed:?}, indicating unexpected grace sleeps"
+        );
         Ok(())
     }
 

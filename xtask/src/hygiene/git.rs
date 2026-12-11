@@ -214,24 +214,77 @@ pub(super) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Resolve the parent directory of `repo_root` (preferring canonical form so symlinked temporary
-/// directories match Git's `getcwd()`) for `GIT_CEILING_DIRECTORIES`, preventing Git from
-/// walking upward into an enclosing ancestor repository.
-pub(super) fn git_ceiling_directory(repo_root: &Path) -> Option<PathBuf> {
+fn is_forbidden_git_ceiling_unit(unit: u16, sep: u8) -> bool {
+    unit == u16::from(sep) || unit == 0
+}
+
+/// Validate that `ceiling` can be represented unambiguously as a single `GIT_CEILING_DIRECTORIES`
+/// list entry for the target platform (`:`-delimited on Unix, `;`-delimited on Windows, with
+/// Windows extended-length verbatim prefixes stripped).
+///
+/// Git splits `GIT_CEILING_DIRECTORIES` on the platform path-list separator without unquoting
+/// Windows `"`-quoted entries, so any ceiling containing the separator (or NUL / empty) cannot be
+/// faithfully represented and must fail closed before spawning Git.
+pub(super) fn validate_git_ceiling_entry(
+    ceiling: &Path,
+    is_windows: bool,
+) -> Result<PathBuf, String> {
+    let cleaned = strip_windows_verbatim_prefix(ceiling);
+    let raw = cleaned.as_os_str();
+    if raw.is_empty() {
+        return Err("unrepresentable-git-ceiling".to_owned());
+    }
+    let sep = if is_windows { b';' } else { b':' };
+    #[cfg(unix)]
+    let has_forbidden = {
+        use std::os::unix::ffi::OsStrExt as _;
+        raw.as_bytes()
+            .iter()
+            .any(|&b| is_forbidden_git_ceiling_unit(u16::from(b), sep))
+    };
+    #[cfg(windows)]
+    let has_forbidden = {
+        use std::os::windows::ffi::OsStrExt as _;
+        raw.encode_wide()
+            .any(|u| is_forbidden_git_ceiling_unit(u, sep))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let has_forbidden = raw
+        .to_string_lossy()
+        .bytes()
+        .any(|b| is_forbidden_git_ceiling_unit(u16::from(b), sep));
+    if has_forbidden {
+        return Err("unrepresentable-git-ceiling".to_owned());
+    }
+    Ok(cleaned)
+}
+
+/// Resolve and validate the parent directory of `repo_root` (preferring canonical form so
+/// symlinked temporary directories match Git's `getcwd()`) for `GIT_CEILING_DIRECTORIES`,
+/// preventing Git from walking upward into an enclosing ancestor repository.
+///
+/// Returns `Ok(None)` only when `repo_root` resolves to a filesystem root with no parent
+/// directory, and fails closed with `Err("unrepresentable-git-ceiling")` whenever `repo_root`
+/// cannot be resolved or its parent path cannot be serialized as one Git list entry.
+pub(super) fn git_ceiling_directory(repo_root: &Path) -> Result<Option<PathBuf>, String> {
     let resolved = fs::canonicalize(repo_root)
         .or_else(|_| std::path::absolute(repo_root))
-        .ok()?;
-    resolved.parent().map(strip_windows_verbatim_prefix)
+        .map_err(|_| "unrepresentable-git-ceiling".to_owned())?;
+    match resolved.parent() {
+        Some(parent) => validate_git_ceiling_entry(parent, cfg!(windows)).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Build a hardened `git` subprocess command bound to `repo_root` without inheriting ambient
-/// `GIT_*` environment overrides, disabling lazy object fetching and remote transports, and
-/// suppressing hooks, color, and signature output.
-pub(super) fn git_command(repo_root: &Path) -> Command {
+/// `GIT_*` environment overrides, disabling lazy object fetching and remote transports, enforcing
+/// a validated `GIT_CEILING_DIRECTORIES` boundary, and suppressing hooks, color, and signatures.
+pub(super) fn git_command(repo_root: &Path) -> Result<Command, String> {
     git_command_with_bin("git", repo_root)
 }
 
-pub(super) fn git_command_with_bin(git_bin: &str, repo_root: &Path) -> Command {
+pub(super) fn git_command_with_bin(git_bin: &str, repo_root: &Path) -> Result<Command, String> {
+    let ceiling = git_ceiling_directory(repo_root)?;
     let mut cmd = Command::new(git_bin);
     for (key, _) in std::env::vars_os() {
         if key
@@ -249,7 +302,7 @@ pub(super) fn git_command_with_bin(git_bin: &str, repo_root: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "");
-    if let Some(ceiling) = git_ceiling_directory(repo_root) {
+    if let Some(ceiling) = ceiling {
         cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
     }
     cmd.arg("-C").arg(repo_root).args([
@@ -262,7 +315,7 @@ pub(super) fn git_command_with_bin(git_bin: &str, repo_root: &Path) -> Command {
         "-c",
         "color.ui=never",
     ]);
-    cmd
+    Ok(cmd)
 }
 
 /// Classify a non-zero Git subprocess stderr payload into a clear fail-closed reason code,
@@ -276,8 +329,13 @@ pub(super) fn classify_git_command_failure(stderr: &[u8], fallback: &str) -> Str
         || lower.contains("could not read")
         || lower.contains("bad file")
         || lower.contains("bad object")
-        || lower.contains("missing ")
         || lower.contains("lazy fetch")
+        || lower.contains("missing blob object")
+        || lower.contains("missing tree object")
+        || lower.contains("missing commit object")
+        || lower.contains("missing tag object")
+        || lower.contains("missing object")
+        || lower.contains("missing promisor object")
     {
         return "missing-git-object".to_owned();
     }
@@ -351,6 +409,31 @@ pub(super) fn run_git_command_bounded_with_timeout(
     max_stderr_bytes: usize,
     timeout: Duration,
 ) -> Result<BoundedCommandOutput, String> {
+    #[cfg(unix)]
+    {
+        run_git_command_bounded_with_ops(
+            cmd,
+            max_stdout_bytes,
+            max_stderr_bytes,
+            timeout,
+            &mut crate::quality::probe_process_state,
+            &mut crate::quality::kill_process_group_immediate,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        run_git_command_bounded_with_ops(cmd, max_stdout_bytes, max_stderr_bytes, timeout)
+    }
+}
+
+pub(super) fn run_git_command_bounded_with_ops(
+    cmd: &mut Command,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    timeout: Duration,
+    #[cfg(unix)] probe_state: &mut impl FnMut(u32) -> Result<ProcessState, String>,
+    #[cfg(unix)] cleanup_exited_group: &mut impl FnMut(u32) -> Result<(), String>,
+) -> Result<BoundedCommandOutput, String> {
     let deadline = Instant::now() + timeout;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -419,30 +502,40 @@ pub(super) fn run_git_command_bounded_with_timeout(
         drop(guard);
 
         #[cfg(unix)]
-        if !group_terminated
-            && matches!(
-                crate::quality::probe_process_state(child.id()),
-                Ok(ProcessState::Terminated)
-            )
-        {
-            let _ = crate::quality::terminate_process_group(child.id());
-            group_terminated = true;
+        if !group_terminated {
+            match probe_state(child.id()) {
+                Ok(ProcessState::Terminated) => {
+                    let _ = cleanup_exited_group(child.id());
+                    group_terminated = true;
+                }
+                Ok(ProcessState::Alive) => {}
+                Err(probe_err) => {
+                    teardown_git_child(&mut child);
+                    return Err(format!("io-error: {probe_err}"));
+                }
+            }
         }
     };
 
     loop {
         #[cfg(unix)]
-        if matches!(
-            crate::quality::probe_process_state(child.id()),
-            Ok(ProcessState::Terminated)
-        ) {
-            let _ = crate::quality::terminate_process_group(child.id());
-            let status = child.wait().map_err(|e| format!("io-error: {e}"))?;
-            return Ok(BoundedCommandOutput {
-                success: status.success(),
-                stdout,
-                stderr,
-            });
+        match probe_state(child.id()) {
+            Ok(ProcessState::Terminated) => {
+                if !group_terminated {
+                    let _ = cleanup_exited_group(child.id());
+                }
+                let status = child.wait().map_err(|e| format!("io-error: {e}"))?;
+                return Ok(BoundedCommandOutput {
+                    success: status.success(),
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(ProcessState::Alive) => {}
+            Err(probe_err) => {
+                teardown_git_child(&mut child);
+                return Err(format!("io-error: {probe_err}"));
+            }
         }
         #[cfg(not(unix))]
         match child.try_wait() {
@@ -471,7 +564,7 @@ pub(super) fn run_git_command_bounded_with_timeout(
 
 pub(super) fn verify_git_commit_rev(repo_root: &Path, rev: &str) -> Result<String, String> {
     let spec = format!("{rev}^{{commit}}");
-    let mut cmd = git_command(repo_root);
+    let mut cmd = git_command(repo_root)?;
     cmd.args(["rev-parse", "--verify", "--end-of-options", &spec]);
     let out = run_git_command_bounded(&mut cmd, MAX_GIT_STDERR_BYTES, MAX_GIT_STDERR_BYTES)?;
     if out.success {
@@ -517,7 +610,7 @@ pub(super) fn resolve_git_merge_base_range(
     if base_oid == head_oid {
         return Err("empty-git-commit-range".to_owned());
     }
-    let mut cmd = git_command(repo_root);
+    let mut cmd = git_command(repo_root)?;
     cmd.args(["merge-base", "--end-of-options", base_oid, head_oid]);
     let out = run_git_command_bounded(&mut cmd, MAX_GIT_STDERR_BYTES, MAX_GIT_STDERR_BYTES)?;
     select_effective_git_range(head_oid, out.success, &out.stdout, &out.stderr)
@@ -795,7 +888,7 @@ pub(crate) fn collect_commit_range_identities(
         .map_err(|_| "commit-identity-unavailable".to_owned())?;
     let effective_range = resolve_git_merge_base_range(repo_root, &base_oid, &head_oid)
         .map_err(|_| "commit-identity-unavailable".to_owned())?;
-    let mut cmd = git_command(repo_root);
+    let mut cmd = git_command(repo_root).map_err(|_| "commit-identity-unavailable".to_owned())?;
     cmd.args([
         "log",
         "--no-color",
@@ -827,7 +920,7 @@ pub(crate) fn validate_git_commit_range_with_policy(
     let head_oid = verify_git_commit_rev(repo_root, head)?;
     let effective_range = resolve_git_merge_base_range(repo_root, &base_oid, &head_oid)?;
 
-    let mut log_cmd = git_command(repo_root);
+    let mut log_cmd = git_command(repo_root)?;
     log_cmd.args([
         "log",
         "--no-color",
@@ -848,7 +941,7 @@ pub(crate) fn validate_git_commit_range_with_policy(
         require_dco,
     )?;
 
-    let mut paths_cmd = git_command(repo_root);
+    let mut paths_cmd = git_command(repo_root)?;
     paths_cmd.args([
         "log",
         "--name-only",
@@ -871,7 +964,7 @@ pub(crate) fn validate_git_commit_range_with_policy(
         policy,
     )?;
 
-    let mut raw_cmd = git_command(repo_root);
+    let mut raw_cmd = git_command(repo_root)?;
     raw_cmd.args([
         "log",
         "--no-color",
@@ -899,7 +992,7 @@ pub(crate) fn validate_git_commit_range_with_policy(
     let historical_blobs = parse_git_raw_added_blobs(&raw_out.stdout)?;
     validate_git_historical_blobs(repo_root, &historical_blobs, policy)?;
 
-    let mut patch_cmd = git_command(repo_root);
+    let mut patch_cmd = git_command(repo_root)?;
     patch_cmd.args([
         "log",
         "-p",
@@ -998,7 +1091,7 @@ pub(super) fn validate_git_historical_blobs_with_budget(
         if !seen.insert((new_oid.as_str(), path.as_str())) {
             continue;
         }
-        let mut cat_cmd = git_command(repo_root);
+        let mut cat_cmd = git_command(repo_root)?;
         cat_cmd.args(["cat-file", "blob", new_oid]);
         let cat_out = run_git_command_bounded(&mut cat_cmd, max_file_bytes, MAX_GIT_STDERR_BYTES)?;
         if !cat_out.success {
@@ -1234,7 +1327,7 @@ pub(super) fn scan_tree_for_internal_endpoints_with_git(
     policy: &TextHygienePolicy,
 ) -> Result<(), String> {
     if dir.join(".git").exists() {
-        let mut cmd = git_command_with_bin(git_bin, dir);
+        let mut cmd = git_command_with_bin(git_bin, dir)?;
         cmd.args(["ls-files", "-z"]);
         let out = run_git_command_bounded(&mut cmd, MAX_HYGIENE_FILE_BYTES, MAX_GIT_STDERR_BYTES)
             .map_err(|e| {

@@ -1313,18 +1313,42 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
         b"error: Could not read deadbeef\n".as_slice(),
         b"fatal: git cat-file deadbeef: bad file\n".as_slice(),
         b"fatal: bad object deadbeef\n".as_slice(),
-        b"fatal: missing blob object 'deadbeef'\n".as_slice(),
         b"fatal: lazy fetching disabled\n".as_slice(),
+        b"fatal: missing blob object 'deadbeef'\n".as_slice(),
+        b"fatal: missing tree object 'deadbeef'\n".as_slice(),
+        b"fatal: missing commit object 'deadbeef'\n".as_slice(),
+        b"fatal: missing tag object 'deadbeef'\n".as_slice(),
+        b"error: missing object deadbeef\n".as_slice(),
+        b"fatal: missing promisor object deadbeef\n".as_slice(),
     ] {
         assert_eq!(
             classify_git_command_failure(missing_stderr, "git-log-failed"),
             "missing-git-object"
         );
     }
-    assert_eq!(
-        classify_git_command_failure(b"fatal: Needed a single revision\n", "invalid-git-range"),
-        "invalid-git-range"
-    );
+    for (usage_stderr, fallback) in [
+        (
+            b"fatal: Needed a single revision\n".as_slice(),
+            "invalid-git-range",
+        ),
+        (
+            b"fatal: missing argument for option '--max-count'\n".as_slice(),
+            "git-log-failed",
+        ),
+        (
+            b"error: option 'format' requires a value (missing value)\n".as_slice(),
+            "git-log-failed",
+        ),
+        (
+            b"usage: git log [<options>] missing revision argument\n".as_slice(),
+            "invalid-git-range",
+        ),
+    ] {
+        assert_eq!(
+            classify_git_command_failure(usage_stderr, fallback),
+            fallback
+        );
+    }
     assert_eq!(
         handle_git_name_only_output(false, b"", b"", &TextHygienePolicy::default()),
         Err("git-log-failed".to_owned())
@@ -1353,11 +1377,10 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
         let assert_pid_terminated = |pid: u32, label: &str| -> Result<(), String> {
             let wait_until = Instant::now() + Duration::from_secs(2);
             loop {
-                if matches!(
-                    crate::quality::probe_process_state(pid),
-                    Ok(ProcessState::Terminated)
-                ) {
-                    return Ok(());
+                match crate::quality::probe_process_state(pid) {
+                    Ok(ProcessState::Terminated) => return Ok(()),
+                    Ok(ProcessState::Alive) => {}
+                    Err(err) => return Err(format!("probe error for {label} pid {pid}: {err}")),
                 }
                 if Instant::now() >= wait_until {
                     return Err(format!("descendant pid {pid} remained alive for {label}"));
@@ -1533,6 +1556,114 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
         );
         assert!(t6.elapsed() < Duration::from_secs(2));
         assert_pid_terminated(read_pid(&pid_overflow_err)?, "overflow-stderr-descendant")?;
+
+        // 9. Exited-leader cleanup runs exactly once (never repeated in the completion loop) on
+        //    both direct-child-exit-before-descendant and fast normal completion paths.
+        let mut descendant_cleanups = 0usize;
+        let mut once_descendant = Command::new("/bin/sh");
+        once_descendant.args(["-c", "sleep 5 & printf 'once'; exit 0"]);
+        let once_out = super::run_git_command_bounded_with_ops(
+            &mut once_descendant,
+            64,
+            64,
+            Duration::from_secs(4),
+            &mut crate::quality::probe_process_state,
+            &mut |pgid| {
+                descendant_cleanups += 1;
+                crate::quality::kill_process_group_immediate(pgid)
+            },
+        )?;
+        assert!(once_out.success && once_out.stdout == b"once");
+        assert_eq!(descendant_cleanups, 1);
+
+        let mut fast_cleanups = 0usize;
+        let mut fast_once = Command::new("/bin/sh");
+        fast_once.args(["-c", "printf 'fast'; exit 0"]);
+        let fast_out = super::run_git_command_bounded_with_ops(
+            &mut fast_once,
+            64,
+            64,
+            Duration::from_secs(4),
+            &mut crate::quality::probe_process_state,
+            &mut |pgid| {
+                fast_cleanups += 1;
+                crate::quality::kill_process_group_immediate(pgid)
+            },
+        )?;
+        assert!(fast_out.success && fast_out.stdout == b"fast");
+        assert_eq!(fast_cleanups, 1);
+
+        // 10. Process-state probe failures fail closed promptly in both the pipe-reading loop
+        //     and the post-EOF completion loop instead of spinning until timeout.
+        let t_probe1 = Instant::now();
+        let mut probe_err_loop1 = Command::new("/bin/sh");
+        probe_err_loop1.args(["-c", "sleep 5"]);
+        assert_eq!(
+            super::run_git_command_bounded_with_ops(
+                &mut probe_err_loop1,
+                64,
+                64,
+                Duration::from_secs(4),
+                &mut |_| Err("simulated-loop1-probe-error".to_owned()),
+                &mut crate::quality::kill_process_group_immediate,
+            ),
+            Err("io-error: simulated-loop1-probe-error".to_owned())
+        );
+        assert!(t_probe1.elapsed() < Duration::from_secs(1));
+
+        let loop2_marker = scratch.0.join("loop2-probe-marker");
+        let t_probe2 = Instant::now();
+        let mut probe_err_loop2 = Command::new("/bin/sh");
+        probe_err_loop2
+            .args([
+                "-c",
+                "exec 1>&- 2>&-; sleep 0.05; : > \"$1\"; exec sleep 5",
+                "_",
+            ])
+            .arg(&loop2_marker);
+        assert_eq!(
+            super::run_git_command_bounded_with_ops(
+                &mut probe_err_loop2,
+                64,
+                64,
+                Duration::from_secs(4),
+                &mut |_| {
+                    if loop2_marker.exists() {
+                        Err("simulated-loop2-probe-error".to_owned())
+                    } else {
+                        Ok(ProcessState::Alive)
+                    }
+                },
+                &mut crate::quality::kill_process_group_immediate,
+            ),
+            Err("io-error: simulated-loop2-probe-error".to_owned())
+        );
+        assert!(t_probe2.elapsed() < Duration::from_secs(1));
+
+        // 11. Batch of ordinary fast commands must not accumulate 50 ms grace sleeps per call
+        //     (16 * 50 ms = 800 ms minimum on Linux with a grace sleep, 16 * 100 ms = 1600 ms
+        //     if teardown is repeated).
+        let batch_start = Instant::now();
+        for _ in 0..16 {
+            let mut fast_cmd = Command::new("/bin/sh");
+            fast_cmd.args(["-c", "exit 0"]);
+            let batch_out = run_git_command_bounded_with_timeout(
+                &mut fast_cmd,
+                64,
+                64,
+                Duration::from_secs(2),
+            )?;
+            assert!(batch_out.success);
+        }
+        #[cfg(target_os = "linux")]
+        let batch_budget = Duration::from_millis(750);
+        #[cfg(not(target_os = "linux"))]
+        let batch_budget = Duration::from_millis(1500);
+        let batch_elapsed = batch_start.elapsed();
+        assert!(
+            batch_elapsed < batch_budget,
+            "16 fast bounded commands took {batch_elapsed:?} (budget {batch_budget:?})"
+        );
     }
 
     Ok(())

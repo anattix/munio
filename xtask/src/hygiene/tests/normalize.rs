@@ -22,10 +22,10 @@ use super::{
     scan_printable_ascii_runs, sha256_bytes, sha256_hex, strip_html_markup,
     strip_html_markup_counted, strip_html_markup_with_meta, strip_markdown_formatting,
     strip_markdown_formatting_with_meta, strip_numeric_affix_stem, strip_windows_verbatim_prefix,
-    validate_git_commit_range_with_policy, validate_git_historical_blobs_with_budget,
-    validate_git_log_records, validate_git_patch_added_content_with_limit,
-    validate_no_internal_endpoints, validate_public_neutrality_with_policy,
-    validate_text_neutrality_with_policy,
+    validate_git_ceiling_entry, validate_git_commit_range_with_policy,
+    validate_git_historical_blobs_with_budget, validate_git_log_records,
+    validate_git_patch_added_content_with_limit, validate_no_internal_endpoints,
+    validate_public_neutrality_with_policy, validate_text_neutrality_with_policy,
 };
 
 #[test]
@@ -1070,8 +1070,12 @@ fn obfuscated_prefixes_authorship_compounds_and_separated_runs_are_caught() {
 fn git_command_hardening_control_bytes_nested_target_and_gitlink_fail_closed() {
     let lb_policy = synthetic_obfuscation_policy();
 
-    // git_command must enforce hardened global/system/prompt overrides.
+    // git_command must enforce hardened global/system/prompt overrides and validated ceilings.
     let cmd = git_command(Path::new("."));
+    assert!(cmd.is_ok(), "git_command(.) failed: {cmd:?}");
+    let Ok(cmd) = cmd else {
+        return;
+    };
     let envs: BTreeMap<_, _> = cmd
         .get_envs()
         .map(|(k, v)| {
@@ -1103,22 +1107,35 @@ fn git_command_hardening_control_bytes_nested_target_and_gitlink_fail_closed() {
     );
     assert_eq!(envs.get("LC_ALL").and_then(|v| v.as_deref()), Some("C"));
     assert_eq!(envs.get("LANG").and_then(|v| v.as_deref()), Some("C"));
-    let expected_ceiling =
-        git_ceiling_directory(Path::new(".")).map(|p| p.to_string_lossy().into_owned());
+    let expected_ceiling = git_ceiling_directory(Path::new("."))
+        .ok()
+        .flatten()
+        .map(|p| p.to_string_lossy().into_owned());
     assert!(expected_ceiling.is_some());
     assert_eq!(
         envs.get("GIT_CEILING_DIRECTORIES")
             .and_then(|v| v.as_deref()),
         expected_ceiling.as_deref()
     );
-    // Nonexistent relative path falls back to `std::path::absolute`, while filesystem root
-    // has no parent ceiling, and Windows verbatim prefixes are stripped cleanly.
+    // Nonexistent relative path falls back to `std::path::absolute`, while empty paths and
+    // unrepresentable platform path-list separators fail closed; filesystem root has no parent
+    // ceiling, and Windows verbatim prefixes are stripped cleanly.
     let fallback_ceiling =
         git_ceiling_directory(Path::new("munio-nonexistent-ceiling-parent/child"));
     assert!(
-        fallback_ceiling
-            .as_ref()
-            .is_some_and(|p| p.ends_with("munio-nonexistent-ceiling-parent"))
+        matches!(
+            fallback_ceiling,
+            Ok(Some(ref p)) if p.ends_with("munio-nonexistent-ceiling-parent")
+        ),
+        "expected fallback ceiling, got {fallback_ceiling:?}"
+    );
+    assert_eq!(
+        git_ceiling_directory(Path::new("")),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        git_command(Path::new("")).err(),
+        Some("unrepresentable-git-ceiling".to_owned())
     );
     assert_eq!(
         strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
@@ -1132,8 +1149,44 @@ fn git_command_hardening_control_bytes_nested_target_and_gitlink_fail_closed() {
         strip_windows_verbatim_prefix(Path::new("/tmp/repo")),
         std::path::PathBuf::from("/tmp/repo")
     );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(""), false),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(""), true),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new("/tmp/a:b"), false),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new("/tmp/a;b"), false),
+        Ok(std::path::PathBuf::from("/tmp/a;b"))
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(r"\\?\C:\work\clean"), true),
+        Ok(std::path::PathBuf::from(r"C:\work\clean"))
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(r"\\?\C:\work\clean"), false),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(r"\\?\C:\work\dir;semi"), true),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new("/tmp/a\0b"), false),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new("C:\\work\\a\0b"), true),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
     #[cfg(unix)]
-    assert_eq!(git_ceiling_directory(Path::new("/")), None);
+    assert_eq!(git_ceiling_directory(Path::new("/")), Ok(None));
 
     // Control bytes in UTF-8 files (other than TAB/LF/CR) must fail closed.
     let ctrl_dir = create_private_temp_dir("munio-hygiene-ctrl");
@@ -1903,6 +1956,26 @@ fn hermetic_git_commit_range_scans_hunks_attributes_merges_trailers_and_historic
         ),
         Err("git-repository-not-found".to_owned())
     );
+    // Unrepresentable Unix `GIT_CEILING_DIRECTORIES` parent (legal directory name containing `:`)
+    // must fail closed before spawning Git instead of losing the ceiling and discovering `repo/.git`.
+    #[cfg(unix)]
+    {
+        let colon_parent_nested = repo.0.join("dir:with:colon").join("nested");
+        fs::create_dir_all(&colon_parent_nested).map_err(|e| e.to_string())?;
+        assert_eq!(
+            git_command(&colon_parent_nested).err(),
+            Some("unrepresentable-git-ceiling".to_owned())
+        );
+        assert_eq!(
+            validate_git_commit_range_with_policy(
+                &colon_parent_nested,
+                &format!("{c_base}..{c_clean}"),
+                &policy,
+                true,
+            ),
+            Err("unrepresentable-git-ceiling".to_owned())
+        );
+    }
 
     // Missing objects + promisor lazy-fetch ban (`GIT_NO_LAZY_FETCH=1` + `GIT_ALLOW_PROTOCOL=""`):
     // configure a promisor remote pointing to a local full-object mirror on disk and delete
