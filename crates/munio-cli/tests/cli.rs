@@ -2106,6 +2106,10 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
     assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
     assert!(err.is_empty());
     assert!(out.contains(r#""status":"valid""#), "out: {out}");
+    assert!(
+        out.contains(r#""principal_authenticated_by_cli":false"#),
+        "out: {out}"
+    );
     assert!(out.contains(r#""plan_tenant_match":true"#), "out: {out}");
     assert!(out.contains(r#""plan_resource_match":true"#), "out: {out}");
     assert!(out.contains(r#""plan_action_match":true"#), "out: {out}");
@@ -2263,6 +2267,10 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
     );
     assert_eq!(code, MunioExitCode::AuthDenied, "stderr: {err}");
     assert!(out.contains(r#""status":"denied""#), "out: {out}");
+    assert!(
+        out.contains(r#""principal_authenticated_by_cli":false"#),
+        "out: {out}"
+    );
     assert!(out.contains(r#""plan_tenant_match":false"#), "out: {out}");
     assert!(
         err.contains("tenant mismatch with plan tenant"),
@@ -2290,6 +2298,10 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
     );
     assert_eq!(code, MunioExitCode::AuthDenied, "stderr: {err}");
     assert!(out.contains(r#""status":"denied""#), "out: {out}");
+    assert!(
+        out.contains(r#""principal_authenticated_by_cli":false"#),
+        "out: {out}"
+    );
     assert!(out.contains(r#""plan_tenant_match":false"#), "out: {out}");
     assert!(
         out.contains(r#""deny_reason":"tenant_mismatch""#),

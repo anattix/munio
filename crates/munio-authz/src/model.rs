@@ -302,124 +302,175 @@ impl Expr {
     }
 }
 
-enum ExprCloneFrame<'a> {
-    Visit(&'a Expr),
-    BuildGetAttr(&'a str),
-    BuildHasAttr(&'a str),
-    BuildIn,
-    BuildEq,
-    BuildNot,
-    BuildAnd,
-    BuildOr,
-    BuildExt { name: &'a str, arg_count: usize },
+enum ExprCloneParent<'a> {
+    GetAttr(&'a str),
+    HasAttr(&'a str),
+    InLhs(&'a Expr),
+    InRhs(Expr),
+    EqLhs(&'a Expr),
+    EqRhs(Expr),
+    Not,
+    AndLhs(&'a Expr),
+    AndRhs(Expr),
+    OrLhs(&'a Expr),
+    OrRhs(Expr),
+    Ext {
+        name: &'a str,
+        done: Vec<Expr>,
+        rest: core::slice::Iter<'a, Expr>,
+    },
 }
 
 impl Clone for Expr {
     fn clone(&self) -> Self {
-        let mut work: Vec<ExprCloneFrame<'_>> = vec![ExprCloneFrame::Visit(self)];
-        let mut out: Vec<Self> = Vec::new();
-        while let Some(frame) = work.pop() {
-            match frame {
-                ExprCloneFrame::Visit(node) => match node {
-                    Self::Bool(b) => out.push(Self::Bool(*b)),
-                    Self::Int(n) => out.push(Self::Int(*n)),
-                    Self::String(s) => out.push(Self::String(s.clone())),
-                    Self::Entity(u) => out.push(Self::Entity(u.clone())),
-                    Self::Principal => out.push(Self::Principal),
-                    Self::Action => out.push(Self::Action),
-                    Self::Resource => out.push(Self::Resource),
-                    Self::ContextAttr(k) => out.push(Self::ContextAttr(k.clone())),
-                    Self::GetAttr { target, attr } => {
-                        work.push(ExprCloneFrame::BuildGetAttr(attr.as_str()));
-                        work.push(ExprCloneFrame::Visit(target));
-                    }
-                    Self::HasAttr { target, attr } => {
-                        work.push(ExprCloneFrame::BuildHasAttr(attr.as_str()));
-                        work.push(ExprCloneFrame::Visit(target));
-                    }
-                    Self::In { lhs, rhs } => {
-                        work.push(ExprCloneFrame::BuildIn);
-                        work.push(ExprCloneFrame::Visit(rhs));
-                        work.push(ExprCloneFrame::Visit(lhs));
-                    }
-                    Self::Eq { lhs, rhs } => {
-                        work.push(ExprCloneFrame::BuildEq);
-                        work.push(ExprCloneFrame::Visit(rhs));
-                        work.push(ExprCloneFrame::Visit(lhs));
-                    }
-                    Self::Not(inner) => {
-                        work.push(ExprCloneFrame::BuildNot);
-                        work.push(ExprCloneFrame::Visit(inner));
-                    }
-                    Self::And { lhs, rhs } => {
-                        work.push(ExprCloneFrame::BuildAnd);
-                        work.push(ExprCloneFrame::Visit(rhs));
-                        work.push(ExprCloneFrame::Visit(lhs));
-                    }
-                    Self::Or { lhs, rhs } => {
-                        work.push(ExprCloneFrame::BuildOr);
-                        work.push(ExprCloneFrame::Visit(rhs));
-                        work.push(ExprCloneFrame::Visit(lhs));
-                    }
-                    Self::ExtensionCall { name, args } => {
-                        work.push(ExprCloneFrame::BuildExt {
+        let mut cur: &Self = self;
+        let mut parents: Vec<ExprCloneParent<'_>> = Vec::new();
+        'descend: loop {
+            let mut val = match cur {
+                Self::Bool(b) => Self::Bool(*b),
+                Self::Int(n) => Self::Int(*n),
+                Self::String(s) => Self::String(s.clone()),
+                Self::Entity(u) => Self::Entity(u.clone()),
+                Self::Principal => Self::Principal,
+                Self::Action => Self::Action,
+                Self::Resource => Self::Resource,
+                Self::ContextAttr(k) => Self::ContextAttr(k.clone()),
+                Self::GetAttr { target, attr } => {
+                    parents.push(ExprCloneParent::GetAttr(attr.as_str()));
+                    cur = target;
+                    continue 'descend;
+                }
+                Self::HasAttr { target, attr } => {
+                    parents.push(ExprCloneParent::HasAttr(attr.as_str()));
+                    cur = target;
+                    continue 'descend;
+                }
+                Self::In { lhs, rhs } => {
+                    parents.push(ExprCloneParent::InLhs(rhs));
+                    cur = lhs;
+                    continue 'descend;
+                }
+                Self::Eq { lhs, rhs } => {
+                    parents.push(ExprCloneParent::EqLhs(rhs));
+                    cur = lhs;
+                    continue 'descend;
+                }
+                Self::Not(inner) => {
+                    parents.push(ExprCloneParent::Not);
+                    cur = inner;
+                    continue 'descend;
+                }
+                Self::And { lhs, rhs } => {
+                    parents.push(ExprCloneParent::AndLhs(rhs));
+                    cur = lhs;
+                    continue 'descend;
+                }
+                Self::Or { lhs, rhs } => {
+                    parents.push(ExprCloneParent::OrLhs(rhs));
+                    cur = lhs;
+                    continue 'descend;
+                }
+                Self::ExtensionCall { name, args } => {
+                    let mut rest = args.iter();
+                    if let Some(first) = rest.next() {
+                        parents.push(ExprCloneParent::Ext {
                             name: name.as_str(),
-                            arg_count: args.len(),
+                            done: Vec::with_capacity(args.len()),
+                            rest,
                         });
-                        for arg in args.iter().rev() {
-                            work.push(ExprCloneFrame::Visit(arg));
-                        }
+                        cur = first;
+                        continue 'descend;
                     }
-                },
-                ExprCloneFrame::BuildGetAttr(attr) => {
-                    let target = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    out.push(Self::GetAttr {
-                        target,
-                        attr: attr.to_owned(),
-                    });
+                    Self::ExtensionCall {
+                        name: name.clone(),
+                        args: Vec::new(),
+                    }
                 }
-                ExprCloneFrame::BuildHasAttr(attr) => {
-                    let target = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    out.push(Self::HasAttr {
-                        target,
-                        attr: attr.to_owned(),
-                    });
-                }
-                ExprCloneFrame::BuildIn => {
-                    let rhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    let lhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    out.push(Self::In { lhs, rhs });
-                }
-                ExprCloneFrame::BuildEq => {
-                    let rhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    let lhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    out.push(Self::Eq { lhs, rhs });
-                }
-                ExprCloneFrame::BuildNot => {
-                    let inner = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    out.push(Self::Not(inner));
-                }
-                ExprCloneFrame::BuildAnd => {
-                    let rhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    let lhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    out.push(Self::And { lhs, rhs });
-                }
-                ExprCloneFrame::BuildOr => {
-                    let rhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    let lhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
-                    out.push(Self::Or { lhs, rhs });
-                }
-                ExprCloneFrame::BuildExt { name, arg_count } => {
-                    let start = out.len().saturating_sub(arg_count);
-                    let args = out.split_off(start);
-                    out.push(Self::ExtensionCall {
-                        name: name.to_owned(),
-                        args,
-                    });
+            };
+
+            loop {
+                let Some(parent) = parents.pop() else {
+                    return val;
+                };
+                match parent {
+                    ExprCloneParent::GetAttr(attr) => {
+                        val = Self::GetAttr {
+                            target: Box::new(val),
+                            attr: attr.to_owned(),
+                        };
+                    }
+                    ExprCloneParent::HasAttr(attr) => {
+                        val = Self::HasAttr {
+                            target: Box::new(val),
+                            attr: attr.to_owned(),
+                        };
+                    }
+                    ExprCloneParent::InLhs(rhs) => {
+                        parents.push(ExprCloneParent::InRhs(val));
+                        cur = rhs;
+                        continue 'descend;
+                    }
+                    ExprCloneParent::InRhs(lhs) => {
+                        val = Self::In {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(val),
+                        };
+                    }
+                    ExprCloneParent::EqLhs(rhs) => {
+                        parents.push(ExprCloneParent::EqRhs(val));
+                        cur = rhs;
+                        continue 'descend;
+                    }
+                    ExprCloneParent::EqRhs(lhs) => {
+                        val = Self::Eq {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(val),
+                        };
+                    }
+                    ExprCloneParent::Not => {
+                        val = Self::Not(Box::new(val));
+                    }
+                    ExprCloneParent::AndLhs(rhs) => {
+                        parents.push(ExprCloneParent::AndRhs(val));
+                        cur = rhs;
+                        continue 'descend;
+                    }
+                    ExprCloneParent::AndRhs(lhs) => {
+                        val = Self::And {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(val),
+                        };
+                    }
+                    ExprCloneParent::OrLhs(rhs) => {
+                        parents.push(ExprCloneParent::OrRhs(val));
+                        cur = rhs;
+                        continue 'descend;
+                    }
+                    ExprCloneParent::OrRhs(lhs) => {
+                        val = Self::Or {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(val),
+                        };
+                    }
+                    ExprCloneParent::Ext {
+                        name,
+                        mut done,
+                        mut rest,
+                    } => {
+                        done.push(val);
+                        if let Some(next) = rest.next() {
+                            parents.push(ExprCloneParent::Ext { name, done, rest });
+                            cur = next;
+                            continue 'descend;
+                        }
+                        val = Self::ExtensionCall {
+                            name: name.to_owned(),
+                            args: done,
+                        };
+                    }
                 }
             }
         }
-        out.pop().unwrap_or(Self::Bool(false))
     }
 }
 
@@ -3519,6 +3570,84 @@ mod tests {
                 limit: "max_policies"
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn expr_iterative_clone_preserves_equality_and_ordering_for_deep_and_broad_trees()
+    -> Result<(), Mcj1Error> {
+        let broad_args: Vec<Expr> = (0..64)
+            .map(|i| match i % 8 {
+                0 => Expr::Bool(i % 16 == 0),
+                1 => Expr::Int(i64::from(i)),
+                2 => Expr::String(format!("s-{i}")),
+                3 => Expr::Entity(EntityUid::new("Group", format!("g-{i}"))),
+                4 => Expr::Principal,
+                5 => Expr::Action,
+                6 => Expr::Resource,
+                _ => Expr::ContextAttr(format!("ctx-{i}")),
+            })
+            .collect();
+        let broad = Expr::ExtensionCall {
+            name: "wide".to_owned(),
+            args: broad_args,
+        };
+        let empty_ext = Expr::ExtensionCall {
+            name: "empty".to_owned(),
+            args: Vec::new(),
+        };
+        let composite = Expr::Or {
+            lhs: Box::new(Expr::And {
+                lhs: Box::new(Expr::In {
+                    lhs: Box::new(Expr::GetAttr {
+                        target: Box::new(Expr::Principal),
+                        attr: "team".to_owned(),
+                    }),
+                    rhs: Box::new(broad.clone()),
+                }),
+                rhs: Box::new(Expr::Eq {
+                    lhs: Box::new(Expr::HasAttr {
+                        target: Box::new(Expr::Resource),
+                        attr: "owner".to_owned(),
+                    }),
+                    rhs: Box::new(Expr::Not(Box::new(empty_ext.clone()))),
+                }),
+            }),
+            rhs: Box::new(broad),
+        };
+
+        let mut deep = composite;
+        for step in 0..512 {
+            deep = match step % 4 {
+                0 => Expr::Not(Box::new(deep)),
+                1 => Expr::And {
+                    lhs: Box::new(deep),
+                    rhs: Box::new(Expr::Bool(true)),
+                },
+                2 => Expr::Or {
+                    lhs: Box::new(Expr::Int(i64::from(step))),
+                    rhs: Box::new(deep),
+                },
+                _ => Expr::GetAttr {
+                    target: Box::new(deep),
+                    attr: format!("a{step}"),
+                },
+            };
+        }
+
+        let cloned = deep.clone();
+        assert_eq!(cloned, deep);
+        assert_eq!(cloned.cmp(&deep), core::cmp::Ordering::Equal);
+        assert_eq!(empty_ext.clone(), empty_ext);
+        assert_eq!(
+            empty_ext.clone().cmp(&empty_ext),
+            core::cmp::Ordering::Equal
+        );
+
+        let mut different = cloned.clone();
+        different = Expr::Not(Box::new(different));
+        assert_ne!(different, deep);
+        assert_ne!(different.cmp(&deep), core::cmp::Ordering::Equal);
         Ok(())
     }
 }

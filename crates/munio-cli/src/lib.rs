@@ -914,6 +914,10 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
             JsonValue::String(if allowed { "valid" } else { "denied" }.to_owned()),
         );
         obj.insert(
+            "principal_authenticated_by_cli".to_owned(),
+            JsonValue::Bool(false),
+        );
+        obj.insert(
             "plan_tenant_match".to_owned(),
             JsonValue::Bool(plan_tenant_matches),
         );

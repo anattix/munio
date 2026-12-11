@@ -674,9 +674,9 @@ mod tests {
                 target: Box::new(Expr::Int(1)),
                 attr: "active".to_owned(),
             },
-            // GetAttr on missing entity literal.
+            // GetAttr on schema-backed Action UID (admissible, not a stored entity record).
             Expr::GetAttr {
-                target: Box::new(Expr::Entity(EntityUid::new("User", "nobody"))),
+                target: Box::new(Expr::Action),
                 attr: "active".to_owned(),
             },
             // HasAttr on non-entity target.
@@ -684,9 +684,9 @@ mod tests {
                 target: Box::new(Expr::Bool(true)),
                 attr: "active".to_owned(),
             },
-            // HasAttr on missing entity literal.
+            // HasAttr on schema-backed Action UID (admissible, not a stored entity record).
             Expr::HasAttr {
-                target: Box::new(Expr::Entity(EntityUid::new("User", "nobody"))),
+                target: Box::new(Expr::Entity(EntityUid::new("Action", "validate"))),
                 attr: "active".to_owned(),
             },
             // In on non-entity lhs / rhs.
@@ -930,6 +930,12 @@ mod tests {
         }
         base.entities.push(EntityRecord {
             uid: EntityUid::new("Group", "other"),
+            tenant: t1.clone(),
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
+        base.entities.push(EntityRecord {
+            uid: EntityUid::new("Plan", "other"),
             tenant: t1,
             parents: BTreeSet::new(),
             attrs: BTreeMap::new(),

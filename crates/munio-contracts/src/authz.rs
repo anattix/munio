@@ -64,7 +64,9 @@ impl AuthzDecision {
 pub enum AuthzDenyReason {
     /// Schema, entity-hierarchy, attribute-type, or caller-invented context validation failed.
     Validation,
-    /// One or more referenced or reachable entities are absent from the entity closure.
+    /// One or more referenced or reachable stored entities (request principal/resource, entity
+    /// parents/attributes, context references, or policy scope/condition entity literals,
+    /// excluding schema-backed action UIDs) are absent from the entity closure.
     IncompleteEntityClosure,
     /// One or more schema-required context attributes are absent from the request.
     IncompleteContext,

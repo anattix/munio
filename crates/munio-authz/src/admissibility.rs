@@ -72,8 +72,9 @@ fn validate_schema_and_entities(
     input: &AuthzInput,
 ) -> Result<(BTreeMap<&EntityUid, &EntityRecord>, &ActionSchema), AuthzDenyReason> {
     // Validate schema entity type names, attribute names, and entity references.
+    // `ACTION_ENTITY_TYPE` ("Action") is reserved exclusively for schema-backed actions.
     for (et_name, es) in &input.schema.entity_types {
-        if !is_valid_token(et_name) {
+        if !is_valid_token(et_name) || et_name == ACTION_ENTITY_TYPE {
             return Err(AuthzDenyReason::Validation);
         }
         for parent_type in &es.allowed_parent_types {
@@ -157,6 +158,9 @@ fn validate_schema_and_entities(
         validate_scope_constraint(&policy.principal, false, input)?;
         validate_scope_constraint(&policy.action, true, input)?;
         validate_scope_constraint(&policy.resource, false, input)?;
+        if let Some(cond) = &policy.condition {
+            validate_expr_entity_literals(cond, &input.schema)?;
+        }
     }
 
     // Index entities and reject duplicates, nil tenants, unknown types, unknown/mistyped attrs,
@@ -274,6 +278,107 @@ fn validate_schema_and_entities(
     }
 
     Ok((entity_map, action_schema))
+}
+
+fn validate_expr_entity_literals(
+    root: &Expr,
+    schema: &crate::model::AuthzSchema,
+) -> Result<(), AuthzDenyReason> {
+    let mut stack: Vec<&Expr> = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Entity(uid) => {
+                if !is_valid_uid(uid) {
+                    return Err(AuthzDenyReason::Validation);
+                }
+                if uid.entity_type == ACTION_ENTITY_TYPE {
+                    if !schema.actions.contains_key(&uid.id) {
+                        return Err(AuthzDenyReason::Validation);
+                    }
+                } else if !schema.entity_types.contains_key(&uid.entity_type) {
+                    return Err(AuthzDenyReason::Validation);
+                }
+            }
+            Expr::GetAttr { target, .. } | Expr::HasAttr { target, .. } => {
+                stack.push(target);
+            }
+            Expr::Not(inner) => {
+                stack.push(inner);
+            }
+            Expr::In { lhs, rhs }
+            | Expr::Eq { lhs, rhs }
+            | Expr::And { lhs, rhs }
+            | Expr::Or { lhs, rhs } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            Expr::ExtensionCall { args, .. } => {
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::String(_)
+            | Expr::Principal
+            | Expr::Action
+            | Expr::Resource
+            | Expr::ContextAttr(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn scope_entity_absent(
+    constraint: &ScopeConstraint,
+    entity_map: &BTreeMap<&EntityUid, &EntityRecord>,
+) -> bool {
+    match constraint {
+        ScopeConstraint::Any => false,
+        ScopeConstraint::Equals(uid) | ScopeConstraint::In(uid) => !entity_map.contains_key(uid),
+    }
+}
+
+fn expr_has_absent_stored_entity_literal(
+    root: &Expr,
+    entity_map: &BTreeMap<&EntityUid, &EntityRecord>,
+) -> bool {
+    let mut stack: Vec<&Expr> = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Entity(uid) => {
+                if uid.entity_type != ACTION_ENTITY_TYPE && !entity_map.contains_key(uid) {
+                    return true;
+                }
+            }
+            Expr::GetAttr { target, .. } | Expr::HasAttr { target, .. } => {
+                stack.push(target);
+            }
+            Expr::Not(inner) => {
+                stack.push(inner);
+            }
+            Expr::In { lhs, rhs }
+            | Expr::Eq { lhs, rhs }
+            | Expr::And { lhs, rhs }
+            | Expr::Or { lhs, rhs } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            Expr::ExtensionCall { args, .. } => {
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::String(_)
+            | Expr::Principal
+            | Expr::Action
+            | Expr::Resource
+            | Expr::ContextAttr(_) => {}
+        }
+    }
+    false
 }
 
 fn scope_has_cross_tenant_entity_literal(
@@ -411,6 +516,18 @@ fn check_closure_and_context<'a>(
     for ctx_val in input.request.context.values() {
         if let Value::Entity(uid) = ctx_val
             && !entity_map.contains_key(uid)
+        {
+            return Err(AuthzDenyReason::IncompleteEntityClosure);
+        }
+    }
+    for policy in &input.policies {
+        if scope_entity_absent(&policy.principal, entity_map)
+            || scope_entity_absent(&policy.resource, entity_map)
+        {
+            return Err(AuthzDenyReason::IncompleteEntityClosure);
+        }
+        if let Some(cond) = &policy.condition
+            && expr_has_absent_stored_entity_literal(cond, entity_map)
         {
             return Err(AuthzDenyReason::IncompleteEntityClosure);
         }
@@ -1577,6 +1694,109 @@ mod tests {
             check_admissibility(&hash_err_ok, &fail_entities_hash).err(),
             Some(AuthzDenyReason::BudgetExhausted)
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_policy_scope_and_condition_entity_closure_and_action_separation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Reserved "Action" type in schema.entity_types is rejected as Validation.
+        let mut reserved_action = base_input()?;
+        reserved_action
+            .schema
+            .entity_types
+            .insert("Action".to_owned(), EntitySchema::default());
+        assert_eq!(
+            check_admissibility(&reserved_action, &test_hash_domain).err(),
+            Some(AuthzDenyReason::Validation)
+        );
+
+        // 2. Present stored entity literal AND schema-backed Action literal in condition are admitted.
+        let mut valid_literals = base_input()?;
+        valid_literals.policies[0].condition = Some(Expr::And {
+            lhs: Box::new(Expr::In {
+                lhs: Box::new(Expr::Principal),
+                rhs: Box::new(Expr::Entity(EntityUid::new("Group", "ops"))),
+            }),
+            rhs: Box::new(Expr::Eq {
+                lhs: Box::new(Expr::Action),
+                rhs: Box::new(Expr::Entity(EntityUid::new("Action", "validate"))),
+            }),
+        });
+        sync_revisions(&mut valid_literals)?;
+        assert!(check_admissibility(&valid_literals, &test_hash_domain).is_ok());
+
+        // 3. Unknown entity type, unknown Action ID, and invalid UID token in condition -> Validation.
+        for bad_uid in [
+            EntityUid::new("UnknownType", "x"),
+            EntityUid::new("Action", "no-such-action"),
+            EntityUid::new("User", "bad space"),
+        ] {
+            let mut bad_lit = base_input()?;
+            bad_lit.policies[0].condition = Some(Expr::Eq {
+                lhs: Box::new(Expr::Principal),
+                rhs: Box::new(Expr::Entity(bad_uid)),
+            });
+            assert_eq!(
+                check_admissibility(&bad_lit, &test_hash_domain).err(),
+                Some(AuthzDenyReason::Validation)
+            );
+        }
+
+        // 4. Absent policy principal scope (while resource scope is present) -> IncompleteEntityClosure.
+        for constraint in [
+            ScopeConstraint::Equals(EntityUid::new("User", "missing-user")),
+            ScopeConstraint::In(EntityUid::new("Group", "missing-group")),
+        ] {
+            let mut absent_p = base_input()?;
+            absent_p.policies[0].principal = constraint;
+            absent_p.policies[0].resource = ScopeConstraint::Equals(EntityUid::new("Plan", "p1"));
+            assert_eq!(
+                check_admissibility(&absent_p, &test_hash_domain).err(),
+                Some(AuthzDenyReason::IncompleteEntityClosure)
+            );
+        }
+
+        // 5. Absent policy resource scope (while principal scope is present) -> IncompleteEntityClosure.
+        for constraint in [
+            ScopeConstraint::Equals(EntityUid::new("Plan", "missing-plan")),
+            ScopeConstraint::In(EntityUid::new("Plan", "missing-plan")),
+        ] {
+            let mut absent_r = base_input()?;
+            absent_r.policies[0].principal = ScopeConstraint::In(EntityUid::new("Group", "ops"));
+            absent_r.policies[0].resource = constraint;
+            assert_eq!(
+                check_admissibility(&absent_r, &test_hash_domain).err(),
+                Some(AuthzDenyReason::IncompleteEntityClosure)
+            );
+        }
+
+        // 6. Absent stored entity literal in condition (including nested inside Not/GetAttr/HasAttr/ExtensionCall) -> IncompleteEntityClosure.
+        for cond in [
+            Expr::In {
+                lhs: Box::new(Expr::Principal),
+                rhs: Box::new(Expr::Entity(EntityUid::new("Group", "ghost"))),
+            },
+            Expr::Not(Box::new(Expr::HasAttr {
+                target: Box::new(Expr::GetAttr {
+                    target: Box::new(Expr::Entity(EntityUid::new("User", "ghost"))),
+                    attr: "active".to_owned(),
+                }),
+                attr: "active".to_owned(),
+            })),
+            Expr::ExtensionCall {
+                name: "ip".to_owned(),
+                args: vec![Expr::Entity(EntityUid::new("Group", "ghost-ext"))],
+            },
+        ] {
+            let mut absent_cond = base_input()?;
+            absent_cond.policies[0].condition = Some(cond);
+            assert_eq!(
+                check_admissibility(&absent_cond, &test_hash_domain).err(),
+                Some(AuthzDenyReason::IncompleteEntityClosure)
+            );
+        }
 
         Ok(())
     }

@@ -819,6 +819,12 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
     // 14: resource scope mismatch -> default deny
     {
         let mut inp = baseline_input()?;
+        inp.entities.push(EntityRecord {
+            uid: EntityUid::new("Plan", "other"),
+            tenant: tenant_a()?,
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
         inp.policies[0].resource = ScopeConstraint::Equals(EntityUid::new("Plan", "other"));
         vectors.push((
             "14-deny-resource-scope-mismatch",
@@ -1768,6 +1774,228 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
             inp,
             AuthzDecision::Deny,
             Some(AuthzDenyReason::Validation),
+        ));
+    }
+
+    // 78: forbid with absent principal ScopeConstraint::In UID alongside matching permit -> IncompleteEntityClosure
+    {
+        let mut inp = baseline_input()?;
+        inp.policies.push(Policy {
+            id: "forbid-absent-principal-in".to_owned(),
+            effect: PolicyEffect::Forbid,
+            principal: ScopeConstraint::In(EntityUid::new("Group", "missing-forbid-group")),
+            action: ScopeConstraint::Equals(EntityUid::new("Action", "apply")),
+            resource: ScopeConstraint::Any,
+            condition: None,
+        });
+        vectors.push((
+            "78-deny-absent-policy-principal-in-scope",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::IncompleteEntityClosure),
+        ));
+    }
+
+    // 79: forbid with absent principal ScopeConstraint::Equals UID alongside matching permit -> IncompleteEntityClosure
+    {
+        let mut inp = baseline_input()?;
+        inp.policies.push(Policy {
+            id: "forbid-absent-principal-eq".to_owned(),
+            effect: PolicyEffect::Forbid,
+            principal: ScopeConstraint::Equals(EntityUid::new("User", "missing-user")),
+            action: ScopeConstraint::Equals(EntityUid::new("Action", "apply")),
+            resource: ScopeConstraint::Any,
+            condition: None,
+        });
+        vectors.push((
+            "79-deny-absent-policy-principal-eq-scope",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::IncompleteEntityClosure),
+        ));
+    }
+
+    // 80: forbid with absent resource ScopeConstraint::In UID alongside matching permit -> IncompleteEntityClosure
+    {
+        let mut inp = baseline_input()?;
+        inp.policies.push(Policy {
+            id: "forbid-absent-resource-in".to_owned(),
+            effect: PolicyEffect::Forbid,
+            principal: ScopeConstraint::Any,
+            action: ScopeConstraint::Equals(EntityUid::new("Action", "apply")),
+            resource: ScopeConstraint::In(EntityUid::new("Folder", "missing-folder")),
+            condition: None,
+        });
+        vectors.push((
+            "80-deny-absent-policy-resource-in-scope",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::IncompleteEntityClosure),
+        ));
+    }
+
+    // 81: forbid with absent resource ScopeConstraint::Equals UID alongside matching permit -> IncompleteEntityClosure
+    {
+        let mut inp = baseline_input()?;
+        inp.policies.push(Policy {
+            id: "forbid-absent-resource-eq".to_owned(),
+            effect: PolicyEffect::Forbid,
+            principal: ScopeConstraint::Any,
+            action: ScopeConstraint::Equals(EntityUid::new("Action", "apply")),
+            resource: ScopeConstraint::Equals(EntityUid::new("Plan", "missing-plan")),
+            condition: None,
+        });
+        vectors.push((
+            "81-deny-absent-policy-resource-eq-scope",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::IncompleteEntityClosure),
+        ));
+    }
+
+    // 82: forbid with absent stored entity literal in condition membership alongside matching permit -> IncompleteEntityClosure
+    {
+        let mut inp = baseline_input()?;
+        inp.policies.push(Policy {
+            id: "forbid-absent-cond-group".to_owned(),
+            effect: PolicyEffect::Forbid,
+            principal: ScopeConstraint::Any,
+            action: ScopeConstraint::Equals(EntityUid::new("Action", "apply")),
+            resource: ScopeConstraint::Any,
+            condition: Some(Expr::In {
+                lhs: Box::new(Expr::Principal),
+                rhs: Box::new(Expr::Entity(EntityUid::new("Group", "missing-cond-group"))),
+            }),
+        });
+        vectors.push((
+            "82-deny-absent-policy-condition-entity-literal",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::IncompleteEntityClosure),
+        ));
+    }
+
+    // 83: schema-backed Action UID literal in condition stays distinct from stored entities -> Allow
+    {
+        let mut inp = baseline_input()?;
+        inp.policies[0].condition = Some(Expr::Eq {
+            lhs: Box::new(Expr::Action),
+            rhs: Box::new(Expr::Entity(EntityUid::new("Action", "apply"))),
+        });
+        vectors.push((
+            "83-allow-schema-backed-action-literal-in-condition",
+            inp,
+            AuthzDecision::Allow,
+            None,
+        ));
+    }
+
+    // 84: unknown schema Action UID literal in condition -> Validation
+    {
+        let mut inp = baseline_input()?;
+        inp.policies[0].condition = Some(Expr::Eq {
+            lhs: Box::new(Expr::Action),
+            rhs: Box::new(Expr::Entity(EntityUid::new("Action", "no-such-action"))),
+        });
+        vectors.push((
+            "84-deny-unknown-action-literal-in-condition",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::Validation),
+        ));
+    }
+
+    // 85: unknown entity type literal in condition -> Validation
+    {
+        let mut inp = baseline_input()?;
+        inp.policies[0].condition = Some(Expr::Eq {
+            lhs: Box::new(Expr::Principal),
+            rhs: Box::new(Expr::Entity(EntityUid::new("UnknownType", "x"))),
+        });
+        vectors.push((
+            "85-deny-unknown-entity-type-literal-in-condition",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::Validation),
+        ));
+    }
+
+    // 86: invalid UID token in condition entity literal -> Validation
+    {
+        let mut inp = baseline_input()?;
+        inp.policies[0].condition = Some(Expr::Eq {
+            lhs: Box::new(Expr::Principal),
+            rhs: Box::new(Expr::Entity(EntityUid::new("User", "bad space"))),
+        });
+        vectors.push((
+            "86-deny-invalid-uid-token-in-condition",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::Validation),
+        ));
+    }
+
+    // 87: schema.entity_types declaring reserved Action type -> Validation
+    {
+        let mut inp = baseline_input()?;
+        inp.schema.entity_types.insert(
+            "Action".to_owned(),
+            EntitySchema {
+                allowed_parent_types: BTreeSet::new(),
+                attrs: BTreeMap::new(),
+            },
+        );
+        vectors.push((
+            "87-deny-reserved-action-in-entity-types",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::Validation),
+        ));
+    }
+
+    // 88: absent stored entity literal nested inside short-circuited branch -> IncompleteEntityClosure
+    {
+        let mut inp = baseline_input()?;
+        inp.policies.push(Policy {
+            id: "forbid-nested-absent".to_owned(),
+            effect: PolicyEffect::Forbid,
+            principal: ScopeConstraint::Any,
+            action: ScopeConstraint::Equals(EntityUid::new("Action", "apply")),
+            resource: ScopeConstraint::Any,
+            condition: Some(Expr::Or {
+                lhs: Box::new(Expr::Bool(false)),
+                rhs: Box::new(Expr::Not(Box::new(Expr::And {
+                    lhs: Box::new(Expr::Bool(false)),
+                    rhs: Box::new(Expr::HasAttr {
+                        target: Box::new(Expr::GetAttr {
+                            target: Box::new(Expr::Entity(EntityUid::new("Group", "ghost"))),
+                            attr: "tier".to_owned(),
+                        }),
+                        attr: "tier".to_owned(),
+                    }),
+                }))),
+            }),
+        });
+        vectors.push((
+            "88-deny-nested-absent-policy-condition-entity-literal",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::IncompleteEntityClosure),
+        ));
+    }
+
+    // 89: absent stored entity literal inside ExtensionCall -> IncompleteEntityClosure beats UnsupportedLanguageFeature
+    {
+        let mut inp = baseline_input()?;
+        inp.policies[0].condition = Some(Expr::ExtensionCall {
+            name: "ip".to_owned(),
+            args: vec![Expr::Entity(EntityUid::new("Group", "ghost-ext"))],
+        });
+        vectors.push((
+            "89-deny-absent-entity-inside-ext-beats-unsupported",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::IncompleteEntityClosure),
         ));
     }
 

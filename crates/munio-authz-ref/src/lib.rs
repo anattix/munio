@@ -1839,6 +1839,100 @@ fn check_extensions_and_measure(policies: &[RefPolicy]) -> Result<(usize, usize)
     Ok((total_nodes, max_depth))
 }
 
+fn ref_validate_expr_entity_literals(
+    root: &RefExpr,
+    schema: &RefSchema,
+) -> Result<(), RefDenyReason> {
+    let mut stack: Vec<&RefExpr> = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            RefExpr::Entity(uid) => {
+                if !uid_ok(uid) {
+                    return Err(RefDenyReason::Validation);
+                }
+                if uid.entity_type == REF_ACTION_ENTITY_TYPE {
+                    if !schema.actions.contains_key(&uid.id) {
+                        return Err(RefDenyReason::Validation);
+                    }
+                } else if !schema.entity_types.contains_key(&uid.entity_type) {
+                    return Err(RefDenyReason::Validation);
+                }
+            }
+            RefExpr::GetAttr { target, .. } | RefExpr::HasAttr { target, .. } => {
+                stack.push(target);
+            }
+            RefExpr::Not(inner) => stack.push(inner),
+            RefExpr::In { lhs, rhs }
+            | RefExpr::Eq { lhs, rhs }
+            | RefExpr::And { lhs, rhs }
+            | RefExpr::Or { lhs, rhs } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            RefExpr::ExtensionCall { args, .. } => {
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            RefExpr::Bool(_)
+            | RefExpr::Int(_)
+            | RefExpr::String(_)
+            | RefExpr::Principal
+            | RefExpr::Action
+            | RefExpr::Resource
+            | RefExpr::ContextAttr(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn ref_scope_entity_absent(constraint: &RefScopeConstraint, entities: &[RefEntityRecord]) -> bool {
+    match constraint {
+        RefScopeConstraint::Any => false,
+        RefScopeConstraint::Equals(u) | RefScopeConstraint::In(u) => {
+            find_entity(entities, u).is_none()
+        }
+    }
+}
+
+fn ref_expr_has_absent_stored_entity_literal(root: &RefExpr, entities: &[RefEntityRecord]) -> bool {
+    let mut stack: Vec<&RefExpr> = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            RefExpr::Entity(uid) => {
+                if uid.entity_type != REF_ACTION_ENTITY_TYPE && find_entity(entities, uid).is_none()
+                {
+                    return true;
+                }
+            }
+            RefExpr::GetAttr { target, .. } | RefExpr::HasAttr { target, .. } => {
+                stack.push(target);
+            }
+            RefExpr::Not(inner) => stack.push(inner),
+            RefExpr::In { lhs, rhs }
+            | RefExpr::Eq { lhs, rhs }
+            | RefExpr::And { lhs, rhs }
+            | RefExpr::Or { lhs, rhs } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            RefExpr::ExtensionCall { args, .. } => {
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            RefExpr::Bool(_)
+            | RefExpr::Int(_)
+            | RefExpr::String(_)
+            | RefExpr::Principal
+            | RefExpr::Action
+            | RefExpr::Resource
+            | RefExpr::ContextAttr(_) => {}
+        }
+    }
+    false
+}
+
 fn ref_scope_has_cross_tenant_entity_literal(
     constraint: &RefScopeConstraint,
     principal_tenant: &str,
@@ -1902,7 +1996,7 @@ fn ref_expr_has_cross_tenant_entity_literal(
 fn check_admissibility(input: &RefAuthzInput) -> Result<&str, RefDenyReason> {
     // (a) Schema, request, policy, entity, cross-tenant parent, cycle, and context validation.
     for (et_name, es) in &input.schema.entity_types {
-        if !token_ok(et_name) {
+        if !token_ok(et_name) || et_name == REF_ACTION_ENTITY_TYPE {
             return Err(RefDenyReason::Validation);
         }
         for p in &es.allowed_parent_types {
@@ -1983,6 +2077,9 @@ fn check_admissibility(input: &RefAuthzInput) -> Result<&str, RefDenyReason> {
         check_scope(&pol.principal, false, &input.schema)?;
         check_scope(&pol.action, true, &input.schema)?;
         check_scope(&pol.resource, false, &input.schema)?;
+        if let Some(cond) = &pol.condition {
+            ref_validate_expr_entity_literals(cond, &input.schema)?;
+        }
     }
 
     let mut seen_entities = BTreeSet::new();
@@ -2121,6 +2218,18 @@ fn check_admissibility(input: &RefAuthzInput) -> Result<&str, RefDenyReason> {
     for v in input.request.context.values() {
         if let RefValue::Entity(u) = v
             && find_entity(&input.entities, u).is_none()
+        {
+            return Err(RefDenyReason::IncompleteEntityClosure);
+        }
+    }
+    for pol in &input.policies {
+        if ref_scope_entity_absent(&pol.principal, &input.entities)
+            || ref_scope_entity_absent(&pol.resource, &input.entities)
+        {
+            return Err(RefDenyReason::IncompleteEntityClosure);
+        }
+        if let Some(cond) = &pol.condition
+            && ref_expr_has_absent_stored_entity_literal(cond, &input.entities)
         {
             return Err(RefDenyReason::IncompleteEntityClosure);
         }
@@ -2981,6 +3090,81 @@ mod tests {
         assert_eq!(
             check_admissibility(&xtenant_pol),
             Err(RefDenyReason::Validation)
+        );
+    }
+
+    #[test]
+    fn check_admissibility_enforces_policy_entity_closure_and_action_separation() {
+        // 1. Reserved "Action" in schema.entity_types -> Validation.
+        let mut reserved = base_input();
+        reserved.schema.entity_types.insert(
+            "Action".to_owned(),
+            RefEntitySchema {
+                attrs: BTreeMap::new(),
+                allowed_parent_types: BTreeSet::new(),
+            },
+        );
+        assert_eq!(
+            check_admissibility(&reserved),
+            Err(RefDenyReason::Validation)
+        );
+
+        // 2. Present stored entity literal AND schema-backed Action literal -> admitted.
+        let mut valid_literals = base_input();
+        valid_literals.policies[0].condition = Some(RefExpr::And {
+            lhs: Box::new(RefExpr::Eq {
+                lhs: Box::new(RefExpr::Principal),
+                rhs: Box::new(RefExpr::Entity(uid("User", "alice"))),
+            }),
+            rhs: Box::new(RefExpr::Eq {
+                lhs: Box::new(RefExpr::Action),
+                rhs: Box::new(RefExpr::Entity(uid("Action", "validate"))),
+            }),
+        });
+        sync_ref_revisions(&mut valid_literals);
+        assert!(check_admissibility(&valid_literals).is_ok());
+
+        // 3. Unknown entity type, unknown Action ID, and invalid UID token in condition -> Validation.
+        for bad_uid in [
+            uid("UnknownType", "x"),
+            uid("Action", "no-such-action"),
+            uid("User", "bad space"),
+        ] {
+            let mut bad = base_input();
+            bad.policies[0].condition = Some(RefExpr::Eq {
+                lhs: Box::new(RefExpr::Principal),
+                rhs: Box::new(RefExpr::Entity(bad_uid)),
+            });
+            assert_eq!(check_admissibility(&bad), Err(RefDenyReason::Validation));
+        }
+
+        // 4. Absent principal scope (with present resource scope) -> IncompleteEntityClosure.
+        let mut absent_p = base_input();
+        absent_p.policies[0].principal = RefScopeConstraint::Equals(uid("User", "ghost"));
+        absent_p.policies[0].resource = RefScopeConstraint::Equals(uid("Plan", "p1"));
+        assert_eq!(
+            check_admissibility(&absent_p),
+            Err(RefDenyReason::IncompleteEntityClosure)
+        );
+
+        // 5. Absent resource scope (with present principal scope) -> IncompleteEntityClosure.
+        let mut absent_r = base_input();
+        absent_r.policies[0].principal = RefScopeConstraint::Equals(uid("User", "alice"));
+        absent_r.policies[0].resource = RefScopeConstraint::Equals(uid("Plan", "ghost-plan"));
+        assert_eq!(
+            check_admissibility(&absent_r),
+            Err(RefDenyReason::IncompleteEntityClosure)
+        );
+
+        // 6. Absent stored entity literal in condition -> IncompleteEntityClosure.
+        let mut absent_cond = base_input();
+        absent_cond.policies[0].condition = Some(RefExpr::Eq {
+            lhs: Box::new(RefExpr::Principal),
+            rhs: Box::new(RefExpr::Entity(uid("User", "ghost-cond"))),
+        });
+        assert_eq!(
+            check_admissibility(&absent_cond),
+            Err(RefDenyReason::IncompleteEntityClosure)
         );
     }
 }
