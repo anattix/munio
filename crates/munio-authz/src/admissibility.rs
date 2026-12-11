@@ -10,20 +10,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::authz::AuthzDenyReason;
+use munio_contracts::digest::{
+    DOMAIN_AUTHZ_INPUT_SHA256_TAG, DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
+    DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, DomainTag, Sha256Digest,
+};
 
 use crate::model::{
-    ActionSchema, AuthzInput, EntityRecord, EntityUid, Expr, HARD_MAX_NESTING_DEPTH,
-    ScopeConstraint, Value,
+    ActionSchema, AuthzInput, EntityRecord, EntityUid, Expr, Policy, ScopeConstraint, Value,
+    canonical_policies_json,
 };
 
 /// Canonical action entity type name.
 pub const ACTION_ENTITY_TYPE: &str = "Action";
 
-/// Validated entity index produced only when all pre-evaluation admissibility gates succeed.
+/// Validated entity index and input digest produced only when all pre-evaluation admissibility
+/// gates succeed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AdmittedSnapshot<'a> {
     /// Indexed entity records keyed by [`EntityUid`].
     pub entities: BTreeMap<&'a EntityUid, &'a EntityRecord>,
+    /// Domain-separated SHA-256 digest of the canonical MCJ-1 authorization input.
+    pub input_digest: Sha256Digest,
 }
 
 fn is_valid_token(s: &str) -> bool {
@@ -335,58 +342,106 @@ fn inspect_expr(root: &Expr) -> Result<(usize, usize), AuthzDenyReason> {
     Ok((nodes, max_depth))
 }
 
-/// Run all ordered pre-evaluation admissibility gates on `input`.
-///
-/// `canonical_input_bytes` is `Some(len)` when canonical MCJ-1 serialization succeeded,
-/// or `None` when serialization itself exceeded MCJ-1 resource bounds (which fails at step `(e)`
-/// as [`AuthzDenyReason::BudgetExhausted`], after steps `(a)`..`(d)`).
-///
-/// # Errors
-///
-/// Returns the highest-priority [`AuthzDenyReason`] admissibility failure.
-pub fn check_admissibility<'a>(
-    input: &'a AuthzInput,
-    canonical_input_bytes: Option<usize>,
-) -> Result<AdmittedSnapshot<'a>, AuthzDenyReason> {
-    // (a) Schema, hierarchy, cross-tenant parent, cycle, and caller-invented context validation.
-    let (entity_map, action_schema) = validate_schema_and_entities(input)?;
-
-    // (b) Incomplete entity closure and missing required context attributes.
-    check_closure_and_context(input, &entity_map, action_schema)?;
-
-    // (c) Stale policy-set or schema snapshot revision.
-    if input.revisions.actual_policy_digest != input.revisions.expected_policy_digest
-        || input.revisions.actual_schema_digest != input.revisions.expected_schema_digest
-    {
-        return Err(AuthzDenyReason::StaleSnapshot);
-    }
-
-    // (d) Unsupported language features (evaluated before budget checks per strict priority).
+fn check_unsupported_features(policies: &[Policy]) -> Result<(usize, usize), AuthzDenyReason> {
     let mut total_ast_nodes: usize = 0;
     let mut max_nesting_depth: usize = 0;
-    for policy in &input.policies {
+    for policy in policies {
         if let Some(cond) = &policy.condition {
             let (nodes, depth) = inspect_expr(cond)?;
             total_ast_nodes = total_ast_nodes.saturating_add(nodes);
             max_nesting_depth = max_nesting_depth.max(depth);
         }
     }
+    Ok((total_ast_nodes, max_nesting_depth))
+}
 
-    // (e) Budget exhaustion (canonical input bytes, policy count, entity count, AST nodes, depth).
-    let effective_max_depth = input.budget.max_nesting_depth.min(HARD_MAX_NESTING_DEPTH);
-    let input_bytes_exceeded =
-        canonical_input_bytes.is_none_or(|len| len > input.budget.max_input_bytes);
-    if input_bytes_exceeded
-        || input.policies.len() > input.budget.max_policies
-        || input.entities.len() > input.budget.max_entities
-        || total_ast_nodes > input.budget.max_ast_nodes
-        || max_nesting_depth > effective_max_depth
+/// Run all ordered pre-evaluation admissibility gates on `input`.
+///
+/// The caller supplies a fallible domain-separated SHA-256 hashing callback `hash_domain`.
+/// Schema and policy-set snapshot digests are derived directly from `input.schema` and
+/// `input.policies` and checked against `input.revisions.expected_*_digest` at gate `(c)`.
+/// All five `EvalBudget` dimensions are clamped at their `HARD_MAX_*` ceilings at gate `(e)`.
+///
+/// # Errors
+///
+/// Returns the highest-priority [`AuthzDenyReason`] admissibility failure.
+pub fn check_admissibility<'a, F, E>(
+    input: &'a AuthzInput,
+    hash_domain: &F,
+) -> Result<AdmittedSnapshot<'a>, AuthzDenyReason>
+where
+    F: Fn(DomainTag<'_>, &[u8]) -> Result<Sha256Digest, E>,
+{
+    // (a) Schema, hierarchy, cross-tenant parent, cycle, and caller-invented context validation.
+    let (entity_map, action_schema) = validate_schema_and_entities(input)?;
+
+    // (b) Incomplete entity closure and missing required context attributes.
+    check_closure_and_context(input, &entity_map, action_schema)?;
+
+    // (c) Stale policy-set or schema snapshot revision derived directly from the input snapshot.
+    let schema_canonical = match input.schema.to_canonical_json() {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = check_unsupported_features(&input.policies)?;
+            return Err(AuthzDenyReason::BudgetExhausted);
+        }
+    };
+    let Ok(actual_schema_digest) = hash_domain(
+        DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
+        schema_canonical.as_bytes(),
+    ) else {
+        let _ = check_unsupported_features(&input.policies)?;
+        return Err(AuthzDenyReason::BudgetExhausted);
+    };
+    if actual_schema_digest != input.revisions.expected_schema_digest {
+        return Err(AuthzDenyReason::StaleSnapshot);
+    }
+
+    let policies_canonical = match canonical_policies_json(&input.policies) {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = check_unsupported_features(&input.policies)?;
+            return Err(AuthzDenyReason::BudgetExhausted);
+        }
+    };
+    let Ok(actual_policy_digest) = hash_domain(
+        DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
+        policies_canonical.as_bytes(),
+    ) else {
+        let _ = check_unsupported_features(&input.policies)?;
+        return Err(AuthzDenyReason::BudgetExhausted);
+    };
+    if actual_policy_digest != input.revisions.expected_policy_digest {
+        return Err(AuthzDenyReason::StaleSnapshot);
+    }
+
+    // (d) Unsupported language features (evaluated before budget checks per strict priority).
+    let (total_ast_nodes, max_nesting_depth) = check_unsupported_features(&input.policies)?;
+
+    // (e) Budget exhaustion across all five clamped dimensions plus canonical input digesting.
+    let eff = input.budget.clamped();
+    if input.policies.len() > eff.max_policies
+        || input.entities.len() > eff.max_entities
+        || total_ast_nodes > eff.max_ast_nodes
+        || max_nesting_depth > eff.max_nesting_depth
     {
         return Err(AuthzDenyReason::BudgetExhausted);
     }
 
+    let Ok(canonical_input) = input.to_canonical_json() else {
+        return Err(AuthzDenyReason::BudgetExhausted);
+    };
+    if canonical_input.len() > eff.max_input_bytes {
+        return Err(AuthzDenyReason::BudgetExhausted);
+    }
+    let Ok(input_digest) = hash_domain(DOMAIN_AUTHZ_INPUT_SHA256_TAG, canonical_input.as_bytes())
+    else {
+        return Err(AuthzDenyReason::BudgetExhausted);
+    };
+
     Ok(AdmittedSnapshot {
         entities: entity_map,
+        input_digest,
     })
 }
 
@@ -397,9 +452,40 @@ mod tests {
 
     use super::*;
     use crate::model::{
-        ActionSchema, AttrType, AuthzRequest, AuthzSchema, EntitySchema, EvalBudget, Policy,
-        PolicyEffect, SnapshotRevisions,
+        ActionSchema, AttrType, AuthzRequest, AuthzSchema, EntitySchema, EvalBudget,
+        HARD_MAX_ENTITIES, HARD_MAX_NESTING_DEPTH, HARD_MAX_POLICIES, Policy, PolicyEffect,
+        SnapshotRevisions,
     };
+
+    fn test_hash_domain(tag: DomainTag<'_>, bytes: &[u8]) -> Result<Sha256Digest, ()> {
+        let mut state = [0xA5u8; 32];
+        for (idx, &b) in tag.as_bytes().iter().chain(bytes.iter()).enumerate() {
+            let slot = idx % 32;
+            let prev = state[(slot + 31) % 32];
+            state[slot] = state[slot].wrapping_mul(33).wrapping_add(b) ^ prev.rotate_left(3);
+        }
+        Ok(Sha256Digest::from_bytes(state))
+    }
+
+    fn sync_revisions(input: &mut AuthzInput) -> Result<(), Box<dyn std::error::Error>> {
+        let schema_json = input.schema.to_canonical_json()?;
+        let policies_json = canonical_policies_json(&input.policies)?;
+        let expected_schema_digest = test_hash_domain(
+            DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
+            schema_json.as_bytes(),
+        )
+        .map_err(|()| "schema hash failed")?;
+        let expected_policy_digest = test_hash_domain(
+            DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
+            policies_json.as_bytes(),
+        )
+        .map_err(|()| "policy hash failed")?;
+        input.revisions = SnapshotRevisions {
+            expected_policy_digest,
+            expected_schema_digest,
+        };
+        Ok(())
+    }
 
     fn base_input() -> Result<AuthzInput, Box<dyn std::error::Error>> {
         let t1 = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
@@ -436,7 +522,7 @@ mod tests {
                 )]),
             },
         )]);
-        Ok(AuthzInput {
+        let mut input = AuthzInput {
             schema: AuthzSchema {
                 entity_types,
                 actions,
@@ -477,23 +563,23 @@ mod tests {
             },
             revisions: SnapshotRevisions {
                 expected_policy_digest: d,
-                actual_policy_digest: d,
                 expected_schema_digest: d,
-                actual_schema_digest: d,
             },
             budget: EvalBudget::default(),
-        })
+        };
+        sync_revisions(&mut input)?;
+        Ok(input)
     }
 
     #[test]
     fn ordered_priority_and_validation_cases() -> Result<(), Box<dyn std::error::Error>> {
         let valid = base_input()?;
-        assert!(check_admissibility(&valid, Some(100)).is_ok());
+        assert!(check_admissibility(&valid, &test_hash_domain).is_ok());
 
         // Validation beats IncompleteEntityClosure, StaleSnapshot, UnsupportedLanguageFeature, BudgetExhausted.
         let mut all_bad = valid.clone();
         all_bad.entities.clear();
-        all_bad.revisions.actual_policy_digest = Sha256Digest::from_bytes([0x99; 32]);
+        all_bad.revisions.expected_policy_digest = Sha256Digest::from_bytes([0x99; 32]);
         all_bad.policies[0].condition = Some(Expr::ExtensionCall {
             name: "ip".to_owned(),
             args: vec![],
@@ -504,14 +590,14 @@ mod tests {
             .context
             .insert("invented".to_owned(), Value::Bool(true));
         assert_eq!(
-            check_admissibility(&all_bad, None),
+            check_admissibility(&all_bad, &test_hash_domain),
             Err(AuthzDenyReason::Validation)
         );
 
         // Removing invented context leaves IncompleteEntityClosure next.
         all_bad.request.context.remove("invented");
         assert_eq!(
-            check_admissibility(&all_bad, None),
+            check_admissibility(&all_bad, &test_hash_domain),
             Err(AuthzDenyReason::IncompleteEntityClosure)
         );
 
@@ -519,28 +605,139 @@ mod tests {
         all_bad.entities.clone_from(&valid.entities);
         all_bad.request.context.remove("env");
         assert_eq!(
-            check_admissibility(&all_bad, None),
+            check_admissibility(&all_bad, &test_hash_domain),
             Err(AuthzDenyReason::IncompleteContext)
         );
 
         // Restoring context leaves StaleSnapshot next.
         all_bad.request.context.clone_from(&valid.request.context);
         assert_eq!(
-            check_admissibility(&all_bad, None),
+            check_admissibility(&all_bad, &test_hash_domain),
             Err(AuthzDenyReason::StaleSnapshot)
         );
 
-        // Restoring revisions leaves UnsupportedLanguageFeature next.
-        all_bad.revisions = valid.revisions;
+        // Syncing revisions to the extension-bearing policy leaves UnsupportedLanguageFeature next.
+        sync_revisions(&mut all_bad)?;
         assert_eq!(
-            check_admissibility(&all_bad, None),
+            check_admissibility(&all_bad, &test_hash_domain),
             Err(AuthzDenyReason::UnsupportedLanguageFeature)
         );
 
-        // Removing extension call leaves BudgetExhausted next.
+        // Removing extension call and syncing revisions leaves BudgetExhausted next.
         all_bad.policies[0].condition = Some(Expr::Bool(true));
+        sync_revisions(&mut all_bad)?;
         assert_eq!(
-            check_admissibility(&all_bad, None),
+            check_admissibility(&all_bad, &test_hash_domain),
+            Err(AuthzDenyReason::BudgetExhausted)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_tampered_policy_or_schema_and_clamps_hard_budgets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let valid = base_input()?;
+
+        // Mutating policy without updating expected_policy_digest MUST fail with StaleSnapshot.
+        let mut tampered_policy = valid.clone();
+        tampered_policy.policies[0].condition = Some(Expr::Bool(false));
+        assert_eq!(
+            check_admissibility(&tampered_policy, &test_hash_domain),
+            Err(AuthzDenyReason::StaleSnapshot)
+        );
+
+        // Mutating schema without updating expected_schema_digest MUST fail with StaleSnapshot.
+        let mut tampered_schema = valid.clone();
+        tampered_schema
+            .schema
+            .entity_types
+            .insert("Audit".to_owned(), EntitySchema::default());
+        assert_eq!(
+            check_admissibility(&tampered_schema, &test_hash_domain),
+            Err(AuthzDenyReason::StaleSnapshot)
+        );
+
+        // Deep AST (20_000 nodes) fails closed with BudgetExhausted without stack overflow.
+        let mut deep = valid.clone();
+        let mut expr = Expr::Bool(true);
+        for _ in 1..20_000 {
+            expr = Expr::Not(Box::new(expr));
+        }
+        deep.policies[0].condition = Some(expr);
+        assert_eq!(
+            check_admissibility(&deep, &test_hash_domain),
+            Err(AuthzDenyReason::BudgetExhausted)
+        );
+
+        // Deep AST containing an ExtensionCall still prioritizes UnsupportedLanguageFeature.
+        let mut deep_ext = valid.clone();
+        let mut ext_expr = Expr::ExtensionCall {
+            name: "ip".to_owned(),
+            args: Vec::new(),
+        };
+        for _ in 1..2_000 {
+            ext_expr = Expr::Not(Box::new(ext_expr));
+        }
+        deep_ext.policies[0].condition = Some(ext_expr);
+        assert_eq!(
+            check_admissibility(&deep_ext, &test_hash_domain),
+            Err(AuthzDenyReason::UnsupportedLanguageFeature)
+        );
+
+        // Widened budget dimensions above HARD_MAX_* are clamped unconditionally.
+        let mut too_many_policies = valid.clone();
+        too_many_policies.budget.max_policies = HARD_MAX_POLICIES + 50;
+        for idx in 1..=HARD_MAX_POLICIES {
+            too_many_policies.policies.push(Policy {
+                id: format!("extra-{idx}"),
+                effect: PolicyEffect::Permit,
+                principal: ScopeConstraint::Any,
+                action: ScopeConstraint::Any,
+                resource: ScopeConstraint::Any,
+                condition: None,
+            });
+        }
+        assert_eq!(
+            check_admissibility(&too_many_policies, &test_hash_domain),
+            Err(AuthzDenyReason::BudgetExhausted)
+        );
+
+        let mut too_many_entities = valid.clone();
+        too_many_entities.budget.max_entities = HARD_MAX_ENTITIES + 50;
+        let tenant = too_many_entities.entities[0].tenant.clone();
+        for idx in 0..HARD_MAX_ENTITIES {
+            too_many_entities.entities.push(EntityRecord {
+                uid: EntityUid::new("Plan", format!("extra-{idx}")),
+                tenant: tenant.clone(),
+                parents: BTreeSet::new(),
+                attrs: BTreeMap::new(),
+            });
+        }
+        assert_eq!(
+            check_admissibility(&too_many_entities, &test_hash_domain),
+            Err(AuthzDenyReason::BudgetExhausted)
+        );
+
+        // Failing hasher fails closed with BudgetExhausted.
+        let failing_hasher =
+            |_tag: DomainTag<'_>, _bytes: &[u8]| -> Result<Sha256Digest, &'static str> {
+                Err("injected hash error")
+            };
+        assert_eq!(
+            check_admissibility(&valid, &failing_hasher),
+            Err(AuthzDenyReason::BudgetExhausted)
+        );
+
+        // Hard depth cap 60 vs 61 when budget.max_nesting_depth is widened.
+        let mut depth_over = valid;
+        depth_over.budget.max_nesting_depth = 100;
+        let mut e = Expr::Bool(true);
+        for _ in 0..HARD_MAX_NESTING_DEPTH {
+            e = Expr::Not(Box::new(e));
+        }
+        depth_over.policies[0].condition = Some(e);
+        assert_eq!(
+            check_admissibility(&depth_over, &test_hash_domain),
             Err(AuthzDenyReason::BudgetExhausted)
         );
         Ok(())
@@ -556,7 +753,7 @@ mod tests {
         let mut cross_parent = valid.clone();
         cross_parent.entities[1].tenant = t2;
         assert_eq!(
-            check_admissibility(&cross_parent, Some(100)),
+            check_admissibility(&cross_parent, &test_hash_domain),
             Err(AuthzDenyReason::Validation)
         );
 
@@ -566,7 +763,7 @@ mod tests {
             .parents
             .insert(EntityUid::new("Group", "ops"));
         assert_eq!(
-            check_admissibility(&self_cycle, Some(100)),
+            check_admissibility(&self_cycle, &test_hash_domain),
             Err(AuthzDenyReason::Validation)
         );
 
@@ -582,7 +779,7 @@ mod tests {
             .parents
             .insert(EntityUid::new("Group", "eng"));
         assert_eq!(
-            check_admissibility(&two_cycle, Some(100)),
+            check_admissibility(&two_cycle, &test_hash_domain),
             Err(AuthzDenyReason::Validation)
         );
 
@@ -606,7 +803,7 @@ mod tests {
         diamond.entities[0]
             .parents
             .insert(EntityUid::new("Group", "sec"));
-        assert!(check_admissibility(&diamond, Some(100)).is_ok());
+        assert!(check_admissibility(&diamond, &test_hash_domain).is_ok());
 
         // Missing entity referenced by parent edge, entity attr, or context attr.
         let mut missing_parent = valid.clone();
@@ -614,7 +811,7 @@ mod tests {
             .parents
             .insert(EntityUid::new("Group", "ghost"));
         assert_eq!(
-            check_admissibility(&missing_parent, Some(100)),
+            check_admissibility(&missing_parent, &test_hash_domain),
             Err(AuthzDenyReason::IncompleteEntityClosure)
         );
 
@@ -624,7 +821,7 @@ mod tests {
             Value::Entity(EntityUid::new("User", "ghost")),
         );
         assert_eq!(
-            check_admissibility(&missing_attr_ref, Some(100)),
+            check_admissibility(&missing_attr_ref, &test_hash_domain),
             Err(AuthzDenyReason::IncompleteEntityClosure)
         );
 
@@ -634,7 +831,7 @@ mod tests {
             Value::Entity(EntityUid::new("User", "ghost")),
         );
         assert_eq!(
-            check_admissibility(&missing_ctx_ref, Some(100)),
+            check_admissibility(&missing_ctx_ref, &test_hash_domain),
             Err(AuthzDenyReason::IncompleteEntityClosure)
         );
 
@@ -643,7 +840,7 @@ mod tests {
         let p_clone = dup_pol.policies[0].clone();
         dup_pol.policies.push(p_clone);
         assert_eq!(
-            check_admissibility(&dup_pol, Some(100)),
+            check_admissibility(&dup_pol, &test_hash_domain),
             Err(AuthzDenyReason::Validation)
         );
 
@@ -652,7 +849,7 @@ mod tests {
         let e_clone = dup_ent.entities[0].clone();
         dup_ent.entities.push(e_clone);
         assert_eq!(
-            check_admissibility(&dup_ent, Some(100)),
+            check_admissibility(&dup_ent, &test_hash_domain),
             Err(AuthzDenyReason::Validation)
         );
 
@@ -663,7 +860,7 @@ mod tests {
                 .insert("env".to_owned(), AttrType::String);
         }
         assert_eq!(
-            check_admissibility(&overlap, Some(100)),
+            check_admissibility(&overlap, &test_hash_domain),
             Err(AuthzDenyReason::Validation)
         );
         Ok(())
@@ -677,42 +874,50 @@ mod tests {
             Expr::Bool(true),
         ))))));
         input.policies[0].condition = Some(depth4);
+        sync_revisions(&mut input)?;
         input.budget = EvalBudget {
-            max_input_bytes: 500,
+            max_input_bytes: 16_384,
             max_policies: 1,
             max_entities: 3,
             max_ast_nodes: 4,
             max_nesting_depth: 4,
         };
-        assert!(check_admissibility(&input, Some(500)).is_ok());
+        let exact_bytes = input.to_canonical_json()?.len();
+        input.budget.max_input_bytes = exact_bytes;
+        // Re-check canonical length after adjusting the budget integer digit width.
+        let exact_bytes = input.to_canonical_json()?.len();
+        input.budget.max_input_bytes = exact_bytes;
+        assert!(check_admissibility(&input, &test_hash_domain).is_ok());
 
         // Exact +1 breach on each budget dimension.
+        let mut over_bytes = input.clone();
+        over_bytes.budget.max_input_bytes = exact_bytes.saturating_sub(1);
         assert_eq!(
-            check_admissibility(&input, Some(501)),
+            check_admissibility(&over_bytes, &test_hash_domain),
             Err(AuthzDenyReason::BudgetExhausted)
         );
         let mut over_pol = input.clone();
         over_pol.budget.max_policies = 0;
         assert_eq!(
-            check_admissibility(&over_pol, Some(500)),
+            check_admissibility(&over_pol, &test_hash_domain),
             Err(AuthzDenyReason::BudgetExhausted)
         );
         let mut over_ent = input.clone();
         over_ent.budget.max_entities = 2;
         assert_eq!(
-            check_admissibility(&over_ent, Some(500)),
+            check_admissibility(&over_ent, &test_hash_domain),
             Err(AuthzDenyReason::BudgetExhausted)
         );
         let mut over_nodes = input.clone();
         over_nodes.budget.max_ast_nodes = 3;
         assert_eq!(
-            check_admissibility(&over_nodes, Some(500)),
+            check_admissibility(&over_nodes, &test_hash_domain),
             Err(AuthzDenyReason::BudgetExhausted)
         );
         let mut over_depth = input;
         over_depth.budget.max_nesting_depth = 3;
         assert_eq!(
-            check_admissibility(&over_depth, Some(500)),
+            check_admissibility(&over_depth, &test_hash_domain),
             Err(AuthzDenyReason::BudgetExhausted)
         );
         Ok(())
@@ -747,14 +952,14 @@ mod tests {
         diamond.entities[0]
             .parents
             .insert(EntityUid::new("Group", "root"));
-        assert!(check_admissibility(&diamond, Some(100)).is_ok());
+        assert!(check_admissibility(&diamond, &test_hash_domain).is_ok());
 
         // Helper for asserting Validation denial on a single mutation.
         let assert_validation = |mutator: &dyn Fn(&mut AuthzInput)| {
             let mut mutated = valid.clone();
             mutator(&mut mutated);
             assert_eq!(
-                check_admissibility(&mutated, Some(100)),
+                check_admissibility(&mutated, &test_hash_domain),
                 Err(AuthzDenyReason::Validation)
             );
         };

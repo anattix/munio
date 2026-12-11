@@ -162,7 +162,7 @@ mod tests {
     use alloc::string::String;
 
     use munio_contracts::authz::{AuthzDenyReason, AuthzFiveTermVector};
-    use munio_contracts::digest::Sha256Digest;
+    use munio_contracts::digest::{AUTHZ_INPUT_DIGEST_PROFILE, Sha256Digest};
     use munio_contracts::ids::TenantIdError;
 
     use super::*;
@@ -223,7 +223,8 @@ mod tests {
             resource_tenant: t1.clone(),
             determining_policy_ids: BTreeSet::from([String::from("p1")]),
             diagnostic_policy_ids: BTreeSet::new(),
-            input_digest: Sha256Digest::from_bytes([0x22; 32]),
+            input_digest: Some(Sha256Digest::from_bytes([0x22; 32])),
+            input_digest_profile: Some(String::from(AUTHZ_INPUT_DIGEST_PROFILE)),
             evaluator_revision: String::from("munio-authz-subset@0.1.0"),
         };
         assert_eq!(decide_record(&allow), AuthzDecision::Allow);
@@ -233,6 +234,21 @@ mod tests {
         let mut tampered_rev = allow.clone();
         tampered_rev.evaluator_revision = String::new();
         assert_eq!(decide_record(&tampered_rev), AuthzDecision::Deny);
+
+        // Tampered record with Allow decision despite missing input_digest or wrong profile fails closed.
+        let mut tampered_digest = allow.clone();
+        tampered_digest.input_digest = None;
+        tampered_digest.input_digest_profile = None;
+        assert_eq!(decide_record(&tampered_digest), AuthzDecision::Deny);
+
+        let mut tampered_profile = allow.clone();
+        tampered_profile.input_digest_profile = Some(String::from("munio:wrong:v1"));
+        assert_eq!(decide_record(&tampered_profile), AuthzDecision::Deny);
+
+        // Tampered record with Allow decision despite empty determining_policy_ids fails closed.
+        let mut tampered_det = allow.clone();
+        tampered_det.determining_policy_ids.clear();
+        assert_eq!(decide_record(&tampered_det), AuthzDecision::Deny);
 
         // Tampered record with Allow decision despite non-empty diagnostics fails closed.
         let mut tampered = allow.clone();
@@ -244,11 +260,17 @@ mod tests {
         deny_default.decision = AuthzDecision::Deny;
         deny_default.deny_reason = Some(AuthzDenyReason::DefaultDeny);
         deny_default.vector.permit_matched = false;
+        deny_default.determining_policy_ids.clear();
+        assert_eq!(deny_default.validate_invariants(), Ok(()));
         assert_eq!(decide_record(&deny_default), AuthzDecision::Deny);
+
         let mut deny_inadmissible = allow.clone();
         deny_inadmissible.decision = AuthzDecision::Deny;
         deny_inadmissible.deny_reason = Some(AuthzDenyReason::Validation);
         deny_inadmissible.vector.input_admissible = false;
+        deny_inadmissible.vector.permit_matched = false;
+        deny_inadmissible.determining_policy_ids.clear();
+        assert_eq!(deny_inadmissible.validate_invariants(), Ok(()));
         assert_eq!(decide_record(&deny_inadmissible), AuthzDecision::Deny);
 
         let mut deny_tenant = allow.clone();
@@ -256,12 +278,14 @@ mod tests {
         deny_tenant.deny_reason = Some(AuthzDenyReason::TenantMismatch);
         deny_tenant.vector.tenant_equal = false;
         deny_tenant.resource_tenant = t2;
+        assert_eq!(deny_tenant.validate_invariants(), Ok(()));
         assert_eq!(decide_record(&deny_tenant), AuthzDecision::Deny);
 
         let mut deny_forbid = allow;
         deny_forbid.decision = AuthzDecision::Deny;
         deny_forbid.deny_reason = Some(AuthzDenyReason::ForbidOverride);
         deny_forbid.vector.forbid_absent = false;
+        assert_eq!(deny_forbid.validate_invariants(), Ok(()));
         assert_eq!(decide_record(&deny_forbid), AuthzDecision::Deny);
         Ok(())
     }

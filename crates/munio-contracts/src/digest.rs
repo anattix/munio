@@ -87,6 +87,29 @@ pub const JOURNAL_CHUNK_FINGERPRINT_DIGEST_PROFILE: &str =
 pub const DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256: &[u8] =
     b"munio:store:journal-chunk-fingerprint:sha256:v1\0";
 
+/// Canonical profile identifier for canonical MCJ-1 authorization input SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const AUTHZ_INPUT_DIGEST_PROFILE: &str = "munio:authz:input:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 authorization input SHA-256 digests.
+pub const DOMAIN_AUTHZ_INPUT_SHA256: &[u8] = b"munio:authz:input:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 authorization policy-set snapshot SHA-256
+/// digests (domain tag without trailing NUL).
+pub const AUTHZ_POLICY_SNAPSHOT_DIGEST_PROFILE: &str = "munio:authz:policy-snapshot:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 authorization policy-set snapshot SHA-256 digests.
+pub const DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256: &[u8] =
+    b"munio:authz:policy-snapshot:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 authorization schema snapshot SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const AUTHZ_SCHEMA_SNAPSHOT_DIGEST_PROFILE: &str = "munio:authz:schema-snapshot:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 authorization schema snapshot SHA-256 digests.
+pub const DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256: &[u8] =
+    b"munio:authz:schema-snapshot:mcj1:sha256:v1\0";
+
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -192,6 +215,17 @@ pub const DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG: DomainTag<'static> =
 /// Validated [`DomainTag`] for local store cached journal rolling-chunk SHA-256 fingerprints.
 pub const DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 authorization input SHA-256 digests.
+pub const DOMAIN_AUTHZ_INPUT_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_AUTHZ_INPUT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 authorization policy-set snapshot SHA-256 digests.
+pub const DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 authorization schema snapshot SHA-256 digests.
+pub const DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256);
 
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,6 +594,30 @@ mod tests {
                 profile: JOURNAL_CHUNK_FINGERPRINT_DIGEST_PROFILE,
                 prefix: DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256,
                 tag: DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "AUTHZ_INPUT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_AUTHZ_INPUT_SHA256",
+                tag_name: "DOMAIN_AUTHZ_INPUT_SHA256_TAG",
+                profile: AUTHZ_INPUT_DIGEST_PROFILE,
+                prefix: DOMAIN_AUTHZ_INPUT_SHA256,
+                tag: DOMAIN_AUTHZ_INPUT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "AUTHZ_POLICY_SNAPSHOT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256",
+                tag_name: "DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG",
+                profile: AUTHZ_POLICY_SNAPSHOT_DIGEST_PROFILE,
+                prefix: DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256,
+                tag: DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "AUTHZ_SCHEMA_SNAPSHOT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256",
+                tag_name: "DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG",
+                profile: AUTHZ_SCHEMA_SNAPSHOT_DIGEST_PROFILE,
+                prefix: DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256,
+                tag: DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
             },
         ];
 

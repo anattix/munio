@@ -5,8 +5,9 @@ use core::fmt;
 pub use munio_contracts::digest::{DomainTag, DomainTagError};
 
 use munio_contracts::digest::{
-    DOMAIN_CAS_OBJECT_SHA256_TAG, DOMAIN_PLAN_CANONICAL_SHA512_TAG, Sha3_512Digest, Sha256Digest,
-    Sha512Digest,
+    DOMAIN_AUTHZ_INPUT_SHA256_TAG, DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
+    DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, DOMAIN_CAS_OBJECT_SHA256_TAG,
+    DOMAIN_PLAN_CANONICAL_SHA512_TAG, Sha3_512Digest, Sha256Digest, Sha512Digest,
 };
 
 use crate::sha3::Sha3_512Hasher;
@@ -176,6 +177,43 @@ pub fn try_sha256_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Result<Sha256Di
 /// `(2^64 - 1) / 8` bytes.
 pub fn try_digest_cas_object(payload: &[u8]) -> Result<Sha256Digest, DigestError> {
     try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload)
+}
+
+/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 authorization input bytes,
+/// preserving length-overflow errors.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the domain prefix plus `canonical_bytes` exceeds
+/// `(2^64 - 1) / 8` bytes.
+pub fn try_digest_authz_input(canonical_bytes: &[u8]) -> Result<Sha256Digest, DigestError> {
+    try_sha256_domain(DOMAIN_AUTHZ_INPUT_SHA256_TAG, canonical_bytes)
+}
+
+/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 authorization policy-set
+/// snapshot bytes, preserving length-overflow errors.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the domain prefix plus `canonical_bytes` exceeds
+/// `(2^64 - 1) / 8` bytes.
+pub fn try_digest_authz_policy_snapshot(
+    canonical_bytes: &[u8],
+) -> Result<Sha256Digest, DigestError> {
+    try_sha256_domain(DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG, canonical_bytes)
+}
+
+/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 authorization schema snapshot
+/// bytes, preserving length-overflow errors.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the domain prefix plus `canonical_bytes` exceeds
+/// `(2^64 - 1) / 8` bytes.
+pub fn try_digest_authz_schema_snapshot(
+    canonical_bytes: &[u8],
+) -> Result<Sha256Digest, DigestError> {
+    try_sha256_domain(DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, canonical_bytes)
 }
 
 /// Compute the SHA-512 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated), returning
@@ -976,6 +1014,27 @@ mod tests {
             try_digest_cas_object(payload),
             Ok(digest_cas_object(payload))
         );
+        let authz_input_d = try_digest_authz_input(payload);
+        let authz_policy_d = try_digest_authz_policy_snapshot(payload);
+        let authz_schema_d = try_digest_authz_schema_snapshot(payload);
+        assert_eq!(
+            authz_input_d,
+            try_sha256_domain(DOMAIN_AUTHZ_INPUT_SHA256_TAG, payload)
+        );
+        assert_eq!(
+            authz_policy_d,
+            try_sha256_domain(DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG, payload)
+        );
+        assert_eq!(
+            authz_schema_d,
+            try_sha256_domain(DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, payload)
+        );
+        assert_ne!(authz_input_d, authz_policy_d);
+        assert_ne!(authz_input_d, authz_schema_d);
+        assert_ne!(authz_policy_d, authz_schema_d);
+        assert_ne!(authz_input_d, Ok(sha256(payload)));
+        assert_ne!(authz_policy_d, Ok(sha256(payload)));
+        assert_ne!(authz_schema_d, Ok(sha256(payload)));
         assert_eq!(try_sha512(b""), Ok(sha512(b"")));
         assert_eq!(try_sha512(b"abc"), Ok(sha512(b"abc")));
         assert_eq!(

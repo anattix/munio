@@ -1,8 +1,8 @@
 //! Embedded fail-closed authorization policy decision point (PDP) for Munio.
 //!
 //! `munio-authz` depends exclusively on `munio-contracts` and uses a caller-supplied
-//! SHA-256 hash function so the policy decision point remains decoupled from concrete
-//! cryptographic backends and third-party policy runtimes.
+//! domain-separated SHA-256 hash function so the policy decision point remains decoupled from
+//! concrete cryptographic backends and third-party policy runtimes.
 //!
 //! Pre-evaluation admissibility gates fail closed in strict deterministic priority:
 //! 1. Validation (schema, entity hierarchy, attribute types, cross-tenant parent edges, cycles,
@@ -26,6 +26,7 @@ pub use model::{
     ActionSchema, AttrType, AuthzCodecError, AuthzInput, AuthzRequest, AuthzSchema,
     DEFAULT_MAX_AST_NODES, DEFAULT_MAX_ENTITIES, DEFAULT_MAX_INPUT_BYTES,
     DEFAULT_MAX_NESTING_DEPTH, DEFAULT_MAX_POLICIES, EntityRecord, EntitySchema, EntityUid,
-    EvalBudget, Expr, HARD_MAX_NESTING_DEPTH, Policy, PolicyEffect, ScopeConstraint,
-    SnapshotRevisions, Value,
+    EvalBudget, Expr, HARD_MAX_AST_NODES, HARD_MAX_ENTITIES, HARD_MAX_INPUT_BYTES,
+    HARD_MAX_NESTING_DEPTH, HARD_MAX_POLICIES, Policy, PolicyEffect, ScopeConstraint,
+    SnapshotRevisions, Value, canonical_policies_json,
 };

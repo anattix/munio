@@ -9,7 +9,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::digest::Sha256Digest;
+use crate::digest::{AUTHZ_INPUT_DIGEST_PROFILE, Sha256Digest};
 use crate::ids::TenantId;
 use crate::mcj1::{JsonValue, Mcj1Error};
 
@@ -203,6 +203,12 @@ pub enum AuthzRecordError {
     DiagnosticsMismatch,
     /// `evaluator_revision` is empty or contains non-printable ASCII characters.
     InvalidEvaluatorRevision,
+    /// `input_digest` and `input_digest_profile` are inconsistent, missing on an
+    /// `Allow`/admissible record, or carry an unrecognized digest profile identifier.
+    InvalidInputDigest,
+    /// `determining_policy_ids` is inconsistent with the five-term vector or overlaps
+    /// `diagnostic_policy_ids`.
+    DeterminingPoliciesMismatch,
 }
 
 impl fmt::Display for AuthzRecordError {
@@ -223,6 +229,12 @@ impl fmt::Display for AuthzRecordError {
             Self::InvalidEvaluatorRevision => {
                 f.write_str("authorization evaluator_revision must be non-empty printable ASCII")
             }
+            Self::InvalidInputDigest => f.write_str(
+                "authorization input_digest and input_digest_profile are missing or inconsistent",
+            ),
+            Self::DeterminingPoliciesMismatch => f.write_str(
+                "authorization determining_policy_ids is inconsistent with decision vector or diagnostics",
+            ),
         }
     }
 }
@@ -247,8 +259,12 @@ pub struct AuthzDecisionRecord {
     pub determining_policy_ids: BTreeSet<String>,
     /// Sorted set of policy IDs that encountered evaluation diagnostics.
     pub diagnostic_policy_ids: BTreeSet<String>,
-    /// SHA-256 digest of the canonical MCJ-1 authorization input snapshot.
-    pub input_digest: Sha256Digest,
+    /// Domain-separated SHA-256 digest of the canonical MCJ-1 authorization input snapshot, or
+    /// `None` when an inadmissible input could not be canonically hashed within hard bounds.
+    pub input_digest: Option<Sha256Digest>,
+    /// Canonical domain-separation profile identifier for [`Self::input_digest`]
+    /// (`Some(AUTHZ_INPUT_DIGEST_PROFILE)` iff [`Self::input_digest`] is `Some`).
+    pub input_digest_profile: Option<String>,
     /// Immutable identifier and version of the policy evaluator that produced this record.
     pub evaluator_revision: String,
 }
@@ -259,7 +275,8 @@ impl AuthzDecisionRecord {
     /// # Errors
     ///
     /// Returns [`AuthzRecordError`] if any invariant between `decision`, `deny_reason`,
-    /// `vector`, tenants, diagnostics, or `evaluator_revision` is violated.
+    /// `vector`, tenants, diagnostics, determining policies, input digest metadata, or
+    /// `evaluator_revision` is violated.
     pub fn validate_invariants(&self) -> Result<(), AuthzRecordError> {
         if self.evaluator_revision.is_empty()
             || !self
@@ -269,12 +286,43 @@ impl AuthzDecisionRecord {
         {
             return Err(AuthzRecordError::InvalidEvaluatorRevision);
         }
+        match (&self.input_digest, &self.input_digest_profile) {
+            (Some(_), Some(profile)) => {
+                if profile != AUTHZ_INPUT_DIGEST_PROFILE {
+                    return Err(AuthzRecordError::InvalidInputDigest);
+                }
+            }
+            (None, None) => {
+                if self.decision == AuthzDecision::Allow || self.vector.input_admissible {
+                    return Err(AuthzRecordError::InvalidInputDigest);
+                }
+            }
+            _ => return Err(AuthzRecordError::InvalidInputDigest),
+        }
         let tenants_eq = self.principal_tenant == self.resource_tenant;
         if self.vector.tenant_equal != tenants_eq {
             return Err(AuthzRecordError::TenantEqualityMismatch);
         }
         if self.vector.diagnostics_empty != self.diagnostic_policy_ids.is_empty() {
             return Err(AuthzRecordError::DiagnosticsMismatch);
+        }
+        if !self.vector.input_admissible {
+            if !self.determining_policy_ids.is_empty()
+                || self.vector.permit_matched
+                || !self.vector.forbid_absent
+                || !self.vector.diagnostics_empty
+            {
+                return Err(AuthzRecordError::DeterminingPoliciesMismatch);
+            }
+        } else {
+            let expects_determining = self.vector.permit_matched || !self.vector.forbid_absent;
+            if self.determining_policy_ids.is_empty() == expects_determining
+                || !self
+                    .determining_policy_ids
+                    .is_disjoint(&self.diagnostic_policy_ids)
+            {
+                return Err(AuthzRecordError::DeterminingPoliciesMismatch);
+            }
         }
         let expected_decision = if self.vector.is_allow() {
             AuthzDecision::Allow
@@ -352,7 +400,17 @@ impl AuthzDecisionRecord {
         );
         obj.insert(
             String::from("input_digest"),
-            JsonValue::String(self.input_digest.to_hex()),
+            match self.input_digest {
+                Some(digest) => JsonValue::String(digest.to_hex()),
+                None => JsonValue::Null,
+            },
+        );
+        obj.insert(
+            String::from("input_digest_profile"),
+            match &self.input_digest_profile {
+                Some(profile) => JsonValue::String(profile.clone()),
+                None => JsonValue::Null,
+            },
         );
         obj.insert(
             String::from("principal_tenant"),
@@ -465,7 +523,8 @@ mod tests {
             resource_tenant: t1.clone(),
             determining_policy_ids: BTreeSet::from([String::from("p1")]),
             diagnostic_policy_ids: BTreeSet::new(),
-            input_digest: digest,
+            input_digest: Some(digest),
+            input_digest_profile: Some(String::from(AUTHZ_INPUT_DIGEST_PROFILE)),
             evaluator_revision: String::from("munio-authz-subset@0.1.0"),
         };
         assert_eq!(allow_rec.validate_invariants(), Ok(()));
@@ -474,7 +533,62 @@ mod tests {
         assert!(canonical.contains(r#""deny_reason":null"#));
         assert!(canonical.contains(r#""determining_policy_ids":["p1"]"#));
         assert!(canonical.contains(r#""evaluator_revision":"munio-authz-subset@0.1.0""#));
+        assert!(canonical.contains(AUTHZ_INPUT_DIGEST_PROFILE));
         assert_eq!(allow_rec.to_canonical_json()?, canonical);
+
+        // Input digest and profile invariants.
+        let mut bad_digest_none = allow_rec.clone();
+        bad_digest_none.input_digest = None;
+        bad_digest_none.input_digest_profile = None;
+        assert_eq!(
+            bad_digest_none.validate_invariants(),
+            Err(AuthzRecordError::InvalidInputDigest)
+        );
+        assert!(!AuthzRecordError::InvalidInputDigest.to_string().is_empty());
+
+        let mut bad_digest_half_a = allow_rec.clone();
+        bad_digest_half_a.input_digest_profile = None;
+        assert_eq!(
+            bad_digest_half_a.validate_invariants(),
+            Err(AuthzRecordError::InvalidInputDigest)
+        );
+        let mut bad_digest_half_b = allow_rec.clone();
+        bad_digest_half_b.input_digest = None;
+        assert_eq!(
+            bad_digest_half_b.validate_invariants(),
+            Err(AuthzRecordError::InvalidInputDigest)
+        );
+        let mut bad_digest_profile = allow_rec.clone();
+        bad_digest_profile.input_digest_profile = Some(String::from("munio:wrong:profile:v1"));
+        assert_eq!(
+            bad_digest_profile.validate_invariants(),
+            Err(AuthzRecordError::InvalidInputDigest)
+        );
+
+        // Determining policy invariants on Allow (cannot be empty, cannot overlap diagnostics).
+        let mut bad_det_empty = allow_rec.clone();
+        bad_det_empty.determining_policy_ids.clear();
+        assert_eq!(
+            bad_det_empty.validate_invariants(),
+            Err(AuthzRecordError::DeterminingPoliciesMismatch)
+        );
+        assert!(
+            !AuthzRecordError::DeterminingPoliciesMismatch
+                .to_string()
+                .is_empty()
+        );
+
+        let mut bad_det_overlap = allow_rec.clone();
+        bad_det_overlap.decision = AuthzDecision::Deny;
+        bad_det_overlap.deny_reason = Some(AuthzDenyReason::DiagnosticError);
+        bad_det_overlap.vector.diagnostics_empty = false;
+        bad_det_overlap
+            .diagnostic_policy_ids
+            .insert(String::from("p1"));
+        assert_eq!(
+            bad_det_overlap.validate_invariants(),
+            Err(AuthzRecordError::DeterminingPoliciesMismatch)
+        );
 
         // Bad evaluator revision (empty, space, DEL, non-ASCII).
         for bad_rev in ["", "bad rev", "bad\x7frev", "bad\u{00E9}"] {
@@ -550,12 +664,34 @@ mod tests {
             resource_tenant: t1.clone(),
             determining_policy_ids: BTreeSet::new(),
             diagnostic_policy_ids: BTreeSet::new(),
-            input_digest: digest,
+            input_digest: Some(digest),
+            input_digest_profile: Some(String::from(AUTHZ_INPUT_DIGEST_PROFILE)),
             evaluator_revision: String::from("munio-authz-subset@0.1.0"),
         };
         assert_eq!(
             deny_rec.validate_invariants(),
             Err(AuthzRecordError::DenyReasonMismatch)
+        );
+
+        // Admissible deny with None input_digest -> InvalidInputDigest.
+        let mut adm_no_digest = deny_rec.clone();
+        adm_no_digest.deny_reason = Some(AuthzDenyReason::DefaultDeny);
+        adm_no_digest.input_digest = None;
+        adm_no_digest.input_digest_profile = None;
+        assert_eq!(
+            adm_no_digest.validate_invariants(),
+            Err(AuthzRecordError::InvalidInputDigest)
+        );
+
+        // DefaultDeny with non-empty determining_policy_ids -> DeterminingPoliciesMismatch.
+        let mut default_with_det = deny_rec.clone();
+        default_with_det.deny_reason = Some(AuthzDenyReason::DefaultDeny);
+        default_with_det
+            .determining_policy_ids
+            .insert(String::from("p1"));
+        assert_eq!(
+            default_with_det.validate_invariants(),
+            Err(AuthzRecordError::DeterminingPoliciesMismatch)
         );
 
         // Admissible deny with admissibility reason -> mismatch.
@@ -593,6 +729,9 @@ mod tests {
         forbid_deny.vector.forbid_absent = false;
         forbid_deny.vector.tenant_equal = false;
         forbid_deny.resource_tenant = t2.clone();
+        forbid_deny
+            .determining_policy_ids
+            .insert(String::from("f1"));
         forbid_deny.deny_reason = Some(AuthzDenyReason::TenantMismatch);
         assert_eq!(
             forbid_deny.validate_invariants(),
@@ -620,9 +759,44 @@ mod tests {
             Err(AuthzRecordError::DenyReasonMismatch)
         );
 
-        // Inadmissible deny with admissibility reason -> ok.
+        // Inadmissible deny with admissibility reason -> ok (with or without input_digest).
         deny_rec.deny_reason = Some(AuthzDenyReason::StaleSnapshot);
         assert_eq!(deny_rec.validate_invariants(), Ok(()));
+
+        let mut inad_no_digest = deny_rec.clone();
+        inad_no_digest.input_digest = None;
+        inad_no_digest.input_digest_profile = None;
+        assert_eq!(inad_no_digest.validate_invariants(), Ok(()));
+        let inad_json = inad_no_digest.to_canonical_json()?;
+        assert!(inad_json.contains(r#""input_digest":null"#));
+        assert!(inad_json.contains(r#""input_digest_profile":null"#));
+
+        // Inadmissible deny must not carry determining policies or post-eval vector flags.
+        let mut inad_det = deny_rec.clone();
+        inad_det.determining_policy_ids.insert(String::from("p1"));
+        assert_eq!(
+            inad_det.validate_invariants(),
+            Err(AuthzRecordError::DeterminingPoliciesMismatch)
+        );
+        let mut inad_perm = deny_rec.clone();
+        inad_perm.vector.permit_matched = true;
+        assert_eq!(
+            inad_perm.validate_invariants(),
+            Err(AuthzRecordError::DeterminingPoliciesMismatch)
+        );
+        let mut inad_forb = deny_rec.clone();
+        inad_forb.vector.forbid_absent = false;
+        assert_eq!(
+            inad_forb.validate_invariants(),
+            Err(AuthzRecordError::DeterminingPoliciesMismatch)
+        );
+        let mut inad_diag = deny_rec;
+        inad_diag.vector.diagnostics_empty = false;
+        inad_diag.diagnostic_policy_ids.insert(String::from("p1"));
+        assert_eq!(
+            inad_diag.validate_invariants(),
+            Err(AuthzRecordError::DeterminingPoliciesMismatch)
+        );
         Ok(())
     }
 }

@@ -5,20 +5,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use munio_contracts::authz::{
     AuthzDecision, AuthzDecisionRecord, AuthzDenyReason, AuthzFiveTermVector,
 };
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{
+    AUTHZ_INPUT_DIGEST_PROFILE, DOMAIN_AUTHZ_INPUT_SHA256_TAG, DomainTag, Sha256Digest,
+};
 use munio_contracts::ids::TenantId;
 
 use crate::admissibility::check_admissibility;
 use crate::model::{
-    AuthzInput, AuthzRequest, EntityRecord, EntityUid, Expr, Policy, PolicyEffect, ScopeConstraint,
-    Value,
+    AuthzInput, AuthzRequest, EntityRecord, EntityUid, Expr, HARD_MAX_INPUT_BYTES, Policy,
+    PolicyEffect, ScopeConstraint, Value,
 };
 
 /// Immutable evaluator identifier recorded on every [`AuthzDecisionRecord`].
 pub const EVALUATOR_REVISION: &str = "munio-authz-subset@0.1.0";
-
-/// Deterministic sentinel byte string hashed when canonical input serialization exceeds MCJ-1 bounds.
-const CANONICAL_OVERFLOW_TAG: &[u8] = b"munio:authz:canonical-input-budget-exceeded";
 
 /// Pluggable authorization evaluator trait allowing future verified backends to replace or
 /// shadow the embedded native evaluator behind an identical contract.
@@ -26,31 +25,61 @@ pub trait PolicyEvaluator {
     /// Immutable identifier and version of this evaluator implementation.
     fn revision(&self) -> &'static str;
 
-    /// Evaluate `input` deterministically using the caller-supplied SHA-256 hash function.
-    fn evaluate_with_hasher<F>(&self, input: &AuthzInput, hash_bytes: F) -> AuthzDecisionRecord
+    /// Evaluate `input` deterministically using the caller-supplied fallible domain-separated
+    /// SHA-256 hash function.
+    fn evaluate_with_hasher<F, E>(&self, input: &AuthzInput, hash_domain: F) -> AuthzDecisionRecord
     where
-        F: Fn(&[u8]) -> Sha256Digest;
+        F: Fn(DomainTag<'_>, &[u8]) -> Result<Sha256Digest, E>;
 }
 
 /// Embedded pure-Rust fail-closed policy evaluator for the admitted authorization subset.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativePolicyEvaluator;
 
-/// Convenience entry point executing [`NativePolicyEvaluator`] with a caller-supplied SHA-256 hasher.
+/// Convenience entry point executing [`NativePolicyEvaluator`] with a caller-supplied fallible
+/// domain-separated SHA-256 hasher.
 #[must_use]
-pub fn evaluate<F>(input: &AuthzInput, hash_bytes: F) -> AuthzDecisionRecord
+pub fn evaluate<F, E>(input: &AuthzInput, hash_domain: F) -> AuthzDecisionRecord
 where
-    F: Fn(&[u8]) -> Sha256Digest,
+    F: Fn(DomainTag<'_>, &[u8]) -> Result<Sha256Digest, E>,
 {
-    NativePolicyEvaluator.evaluate_with_hasher(input, hash_bytes)
+    NativePolicyEvaluator.evaluate_with_hasher(input, hash_domain)
 }
 
+/// Order-independent tenant lookup for rejected inputs: returns the unique tenant when every
+/// matching entity record agrees on the same tenant, or [`TenantId::nil()`] if absent or
+/// conflicting across duplicate records.
 fn find_entity_tenant(input: &AuthzInput, uid: &EntityUid) -> TenantId {
-    input
-        .entities
-        .iter()
-        .find(|e| e.uid == *uid)
-        .map_or_else(TenantId::nil, |e| e.tenant.clone())
+    let mut found: Option<&TenantId> = None;
+    for entity in &input.entities {
+        if entity.uid == *uid {
+            match found {
+                None => found = Some(&entity.tenant),
+                Some(prev) if *prev == entity.tenant => {}
+                Some(_) => return TenantId::nil(),
+            }
+        }
+    }
+    found.cloned().unwrap_or_else(TenantId::nil)
+}
+
+fn try_bounded_audit_digest<F, E>(
+    input: &AuthzInput,
+    hash_domain: &F,
+) -> (Option<Sha256Digest>, Option<String>)
+where
+    F: Fn(DomainTag<'_>, &[u8]) -> Result<Sha256Digest, E>,
+{
+    let Ok(canonical) = input.to_canonical_json() else {
+        return (None, None);
+    };
+    if canonical.len() > HARD_MAX_INPUT_BYTES {
+        return (None, None);
+    }
+    match hash_domain(DOMAIN_AUTHZ_INPUT_SHA256_TAG, canonical.as_bytes()) {
+        Ok(digest) => (Some(digest), Some(AUTHZ_INPUT_DIGEST_PROFILE.to_owned())),
+        Err(_) => (None, None),
+    }
 }
 
 /// Return `true` iff `candidate == ancestor` or `ancestor` is reachable via parent edges.
@@ -198,23 +227,18 @@ impl PolicyEvaluator for NativePolicyEvaluator {
         EVALUATOR_REVISION
     }
 
-    fn evaluate_with_hasher<F>(&self, input: &AuthzInput, hash_bytes: F) -> AuthzDecisionRecord
+    fn evaluate_with_hasher<F, E>(&self, input: &AuthzInput, hash_domain: F) -> AuthzDecisionRecord
     where
-        F: Fn(&[u8]) -> Sha256Digest,
+        F: Fn(DomainTag<'_>, &[u8]) -> Result<Sha256Digest, E>,
     {
-        let canonical = input.to_canonical_json().ok();
-        let input_digest = match &canonical {
-            Some(text) => hash_bytes(text.as_bytes()),
-            None => hash_bytes(CANONICAL_OVERFLOW_TAG),
-        };
-        let canonical_len = canonical.as_ref().map(String::len);
-
-        let admitted = match check_admissibility(input, canonical_len) {
+        let admitted = match check_admissibility(input, &hash_domain) {
             Ok(snapshot) => snapshot,
             Err(reason) => {
                 let principal_tenant = find_entity_tenant(input, &input.request.principal);
                 let resource_tenant = find_entity_tenant(input, &input.request.resource);
                 let tenant_equal = principal_tenant == resource_tenant;
+                let (input_digest, input_digest_profile) =
+                    try_bounded_audit_digest(input, &hash_domain);
                 return AuthzDecisionRecord {
                     decision: AuthzDecision::Deny,
                     deny_reason: Some(reason),
@@ -230,6 +254,7 @@ impl PolicyEvaluator for NativePolicyEvaluator {
                     determining_policy_ids: BTreeSet::new(),
                     diagnostic_policy_ids: BTreeSet::new(),
                     input_digest,
+                    input_digest_profile,
                     evaluator_revision: self.revision().to_owned(),
                 };
             }
@@ -299,7 +324,8 @@ impl PolicyEvaluator for NativePolicyEvaluator {
             resource_tenant,
             determining_policy_ids,
             diagnostic_policy_ids,
-            input_digest,
+            input_digest: Some(admitted.input_digest),
+            input_digest_profile: Some(AUTHZ_INPUT_DIGEST_PROFILE.to_owned()),
             evaluator_revision: self.revision().to_owned(),
         }
     }
@@ -307,17 +333,44 @@ impl PolicyEvaluator for NativePolicyEvaluator {
 
 #[cfg(test)]
 mod tests {
+    use munio_contracts::digest::{
+        DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG, DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
+    };
+
     use super::*;
     use crate::model::{
         ActionSchema, AttrType, AuthzSchema, EntitySchema, EvalBudget, SnapshotRevisions,
+        canonical_policies_json,
     };
 
-    fn test_hash(bytes: &[u8]) -> Sha256Digest {
-        let mut out = [0u8; 32];
-        for (idx, &b) in bytes.iter().enumerate() {
-            out[idx % 32] ^= b.wrapping_add(u8::try_from(idx % 251).unwrap_or(0));
+    fn test_hash_domain(tag: DomainTag<'_>, bytes: &[u8]) -> Result<Sha256Digest, ()> {
+        let mut state = [0x5Au8; 32];
+        for (idx, &b) in tag.as_bytes().iter().chain(bytes.iter()).enumerate() {
+            let slot = idx % 32;
+            let prev = state[(slot + 31) % 32];
+            state[slot] = state[slot].wrapping_mul(33).wrapping_add(b) ^ prev.rotate_left(3);
         }
-        Sha256Digest::from_bytes(out)
+        Ok(Sha256Digest::from_bytes(state))
+    }
+
+    fn sync_revisions(input: &mut AuthzInput) -> Result<(), Box<dyn std::error::Error>> {
+        let schema_json = input.schema.to_canonical_json()?;
+        let policies_json = canonical_policies_json(&input.policies)?;
+        let expected_schema_digest = test_hash_domain(
+            DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
+            schema_json.as_bytes(),
+        )
+        .map_err(|()| "schema hash failed")?;
+        let expected_policy_digest = test_hash_domain(
+            DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
+            policies_json.as_bytes(),
+        )
+        .map_err(|()| "policy hash failed")?;
+        input.revisions = SnapshotRevisions {
+            expected_policy_digest,
+            expected_schema_digest,
+        };
+        Ok(())
     }
 
     fn fixture() -> Result<AuthzInput, Box<dyn std::error::Error>> {
@@ -354,7 +407,7 @@ mod tests {
             },
         )]);
 
-        Ok(AuthzInput {
+        let mut input = AuthzInput {
             schema: AuthzSchema {
                 entity_types,
                 actions,
@@ -416,22 +469,27 @@ mod tests {
             },
             revisions: SnapshotRevisions {
                 expected_policy_digest: d,
-                actual_policy_digest: d,
                 expected_schema_digest: d,
-                actual_schema_digest: d,
             },
             budget: EvalBudget::default(),
-        })
+        };
+        sync_revisions(&mut input)?;
+        Ok(input)
     }
 
     #[test]
     fn evaluates_permit_forbid_diagnostics_short_circuit_and_cross_type_eq()
     -> Result<(), Box<dyn std::error::Error>> {
         let base = fixture()?;
-        let allow = evaluate(&base, test_hash);
+        let allow = evaluate(&base, test_hash_domain);
         assert_eq!(allow.decision, AuthzDecision::Allow);
         assert_eq!(allow.deny_reason, None);
         assert_eq!(allow.validate_invariants(), Ok(()));
+        assert!(allow.input_digest.is_some());
+        assert_eq!(
+            allow.input_digest_profile.as_deref(),
+            Some(AUTHZ_INPUT_DIGEST_PROFILE)
+        );
         assert_eq!(
             allow.determining_policy_ids,
             BTreeSet::from(["p-allow".to_owned()])
@@ -453,7 +511,8 @@ mod tests {
                 rhs: Box::new(Expr::ContextAttr("opt".to_owned())),
             }))),
         });
-        let sc_rec = evaluate(&sc, test_hash);
+        sync_revisions(&mut sc)?;
+        let sc_rec = evaluate(&sc, test_hash_domain);
         assert_eq!(sc_rec.decision, AuthzDecision::Allow);
         assert!(sc_rec.diagnostic_policy_ids.is_empty());
 
@@ -463,7 +522,8 @@ mod tests {
             lhs: Box::new(Expr::Int(1)),
             rhs: Box::new(Expr::String("1".to_owned())),
         })));
-        let xtype_rec = evaluate(&xtype, test_hash);
+        sync_revisions(&mut xtype)?;
+        let xtype_rec = evaluate(&xtype, test_hash_domain);
         assert_eq!(xtype_rec.decision, AuthzDecision::Allow);
         assert!(xtype_rec.diagnostic_policy_ids.is_empty());
 
@@ -480,7 +540,8 @@ mod tests {
                 attr: "note".to_owned(),
             }),
         });
-        let diag_rec = evaluate(&diag, test_hash);
+        sync_revisions(&mut diag)?;
+        let diag_rec = evaluate(&diag, test_hash_domain);
         assert_eq!(diag_rec.decision, AuthzDecision::Deny);
         assert_eq!(diag_rec.deny_reason, Some(AuthzDenyReason::DiagnosticError));
         assert_eq!(
@@ -499,7 +560,8 @@ mod tests {
             resource: ScopeConstraint::Any,
             condition: None,
         });
-        let forbid_rec = evaluate(&forbid, test_hash);
+        sync_revisions(&mut forbid)?;
+        let forbid_rec = evaluate(&forbid, test_hash_domain);
         assert_eq!(forbid_rec.decision, AuthzDecision::Deny);
         assert_eq!(
             forbid_rec.deny_reason,
@@ -514,7 +576,7 @@ mod tests {
         // Cross-tenant request denied with TenantMismatch.
         let mut xten = base.clone();
         xten.entities[3].tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac")?;
-        let xten_rec = evaluate(&xten, test_hash);
+        let xten_rec = evaluate(&xten, test_hash_domain);
         assert_eq!(xten_rec.decision, AuthzDecision::Deny);
         assert_eq!(xten_rec.deny_reason, Some(AuthzDenyReason::TenantMismatch));
         assert_eq!(xten_rec.validate_invariants(), Ok(()));
@@ -522,7 +584,8 @@ mod tests {
         // Default deny when zero permits match.
         let mut no_perm = base;
         no_perm.policies.clear();
-        let no_perm_rec = evaluate(&no_perm, test_hash);
+        sync_revisions(&mut no_perm)?;
+        let no_perm_rec = evaluate(&no_perm, test_hash_domain);
         assert_eq!(no_perm_rec.decision, AuthzDecision::Deny);
         assert_eq!(no_perm_rec.deny_reason, Some(AuthzDenyReason::DefaultDeny));
         assert_eq!(no_perm_rec.validate_invariants(), Ok(()));
@@ -592,7 +655,8 @@ mod tests {
         for expr in bad_exprs {
             let mut case = base.clone();
             case.policies[0].condition = Some(expr);
-            let rec = evaluate(&case, test_hash);
+            sync_revisions(&mut case)?;
+            let rec = evaluate(&case, test_hash_domain);
             assert_eq!(rec.decision, AuthzDecision::Deny);
             assert_eq!(rec.deny_reason, Some(AuthzDenyReason::DiagnosticError));
             assert_eq!(rec.validate_invariants(), Ok(()));
@@ -601,7 +665,7 @@ mod tests {
         // Inadmissible input with missing resource falls back to nil tenant and passes invariants.
         let mut missing_res = base.clone();
         missing_res.entities.pop();
-        let rec = evaluate(&missing_res, test_hash);
+        let rec = evaluate(&missing_res, test_hash_domain);
         assert_eq!(rec.decision, AuthzDecision::Deny);
         assert_eq!(
             rec.deny_reason,
@@ -628,6 +692,144 @@ mod tests {
     }
 
     #[test]
+    fn handles_tamper_deep_ast_hasher_failure_and_conflicting_duplicate_entities()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = fixture()?;
+
+        // Policy tamper -> StaleSnapshot.
+        let mut tampered_pol = base.clone();
+        tampered_pol.policies[0].condition = None;
+        let rec = evaluate(&tampered_pol, test_hash_domain);
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::StaleSnapshot));
+        assert_eq!(rec.validate_invariants(), Ok(()));
+
+        // Schema tamper -> StaleSnapshot.
+        let mut tampered_sch = base.clone();
+        tampered_sch
+            .schema
+            .entity_types
+            .insert("Audit".to_owned(), EntitySchema::default());
+        let rec = evaluate(&tampered_sch, test_hash_domain);
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::StaleSnapshot));
+        assert_eq!(rec.validate_invariants(), Ok(()));
+
+        // Deep AST (20_000 nodes) -> BudgetExhausted with input_digest == None (no stack overflow).
+        let mut deep = base.clone();
+        let mut expr = Expr::Bool(true);
+        for _ in 1..20_000 {
+            expr = Expr::Not(Box::new(expr));
+        }
+        deep.policies[0].condition = Some(expr);
+        let deep_rec = evaluate(&deep, test_hash_domain);
+        assert_eq!(deep_rec.decision, AuthzDecision::Deny);
+        assert_eq!(deep_rec.deny_reason, Some(AuthzDenyReason::BudgetExhausted));
+        assert_eq!(deep_rec.input_digest, None);
+        assert_eq!(deep_rec.input_digest_profile, None);
+        assert_eq!(deep_rec.validate_invariants(), Ok(()));
+
+        // Failing hasher -> BudgetExhausted with input_digest == None.
+        let fail_hash = |_tag: DomainTag<'_>,
+                         _bytes: &[u8]|
+         -> Result<Sha256Digest, &'static str> { Err("hash failed") };
+        let fail_rec = evaluate(&base, fail_hash);
+        assert_eq!(fail_rec.decision, AuthzDecision::Deny);
+        assert_eq!(fail_rec.deny_reason, Some(AuthzDenyReason::BudgetExhausted));
+        assert_eq!(fail_rec.input_digest, None);
+        assert_eq!(fail_rec.input_digest_profile, None);
+        assert_eq!(fail_rec.validate_invariants(), Ok(()));
+
+        // Duplicate conflicting-tenant entities in both orders yield identical TenantId::nil().
+        let t2 = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac")?;
+        let mut dup_a = base.clone();
+        let mut conflicting = dup_a.entities[0].clone();
+        conflicting.tenant = t2;
+        dup_a.entities.push(conflicting);
+        let mut dup_b = dup_a.clone();
+        dup_b.entities.reverse();
+
+        let rec_a = evaluate(&dup_a, test_hash_domain);
+        let rec_b = evaluate(&dup_b, test_hash_domain);
+        assert_eq!(rec_a.deny_reason, Some(AuthzDenyReason::Validation));
+        assert_eq!(rec_a.principal_tenant, TenantId::nil());
+        assert_eq!(rec_b.principal_tenant, TenantId::nil());
+        assert_eq!(rec_a, rec_b);
+        assert_eq!(rec_a.to_canonical_json(), rec_b.to_canonical_json());
+
+        // Duplicate same-tenant entities still resolve unambiguously to that tenant.
+        let mut dup_same = base;
+        let same_copy = dup_same.entities[0].clone();
+        dup_same.entities.push(same_copy);
+        let rec_same = evaluate(&dup_same, test_hash_domain);
+        assert_eq!(rec_same.deny_reason, Some(AuthzDenyReason::Validation));
+        assert_eq!(rec_same.principal_tenant, dup_same.entities[0].tenant);
+
+        // Exact HARD_MAX_INPUT_BYTES boundary for bounded audit digest:
+        // canonical.len() == HARD_MAX_INPUT_BYTES produces input_digest Some(_);
+        // canonical.len() == HARD_MAX_INPUT_BYTES + 1 omits input_digest.
+        let mut exact_bytes = fixture()?;
+        exact_bytes.budget.max_input_bytes = HARD_MAX_INPUT_BYTES;
+        if let Some(user_schema) = exact_bytes.schema.entity_types.get_mut("User") {
+            user_schema.attrs.insert("pad".to_owned(), AttrType::String);
+        }
+        exact_bytes.entities[0]
+            .attrs
+            .insert("pad".to_owned(), Value::String(String::new()));
+        sync_revisions(&mut exact_bytes)?;
+        let base_len = exact_bytes.to_canonical_json()?.len();
+        let pad_len = HARD_MAX_INPUT_BYTES.saturating_sub(base_len);
+        exact_bytes.entities[0]
+            .attrs
+            .insert("pad".to_owned(), Value::String("a".repeat(pad_len)));
+        assert_eq!(exact_bytes.to_canonical_json()?.len(), HARD_MAX_INPUT_BYTES);
+        let at_limit = evaluate(&exact_bytes, test_hash_domain);
+        assert_eq!(at_limit.decision, AuthzDecision::Allow);
+        assert!(at_limit.input_digest.is_some());
+        assert_eq!(
+            at_limit.input_digest_profile.as_deref(),
+            Some(AUTHZ_INPUT_DIGEST_PROFILE)
+        );
+
+        // An inadmissible input at the exact HARD_MAX_INPUT_BYTES boundary still receives an
+        // audit digest through `try_bounded_audit_digest`.
+        let mut exact_inadmissible = exact_bytes.clone();
+        exact_inadmissible.revisions.expected_policy_digest = Sha256Digest::from_bytes([0u8; 32]);
+        assert_eq!(
+            exact_inadmissible.to_canonical_json()?.len(),
+            HARD_MAX_INPUT_BYTES
+        );
+        let at_limit_inadmissible = evaluate(&exact_inadmissible, test_hash_domain);
+        assert_eq!(at_limit_inadmissible.decision, AuthzDecision::Deny);
+        assert_eq!(
+            at_limit_inadmissible.deny_reason,
+            Some(AuthzDenyReason::StaleSnapshot)
+        );
+        assert!(at_limit_inadmissible.input_digest.is_some());
+        assert_eq!(
+            at_limit_inadmissible.input_digest_profile.as_deref(),
+            Some(AUTHZ_INPUT_DIGEST_PROFILE)
+        );
+
+        exact_bytes.entities[0]
+            .attrs
+            .insert("pad".to_owned(), Value::String("a".repeat(pad_len + 1)));
+        assert_eq!(
+            exact_bytes.to_canonical_json()?.len(),
+            HARD_MAX_INPUT_BYTES + 1
+        );
+        let over_limit = evaluate(&exact_bytes, test_hash_domain);
+        assert_eq!(over_limit.decision, AuthzDecision::Deny);
+        assert_eq!(
+            over_limit.deny_reason,
+            Some(AuthzDenyReason::BudgetExhausted)
+        );
+        assert_eq!(over_limit.input_digest, None);
+        assert_eq!(over_limit.input_digest_profile, None);
+        Ok(())
+    }
+
+    #[test]
     fn enforces_scope_mismatches_and_hierarchy_membership_boundaries()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut base = fixture()?;
@@ -643,21 +845,31 @@ mod tests {
             attrs: BTreeMap::new(),
         });
         base.policies[0].condition = None;
+        sync_revisions(&mut base)?;
 
         // Reflexive (User::alice in User::alice) -> Allow.
         let mut refl = base.clone();
         refl.policies[0].principal = ScopeConstraint::In(EntityUid::new("User", "alice"));
-        assert_eq!(evaluate(&refl, test_hash).decision, AuthzDecision::Allow);
+        sync_revisions(&mut refl)?;
+        assert_eq!(
+            evaluate(&refl, test_hash_domain).decision,
+            AuthzDecision::Allow
+        );
 
         // Transitive grandparent (User::alice -> Group::ops -> Group::root) -> Allow.
         let mut trans = base.clone();
         trans.policies[0].principal = ScopeConstraint::In(EntityUid::new("Group", "root"));
-        assert_eq!(evaluate(&trans, test_hash).decision, AuthzDecision::Allow);
+        sync_revisions(&mut trans)?;
+        assert_eq!(
+            evaluate(&trans, test_hash_domain).decision,
+            AuthzDecision::Allow
+        );
 
         // Non-member group (User::alice not in Group::other) -> DefaultDeny.
         let mut non_member = base.clone();
         non_member.policies[0].principal = ScopeConstraint::In(EntityUid::new("Group", "other"));
-        let nm = evaluate(&non_member, test_hash);
+        sync_revisions(&mut non_member)?;
+        let nm = evaluate(&non_member, test_hash_domain);
         assert_eq!(nm.decision, AuthzDecision::Deny);
         assert_eq!(nm.deny_reason, Some(AuthzDenyReason::DefaultDeny));
 
@@ -666,7 +878,8 @@ mod tests {
         bad_action.policies[0].principal = ScopeConstraint::Equals(EntityUid::new("User", "alice"));
         bad_action.policies[0].action = ScopeConstraint::Equals(EntityUid::new("Action", "apply"));
         bad_action.policies[0].resource = ScopeConstraint::Equals(EntityUid::new("Plan", "p1"));
-        let ba = evaluate(&bad_action, test_hash);
+        sync_revisions(&mut bad_action)?;
+        let ba = evaluate(&bad_action, test_hash_domain);
         assert_eq!(ba.decision, AuthzDecision::Deny);
         assert_eq!(ba.deny_reason, Some(AuthzDenyReason::DefaultDeny));
 
@@ -675,7 +888,8 @@ mod tests {
         bad_res.policies[0].principal = ScopeConstraint::Equals(EntityUid::new("User", "alice"));
         bad_res.policies[0].action = ScopeConstraint::Equals(EntityUid::new("Action", "validate"));
         bad_res.policies[0].resource = ScopeConstraint::Equals(EntityUid::new("Plan", "other"));
-        let br = evaluate(&bad_res, test_hash);
+        sync_revisions(&mut bad_res)?;
+        let br = evaluate(&bad_res, test_hash_domain);
         assert_eq!(br.decision, AuthzDecision::Deny);
         assert_eq!(br.deny_reason, Some(AuthzDenyReason::DefaultDeny));
         Ok(())

@@ -8,19 +8,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use munio_authz::{
     ActionSchema, AttrType, AuthzInput, AuthzRequest, AuthzSchema, EntityRecord, EntitySchema,
-    EntityUid, EvalBudget, Expr, HARD_MAX_NESTING_DEPTH, Policy, PolicyEffect, ScopeConstraint,
-    SnapshotRevisions, Value, evaluate,
+    EntityUid, EvalBudget, Expr, HARD_MAX_ENTITIES, HARD_MAX_NESTING_DEPTH, HARD_MAX_POLICIES,
+    Policy, PolicyEffect, ScopeConstraint, SnapshotRevisions, Value, canonical_policies_json,
+    evaluate,
 };
 use munio_authz_ref::{
     RefActionSchema, RefAttrType, RefAuthzInput, RefBudget, RefDecision, RefDenyReason,
-    RefEntityRecord, RefEntitySchema, RefEntityUid, RefExpr, RefPolicy, RefPolicyEffect,
-    RefRequest, RefSchema, RefScopeConstraint, RefSnapshotRevisions, RefValue,
+    RefDerivedDigests, RefEntityRecord, RefEntitySchema, RefEntityUid, RefExpr, RefPolicy,
+    RefPolicyEffect, RefRequest, RefSchema, RefScopeConstraint, RefSnapshotRevisions, RefValue,
 };
 use munio_contracts::authz::{AuthzDecision, AuthzDenyReason};
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{AUTHZ_INPUT_DIGEST_PROFILE, Sha256Digest};
 use munio_contracts::ids::TenantId;
 use munio_contracts::mcj1::{JsonValue, parse as mcj1_parse};
-use munio_crypto::digest::sha256;
+use munio_crypto::digest::{
+    DigestError, try_digest_authz_policy_snapshot, try_digest_authz_schema_snapshot,
+    try_sha256_domain,
+};
 use munio_kernel::authz_gate::{AuthzGateInput, decide, decide_record};
 
 const TENANT_A: &str = "0193a8b2-7c4d-7e01-8a9b-0123456789ab";
@@ -67,46 +71,123 @@ fn to_ref_scope(s: &ScopeConstraint) -> RefScopeConstraint {
     }
 }
 
-fn to_ref_expr(e: &Expr) -> RefExpr {
-    match e {
-        Expr::Bool(b) => RefExpr::Bool(*b),
-        Expr::Int(i) => RefExpr::Int(*i),
-        Expr::String(s) => RefExpr::String(s.clone()),
-        Expr::Entity(u) => RefExpr::Entity(to_ref_uid(u)),
-        Expr::Principal => RefExpr::Principal,
-        Expr::Action => RefExpr::Action,
-        Expr::Resource => RefExpr::Resource,
-        Expr::ContextAttr(k) => RefExpr::ContextAttr(k.clone()),
-        Expr::GetAttr { target, attr } => RefExpr::GetAttr {
-            target: Box::new(to_ref_expr(target)),
-            attr: attr.clone(),
-        },
-        Expr::HasAttr { target, attr } => RefExpr::HasAttr {
-            target: Box::new(to_ref_expr(target)),
-            attr: attr.clone(),
-        },
-        Expr::In { lhs, rhs } => RefExpr::In {
-            lhs: Box::new(to_ref_expr(lhs)),
-            rhs: Box::new(to_ref_expr(rhs)),
-        },
-        Expr::Eq { lhs, rhs } => RefExpr::Eq {
-            lhs: Box::new(to_ref_expr(lhs)),
-            rhs: Box::new(to_ref_expr(rhs)),
-        },
-        Expr::Not(inner) => RefExpr::Not(Box::new(to_ref_expr(inner))),
-        Expr::And { lhs, rhs } => RefExpr::And {
-            lhs: Box::new(to_ref_expr(lhs)),
-            rhs: Box::new(to_ref_expr(rhs)),
-        },
-        Expr::Or { lhs, rhs } => RefExpr::Or {
-            lhs: Box::new(to_ref_expr(lhs)),
-            rhs: Box::new(to_ref_expr(rhs)),
-        },
-        Expr::ExtensionCall { name, args } => RefExpr::ExtensionCall {
-            name: name.clone(),
-            args: args.iter().map(to_ref_expr).collect(),
-        },
+enum ToRefExprFrame<'a> {
+    Visit(&'a Expr),
+    BuildGetAttr(&'a str),
+    BuildHasAttr(&'a str),
+    BuildIn,
+    BuildEq,
+    BuildNot,
+    BuildAnd,
+    BuildOr,
+    BuildExt { name: &'a str, arg_count: usize },
+}
+
+fn to_ref_expr(root: &Expr) -> RefExpr {
+    let mut work: Vec<ToRefExprFrame<'_>> = vec![ToRefExprFrame::Visit(root)];
+    let mut out: Vec<RefExpr> = Vec::new();
+    while let Some(frame) = work.pop() {
+        match frame {
+            ToRefExprFrame::Visit(e) => match e {
+                Expr::Bool(b) => out.push(RefExpr::Bool(*b)),
+                Expr::Int(i) => out.push(RefExpr::Int(*i)),
+                Expr::String(s) => out.push(RefExpr::String(s.clone())),
+                Expr::Entity(u) => out.push(RefExpr::Entity(to_ref_uid(u))),
+                Expr::Principal => out.push(RefExpr::Principal),
+                Expr::Action => out.push(RefExpr::Action),
+                Expr::Resource => out.push(RefExpr::Resource),
+                Expr::ContextAttr(k) => out.push(RefExpr::ContextAttr(k.clone())),
+                Expr::GetAttr { target, attr } => {
+                    work.push(ToRefExprFrame::BuildGetAttr(attr.as_str()));
+                    work.push(ToRefExprFrame::Visit(target));
+                }
+                Expr::HasAttr { target, attr } => {
+                    work.push(ToRefExprFrame::BuildHasAttr(attr.as_str()));
+                    work.push(ToRefExprFrame::Visit(target));
+                }
+                Expr::In { lhs, rhs } => {
+                    work.push(ToRefExprFrame::BuildIn);
+                    work.push(ToRefExprFrame::Visit(rhs));
+                    work.push(ToRefExprFrame::Visit(lhs));
+                }
+                Expr::Eq { lhs, rhs } => {
+                    work.push(ToRefExprFrame::BuildEq);
+                    work.push(ToRefExprFrame::Visit(rhs));
+                    work.push(ToRefExprFrame::Visit(lhs));
+                }
+                Expr::Not(inner) => {
+                    work.push(ToRefExprFrame::BuildNot);
+                    work.push(ToRefExprFrame::Visit(inner));
+                }
+                Expr::And { lhs, rhs } => {
+                    work.push(ToRefExprFrame::BuildAnd);
+                    work.push(ToRefExprFrame::Visit(rhs));
+                    work.push(ToRefExprFrame::Visit(lhs));
+                }
+                Expr::Or { lhs, rhs } => {
+                    work.push(ToRefExprFrame::BuildOr);
+                    work.push(ToRefExprFrame::Visit(rhs));
+                    work.push(ToRefExprFrame::Visit(lhs));
+                }
+                Expr::ExtensionCall { name, args } => {
+                    work.push(ToRefExprFrame::BuildExt {
+                        name: name.as_str(),
+                        arg_count: args.len(),
+                    });
+                    for arg in args.iter().rev() {
+                        work.push(ToRefExprFrame::Visit(arg));
+                    }
+                }
+            },
+            ToRefExprFrame::BuildGetAttr(attr) => {
+                let target = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                out.push(RefExpr::GetAttr {
+                    target,
+                    attr: attr.to_owned(),
+                });
+            }
+            ToRefExprFrame::BuildHasAttr(attr) => {
+                let target = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                out.push(RefExpr::HasAttr {
+                    target,
+                    attr: attr.to_owned(),
+                });
+            }
+            ToRefExprFrame::BuildIn => {
+                let rhs = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                let lhs = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                out.push(RefExpr::In { lhs, rhs });
+            }
+            ToRefExprFrame::BuildEq => {
+                let rhs = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                let lhs = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                out.push(RefExpr::Eq { lhs, rhs });
+            }
+            ToRefExprFrame::BuildNot => {
+                let inner = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                out.push(RefExpr::Not(inner));
+            }
+            ToRefExprFrame::BuildAnd => {
+                let rhs = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                let lhs = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                out.push(RefExpr::And { lhs, rhs });
+            }
+            ToRefExprFrame::BuildOr => {
+                let rhs = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                let lhs = Box::new(out.pop().unwrap_or(RefExpr::Bool(false)));
+                out.push(RefExpr::Or { lhs, rhs });
+            }
+            ToRefExprFrame::BuildExt { name, arg_count } => {
+                let start = out.len().saturating_sub(arg_count);
+                let args = out.split_off(start);
+                out.push(RefExpr::ExtensionCall {
+                    name: name.to_owned(),
+                    args,
+                });
+            }
+        }
     }
+    out.pop().unwrap_or(RefExpr::Bool(false))
 }
 
 fn to_ref_input(input: &AuthzInput) -> RefAuthzInput {
@@ -194,9 +275,7 @@ fn to_ref_input(input: &AuthzInput) -> RefAuthzInput {
     };
     let revisions = RefSnapshotRevisions {
         expected_policy_digest: *input.revisions.expected_policy_digest.as_bytes(),
-        actual_policy_digest: *input.revisions.actual_policy_digest.as_bytes(),
         expected_schema_digest: *input.revisions.expected_schema_digest.as_bytes(),
-        actual_schema_digest: *input.revisions.actual_schema_digest.as_bytes(),
     };
     let budget = RefBudget {
         max_input_bytes: input.budget.max_input_bytes,
@@ -245,18 +324,51 @@ fn map_reason(r: AuthzDenyReason) -> Result<RefDenyReason, String> {
     }
 }
 
+fn derive_ref_digests(input: &AuthzInput) -> RefDerivedDigests {
+    let actual_schema_digest = input
+        .schema
+        .to_canonical_json()
+        .ok()
+        .and_then(|s| try_digest_authz_schema_snapshot(s.as_bytes()).ok())
+        .map(|d| *d.as_bytes());
+    let actual_policy_digest = canonical_policies_json(&input.policies)
+        .ok()
+        .and_then(|s| try_digest_authz_policy_snapshot(s.as_bytes()).ok())
+        .map(|d| *d.as_bytes());
+    RefDerivedDigests {
+        actual_policy_digest,
+        actual_schema_digest,
+    }
+}
+
+fn sync_snapshot_revisions(input: &mut AuthzInput) -> Result<(), String> {
+    let schema_json = input
+        .schema
+        .to_canonical_json()
+        .map_err(|e| format!("schema canonical json failed: {e}"))?;
+    let policy_json = canonical_policies_json(&input.policies)
+        .map_err(|e| format!("policy canonical json failed: {e}"))?;
+    input.revisions.expected_schema_digest =
+        try_digest_authz_schema_snapshot(schema_json.as_bytes())
+            .map_err(|e| format!("schema snapshot digest failed: {e}"))?;
+    input.revisions.expected_policy_digest =
+        try_digest_authz_policy_snapshot(policy_json.as_bytes())
+            .map_err(|e| format!("policy snapshot digest failed: {e}"))?;
+    Ok(())
+}
+
 fn assert_differential_agreement(
     label: &str,
     input: &AuthzInput,
 ) -> Result<munio_contracts::authz::AuthzDecisionRecord, String> {
-    let rec = evaluate(input, sha256);
+    let rec = evaluate(input, try_sha256_domain);
     rec.validate_invariants()
         .map_err(|e| format!("{label}: record failed validate_invariants: {e}"))?;
 
     let canonical_json = input.to_canonical_json().ok();
     let canonical_len = canonical_json.as_ref().map(String::len);
     let ref_input = to_ref_input(input);
-    let ref_rec = munio_authz_ref::evaluate(&ref_input, canonical_len);
+    let ref_rec = munio_authz_ref::evaluate(&ref_input, canonical_len, derive_ref_digests(input));
 
     if map_decision(rec.decision) != ref_rec.decision {
         return Err(format!(
@@ -330,7 +442,7 @@ fn assert_differential_agreement(
     }
 
     // Determinism check: second evaluation produces byte-identical canonical decision JSON.
-    let rec2 = evaluate(input, sha256);
+    let rec2 = evaluate(input, try_sha256_domain);
     let rec_json1 = rec
         .to_canonical_json()
         .map_err(|e| format!("{label}: decision canonical json failed: {e}"))?;
@@ -345,7 +457,7 @@ fn assert_differential_agreement(
     if let Some(json_str) = canonical_json
         && let Ok(roundtripped) = AuthzInput::from_json_str(&json_str)
     {
-        let rec_rt = evaluate(&roundtripped, sha256);
+        let rec_rt = evaluate(&roundtripped, try_sha256_domain);
         let rec_rt_json = rec_rt
             .to_canonical_json()
             .map_err(|e| format!("{label}: roundtrip decision json failed: {e}"))?;
@@ -496,7 +608,7 @@ fn baseline_input() -> Result<AuthzInput, String> {
         },
     ];
 
-    Ok(AuthzInput {
+    let mut input = AuthzInput {
         schema: AuthzSchema {
             entity_types,
             actions,
@@ -524,12 +636,12 @@ fn baseline_input() -> Result<AuthzInput, String> {
         },
         revisions: SnapshotRevisions {
             expected_policy_digest: d_pol,
-            actual_policy_digest: d_pol,
             expected_schema_digest: d_sch,
-            actual_schema_digest: d_sch,
         },
         budget: EvalBudget::default(),
-    })
+    };
+    sync_snapshot_revisions(&mut input)?;
+    Ok(input)
 }
 
 fn nested_not(depth: usize) -> Expr {
@@ -1300,10 +1412,10 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
         ));
     }
 
-    // 55: stale policy digest -> StaleSnapshot
+    // 55: stale policy digest (tampered policy without updating expected digest) -> StaleSnapshot
     {
         let mut inp = baseline_input()?;
-        inp.revisions.actual_policy_digest = Sha256Digest::from_bytes([0x99; 32]);
+        inp.policies[0].condition = None;
         vectors.push((
             "55-deny-stale-policy-digest",
             inp,
@@ -1312,10 +1424,16 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
         ));
     }
 
-    // 56: stale schema digest -> StaleSnapshot
+    // 56: stale schema digest (tampered schema without updating expected digest) -> StaleSnapshot
     {
         let mut inp = baseline_input()?;
-        inp.revisions.actual_schema_digest = Sha256Digest::from_bytes([0x88; 32]);
+        inp.schema.entity_types.insert(
+            "TamperedType".to_owned(),
+            EntitySchema {
+                attrs: BTreeMap::new(),
+                allowed_parent_types: BTreeSet::new(),
+            },
+        );
         vectors.push((
             "56-deny-stale-schema-digest",
             inp,
@@ -1482,7 +1600,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
         let mut inp = baseline_input()?;
         inp.request.principal = EntityUid::new("User", "absent");
         inp.request.context.remove("mfa");
-        inp.revisions.actual_policy_digest = Sha256Digest::from_bytes([0xFE; 32]);
+        inp.revisions.expected_policy_digest = Sha256Digest::from_bytes([0xFE; 32]);
         vectors.push((
             "68-priority-closure-beats-context-and-stale",
             inp,
@@ -1495,7 +1613,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
     {
         let mut inp = baseline_input()?;
         inp.request.context.remove("mfa");
-        inp.revisions.actual_policy_digest = Sha256Digest::from_bytes([0xFE; 32]);
+        inp.revisions.expected_policy_digest = Sha256Digest::from_bytes([0xFE; 32]);
         inp.policies[0].condition = Some(Expr::ExtensionCall {
             name: "ip".to_owned(),
             args: Vec::new(),
@@ -1511,7 +1629,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
     // 70: priority StaleSnapshot beats UnsupportedLanguageFeature
     {
         let mut inp = baseline_input()?;
-        inp.revisions.actual_schema_digest = Sha256Digest::from_bytes([0xFE; 32]);
+        inp.revisions.expected_schema_digest = Sha256Digest::from_bytes([0xFE; 32]);
         inp.policies[0].condition = Some(Expr::ExtensionCall {
             name: "ip".to_owned(),
             args: Vec::new(),
@@ -1522,6 +1640,22 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
             AuthzDecision::Deny,
             Some(AuthzDenyReason::StaleSnapshot),
         ));
+    }
+
+    // Sync expected snapshot digests for every non-stale, within-hard-bounds vector whose
+    // policies/schema were customized.
+    let skip_sync_vectors = [
+        "55-deny-stale-policy-digest",
+        "56-deny-stale-schema-digest",
+        "66-deny-hard-depth-61",
+        "68-priority-closure-beats-context-and-stale",
+        "69-priority-context-beats-stale-and-ext",
+        "70-priority-stale-beats-ext",
+    ];
+    for (name, inp, _, _) in &mut vectors {
+        if !skip_sync_vectors.contains(name) {
+            sync_snapshot_revisions(inp)?;
+        }
     }
 
     assert!(
@@ -1544,10 +1678,97 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
     let base = baseline_input()?;
     let mut reversed = base.clone();
     reversed.entities.reverse();
-    let rec_a = evaluate(&base, sha256);
-    let rec_b = evaluate(&reversed, sha256);
+    let rec_a = evaluate(&base, try_sha256_domain);
+    let rec_b = evaluate(&reversed, try_sha256_domain);
     assert_eq!(rec_a, rec_b);
     assert_eq!(rec_a.to_canonical_json(), rec_b.to_canonical_json());
+
+    Ok(())
+}
+
+#[test]
+fn hardening_regressions_tamper_deep_ast_budget_clamping_hasher_and_duplicate_tenants()
+-> Result<(), String> {
+    // 1. Deeply nested AST (50,000 Not nodes) fails closed with BudgetExhausted and no stack overflow.
+    {
+        let mut inp = baseline_input()?;
+        inp.policies[0].condition = Some(nested_not(50_000));
+        let rec = assert_differential_agreement("deep-50k-ast", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::BudgetExhausted));
+        assert!(rec.input_digest.is_none());
+        assert!(rec.input_digest_profile.is_none());
+    }
+
+    // 2. Caller-widened budgets are clamped to hard ceilings and usize::MAX fails canonical encoding.
+    {
+        let mut inp = baseline_input()?;
+        inp.budget.max_policies = HARD_MAX_POLICIES.saturating_add(500);
+        inp.budget.max_entities = HARD_MAX_ENTITIES.saturating_add(500);
+        // Add HARD_MAX_POLICIES + 1 policies -> clamped ceiling still rejects with BudgetExhausted.
+        let template = inp.policies[0].clone();
+        inp.policies.clear();
+        for idx in 0..=HARD_MAX_POLICIES {
+            let mut p = template.clone();
+            p.id = format!("pol-{idx}");
+            inp.policies.push(p);
+        }
+        assert!(canonical_policies_json(&inp.policies).is_err());
+        let rec = assert_differential_agreement("clamped-policy-ceiling", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::BudgetExhausted));
+
+        let mut unrepresentable = baseline_input()?;
+        unrepresentable.budget.max_input_bytes = usize::MAX;
+        assert!(unrepresentable.to_canonical_json().is_err());
+        let rec_max = evaluate(&unrepresentable, try_sha256_domain);
+        assert_eq!(rec_max.decision, AuthzDecision::Deny);
+        assert_eq!(rec_max.deny_reason, Some(AuthzDenyReason::BudgetExhausted));
+        assert!(rec_max.input_digest.is_none());
+        assert!(rec_max.input_digest_profile.is_none());
+    }
+
+    // 3. Fallible domain hasher error fails closed with BudgetExhausted and omits input_digest.
+    {
+        let inp = baseline_input()?;
+        let rec = evaluate(&inp, |_domain, _payload| Err(DigestError::InputTooLong));
+        rec.validate_invariants()
+            .map_err(|e| format!("failing hasher invariants failed: {e}"))?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::BudgetExhausted));
+        assert!(rec.input_digest.is_none());
+        assert!(rec.input_digest_profile.is_none());
+        assert_eq!(decide_record(&rec), AuthzDecision::Deny);
+
+        // Happy path populates domain-separated input digest and profile.
+        let ok_rec = evaluate(&inp, try_sha256_domain);
+        assert_eq!(ok_rec.decision, AuthzDecision::Allow);
+        assert!(ok_rec.input_digest.is_some());
+        assert_eq!(
+            ok_rec.input_digest_profile.as_deref(),
+            Some(AUTHZ_INPUT_DIGEST_PROFILE)
+        );
+    }
+
+    // 4. Duplicate conflicting-tenant entities produce order-independent nil principal_tenant.
+    {
+        let tb = tenant_b()?;
+        let mut inp_ab = baseline_input()?;
+        let mut dup = inp_ab.entities[0].clone();
+        dup.tenant = tb;
+        inp_ab.entities.push(dup);
+
+        let mut inp_ba = inp_ab.clone();
+        inp_ba.entities.reverse();
+
+        let rec_ab = assert_differential_agreement("dup-tenant-ab", &inp_ab)?;
+        let rec_ba = assert_differential_agreement("dup-tenant-ba", &inp_ba)?;
+        assert_eq!(rec_ab.decision, AuthzDecision::Deny);
+        assert_eq!(rec_ab.deny_reason, Some(AuthzDenyReason::Validation));
+        assert_eq!(rec_ab.principal_tenant, TenantId::nil());
+        assert_eq!(rec_ab, rec_ba);
+        assert_eq!(rec_ab.to_canonical_json(), rec_ba.to_canonical_json());
+    }
 
     Ok(())
 }
@@ -1734,6 +1955,7 @@ fn seeded_differential_fuzz_2048_cases_exact_agreement() -> Result<(), String> {
                 condition,
             });
         }
+        sync_snapshot_revisions(&mut inp)?;
 
         // Inject varied edge-case faults at controlled rates so all branches get heavy coverage.
         match rng.gen_range(24) {
@@ -1773,11 +1995,11 @@ fn seeded_differential_fuzz_2048_cases_exact_agreement() -> Result<(), String> {
             }
             6 => {
                 // Stale policy digest
-                inp.revisions.actual_policy_digest = Sha256Digest::from_bytes([0xAB; 32]);
+                inp.revisions.expected_policy_digest = Sha256Digest::from_bytes([0xAB; 32]);
             }
             7 => {
                 // Stale schema digest
-                inp.revisions.actual_schema_digest = Sha256Digest::from_bytes([0xCD; 32]);
+                inp.revisions.expected_schema_digest = Sha256Digest::from_bytes([0xCD; 32]);
             }
             8 => {
                 // Tight budget

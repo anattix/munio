@@ -11,15 +11,15 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
-use munio_authz::{AuthzInput, evaluate as evaluate_authz};
+use munio_authz::{AuthzInput, EntityUid, SnapshotRevisions, evaluate as evaluate_authz};
 use munio_contracts::authz::{AuthzDecision, AuthzDenyReason};
 use munio_contracts::digest::{
-    CAS_OBJECT_DIGEST_PROFILE, PLAN_CANONICAL_DIGEST_PROFILE, Sha512Digest,
+    CAS_OBJECT_DIGEST_PROFILE, PLAN_CANONICAL_DIGEST_PROFILE, Sha256Digest, Sha512Digest,
 };
 use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
-use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, sha256};
+use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, try_sha256_domain};
 use munio_evidence::ocsf::{JsonBudgetUsage, measure_object_budget, project_to_ocsf};
 use munio_evidence::verifier::validate_evidence_schema_bytes;
 use munio_kernel::authz_gate::decide_record;
@@ -33,6 +33,9 @@ use munio_support_profiles::resolver::{
 
 /// Maximum plan input size accepted from a file or stdin (16 MiB).
 pub const MAX_PLAN_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Required authorization action identifier for `self plan validate --authz-input`.
+const PLAN_VALIDATE_AUTHZ_ACTION_ID: &str = "validate";
 
 /// Borrowed IO streams passed into CLI command handlers for deterministic testing.
 pub struct CliIo<'a> {
@@ -159,7 +162,7 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self plan validate [--expected-sha512 <hex>] [--authz-input <path|->] [--] <path|->  Validate a plan (domain-separated {PLAN_CANONICAL_DIGEST_PROFILE} SHA-512)"
+        "  self plan validate [--expected-sha512 <hex>] [--authz-input <path|-> --expected-policy-sha256 <hex> --expected-schema-sha256 <hex>] [--] <path|->  Validate a plan (domain-separated {PLAN_CANONICAL_DIGEST_PROFILE} SHA-512)"
     )?;
     writeln!(
         out,
@@ -577,10 +580,34 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     write_json_line_with_max_string_bytes(io, &JsonValue::Object(obj), envelope_max_string_bytes)
 }
 
+fn parse_sha256_flag(
+    flag_name: &str,
+    hex: &str,
+    slot: &mut Option<Sha256Digest>,
+    stderr: &mut dyn Write,
+) -> Result<(), MunioExitCode> {
+    if slot.is_some() {
+        let _ = writeln!(stderr, "error: duplicate {flag_name} flag");
+        return Err(MunioExitCode::UsageError);
+    }
+    match Sha256Digest::from_hex(hex) {
+        Ok(digest) => {
+            *slot = Some(digest);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "error: invalid {flag_name}: {err}");
+            Err(MunioExitCode::UsageError)
+        }
+    }
+}
+
 fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let mut path_arg: Option<&str> = None;
     let mut expected_sha512: Option<Sha512Digest> = None;
     let mut authz_input_arg: Option<&str> = None;
+    let mut expected_policy_sha256: Option<Sha256Digest> = None;
+    let mut expected_schema_sha256: Option<Sha256Digest> = None;
     let mut end_of_options = false;
     let mut idx = 0usize;
 
@@ -645,6 +672,60 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
             }
             authz_input_arg = Some(val);
             idx += 1;
+        } else if !end_of_options && arg == "--expected-policy-sha256" {
+            let Some(hex) = args.get(idx + 1) else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: missing value for --expected-policy-sha256"
+                );
+                return MunioExitCode::UsageError;
+            };
+            if let Err(code) = parse_sha256_flag(
+                "--expected-policy-sha256",
+                hex,
+                &mut expected_policy_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 2;
+        } else if !end_of_options && let Some(hex) = arg.strip_prefix("--expected-policy-sha256=") {
+            if let Err(code) = parse_sha256_flag(
+                "--expected-policy-sha256",
+                hex,
+                &mut expected_policy_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 1;
+        } else if !end_of_options && arg == "--expected-schema-sha256" {
+            let Some(hex) = args.get(idx + 1) else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: missing value for --expected-schema-sha256"
+                );
+                return MunioExitCode::UsageError;
+            };
+            if let Err(code) = parse_sha256_flag(
+                "--expected-schema-sha256",
+                hex,
+                &mut expected_schema_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 2;
+        } else if !end_of_options && let Some(hex) = arg.strip_prefix("--expected-schema-sha256=") {
+            if let Err(code) = parse_sha256_flag(
+                "--expected-schema-sha256",
+                hex,
+                &mut expected_schema_sha256,
+                io.stderr,
+            ) {
+                return code;
+            }
+            idx += 1;
         } else if !end_of_options && arg != "-" && arg.starts_with('-') {
             let safe = format_escaped_bounded(arg, 128);
             let _ = writeln!(io.stderr, "error: unexpected argument `{safe}`");
@@ -663,9 +744,34 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let Some(path_arg) = path_arg else {
         let _ = writeln!(
             io.stderr,
-            "error: usage: munio self plan validate [--expected-sha512 <hex>] [--authz-input <path|->] [--] <path|->"
+            "error: usage: munio self plan validate [--expected-sha512 <hex>] [--authz-input <path|-> --expected-policy-sha256 <hex> --expected-schema-sha256 <hex>] [--] <path|->"
         );
         return MunioExitCode::UsageError;
+    };
+
+    let authz_gate = match (
+        authz_input_arg,
+        expected_policy_sha256,
+        expected_schema_sha256,
+    ) {
+        (None, None, None) => None,
+        (Some(path), Some(policy_digest), Some(schema_digest)) => {
+            Some((path, policy_digest, schema_digest))
+        }
+        (Some(_), _, _) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: --authz-input requires both --expected-policy-sha256 and --expected-schema-sha256"
+            );
+            return MunioExitCode::UsageError;
+        }
+        (None, _, _) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: --expected-policy-sha256 and --expected-schema-sha256 require --authz-input"
+            );
+            return MunioExitCode::UsageError;
+        }
     };
 
     if authz_input_arg == Some("-") && path_arg == "-" {
@@ -703,6 +809,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     }
 
     let (snapshot, _) = compiled.into_parts();
+    let plan_id = snapshot.plan_id.clone();
     let mut obj = BTreeMap::new();
     obj.insert("plan_id".to_owned(), JsonValue::String(snapshot.plan_id));
     obj.insert(
@@ -714,7 +821,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         JsonValue::String(computed.to_hex()),
     );
 
-    if let Some(authz_path) = authz_input_arg {
+    if let Some((authz_path, expected_policy_digest, expected_schema_digest)) = authz_gate {
         let authz_bytes = match read_input_bytes(authz_path, "authz", io) {
             Ok(bytes) => bytes,
             Err(code) => return code,
@@ -723,19 +830,32 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
             let _ = writeln!(io.stderr, "error: authorization input is not valid UTF-8");
             return MunioExitCode::ValidationError;
         };
-        let authz_input = match AuthzInput::from_json_str(authz_str) {
+        let mut authz_input = match AuthzInput::from_json_str(authz_str) {
             Ok(parsed) => parsed,
             Err(err) => {
                 let _ = writeln!(io.stderr, "error: invalid authorization input: {err}");
                 return MunioExitCode::ValidationError;
             }
         };
+        // Pin snapshot digests from explicit CLI expectations and clamp caller budgets to hard ceilings.
+        authz_input.revisions = SnapshotRevisions {
+            expected_policy_digest,
+            expected_schema_digest,
+        };
+        authz_input.budget = authz_input.budget.clamped();
 
-        let record = evaluate_authz(&authz_input, sha256);
+        let record = evaluate_authz(&authz_input, try_sha256_domain);
         let gate_decision = decide_record(&record);
         let plan_tenant_matches = record.principal_tenant == snapshot.tenant_id
             && record.resource_tenant == snapshot.tenant_id;
-        let allowed = gate_decision == AuthzDecision::Allow && plan_tenant_matches;
+        let plan_resource_matches =
+            authz_input.request.resource == EntityUid::new("Plan", &plan_id);
+        let plan_action_matches =
+            authz_input.request.action == EntityUid::new("Action", PLAN_VALIDATE_AUTHZ_ACTION_ID);
+        let allowed = gate_decision == AuthzDecision::Allow
+            && plan_tenant_matches
+            && plan_resource_matches
+            && plan_action_matches;
 
         obj.insert(
             "status".to_owned(),
@@ -744,6 +864,14 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         obj.insert(
             "plan_tenant_match".to_owned(),
             JsonValue::Bool(plan_tenant_matches),
+        );
+        obj.insert(
+            "plan_resource_match".to_owned(),
+            JsonValue::Bool(plan_resource_matches),
+        );
+        obj.insert(
+            "plan_action_match".to_owned(),
+            JsonValue::Bool(plan_action_matches),
         );
         obj.insert("authz_decision".to_owned(), record.to_json_value());
 
@@ -755,10 +883,20 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
             if gate_decision != AuthzDecision::Allow {
                 let reason = record.deny_reason.map_or("denied", AuthzDenyReason::as_str);
                 let _ = writeln!(io.stderr, "error: authorization denied ({reason})");
-            } else {
+            } else if !plan_tenant_matches {
                 let _ = writeln!(
                     io.stderr,
                     "error: authorization tenant mismatch with plan tenant"
+                );
+            } else if !plan_resource_matches {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: authorization resource mismatch with target plan"
+                );
+            } else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: authorization action mismatch (expected Action::{PLAN_VALIDATE_AUTHZ_ACTION_ID})"
                 );
             }
             return MunioExitCode::AuthDenied;

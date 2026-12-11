@@ -1,5 +1,6 @@
 //! Typed authorization policy, schema, entity, request, budget, and MCJ-1 JSON codec models.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -22,6 +23,18 @@ pub const DEFAULT_MAX_AST_NODES: usize = 2048;
 /// Default ceiling for expression AST nesting depth.
 pub const DEFAULT_MAX_NESTING_DEPTH: usize = 16;
 
+/// Absolute hard cap on canonical MCJ-1 authorization input bytes (256 KiB).
+pub const HARD_MAX_INPUT_BYTES: usize = DEFAULT_MAX_INPUT_BYTES;
+
+/// Absolute hard cap on policies per authorization snapshot.
+pub const HARD_MAX_POLICIES: usize = DEFAULT_MAX_POLICIES;
+
+/// Absolute hard cap on entities per authorization snapshot.
+pub const HARD_MAX_ENTITIES: usize = DEFAULT_MAX_ENTITIES;
+
+/// Absolute hard cap on cumulative expression AST nodes across all policies.
+pub const HARD_MAX_AST_NODES: usize = DEFAULT_MAX_AST_NODES;
+
 /// Absolute hard cap on expression AST nesting depth (`MCJ1_MAX_DEPTH - 4`) so every admitted
 /// authorization snapshot fits within canonical MCJ-1 JSON nesting bounds (`64`) including the
 /// outer snapshot/policy envelope and leaf entity objects.
@@ -30,16 +43,30 @@ pub const HARD_MAX_NESTING_DEPTH: usize = 60;
 /// Resource ceilings enforced during pre-evaluation admissibility checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvalBudget {
-    /// Maximum canonical MCJ-1 input length in bytes.
+    /// Maximum canonical MCJ-1 input length in bytes (clamped at [`HARD_MAX_INPUT_BYTES`]).
     pub max_input_bytes: usize,
-    /// Maximum number of policies in a snapshot.
+    /// Maximum number of policies in a snapshot (clamped at [`HARD_MAX_POLICIES`]).
     pub max_policies: usize,
-    /// Maximum number of entity records in a snapshot.
+    /// Maximum number of entity records in a snapshot (clamped at [`HARD_MAX_ENTITIES`]).
     pub max_entities: usize,
-    /// Maximum cumulative AST nodes across all policy conditions.
+    /// Maximum cumulative AST nodes across all policy conditions (clamped at [`HARD_MAX_AST_NODES`]).
     pub max_ast_nodes: usize,
     /// Maximum nesting depth of any policy condition AST (clamped at [`HARD_MAX_NESTING_DEPTH`]).
     pub max_nesting_depth: usize,
+}
+
+impl EvalBudget {
+    /// Return a copy of this budget with all five dimensions clamped to their `HARD_MAX_*` caps.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            max_input_bytes: self.max_input_bytes.min(HARD_MAX_INPUT_BYTES),
+            max_policies: self.max_policies.min(HARD_MAX_POLICIES),
+            max_entities: self.max_entities.min(HARD_MAX_ENTITIES),
+            max_ast_nodes: self.max_ast_nodes.min(HARD_MAX_AST_NODES),
+            max_nesting_depth: self.max_nesting_depth.min(HARD_MAX_NESTING_DEPTH),
+        }
+    }
 }
 
 impl Default for EvalBudget {
@@ -181,7 +208,7 @@ pub enum ScopeConstraint {
 }
 
 /// Policy condition expression AST.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug)]
 pub enum Expr {
     /// Boolean literal.
     Bool(bool),
@@ -252,6 +279,289 @@ pub enum Expr {
     },
 }
 
+impl Expr {
+    const fn discriminant(&self) -> u8 {
+        match self {
+            Self::Bool(_) => 0,
+            Self::Int(_) => 1,
+            Self::String(_) => 2,
+            Self::Entity(_) => 3,
+            Self::Principal => 4,
+            Self::Action => 5,
+            Self::Resource => 6,
+            Self::ContextAttr(_) => 7,
+            Self::GetAttr { .. } => 8,
+            Self::HasAttr { .. } => 9,
+            Self::In { .. } => 10,
+            Self::Eq { .. } => 11,
+            Self::Not(_) => 12,
+            Self::And { .. } => 13,
+            Self::Or { .. } => 14,
+            Self::ExtensionCall { .. } => 15,
+        }
+    }
+}
+
+enum ExprCloneFrame<'a> {
+    Visit(&'a Expr),
+    BuildGetAttr(&'a str),
+    BuildHasAttr(&'a str),
+    BuildIn,
+    BuildEq,
+    BuildNot,
+    BuildAnd,
+    BuildOr,
+    BuildExt { name: &'a str, arg_count: usize },
+}
+
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        let mut work: Vec<ExprCloneFrame<'_>> = vec![ExprCloneFrame::Visit(self)];
+        let mut out: Vec<Self> = Vec::new();
+        while let Some(frame) = work.pop() {
+            match frame {
+                ExprCloneFrame::Visit(node) => match node {
+                    Self::Bool(b) => out.push(Self::Bool(*b)),
+                    Self::Int(n) => out.push(Self::Int(*n)),
+                    Self::String(s) => out.push(Self::String(s.clone())),
+                    Self::Entity(u) => out.push(Self::Entity(u.clone())),
+                    Self::Principal => out.push(Self::Principal),
+                    Self::Action => out.push(Self::Action),
+                    Self::Resource => out.push(Self::Resource),
+                    Self::ContextAttr(k) => out.push(Self::ContextAttr(k.clone())),
+                    Self::GetAttr { target, attr } => {
+                        work.push(ExprCloneFrame::BuildGetAttr(attr.as_str()));
+                        work.push(ExprCloneFrame::Visit(target));
+                    }
+                    Self::HasAttr { target, attr } => {
+                        work.push(ExprCloneFrame::BuildHasAttr(attr.as_str()));
+                        work.push(ExprCloneFrame::Visit(target));
+                    }
+                    Self::In { lhs, rhs } => {
+                        work.push(ExprCloneFrame::BuildIn);
+                        work.push(ExprCloneFrame::Visit(rhs));
+                        work.push(ExprCloneFrame::Visit(lhs));
+                    }
+                    Self::Eq { lhs, rhs } => {
+                        work.push(ExprCloneFrame::BuildEq);
+                        work.push(ExprCloneFrame::Visit(rhs));
+                        work.push(ExprCloneFrame::Visit(lhs));
+                    }
+                    Self::Not(inner) => {
+                        work.push(ExprCloneFrame::BuildNot);
+                        work.push(ExprCloneFrame::Visit(inner));
+                    }
+                    Self::And { lhs, rhs } => {
+                        work.push(ExprCloneFrame::BuildAnd);
+                        work.push(ExprCloneFrame::Visit(rhs));
+                        work.push(ExprCloneFrame::Visit(lhs));
+                    }
+                    Self::Or { lhs, rhs } => {
+                        work.push(ExprCloneFrame::BuildOr);
+                        work.push(ExprCloneFrame::Visit(rhs));
+                        work.push(ExprCloneFrame::Visit(lhs));
+                    }
+                    Self::ExtensionCall { name, args } => {
+                        work.push(ExprCloneFrame::BuildExt {
+                            name: name.as_str(),
+                            arg_count: args.len(),
+                        });
+                        for arg in args.iter().rev() {
+                            work.push(ExprCloneFrame::Visit(arg));
+                        }
+                    }
+                },
+                ExprCloneFrame::BuildGetAttr(attr) => {
+                    let target = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    out.push(Self::GetAttr {
+                        target,
+                        attr: attr.to_owned(),
+                    });
+                }
+                ExprCloneFrame::BuildHasAttr(attr) => {
+                    let target = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    out.push(Self::HasAttr {
+                        target,
+                        attr: attr.to_owned(),
+                    });
+                }
+                ExprCloneFrame::BuildIn => {
+                    let rhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    let lhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    out.push(Self::In { lhs, rhs });
+                }
+                ExprCloneFrame::BuildEq => {
+                    let rhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    let lhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    out.push(Self::Eq { lhs, rhs });
+                }
+                ExprCloneFrame::BuildNot => {
+                    let inner = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    out.push(Self::Not(inner));
+                }
+                ExprCloneFrame::BuildAnd => {
+                    let rhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    let lhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    out.push(Self::And { lhs, rhs });
+                }
+                ExprCloneFrame::BuildOr => {
+                    let rhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    let lhs = Box::new(out.pop().unwrap_or(Self::Bool(false)));
+                    out.push(Self::Or { lhs, rhs });
+                }
+                ExprCloneFrame::BuildExt { name, arg_count } => {
+                    let start = out.len().saturating_sub(arg_count);
+                    let args = out.split_off(start);
+                    out.push(Self::ExtensionCall {
+                        name: name.to_owned(),
+                        args,
+                    });
+                }
+            }
+        }
+        out.pop().unwrap_or(Self::Bool(false))
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack: Vec<Self> = Vec::new();
+        let drain_children = |expr: &mut Self, work: &mut Vec<Self>| match expr {
+            Self::GetAttr { target, .. } | Self::HasAttr { target, .. } => {
+                work.push(std::mem::replace(target.as_mut(), Self::Bool(false)));
+            }
+            Self::Not(inner) => {
+                work.push(std::mem::replace(inner.as_mut(), Self::Bool(false)));
+            }
+            Self::In { lhs, rhs }
+            | Self::Eq { lhs, rhs }
+            | Self::And { lhs, rhs }
+            | Self::Or { lhs, rhs } => {
+                work.push(std::mem::replace(rhs.as_mut(), Self::Bool(false)));
+                work.push(std::mem::replace(lhs.as_mut(), Self::Bool(false)));
+            }
+            Self::ExtensionCall { args, .. } => {
+                work.extend(std::mem::take(args));
+            }
+            Self::Bool(_)
+            | Self::Int(_)
+            | Self::String(_)
+            | Self::Entity(_)
+            | Self::Principal
+            | Self::Action
+            | Self::Resource
+            | Self::ContextAttr(_) => {}
+        };
+        drain_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain_children(&mut node, &mut stack);
+        }
+    }
+}
+
+impl Ord for Expr {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let mut stack: Vec<(&Self, &Self)> = vec![(self, other)];
+        while let Some((lhs, rhs)) = stack.pop() {
+            let ord = lhs.discriminant().cmp(&rhs.discriminant());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            match (lhs, rhs) {
+                (Self::Bool(a), Self::Bool(b)) => {
+                    let c = a.cmp(b);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                (Self::Int(a), Self::Int(b)) => {
+                    let c = a.cmp(b);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                (Self::String(a), Self::String(b))
+                | (Self::ContextAttr(a), Self::ContextAttr(b)) => {
+                    let c = a.cmp(b);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                (Self::Entity(a), Self::Entity(b)) => {
+                    let c = a.cmp(b);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                (
+                    Self::GetAttr {
+                        target: t1,
+                        attr: a1,
+                    },
+                    Self::GetAttr {
+                        target: t2,
+                        attr: a2,
+                    },
+                )
+                | (
+                    Self::HasAttr {
+                        target: t1,
+                        attr: a1,
+                    },
+                    Self::HasAttr {
+                        target: t2,
+                        attr: a2,
+                    },
+                ) => {
+                    let c = a1.cmp(a2);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                    stack.push((t1, t2));
+                }
+                (Self::Not(a), Self::Not(b)) => {
+                    stack.push((a, b));
+                }
+                (Self::In { lhs: l1, rhs: r1 }, Self::In { lhs: l2, rhs: r2 })
+                | (Self::Eq { lhs: l1, rhs: r1 }, Self::Eq { lhs: l2, rhs: r2 })
+                | (Self::And { lhs: l1, rhs: r1 }, Self::And { lhs: l2, rhs: r2 })
+                | (Self::Or { lhs: l1, rhs: r1 }, Self::Or { lhs: l2, rhs: r2 }) => {
+                    stack.push((r1, r2));
+                    stack.push((l1, l2));
+                }
+                (
+                    Self::ExtensionCall { name: n1, args: a1 },
+                    Self::ExtensionCall { name: n2, args: a2 },
+                ) => {
+                    let c = n1.cmp(n2).then_with(|| a1.len().cmp(&a2.len()));
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ordering::Equal
+    }
+}
+
+impl PartialOrd for Expr {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Expr {}
+
 /// Single authorization policy statement.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Policy {
@@ -269,17 +579,14 @@ pub struct Policy {
     pub condition: Option<Expr>,
 }
 
-/// Expected vs observed policy-set and schema revision digests for freshness checks.
+/// Expected policy-set and schema snapshot digests against which the evaluator verifies
+/// the actual canonical policy-set and schema digests derived from the input snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotRevisions {
-    /// Policy-set digest expected by the current snapshot table.
+    /// Policy-set digest expected by the trusted snapshot table (domain-separated SHA-256).
     pub expected_policy_digest: Sha256Digest,
-    /// Policy-set digest carried by the authorization input.
-    pub actual_policy_digest: Sha256Digest,
-    /// Schema digest expected by the current snapshot table.
+    /// Schema digest expected by the trusted snapshot table (domain-separated SHA-256).
     pub expected_schema_digest: Sha256Digest,
-    /// Schema digest carried by the authorization input.
-    pub actual_schema_digest: Sha256Digest,
 }
 
 /// Concrete authorization request tuple and context attributes.
@@ -345,8 +652,12 @@ impl From<Mcj1Error> for AuthzCodecError {
     }
 }
 
-fn usize_to_json(val: usize) -> JsonValue {
-    JsonValue::Int(i64::try_from(val).unwrap_or(mcj1::MCJ1_MAX_SAFE_INT))
+fn usize_to_json(val: usize) -> Result<JsonValue, Mcj1Error> {
+    let n = i64::try_from(val).map_err(|_| Mcj1Error::IntegerOutOfRange)?;
+    if n > mcj1::MCJ1_MAX_SAFE_INT {
+        return Err(Mcj1Error::IntegerOutOfRange);
+    }
+    Ok(JsonValue::Int(n))
 }
 
 fn json_to_usize(val: &JsonValue, field: &'static str) -> Result<usize, AuthzCodecError> {
@@ -586,193 +897,410 @@ impl ScopeConstraint {
     }
 }
 
+enum ExprEncodeFrame<'a> {
+    Visit(&'a Expr, usize),
+    BuildUnary {
+        op: &'static str,
+        field: &'static str,
+    },
+    BuildTargetAttr {
+        op: &'static str,
+        attr: &'a str,
+    },
+    BuildBinary {
+        op: &'static str,
+    },
+    BuildExt {
+        name: &'a str,
+        arg_count: usize,
+    },
+}
+
+enum ExprDecodeFrame<'a> {
+    Visit(&'a JsonValue),
+    BuildNot,
+    BuildTargetAttr { is_get: bool, attr: String },
+    BuildBinary { op: &'static str },
+    BuildExt { name: String, arg_count: usize },
+}
+
 impl Expr {
-    /// Encode to canonical JSON object.
-    #[must_use]
-    pub fn to_json_value(&self) -> JsonValue {
-        let mut obj = BTreeMap::new();
-        match self {
-            Self::Bool(b) => {
-                obj.insert("op".to_owned(), JsonValue::String("bool".to_owned()));
-                obj.insert("value".to_owned(), JsonValue::Bool(*b));
-            }
-            Self::Int(n) => {
-                obj.insert("op".to_owned(), JsonValue::String("int".to_owned()));
-                obj.insert("value".to_owned(), JsonValue::Int(*n));
-            }
-            Self::String(s) => {
-                obj.insert("op".to_owned(), JsonValue::String("string".to_owned()));
-                obj.insert("value".to_owned(), JsonValue::String(s.clone()));
-            }
-            Self::Entity(uid) => {
-                obj.insert("op".to_owned(), JsonValue::String("entity".to_owned()));
-                obj.insert("value".to_owned(), uid.to_json_value());
-            }
-            Self::Principal => {
-                obj.insert("op".to_owned(), JsonValue::String("principal".to_owned()));
-            }
-            Self::Action => {
-                obj.insert("op".to_owned(), JsonValue::String("action".to_owned()));
-            }
-            Self::Resource => {
-                obj.insert("op".to_owned(), JsonValue::String("resource".to_owned()));
-            }
-            Self::ContextAttr(attr) => {
-                obj.insert(
-                    "op".to_owned(),
-                    JsonValue::String("context_attr".to_owned()),
-                );
-                obj.insert("attr".to_owned(), JsonValue::String(attr.clone()));
-            }
-            Self::GetAttr { target, attr } => {
-                obj.insert("op".to_owned(), JsonValue::String("get_attr".to_owned()));
-                obj.insert("target".to_owned(), target.to_json_value());
-                obj.insert("attr".to_owned(), JsonValue::String(attr.clone()));
-            }
-            Self::HasAttr { target, attr } => {
-                obj.insert("op".to_owned(), JsonValue::String("has_attr".to_owned()));
-                obj.insert("target".to_owned(), target.to_json_value());
-                obj.insert("attr".to_owned(), JsonValue::String(attr.clone()));
-            }
-            Self::In { lhs, rhs } => {
-                obj.insert("op".to_owned(), JsonValue::String("in".to_owned()));
-                obj.insert("lhs".to_owned(), lhs.to_json_value());
-                obj.insert("rhs".to_owned(), rhs.to_json_value());
-            }
-            Self::Eq { lhs, rhs } => {
-                obj.insert("op".to_owned(), JsonValue::String("eq".to_owned()));
-                obj.insert("lhs".to_owned(), lhs.to_json_value());
-                obj.insert("rhs".to_owned(), rhs.to_json_value());
-            }
-            Self::Not(inner) => {
-                obj.insert("op".to_owned(), JsonValue::String("not".to_owned()));
-                obj.insert("expr".to_owned(), inner.to_json_value());
-            }
-            Self::And { lhs, rhs } => {
-                obj.insert("op".to_owned(), JsonValue::String("and".to_owned()));
-                obj.insert("lhs".to_owned(), lhs.to_json_value());
-                obj.insert("rhs".to_owned(), rhs.to_json_value());
-            }
-            Self::Or { lhs, rhs } => {
-                obj.insert("op".to_owned(), JsonValue::String("or".to_owned()));
-                obj.insert("lhs".to_owned(), lhs.to_json_value());
-                obj.insert("rhs".to_owned(), rhs.to_json_value());
-            }
-            Self::ExtensionCall { name, args } => {
-                obj.insert("op".to_owned(), JsonValue::String("ext".to_owned()));
-                obj.insert("name".to_owned(), JsonValue::String(name.clone()));
-                obj.insert(
-                    "args".to_owned(),
-                    JsonValue::Array(args.iter().map(Self::to_json_value).collect()),
-                );
+    /// Iteratively encode to a canonical JSON object while enforcing `max_depth` and `max_nodes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Mcj1Error::MaxDepthExceeded`] if expression nesting exceeds `max_depth`, or
+    /// [`Mcj1Error::LimitExceeded`] if expression node count exceeds `max_nodes`.
+    pub fn try_to_json_value(
+        &self,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<JsonValue, Mcj1Error> {
+        let mut remaining_nodes = max_nodes;
+        self.try_to_json_value_bounded(max_depth, &mut remaining_nodes)
+    }
+
+    pub(crate) fn try_to_json_value_bounded(
+        &self,
+        max_depth: usize,
+        remaining_nodes: &mut usize,
+    ) -> Result<JsonValue, Mcj1Error> {
+        let mut work: Vec<ExprEncodeFrame<'_>> = vec![ExprEncodeFrame::Visit(self, 1)];
+        let mut values: Vec<JsonValue> = Vec::new();
+
+        while let Some(frame) = work.pop() {
+            match frame {
+                ExprEncodeFrame::Visit(expr, depth) => {
+                    if depth > max_depth {
+                        return Err(Mcj1Error::MaxDepthExceeded);
+                    }
+                    if *remaining_nodes == 0 {
+                        return Err(Mcj1Error::LimitExceeded { limit: "max_nodes" });
+                    }
+                    *remaining_nodes -= 1;
+
+                    match expr {
+                        Self::Bool(b) => {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("op".to_owned(), JsonValue::String("bool".to_owned()));
+                            obj.insert("value".to_owned(), JsonValue::Bool(*b));
+                            values.push(JsonValue::Object(obj));
+                        }
+                        Self::Int(n) => {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("op".to_owned(), JsonValue::String("int".to_owned()));
+                            obj.insert("value".to_owned(), JsonValue::Int(*n));
+                            values.push(JsonValue::Object(obj));
+                        }
+                        Self::String(s) => {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("op".to_owned(), JsonValue::String("string".to_owned()));
+                            obj.insert("value".to_owned(), JsonValue::String(s.clone()));
+                            values.push(JsonValue::Object(obj));
+                        }
+                        Self::Entity(uid) => {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("op".to_owned(), JsonValue::String("entity".to_owned()));
+                            obj.insert("value".to_owned(), uid.to_json_value());
+                            values.push(JsonValue::Object(obj));
+                        }
+                        Self::Principal => {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("op".to_owned(), JsonValue::String("principal".to_owned()));
+                            values.push(JsonValue::Object(obj));
+                        }
+                        Self::Action => {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("op".to_owned(), JsonValue::String("action".to_owned()));
+                            values.push(JsonValue::Object(obj));
+                        }
+                        Self::Resource => {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("op".to_owned(), JsonValue::String("resource".to_owned()));
+                            values.push(JsonValue::Object(obj));
+                        }
+                        Self::ContextAttr(attr) => {
+                            let mut obj = BTreeMap::new();
+                            obj.insert(
+                                "op".to_owned(),
+                                JsonValue::String("context_attr".to_owned()),
+                            );
+                            obj.insert("attr".to_owned(), JsonValue::String(attr.clone()));
+                            values.push(JsonValue::Object(obj));
+                        }
+                        Self::GetAttr { target, attr } => {
+                            work.push(ExprEncodeFrame::BuildTargetAttr {
+                                op: "get_attr",
+                                attr: attr.as_str(),
+                            });
+                            work.push(ExprEncodeFrame::Visit(target, depth.saturating_add(1)));
+                        }
+                        Self::HasAttr { target, attr } => {
+                            work.push(ExprEncodeFrame::BuildTargetAttr {
+                                op: "has_attr",
+                                attr: attr.as_str(),
+                            });
+                            work.push(ExprEncodeFrame::Visit(target, depth.saturating_add(1)));
+                        }
+                        Self::Not(inner) => {
+                            work.push(ExprEncodeFrame::BuildUnary {
+                                op: "not",
+                                field: "expr",
+                            });
+                            work.push(ExprEncodeFrame::Visit(inner, depth.saturating_add(1)));
+                        }
+                        Self::In { lhs, rhs } => {
+                            let next = depth.saturating_add(1);
+                            work.push(ExprEncodeFrame::BuildBinary { op: "in" });
+                            work.push(ExprEncodeFrame::Visit(rhs, next));
+                            work.push(ExprEncodeFrame::Visit(lhs, next));
+                        }
+                        Self::Eq { lhs, rhs } => {
+                            let next = depth.saturating_add(1);
+                            work.push(ExprEncodeFrame::BuildBinary { op: "eq" });
+                            work.push(ExprEncodeFrame::Visit(rhs, next));
+                            work.push(ExprEncodeFrame::Visit(lhs, next));
+                        }
+                        Self::And { lhs, rhs } => {
+                            let next = depth.saturating_add(1);
+                            work.push(ExprEncodeFrame::BuildBinary { op: "and" });
+                            work.push(ExprEncodeFrame::Visit(rhs, next));
+                            work.push(ExprEncodeFrame::Visit(lhs, next));
+                        }
+                        Self::Or { lhs, rhs } => {
+                            let next = depth.saturating_add(1);
+                            work.push(ExprEncodeFrame::BuildBinary { op: "or" });
+                            work.push(ExprEncodeFrame::Visit(rhs, next));
+                            work.push(ExprEncodeFrame::Visit(lhs, next));
+                        }
+                        Self::ExtensionCall { name, args } => {
+                            let next = depth.saturating_add(1);
+                            work.push(ExprEncodeFrame::BuildExt {
+                                name: name.as_str(),
+                                arg_count: args.len(),
+                            });
+                            for arg in args.iter().rev() {
+                                work.push(ExprEncodeFrame::Visit(arg, next));
+                            }
+                        }
+                    }
+                }
+                ExprEncodeFrame::BuildUnary { op, field } => {
+                    let inner = values
+                        .pop()
+                        .ok_or(Mcj1Error::LimitExceeded { limit: "max_nodes" })?;
+                    let mut obj = BTreeMap::new();
+                    obj.insert("op".to_owned(), JsonValue::String(op.to_owned()));
+                    obj.insert(field.to_owned(), inner);
+                    values.push(JsonValue::Object(obj));
+                }
+                ExprEncodeFrame::BuildTargetAttr { op, attr } => {
+                    let target = values
+                        .pop()
+                        .ok_or(Mcj1Error::LimitExceeded { limit: "max_nodes" })?;
+                    let mut obj = BTreeMap::new();
+                    obj.insert("op".to_owned(), JsonValue::String(op.to_owned()));
+                    obj.insert("target".to_owned(), target);
+                    obj.insert("attr".to_owned(), JsonValue::String(attr.to_owned()));
+                    values.push(JsonValue::Object(obj));
+                }
+                ExprEncodeFrame::BuildBinary { op } => {
+                    let rhs = values
+                        .pop()
+                        .ok_or(Mcj1Error::LimitExceeded { limit: "max_nodes" })?;
+                    let lhs = values
+                        .pop()
+                        .ok_or(Mcj1Error::LimitExceeded { limit: "max_nodes" })?;
+                    let mut obj = BTreeMap::new();
+                    obj.insert("op".to_owned(), JsonValue::String(op.to_owned()));
+                    obj.insert("lhs".to_owned(), lhs);
+                    obj.insert("rhs".to_owned(), rhs);
+                    values.push(JsonValue::Object(obj));
+                }
+                ExprEncodeFrame::BuildExt { name, arg_count } => {
+                    let start = values
+                        .len()
+                        .checked_sub(arg_count)
+                        .ok_or(Mcj1Error::LimitExceeded { limit: "max_nodes" })?;
+                    let args = values.split_off(start);
+                    let mut obj = BTreeMap::new();
+                    obj.insert("op".to_owned(), JsonValue::String("ext".to_owned()));
+                    obj.insert("name".to_owned(), JsonValue::String(name.to_owned()));
+                    obj.insert("args".to_owned(), JsonValue::Array(args));
+                    values.push(JsonValue::Object(obj));
+                }
             }
         }
-        JsonValue::Object(obj)
+
+        values
+            .pop()
+            .ok_or(Mcj1Error::LimitExceeded { limit: "max_nodes" })
     }
 
     fn from_json_value(val: &JsonValue) -> Result<Self, AuthzCodecError> {
-        let map = req_obj(val, "condition")?;
-        match req_str(map, "op")? {
-            "bool" => {
-                reject_unknown_keys(map, &["op", "value"])?;
-                let JsonValue::Bool(b) = req_field(map, "value")? else {
-                    return Err(AuthzCodecError::InvalidField("value"));
-                };
-                Ok(Self::Bool(*b))
-            }
-            "int" => {
-                reject_unknown_keys(map, &["op", "value"])?;
-                let JsonValue::Int(n) = req_field(map, "value")? else {
-                    return Err(AuthzCodecError::InvalidField("value"));
-                };
-                Ok(Self::Int(*n))
-            }
-            "string" => {
-                reject_unknown_keys(map, &["op", "value"])?;
-                Ok(Self::String(req_str(map, "value")?.to_owned()))
-            }
-            "entity" => {
-                reject_unknown_keys(map, &["op", "value"])?;
-                Ok(Self::Entity(EntityUid::from_json_value(
-                    req_field(map, "value")?,
-                    "value",
-                )?))
-            }
-            "principal" => {
-                reject_unknown_keys(map, &["op"])?;
-                Ok(Self::Principal)
-            }
-            "action" => {
-                reject_unknown_keys(map, &["op"])?;
-                Ok(Self::Action)
-            }
-            "resource" => {
-                reject_unknown_keys(map, &["op"])?;
-                Ok(Self::Resource)
-            }
-            "context_attr" => {
-                reject_unknown_keys(map, &["op", "attr"])?;
-                Ok(Self::ContextAttr(req_str(map, "attr")?.to_owned()))
-            }
-            "get_attr" => {
-                reject_unknown_keys(map, &["op", "target", "attr"])?;
-                Ok(Self::GetAttr {
-                    target: Box::new(Self::from_json_value(req_field(map, "target")?)?),
-                    attr: req_str(map, "attr")?.to_owned(),
-                })
-            }
-            "has_attr" => {
-                reject_unknown_keys(map, &["op", "target", "attr"])?;
-                Ok(Self::HasAttr {
-                    target: Box::new(Self::from_json_value(req_field(map, "target")?)?),
-                    attr: req_str(map, "attr")?.to_owned(),
-                })
-            }
-            "in" => {
-                reject_unknown_keys(map, &["op", "lhs", "rhs"])?;
-                Ok(Self::In {
-                    lhs: Box::new(Self::from_json_value(req_field(map, "lhs")?)?),
-                    rhs: Box::new(Self::from_json_value(req_field(map, "rhs")?)?),
-                })
-            }
-            "eq" => {
-                reject_unknown_keys(map, &["op", "lhs", "rhs"])?;
-                Ok(Self::Eq {
-                    lhs: Box::new(Self::from_json_value(req_field(map, "lhs")?)?),
-                    rhs: Box::new(Self::from_json_value(req_field(map, "rhs")?)?),
-                })
-            }
-            "not" => {
-                reject_unknown_keys(map, &["op", "expr"])?;
-                Ok(Self::Not(Box::new(Self::from_json_value(req_field(
-                    map, "expr",
-                )?)?)))
-            }
-            "and" => {
-                reject_unknown_keys(map, &["op", "lhs", "rhs"])?;
-                Ok(Self::And {
-                    lhs: Box::new(Self::from_json_value(req_field(map, "lhs")?)?),
-                    rhs: Box::new(Self::from_json_value(req_field(map, "rhs")?)?),
-                })
-            }
-            "or" => {
-                reject_unknown_keys(map, &["op", "lhs", "rhs"])?;
-                Ok(Self::Or {
-                    lhs: Box::new(Self::from_json_value(req_field(map, "lhs")?)?),
-                    rhs: Box::new(Self::from_json_value(req_field(map, "rhs")?)?),
-                })
-            }
-            "ext" => {
-                reject_unknown_keys(map, &["op", "name", "args"])?;
-                let name = req_str(map, "name")?.to_owned();
-                let mut args = Vec::new();
-                for arg in req_arr(map, "args")? {
-                    args.push(Self::from_json_value(arg)?);
+        let mut work: Vec<ExprDecodeFrame<'_>> = vec![ExprDecodeFrame::Visit(val)];
+        let mut exprs: Vec<Self> = Vec::new();
+
+        while let Some(frame) = work.pop() {
+            match frame {
+                ExprDecodeFrame::Visit(raw) => {
+                    let map = req_obj(raw, "condition")?;
+                    match req_str(map, "op")? {
+                        "bool" => {
+                            reject_unknown_keys(map, &["op", "value"])?;
+                            let JsonValue::Bool(b) = req_field(map, "value")? else {
+                                return Err(AuthzCodecError::InvalidField("value"));
+                            };
+                            exprs.push(Self::Bool(*b));
+                        }
+                        "int" => {
+                            reject_unknown_keys(map, &["op", "value"])?;
+                            let JsonValue::Int(n) = req_field(map, "value")? else {
+                                return Err(AuthzCodecError::InvalidField("value"));
+                            };
+                            exprs.push(Self::Int(*n));
+                        }
+                        "string" => {
+                            reject_unknown_keys(map, &["op", "value"])?;
+                            exprs.push(Self::String(req_str(map, "value")?.to_owned()));
+                        }
+                        "entity" => {
+                            reject_unknown_keys(map, &["op", "value"])?;
+                            exprs.push(Self::Entity(EntityUid::from_json_value(
+                                req_field(map, "value")?,
+                                "value",
+                            )?));
+                        }
+                        "principal" => {
+                            reject_unknown_keys(map, &["op"])?;
+                            exprs.push(Self::Principal);
+                        }
+                        "action" => {
+                            reject_unknown_keys(map, &["op"])?;
+                            exprs.push(Self::Action);
+                        }
+                        "resource" => {
+                            reject_unknown_keys(map, &["op"])?;
+                            exprs.push(Self::Resource);
+                        }
+                        "context_attr" => {
+                            reject_unknown_keys(map, &["op", "attr"])?;
+                            exprs.push(Self::ContextAttr(req_str(map, "attr")?.to_owned()));
+                        }
+                        "get_attr" => {
+                            reject_unknown_keys(map, &["op", "target", "attr"])?;
+                            let target = req_field(map, "target")?;
+                            let attr = req_str(map, "attr")?.to_owned();
+                            work.push(ExprDecodeFrame::BuildTargetAttr { is_get: true, attr });
+                            work.push(ExprDecodeFrame::Visit(target));
+                        }
+                        "has_attr" => {
+                            reject_unknown_keys(map, &["op", "target", "attr"])?;
+                            let target = req_field(map, "target")?;
+                            let attr = req_str(map, "attr")?.to_owned();
+                            work.push(ExprDecodeFrame::BuildTargetAttr {
+                                is_get: false,
+                                attr,
+                            });
+                            work.push(ExprDecodeFrame::Visit(target));
+                        }
+                        "in" => {
+                            reject_unknown_keys(map, &["op", "lhs", "rhs"])?;
+                            let lhs = req_field(map, "lhs")?;
+                            let rhs = req_field(map, "rhs")?;
+                            work.push(ExprDecodeFrame::BuildBinary { op: "in" });
+                            work.push(ExprDecodeFrame::Visit(rhs));
+                            work.push(ExprDecodeFrame::Visit(lhs));
+                        }
+                        "eq" => {
+                            reject_unknown_keys(map, &["op", "lhs", "rhs"])?;
+                            let lhs = req_field(map, "lhs")?;
+                            let rhs = req_field(map, "rhs")?;
+                            work.push(ExprDecodeFrame::BuildBinary { op: "eq" });
+                            work.push(ExprDecodeFrame::Visit(rhs));
+                            work.push(ExprDecodeFrame::Visit(lhs));
+                        }
+                        "not" => {
+                            reject_unknown_keys(map, &["op", "expr"])?;
+                            let inner = req_field(map, "expr")?;
+                            work.push(ExprDecodeFrame::BuildNot);
+                            work.push(ExprDecodeFrame::Visit(inner));
+                        }
+                        "and" => {
+                            reject_unknown_keys(map, &["op", "lhs", "rhs"])?;
+                            let lhs = req_field(map, "lhs")?;
+                            let rhs = req_field(map, "rhs")?;
+                            work.push(ExprDecodeFrame::BuildBinary { op: "and" });
+                            work.push(ExprDecodeFrame::Visit(rhs));
+                            work.push(ExprDecodeFrame::Visit(lhs));
+                        }
+                        "or" => {
+                            reject_unknown_keys(map, &["op", "lhs", "rhs"])?;
+                            let lhs = req_field(map, "lhs")?;
+                            let rhs = req_field(map, "rhs")?;
+                            work.push(ExprDecodeFrame::BuildBinary { op: "or" });
+                            work.push(ExprDecodeFrame::Visit(rhs));
+                            work.push(ExprDecodeFrame::Visit(lhs));
+                        }
+                        "ext" => {
+                            reject_unknown_keys(map, &["op", "name", "args"])?;
+                            let name = req_str(map, "name")?.to_owned();
+                            let args = req_arr(map, "args")?;
+                            work.push(ExprDecodeFrame::BuildExt {
+                                name,
+                                arg_count: args.len(),
+                            });
+                            for arg in args.iter().rev() {
+                                work.push(ExprDecodeFrame::Visit(arg));
+                            }
+                        }
+                        _ => return Err(AuthzCodecError::InvalidField("op")),
+                    }
                 }
-                Ok(Self::ExtensionCall { name, args })
+                ExprDecodeFrame::BuildNot => {
+                    let inner = exprs
+                        .pop()
+                        .ok_or(AuthzCodecError::InvalidField("condition"))?;
+                    exprs.push(Self::Not(Box::new(inner)));
+                }
+                ExprDecodeFrame::BuildTargetAttr { is_get, attr } => {
+                    let target = exprs
+                        .pop()
+                        .ok_or(AuthzCodecError::InvalidField("condition"))?;
+                    if is_get {
+                        exprs.push(Self::GetAttr {
+                            target: Box::new(target),
+                            attr,
+                        });
+                    } else {
+                        exprs.push(Self::HasAttr {
+                            target: Box::new(target),
+                            attr,
+                        });
+                    }
+                }
+                ExprDecodeFrame::BuildBinary { op } => {
+                    let rhs = exprs
+                        .pop()
+                        .ok_or(AuthzCodecError::InvalidField("condition"))?;
+                    let lhs = exprs
+                        .pop()
+                        .ok_or(AuthzCodecError::InvalidField("condition"))?;
+                    let node = match op {
+                        "in" => Self::In {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        },
+                        "eq" => Self::Eq {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        },
+                        "and" => Self::And {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        },
+                        "or" => Self::Or {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        },
+                        _ => return Err(AuthzCodecError::InvalidField("op")),
+                    };
+                    exprs.push(node);
+                }
+                ExprDecodeFrame::BuildExt { name, arg_count } => {
+                    let start = exprs
+                        .len()
+                        .checked_sub(arg_count)
+                        .ok_or(AuthzCodecError::InvalidField("condition"))?;
+                    let args = exprs.split_off(start);
+                    exprs.push(Self::ExtensionCall { name, args });
+                }
             }
-            _ => Err(AuthzCodecError::InvalidField("op")),
         }
+
+        exprs
+            .pop()
+            .ok_or(AuthzCodecError::InvalidField("condition"))
     }
 }
 
@@ -816,12 +1344,12 @@ fn decode_value_map(
     Ok(out)
 }
 
-impl AuthzInput {
-    /// Encode the complete authorization input into a canonical [`JsonValue::Object`].
+impl AuthzSchema {
+    /// Encode the schema into a canonical [`JsonValue::Object`].
     #[must_use]
     pub fn to_json_value(&self) -> JsonValue {
         let mut entity_types = BTreeMap::new();
-        for (name, es) in &self.schema.entity_types {
+        for (name, es) in &self.entity_types {
             let mut es_obj = BTreeMap::new();
             es_obj.insert("attrs".to_owned(), encode_attr_type_map(&es.attrs));
             es_obj.insert(
@@ -832,7 +1360,7 @@ impl AuthzInput {
         }
 
         let mut actions = BTreeMap::new();
-        for (name, ac) in &self.schema.actions {
+        for (name, ac) in &self.actions {
             let mut ac_obj = BTreeMap::new();
             ac_obj.insert(
                 "principal_types".to_owned(),
@@ -856,37 +1384,84 @@ impl AuthzInput {
         let mut schema_obj = BTreeMap::new();
         schema_obj.insert("entity_types".to_owned(), JsonValue::Object(entity_types));
         schema_obj.insert("actions".to_owned(), JsonValue::Object(actions));
+        JsonValue::Object(schema_obj)
+    }
 
-        let mut sorted_policies: Vec<&Policy> = self.policies.iter().collect();
-        sorted_policies.sort();
-        let policies = sorted_policies
-            .into_iter()
-            .map(|p| {
-                let mut po = BTreeMap::new();
-                po.insert("id".to_owned(), JsonValue::String(p.id.clone()));
-                po.insert(
-                    "effect".to_owned(),
-                    JsonValue::String(
-                        match p.effect {
-                            PolicyEffect::Permit => "permit",
-                            PolicyEffect::Forbid => "forbid",
-                        }
-                        .to_owned(),
-                    ),
-                );
-                po.insert("principal".to_owned(), p.principal.to_json_value());
-                po.insert("action".to_owned(), p.action.to_json_value());
-                po.insert("resource".to_owned(), p.resource.to_json_value());
-                po.insert(
-                    "condition".to_owned(),
-                    match &p.condition {
-                        Some(expr) => expr.to_json_value(),
-                        None => JsonValue::Null,
-                    },
-                );
-                JsonValue::Object(po)
-            })
-            .collect();
+    /// Serialize the schema into canonical MCJ-1 JSON text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Mcj1Error`] if canonicalization exceeds MCJ-1 bounds.
+    pub fn to_canonical_json(&self) -> Result<String, Mcj1Error> {
+        self.to_json_value().to_canonical_string()
+    }
+}
+
+fn encode_policies_json_value(policies: &[Policy]) -> Result<JsonValue, Mcj1Error> {
+    if policies.len() > HARD_MAX_POLICIES {
+        return Err(Mcj1Error::LimitExceeded {
+            limit: "max_policies",
+        });
+    }
+    let mut sorted_policies: Vec<&Policy> = policies.iter().collect();
+    sorted_policies.sort();
+    let mut remaining_nodes = HARD_MAX_AST_NODES;
+    let mut encoded = Vec::with_capacity(sorted_policies.len());
+    for p in sorted_policies {
+        let mut po = BTreeMap::new();
+        po.insert("id".to_owned(), JsonValue::String(p.id.clone()));
+        po.insert(
+            "effect".to_owned(),
+            JsonValue::String(
+                match p.effect {
+                    PolicyEffect::Permit => "permit",
+                    PolicyEffect::Forbid => "forbid",
+                }
+                .to_owned(),
+            ),
+        );
+        po.insert("principal".to_owned(), p.principal.to_json_value());
+        po.insert("action".to_owned(), p.action.to_json_value());
+        po.insert("resource".to_owned(), p.resource.to_json_value());
+        let condition = match &p.condition {
+            Some(expr) => {
+                expr.try_to_json_value_bounded(HARD_MAX_NESTING_DEPTH, &mut remaining_nodes)?
+            }
+            None => JsonValue::Null,
+        };
+        po.insert("condition".to_owned(), condition);
+        encoded.push(JsonValue::Object(po));
+    }
+    Ok(JsonValue::Array(encoded))
+}
+
+/// Serialize a policy set into canonical, order-independent MCJ-1 JSON text within hard bounds.
+///
+/// # Errors
+///
+/// Returns [`Mcj1Error`] if policy count, cumulative AST node count, expression depth, or MCJ-1
+/// serialization bounds are exceeded.
+pub fn canonical_policies_json(policies: &[Policy]) -> Result<String, Mcj1Error> {
+    encode_policies_json_value(policies)?.to_canonical_string()
+}
+
+impl AuthzInput {
+    /// Encode the complete authorization input into a canonical [`JsonValue::Object`] within
+    /// hard bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Mcj1Error`] if policies, entities, expression depth/nodes, or budget integers
+    /// exceed hard or MCJ-1 safe-integer bounds.
+    pub fn to_json_value(&self) -> Result<JsonValue, Mcj1Error> {
+        if self.entities.len() > HARD_MAX_ENTITIES {
+            return Err(Mcj1Error::LimitExceeded {
+                limit: "max_entities",
+            });
+        }
+
+        let schema_val = self.schema.to_json_value();
+        let policies_val = encode_policies_json_value(&self.policies)?;
 
         let mut sorted_entities: Vec<&EntityRecord> = self.entities.iter().collect();
         sorted_entities.sort();
@@ -926,57 +1501,49 @@ impl AuthzInput {
             JsonValue::String(self.revisions.expected_policy_digest.to_hex()),
         );
         rev_map.insert(
-            "actual_policy_digest".to_owned(),
-            JsonValue::String(self.revisions.actual_policy_digest.to_hex()),
-        );
-        rev_map.insert(
             "expected_schema_digest".to_owned(),
             JsonValue::String(self.revisions.expected_schema_digest.to_hex()),
-        );
-        rev_map.insert(
-            "actual_schema_digest".to_owned(),
-            JsonValue::String(self.revisions.actual_schema_digest.to_hex()),
         );
 
         let mut budget_map = BTreeMap::new();
         budget_map.insert(
             "max_input_bytes".to_owned(),
-            usize_to_json(self.budget.max_input_bytes),
+            usize_to_json(self.budget.max_input_bytes)?,
         );
         budget_map.insert(
             "max_policies".to_owned(),
-            usize_to_json(self.budget.max_policies),
+            usize_to_json(self.budget.max_policies)?,
         );
         budget_map.insert(
             "max_entities".to_owned(),
-            usize_to_json(self.budget.max_entities),
+            usize_to_json(self.budget.max_entities)?,
         );
         budget_map.insert(
             "max_ast_nodes".to_owned(),
-            usize_to_json(self.budget.max_ast_nodes),
+            usize_to_json(self.budget.max_ast_nodes)?,
         );
         budget_map.insert(
             "max_nesting_depth".to_owned(),
-            usize_to_json(self.budget.max_nesting_depth),
+            usize_to_json(self.budget.max_nesting_depth)?,
         );
 
         let mut root = BTreeMap::new();
-        root.insert("schema".to_owned(), JsonValue::Object(schema_obj));
-        root.insert("policies".to_owned(), JsonValue::Array(policies));
+        root.insert("schema".to_owned(), schema_val);
+        root.insert("policies".to_owned(), policies_val);
         root.insert("entities".to_owned(), JsonValue::Array(entities));
         root.insert("request".to_owned(), JsonValue::Object(req_map));
         root.insert("revisions".to_owned(), JsonValue::Object(rev_map));
         root.insert("budget".to_owned(), JsonValue::Object(budget_map));
-        JsonValue::Object(root)
+        Ok(JsonValue::Object(root))
     }
 
     /// Serialize this input into canonical MCJ-1 JSON text.
     ///
     /// # Errors
     ///
-    /// Returns [`Mcj1Error`] if canonicalization exceeds MCJ-1 bounds.
+    /// Returns [`Mcj1Error`] if canonicalization exceeds hard or MCJ-1 bounds.
     pub fn to_canonical_json(&self) -> Result<String, Mcj1Error> {
-        self.to_json_value().to_canonical_string()
+        self.to_json_value()?.to_canonical_string()
     }
 
     /// Parse a closed-schema [`AuthzInput`] from strict MCJ-1 JSON text.
@@ -1111,12 +1678,7 @@ impl AuthzInput {
         let rev_map = req_obj(req_field(root, "revisions")?, "revisions")?;
         reject_unknown_keys(
             rev_map,
-            &[
-                "expected_policy_digest",
-                "actual_policy_digest",
-                "expected_schema_digest",
-                "actual_schema_digest",
-            ],
+            &["expected_policy_digest", "expected_schema_digest"],
         )?;
         let revisions = SnapshotRevisions {
             expected_policy_digest: Sha256Digest::from_hex(req_str(
@@ -1124,15 +1686,11 @@ impl AuthzInput {
                 "expected_policy_digest",
             )?)
             .map_err(|_| AuthzCodecError::InvalidField("expected_policy_digest"))?,
-            actual_policy_digest: Sha256Digest::from_hex(req_str(rev_map, "actual_policy_digest")?)
-                .map_err(|_| AuthzCodecError::InvalidField("actual_policy_digest"))?,
             expected_schema_digest: Sha256Digest::from_hex(req_str(
                 rev_map,
                 "expected_schema_digest",
             )?)
             .map_err(|_| AuthzCodecError::InvalidField("expected_schema_digest"))?,
-            actual_schema_digest: Sha256Digest::from_hex(req_str(rev_map, "actual_schema_digest")?)
-                .map_err(|_| AuthzCodecError::InvalidField("actual_schema_digest"))?,
         };
 
         let budget_map = req_obj(req_field(root, "budget")?, "budget")?;
@@ -1146,18 +1704,37 @@ impl AuthzInput {
                 "max_nesting_depth",
             ],
         )?;
+        let max_input_bytes =
+            json_to_usize(req_field(budget_map, "max_input_bytes")?, "max_input_bytes")?;
+        if max_input_bytes > HARD_MAX_INPUT_BYTES {
+            return Err(AuthzCodecError::InvalidField("max_input_bytes"));
+        }
+        let max_policies = json_to_usize(req_field(budget_map, "max_policies")?, "max_policies")?;
+        if max_policies > HARD_MAX_POLICIES {
+            return Err(AuthzCodecError::InvalidField("max_policies"));
+        }
+        let max_entities = json_to_usize(req_field(budget_map, "max_entities")?, "max_entities")?;
+        if max_entities > HARD_MAX_ENTITIES {
+            return Err(AuthzCodecError::InvalidField("max_entities"));
+        }
+        let max_ast_nodes =
+            json_to_usize(req_field(budget_map, "max_ast_nodes")?, "max_ast_nodes")?;
+        if max_ast_nodes > HARD_MAX_AST_NODES {
+            return Err(AuthzCodecError::InvalidField("max_ast_nodes"));
+        }
+        let max_nesting_depth = json_to_usize(
+            req_field(budget_map, "max_nesting_depth")?,
+            "max_nesting_depth",
+        )?;
+        if max_nesting_depth > HARD_MAX_NESTING_DEPTH {
+            return Err(AuthzCodecError::InvalidField("max_nesting_depth"));
+        }
         let budget = EvalBudget {
-            max_input_bytes: json_to_usize(
-                req_field(budget_map, "max_input_bytes")?,
-                "max_input_bytes",
-            )?,
-            max_policies: json_to_usize(req_field(budget_map, "max_policies")?, "max_policies")?,
-            max_entities: json_to_usize(req_field(budget_map, "max_entities")?, "max_entities")?,
-            max_ast_nodes: json_to_usize(req_field(budget_map, "max_ast_nodes")?, "max_ast_nodes")?,
-            max_nesting_depth: json_to_usize(
-                req_field(budget_map, "max_nesting_depth")?,
-                "max_nesting_depth",
-            )?,
+            max_input_bytes,
+            max_policies,
+            max_entities,
+            max_ast_nodes,
+            max_nesting_depth,
         };
 
         Ok(Self {
@@ -1326,9 +1903,7 @@ mod tests {
             },
             revisions: SnapshotRevisions {
                 expected_policy_digest: digest,
-                actual_policy_digest: digest,
                 expected_schema_digest: digest,
-                actual_schema_digest: digest,
             },
             budget: EvalBudget::default(),
         })
@@ -1454,19 +2029,19 @@ mod tests {
                 "expected_policy_digest",
             ),
             (
-                r#""actual_policy_digest":"3333333333333333333333333333333333333333333333333333333333333333""#,
-                r#""actual_policy_digest":"zz""#,
-                "actual_policy_digest",
-            ),
-            (
                 r#""expected_schema_digest":"3333333333333333333333333333333333333333333333333333333333333333""#,
                 r#""expected_schema_digest":"zz""#,
                 "expected_schema_digest",
             ),
             (
-                r#""actual_schema_digest":"3333333333333333333333333333333333333333333333333333333333333333""#,
-                r#""actual_schema_digest":"zz""#,
-                "actual_schema_digest",
+                r#""max_input_bytes":262144"#,
+                r#""max_input_bytes":262145"#,
+                "max_input_bytes",
+            ),
+            (
+                r#""max_policies":128"#,
+                r#""max_policies":129"#,
+                "max_policies",
             ),
             (
                 r#""max_policies":128"#,
@@ -1475,8 +2050,23 @@ mod tests {
             ),
             (
                 r#""max_entities":512"#,
+                r#""max_entities":513"#,
+                "max_entities",
+            ),
+            (
+                r#""max_entities":512"#,
                 r#""max_entities":"512""#,
                 "max_entities",
+            ),
+            (
+                r#""max_ast_nodes":2048"#,
+                r#""max_ast_nodes":2049"#,
+                "max_ast_nodes",
+            ),
+            (
+                r#""max_nesting_depth":16"#,
+                r#""max_nesting_depth":61"#,
+                "max_nesting_depth",
             ),
         ] {
             let mutated = valid_json.replacen(from, to, 1);
@@ -1487,6 +2077,19 @@ mod tests {
             );
         }
 
+        // Legacy self-asserted actual_*_digest keys are rejected as unknown fields.
+        let with_legacy_actual = valid_json.replacen(
+            r#""expected_policy_digest":"#,
+            r#""actual_policy_digest":"3333333333333333333333333333333333333333333333333333333333333333","expected_policy_digest":"#,
+            1,
+        );
+        assert_eq!(
+            AuthzInput::from_json_str(&with_legacy_actual),
+            Err(AuthzCodecError::UnknownField(
+                "actual_policy_digest".to_owned()
+            ))
+        );
+
         // Display strings are non-empty for all codec error variants.
         for err in [
             AuthzCodecError::Mcj1(Mcj1Error::TrailingData),
@@ -1495,6 +2098,234 @@ mod tests {
             AuthzCodecError::InvalidField("z"),
         ] {
             assert!(!err.to_string().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expr_iterative_drop_ord_and_bounded_encoding_resist_deep_asts_and_budget_overflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Deep AST (20_000 nested Not nodes): Drop, Ord, Eq, and bounded encode must not overflow stack.
+        let mut deep_a = Expr::Bool(true);
+        let mut deep_b = Expr::Bool(false);
+        for _ in 0..20_000 {
+            deep_a = Expr::Not(Box::new(deep_a));
+            deep_b = Expr::Not(Box::new(deep_b));
+        }
+        let cloned_a = deep_a.clone();
+        assert_eq!(cloned_a, deep_a);
+        assert_ne!(cloned_a, deep_b);
+        assert_ne!(deep_a, deep_b);
+        assert_eq!(deep_a.cmp(&deep_b), Ordering::Greater);
+        assert_eq!(deep_b.cmp(&deep_a), Ordering::Less);
+        assert_eq!(
+            deep_a.try_to_json_value(HARD_MAX_NESTING_DEPTH, HARD_MAX_AST_NODES),
+            Err(Mcj1Error::MaxDepthExceeded)
+        );
+        // Node budget rejection on flat expression.
+        let flat = Expr::And {
+            lhs: Box::new(Expr::Bool(true)),
+            rhs: Box::new(Expr::Bool(false)),
+        };
+        assert_eq!(
+            flat.try_to_json_value(10, 2),
+            Err(Mcj1Error::LimitExceeded { limit: "max_nodes" })
+        );
+        assert!(flat.try_to_json_value(10, 3).is_ok());
+
+        // Budget integer beyond MCJ1_MAX_SAFE_INT fails canonicalization instead of saturating.
+        let mut input = sample_input()?;
+        input.budget.max_input_bytes = usize::MAX;
+        assert_eq!(input.to_canonical_json(), Err(Mcj1Error::IntegerOutOfRange));
+
+        // EvalBudget::clamped enforces all 5 hard ceilings.
+        let clamped = EvalBudget {
+            max_input_bytes: usize::MAX,
+            max_policies: usize::MAX,
+            max_entities: usize::MAX,
+            max_ast_nodes: usize::MAX,
+            max_nesting_depth: usize::MAX,
+        }
+        .clamped();
+        assert_eq!(clamped.max_input_bytes, HARD_MAX_INPUT_BYTES);
+        assert_eq!(clamped.max_policies, HARD_MAX_POLICIES);
+        assert_eq!(clamped.max_entities, HARD_MAX_ENTITIES);
+        assert_eq!(clamped.max_ast_nodes, HARD_MAX_AST_NODES);
+        assert_eq!(clamped.max_nesting_depth, HARD_MAX_NESTING_DEPTH);
+
+        // Policy-set and schema canonical JSON helpers are order-independent and bound-checked.
+        let base = sample_input()?;
+        let mut rev_pols = base.policies.clone();
+        rev_pols.reverse();
+        assert_eq!(
+            canonical_policies_json(&base.policies)?,
+            canonical_policies_json(&rev_pols)?
+        );
+        assert!(!base.schema.to_canonical_json()?.is_empty());
+
+        let mut simple_pol = base.policies[0].clone();
+        simple_pol.condition = None;
+        let too_many_policies = vec![simple_pol.clone(); HARD_MAX_POLICIES + 1];
+        assert_eq!(
+            canonical_policies_json(&too_many_policies),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_policies",
+            })
+        );
+        let exact_max_policies = vec![simple_pol; HARD_MAX_POLICIES];
+        assert!(canonical_policies_json(&exact_max_policies).is_ok());
+
+        let mut exact_max_entities = base.clone();
+        exact_max_entities.entities =
+            vec![exact_max_entities.entities[0].clone(); HARD_MAX_ENTITIES];
+        assert!(exact_max_entities.to_json_value().is_ok());
+
+        let mut too_many_entities = base.clone();
+        too_many_entities.entities =
+            vec![too_many_entities.entities[0].clone(); HARD_MAX_ENTITIES + 1];
+        assert_eq!(
+            too_many_entities.to_json_value(),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_entities",
+            })
+        );
+
+        // Exact depth boundary on Expr::try_to_json_value (depth == max_depth Ok, +1 Err).
+        let depth3 = Expr::Not(Box::new(Expr::Not(Box::new(Expr::Bool(true)))));
+        assert!(depth3.try_to_json_value(3, 10).is_ok());
+        assert_eq!(
+            depth3.try_to_json_value(2, 10),
+            Err(Mcj1Error::MaxDepthExceeded)
+        );
+
+        // Exact usize_to_json boundary at MCJ1_MAX_SAFE_INT and MCJ1_MAX_SAFE_INT + 1.
+        let safe_max = usize::try_from(munio_contracts::mcj1::MCJ1_MAX_SAFE_INT)?;
+        let mut at_safe = base.clone();
+        at_safe.budget.max_input_bytes = safe_max;
+        assert!(at_safe.to_canonical_json().is_ok());
+        at_safe.budget.max_input_bytes = safe_max + 1;
+        assert_eq!(
+            at_safe.to_canonical_json(),
+            Err(Mcj1Error::IntegerOutOfRange)
+        );
+
+        // Exact max_nesting_depth boundary on AuthzInput::from_json_str (== 60 Ok, 61 Err).
+        let valid_json = base.to_canonical_json()?;
+        let exact_depth_json = valid_json.replacen(
+            r#""max_nesting_depth":16"#,
+            &format!(r#""max_nesting_depth":{HARD_MAX_NESTING_DEPTH}"#),
+            1,
+        );
+        assert_eq!(
+            AuthzInput::from_json_str(&exact_depth_json)?
+                .budget
+                .max_nesting_depth,
+            HARD_MAX_NESTING_DEPTH
+        );
+
+        // Total order (`Ord`, `PartialOrd`, `Eq`, and `Expr::discriminant`) across all 16 variants.
+        let ordered_variants = [
+            Expr::Bool(false),
+            Expr::Bool(true),
+            Expr::Int(1),
+            Expr::Int(2),
+            Expr::String("a".to_owned()),
+            Expr::String("b".to_owned()),
+            Expr::Entity(EntityUid::new("User", "a")),
+            Expr::Entity(EntityUid::new("User", "b")),
+            Expr::Principal,
+            Expr::Action,
+            Expr::Resource,
+            Expr::ContextAttr("a".to_owned()),
+            Expr::ContextAttr("b".to_owned()),
+            Expr::GetAttr {
+                target: Box::new(Expr::Principal),
+                attr: "a".to_owned(),
+            },
+            Expr::GetAttr {
+                target: Box::new(Expr::Resource),
+                attr: "a".to_owned(),
+            },
+            Expr::GetAttr {
+                target: Box::new(Expr::Principal),
+                attr: "b".to_owned(),
+            },
+            Expr::HasAttr {
+                target: Box::new(Expr::Principal),
+                attr: "a".to_owned(),
+            },
+            Expr::HasAttr {
+                target: Box::new(Expr::Resource),
+                attr: "a".to_owned(),
+            },
+            Expr::HasAttr {
+                target: Box::new(Expr::Principal),
+                attr: "b".to_owned(),
+            },
+            Expr::In {
+                lhs: Box::new(Expr::Principal),
+                rhs: Box::new(Expr::Action),
+            },
+            Expr::In {
+                lhs: Box::new(Expr::Principal),
+                rhs: Box::new(Expr::Resource),
+            },
+            Expr::In {
+                lhs: Box::new(Expr::Resource),
+                rhs: Box::new(Expr::Action),
+            },
+            Expr::Eq {
+                lhs: Box::new(Expr::Bool(false)),
+                rhs: Box::new(Expr::Bool(false)),
+            },
+            Expr::Eq {
+                lhs: Box::new(Expr::Bool(false)),
+                rhs: Box::new(Expr::Bool(true)),
+            },
+            Expr::Not(Box::new(Expr::Bool(false))),
+            Expr::Not(Box::new(Expr::Bool(true))),
+            Expr::And {
+                lhs: Box::new(Expr::Bool(false)),
+                rhs: Box::new(Expr::Bool(true)),
+            },
+            Expr::And {
+                lhs: Box::new(Expr::Bool(true)),
+                rhs: Box::new(Expr::Bool(false)),
+            },
+            Expr::Or {
+                lhs: Box::new(Expr::Bool(false)),
+                rhs: Box::new(Expr::Bool(true)),
+            },
+            Expr::Or {
+                lhs: Box::new(Expr::Bool(true)),
+                rhs: Box::new(Expr::Bool(false)),
+            },
+            Expr::ExtensionCall {
+                name: "ext_a".to_owned(),
+                args: vec![Expr::Bool(false)],
+            },
+            Expr::ExtensionCall {
+                name: "ext_a".to_owned(),
+                args: vec![Expr::Bool(true)],
+            },
+            Expr::ExtensionCall {
+                name: "ext_a".to_owned(),
+                args: vec![Expr::Bool(false), Expr::Bool(false)],
+            },
+            Expr::ExtensionCall {
+                name: "ext_b".to_owned(),
+                args: vec![],
+            },
+        ];
+        for (i, a) in ordered_variants.iter().enumerate() {
+            assert_eq!(a.cmp(a), Ordering::Equal);
+            assert_eq!(a.partial_cmp(a), Some(Ordering::Equal));
+            assert_eq!(a, &a.clone());
+            for (j, b) in ordered_variants.iter().enumerate() {
+                let expected = i.cmp(&j);
+                assert_eq!(a.cmp(b), expected, "pair ({i}, {j})");
+                assert_eq!(a.partial_cmp(b), Some(expected), "partial pair ({i}, {j})");
+            }
         }
         Ok(())
     }
