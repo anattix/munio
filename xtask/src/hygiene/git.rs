@@ -445,11 +445,6 @@ impl<'a> GitChildGuard<'a> {
         }
     }
 
-    #[cfg(unix)]
-    fn id(&self) -> u32 {
-        self.child.id()
-    }
-
     fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
         self.child.stdin.take()
     }
@@ -672,6 +667,8 @@ pub(super) fn run_git_command_bounded_with_input_and_ops(
         cmd.process_group(0);
     }
     let child = cmd.spawn().map_err(|e| format!("io-error: {e}"))?;
+    #[cfg(unix)]
+    let child_pid = child.id();
     let mut child_guard = GitChildGuard::new(child, ops.terminate_group);
     if let Some(input) = stdin_bytes {
         let Some(stdin_pipe) = child_guard.take_stdin() else {
@@ -781,9 +778,9 @@ pub(super) fn run_git_command_bounded_with_input_and_ops(
         if wait_res.timed_out() {
             #[cfg(unix)]
             if !group_terminated {
-                match (ops.probe_state)(child_guard.id()) {
+                match (ops.probe_state)(child_pid) {
                     Ok(ProcessState::Terminated) => {
-                        if let Err(cleanup_err) = (ops.cleanup_exited_group)(child_guard.id()) {
+                        if let Err(cleanup_err) = (ops.cleanup_exited_group)(child_pid) {
                             let teardown_res = child_guard.teardown();
                             return Err(format_teardown_error(
                                 format!("io-error: process-group-cleanup-failed: {cleanup_err}"),
@@ -819,7 +816,7 @@ pub(super) fn run_git_command_bounded_with_input_and_ops(
     let mut exit_poll_interval = ops.poll_initial;
     loop {
         #[cfg(unix)]
-        match (ops.probe_group_state)(child_guard.id()) {
+        match (ops.probe_group_state)(child_pid) {
             Ok(ProcessGroupState::ExitedNoLiveMembers) => {
                 let status = child_guard.wait()?;
                 return Ok(BoundedCommandOutput {
@@ -829,7 +826,7 @@ pub(super) fn run_git_command_bounded_with_input_and_ops(
                 });
             }
             Ok(ProcessGroupState::ExitedWithLiveMembers) => {
-                if let Err(cleanup_err) = (ops.cleanup_exited_group)(child_guard.id()) {
+                if let Err(cleanup_err) = (ops.cleanup_exited_group)(child_pid) {
                     let teardown_res = child_guard.teardown();
                     return Err(format_teardown_error(
                         format!("io-error: process-group-cleanup-failed: {cleanup_err}"),

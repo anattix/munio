@@ -165,10 +165,10 @@ fn classify_unix_state_char(state_char: char) -> ProcessState {
 /// parentheses cannot corrupt state extraction.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_linux_proc_stat_state(stat_contents: &str) -> Result<ProcessState, String> {
-    let close_paren = stat_contents
-        .rfind(')')
+    let (_, after_comm) = stat_contents
+        .rsplit_once(')')
         .ok_or_else(|| "malformed /proc/<pid>/stat: missing closing parenthesis".to_owned())?;
-    let state_char = stat_contents[close_paren + 1..]
+    let state_char = after_comm
         .trim_start()
         .chars()
         .next()
@@ -183,10 +183,10 @@ pub(crate) fn parse_linux_proc_stat_state(stat_contents: &str) -> Result<Process
 pub(crate) fn parse_linux_proc_stat_pgid_and_state(
     stat_contents: &str,
 ) -> Result<(u32, ProcessState), String> {
-    let close_paren = stat_contents
-        .rfind(')')
+    let (_, after_comm) = stat_contents
+        .rsplit_once(')')
         .ok_or_else(|| "malformed /proc/<pid>/stat: missing closing parenthesis".to_owned())?;
-    let mut fields = stat_contents[close_paren + 1..].split_whitespace();
+    let mut fields = after_comm.split_whitespace();
     let state_token = fields
         .next()
         .ok_or_else(|| "malformed /proc/<pid>/stat: missing state field".to_owned())?;
