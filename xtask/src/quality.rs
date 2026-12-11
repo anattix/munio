@@ -37,7 +37,10 @@ use crate::supervisor::{
     classify_pgid_kill_error, evaluate_completed_step_outcome, read_completed_exit_code,
 };
 #[cfg(target_os = "linux")]
-use crate::supervisor::{parse_linux_proc_stat_pgid_and_state, parse_linux_proc_stat_state};
+use crate::supervisor::{
+    is_linux_proc_pid_absent_error, parse_linux_proc_stat_pgid_and_state,
+    parse_linux_proc_stat_state,
+};
 #[cfg(all(unix, not(target_os = "linux")))]
 use crate::supervisor::{
     parse_unix_ps_group_state, parse_unix_ps_pgid_has_live_members, parse_unix_ps_state,
@@ -189,7 +192,9 @@ pub(crate) fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
     let path = format!("/proc/{pid}/stat");
     match fs::read_to_string(&path) {
         Ok(contents) => parse_linux_proc_stat_state(&contents),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(ProcessState::Terminated),
+        Err(err) if is_linux_proc_pid_absent_error(err.kind(), err.raw_os_error()) => {
+            Ok(ProcessState::Terminated)
+        }
         Err(err) => Err(format!("failed to read `{path}`: {err}")),
     }
 }
@@ -230,7 +235,7 @@ pub(crate) fn probe_process_group_state(leader_pid: u32) -> Result<ProcessGroupS
         let path = format!("/proc/{pid}/stat");
         let contents = match fs::read_to_string(&path) {
             Ok(contents) => contents,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) if is_linux_proc_pid_absent_error(err.kind(), err.raw_os_error()) => continue,
             Err(_) => return Ok(ProcessGroupState::ExitedWithLiveMembers),
         };
         match parse_linux_proc_stat_pgid_and_state(&contents) {

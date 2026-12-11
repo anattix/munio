@@ -207,6 +207,18 @@ pub(crate) fn parse_linux_proc_stat_pgid_and_state(
     Ok((pgrp, classify_unix_state_char(state_char)))
 }
 
+/// Linux `ESRCH` ("No such process") errno value returned by `/proc/<pid>/stat` reads when a
+/// task exits between `open(2)` and `read(2)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const LINUX_ESRCH: i32 = 3;
+
+/// Return whether an I/O error reading Linux `/proc/<pid>/stat` means the process no longer
+/// exists (`ENOENT` / [`ErrorKind::NotFound`] or `ESRCH`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_linux_proc_pid_absent_error(kind: ErrorKind, raw_os_error: Option<i32>) -> bool {
+    kind == ErrorKind::NotFound || raw_os_error == Some(LINUX_ESRCH)
+}
+
 /// Return whether `ch` is a documented Darwin/BSD `ps(1)` secondary state modifier.
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
 fn is_darwin_ps_state_modifier(ch: char) -> bool {
@@ -218,15 +230,16 @@ fn is_darwin_ps_state_modifier(ch: char) -> bool {
 
 /// Classify a non-empty BSD/Darwin `ps` `state` token.
 ///
-/// On Darwin, a process actively tearing down (`P_WEXIT`) after draining its Mach threads emits
-/// `?` as the primary run-state followed by documented `ps(1)` state modifiers including `E`
-/// ("trying to exit", for example `?E` or `?E+`). Treat that documented mid-exit state as
+/// On Darwin, `ps(1)` emits `?` as the primary run-state when a live or transitioning Mach task
+/// has no inspectable thread run-state (for example during spawn/exec or `P_WEXIT` teardown),
+/// optionally followed by documented `ps(1)` secondary state modifiers (such as `?<`, `?+`,
+/// `?E`, or `?E+`). Treat `?` plus zero or more documented Darwin modifiers as
 /// [`ProcessState::Alive`] until the process transitions to `Z` or exits completely, while
-/// continuing to fail closed on malformed tokens such as `?`, `?+`, `?9E`, `?xE`, or `9`.
+/// continuing to fail closed on malformed tokens such as `?9`, `?x`, `?9E`, `?xE`, `??`, or `9`.
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
 fn classify_unix_ps_state_token(state_str: &str) -> Result<ProcessState, String> {
     if let Some(modifiers) = state_str.strip_prefix('?') {
-        if modifiers.contains('E') && modifiers.chars().all(is_darwin_ps_state_modifier) {
+        if modifiers.chars().all(is_darwin_ps_state_modifier) {
             return Ok(ProcessState::Alive);
         }
         return Err(format!("malformed ps state `{state_str}`"));
@@ -675,22 +688,35 @@ mod tests {
             parse_unix_ps_state(true, "  \n", ""),
             Ok(ProcessState::Terminated)
         );
-        for valid_exiting in [
-            "?E\n", "?E+\n", "?Es\n", "?E<\n", "?E>\n", "?EA\n", "?EL\n", "?EN\n", "?ES\n",
-            "?EV\n", "?EW\n", "?EX\n",
+        for valid_transient in [
+            "?\n", "?+\n", "?<\n", "?>\n", "?A\n", "?E\n", "?L\n", "?N\n", "?S\n", "?s\n", "?V\n",
+            "?W\n", "?X\n", "?E+\n", "?E<\n",
         ] {
             assert_eq!(
-                parse_unix_ps_state(true, valid_exiting, ""),
+                parse_unix_ps_state(true, valid_transient, ""),
                 Ok(ProcessState::Alive),
-                "expected Alive for documented Darwin exiting state `{valid_exiting}`"
+                "expected Alive for documented Darwin transient state `{valid_transient}`"
             );
         }
-        for malformed_state in ["?\n", "?+\n", "?9E\n", "?xE\n", "?E9\n", "?Ex\n", "9\n"] {
+        for malformed_state in [
+            "?9\n", "?x\n", "??\n", "?9E\n", "?xE\n", "?E9\n", "?Ex\n", "9\n",
+        ] {
             assert!(
                 parse_unix_ps_state(true, malformed_state, "").is_err(),
                 "expected malformed error for `{malformed_state}`"
             );
         }
+        assert!(is_linux_proc_pid_absent_error(ErrorKind::NotFound, None));
+        assert!(is_linux_proc_pid_absent_error(
+            ErrorKind::Other,
+            Some(LINUX_ESRCH)
+        ));
+        assert!(!is_linux_proc_pid_absent_error(ErrorKind::Other, Some(2)));
+        assert!(!is_linux_proc_pid_absent_error(ErrorKind::Other, Some(4)));
+        assert!(!is_linux_proc_pid_absent_error(
+            ErrorKind::PermissionDenied,
+            None
+        ));
         assert_eq!(
             parse_unix_ps_state(false, "", ""),
             Ok(ProcessState::Terminated)
@@ -716,10 +742,10 @@ mod tests {
             Ok(true)
         );
         assert_eq!(
-            parse_unix_ps_pgid_has_live_members(4242, true, "  4242 Z\n  4242 ?E\n", ""),
+            parse_unix_ps_pgid_has_live_members(4242, true, "  4242 Z\n  4242 ?<\n", ""),
             Ok(true)
         );
-        assert!(parse_unix_ps_pgid_has_live_members(4242, true, "  4242 ?+\n", "").is_err());
+        assert!(parse_unix_ps_pgid_has_live_members(4242, true, "  4242 ?9\n", "").is_err());
         let missing_state = parse_unix_ps_pgid_has_live_members(4242, true, "  4242\n", "");
         assert!(
             matches!(missing_state, Err(ref msg) if msg.contains("missing state") && msg.contains("4242"))
@@ -795,7 +821,7 @@ mod tests {
         assert!(parse_unix_ps_group_state(4242, true, "  4242 4242\n", "").is_err());
         assert!(parse_unix_ps_group_state(4242, true, "  4242 4242 9+\n", "").is_err());
         assert!(parse_unix_ps_group_state(4242, true, "  4243 4242\n", "").is_err());
-        assert!(parse_unix_ps_group_state(4242, true, "  4243 4242 ?+\n", "").is_err());
+        assert!(parse_unix_ps_group_state(4242, true, "  4243 4242 ?9\n", "").is_err());
     }
 
     #[test]
