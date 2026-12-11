@@ -1,10 +1,36 @@
 //! Repository hygiene and projection consistency checks.
+//!
+//! ## Neutrality word-boundary and concatenation policy
+//!
+//! Neutrality matchers establish word boundaries at:
+//! 1. Non-word Unicode characters and configured term separators (spaces, hyphens, underscores,
+//!    and punctuation).
+//! 2. Explicit camelCase / PascalCase transitions backed by positive [`SourceCharCase`]
+//!    provenance (`KnownLower` or non-uppercase preceding `KnownUpper` / `UnicodeUpper`, and
+//!    acronym-to-TitleCase uppercase -> uppercase followed by `KnownLower`, `UnicodeLower`, or a
+//!    digit-leet run leading into a lowercase letter). This catches configured labels joined after
+//!    a preceding word — including Latin-diacritic, Cyrillic/Greek confusable, and leetspeak
+//!    forms such as `myLabel`, `prefixLabelHelper`, `FOOLabel`, `FOOL0bel`, `v2Label`, or
+//!    `myÉpoch1` — without weakening lowercase/all-caps inflection exemptions or fabricating
+//!    boundaries on small-capital, modifier-letter, or other ambiguous characters.
+//!
+//! **Fully lowercase and all-caps-to-lowercase concatenations policy:** Arbitrary fully lowercase
+//! alphabetic concatenations with neither a separator nor a case transition (for example `mylabel`
+//! or ordinary compound words such as `backstage`, `footsteps`, `microwaves`, or `recommit`), as
+//! well as all-caps prefixes glued directly onto a fully lowercase stem without a TitleCase
+//! boundary (for example `PREFIXlabel`), are intentionally **out of scope** for substring matching,
+//! outside the explicit authorship-suffix list (`AUTHORSHIP_COMPOUND_SUFFIXES`), numeric-affix
+//! stripping (`strip_numeric_affix_stem`), and glued single-letter prefix rules
+//! (`matches_concatenated_lettered_prefix`). This prevents false positives on ordinary English and
+//! technical compound identifiers while preserving fail-closed detection on explicit identifier
+//! boundaries and homoglyph evasions.
 
-use std::fs;
 use std::path::Path;
 
 mod budget;
+mod encoded;
 mod git;
+mod lifetimes;
 mod markup;
 mod matching;
 mod normalize;
@@ -26,10 +52,14 @@ pub(crate) use policy::{
     validate_codeowners_drift, validate_cooldown_projection, validate_glue_ownership,
 };
 
+#[cfg(doc)]
+use normalize::SourceCharCase;
+
+use budget::read_regular_file_utf8_bounded;
 use git::scan_tree_for_internal_endpoints;
 
 fn read_text(root: &Path, rel: &str) -> Result<String, String> {
-    fs::read_to_string(root.join(rel)).map_err(|e| format!("io-error: {e}"))
+    read_regular_file_utf8_bounded(&root.join(rel), MAX_HYGIENE_FILE_BYTES)
 }
 
 /// Execute all hygiene checks against `repo_root` using the pinned repository ruleset.

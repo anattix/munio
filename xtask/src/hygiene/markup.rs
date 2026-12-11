@@ -1,4 +1,6 @@
-//! Bounded HTML/Markdown stripping and obfuscated encoding decoders.
+//! HTML/Markdown stripping and obfuscated encoding decoders.
+
+use super::lifetimes::{MAX_CLOSED_DELIM_SUFFIX_BYTES, is_balanced_delim_suffix_bytes};
 
 pub(super) fn parse_hex_byte(bytes: &[u8]) -> Option<u8> {
     if bytes.len() < 2 || !bytes[0].is_ascii_hexdigit() || !bytes[1].is_ascii_hexdigit() {
@@ -154,143 +156,337 @@ pub(super) fn decode_named_html_entity(name: &str) -> Option<char> {
 
 pub(super) const MAX_HTML_TAG_BYTES: usize = 4096;
 
+#[derive(Default)]
+pub(super) struct StrippedMarkupMeta {
+    /// Sorted byte offsets in the associated text where an HTML tag/comment, Markdown formatting
+    /// delimiter, or ignorable obfuscation character was removed.
+    pub(super) stripped_offsets: Vec<usize>,
+    /// Sorted byte offsets in the associated text immediately after an ASCII identifier byte where
+    /// HTML tag stripping removed a single-line balanced generic `<...>` suffix.
+    pub(super) generic_suffix_ends: Vec<usize>,
+}
+
+impl StrippedMarkupMeta {
+    pub(super) fn push_unique(vec: &mut Vec<usize>, offset: usize) {
+        if vec.last() != Some(&offset) {
+            vec.push(offset);
+        }
+    }
+
+    pub(super) fn push_stripped(&mut self, offset: usize) {
+        Self::push_unique(&mut self.stripped_offsets, offset);
+    }
+
+    pub(super) fn push_generic_suffix_end(&mut self, offset: usize) {
+        Self::push_unique(&mut self.generic_suffix_ends, offset);
+    }
+
+    pub(super) fn remove_generic_suffix_end(&mut self, offset: usize) {
+        if self.generic_suffix_ends.last().copied() == Some(offset) {
+            self.generic_suffix_ends.pop();
+        }
+    }
+
+    pub(super) fn sub_slice(&self, start: usize, end: usize) -> Self {
+        let mut sub = Self::default();
+        let s_idx = self.stripped_offsets.partition_point(|&off| off < start);
+        for &off in &self.stripped_offsets[s_idx..] {
+            if off > end {
+                break;
+            }
+            sub.push_stripped(off - start);
+        }
+        let g_idx = self.generic_suffix_ends.partition_point(|&off| off < start);
+        for &off in &self.generic_suffix_ends[g_idx..] {
+            if off > end {
+                break;
+            }
+            sub.push_generic_suffix_end(off - start);
+        }
+        sub
+    }
+}
+
+pub(super) fn is_rust_primitive_type(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+    )
+}
+
+pub(super) fn is_valid_generic_angle_suffix(tag: &str) -> bool {
+    if tag.len() > MAX_CLOSED_DELIM_SUFFIX_BYTES
+        || tag.ends_with("/>")
+        || tag.contains(['"', '\'', '='])
+        || !is_balanced_delim_suffix_bytes(tag.as_bytes(), b'<', b'>', true, || true)
+    {
+        return false;
+    }
+    let inner = tag
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or("");
+    let first_ident = inner
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':')))
+        .next()
+        .unwrap_or("");
+    first_ident
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_uppercase)
+        || first_ident.contains("::")
+        || is_rust_primitive_type(first_ident)
+}
+
 /// Strip HTML comments (`<!-- ... -->`) and quote-aware inline HTML tags (`<tag ...>` / `</tag>`)
-/// in strictly linear time so markup-split tokens are exposed as a secondary view.
+/// in strictly linear time so markup-split tokens are exposed as a secondary view, recording
+/// removed markup positions and identifier-adjacent generic `<...>` suffixes.
 ///
 /// Fails closed with `"malformed-html-markup"` when a syntactically convincing attribute-bearing
 /// opening tag exceeds [`MAX_HTML_TAG_BYTES`] without closing. Callers MUST validate the full
 /// decoded source *before* calling this helper so content inside comments or tag attributes is
 /// never discarded prior to inspection.
-pub(super) fn strip_html_markup_counted(input: &str) -> Result<(String, bool, usize), String> {
+pub(super) fn strip_html_markup_with_meta(
+    input: &str,
+) -> Result<(String, bool, usize, StrippedMarkupMeta), String> {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
+    let mut meta = StrippedMarkupMeta::default();
     let mut i = 0;
     let mut changed = false;
     let mut comment_terminator_exhausted = false;
     let mut comment_scans = 0usize;
+    let mut last_generic_tag: Option<(usize, &str)> = None;
 
     for _ in 0..bytes.len() {
         if i == bytes.len() {
             break;
         }
-        if bytes[i] == b'<' {
-            if !comment_terminator_exhausted && input[i..].starts_with("<!--") {
-                comment_scans += 1;
-                if let Some(rel_end) = input[i + 4..].find("-->") {
-                    i = i + 4 + rel_end + 3;
+        if bytes[i] != b'<' {
+            let next_lt = bytes[i..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&input[i..next_lt]);
+            i = next_lt;
+            continue;
+        }
+        if !comment_terminator_exhausted && input[i..].starts_with("<!--") {
+            comment_scans += 1;
+            if let Some(rel_end) = input[i + 4..].find("-->") {
+                meta.push_stripped(out.len());
+                if last_generic_tag.is_some_and(|(off, _)| off == out.len()) {
+                    meta.remove_generic_suffix_end(out.len());
+                    last_generic_tag = None;
+                }
+                i = i + 4 + rel_end + 3;
+                changed = true;
+                continue;
+            }
+            comment_terminator_exhausted = true;
+        }
+        let is_closing_tag = bytes.get(i + 1) == Some(&b'/');
+        let name_start = match (bytes.get(i + 1), bytes.get(i + 2)) {
+            (Some(b), _) if b.is_ascii_alphabetic() => Some(i + 1),
+            (Some(b'/'), Some(b)) if b.is_ascii_alphabetic() => Some(i + 2),
+            _ => None,
+        };
+        if let Some(tag_name_start) = name_start {
+            let mut pos = tag_name_start;
+            let scan_end = (i + MAX_HTML_TAG_BYTES).min(bytes.len());
+            for &b in &bytes[pos..scan_end] {
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b':' {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let tag_name = &input[tag_name_start..pos];
+            let boundary_ok =
+                pos < scan_end && matches!(bytes[pos], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n');
+            if boundary_ok {
+                let mut quote: Option<u8> = None;
+                let mut saw_attribute_space = false;
+                let mut saw_attr_equals = false;
+                let mut saw_quoted_attr = false;
+                let mut saw_unquoted_lt = false;
+                let mut close_idx: Option<usize> = None;
+                for (cur, &b) in bytes.iter().enumerate().take(scan_end).skip(pos) {
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                    } else {
+                        match b {
+                            b'"' | b'\'' => {
+                                quote = Some(b);
+                                if saw_attribute_space {
+                                    saw_quoted_attr = true;
+                                }
+                            }
+                            b'=' if saw_attribute_space
+                                && (bytes[cur - 1].is_ascii_alphanumeric()
+                                    || bytes[cur - 1] == b'-'
+                                    || bytes[cur - 1] == b'_'
+                                    || bytes[cur - 1] == b':') =>
+                            {
+                                saw_attr_equals = true;
+                            }
+                            b' ' | b'\t' | b'\r' | b'\n' => saw_attribute_space = true,
+                            b'<' => {
+                                saw_unquoted_lt = true;
+                                break;
+                            }
+                            b'>' => {
+                                close_idx = Some(cur);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(end) = close_idx {
+                    meta.push_stripped(out.len());
+                    if let Some((prev_off, prev_name)) = last_generic_tag
+                        && prev_off == out.len()
+                    {
+                        if !is_closing_tag || tag_name.eq_ignore_ascii_case(prev_name) {
+                            meta.remove_generic_suffix_end(out.len());
+                            last_generic_tag = None;
+                        }
+                    } else {
+                        let preceded_by_ident = i.checked_sub(1).is_some_and(|prev| {
+                            bytes[prev].is_ascii_alphanumeric() || bytes[prev] == b'_'
+                        });
+                        if !is_closing_tag
+                            && preceded_by_ident
+                            && !saw_attr_equals
+                            && !saw_quoted_attr
+                            && is_valid_generic_angle_suffix(&input[i..=end])
+                        {
+                            meta.push_generic_suffix_end(out.len());
+                            last_generic_tag = Some((out.len(), tag_name));
+                        }
+                    }
+                    i = end + 1;
                     changed = true;
                     continue;
                 }
-                comment_terminator_exhausted = true;
-            }
-            let name_start = match (bytes.get(i + 1), bytes.get(i + 2)) {
-                (Some(b), _) if b.is_ascii_alphabetic() => Some(i + 1),
-                (Some(b'/'), Some(b)) if b.is_ascii_alphabetic() => Some(i + 2),
-                _ => None,
-            };
-            if let Some(mut pos) = name_start {
-                let scan_end = (i + MAX_HTML_TAG_BYTES).min(bytes.len());
-                for &b in &bytes[pos..scan_end] {
-                    if b.is_ascii_alphanumeric() || b == b'-' || b == b':' {
-                        pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let boundary_ok = pos < scan_end
-                    && matches!(bytes[pos], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n');
-                if boundary_ok {
-                    let mut quote: Option<u8> = None;
-                    let mut saw_attribute_space = false;
-                    let mut saw_attr_equals = false;
-                    let mut saw_quoted_attr = false;
-                    let mut saw_unquoted_lt = false;
-                    let mut close_idx: Option<usize> = None;
-                    for (cur, &b) in bytes.iter().enumerate().take(scan_end).skip(pos) {
-                        if let Some(q) = quote {
-                            if b == q {
-                                quote = None;
-                            }
-                        } else {
-                            match b {
-                                b'"' | b'\'' => {
-                                    quote = Some(b);
-                                    if saw_attribute_space {
-                                        saw_quoted_attr = true;
-                                    }
-                                }
-                                b'=' if saw_attribute_space
-                                    && (bytes[cur - 1].is_ascii_alphanumeric()
-                                        || bytes[cur - 1] == b'-'
-                                        || bytes[cur - 1] == b'_'
-                                        || bytes[cur - 1] == b':') =>
-                                {
-                                    saw_attr_equals = true;
-                                }
-                                b' ' | b'\t' | b'\r' | b'\n' => saw_attribute_space = true,
-                                b'<' => {
-                                    saw_unquoted_lt = true;
-                                    break;
-                                }
-                                b'>' => {
-                                    close_idx = Some(cur);
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(end) = close_idx {
-                        i = end + 1;
-                        changed = true;
-                        continue;
-                    }
-                    if saw_attribute_space
-                        && (saw_attr_equals || saw_quoted_attr)
-                        && !saw_unquoted_lt
-                        && scan_end - i >= MAX_HTML_TAG_BYTES
-                    {
-                        return Err("malformed-html-markup".to_owned());
-                    }
+                if saw_attribute_space
+                    && (saw_attr_equals || saw_quoted_attr)
+                    && !saw_unquoted_lt
+                    && scan_end - i >= MAX_HTML_TAG_BYTES
+                {
+                    return Err("malformed-html-markup".to_owned());
                 }
             }
         }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        out.push('<');
+        i += 1;
     }
 
+    Ok((out, changed, comment_scans, meta))
+}
+
+#[cfg(test)]
+pub(super) fn strip_html_markup_counted(input: &str) -> Result<(String, bool, usize), String> {
+    let (out, changed, comment_scans, _) = strip_html_markup_with_meta(input)?;
     Ok((out, changed, comment_scans))
 }
 
+#[cfg(test)]
 pub(super) fn strip_html_markup(input: &str) -> Result<(String, bool), String> {
-    let (out, changed, _) = strip_html_markup_counted(input)?;
+    let (out, changed, _, _) = strip_html_markup_with_meta(input)?;
     Ok((out, changed))
 }
 
 /// Produce a Markdown-rendered text view by unwrapping inline links (`[text](url)`), images
 /// (`![alt](url)`), backslash-escaped ASCII punctuation, inline code ticks (`` ` ``), and
-/// inline emphasis/strikethrough delimiters (`*`, `~`) in bounded linear time.
+/// inline emphasis/strikethrough delimiters (`*`, `~`) in bounded linear time, propagating any
+/// upstream HTML stripping metadata to output byte offsets.
 ///
 /// Callers MUST validate the full decoded source and HTML-stripped view *before* calling this
 /// helper so URL destinations and literal markup are inspected prior to unwrapping.
-pub(super) fn strip_markdown_formatting(input: &str) -> (String, bool) {
+pub(super) fn strip_markdown_formatting_with_meta(
+    input: &str,
+    upstream: Option<&StrippedMarkupMeta>,
+) -> (String, bool, StrippedMarkupMeta) {
     let bytes = input.as_bytes();
     let has_link_mid = input.contains("](");
     let mut out = String::with_capacity(input.len());
+    let mut out_meta = StrippedMarkupMeta::default();
+    let mut s_rest: &[usize] = upstream.map_or(&[], |m| m.stripped_offsets.as_slice());
+    let mut g_rest: &[usize] = upstream.map_or(&[], |m| m.generic_suffix_ends.as_slice());
     let mut i = 0;
     let mut changed = false;
+
+    let flush_upstream = |src_pos: usize,
+                          out_len: usize,
+                          s_rest: &mut &[usize],
+                          g_rest: &mut &[usize],
+                          out_meta: &mut StrippedMarkupMeta| {
+        let mut pushed_s = false;
+        while let Some((&off, tail)) = s_rest.split_first() {
+            if off <= src_pos {
+                pushed_s = true;
+                *s_rest = tail;
+            } else {
+                break;
+            }
+        }
+        if pushed_s {
+            out_meta.push_stripped(out_len);
+        }
+        let mut last_g = None;
+        while let Some((&off, tail)) = g_rest.split_first() {
+            if off <= src_pos {
+                last_g = Some(off);
+                *g_rest = tail;
+            } else {
+                break;
+            }
+        }
+        if last_g == Some(src_pos) {
+            out_meta.push_generic_suffix_end(out_len);
+        }
+    };
+
+    let is_md_trigger = |c: u8| matches!(c, b'\\' | b'[' | b'!' | b'`' | b'*' | b'~');
 
     for _ in 0..bytes.len() {
         if i == bytes.len() {
             break;
         }
+        flush_upstream(i, out.len(), &mut s_rest, &mut g_rest, &mut out_meta);
         let b = bytes[i];
+        if s_rest.is_empty() && g_rest.is_empty() && !is_md_trigger(b) {
+            let next = bytes[i..]
+                .iter()
+                .position(|&c| is_md_trigger(c))
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&input[i..next]);
+            i = next;
+            continue;
+        }
         // Backslash-escaped ASCII punctuation (`\*`, `\_`, `\[`, `\.`, etc.)
         if b == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+            out_meta.push_stripped(out.len());
             out.push(char::from(bytes[i + 1]));
             i += 2;
             changed = true;
@@ -316,10 +512,23 @@ pub(super) fn strip_markdown_formatting(input: &str) -> (String, bool) {
                 let url_start = close_sq + 2;
                 let url_limit = (url_start + MAX_HTML_TAG_BYTES).min(bytes.len());
                 if let Some(rel_end) = bytes[url_start..url_limit].iter().position(|&c| c == b')') {
+                    out_meta.push_stripped(out.len());
                     let label = &input[open_sq + 1..close_sq];
-                    let (inner, _) = strip_markdown_formatting(label);
+                    let sub_upstream = upstream.map(|meta| meta.sub_slice(open_sq + 1, close_sq));
+                    let (inner, _, inner_meta) =
+                        strip_markdown_formatting_with_meta(label, sub_upstream.as_ref());
+                    let base_out = out.len();
+                    for off in inner_meta.stripped_offsets {
+                        out_meta.push_stripped(base_out + off);
+                    }
+                    for off in inner_meta.generic_suffix_ends {
+                        out_meta.push_generic_suffix_end(base_out + off);
+                    }
                     out.push_str(&inner);
-                    i = url_start + rel_end + 1;
+                    out_meta.push_stripped(out.len());
+                    let link_end = url_start + rel_end + 1;
+                    g_rest = &g_rest[g_rest.partition_point(|&off| off < link_end)..];
+                    i = link_end;
                     changed = true;
                     continue;
                 }
@@ -327,6 +536,7 @@ pub(super) fn strip_markdown_formatting(input: &str) -> (String, bool) {
         }
         // Inline code ticks, emphasis asterisks, and strikethrough tildes
         if matches!(b, b'`' | b'*' | b'~') {
+            out_meta.push_stripped(out.len());
             i += 1;
             changed = true;
             continue;
@@ -338,7 +548,20 @@ pub(super) fn strip_markdown_formatting(input: &str) -> (String, bool) {
             break;
         }
     }
+    flush_upstream(
+        bytes.len(),
+        out.len(),
+        &mut s_rest,
+        &mut g_rest,
+        &mut out_meta,
+    );
 
+    (out, changed, out_meta)
+}
+
+#[cfg(test)]
+pub(super) fn strip_markdown_formatting(input: &str) -> (String, bool) {
+    let (out, changed, _) = strip_markdown_formatting_with_meta(input, None);
     (out, changed)
 }
 
@@ -354,6 +577,15 @@ pub(super) fn decode_obfuscated_encodings_once_counted(input: &str) -> (String, 
             break;
         }
         visits += 1;
+        if !matches!(bytes[i], b'&' | b'%' | b'\\') {
+            let next_trigger = bytes[i..]
+                .iter()
+                .position(|&b| matches!(b, b'&' | b'%' | b'\\'))
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&input[i..next_trigger]);
+            i = next_trigger;
+            continue;
+        }
         // 1. HTML entities: numeric (`&#123;`, `&#x7B;`, including zero-padded forms) and named entities
         if bytes[i] == b'&' {
             if bytes.get(i + 1) == Some(&b'#') {
@@ -520,12 +752,8 @@ pub(super) fn decode_obfuscated_encodings_once_counted(input: &str) -> (String, 
             }
         }
 
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        out.push(char::from(bytes[i]));
+        i += 1;
     }
 
     (out, changed, visits)

@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 #[cfg(any(unix, test))]
 pub(crate) const MAX_STATUS_FILE_BYTES: usize = 64;
 
-/// Target-specific POSIX `O_NONBLOCK | O_NOFOLLOW` flags used to open the supervisor exit-status
-/// file without blocking on FIFOs/special devices or following symlinks.
+/// Target-specific POSIX `O_NONBLOCK | O_NOFOLLOW` flags used to open files (supervisor
+/// exit-status files and hygiene rules/config files) without blocking on FIFOs/special devices or
+/// following a final symlink component.
 #[cfg(all(
     unix,
     any(
@@ -28,7 +29,7 @@ pub(crate) const MAX_STATUS_FILE_BYTES: usize = 64;
         target_os = "dragonfly",
     )
 ))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0x0104; // O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100)
+pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x0104; // O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100)
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
@@ -39,13 +40,13 @@ const UNIX_STATUS_OPEN_FLAGS: i32 = 0x0104; // O_NONBLOCK (0x0004) | O_NOFOLLOW 
         target_arch = "mips64r6",
     )
 ))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0x2_0080; // O_NONBLOCK (0x0080) | O_NOFOLLOW (0o400000)
+pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x2_0080; // O_NONBLOCK (0x0080) | O_NOFOLLOW (0o400000)
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     any(target_arch = "sparc", target_arch = "sparc64")
 ))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0x2_4000; // O_NONBLOCK (0x4000) | O_NOFOLLOW (0o400000)
+pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0x2_4000; // O_NONBLOCK (0x4000) | O_NOFOLLOW (0o400000)
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
@@ -57,7 +58,7 @@ const UNIX_STATUS_OPEN_FLAGS: i32 = 0x2_4000; // O_NONBLOCK (0x4000) | O_NOFOLLO
         target_arch = "m68k",
     )
 ))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0o104_000; // O_NONBLOCK (0o004000) | O_NOFOLLOW (0o100000)
+pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0o104_000; // O_NONBLOCK (0o004000) | O_NOFOLLOW (0o100000)
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
@@ -70,7 +71,7 @@ const UNIX_STATUS_OPEN_FLAGS: i32 = 0o104_000; // O_NONBLOCK (0o004000) | O_NOFO
         target_arch = "loongarch64",
     )
 ))]
-const UNIX_STATUS_OPEN_FLAGS: i32 = 0o404_000; // O_NONBLOCK (0o004000) | O_NOFOLLOW (0o400000)
+pub(crate) const UNIX_SAFE_OPEN_FLAGS: i32 = 0o404_000; // O_NONBLOCK (0o004000) | O_NOFOLLOW (0o400000)
 
 #[cfg(all(
     unix,
@@ -332,7 +333,7 @@ pub(crate) fn read_completed_exit_code(status_file: &Path) -> Result<Option<i32>
     let mut open_opts = fs::OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
-    open_opts.custom_flags(UNIX_STATUS_OPEN_FLAGS);
+    open_opts.custom_flags(UNIX_SAFE_OPEN_FLAGS);
 
     let file = match open_opts.open(status_file) {
         Ok(file) => file,
@@ -901,5 +902,44 @@ mod tests {
             read_err,
             Err(ref msg) if msg.contains("failed to read supervisor exit status") && msg.contains("simulated read error")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_safe_open_flags_match_target_abi() {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        assert_eq!(UNIX_SAFE_OPEN_FLAGS, 0x0104);
+
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+            )
+        ))]
+        assert_eq!(UNIX_SAFE_OPEN_FLAGS, 0o404_000);
+
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+            )
+        ))]
+        assert_eq!(UNIX_SAFE_OPEN_FLAGS, 0o104_000);
     }
 }

@@ -1,11 +1,27 @@
-//! Text hygiene policy parsing, pinned rules verification, and projection checks.
+//! Hygiene policy schema, pinned rules loading, CODEOWNERS, cooldown, and glue checks.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
-use super::budget::{is_lower_sha256_hex, sha256_hex};
-use super::normalize::normalize_for_hygiene;
+use super::budget::{
+    HashMemo, MAX_HYGIENE_FILE_BYTES, is_lower_sha256_hex, read_regular_file_utf8_bounded,
+    sha256_hex,
+};
+#[cfg(test)]
+use super::markup::{
+    decode_obfuscated_encodings_checked, strip_html_markup, strip_markdown_formatting,
+};
+use super::normalize::{canonical_hygiene_term, is_word_char, normalize_for_hygiene};
+#[cfg(test)]
+use super::normalize::{normalize_decoded_for_hygiene, normalize_for_hygiene_checked};
+
+/// Maximum canonical normalized byte length allowed for a single plaintext `term` or
+/// `numbered_prefix` rule entry, preventing oversized policy rules from inflating probe work.
+pub(super) const MAX_CANONICAL_TERM_BYTES: usize = 128;
+
+/// Maximum canonical whitespace-separated segment count allowed for a single plaintext `term`
+/// rule entry.
+pub(super) const MAX_CANONICAL_TERM_SEGMENTS: usize = 8;
 
 /// Configurable text hygiene policy for repository files, commit metadata, and PR text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -24,14 +40,19 @@ pub(crate) struct TextHygienePolicy {
     pub(crate) ratio_denominators: BTreeSet<u32>,
     /// Optional forbidden domain suffixes (supplied out-of-band via `--extra-rules-file`).
     pub(crate) forbidden_domains: BTreeSet<String>,
-    /// Exact lowercase technical compound segment sequences parsed from
+    /// Exact lowercase PascalCase segment sequences parsed from
     /// `technical_compound_exemption = <single-letter>+<seg2>[+<seg3>...]` (where the leading
     /// segment is a single lowercase ASCII letter and every subsequent segment has length `>= 2`
-    /// of lowercase ASCII letters).
+    /// of lowercase ASCII letters) and exempted from single-letter qualifier matching (for example
+    /// `["b", "tree", "set"]` for `BTreeSet`).
     ///
-    /// Parsed, validated, baseline-pinned, and narrowing-only subset-checked by
-    /// [`Self::enforces_baseline`] (and never widened by [`Self::merge`]); not yet consumed by
-    /// text matching.
+    /// Narrowing-only subset-checked by [`Self::enforces_baseline`] and never widened by
+    /// [`Self::merge`]. Intentionally applies strictly to exact cross-token single-line code
+    /// contexts (`<prefix>: CStr`, `<prefix>: BTreeSet<String>`, `<prefix> -> CStr`,
+    /// `<prefix>, BTreeSet<String>`), while glued intra-token compounds (`<prefix>BTreeSet`),
+    /// `::` path segments (`<prefix>::CStr`), bare prose (`<prefix> CStr`), partial stems
+    /// (`<prefix> B`, `<prefix> BTree`), and longer continuations (`BTreeSetHelper`) remain
+    /// rejected.
     pub(crate) technical_compound_exemptions: BTreeSet<Vec<String>>,
 }
 
@@ -50,15 +71,15 @@ impl TextHygienePolicy {
     /// Verify that this policy is at least as strict as `baseline`.
     pub(crate) fn enforces_baseline(&self, baseline: &Self) -> Result<(), String> {
         for base_term in &baseline.forbidden_terms {
-            let norm_base = normalize_for_hygiene(base_term);
-            let norm_base = norm_base.trim();
+            let (canon_base, base_segments) = canonical_hygiene_term(base_term);
             let covered_plain = self
                 .forbidden_terms
                 .iter()
-                .any(|t| normalize_for_hygiene(t).trim() == norm_base);
-            let covered_hashed = self
-                .forbidden_term_sha256
-                .contains(&sha256_hex(norm_base.as_bytes()));
+                .any(|t| canonical_hygiene_term(t).0 == canon_base);
+            let covered_hashed = base_segments <= 2
+                && self
+                    .forbidden_term_sha256
+                    .contains(&sha256_hex(canon_base.as_bytes()));
             if !covered_plain && !covered_hashed {
                 return Err("hygiene-rules-weakened".to_owned());
             }
@@ -152,8 +173,8 @@ impl TextHygienePolicy {
 /// - `ratio_denominator = <positive u32>`
 /// - `forbidden_domain = <domain.suffix>` (out-of-band private domain suffixes)
 /// - `technical_compound_exemption = <single-letter>+<seg2>[+<seg3>...]` (exact lowercase ASCII
-///   segment sequences where every segment after the first has length `>= 2`; parsed and
-///   baseline-pinned, not yet consumed by matching)
+///   complete-token PascalCase segment sequences where every segment after the first has length
+///   `>= 2`, exempted from single-letter qualifier matching in exact single-line code contexts)
 ///
 /// Fails closed if the resulting policy has no active rules.
 pub(crate) fn parse_text_hygiene_rules(raw: &str) -> Result<TextHygienePolicy, String> {
@@ -172,7 +193,16 @@ pub(crate) fn parse_text_hygiene_rules(raw: &str) -> Result<TextHygienePolicy, S
             return Err("invalid-hygiene-rules".to_owned());
         }
         match key {
-            "term" => policy.forbidden_terms.push(val.to_owned()),
+            "term" => {
+                let (canon, seg_count) = canonical_hygiene_term(val);
+                if seg_count == 0
+                    || seg_count > MAX_CANONICAL_TERM_SEGMENTS
+                    || canon.len() > MAX_CANONICAL_TERM_BYTES
+                {
+                    return Err("invalid-hygiene-rules".to_owned());
+                }
+                policy.forbidden_terms.push(val.to_owned());
+            }
             "term_sha256" => {
                 if !is_lower_sha256_hex(val) {
                     return Err("invalid-hygiene-rules".to_owned());
@@ -190,11 +220,15 @@ pub(crate) fn parse_text_hygiene_rules(raw: &str) -> Result<TextHygienePolicy, S
                     return Err("invalid-hygiene-rules".to_owned());
                 };
                 let prefix = prefix.trim();
+                let norm_prefix = normalize_for_hygiene(prefix);
                 let min_digits = digits_raw
                     .trim()
                     .parse::<usize>()
                     .map_err(|_| "invalid-hygiene-rules".to_owned())?;
-                if prefix.is_empty() || !(1..=6).contains(&min_digits) {
+                if norm_prefix.trim().is_empty()
+                    || norm_prefix.trim().len() > MAX_CANONICAL_TERM_BYTES
+                    || !(1..=6).contains(&min_digits)
+                {
                     return Err("invalid-hygiene-rules".to_owned());
                 }
                 policy
@@ -215,7 +249,9 @@ pub(crate) fn parse_text_hygiene_rules(raw: &str) -> Result<TextHygienePolicy, S
                 }
                 policy
                     .numbered_prefix_sha256
-                    .insert(digest.to_owned(), min_digits);
+                    .entry(digest.to_owned())
+                    .and_modify(|existing| *existing = (*existing).min(min_digits))
+                    .or_insert(min_digits);
             }
             "ratio_denominator" => {
                 let denom = val
@@ -286,19 +322,21 @@ pub(crate) fn pinned_baseline_policy() -> Result<TextHygienePolicy, String> {
     parse_text_hygiene_rules(PINNED_HYGIENE_RULES_RAW)
 }
 
-/// Load a [`TextHygienePolicy`] from disk.
+/// Load a [`TextHygienePolicy`] from disk with bounded regular-file UTF-8 I/O.
 pub(crate) fn load_text_hygiene_rules(path: &Path) -> Result<TextHygienePolicy, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("io-error: {e}"))?;
+    let raw = read_regular_file_utf8_bounded(path, MAX_HYGIENE_FILE_BYTES)?;
     parse_text_hygiene_rules(&raw)
 }
 
 /// Load and verify the repository's pinned `ci/hygiene-rules.toml` against
-/// [`PINNED_HYGIENE_RULES_SHA256`].
+/// [`PINNED_HYGIENE_RULES_SHA256`] using bounded regular-file UTF-8 I/O.
 pub(crate) fn load_pinned_text_hygiene_rules(
     repo_root: &Path,
 ) -> Result<TextHygienePolicy, String> {
-    let raw = fs::read_to_string(repo_root.join(DEFAULT_RULES_REL_PATH))
-        .map_err(|e| format!("io-error: {e}"))?;
+    let raw = read_regular_file_utf8_bounded(
+        &repo_root.join(DEFAULT_RULES_REL_PATH),
+        MAX_HYGIENE_FILE_BYTES,
+    )?;
     if normalized_rules_sha256(&raw) != PINNED_HYGIENE_RULES_SHA256 {
         return Err("hygiene-rules-digest-mismatch".to_owned());
     }
@@ -437,7 +475,7 @@ pub(crate) fn render_codeowners(ownership_toml: &str) -> Result<String, String> 
     Ok(lines.join("\n"))
 }
 
-fn flush_path_entry(
+pub(super) fn flush_path_entry(
     lines: &mut Vec<String>,
     in_path: bool,
     pattern: Option<String>,
@@ -466,6 +504,124 @@ pub(crate) fn validate_codeowners_drift(
     } else {
         Err("codeowners-drift".to_owned())
     }
+}
+
+pub(super) fn is_hostname_right_boundary(tail: &str) -> bool {
+    let mut chars = tail.chars();
+    match chars.next() {
+        None => true,
+        Some('.') => chars.next().is_none_or(|c| !is_word_char(c) && c != '-'),
+        Some(c) => !is_word_char(c) && c != '-',
+    }
+}
+
+pub(super) fn contains_domain_suffix_checked(
+    norm: &str,
+    domain: &str,
+    memo: &mut HashMemo,
+) -> Result<bool, String> {
+    if domain.is_empty() {
+        return Ok(false);
+    }
+    memo.charge_cached_probes(1)?;
+    let mut search_from = 0;
+    for _ in 0..norm.len() {
+        let Some(rel) = norm[search_from..].find(domain) else {
+            break;
+        };
+        memo.charge_cached_probes(1)?;
+        let start = search_from + rel;
+        let end = start + domain.len();
+        let before_ok = norm[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c == '.' || !is_word_char(c));
+        let after_ok = is_hostname_right_boundary(&norm[end..]);
+        if before_ok && after_ok {
+            return Ok(true);
+        }
+        search_from = start + 1;
+    }
+    Ok(false)
+}
+
+pub(super) fn contains_reserved_internal_hostname(norm: &str) -> bool {
+    const RESERVED_SUFFIXES: [(&str, usize); 2] = [(".internal", 2), (".cluster.local", 1)];
+    for (suffix, min_labels) in RESERVED_SUFFIXES {
+        for (dot_pos, _) in norm.match_indices(suffix) {
+            let end = dot_pos + suffix.len();
+            let after = &norm[end..];
+            if is_hostname_right_boundary(after) {
+                let mut host_start = dot_pos;
+                for (idx, ch) in norm[..dot_pos].char_indices().rev() {
+                    if ch.is_alphanumeric() || ch == '-' || ch == '.' {
+                        host_start = idx;
+                    } else {
+                        break;
+                    }
+                }
+                let host_prefix = &norm[host_start..dot_pos];
+                let labels: Vec<&str> = host_prefix
+                    .split('.')
+                    .filter(|label| !label.is_empty())
+                    .collect();
+                if !labels.is_empty() {
+                    let before = &norm[..host_start];
+                    let preceded_by_scheme = before.ends_with("://");
+                    let preceded_by_scheme_rel = before.strip_suffix("//").is_some_and(|head| {
+                        head.chars().next_back().is_none_or(|c| !is_word_char(c))
+                    });
+                    let preceded_by_userinfo = before.strip_suffix('@').is_some_and(|head| {
+                        head.chars().next_back().is_some_and(|c| !c.is_whitespace())
+                    });
+                    let followed_by_port = after.strip_prefix(':').is_some_and(|rest| {
+                        rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                    });
+                    if labels.len() >= min_labels
+                        || preceded_by_scheme
+                        || preceded_by_scheme_rel
+                        || preceded_by_userinfo
+                        || followed_by_port
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reject any internal private-network endpoint in repository files (case-insensitive).
+///
+/// Matches ICANN-reserved `.internal` multi-label hostnames and authority/URL hosts generically
+/// without embedding any private zone literal in public source. Additional private domain
+/// suffixes may be supplied out-of-band via `forbidden_domain = ...` in `--extra-rules-file`.
+#[cfg(test)]
+pub(crate) fn validate_no_internal_endpoints(content: &str) -> Result<(), String> {
+    let decoded = decode_obfuscated_encodings_checked(content)?;
+    let norm = normalize_decoded_for_hygiene(&decoded);
+    if contains_reserved_internal_hostname(&norm) {
+        return Err("forbidden-internal-endpoint".to_owned());
+    }
+    let (stripped, html_changed) = strip_html_markup(&decoded)?;
+    let md_source = if html_changed {
+        let stripped_norm = normalize_for_hygiene_checked(&stripped)?;
+        if contains_reserved_internal_hostname(&stripped_norm) {
+            return Err("forbidden-internal-endpoint".to_owned());
+        }
+        stripped.as_str()
+    } else {
+        decoded.as_str()
+    };
+    let (md_stripped, md_changed) = strip_markdown_formatting(md_source);
+    if md_changed {
+        let md_norm = normalize_for_hygiene_checked(&md_stripped)?;
+        if contains_reserved_internal_hostname(&md_norm) {
+            return Err("forbidden-internal-endpoint".to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// Enforce ADR-0006 glue ownership: declared `[coverage.xtask_glue]` files must not own

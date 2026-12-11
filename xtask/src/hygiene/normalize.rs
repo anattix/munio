@@ -1,119 +1,6 @@
-//! Unicode normalization, confusable folding, and internal endpoint detection.
+//! Unicode confusable/diacritic/math/digit normalization, case provenance, and tokenization.
 
-use super::markup::{
-    decode_obfuscated_encodings_checked, strip_html_markup, strip_markdown_formatting,
-};
-
-pub(super) fn is_hostname_right_boundary(tail: &str) -> bool {
-    let mut chars = tail.chars();
-    match chars.next() {
-        None => true,
-        Some('.') => chars.next().is_none_or(|c| !is_word_char(c) && c != '-'),
-        Some(c) => !is_word_char(c) && c != '-',
-    }
-}
-
-pub(super) fn contains_domain_suffix(norm: &str, domain: &str) -> bool {
-    if domain.is_empty() {
-        return false;
-    }
-    let mut search_from = 0;
-    for _ in 0..norm.len() {
-        let Some(rel) = norm[search_from..].find(domain) else {
-            break;
-        };
-        let start = search_from + rel;
-        let end = start + domain.len();
-        let before_ok = norm[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| c == '.' || !is_word_char(c));
-        let after_ok = is_hostname_right_boundary(&norm[end..]);
-        if before_ok && after_ok {
-            return true;
-        }
-        search_from = start + 1;
-    }
-    false
-}
-
-pub(super) fn contains_reserved_internal_hostname(norm: &str) -> bool {
-    const RESERVED_SUFFIXES: [(&str, usize); 2] = [(".internal", 2), (".cluster.local", 1)];
-    for (suffix, min_labels) in RESERVED_SUFFIXES {
-        for (dot_pos, _) in norm.match_indices(suffix) {
-            let end = dot_pos + suffix.len();
-            let after = &norm[end..];
-            if is_hostname_right_boundary(after) {
-                let mut host_start = dot_pos;
-                for (idx, ch) in norm[..dot_pos].char_indices().rev() {
-                    if ch.is_alphanumeric() || ch == '-' || ch == '.' {
-                        host_start = idx;
-                    } else {
-                        break;
-                    }
-                }
-                let host_prefix = &norm[host_start..dot_pos];
-                let labels: Vec<&str> = host_prefix
-                    .split('.')
-                    .filter(|label| !label.is_empty())
-                    .collect();
-                if !labels.is_empty() {
-                    let before = &norm[..host_start];
-                    let preceded_by_scheme = before.ends_with("://");
-                    let preceded_by_scheme_rel = before.strip_suffix("//").is_some_and(|head| {
-                        head.chars().next_back().is_none_or(|c| !is_word_char(c))
-                    });
-                    let preceded_by_userinfo = before.strip_suffix('@').is_some_and(|head| {
-                        head.chars().next_back().is_some_and(|c| !c.is_whitespace())
-                    });
-                    let followed_by_port = after.strip_prefix(':').is_some_and(|rest| {
-                        rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
-                    });
-                    if labels.len() >= min_labels
-                        || preceded_by_scheme
-                        || preceded_by_scheme_rel
-                        || preceded_by_userinfo
-                        || followed_by_port
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Reject any internal private-network endpoint in repository files (case-insensitive).
-///
-/// Matches ICANN-reserved `.internal` multi-label hostnames and authority/URL hosts generically
-/// without embedding any private zone literal in public source. Additional private domain
-/// suffixes may be supplied out-of-band via `forbidden_domain = ...` in `--extra-rules-file`.
-pub(crate) fn validate_no_internal_endpoints(content: &str) -> Result<(), String> {
-    let decoded = decode_obfuscated_encodings_checked(content)?;
-    let norm = normalize_decoded_for_hygiene(&decoded);
-    if contains_reserved_internal_hostname(&norm) {
-        return Err("forbidden-internal-endpoint".to_owned());
-    }
-    let (stripped, html_changed) = strip_html_markup(&decoded)?;
-    let md_source = if html_changed {
-        let stripped_norm = normalize_for_hygiene_checked(&stripped)?;
-        if contains_reserved_internal_hostname(&stripped_norm) {
-            return Err("forbidden-internal-endpoint".to_owned());
-        }
-        stripped.as_str()
-    } else {
-        decoded.as_str()
-    };
-    let (md_stripped, md_changed) = strip_markdown_formatting(md_source);
-    if md_changed {
-        let md_norm = normalize_for_hygiene_checked(&md_stripped)?;
-        if contains_reserved_internal_hostname(&md_norm) {
-            return Err("forbidden-internal-endpoint".to_owned());
-        }
-    }
-    Ok(())
-}
+use super::markup::{StrippedMarkupMeta, decode_obfuscated_encodings_checked};
 
 pub(super) fn fold_confusable_latin(ch: char) -> char {
     match ch {
@@ -186,7 +73,7 @@ pub(super) fn fold_confusable_latin(ch: char) -> char {
 }
 
 /// Per-byte source-casing provenance tracked during hygiene normalization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SourceCharCase {
     /// Positive lowercase provenance: plain ASCII `'a'..='z'`, fullwidth Latin lowercase
     /// (`U+FF41..=U+FF5A`), or lowercase Mathematical Alphanumeric Symbols (`U+1D400..=U+1D6A3`
@@ -197,17 +84,68 @@ pub(super) enum SourceCharCase {
     /// even blocks). Eligible for the all-caps bare `-S` plural exception when the entire stem is
     /// `KnownUpper`.
     KnownUpper,
+    /// Non-ASCII Unicode uppercase letter provenance (`char::is_uppercase()`, e.g. Latin uppercase
+    /// with diacritics or Cyrillic/Greek uppercase confusables). Establishes camelCase / PascalCase
+    /// word boundaries without granting the ASCII/fullwidth/mathematical all-caps `-S` exemption.
+    UnicodeUpper,
+    /// Non-ASCII Unicode lowercase letter provenance (lowercase Latin diacritics and Cyrillic/Greek
+    /// lowercase confusables, explicitly excluding small-capital and modifier letters). Establishes
+    /// acronym-to-TitleCase word boundaries without ever granting the `KnownLower`
+    /// `-d`/`-r`/`-s`/`-y` inflection exemption.
+    UnicodeLower,
     /// Ambiguous or non-letter provenance (punctuation, digits, small-capital and modifier
-    /// letters, Cyrillic/Greek/Armenian/Cherokee/IPA confusables, Latin diacritics, enclosed,
-    /// regional, letterlike, and Roman-numeral foldings). Fails closed for both exemptions.
+    /// letters, enclosed, regional, letterlike, and Roman-numeral foldings). Fails closed for
+    /// both exemptions and never fabricates a synthetic lowercase boundary.
     Ambiguous,
+}
+
+impl SourceCharCase {
+    const fn is_uppercase(self) -> bool {
+        matches!(self, Self::KnownUpper | Self::UnicodeUpper)
+    }
+
+    pub(super) const fn is_lowercase(self) -> bool {
+        matches!(self, Self::KnownLower | Self::UnicodeLower)
+    }
+}
+
+/// Return `true` for Unicode small-capital and modifier letters whose `char::is_lowercase()`
+/// property is `true` in Unicode, so they remain [`SourceCharCase::Ambiguous`] instead of
+/// fabricating acronym-to-TitleCase boundaries.
+pub(super) fn is_small_capital_or_modifier_letter(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0262}'
+            | '\u{026A}'
+            | '\u{0274}'
+            | '\u{0280}'
+            | '\u{028F}'
+            | '\u{0299}'
+            | '\u{029C}'
+            | '\u{029F}'
+            | '\u{02B0}'..='\u{02FF}'
+            | '\u{1D00}'..='\u{1DBF}'
+            | '\u{2071}'
+            | '\u{207F}'
+            | '\u{A730}'
+            | '\u{A731}'
+            | '\u{A7AF}'
+    )
+}
+
+pub(super) const fn is_leet_digit_byte(byte: u8) -> bool {
+    matches!(byte, b'0' | b'1' | b'3' | b'4' | b'5' | b'7')
 }
 
 /// Fold Mathematical Alphanumeric Symbols (`U+1D400..=U+1D6A3`, `U+1D7CE..=U+1D7FF`),
 /// Enclosed Alphanumerics (`U+249C..=U+24E9`, `U+1F130..=U+1F189`), Regional Indicators
-/// (`U+1F1E6..=U+1F1FF`), and BMP Letterlike Symbols (`U+2100..=U+214F`) to lowercase ASCII,
-/// preserving positive uppercase/lowercase provenance only for the alternating Mathematical
-/// Alphanumeric letter blocks (`U+1D400..=U+1D6A3`) and failing closed (`Ambiguous`) elsewhere.
+/// (`U+1F1E6..=U+1F1FF`), and BMP Letterlike Symbols (`U+2100..=U+214F`) to lowercase ASCII.
+///
+/// Positive `KnownUpper`/`KnownLower` provenance is reserved for the alternating Mathematical
+/// Alphanumeric letter blocks (`U+1D400..=U+1D6A3`). Uppercase enclosed capitals, regional
+/// indicators, and uppercase BMP letterlike symbols preserve `UnicodeUpper` provenance so they
+/// still establish camelCase/PascalCase boundaries without granting ASCII/math all-caps `-S`
+/// plural exemptions; lowercase or caseless enclosed/letterlike symbols remain `Ambiguous`.
 pub(super) fn fold_math_alphanumeric_with_case(ch: char) -> Option<(char, SourceCharCase)> {
     let code = u32::from(ch);
     if (0x1D400..=0x1D6A3).contains(&code) {
@@ -234,7 +172,7 @@ pub(super) fn fold_math_alphanumeric_with_case(ch: char) -> Option<(char, Source
     if (0x24B6..=0x24CF).contains(&code) {
         return Some((
             char::from(b'a' + (code - 0x24B6) as u8),
-            SourceCharCase::Ambiguous,
+            SourceCharCase::UnicodeUpper,
         ));
     }
     if (0x24D0..=0x24E9).contains(&code) {
@@ -246,48 +184,53 @@ pub(super) fn fold_math_alphanumeric_with_case(ch: char) -> Option<(char, Source
     if (0x1F130..=0x1F149).contains(&code) {
         return Some((
             char::from(b'a' + (code - 0x1F130) as u8),
-            SourceCharCase::Ambiguous,
+            SourceCharCase::UnicodeUpper,
         ));
     }
     if (0x1F150..=0x1F169).contains(&code) {
         return Some((
             char::from(b'a' + (code - 0x1F150) as u8),
-            SourceCharCase::Ambiguous,
+            SourceCharCase::UnicodeUpper,
         ));
     }
     if (0x1F170..=0x1F189).contains(&code) {
         return Some((
             char::from(b'a' + (code - 0x1F170) as u8),
-            SourceCharCase::Ambiguous,
+            SourceCharCase::UnicodeUpper,
         ));
     }
     if (0x1F1E6..=0x1F1FF).contains(&code) {
         return Some((
             char::from(b'a' + (code - 0x1F1E6) as u8),
-            SourceCharCase::Ambiguous,
+            SourceCharCase::UnicodeUpper,
         ));
     }
-    let folded = match ch {
-        '\u{212C}' => 'b',
-        '\u{2102}' | '\u{212D}' => 'c',
-        '\u{2145}' | '\u{2146}' => 'd',
-        '\u{212E}' | '\u{212F}' | '\u{2130}' | '\u{2147}' => 'e',
-        '\u{2131}' => 'f',
-        '\u{210A}' => 'g',
-        '\u{210B}' | '\u{210C}' | '\u{210D}' | '\u{210E}' => 'h',
-        '\u{2110}' | '\u{2111}' | '\u{2139}' | '\u{2148}' => 'i',
-        '\u{2149}' => 'j',
-        '\u{2112}' | '\u{2113}' => 'l',
-        '\u{2133}' => 'm',
-        '\u{2115}' => 'n',
-        '\u{2134}' => 'o',
-        '\u{2119}' => 'p',
-        '\u{211A}' => 'q',
-        '\u{211B}' | '\u{211C}' | '\u{211D}' => 'r',
-        '\u{2124}' | '\u{2128}' => 'z',
+    let (folded, case) = match ch {
+        '\u{212C}' => ('b', SourceCharCase::UnicodeUpper),
+        '\u{2102}' | '\u{212D}' => ('c', SourceCharCase::UnicodeUpper),
+        '\u{2145}' => ('d', SourceCharCase::UnicodeUpper),
+        '\u{2146}' => ('d', SourceCharCase::Ambiguous),
+        '\u{2130}' => ('e', SourceCharCase::UnicodeUpper),
+        '\u{212E}' | '\u{212F}' | '\u{2147}' => ('e', SourceCharCase::Ambiguous),
+        '\u{2131}' => ('f', SourceCharCase::UnicodeUpper),
+        '\u{210A}' => ('g', SourceCharCase::Ambiguous),
+        '\u{210B}' | '\u{210C}' | '\u{210D}' => ('h', SourceCharCase::UnicodeUpper),
+        '\u{210E}' => ('h', SourceCharCase::Ambiguous),
+        '\u{2110}' | '\u{2111}' => ('i', SourceCharCase::UnicodeUpper),
+        '\u{2139}' | '\u{2148}' => ('i', SourceCharCase::Ambiguous),
+        '\u{2149}' => ('j', SourceCharCase::Ambiguous),
+        '\u{2112}' => ('l', SourceCharCase::UnicodeUpper),
+        '\u{2113}' => ('l', SourceCharCase::Ambiguous),
+        '\u{2133}' => ('m', SourceCharCase::UnicodeUpper),
+        '\u{2115}' => ('n', SourceCharCase::UnicodeUpper),
+        '\u{2134}' => ('o', SourceCharCase::Ambiguous),
+        '\u{2119}' => ('p', SourceCharCase::UnicodeUpper),
+        '\u{211A}' => ('q', SourceCharCase::UnicodeUpper),
+        '\u{211B}' | '\u{211C}' | '\u{211D}' => ('r', SourceCharCase::UnicodeUpper),
+        '\u{2124}' | '\u{2128}' => ('z', SourceCharCase::UnicodeUpper),
         _ => return None,
     };
-    Some((folded, SourceCharCase::Ambiguous))
+    Some((folded, case))
 }
 
 #[cfg(test)]
@@ -475,10 +418,46 @@ pub(super) const fn is_ignorable_obfuscation_char(ch: char) -> bool {
 
 /// Normalized hygiene text paired with per-byte source-casing provenance (`byte_case[i]` records
 /// whether the source character emitting byte `i` of `text` was proven lowercase, proven
-/// uppercase, or ambiguous/folded).
+/// uppercase, or ambiguous/folded), decoded-source ASCII provenance (`byte_ascii_origin[i]` is
+/// `true` only when byte `i` originated directly from an ASCII character in the decoded text with
+/// no adjacent stripped obfuscation or combining characters), and sorted byte offsets in `text`
+/// where a decoded line break (`\n`, `\r`, `\u{0085}`, `\u{2028}`, `\u{2029}`) was folded to `' '`.
 pub(super) struct NormalizedHygieneText {
     pub(super) text: String,
     pub(super) byte_case: Vec<SourceCharCase>,
+    pub(super) byte_ascii_origin: Vec<bool>,
+    pub(super) line_break_offsets: Vec<usize>,
+    pub(super) stripped_markup_offsets: Vec<usize>,
+    pub(super) preserved_generic_suffix_ends: Vec<usize>,
+}
+
+impl NormalizedHygieneText {
+    pub(super) fn has_line_break_in_range(&self, start: usize, end: usize) -> bool {
+        self.first_line_break_at_or_after(start)
+            .is_some_and(|offset| offset < end)
+    }
+
+    pub(super) fn first_line_break_at_or_after(&self, start: usize) -> Option<usize> {
+        let idx = self
+            .line_break_offsets
+            .partition_point(|&offset| offset < start);
+        self.line_break_offsets.get(idx).copied()
+    }
+
+    pub(super) fn has_stripped_markup_strictly_inside(&self, start: usize, end: usize) -> bool {
+        let idx = self
+            .stripped_markup_offsets
+            .partition_point(|&offset| offset <= start);
+        self.stripped_markup_offsets
+            .get(idx)
+            .is_some_and(|&offset| offset < end)
+    }
+
+    pub(super) fn has_preserved_generic_suffix_at(&self, pos: usize) -> bool {
+        self.preserved_generic_suffix_ends
+            .binary_search(&pos)
+            .is_ok()
+    }
 }
 
 /// Normalize encoded forms (HTML numeric entities, `%XX` percent-encoding, `\u`/`\x` escapes),
@@ -486,6 +465,7 @@ pub(super) struct NormalizedHygieneText {
 /// characters, fullwidth ASCII, Mathematical Alphanumeric Symbols, Latin diacritics, confusable
 /// skeletons, and Unicode case, failing closed if nested encodings exceed
 /// [`super::markup::MAX_DECODE_PASSES`].
+#[cfg(test)]
 pub(super) fn normalize_for_hygiene_with_case_checked(
     input: &str,
 ) -> Result<NormalizedHygieneText, String> {
@@ -493,6 +473,7 @@ pub(super) fn normalize_for_hygiene_with_case_checked(
     Ok(normalize_decoded_for_hygiene_with_case(&decoded))
 }
 
+#[cfg(test)]
 pub(super) fn normalize_for_hygiene_checked(input: &str) -> Result<String, String> {
     Ok(normalize_for_hygiene_with_case_checked(input)?.text)
 }
@@ -522,40 +503,160 @@ pub(super) fn fold_unicode_digit(ch: char) -> Option<char> {
 pub(super) fn push_normalized_char(
     out: &mut String,
     byte_case: &mut Vec<SourceCharCase>,
+    byte_ascii_origin: &mut Vec<bool>,
     ch: char,
     case: SourceCharCase,
+    ascii_origin: bool,
 ) {
     out.push(ch);
     for _ in 0..ch.len_utf8() {
         byte_case.push(case);
+        byte_ascii_origin.push(ascii_origin);
     }
 }
 
 pub(super) fn normalize_decoded_for_hygiene_with_case(decoded: &str) -> NormalizedHygieneText {
+    normalize_decoded_for_hygiene_with_case_and_meta(decoded, None)
+}
+
+pub(super) fn normalize_decoded_for_hygiene_with_case_and_meta(
+    decoded: &str,
+    markup_meta: Option<&StrippedMarkupMeta>,
+) -> NormalizedHygieneText {
     let mut out = String::with_capacity(decoded.len());
     let mut byte_case = Vec::with_capacity(decoded.len());
-    for ch in decoded.chars() {
+    let mut byte_ascii_origin = Vec::with_capacity(decoded.len());
+    let mut line_break_offsets = Vec::new();
+    let mut norm_meta = StrippedMarkupMeta::default();
+    let mut s_rest: &[usize] = markup_meta.map_or(&[], |m| m.stripped_offsets.as_slice());
+    let mut g_rest: &[usize] = markup_meta.map_or(&[], |m| m.generic_suffix_ends.as_slice());
+    let mut stripped_ignorable = false;
+
+    let flush_meta = |src_pos: usize,
+                      out_len: usize,
+                      s_rest: &mut &[usize],
+                      g_rest: &mut &[usize],
+                      norm_meta: &mut StrippedMarkupMeta| {
+        let mut pushed_s = false;
+        while let Some((&off, tail)) = s_rest.split_first() {
+            if off <= src_pos {
+                pushed_s = true;
+                *s_rest = tail;
+            } else {
+                break;
+            }
+        }
+        if pushed_s {
+            norm_meta.push_stripped(out_len);
+        }
+        let mut pushed_g = false;
+        while let Some((&off, tail)) = g_rest.split_first() {
+            if off <= src_pos {
+                pushed_g = true;
+                *g_rest = tail;
+            } else {
+                break;
+            }
+        }
+        if pushed_g {
+            norm_meta.push_generic_suffix_end(out_len);
+        }
+    };
+
+    for (src_idx, ch) in decoded.char_indices() {
+        flush_meta(src_idx, out.len(), &mut s_rest, &mut g_rest, &mut norm_meta);
+        if ch.is_ascii() {
+            let (out_ch, case, ascii_origin) = match ch {
+                'a'..='z' => (ch, SourceCharCase::KnownLower, !stripped_ignorable),
+                'A'..='Z' => (
+                    ch.to_ascii_lowercase(),
+                    SourceCharCase::KnownUpper,
+                    !stripped_ignorable,
+                ),
+                ' ' | '\t' | '\n' | '\r' | '\x0C' => {
+                    if matches!(ch, '\n' | '\r') {
+                        line_break_offsets.push(out.len());
+                    }
+                    (' ', SourceCharCase::Ambiguous, !stripped_ignorable)
+                }
+                '\x0B' => (' ', SourceCharCase::Ambiguous, false),
+                _ => (ch, SourceCharCase::Ambiguous, !stripped_ignorable),
+            };
+            out.push(out_ch);
+            byte_case.push(case);
+            byte_ascii_origin.push(ascii_origin);
+            stripped_ignorable = false;
+            continue;
+        }
         if is_ignorable_obfuscation_char(ch)
             || matches!(ch, '\u{00B7}' | '\u{2027}' | '\u{30FB}' | '\u{2022}')
         {
+            if let Some(last) = byte_ascii_origin.last_mut() {
+                *last = false;
+            }
+            norm_meta.push_stripped(out.len());
+            stripped_ignorable = true;
             continue;
         }
         if ch.is_whitespace() {
-            push_normalized_char(&mut out, &mut byte_case, ' ', SourceCharCase::Ambiguous);
+            if matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}') {
+                line_break_offsets.push(out.len());
+            }
+            push_normalized_char(
+                &mut out,
+                &mut byte_case,
+                &mut byte_ascii_origin,
+                ' ',
+                SourceCharCase::Ambiguous,
+                false,
+            );
+            stripped_ignorable = false;
             continue;
         }
         match ch {
             '\u{2018}' | '\u{2019}' => {
-                push_normalized_char(&mut out, &mut byte_case, '\'', SourceCharCase::Ambiguous);
+                push_normalized_char(
+                    &mut out,
+                    &mut byte_case,
+                    &mut byte_ascii_origin,
+                    '\'',
+                    SourceCharCase::Ambiguous,
+                    false,
+                );
+                stripped_ignorable = false;
             }
             '\u{201C}' | '\u{201D}' => {
-                push_normalized_char(&mut out, &mut byte_case, '"', SourceCharCase::Ambiguous);
+                push_normalized_char(
+                    &mut out,
+                    &mut byte_case,
+                    &mut byte_ascii_origin,
+                    '"',
+                    SourceCharCase::Ambiguous,
+                    false,
+                );
+                stripped_ignorable = false;
             }
             '\u{2010}'..='\u{2015}' | '\u{2212}' => {
-                push_normalized_char(&mut out, &mut byte_case, '-', SourceCharCase::Ambiguous);
+                push_normalized_char(
+                    &mut out,
+                    &mut byte_case,
+                    &mut byte_ascii_origin,
+                    '-',
+                    SourceCharCase::Ambiguous,
+                    false,
+                );
+                stripped_ignorable = false;
             }
             '\u{2044}' | '\u{2215}' => {
-                push_normalized_char(&mut out, &mut byte_case, '/', SourceCharCase::Ambiguous);
+                push_normalized_char(
+                    &mut out,
+                    &mut byte_case,
+                    &mut byte_ascii_origin,
+                    '/',
+                    SourceCharCase::Ambiguous,
+                    false,
+                );
+                stripped_ignorable = false;
             }
             '\u{FF01}'..='\u{FF5E}' => {
                 if let Some(ascii) = char::from_u32(u32::from(ch) - 0xFEE0) {
@@ -569,58 +670,90 @@ pub(super) fn normalize_decoded_for_hygiene_with_case(decoded: &str) -> Normaliz
                     push_normalized_char(
                         &mut out,
                         &mut byte_case,
+                        &mut byte_ascii_origin,
                         ascii.to_ascii_lowercase(),
                         case,
+                        false,
                     );
+                    stripped_ignorable = false;
                 }
             }
             other => {
                 if let Some(roman) = expand_roman_numeral(other) {
+                    let case = if other.is_uppercase() {
+                        SourceCharCase::UnicodeUpper
+                    } else {
+                        SourceCharCase::Ambiguous
+                    };
                     out.push_str(roman);
-                    byte_case.resize(out.len(), SourceCharCase::Ambiguous);
+                    byte_case.resize(out.len(), case);
+                    byte_ascii_origin.resize(out.len(), false);
+                    stripped_ignorable = false;
                 } else if let Some(digit) = fold_unicode_digit(other) {
                     push_normalized_char(
                         &mut out,
                         &mut byte_case,
+                        &mut byte_ascii_origin,
                         digit,
                         SourceCharCase::Ambiguous,
+                        false,
                     );
+                    stripped_ignorable = false;
                 } else if let Some((folded, case)) = fold_math_alphanumeric_with_case(other) {
-                    push_normalized_char(&mut out, &mut byte_case, folded, case);
-                } else if other.is_ascii_lowercase() {
                     push_normalized_char(
                         &mut out,
                         &mut byte_case,
-                        other,
-                        SourceCharCase::KnownLower,
+                        &mut byte_ascii_origin,
+                        folded,
+                        case,
+                        false,
                     );
-                } else if other.is_ascii_uppercase() {
-                    push_normalized_char(
-                        &mut out,
-                        &mut byte_case,
-                        other.to_ascii_lowercase(),
-                        SourceCharCase::KnownUpper,
-                    );
+                    stripped_ignorable = false;
                 } else {
+                    let case = if other.is_uppercase() {
+                        SourceCharCase::UnicodeUpper
+                    } else if other.is_lowercase() && !is_small_capital_or_modifier_letter(other) {
+                        SourceCharCase::UnicodeLower
+                    } else {
+                        SourceCharCase::Ambiguous
+                    };
                     for lower in other.to_lowercase() {
                         if is_ignorable_obfuscation_char(lower) {
+                            if let Some(last) = byte_ascii_origin.last_mut() {
+                                *last = false;
+                            }
+                            stripped_ignorable = true;
                             continue;
                         }
                         let folded = fold_confusable_latin(fold_latin_diacritic(lower));
                         push_normalized_char(
                             &mut out,
                             &mut byte_case,
+                            &mut byte_ascii_origin,
                             folded,
-                            SourceCharCase::Ambiguous,
+                            case,
+                            false,
                         );
+                        stripped_ignorable = false;
                     }
                 }
             }
         }
     }
+    flush_meta(
+        decoded.len(),
+        out.len(),
+        &mut s_rest,
+        &mut g_rest,
+        &mut norm_meta,
+    );
     NormalizedHygieneText {
         text: out,
         byte_case,
+        byte_ascii_origin,
+        line_break_offsets,
+        stripped_markup_offsets: norm_meta.stripped_offsets,
+        preserved_generic_suffix_ends: norm_meta.generic_suffix_ends,
     }
 }
 
@@ -661,6 +794,10 @@ pub(super) fn is_term_separator(ch: char) -> bool {
             | '?'
             | '='
     )
+}
+
+pub(super) fn is_lettered_prefix_case_b_separator(ch: char) -> bool {
+    is_term_separator(ch) || matches!(ch, '<' | '>' | '&' | '\\')
 }
 
 pub(super) fn is_roman_or_spelled_cardinal(tok: &str) -> bool {
@@ -706,9 +843,9 @@ pub(super) fn fold_digit_homoglyphs(tok: &str) -> String {
 /// Generate leetspeak-folded candidate tokens for mixed alphanumeric tokens
 /// (only invoked when a token contains at least one ASCII digit and one ASCII letter).
 pub(super) fn fold_leetspeak_candidates(tok: &str) -> Vec<String> {
-    let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+    let has_leet_digit = tok.bytes().any(is_leet_digit_byte);
     let has_alpha = tok.bytes().any(|b| b.is_ascii_lowercase());
-    if !has_digit || !has_alpha {
+    if !has_leet_digit || !has_alpha {
         return Vec::new();
     }
     let map_with_one = |one_ch: char| -> String {
@@ -731,16 +868,161 @@ pub(super) fn fold_leetspeak_candidates(tok: &str) -> Vec<String> {
     out
 }
 
-pub(super) fn left_boundary_ok(text: &str, byte_idx: usize) -> bool {
-    text[..byte_idx]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !is_word_char(c))
+/// Return `true` when `byte_idx` falls on an explicit camelCase / PascalCase word boundary
+/// established by positive [`SourceCharCase`] provenance:
+/// - non-uppercase preceding `KnownUpper` or `UnicodeUpper` (e.g. `myCobalt`, `v2Cobalt`,
+///   `caféCobalt`, `myÉpoch1`, or Cyrillic capital `myСobalt`), or
+/// - acronym-to-TitleCase uppercase -> uppercase followed by `KnownLower`, `UnicodeLower`, or a
+///   leetspeak digit run (`0`/`1`/`3`/`4`/`5`/`7`) immediately leading into a lowercase letter
+///   (e.g. `FOOCobalt`, `FOOCоbalt`, `FOOCöbalt`, `FOOC0balt`, `FOOEрoch1`).
+///
+/// Fully lowercase concatenations (no separator and no case transition) and uppercase-run to
+/// lowercase transitions without a TitleCase boundary (for example `PREFIXcobalt`) intentionally
+/// return `false`, and small-capital/modifier-letter or other ambiguous followers never fabricate
+/// a synthetic boundary.
+pub(super) fn is_case_transition_boundary(
+    text: &str,
+    byte_case: &[SourceCharCase],
+    byte_idx: usize,
+) -> bool {
+    let Some(prev_idx) = byte_idx.checked_sub(1) else {
+        return false;
+    };
+    let Some(&prev) = byte_case.get(prev_idx) else {
+        return false;
+    };
+    let Some(&curr) = byte_case.get(byte_idx) else {
+        return false;
+    };
+    if !curr.is_uppercase() {
+        return false;
+    }
+    if !prev.is_uppercase() {
+        return true;
+    }
+    let Some(curr_char) = text.get(byte_idx..).and_then(|tail| tail.chars().next()) else {
+        return false;
+    };
+    let next_idx = byte_idx + curr_char.len_utf8();
+    let Some(tail) = text.as_bytes().get(next_idx..) else {
+        return false;
+    };
+    let leet_digits = tail.iter().take_while(|&&b| is_leet_digit_byte(b)).count();
+    byte_case
+        .get(next_idx + leet_digits)
+        .is_some_and(|case| case.is_lowercase())
 }
 
-pub(super) fn right_boundary_ok(text: &str, byte_end: usize) -> bool {
-    text[byte_end..]
-        .chars()
-        .next()
-        .is_none_or(|c| !is_word_char(c))
+/// Precompute camelCase / PascalCase sub-token segments once per extracted word token so
+/// cross-token matchers never re-segment adjacent tokens on consecutive iterations.
+pub(super) fn precompute_token_case_segments<'a>(
+    tokens: &[(&'a str, usize, usize)],
+    norm: &str,
+    byte_case: &[SourceCharCase],
+) -> Vec<Vec<(&'a str, usize, usize)>> {
+    tokens
+        .iter()
+        .map(|&(tok, start, end)| split_token_case_segments(tok, start, end, norm, byte_case))
+        .collect()
+}
+
+/// Split a normalized word token into camelCase / PascalCase sub-tokens at explicit
+/// [`is_case_transition_boundary`] positions. Returns an empty vector when no case transition
+/// occurs inside `tok` (including single-case all-lowercase or all-uppercase alphanumeric tokens
+/// such as hexadecimal digests, which have no camelCase signal and are scanned as whole tokens
+/// plus digit-bounded alphabetic runs) so callers skip redundant re-scanning of unsplit tokens.
+pub(super) fn split_token_case_segments<'a>(
+    tok: &'a str,
+    start: usize,
+    end: usize,
+    norm: &str,
+    byte_case: &[SourceCharCase],
+) -> Vec<(&'a str, usize, usize)> {
+    if !byte_case
+        .get(start..end)
+        .is_some_and(|cases| cases.iter().any(|case| case.is_lowercase()))
+    {
+        return Vec::new();
+    }
+    let mut segments = Vec::new();
+    let mut seg_start = start;
+    for (rel_idx, _) in tok.char_indices().skip(1) {
+        let abs_idx = start + rel_idx;
+        if is_case_transition_boundary(norm, byte_case, abs_idx) {
+            segments.push((&tok[seg_start - start..rel_idx], seg_start, abs_idx));
+            seg_start = abs_idx;
+        }
+    }
+    if !segments.is_empty() {
+        segments.push((&tok[seg_start - start..], seg_start, end));
+    }
+    segments
+}
+
+/// Normalize a plaintext hygiene term into its canonical space-separated segment form and count.
+pub(super) fn canonical_hygiene_term(term: &str) -> (String, usize) {
+    let norm = normalize_for_hygiene(term);
+    let segments: Vec<&str> = norm
+        .split(is_term_separator)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let count = segments.len();
+    (segments.join(" "), count)
+}
+
+/// Return `true` when `tok` is a transparent numbering connector between a configured numbered
+/// prefix and its numeric, cardinal, or ordinal operand (`no`, `nr`, `num`, `number`).
+pub(super) fn is_numbered_prefix_connector(tok: &str) -> bool {
+    matches!(tok, "no" | "nr" | "num" | "number")
+}
+
+/// Return `true` when `tok` is a single-digit English numeric ordinal (`1st`..`9th`).
+pub(super) fn is_numeric_ordinal_1_to_9(tok: &str) -> bool {
+    matches!(
+        tok,
+        "1st" | "2nd" | "3rd" | "4th" | "5th" | "6th" | "7th" | "8th" | "9th"
+    )
+}
+
+/// Return `true` when `tok` is a spelled-out English ordinal (`first`..`ninth`).
+pub(super) fn is_spelled_ordinal_1_to_9(tok: &str) -> bool {
+    matches!(
+        tok,
+        "first"
+            | "second"
+            | "third"
+            | "fourth"
+            | "fifth"
+            | "sixth"
+            | "seventh"
+            | "eighth"
+            | "ninth"
+    )
+}
+
+/// Return `true` when `tok` is a supported numeric or spelled-out ordinal (`1st`..`9th` or
+/// `first`..`ninth`).
+pub(super) fn is_numbered_prefix_ordinal(tok: &str) -> bool {
+    is_numeric_ordinal_1_to_9(tok) || is_spelled_ordinal_1_to_9(tok)
+}
+
+/// Return `true` when `unit` ends with `<digits>`, `<digits><ascii-lowercase>`, or a single-digit
+/// English numeric ordinal (`1st`..`9th`) so concatenated numbered-prefix matchers can skip purely
+/// alphabetic tokens and segments without hashing.
+pub(super) fn has_trailing_numbered_suffix(unit: &str) -> bool {
+    if unit.len() >= 3
+        && unit
+            .get(unit.len() - 3..)
+            .is_some_and(is_numeric_ordinal_1_to_9)
+    {
+        return true;
+    }
+    let without_letter = unit
+        .strip_suffix(|c: char| c.is_ascii_lowercase())
+        .filter(|stem| stem.as_bytes().last().is_some_and(u8::is_ascii_digit))
+        .unwrap_or(unit);
+    without_letter
+        .as_bytes()
+        .last()
+        .is_some_and(u8::is_ascii_digit)
 }

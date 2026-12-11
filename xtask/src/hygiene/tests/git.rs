@@ -1,23 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
-use super::super::budget::sha256_hex;
-use super::super::git::{
-    collect_commit_range_identities, handle_git_log_output, handle_git_patch_output,
-    handle_git_patch_output_with_limits, has_valid_dco_signoff, parse_commit_identities,
-    parse_git_raw_added_blobs, scan_dir_no_symlinks, scan_file_bytes, scan_git_ls_files_output,
-    scan_tree_for_internal_endpoints, scan_tree_for_internal_endpoints_with_git,
-    split_dco_trailer_lines, validate_git_commit_range_with_policy, validate_git_log_records,
+use super::{
+    DEFAULT_GIT_COMMAND_TIMEOUT, DEFAULT_RULES_REL_PATH, TempDirGuard, TextHygienePolicy,
+    collect_commit_range_identities, create_private_temp_dir, handle_git_log_output,
+    handle_git_patch_output, handle_git_patch_output_with_limits, has_valid_dco_signoff,
+    load_pinned_text_hygiene_rules, normalize_for_hygiene, parse_commit_identities,
+    parse_git_raw_added_blobs, parse_text_hygiene_rules, pinned_baseline_policy,
+    run_git_command_bounded, run_git_command_bounded_with_timeout, scan_dir_no_symlinks,
+    scan_file_bytes, scan_git_ls_files_output, scan_tree_for_internal_endpoints,
+    scan_tree_for_internal_endpoints_with_git, sha256_hex, split_dco_trailer_lines,
+    synthetic_policy, validate_git_commit_range_with_policy, validate_git_log_records,
     validate_git_patch_added_content_with_limit, validate_git_range_syntax,
+    validate_public_neutrality_with_policy,
 };
-use super::super::matching::validate_public_neutrality_with_policy;
-use super::super::normalize::normalize_for_hygiene;
-use super::super::policy::{
-    DEFAULT_RULES_REL_PATH, TextHygienePolicy, load_pinned_text_hygiene_rules,
-    parse_text_hygiene_rules, pinned_baseline_policy,
-};
-use super::{TempDirGuard, create_private_temp_dir, synthetic_policy};
 
 #[test]
 fn git_range_syntax_dco_and_identity_records_fail_closed() -> Result<(), String> {
@@ -464,13 +463,14 @@ fn git_commit_range_fixture_validates_dco_and_ignores_show_signature() -> Result
         emergency_sec_deadline_hours: 72,
         max_evidence_validity_hours: 24,
     };
-    let two_author_reviewers = BTreeSet::from(["jane-doe".to_owned(), "carol-rev".to_owned()]);
+    let two_author_reviewers: BTreeSet<String> =
+        BTreeSet::from(["jane-doe".to_owned(), "carol-rev".to_owned()]);
     let two_author_sec = BTreeSet::from(["sec-lead".to_owned()]);
     let two_author_aliases = BTreeMap::from([(
         "jane-doe".to_owned(),
         BTreeSet::from(["jane@example.org".to_owned()]),
     )]);
-    let two_author_non_reviewers = BTreeSet::new();
+    let two_author_non_reviewers: BTreeSet<String> = BTreeSet::new();
     let two_author_ctx = crate::evidence::ContributionIdentityContext {
         registered_reviewers: &two_author_reviewers,
         registered_security_authorizers: &two_author_sec,
@@ -1199,4 +1199,119 @@ fn raw_blob_parser_and_strict_patch_utf8_decoding() {
         handle_git_patch_output(true, &[0xFF, 0xFE], &TextHygienePolicy::default()),
         Err("invalid-utf8-repository-file".to_owned())
     );
+}
+
+#[test]
+fn bounded_git_subprocess_enforces_output_limits_and_timeouts() -> Result<(), String> {
+    assert_eq!(DEFAULT_GIT_COMMAND_TIMEOUT, Duration::from_secs(60));
+    let mut ok_cmd = Command::new("sh");
+    ok_cmd.args(["-c", "printf '12345'"]);
+    let (ok, out) = run_git_command_bounded(&mut ok_cmd, 5, 64)?;
+    assert!(ok && out == b"12345");
+    let mut over_cmd = Command::new("sh");
+    over_cmd.args(["-c", "printf '123456'"]);
+    assert_eq!(
+        run_git_command_bounded(&mut over_cmd, 5, 64),
+        Err("oversized-hygiene-input".to_owned())
+    );
+
+    let self_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let helper_cmd = |mode: &str| {
+        let mut cmd = Command::new(&self_exe);
+        cmd.args([
+            "--exact",
+            "hygiene::tests::git::bounded_subprocess_test_helper",
+            "--ignored",
+            "--quiet",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("MUNIO_TEST_BOUNDED_SUBPROCESS_MODE", mode);
+        cmd
+    };
+
+    let start_stdout_kill = Instant::now();
+    let mut sleeping_stdout = helper_cmd("stdout_overflow");
+    assert_eq!(
+        run_git_command_bounded_with_timeout(
+            &mut sleeping_stdout,
+            512,
+            512,
+            Duration::from_secs(5),
+        ),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert!(start_stdout_kill.elapsed() < Duration::from_secs(2));
+
+    let start_stderr_kill = Instant::now();
+    let mut sleeping_stderr = helper_cmd("stderr_overflow");
+    assert_eq!(
+        run_git_command_bounded_with_timeout(
+            &mut sleeping_stderr,
+            512,
+            512,
+            Duration::from_secs(5),
+        ),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert!(start_stderr_kill.elapsed() < Duration::from_secs(2));
+
+    let start_timeout = Instant::now();
+    let mut hanging_cmd = helper_cmd("sleep");
+    assert_eq!(
+        run_git_command_bounded_with_timeout(
+            &mut hanging_cmd,
+            512,
+            512,
+            Duration::from_millis(150),
+        ),
+        Err("git-command-timed-out".to_owned())
+    );
+    assert!(start_timeout.elapsed() < Duration::from_secs(2));
+
+    #[cfg(unix)]
+    {
+        let start_post_eof = Instant::now();
+        let mut post_eof_hang = Command::new("sh");
+        post_eof_hang.args(["-c", "exec 1>&- 2>&-; exec sleep 30"]);
+        assert_eq!(
+            run_git_command_bounded_with_timeout(
+                &mut post_eof_hang,
+                64,
+                64,
+                Duration::from_millis(150),
+            ),
+            Err("git-command-timed-out".to_owned())
+        );
+        assert!(start_post_eof.elapsed() < Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "subprocess helper invoked directly by bounded git command tests"]
+fn bounded_subprocess_test_helper() {
+    use std::io::Write as _;
+
+    match std::env::var("MUNIO_TEST_BOUNDED_SUBPROCESS_MODE")
+        .ok()
+        .as_deref()
+    {
+        Some("stdout_overflow") => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(&[b'x'; 1024]);
+            let _ = out.flush();
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        Some("stderr_overflow") => {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(&[b'x'; 1024]);
+            let _ = err.flush();
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        Some("sleep") => {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        _ => {}
+    }
 }

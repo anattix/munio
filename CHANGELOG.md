@@ -6,12 +6,20 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ## [Unreleased]
 
 ### Added
+- Active matcher consumption of the pinned `technical_compound_exemption` rules from
+  `ci/hygiene-rules.toml` in `xtask/src/hygiene/` for cross-token single-line code contexts
+  (single-colon type annotations `:`, closed `<...>`/`[...]` delimiters, `->`, and horizontal
+  whitespace, assignment `=`, immediate argument/tuple `,`, or balanced outer `<...>`/`[...]`
+  paired with an immediate `::`, bounded balanced single-line `<...>`/`[...]` suffix, or preserved
+  generic suffix) without exempting glued intra-token identifiers, `::` path forms, prose,
+  multiline breaks, space-before-delimiter, unclosed or mismatched nested delimiters, stray
+  closing brackets, parentheticals, or longer non-exact continuations.
 - `technical_compound_exemption` hygiene policy directive schema and pinned baseline entries in
   `ci/hygiene-rules.toml` and `xtask/src/hygiene/policy.rs` (`b+tree+set`, `b+tree+map`, `c+str`,
   `c+string`, `v+table`): parsed and validated under the strict exact `+`-delimited lowercase
   ASCII grammar (leading letter, length `>= 2` on every subsequent segment, no internal
-  whitespace), baseline-pinned, narrowing-only subset-checked (`enforces_baseline`), non-widening
-  under `merge()`, and documented in `ADR-0002` as not yet consumed by text matching.
+  whitespace), baseline-pinned, narrowing-only subset-checked (`enforces_baseline`), and
+  non-widening under `merge()`.
 - Native multi-platform CI runtime verification matrix (`ci/matrix.toml`,
   `.github/workflows/ci.yml`, `xtask/src/policy/matrix.rs`) executing workspace `cargo nextest`
   and doctests (default and `--all-features`) on `aarch64-unknown-linux-gnu` (`ubuntu-24.04-arm`),
@@ -163,6 +171,41 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   varying-seed schedule in `.github/workflows/scheduled.yml`.
 
 ### Changed
+- Public-neutrality word-boundary detection, module split, and work-budget enforcement
+  (`xtask/src/hygiene/`):
+  - Expanded detection of configured terms, lettered prefixes, and numbered prefixes across
+    explicit camelCase, PascalCase, digit-to-uppercase, acronym-to-TitleCase, and Unicode uppercase
+    transitions backed by positive case provenance (including confusable/diacritic, leetspeak, and
+    multiword boundary-segment forms), while preserving ordinary fully lowercase compound words.
+  - Hardened cross-token lettered- and numbered-prefix scanning to treat `<`, `>`, and `&` as
+    separators and look through transparent lifetime annotations (`'ident`, `&'ident`,
+    `<'ident[, 'ident]*>`, `::<'ident>`) with fail-closed traversal exhaustion bounds (8 underscore
+    continuations / 9 identifier segments, 16 lifetimes per angle list, and 4 chained lifetime
+    groups) so angle-delimited and lifetime-interposed markers
+    (`<prefix> <B>`, `<prefix><B>`, `<prefix><'a>B`, `<prefix><'1>B`, `<prefix><'ab>B`,
+    `<prefix><'a>2`, `<prefix>: &'a 2`, `<prefix> <BTreeSet>`, `<prefix><BTreeSet`,
+    `<prefix><BTreeSetHelper>`, `<prefix> -> B`, `<prefix>: &B`) fail closed while preserving
+    balanced single-line type/path/generic/assignment/argument technical compounds (including
+    valid letter-starting borrowed lifetimes `&'a BTreeSet<String>`), paired lowercase ASCII
+    single-letter inline HTML tags (`<a>`, `<b>`, `<i>`, `<p>`, `<q>`, `<s>`, `<u>`) with
+    non-whitespace bodies, and genuine lowercase Rust lifetime syntax (`&'a [u8]`, `<'a>`).
+  - Restricted reduced interior probing to explicitly delimited, ASCII-origin canonical RFC 4648
+    base64 runs and forward-only linear-time PEM blocks while keeping full edge-segment and
+    long-interior-segment scanning intact.
+  - Enforced cumulative per-scan work budgets across raw, HTML-stripped, and Markdown-stripped
+    views for uncached SHA-256 hashing (`hygiene-work-budget-exceeded: hash-ops`, capped at
+    `16,777,216` ops for files up to `4 MiB`), total cached-plus-uncached lookup probes
+    (`hygiene-work-budget-exceeded: probes`, capped at `67,108,864` probes, backed by bounded
+    cross-view shape-interned clean-token/clean-tuple memoization and bounded single-character
+    window and run memoization), cumulative candidate bytes
+    (`hygiene-work-budget-exceeded: candidate-bytes`, capped at `256 MiB`), bounded suffix and HTML
+    tag lookahead (`hygiene-work-budget-exceeded: lookahead`), and bounded-window ratio/percentage
+    context and clause scanning (`hygiene-work-budget-exceeded: ratio-ops`).
+  - Unified plaintext `term` and `numbered_prefix` rule evaluation onto the shared hash-table
+    matcher pipeline (with length-bucketed multi-segment hashed matching for 3+-segment plaintext
+    terms and probe-budgeted `forbidden_domain` matching), ensuring full parity with hashed rules
+    for lifetime-interposed traversal and exhaustion bounds, plurals, leetspeak, single-character
+    runs, strictest duplicate `min_digits` retention, and `HashMemo` work accounting.
 - Retired all remaining Kani `kani::cover!` reachability exemptions across `munio-contracts`
   (20 harnesses) and `munio-evidence` (6 harnesses), removed the dormant per-harness cover-check
   exemption toggle from `xtask`, tightened `[gates.kani_proofs]` schema validation to reject

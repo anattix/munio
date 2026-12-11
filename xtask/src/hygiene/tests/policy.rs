@@ -1,17 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 
-use super::super::budget::sha256_hex;
-use super::super::matching::{
-    contains_bounded_term, contains_numbered_prefix, validate_public_neutrality_with_policy,
-    validate_text_neutrality_with_policy,
+use super::super::policy::pinned_baseline_policy;
+use super::{
+    DEFAULT_RULES_REL_PATH, MAX_HYGIENE_FILE_BYTES, TextHygienePolicy, canonical_cooldown_duration,
+    create_private_temp_dir, load_pinned_text_hygiene_rules, load_text_hygiene_rules,
+    parse_text_hygiene_rules, plan_dependency_updates, read_regular_file_utf8_bounded_with_hook,
+    read_text, render_codeowners, sha256_hex, synthetic_policy, validate_codeowners_drift,
+    validate_cooldown_projection, validate_glue_ownership, validate_no_internal_endpoints,
+    validate_public_neutrality_with_policy, validate_text_neutrality_with_policy,
 };
-use super::super::normalize::validate_no_internal_endpoints;
-use super::super::policy::{
-    TextHygienePolicy, canonical_cooldown_duration, parse_text_hygiene_rules,
-    pinned_baseline_policy, plan_dependency_updates, render_codeowners, validate_codeowners_drift,
-    validate_cooldown_projection, validate_glue_ownership,
-};
-use super::synthetic_policy;
 
 #[test]
 fn canonical_cooldown_formats_singular_and_plural() {
@@ -208,6 +206,12 @@ ratio_denominator = 50
         "numbered_prefix_sha256 = deadbeef:2",
         "ratio_denominator = 0",
         "ratio_denominator = nope",
+        "technical_compound_exemption = single",
+        "technical_compound_exemption = ab+tree",
+        "technical_compound_exemption = b+t",
+        "technical_compound_exemption = b+Tree+set",
+        "technical_compound_exemption = b++set",
+        "technical_compound_exemption = b+tree+set2",
         "unknown_key = value",
     ] {
         assert_eq!(
@@ -304,9 +308,19 @@ fn internal_endpoint_and_glue_ownership_guards_enforce_boundaries() -> Result<()
 
     // Synthetic policy tests Unicode boundaries, typographic punctuation, separators, and ratios.
     let policy = synthetic_policy();
-    assert!(!contains_bounded_term("abc", "---"));
-    assert!(!contains_bounded_term("quuxagent", "quux-agent"));
-    assert!(!contains_numbered_prefix("abc", "", 2));
+    let empty_rule_policy = TextHygienePolicy {
+        forbidden_terms: vec!["---".to_owned()],
+        numbered_prefixes: vec![(String::new(), 2)],
+        ..TextHygienePolicy::default()
+    };
+    assert_eq!(
+        validate_public_neutrality_with_policy("abc", &empty_rule_policy),
+        Ok(())
+    );
+    assert_eq!(
+        validate_public_neutrality_with_policy("quuxagent", &policy),
+        Ok(())
+    );
     for benign in [
         "caf\u{00e9}bramble",
         "brambleus",
@@ -491,10 +505,9 @@ fn glue_ownership_rejects_decision_tokens_and_parser_or_validator_definitions() 
         );
     }
 }
-
-/// Verifies parser grammar (including rejection of single-letter trailing segments),
-/// narrowing-only baseline validation, non-widening merge, and exact baseline pinning.
-/// Matching consumption is intentionally out of scope for this directive baseline.
+/// Verifies parser grammar (including rejection of single-letter trailing segments and internal
+/// whitespace), narrowing-only baseline validation, non-widening merge, and exact compiled-in
+/// baseline pinning.
 #[test]
 fn technical_compound_exemption_parser_baseline_narrowing_and_pinned_set() -> Result<(), String> {
     // Reject malformed exemption entries (including single-letter trailing segments and
@@ -582,6 +595,168 @@ fn technical_compound_exemption_parser_baseline_narrowing_and_pinned_set() -> Re
             vec!["c".to_owned(), "string".to_owned()],
             vec!["v".to_owned(), "table".to_owned()],
         ])
+    );
+    Ok(())
+}
+
+#[test]
+fn config_and_rules_loaders_enforce_size_utf8_and_regular_file_bounds() -> Result<(), String> {
+    let dir = create_private_temp_dir("hygiene-bounded-loaders")?;
+    let oversized = vec![b'#'; MAX_HYGIENE_FILE_BYTES + 1];
+    let bad_utf8: &[u8] = &[0xFF, 0xFE, 0xFD];
+
+    // `read_text` fails closed on oversized, non-UTF-8, and non-regular (directory) inputs.
+    fs::write(dir.0.join("oversized.toml"), &oversized).map_err(|e| e.to_string())?;
+    assert_eq!(
+        read_text(&dir.0, "oversized.toml"),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    fs::write(dir.0.join("invalid.toml"), bad_utf8).map_err(|e| e.to_string())?;
+    let bad_err = read_text(&dir.0, "invalid.toml").err().unwrap_or_default();
+    assert!(
+        bad_err.starts_with("utf8-error:"),
+        "expected utf8-error from read_text, got: {bad_err}"
+    );
+    fs::create_dir_all(dir.0.join("subdir")).map_err(|e| e.to_string())?;
+    assert_eq!(
+        read_text(&dir.0, "subdir"),
+        Err("non-regular-hygiene-file".to_owned())
+    );
+
+    // `load_text_hygiene_rules` fails closed on oversized, non-UTF-8, and non-regular files.
+    assert_eq!(
+        load_text_hygiene_rules(&dir.0.join("oversized.toml")),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    let rules_utf8_err = load_text_hygiene_rules(&dir.0.join("invalid.toml"))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        rules_utf8_err.starts_with("utf8-error:"),
+        "expected utf8-error from load_text_hygiene_rules, got: {rules_utf8_err}"
+    );
+    assert_eq!(
+        load_text_hygiene_rules(&dir.0.join("subdir")),
+        Err("non-regular-hygiene-file".to_owned())
+    );
+
+    // `load_pinned_text_hygiene_rules` enforces the same bounded regular-file UTF-8 contract.
+    let pinned_path = dir.0.join(DEFAULT_RULES_REL_PATH);
+    if let Some(parent) = pinned_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&pinned_path, &oversized).map_err(|e| e.to_string())?;
+    assert_eq!(
+        load_pinned_text_hygiene_rules(&dir.0),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    fs::write(&pinned_path, bad_utf8).map_err(|e| e.to_string())?;
+    let pinned_utf8_err = load_pinned_text_hygiene_rules(&dir.0)
+        .err()
+        .unwrap_or_default();
+    assert!(
+        pinned_utf8_err.starts_with("utf8-error:"),
+        "expected utf8-error from load_pinned_text_hygiene_rules, got: {pinned_utf8_err}"
+    );
+    fs::remove_file(&pinned_path).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&pinned_path).map_err(|e| e.to_string())?;
+    assert_eq!(
+        load_pinned_text_hygiene_rules(&dir.0),
+        Err("non-regular-hygiene-file".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn read_regular_file_utf8_bounded_rejects_symlinks_and_concurrent_file_swaps() -> Result<(), String>
+{
+    let dir = create_private_temp_dir("hygiene-nofollow-toctou")?;
+    let target = dir.0.join("target.toml");
+    fs::write(&target, "term = cobalt\n").map_err(|e| e.to_string())?;
+
+    // Baseline regular-file read succeeds across all platforms.
+    assert_eq!(
+        read_regular_file_utf8_bounded_with_hook(&target, MAX_HYGIENE_FILE_BYTES, |_| {}),
+        Ok("term = cobalt\n".to_owned())
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let other = dir.0.join("other.toml");
+        let direct_link = dir.0.join("direct-link.toml");
+        fs::write(&other, "term = bramble\n").map_err(|e| e.to_string())?;
+        symlink(&target, &direct_link).map_err(|e| e.to_string())?;
+
+        // Direct symlink fails closed.
+        assert_eq!(
+            read_regular_file_utf8_bounded_with_hook(&direct_link, MAX_HYGIENE_FILE_BYTES, |_| {}),
+            Err("non-regular-hygiene-file".to_owned())
+        );
+
+        // Deterministic TOCTOU case 1: regular file replaced with a symlink to a different regular
+        // file between `symlink_metadata` and `open(O_NOFOLLOW)` fails closed via `O_NOFOLLOW`.
+        let swap_diff = dir.0.join("swap-diff.toml");
+        fs::write(&swap_diff, "term = cobalt\n").map_err(|e| e.to_string())?;
+        let swap_diff_res =
+            read_regular_file_utf8_bounded_with_hook(&swap_diff, MAX_HYGIENE_FILE_BYTES, |p| {
+                let _ = fs::remove_file(p);
+                let _ = symlink(&other, p);
+            });
+        assert_eq!(swap_diff_res, Err("non-regular-hygiene-file".to_owned()));
+
+        // Deterministic TOCTOU case 2: regular file replaced with a symlink pointing back to the
+        // SAME original inode (via hard link) still fails closed strictly via `O_NOFOLLOW`.
+        let swap_same_inode = dir.0.join("swap-same-inode.toml");
+        let backing_inode = dir.0.join("backing-inode.toml");
+        fs::write(&swap_same_inode, "term = cobalt\n").map_err(|e| e.to_string())?;
+        fs::hard_link(&swap_same_inode, &backing_inode).map_err(|e| e.to_string())?;
+        let swap_same_res = read_regular_file_utf8_bounded_with_hook(
+            &swap_same_inode,
+            MAX_HYGIENE_FILE_BYTES,
+            |p| {
+                let _ = fs::remove_file(p);
+                let _ = symlink(&backing_inode, p);
+            },
+        );
+        assert_eq!(swap_same_res, Err("non-regular-hygiene-file".to_owned()));
+
+        // Deterministic TOCTOU case 3: regular file atomically replaced with a DIFFERENT regular
+        // file via `rename` fails closed via `(dev, ino)` identity verification.
+        let swap_regular = dir.0.join("swap-regular.toml");
+        let replacement = dir.0.join("replacement.toml");
+        fs::write(&swap_regular, "term = cobalt\n").map_err(|e| e.to_string())?;
+        fs::write(&replacement, "term = bramble\n").map_err(|e| e.to_string())?;
+        let swap_reg_res =
+            read_regular_file_utf8_bounded_with_hook(&swap_regular, MAX_HYGIENE_FILE_BYTES, |p| {
+                let _ = fs::rename(&replacement, p);
+            });
+        assert_eq!(swap_reg_res, Err("non-regular-hygiene-file".to_owned()));
+    }
+
+    // Missing path preserves `io-error:` diagnostics rather than misclassifying as non-regular.
+    let missing = dir.0.join("does-not-exist.toml");
+    let missing_err =
+        read_regular_file_utf8_bounded_with_hook(&missing, MAX_HYGIENE_FILE_BYTES, |_| {})
+            .err()
+            .unwrap_or_default();
+    assert!(
+        missing_err.starts_with("io-error:"),
+        "expected io-error for missing file, got: {missing_err}"
+    );
+    // Unlinked between `symlink_metadata` and `open` also surfaces `io-error:` (non-ELOOP path).
+    let vanished = dir.0.join("vanished.toml");
+    fs::write(&vanished, "term = cobalt\n").map_err(|e| e.to_string())?;
+    let vanished_err =
+        read_regular_file_utf8_bounded_with_hook(&vanished, MAX_HYGIENE_FILE_BYTES, |p| {
+            let _ = fs::remove_file(p);
+        })
+        .err()
+        .unwrap_or_default();
+    assert!(
+        vanished_err.starts_with("io-error:"),
+        "expected io-error for vanished file, got: {vanished_err}"
     );
     Ok(())
 }
