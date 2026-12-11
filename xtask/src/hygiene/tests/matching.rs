@@ -9,12 +9,12 @@ use super::{
     MAX_HASH_MEMO_BYTES, MAX_HASH_MEMO_ENTRIES, MAX_HASH_OPS_HARD_CAP,
     MAX_HASH_OPS_PER_ELIGIBLE_SEGMENT, MAX_HASH_OPS_PER_NORMALIZED_BYTE, MAX_HASH_OPS_PER_SCAN,
     MAX_HASH_PROBES_HARD_CAP, MAX_HASH_PROBES_PER_HASH_OP, MAX_HYGIENE_AGGREGATE_BYTES,
-    MAX_HYGIENE_FILE_BYTES, MAX_INTERNAL_BIGRAM_SEGMENTS, MAX_MULTI_SEGMENT_SUFFIX_SLACK_BYTES,
-    MAX_TREE_DIGEST_CACHE_BYTES, RatioWorkBudget, SegmentSplits, TextHygienePolicy, TreeScanCache,
-    bigram_allows_leet_or_affix, classify_high_entropy_tokens, collect_boundary_left_suffixes,
-    collect_boundary_right_prefixes, contains_hashed_lettered_prefix_with_segments,
-    contains_hashed_numbered_prefix_with_segments, contains_hashed_term,
-    contains_hashed_term_with_segments, contains_multi_segment_hashed_terms,
+    MAX_HYGIENE_FILE_BYTES, MAX_INTERNAL_BIGRAM_BYTES, MAX_INTERNAL_BIGRAM_SEGMENTS,
+    MAX_MULTI_SEGMENT_SUFFIX_SLACK_BYTES, MAX_TREE_DIGEST_CACHE_BYTES, RatioWorkBudget,
+    SegmentSplits, TextHygienePolicy, TreeScanCache, bigram_allows_leet_or_affix,
+    classify_high_entropy_tokens, collect_boundary_left_suffixes, collect_boundary_right_prefixes,
+    contains_hashed_lettered_prefix_with_segments, contains_hashed_numbered_prefix_with_segments,
+    contains_hashed_term, contains_hashed_term_with_segments, contains_multi_segment_hashed_terms,
     create_private_temp_dir, decode_obfuscated_encodings_checked, extract_word_tokens,
     handle_git_patch_output, intern_term_token_shapes, is_case_transition_boundary,
     is_html_single_letter_close_tag_at, is_single_letter_with_optional_digits,
@@ -291,6 +291,49 @@ pub(super) fn assert_large_corpus_cache_sanity() {
                 &mut s_memo,
             ),
             "encoded boundary bigram `{sample}` must not be skipped when only one side is whole"
+        );
+    }
+
+    // Intra-token multi-segment bigram splits enforce BOTH byte and segment bounds together
+    // (`span.len() <= MAX_INTERNAL_BIGRAM_BYTES && seg_span <= MAX_INTERNAL_BIGRAM_SEGMENTS`).
+    assert_eq!(MAX_INTERNAL_BIGRAM_BYTES, 18);
+    assert_eq!(MAX_INTERNAL_BIGRAM_SEGMENTS, 4);
+    for (sample, target_bigram, expected_match, label) in [
+        (
+            "abcdEfghIjklMnopqr",
+            b"abcdefgh ijklmnopqr".as_slice(),
+            true,
+            "exact MAX_INTERNAL_BIGRAM_BYTES (18) and MAX_INTERNAL_BIGRAM_SEGMENTS (4) must match",
+        ),
+        (
+            "abcdefGhijklMnopqrst",
+            b"abcdef ghijklmnopqrst".as_slice(),
+            false,
+            "byte length > MAX_INTERNAL_BIGRAM_BYTES (20 > 18) must not match even when seg_span <= 4",
+        ),
+        (
+            "abCdEfGhIj",
+            b"abcd efghij".as_slice(),
+            false,
+            "segment count > MAX_INTERNAL_BIGRAM_SEGMENTS (5 > 4) must not match even when len <= 18",
+        ),
+    ] {
+        let b_norm = normalize_decoded_for_hygiene_with_case(sample);
+        let b_tokens = extract_word_tokens(&b_norm.text);
+        let b_segs = precompute_token_case_segments(&b_tokens, &b_norm.text, &b_norm.byte_case);
+        let b_hashes: HashSet<[u8; 32]> = [sha256_bytes(target_bigram)].into_iter().collect();
+        let mut b_memo = HashMemo::new();
+        assert_eq!(
+            contains_hashed_term_with_segments(
+                &b_tokens,
+                &b_segs,
+                &[EncodedTokenClass::Normal],
+                &b_norm.text,
+                &b_hashes,
+                &mut b_memo,
+            ),
+            expected_match,
+            "{label} (sample `{sample}`)"
         );
     }
 }

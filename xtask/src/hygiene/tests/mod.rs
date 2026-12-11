@@ -14,10 +14,10 @@ use super::budget::{
 };
 use super::encoded::{
     EncodedTokenClass, MAX_COLLAPSED_LEET_SEGMENTS, MAX_COLLAPSED_SEGMENT_BYTES,
-    MAX_INTERNAL_BIGRAM_SEGMENTS, MIN_HIGH_ENTROPY_RUN_TRANSITIONS, base64_sextet,
-    classify_high_entropy_tokens, collect_boundary_left_suffixes, collect_boundary_right_prefixes,
-    is_ascii_alnum_token, is_high_entropy_range, is_valid_canonical_base64_slice,
-    mark_validated_pem_blocks_counted,
+    MAX_INTERNAL_BIGRAM_BYTES, MAX_INTERNAL_BIGRAM_SEGMENTS, MIN_HIGH_ENTROPY_RUN_TRANSITIONS,
+    base64_sextet, classify_high_entropy_tokens, collect_boundary_left_suffixes,
+    collect_boundary_right_prefixes, is_ascii_alnum_token, is_high_entropy_range,
+    is_valid_canonical_base64_slice, mark_validated_pem_blocks_counted,
 };
 use super::git::{
     DEFAULT_GIT_COMMAND_TIMEOUT, GIT_POLL_INITIAL_INTERVAL, GIT_POLL_MAX_INTERVAL, GitRunnerOps,
