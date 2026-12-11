@@ -1,12 +1,14 @@
 //! Git range, DCO, patch, historical blob, identity, and repository tree hygiene scanners.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use crate::supervisor::{ProcessGroupState, ProcessState};
 
 use super::budget::{
     MAX_HYGIENE_AGGREGATE_BYTES, MAX_HYGIENE_FILE_BYTES, read_bounded, read_file_bounded,
@@ -195,13 +197,108 @@ pub(crate) fn validate_git_log_records(
     Ok(())
 }
 
-/// Build a hardened `git` subprocess command targeting `repo_root` without inheriting
-/// any ambient `GIT_*` environment overrides or invoking hooks/signature output.
-pub(super) fn git_command(repo_root: &Path) -> Command {
+/// Initial poll slice used while waiting on detached bounded pipe readers and process exit.
+pub(super) const GIT_POLL_INITIAL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Maximum poll slice reached under exponential backoff while waiting on long-running commands.
+pub(super) const GIT_POLL_MAX_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Maximum number of unique blob OIDs queried per `git cat-file --batch` invocation.
+pub(super) const MAX_CAT_FILE_BATCH_OIDS: usize = 512;
+
+/// Upper-bound per-record framing bytes (`<oid> <type> <size>\n` + trailing `\n`) for a
+/// `git cat-file --batch` response.
+const MAX_CAT_FILE_BATCH_HEADER_BYTES: usize = 128;
+
+pub(super) fn next_git_poll_interval(current: Duration) -> Duration {
+    current.saturating_mul(2).min(GIT_POLL_MAX_INTERVAL)
+}
+
+/// Strip a Windows extended-length verbatim prefix (`\\?\UNC\...` or `\\?\...`) so paths
+/// passed to `GIT_CEILING_DIRECTORIES` match Git for Windows' normalized working directory.
+pub(super) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    if let Some(raw) = path.to_str() {
+        if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc_rest}"));
+        }
+        if let Some(local_rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(local_rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn is_forbidden_git_ceiling_unit(unit: u16, sep: u8) -> bool {
+    unit == u16::from(sep) || unit == 0
+}
+
+/// Validate that `ceiling` can be represented unambiguously as a single `GIT_CEILING_DIRECTORIES`
+/// list entry for the target platform (`:`-delimited on Unix, `;`-delimited on Windows, with
+/// Windows extended-length verbatim prefixes stripped).
+///
+/// Git splits `GIT_CEILING_DIRECTORIES` on the platform path-list separator without unquoting
+/// Windows `"`-quoted entries, so any ceiling containing the separator (or NUL / empty) cannot be
+/// faithfully represented and must fail closed before spawning Git.
+pub(super) fn validate_git_ceiling_entry(
+    ceiling: &Path,
+    is_windows: bool,
+) -> Result<PathBuf, String> {
+    let cleaned = strip_windows_verbatim_prefix(ceiling);
+    let raw = cleaned.as_os_str();
+    if raw.is_empty() {
+        return Err("unrepresentable-git-ceiling".to_owned());
+    }
+    let sep = if is_windows { b';' } else { b':' };
+    #[cfg(unix)]
+    let has_forbidden = {
+        use std::os::unix::ffi::OsStrExt as _;
+        raw.as_bytes()
+            .iter()
+            .any(|&b| is_forbidden_git_ceiling_unit(u16::from(b), sep))
+    };
+    #[cfg(windows)]
+    let has_forbidden = {
+        use std::os::windows::ffi::OsStrExt as _;
+        raw.encode_wide()
+            .any(|u| is_forbidden_git_ceiling_unit(u, sep))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let has_forbidden = raw
+        .to_string_lossy()
+        .bytes()
+        .any(|b| is_forbidden_git_ceiling_unit(u16::from(b), sep));
+    if has_forbidden {
+        return Err("unrepresentable-git-ceiling".to_owned());
+    }
+    Ok(cleaned)
+}
+
+/// Resolve and validate the parent directory of `repo_root` (preferring canonical form so
+/// symlinked temporary directories match Git's `getcwd()`) for `GIT_CEILING_DIRECTORIES`,
+/// preventing Git from walking upward into an enclosing ancestor repository.
+///
+/// Returns `Ok(None)` only when `repo_root` resolves to a filesystem root with no parent
+/// directory, and fails closed with `Err("unrepresentable-git-ceiling")` whenever `repo_root`
+/// cannot be resolved or its parent path cannot be serialized as one Git list entry.
+pub(super) fn git_ceiling_directory(repo_root: &Path) -> Result<Option<PathBuf>, String> {
+    let resolved = fs::canonicalize(repo_root)
+        .or_else(|_| std::path::absolute(repo_root))
+        .map_err(|_| "unrepresentable-git-ceiling".to_owned())?;
+    match resolved.parent() {
+        Some(parent) => validate_git_ceiling_entry(parent, cfg!(windows)).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Build a hardened `git` subprocess command bound to `repo_root` without inheriting ambient
+/// `GIT_*` environment overrides, disabling lazy object fetching and remote transports, enforcing
+/// a validated `GIT_CEILING_DIRECTORIES` boundary, and suppressing hooks, color, and signatures.
+pub(super) fn git_command(repo_root: &Path) -> Result<Command, String> {
     git_command_with_bin("git", repo_root)
 }
 
-pub(super) fn git_command_with_bin(git_bin: &str, repo_root: &Path) -> Command {
+pub(super) fn git_command_with_bin(git_bin: &str, repo_root: &Path) -> Result<Command, String> {
+    let ceiling = git_ceiling_directory(repo_root)?;
     let mut cmd = Command::new(git_bin);
     for (key, _) in std::env::vars_os() {
         if key
@@ -212,38 +309,248 @@ pub(super) fn git_command_with_bin(git_bin: &str, repo_root: &Path) -> Command {
             cmd.env_remove(key);
         }
     }
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+    cmd.env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(repo_root)
-        .args([
-            "--no-replace-objects",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "log.showSignature=false",
-            "-c",
-            "color.ui=never",
-        ]);
-    cmd
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    if let Some(ceiling) = ceiling {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+    }
+    cmd.arg("-C").arg(repo_root).args([
+        "--no-replace-objects",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "color.ui=never",
+    ]);
+    Ok(cmd)
 }
 
-pub(super) fn kill_child_shared(child: &Mutex<Child>) {
-    if let Ok(mut guard) = child.lock() {
-        let _ = guard.kill();
+fn is_git_object_read_diagnostic(lower: &str, prefix: &str) -> bool {
+    for (idx, _) in lower.match_indices(prefix) {
+        let rest = &lower[idx + prefix.len()..];
+        let Some(first_token) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let token = first_token
+            .trim_matches(|ch: char| matches!(ch, '\'' | '"' | '(' | ')' | ':' | ',' | '.'));
+        if matches!(token, "object" | "blob" | "tree" | "commit" | "tag")
+            || ((7..=64).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classify a non-zero Git subprocess stderr payload into a clear fail-closed reason code,
+/// surfacing unbound directories and missing repository objects explicitly before falling back.
+pub(super) fn classify_git_command_failure(stderr: &[u8], fallback: &str) -> String {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if lower.contains("not a git repository") {
+        return "git-repository-not-found".to_owned();
+    }
+    if is_git_object_read_diagnostic(&lower, "unable to read ")
+        || is_git_object_read_diagnostic(&lower, "could not read ")
+        || (lower.contains("cat-file") && lower.contains(": bad file"))
+        || lower.contains("bad object")
+        || lower.contains("lazy fetch")
+        || lower.contains("missing blob object")
+        || lower.contains("missing tree object")
+        || lower.contains("missing commit object")
+        || lower.contains("missing tag object")
+        || lower.contains("missing object")
+        || lower.contains("missing promisor object")
+    {
+        return "missing-git-object".to_owned();
+    }
+    fallback.to_owned()
+}
+
+/// Captured exit status and bounded stdout/stderr buffers from a Git subprocess.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct BoundedCommandOutput {
+    pub(super) success: bool,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+}
+
+struct PipeReadState {
+    stdout: Option<Result<Vec<u8>, String>>,
+    stderr: Option<Result<Vec<u8>, String>>,
+}
+
+pub(super) fn format_teardown_error(base: String, teardown_res: Result<(), String>) -> String {
+    match teardown_res {
+        Ok(()) => base,
+        Err(teardown_err) => format!("{base}; teardown: {teardown_err}"),
     }
 }
 
-/// Spawn `cmd` with piped stdout/stderr and stream both concurrently with hard byte caps
-/// and the default wall-clock deadline, killing and reaping the child immediately on stream
-/// overflow or timeout.
+type PipeReaderTask = Box<dyn FnOnce() + Send + 'static>;
+
+pub(super) struct GitRunnerOps<'a> {
+    pub(super) poll_initial: Duration,
+    pub(super) spawn_reader: &'a mut dyn FnMut(PipeReaderTask) -> std::io::Result<()>,
+    #[cfg(unix)]
+    pub(super) probe_state: &'a mut dyn FnMut(u32) -> Result<ProcessState, String>,
+    #[cfg(unix)]
+    pub(super) probe_group_state: &'a mut dyn FnMut(u32) -> Result<ProcessGroupState, String>,
+    #[cfg(unix)]
+    pub(super) cleanup_exited_group: &'a mut dyn FnMut(u32) -> Result<(), String>,
+    pub(super) terminate_group: &'a mut dyn FnMut(u32) -> Result<(), String>,
+}
+
+pub(super) fn spawn_detached_thread(task: PipeReaderTask) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(task).map(|_| ())
+}
+
+/// Tear down the spawned Git child.
+///
+/// On Unix, `terminate_group` targets the child's dedicated process group (`setpgid(0, 0)`)
+/// before killing and reaping the direct child (descendants that call `setsid()`/`setpgid()`
+/// escape the process-group boundary). On Windows/non-Unix targets, no Job Object is used and
+/// teardown attempts to kill and wait for only the direct child.
+fn teardown_git_child(
+    child: &mut Child,
+    terminate_group: &mut dyn FnMut(u32) -> Result<(), String>,
+) -> Result<(), String> {
+    let pg_res = terminate_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    pg_res
+}
+
+pub(super) struct GitChildGuard<'a> {
+    child: Child,
+    terminate_group: &'a mut dyn FnMut(u32) -> Result<(), String>,
+    armed: bool,
+}
+
+impl<'a> GitChildGuard<'a> {
+    pub(super) fn new(
+        child: Child,
+        terminate_group: &'a mut dyn FnMut(u32) -> Result<(), String>,
+    ) -> Self {
+        Self {
+            child,
+            terminate_group,
+            armed: true,
+        }
+    }
+
+    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    fn teardown_in_place(&mut self) -> Result<(), String> {
+        if !self.armed {
+            return Ok(());
+        }
+        self.armed = false;
+        teardown_git_child(&mut self.child, self.terminate_group)
+    }
+
+    pub(super) fn teardown(mut self) -> Result<(), String> {
+        self.teardown_in_place()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn wait_with(
+        mut self,
+        wait_fn: impl FnOnce(&mut Child) -> std::io::Result<std::process::ExitStatus>,
+    ) -> Result<std::process::ExitStatus, String> {
+        match wait_fn(&mut self.child) {
+            Ok(status) => {
+                self.armed = false;
+                Ok(status)
+            }
+            Err(err) => {
+                let teardown_res = self.teardown_in_place();
+                Err(format_teardown_error(
+                    format!("io-error: {err}"),
+                    teardown_res,
+                ))
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn wait(self) -> Result<std::process::ExitStatus, String> {
+        self.wait_with(Child::wait)
+    }
+}
+
+impl Drop for GitChildGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.teardown_in_place();
+    }
+}
+
+fn spawn_stdin_writer(
+    mut pipe: std::process::ChildStdin,
+    input: Vec<u8>,
+    spawn_reader: &mut dyn FnMut(PipeReaderTask) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    spawn_reader(Box::new(move || {
+        let _ = pipe.write_all(&input);
+    }))
+}
+
+fn spawn_pipe_reader<R>(
+    pipe: R,
+    max_bytes: usize,
+    pipes: Arc<(Mutex<PipeReadState>, Condvar)>,
+    is_stdout: bool,
+    spawn_reader: &mut dyn FnMut(PipeReaderTask) -> std::io::Result<()>,
+) -> std::io::Result<()>
+where
+    R: std::io::Read + Send + 'static,
+{
+    spawn_reader(Box::new(move || {
+        let res = read_bounded(pipe, max_bytes);
+        let (lock, cvar) = &*pipes;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_stdout {
+            guard.stdout = Some(res);
+        } else {
+            guard.stderr = Some(res);
+        }
+        cvar.notify_all();
+    }))
+}
+
+/// Spawn `cmd` with null stdin and detached bounded stdout/stderr readers.
+///
+/// On Unix, the command runs in its own process group (`setpgid(0, 0)`) and overflow, timeout,
+/// reader-start failure, probe/cleanup failure, or direct-child exit tears down members of that
+/// process group before reaping the leader (descendants calling `setsid()`/`setpgid()` escape
+/// the process-group boundary). On Windows/non-Unix targets, no Job Object is used and teardown
+/// kills and waits for only the direct child; surviving descendants holding stdout or stderr
+/// can keep a detached reader blocked until the pipe closes or the descendant exits.
 pub(super) fn run_git_command_bounded(
     cmd: &mut Command,
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
-) -> Result<(bool, Vec<u8>), String> {
+) -> Result<BoundedCommandOutput, String> {
     run_git_command_bounded_with_timeout(
         cmd,
         max_stdout_bytes,
@@ -257,124 +564,336 @@ pub(super) fn run_git_command_bounded_with_timeout(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
     timeout: Duration,
-) -> Result<(bool, Vec<u8>), String> {
+) -> Result<BoundedCommandOutput, String> {
+    run_git_command_bounded_with_input_and_timeout(
+        cmd,
+        None,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        timeout,
+    )
+}
+
+pub(super) fn run_git_command_bounded_with_input(
+    cmd: &mut Command,
+    stdin_bytes: Vec<u8>,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<BoundedCommandOutput, String> {
+    run_git_command_bounded_with_input_and_timeout(
+        cmd,
+        Some(stdin_bytes),
+        max_stdout_bytes,
+        max_stderr_bytes,
+        DEFAULT_GIT_COMMAND_TIMEOUT,
+    )
+}
+
+fn run_git_command_bounded_with_input_and_timeout(
+    cmd: &mut Command,
+    stdin_bytes: Option<Vec<u8>>,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    timeout: Duration,
+) -> Result<BoundedCommandOutput, String> {
+    let mut spawn_reader = spawn_detached_thread;
+    #[cfg(unix)]
+    let mut probe_state = crate::quality::probe_process_state;
+    #[cfg(unix)]
+    let mut probe_group_state = crate::quality::probe_process_group_state;
+    #[cfg(unix)]
+    let mut cleanup_exited_group = crate::quality::kill_process_group_immediate;
+    #[cfg(unix)]
+    let mut terminate_group = crate::quality::terminate_process_group;
+    #[cfg(not(unix))]
+    let mut terminate_group = |_pid: u32| Ok(());
+    let mut ops = GitRunnerOps {
+        poll_initial: GIT_POLL_INITIAL_INTERVAL,
+        spawn_reader: &mut spawn_reader,
+        #[cfg(unix)]
+        probe_state: &mut probe_state,
+        #[cfg(unix)]
+        probe_group_state: &mut probe_group_state,
+        #[cfg(unix)]
+        cleanup_exited_group: &mut cleanup_exited_group,
+        terminate_group: &mut terminate_group,
+    };
+    run_git_command_bounded_with_input_and_ops(
+        cmd,
+        stdin_bytes,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        timeout,
+        &mut ops,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn run_git_command_bounded_with_ops(
+    cmd: &mut Command,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    timeout: Duration,
+    ops: &mut GitRunnerOps<'_>,
+) -> Result<BoundedCommandOutput, String> {
+    run_git_command_bounded_with_input_and_ops(
+        cmd,
+        None,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        timeout,
+        ops,
+    )
+}
+
+pub(super) fn run_git_command_bounded_with_input_and_ops(
+    cmd: &mut Command,
+    stdin_bytes: Option<Vec<u8>>,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    timeout: Duration,
+    ops: &mut GitRunnerOps<'_>,
+) -> Result<BoundedCommandOutput, String> {
     let deadline = Instant::now() + timeout;
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("io-error: {e}"))?;
-    let Some(stdout_pipe) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("io-error: missing-child-stdout".to_owned());
-    };
-    let Some(stderr_pipe) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("io-error: missing-child-stderr".to_owned());
-    };
-
-    let shared_child = Mutex::new(child);
-    let child_ref = &shared_child;
-    let running = (Mutex::new(true), Condvar::new());
-    let running_ref = &running;
-    let timed_out = AtomicBool::new(false);
-    let timed_out_ref = &timed_out;
-
-    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
-        let watchdog = scope.spawn(move || {
-            let (lock, cvar) = running_ref;
-            let guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (guard, _) = cvar
-                .wait_timeout_while(guard, timeout, |still_running| *still_running)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *guard {
-                timed_out_ref.store(true, Ordering::SeqCst);
-                kill_child_shared(child_ref);
-            }
-        });
-        let stderr_handle = scope.spawn(move || {
-            let res = read_bounded(stderr_pipe, max_stderr_bytes);
-            if res.is_err() {
-                kill_child_shared(child_ref);
-            }
-            res
-        });
-        let stdout_res = read_bounded(stdout_pipe, max_stdout_bytes);
-        if stdout_res.is_err() {
-            kill_child_shared(child_ref);
-        }
-        let stderr_res = match stderr_handle.join() {
-            Ok(res) => res,
-            Err(_) => {
-                kill_child_shared(child_ref);
-                Err("io-error: stderr-reader-panicked".to_owned())
-            }
-        };
-        {
-            let (lock, cvar) = running_ref;
-            let mut guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = false;
-            cvar.notify_all();
-        }
-        let _ = watchdog.join();
-        (stdout_res, stderr_res)
-    });
-
-    let mut child = shared_child
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    if timed_out.load(Ordering::SeqCst) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("git-command-timed-out".to_owned());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
     }
-    let stdout = match (stdout_res, stderr_res) {
-        (Ok(stdout), Ok(_stderr)) => stdout,
-        (Err(err), _) | (_, Err(err)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn().map_err(|e| format!("io-error: {e}"))?;
+    #[cfg(unix)]
+    let child_pid = child.id();
+    let mut child_guard = GitChildGuard::new(child, ops.terminate_group);
+    if let Some(input) = stdin_bytes {
+        let Some(stdin_pipe) = child_guard.take_stdin() else {
+            let teardown_res = child_guard.teardown();
+            return Err(format_teardown_error(
+                "io-error: missing-child-stdin".to_owned(),
+                teardown_res,
+            ));
+        };
+        if let Err(err) = spawn_stdin_writer(stdin_pipe, input, ops.spawn_reader) {
+            let teardown_res = child_guard.teardown();
+            return Err(format_teardown_error(
+                format!("io-error: pipe-writer-spawn-failed: {err}"),
+                teardown_res,
+            ));
+        }
+    }
+    let Some(stdout_pipe) = child_guard.take_stdout() else {
+        let teardown_res = child_guard.teardown();
+        return Err(format_teardown_error(
+            "io-error: missing-child-stdout".to_owned(),
+            teardown_res,
+        ));
+    };
+    let Some(stderr_pipe) = child_guard.take_stderr() else {
+        let teardown_res = child_guard.teardown();
+        return Err(format_teardown_error(
+            "io-error: missing-child-stderr".to_owned(),
+            teardown_res,
+        ));
+    };
+
+    let pipes = Arc::new((
+        Mutex::new(PipeReadState {
+            stdout: None,
+            stderr: None,
+        }),
+        Condvar::new(),
+    ));
+    if let Err(err) = spawn_pipe_reader(
+        stdout_pipe,
+        max_stdout_bytes,
+        Arc::clone(&pipes),
+        true,
+        ops.spawn_reader,
+    ) {
+        let teardown_res = child_guard.teardown();
+        return Err(format_teardown_error(
+            format!("io-error: pipe-reader-spawn-failed: {err}"),
+            teardown_res,
+        ));
+    }
+    if let Err(err) = spawn_pipe_reader(
+        stderr_pipe,
+        max_stderr_bytes,
+        Arc::clone(&pipes),
+        false,
+        ops.spawn_reader,
+    ) {
+        let teardown_res = child_guard.teardown();
+        return Err(format_teardown_error(
+            format!("io-error: pipe-reader-spawn-failed: {err}"),
+            teardown_res,
+        ));
+    }
+
+    #[cfg(unix)]
+    let mut group_terminated = false;
+    let mut poll_interval = ops.poll_initial;
+
+    let (stdout, stderr) = loop {
+        let (lock, cvar) = &*pipes;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (guard.stdout.take(), guard.stderr.take()) {
+            (Some(Err(err)), _) | (Some(Ok(_)) | None, Some(Err(err))) => {
+                drop(guard);
+                let teardown_res = child_guard.teardown();
+                return Err(format_teardown_error(err, teardown_res));
+            }
+            (Some(Ok(stdout)), Some(Ok(stderr))) => {
+                break (stdout, stderr);
+            }
+            (stdout_opt @ Some(Ok(_)), stderr_opt @ None)
+            | (stdout_opt @ None, stderr_opt @ Some(Ok(_)))
+            | (stdout_opt @ None, stderr_opt @ None) => {
+                guard.stdout = stdout_opt;
+                guard.stderr = stderr_opt;
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            drop(guard);
+            let teardown_res = child_guard.teardown();
+            return Err(format_teardown_error(
+                "git-command-timed-out".to_owned(),
+                teardown_res,
+            ));
+        }
+        let wait_for = deadline.saturating_duration_since(now).min(poll_interval);
+        let (guard, wait_res) = cvar
+            .wait_timeout(guard, wait_for)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(guard);
+
+        if wait_res.timed_out() {
+            #[cfg(unix)]
+            if !group_terminated {
+                match (ops.probe_state)(child_pid) {
+                    Ok(ProcessState::Terminated) => {
+                        if let Err(cleanup_err) = (ops.cleanup_exited_group)(child_pid) {
+                            let teardown_res = child_guard.teardown();
+                            return Err(format_teardown_error(
+                                format!("io-error: process-group-cleanup-failed: {cleanup_err}"),
+                                teardown_res,
+                            ));
+                        }
+                        group_terminated = true;
+                    }
+                    Ok(ProcessState::Alive) => {}
+                    Err(probe_err) => {
+                        let teardown_res = child_guard.teardown();
+                        return Err(format_teardown_error(
+                            format!("io-error: {probe_err}"),
+                            teardown_res,
+                        ));
+                    }
+                }
+            }
+            poll_interval = next_git_poll_interval(poll_interval);
         }
     };
+
+    #[cfg(unix)]
+    if group_terminated {
+        let status = child_guard.wait()?;
+        return Ok(BoundedCommandOutput {
+            success: status.success(),
+            stdout,
+            stderr,
+        });
+    }
+
+    let mut exit_poll_interval = ops.poll_initial;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok((status.success(), stdout)),
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("git-command-timed-out".to_owned());
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        #[cfg(unix)]
+        match (ops.probe_group_state)(child_pid) {
+            Ok(ProcessGroupState::ExitedNoLiveMembers) => {
+                let status = child_guard.wait()?;
+                return Ok(BoundedCommandOutput {
+                    success: status.success(),
+                    stdout,
+                    stderr,
+                });
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("io-error: {e}"));
+            Ok(ProcessGroupState::ExitedWithLiveMembers) => {
+                if let Err(cleanup_err) = (ops.cleanup_exited_group)(child_pid) {
+                    let teardown_res = child_guard.teardown();
+                    return Err(format_teardown_error(
+                        format!("io-error: process-group-cleanup-failed: {cleanup_err}"),
+                        teardown_res,
+                    ));
+                }
+                let status = child_guard.wait()?;
+                return Ok(BoundedCommandOutput {
+                    success: status.success(),
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(ProcessGroupState::LeaderAlive) => {}
+            Err(probe_err) => {
+                let teardown_res = child_guard.teardown();
+                return Err(format_teardown_error(
+                    format!("io-error: {probe_err}"),
+                    teardown_res,
+                ));
             }
         }
+        #[cfg(not(unix))]
+        match child_guard.child.try_wait() {
+            Ok(Some(status)) => {
+                child_guard.armed = false;
+                return Ok(BoundedCommandOutput {
+                    success: status.success(),
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let teardown_res = child_guard.teardown();
+                return Err(format_teardown_error(
+                    format!("io-error: {e}"),
+                    teardown_res,
+                ));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let teardown_res = child_guard.teardown();
+            return Err(format_teardown_error(
+                "git-command-timed-out".to_owned(),
+                teardown_res,
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(exit_poll_interval));
+        exit_poll_interval = next_git_poll_interval(exit_poll_interval);
     }
 }
 
 pub(super) fn verify_git_commit_rev(repo_root: &Path, rev: &str) -> Result<String, String> {
     let spec = format!("{rev}^{{commit}}");
-    let mut cmd = git_command(repo_root);
+    let mut cmd = git_command(repo_root)?;
     cmd.args(["rev-parse", "--verify", "--end-of-options", &spec]);
-    let (ok, stdout) =
-        run_git_command_bounded(&mut cmd, MAX_GIT_STDERR_BYTES, MAX_GIT_STDERR_BYTES)?;
-    if ok {
-        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+    let out = run_git_command_bounded(&mut cmd, MAX_GIT_STDERR_BYTES, MAX_GIT_STDERR_BYTES)?;
+    if out.success {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
-        Err("invalid-git-range".to_owned())
+        Err(classify_git_command_failure(
+            &out.stderr,
+            "invalid-git-range",
+        ))
     }
 }
 
@@ -382,14 +901,19 @@ pub(super) fn verify_git_commit_rev(repo_root: &Path, rev: &str) -> Result<Strin
 ///
 /// Scoping inspection to the merge-base rather than `base_oid..head_oid` keeps verification
 /// anchored to commits introduced by `head_oid` even when the target branch has advanced
-/// independently, while still failing closed on unrelated or empty/reversed histories.
+/// independently, while still failing closed on unrelated, missing-history, or empty/reversed
+/// histories.
 pub(super) fn select_effective_git_range(
     head_oid: &str,
     merge_base_ok: bool,
     merge_base_stdout: &[u8],
+    merge_base_stderr: &[u8],
 ) -> Result<String, String> {
     if !merge_base_ok {
-        return Err("unrelated-git-commit-range".to_owned());
+        return Err(classify_git_command_failure(
+            merge_base_stderr,
+            "unrelated-git-commit-range",
+        ));
     }
     let merge_base = String::from_utf8_lossy(merge_base_stdout).trim().to_owned();
     if merge_base.is_empty() || merge_base == head_oid {
@@ -406,21 +930,21 @@ pub(super) fn resolve_git_merge_base_range(
     if base_oid == head_oid {
         return Err("empty-git-commit-range".to_owned());
     }
-    let mut cmd = git_command(repo_root);
+    let mut cmd = git_command(repo_root)?;
     cmd.args(["merge-base", "--end-of-options", base_oid, head_oid]);
-    let (ok, stdout) =
-        run_git_command_bounded(&mut cmd, MAX_GIT_STDERR_BYTES, MAX_GIT_STDERR_BYTES)?;
-    select_effective_git_range(head_oid, ok, &stdout)
+    let out = run_git_command_bounded(&mut cmd, MAX_GIT_STDERR_BYTES, MAX_GIT_STDERR_BYTES)?;
+    select_effective_git_range(head_oid, out.success, &out.stdout, &out.stderr)
 }
 
 pub(super) fn handle_git_log_output(
     status_ok: bool,
     stdout: &[u8],
+    stderr: &[u8],
     policy: &TextHygienePolicy,
     require_dco: bool,
 ) -> Result<(), String> {
     if !status_ok {
-        return Err("git-log-failed".to_owned());
+        return Err(classify_git_command_failure(stderr, "git-log-failed"));
     }
     let text = String::from_utf8(stdout.to_vec()).map_err(|_| "non-utf8-git-log".to_owned())?;
     validate_git_log_records(&text, policy, require_dco)
@@ -532,12 +1056,13 @@ pub(super) fn validate_git_patch_added_content_with_limit(
 pub(super) fn handle_git_patch_output_with_limits(
     status_ok: bool,
     stdout: &[u8],
+    stderr: &[u8],
     policy: &TextHygienePolicy,
     max_stdout_bytes: usize,
     max_added_bytes: usize,
 ) -> Result<(), String> {
     if !status_ok {
-        return Err("git-log-failed".to_owned());
+        return Err(classify_git_command_failure(stderr, "git-log-failed"));
     }
     if stdout.len() > max_stdout_bytes {
         return Err("oversized-hygiene-input".to_owned());
@@ -550,11 +1075,13 @@ pub(super) fn handle_git_patch_output_with_limits(
 pub(super) fn handle_git_patch_output(
     status_ok: bool,
     stdout: &[u8],
+    stderr: &[u8],
     policy: &TextHygienePolicy,
 ) -> Result<(), String> {
     handle_git_patch_output_with_limits(
         status_ok,
         stdout,
+        stderr,
         policy,
         MAX_HYGIENE_AGGREGATE_BYTES,
         MAX_HYGIENE_FILE_BYTES,
@@ -564,10 +1091,11 @@ pub(super) fn handle_git_patch_output(
 pub(super) fn handle_git_name_only_output(
     status_ok: bool,
     stdout: &[u8],
+    stderr: &[u8],
     policy: &TextHygienePolicy,
 ) -> Result<(), String> {
     if !status_ok {
-        return Err("git-log-failed".to_owned());
+        return Err(classify_git_command_failure(stderr, "git-log-failed"));
     }
     for raw_path in stdout.split(|&b| b == 0) {
         if raw_path.is_empty() {
@@ -662,25 +1190,40 @@ pub(super) fn parse_commit_identities(raw: &str) -> Result<BTreeSet<String>, Str
     Ok(out)
 }
 
+pub(super) fn handle_commit_identity_log_output(
+    status_ok: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<BTreeSet<String>, String> {
+    if !status_ok {
+        return Err(classify_git_command_failure(
+            stderr,
+            "commit-identity-unavailable",
+        ));
+    }
+    let stdout_text =
+        std::str::from_utf8(stdout).map_err(|_| "commit-identity-unavailable".to_owned())?;
+    parse_commit_identities(stdout_text)
+}
+
 /// Extract case-folded author, committer, and contributor trailer (`Co-authored-by`,
 /// `Signed-off-by`, `Authored-by`, `Committed-by`) identities (names and emails) across
 /// `base..head` (resolved via `git merge-base`).
-/// Fails closed with `"commit-identity-unavailable"` if Git metadata cannot be verified.
+///
+/// Propagates classified Git and runner failure codes (`git-repository-not-found`,
+/// `unrepresentable-git-ceiling`, `missing-git-object`, `invalid-git-range`,
+/// `empty-git-commit-range`, `unrelated-git-commit-range`, `git-command-timed-out`,
+/// `oversized-hygiene-input`) and falls back to `"commit-identity-unavailable"` when
+/// Git log output is non-UTF-8, malformed, empty, or fails with an unclassified error.
 pub(crate) fn collect_commit_range_identities(
     repo_root: &Path,
     base_rev: &str,
     head_rev: &str,
 ) -> Result<BTreeSet<String>, String> {
-    if !repo_root.join(".git").exists() {
-        return Err("commit-identity-unavailable".to_owned());
-    }
-    let head_oid = verify_git_commit_rev(repo_root, head_rev)
-        .map_err(|_| "commit-identity-unavailable".to_owned())?;
-    let base_oid = verify_git_commit_rev(repo_root, base_rev)
-        .map_err(|_| "commit-identity-unavailable".to_owned())?;
-    let effective_range = resolve_git_merge_base_range(repo_root, &base_oid, &head_oid)
-        .map_err(|_| "commit-identity-unavailable".to_owned())?;
-    let mut cmd = git_command(repo_root);
+    let head_oid = verify_git_commit_rev(repo_root, head_rev)?;
+    let base_oid = verify_git_commit_rev(repo_root, base_rev)?;
+    let effective_range = resolve_git_merge_base_range(repo_root, &base_oid, &head_oid)?;
+    let mut cmd = git_command(repo_root)?;
     cmd.args([
         "log",
         "--no-color",
@@ -688,15 +1231,8 @@ pub(crate) fn collect_commit_range_identities(
         "--end-of-options",
         &effective_range,
     ]);
-    let (ok, stdout) =
-        run_git_command_bounded(&mut cmd, MAX_HYGIENE_FILE_BYTES, MAX_GIT_STDERR_BYTES)
-            .map_err(|_| "commit-identity-unavailable".to_owned())?;
-    if !ok {
-        return Err("commit-identity-unavailable".to_owned());
-    }
-    let stdout_text =
-        std::str::from_utf8(&stdout).map_err(|_| "commit-identity-unavailable".to_owned())?;
-    parse_commit_identities(stdout_text)
+    let out = run_git_command_bounded(&mut cmd, MAX_HYGIENE_FILE_BYTES, MAX_GIT_STDERR_BYTES)?;
+    handle_commit_identity_log_output(out.success, &out.stdout, &out.stderr)
 }
 
 /// Validate every commit (author/committer identities, message body, DCO trailer, historical
@@ -713,7 +1249,7 @@ pub(crate) fn validate_git_commit_range_with_policy(
     let head_oid = verify_git_commit_rev(repo_root, head)?;
     let effective_range = resolve_git_merge_base_range(repo_root, &base_oid, &head_oid)?;
 
-    let mut log_cmd = git_command(repo_root);
+    let mut log_cmd = git_command(repo_root)?;
     log_cmd.args([
         "log",
         "--no-color",
@@ -721,14 +1257,20 @@ pub(crate) fn validate_git_commit_range_with_policy(
         "--end-of-options",
         &effective_range,
     ]);
-    let (log_ok, log_stdout) = run_git_command_bounded(
+    let log_out = run_git_command_bounded(
         &mut log_cmd,
         MAX_HYGIENE_AGGREGATE_BYTES,
         MAX_GIT_STDERR_BYTES,
     )?;
-    handle_git_log_output(log_ok, &log_stdout, policy, require_dco)?;
+    handle_git_log_output(
+        log_out.success,
+        &log_out.stdout,
+        &log_out.stderr,
+        policy,
+        require_dco,
+    )?;
 
-    let mut paths_cmd = git_command(repo_root);
+    let mut paths_cmd = git_command(repo_root)?;
     paths_cmd.args([
         "log",
         "--name-only",
@@ -739,14 +1281,19 @@ pub(crate) fn validate_git_commit_range_with_policy(
         "--end-of-options",
         &effective_range,
     ]);
-    let (paths_ok, paths_stdout) = run_git_command_bounded(
+    let paths_out = run_git_command_bounded(
         &mut paths_cmd,
         MAX_HYGIENE_AGGREGATE_BYTES,
         MAX_GIT_STDERR_BYTES,
     )?;
-    handle_git_name_only_output(paths_ok, &paths_stdout, policy)?;
+    handle_git_name_only_output(
+        paths_out.success,
+        &paths_out.stdout,
+        &paths_out.stderr,
+        policy,
+    )?;
 
-    let mut raw_cmd = git_command(repo_root);
+    let mut raw_cmd = git_command(repo_root)?;
     raw_cmd.args([
         "log",
         "--no-color",
@@ -760,18 +1307,21 @@ pub(crate) fn validate_git_commit_range_with_policy(
         "--end-of-options",
         &effective_range,
     ]);
-    let (raw_ok, raw_stdout) = run_git_command_bounded(
+    let raw_out = run_git_command_bounded(
         &mut raw_cmd,
         MAX_HYGIENE_AGGREGATE_BYTES,
         MAX_GIT_STDERR_BYTES,
     )?;
-    if !raw_ok {
-        return Err("git-log-failed".to_owned());
+    if !raw_out.success {
+        return Err(classify_git_command_failure(
+            &raw_out.stderr,
+            "git-log-failed",
+        ));
     }
-    let historical_blobs = parse_git_raw_added_blobs(&raw_stdout)?;
+    let historical_blobs = parse_git_raw_added_blobs(&raw_out.stdout)?;
     validate_git_historical_blobs(repo_root, &historical_blobs, policy)?;
 
-    let mut patch_cmd = git_command(repo_root);
+    let mut patch_cmd = git_command(repo_root)?;
     patch_cmd.args([
         "log",
         "-p",
@@ -784,12 +1334,17 @@ pub(crate) fn validate_git_commit_range_with_policy(
         "--end-of-options",
         &effective_range,
     ]);
-    let (patch_ok, patch_stdout) = run_git_command_bounded(
+    let patch_out = run_git_command_bounded(
         &mut patch_cmd,
         MAX_HYGIENE_AGGREGATE_BYTES,
         MAX_GIT_STDERR_BYTES,
     )?;
-    handle_git_patch_output(patch_ok, &patch_stdout, policy)
+    handle_git_patch_output(
+        patch_out.success,
+        &patch_out.stdout,
+        &patch_out.stderr,
+        policy,
+    )
 }
 
 /// Parse NUL-delimited `git log --raw --no-abbrev --no-renames --diff-filter=AMT -z --format=`
@@ -828,9 +1383,65 @@ pub(super) fn parse_git_raw_added_blobs(
     Ok(entries)
 }
 
+/// Strictly decode a `git cat-file --batch` stdout stream corresponding 1:1 to `requested_oids`,
+/// failing closed on missing objects, non-blob types, mismatched OIDs, per-file byte overflows,
+/// truncated payloads, missing record terminators, or trailing bytes.
+pub(super) fn parse_git_cat_file_batch_output<'a>(
+    requested_oids: &[&str],
+    stdout: &'a [u8],
+    max_file_bytes: usize,
+) -> Result<Vec<&'a [u8]>, String> {
+    let mut pos = 0usize;
+    let mut blobs = Vec::with_capacity(requested_oids.len());
+    for &expected_oid in requested_oids {
+        let remaining = &stdout[pos..];
+        let Some(nl_rel) = remaining.iter().position(|&b| b == b'\n') else {
+            return Err("git-log-failed".to_owned());
+        };
+        let header =
+            std::str::from_utf8(&remaining[..nl_rel]).map_err(|_| "git-log-failed".to_owned())?;
+        pos += nl_rel + 1;
+
+        let (resp_oid, rest) = header
+            .split_once(' ')
+            .ok_or_else(|| "git-log-failed".to_owned())?;
+        if resp_oid != expected_oid {
+            return Err("git-log-failed".to_owned());
+        }
+        if rest == "missing" {
+            return Err("missing-git-object".to_owned());
+        }
+        let (kind, size_str) = rest
+            .split_once(' ')
+            .ok_or_else(|| "git-log-failed".to_owned())?;
+        if kind != "blob" {
+            return Err("git-log-failed".to_owned());
+        }
+        let size = size_str
+            .parse::<usize>()
+            .map_err(|_| "git-log-failed".to_owned())?;
+        if size > max_file_bytes {
+            return Err("oversized-hygiene-input".to_owned());
+        }
+        let tail = &stdout[pos..];
+        let (payload, after) = tail
+            .split_at_checked(size)
+            .ok_or_else(|| "git-log-failed".to_owned())?;
+        if after.first() != Some(&b'\n') {
+            return Err("git-log-failed".to_owned());
+        }
+        blobs.push(payload);
+        pos += size + 1;
+    }
+    if pos != stdout.len() {
+        return Err("git-log-failed".to_owned());
+    }
+    Ok(blobs)
+}
+
 /// Validate every historical added/modified blob in `entries` using the same file policy
 /// (size limits, binary rejection, strict UTF-8, control chars, bidi controls, neutrality)
-/// applied to working-tree files.
+/// applied to working-tree files, batching reads through `git cat-file --batch`.
 pub(super) fn validate_git_historical_blobs(
     repo_root: &Path,
     entries: &[(String, String, String)],
@@ -852,9 +1463,68 @@ pub(super) fn validate_git_historical_blobs_with_budget(
     max_file_bytes: usize,
     max_aggregate_bytes: usize,
 ) -> Result<(), String> {
+    validate_git_historical_blobs_with_budget_and_batch_size(
+        repo_root,
+        entries,
+        policy,
+        max_file_bytes,
+        max_aggregate_bytes,
+        MAX_CAT_FILE_BATCH_OIDS,
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HistoricalBlobBatch<'a> {
+    pub(super) unique_oids: Vec<&'a str>,
+    pub(super) entries: Vec<(&'a str, usize, &'a str)>,
+}
+
+pub(super) fn partition_historical_blob_batches<'a>(
+    pending: &[(&'a str, &'a str, &'a str)],
+    batch_size: usize,
+) -> Vec<HistoricalBlobBatch<'a>> {
+    let max_batch_oids = batch_size.max(1);
+    let mut batches: Vec<HistoricalBlobBatch<'a>> = Vec::new();
+    let mut unique_oids: Vec<&'a str> = Vec::new();
+    let mut oid_to_slot: BTreeMap<&'a str, usize> = BTreeMap::new();
+    let mut chunk_entries: Vec<(&'a str, usize, &'a str)> = Vec::new();
+    for &(new_mode, oid, path) in pending {
+        let slot = if let Some(&existing) = oid_to_slot.get(oid) {
+            existing
+        } else {
+            if unique_oids.len() == max_batch_oids {
+                batches.push(HistoricalBlobBatch {
+                    unique_oids: std::mem::take(&mut unique_oids),
+                    entries: std::mem::take(&mut chunk_entries),
+                });
+                oid_to_slot.clear();
+            }
+            let next_slot = unique_oids.len();
+            oid_to_slot.insert(oid, next_slot);
+            unique_oids.push(oid);
+            next_slot
+        };
+        chunk_entries.push((new_mode, slot, path));
+    }
+    if !chunk_entries.is_empty() {
+        batches.push(HistoricalBlobBatch {
+            unique_oids,
+            entries: chunk_entries,
+        });
+    }
+    batches
+}
+
+pub(super) fn validate_git_historical_blobs_with_budget_and_batch_size(
+    repo_root: &Path,
+    entries: &[(String, String, String)],
+    policy: &TextHygienePolicy,
+    max_file_bytes: usize,
+    max_aggregate_bytes: usize,
+    batch_size: usize,
+) -> Result<(), String> {
     let mut seen = BTreeSet::new();
-    let mut total_bytes = 0usize;
-    let mut scan_cache = TreeScanCache::default();
+    let mut pending: Vec<(&str, &str, &str)> = Vec::new();
     for (new_mode, new_oid, path) in entries {
         if new_mode == "160000" {
             return Err("unsupported-gitlink-entry".to_owned());
@@ -862,31 +1532,63 @@ pub(super) fn validate_git_historical_blobs_with_budget(
         if new_oid.bytes().all(|b| b == b'0') {
             continue;
         }
-        if !seen.insert((new_oid.as_str(), path.as_str())) {
-            continue;
-        }
-        let mut cat_cmd = git_command(repo_root);
-        cat_cmd.args(["cat-file", "blob", new_oid]);
-        let (ok, blob_bytes) =
-            run_git_command_bounded(&mut cat_cmd, max_file_bytes, MAX_GIT_STDERR_BYTES)?;
-        if !ok {
+        if new_oid.is_empty() || !new_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("git-log-failed".to_owned());
         }
-        total_bytes = total_bytes.saturating_add(blob_bytes.len());
-        if total_bytes > max_aggregate_bytes {
-            return Err("oversized-hygiene-input".to_owned());
+        if seen.insert((new_oid.as_str(), path.as_str())) {
+            pending.push((new_mode.as_str(), new_oid.as_str(), path.as_str()));
         }
-        if new_mode == "120000" {
-            let target = std::str::from_utf8(&blob_bytes)
-                .map_err(|_| "invalid-utf8-repository-file".to_owned())?;
-            validate_text_neutrality_with_policy_cached(target, policy, &mut scan_cache)?;
-        } else {
-            validate_file_bytes_content_cached(
-                Path::new(path),
-                &blob_bytes,
-                policy,
-                &mut scan_cache,
-            )?;
+    }
+
+    let mut total_bytes = 0usize;
+    let mut scan_cache = TreeScanCache::default();
+    for batch in partition_historical_blob_batches(&pending, batch_size) {
+        let mut stdin_buf = Vec::with_capacity(batch.unique_oids.len().saturating_mul(42));
+        for &oid in &batch.unique_oids {
+            stdin_buf.extend_from_slice(oid.as_bytes());
+            stdin_buf.push(b'\n');
+        }
+        let remaining_aggregate = max_aggregate_bytes.saturating_sub(total_bytes);
+        let max_stdout_bytes = remaining_aggregate.saturating_add(
+            batch
+                .unique_oids
+                .len()
+                .saturating_mul(MAX_CAT_FILE_BATCH_HEADER_BYTES),
+        );
+        let mut cat_cmd = git_command(repo_root)?;
+        cat_cmd.args(["cat-file", "--batch"]);
+        let cat_out = run_git_command_bounded_with_input(
+            &mut cat_cmd,
+            stdin_buf,
+            max_stdout_bytes,
+            MAX_GIT_STDERR_BYTES,
+        )?;
+        if !cat_out.success {
+            return Err(classify_git_command_failure(
+                &cat_out.stderr,
+                "git-log-failed",
+            ));
+        }
+        let blobs =
+            parse_git_cat_file_batch_output(&batch.unique_oids, &cat_out.stdout, max_file_bytes)?;
+        for (new_mode, slot, path) in batch.entries {
+            let blob_bytes = blobs[slot];
+            total_bytes = total_bytes.saturating_add(blob_bytes.len());
+            if total_bytes > max_aggregate_bytes {
+                return Err("oversized-hygiene-input".to_owned());
+            }
+            if new_mode == "120000" {
+                let target = std::str::from_utf8(blob_bytes)
+                    .map_err(|_| "invalid-utf8-repository-file".to_owned())?;
+                validate_text_neutrality_with_policy_cached(target, policy, &mut scan_cache)?;
+            } else {
+                validate_file_bytes_content_cached(
+                    Path::new(path),
+                    blob_bytes,
+                    policy,
+                    &mut scan_cache,
+                )?;
+            }
         }
     }
     Ok(())
@@ -1098,21 +1800,20 @@ pub(super) fn scan_tree_for_internal_endpoints_with_git(
     policy: &TextHygienePolicy,
 ) -> Result<(), String> {
     if dir.join(".git").exists() {
-        let mut cmd = git_command_with_bin(git_bin, dir);
+        let mut cmd = git_command_with_bin(git_bin, dir)?;
         cmd.args(["ls-files", "-z"]);
-        let (ok, stdout) =
-            run_git_command_bounded(&mut cmd, MAX_HYGIENE_FILE_BYTES, MAX_GIT_STDERR_BYTES)
-                .map_err(|e| {
-                    if let Some(rest) = e.strip_prefix("io-error: ") {
-                        format!("git-ls-files-spawn-failed: {rest}")
-                    } else {
-                        e
-                    }
-                })?;
-        if !ok {
+        let out = run_git_command_bounded(&mut cmd, MAX_HYGIENE_FILE_BYTES, MAX_GIT_STDERR_BYTES)
+            .map_err(|e| {
+            if let Some(rest) = e.strip_prefix("io-error: ") {
+                format!("git-ls-files-spawn-failed: {rest}")
+            } else {
+                e
+            }
+        })?;
+        if !out.success {
             return Err("git-ls-files-failed".to_owned());
         }
-        return scan_git_ls_files_output(dir, &stdout, policy);
+        return scan_git_ls_files_output(dir, &out.stdout, policy);
     }
     let mut total_bytes = 0usize;
     let mut scan_cache = TreeScanCache::default();

@@ -30,16 +30,21 @@ use crate::policy::{
     resolve_ambient_cargo_home_abs, resolve_cargo_executable, run_policy_check,
     validate_ambient_cargo_env_os, validate_ambient_cargo_home_dir, validate_neutral_cwd_ancestors,
 };
-#[cfg(target_os = "linux")]
-use crate::supervisor::parse_linux_proc_stat_state;
 use crate::supervisor::resolve_temp_base_dir;
 #[cfg(unix)]
 use crate::supervisor::{
-    PgidKillErrorAction, ProcessState, build_supervisor_shell_args, classify_pgid_kill_error,
-    evaluate_completed_step_outcome, read_completed_exit_code,
+    PgidKillErrorAction, ProcessGroupState, ProcessState, build_supervisor_shell_args,
+    classify_pgid_kill_error, evaluate_completed_step_outcome, read_completed_exit_code,
+};
+#[cfg(target_os = "linux")]
+use crate::supervisor::{
+    is_linux_proc_pid_absent_error, parse_linux_proc_stat_pgid_and_state,
+    parse_linux_proc_stat_state,
 };
 #[cfg(all(unix, not(target_os = "linux")))]
-use crate::supervisor::{parse_unix_ps_pgid_has_live_members, parse_unix_ps_state};
+use crate::supervisor::{
+    parse_unix_ps_group_state, parse_unix_ps_pgid_has_live_members, parse_unix_ps_state,
+};
 
 fn cargo_bin() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
@@ -183,17 +188,19 @@ fn run_step_capture_stdout(
 }
 
 #[cfg(target_os = "linux")]
-fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
+pub(crate) fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
     let path = format!("/proc/{pid}/stat");
     match fs::read_to_string(&path) {
         Ok(contents) => parse_linux_proc_stat_state(&contents),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(ProcessState::Terminated),
+        Err(err) if is_linux_proc_pid_absent_error(err.kind(), err.raw_os_error()) => {
+            Ok(ProcessState::Terminated)
+        }
         Err(err) => Err(format!("failed to read `{path}`: {err}")),
     }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
+pub(crate) fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
     let pid_str = pid.to_string();
     let output = Command::new("/bin/ps")
         .env("LC_ALL", "C")
@@ -205,6 +212,55 @@ fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     parse_unix_ps_state(output.status.success(), &stdout, &stderr)
         .map_err(|err| format!("`/bin/ps -o state= -p {pid}` {err}"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_process_group_state(leader_pid: u32) -> Result<ProcessGroupState, String> {
+    if probe_process_state(leader_pid)? == ProcessState::Alive {
+        return Ok(ProcessGroupState::LeaderAlive);
+    }
+    let entries = fs::read_dir("/proc").map_err(|err| format!("failed to read `/proc`: {err}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read `/proc` entry: {err}"))?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == leader_pid {
+            continue;
+        }
+        let path = format!("/proc/{pid}/stat");
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(err) if is_linux_proc_pid_absent_error(err.kind(), err.raw_os_error()) => continue,
+            Err(_) => return Ok(ProcessGroupState::ExitedWithLiveMembers),
+        };
+        match parse_linux_proc_stat_pgid_and_state(&contents) {
+            Ok((pgrp, ProcessState::Alive)) if pgrp == leader_pid => {
+                return Ok(ProcessGroupState::ExitedWithLiveMembers);
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(ProcessGroupState::ExitedWithLiveMembers),
+        }
+    }
+    Ok(ProcessGroupState::ExitedNoLiveMembers)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn probe_process_group_state(leader_pid: u32) -> Result<ProcessGroupState, String> {
+    let output = Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["-ax", "-o", "pid=,pgid=,state="])
+        .output()
+        .map_err(|e| format!("failed to spawn `/bin/ps -ax -o pid=,pgid=,state=`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_unix_ps_group_state(leader_pid, output.status.success(), &stdout, &stderr)
+        .map_err(|err| format!("`/bin/ps -ax -o pid=,pgid=,state=` {err}"))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -241,7 +297,7 @@ fn is_benign_pgid_kill_error(pgid: u32, stderr: &str) -> Result<bool, String> {
 }
 
 #[cfg(unix)]
-fn terminate_process_group(pgid: u32) -> Result<(), String> {
+pub(crate) fn terminate_process_group(pgid: u32) -> Result<(), String> {
     let target = format!("-{pgid}");
     let term_out = Command::new("/bin/kill")
         .env("LC_ALL", "C")
@@ -261,6 +317,34 @@ fn terminate_process_group(pgid: u32) -> Result<(), String> {
         ));
     }
     std::thread::sleep(Duration::from_millis(50));
+    let kill_out = Command::new("/bin/kill")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["-s", "KILL", "--", &target])
+        .output()
+        .map_err(|e| format!("failed to spawn `/bin/kill -s KILL -- {target}`: {e}"))?;
+    if !kill_out.status.success() {
+        let stderr = String::from_utf8_lossy(&kill_out.stderr);
+        if !is_benign_pgid_kill_error(pgid, &stderr)? {
+            return Err(format!(
+                "`/bin/kill -s KILL -- {target}` failed with {}: {}",
+                kill_out.status,
+                stderr.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Immediately terminate any remaining members of Unix process group `pgid` with `SIGKILL`
+/// without a `SIGTERM` grace sleep.
+///
+/// Use once the direct child process has already exited (zombie state), where its authentic exit
+/// status is locked in and any stray descendants holding pipes open should be cleaned up promptly
+/// before reaping.
+#[cfg(unix)]
+pub(crate) fn kill_process_group_immediate(pgid: u32) -> Result<(), String> {
+    let target = format!("-{pgid}");
     let kill_out = Command::new("/bin/kill")
         .env("LC_ALL", "C")
         .env("LANG", "C")
@@ -1250,6 +1334,53 @@ mod tests {
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_process_group_immediate_terminates_live_group_and_avoids_zombie_grace_sleep()
+    -> Result<(), String> {
+        use std::os::unix::process::CommandExt as _;
+
+        // 1. Live process group ignoring SIGTERM is still killed immediately via SIGKILL.
+        let mut live_cmd = Command::new("/bin/sh");
+        live_cmd.args(["-c", "trap '' TERM; sleep 30"]);
+        live_cmd.process_group(0);
+        let mut live = live_cmd
+            .spawn()
+            .map_err(|e| format!("spawn live process group: {e}"))?;
+        let live_pgid = live.id();
+        kill_process_group_immediate(live_pgid)?;
+        let term_res = wait_for_process_terminated(live_pgid, Duration::from_secs(2));
+        let _ = live.wait();
+        term_res?;
+
+        // 2. Repeated immediate cleanup on an unreaped zombie leader succeeds cleanly without
+        //    blocking (generous outer hang ceiling for loaded CI runners).
+        let mut zombie_cmd = Command::new("/bin/sh");
+        zombie_cmd.args(["-c", "exit 0"]);
+        zombie_cmd.process_group(0);
+        let mut zombie = zombie_cmd
+            .spawn()
+            .map_err(|e| format!("spawn zombie leader: {e}"))?;
+        let zombie_pgid = zombie.id();
+        let zombie_ready = wait_for_process_terminated(zombie_pgid, Duration::from_secs(2));
+        if let Err(err) = zombie_ready {
+            let _ = zombie.kill();
+            let _ = zombie.wait();
+            return Err(err);
+        }
+        let start = Instant::now();
+        for _ in 0..4 {
+            kill_process_group_immediate(zombie_pgid)?;
+        }
+        let elapsed = start.elapsed();
+        let _ = zombie.wait();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "4 immediate zombie-leader cleanups exceeded hang ceiling ({elapsed:?})"
+        );
         Ok(())
     }
 

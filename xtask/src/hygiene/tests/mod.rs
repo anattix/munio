@@ -14,24 +14,32 @@ use super::budget::{
 };
 use super::encoded::{
     EncodedTokenClass, MAX_COLLAPSED_LEET_SEGMENTS, MAX_COLLAPSED_SEGMENT_BYTES,
-    MAX_INTERNAL_BIGRAM_SEGMENTS, MIN_HIGH_ENTROPY_RUN_TRANSITIONS, base64_sextet,
-    classify_high_entropy_tokens, collect_boundary_left_suffixes, collect_boundary_right_prefixes,
-    is_ascii_alnum_token, is_high_entropy_range, is_valid_canonical_base64_slice,
-    mark_validated_pem_blocks_counted,
+    MAX_INTERNAL_BIGRAM_BYTES, MAX_INTERNAL_BIGRAM_SEGMENTS, MIN_HIGH_ENTROPY_RUN_TRANSITIONS,
+    base64_sextet, classify_high_entropy_tokens, collect_boundary_left_suffixes,
+    collect_boundary_right_prefixes, is_ascii_alnum_token, is_high_entropy_range,
+    is_valid_canonical_base64_slice, mark_validated_pem_blocks_counted,
 };
 use super::git::{
-    DEFAULT_GIT_COMMAND_TIMEOUT, MAX_GIT_STDERR_BYTES, collect_commit_range_identities,
-    git_command, handle_git_log_output, handle_git_patch_output,
-    handle_git_patch_output_with_limits, has_valid_binary_magic, has_valid_dco_signoff,
-    is_valid_identity_email, line_disables_git_diff, parse_commit_identities,
-    parse_git_raw_added_blobs, run_git_command_bounded, run_git_command_bounded_with_timeout,
-    scan_dir_no_symlinks, scan_file_bytes, scan_file_bytes_with_budget, scan_git_ls_files_output,
-    scan_printable_ascii_runs, scan_tree_for_internal_endpoints,
-    scan_tree_for_internal_endpoints_with_git, select_effective_git_range, split_dco_trailer_lines,
-    validate_git_commit_range_with_policy, validate_git_historical_blobs_with_budget,
-    validate_git_log_records, validate_git_patch_added_content_with_limit,
-    validate_git_range_syntax, verify_git_commit_rev,
+    DEFAULT_GIT_COMMAND_TIMEOUT, GIT_POLL_INITIAL_INTERVAL, GIT_POLL_MAX_INTERVAL, GitRunnerOps,
+    MAX_CAT_FILE_BATCH_OIDS, MAX_GIT_STDERR_BYTES, classify_git_command_failure,
+    collect_commit_range_identities, format_teardown_error, git_ceiling_directory, git_command,
+    handle_commit_identity_log_output, handle_git_log_output, handle_git_name_only_output,
+    handle_git_patch_output, handle_git_patch_output_with_limits, has_valid_binary_magic,
+    has_valid_dco_signoff, is_valid_identity_email, line_disables_git_diff, next_git_poll_interval,
+    parse_commit_identities, parse_git_cat_file_batch_output, parse_git_raw_added_blobs,
+    partition_historical_blob_batches, run_git_command_bounded, run_git_command_bounded_with_input,
+    run_git_command_bounded_with_input_and_ops, run_git_command_bounded_with_ops,
+    run_git_command_bounded_with_timeout, scan_dir_no_symlinks, scan_file_bytes,
+    scan_file_bytes_with_budget, scan_git_ls_files_output, scan_printable_ascii_runs,
+    scan_tree_for_internal_endpoints, scan_tree_for_internal_endpoints_with_git,
+    select_effective_git_range, split_dco_trailer_lines, strip_windows_verbatim_prefix,
+    validate_git_ceiling_entry, validate_git_commit_range_with_policy,
+    validate_git_historical_blobs_with_budget,
+    validate_git_historical_blobs_with_budget_and_batch_size, validate_git_log_records,
+    validate_git_patch_added_content_with_limit, validate_git_range_syntax, verify_git_commit_rev,
 };
+#[cfg(unix)]
+use super::git::{GitChildGuard, spawn_detached_thread};
 use super::lifetimes::{
     LifetimeTraversal, MAX_CLOSED_DELIM_NESTING_DEPTH, MAX_CLOSED_DELIM_SUFFIX_BYTES,
     consume_lifetime_ident_tokens, has_technical_compound_code_context,

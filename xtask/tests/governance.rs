@@ -2629,8 +2629,8 @@ fn evidence_check_activated_gatekeeper_loads_registry_and_enforces_exclusions() 
         Ok(()) => return Err("expected missing-base-commit without --base-commit".to_owned()),
     }
 
-    // Without a `.git` repository, activated enforcement fails closed instead of silently skipping
-    // Git commit identity collection.
+    // Without a `.git` repository, activated enforcement fails closed with the underlying
+    // Git repository error instead of silently skipping commit identity collection.
     match xtask::run([
         "evidence-check",
         "--root",
@@ -2642,8 +2642,8 @@ fn evidence_check_activated_gatekeeper_loads_registry_and_enforces_exclusions() 
         "--payload",
         &payload,
     ]) {
-        Err(err) => assert_eq!(err.reason(), "commit-identity-unavailable"),
-        Ok(()) => return Err("expected commit-identity-unavailable without .git".to_owned()),
+        Err(err) => assert_eq!(err.reason(), "git-repository-not-found"),
+        Ok(()) => return Err("expected git-repository-not-found without .git".to_owned()),
     }
 
     // Build a hermetic `.git` fixture (zero `git init`, zero `chmod`) with a real commit object

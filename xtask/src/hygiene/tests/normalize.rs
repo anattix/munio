@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::{
     HashMemo, MAX_CLOSED_DELIM_SUFFIX_BYTES, MAX_GIT_STDERR_BYTES, MAX_HASH_OPS_PER_SCAN,
@@ -11,7 +12,7 @@ use super::{
     decode_named_html_entity, decode_obfuscated_encodings, decode_obfuscated_encodings_once,
     decode_obfuscated_encodings_once_counted, expand_roman_numeral, extract_word_tokens,
     fold_confusable_latin, fold_leetspeak_candidates, fold_math_alphanumeric,
-    fold_math_alphanumeric_with_case, fold_unicode_digit, git_command,
+    fold_math_alphanumeric_with_case, fold_unicode_digit, git_ceiling_directory, git_command,
     has_nearby_score_context_counted, has_trailing_numbered_suffix, has_valid_binary_magic,
     hex_to_sha256_bytes, is_hostname_right_boundary, is_spelled_score_numerator,
     is_valid_generic_angle_suffix, is_valid_identity_email, line_disables_git_diff,
@@ -20,11 +21,11 @@ use super::{
     pinned_baseline_policy, scan_dir_no_symlinks, scan_file_bytes, scan_git_ls_files_output,
     scan_printable_ascii_runs, sha256_bytes, sha256_hex, strip_html_markup,
     strip_html_markup_counted, strip_html_markup_with_meta, strip_markdown_formatting,
-    strip_markdown_formatting_with_meta, strip_numeric_affix_stem,
-    validate_git_commit_range_with_policy, validate_git_historical_blobs_with_budget,
-    validate_git_log_records, validate_git_patch_added_content_with_limit,
-    validate_no_internal_endpoints, validate_public_neutrality_with_policy,
-    validate_text_neutrality_with_policy,
+    strip_markdown_formatting_with_meta, strip_numeric_affix_stem, strip_windows_verbatim_prefix,
+    validate_git_ceiling_entry, validate_git_commit_range_with_policy,
+    validate_git_historical_blobs_with_budget, validate_git_log_records,
+    validate_git_patch_added_content_with_limit, validate_no_internal_endpoints,
+    validate_public_neutrality_with_policy, validate_text_neutrality_with_policy,
 };
 
 #[test]
@@ -1069,8 +1070,12 @@ fn obfuscated_prefixes_authorship_compounds_and_separated_runs_are_caught() {
 fn git_command_hardening_control_bytes_nested_target_and_gitlink_fail_closed() {
     let lb_policy = synthetic_obfuscation_policy();
 
-    // git_command must enforce hardened global/system/prompt overrides.
+    // git_command must enforce hardened global/system/prompt overrides and validated ceilings.
     let cmd = git_command(Path::new("."));
+    assert!(cmd.is_ok(), "git_command(.) failed: {cmd:?}");
+    let Ok(cmd) = cmd else {
+        return;
+    };
     let envs: BTreeMap<_, _> = cmd
         .get_envs()
         .map(|(k, v)| {
@@ -1092,6 +1097,96 @@ fn git_command_hardening_control_bytes_nested_target_and_gitlink_fail_closed() {
         envs.get("GIT_TERMINAL_PROMPT").and_then(|v| v.as_deref()),
         Some("0")
     );
+    assert_eq!(
+        envs.get("GIT_NO_LAZY_FETCH").and_then(|v| v.as_deref()),
+        Some("1")
+    );
+    assert_eq!(
+        envs.get("GIT_ALLOW_PROTOCOL").and_then(|v| v.as_deref()),
+        Some("")
+    );
+    assert_eq!(envs.get("LC_ALL").and_then(|v| v.as_deref()), Some("C"));
+    assert_eq!(envs.get("LANG").and_then(|v| v.as_deref()), Some("C"));
+    let expected_ceiling = git_ceiling_directory(Path::new("."))
+        .ok()
+        .flatten()
+        .map(|p| p.to_string_lossy().into_owned());
+    assert!(expected_ceiling.is_some());
+    assert_eq!(
+        envs.get("GIT_CEILING_DIRECTORIES")
+            .and_then(|v| v.as_deref()),
+        expected_ceiling.as_deref()
+    );
+    // Nonexistent relative path falls back to `std::path::absolute`, while empty paths and
+    // unrepresentable platform path-list separators fail closed; filesystem root has no parent
+    // ceiling, and Windows verbatim prefixes are stripped cleanly.
+    let fallback_ceiling =
+        git_ceiling_directory(Path::new("munio-nonexistent-ceiling-parent/child"));
+    assert!(
+        matches!(
+            fallback_ceiling,
+            Ok(Some(ref p)) if p.ends_with("munio-nonexistent-ceiling-parent")
+        ),
+        "expected fallback ceiling, got {fallback_ceiling:?}"
+    );
+    assert_eq!(
+        git_ceiling_directory(Path::new("")),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        git_command(Path::new("")).err(),
+        Some("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
+        std::path::PathBuf::from(r"\\server\share\repo")
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(Path::new(r"\\?\C:\work\repo")),
+        std::path::PathBuf::from(r"C:\work\repo")
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(Path::new("/tmp/repo")),
+        std::path::PathBuf::from("/tmp/repo")
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(""), false),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(""), true),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new("/tmp/a:b"), false),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new("/tmp/a;b"), false),
+        Ok(std::path::PathBuf::from("/tmp/a;b"))
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(r"\\?\C:\work\clean"), true),
+        Ok(std::path::PathBuf::from(r"C:\work\clean"))
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(r"\\?\C:\work\clean"), false),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new(r"\\?\C:\work\dir;semi"), true),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new("/tmp/a\0b"), false),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    assert_eq!(
+        validate_git_ceiling_entry(Path::new("C:\\work\\a\0b"), true),
+        Err("unrepresentable-git-ceiling".to_owned())
+    );
+    #[cfg(unix)]
+    assert_eq!(git_ceiling_directory(Path::new("/")), Ok(None));
 
     // Control bytes in UTF-8 files (other than TAB/LF/CR) must fail closed.
     let ctrl_dir = create_private_temp_dir("munio-hygiene-ctrl");
@@ -1832,6 +1927,151 @@ fn hermetic_git_commit_range_scans_hunks_attributes_merges_trailers_and_historic
     assert_eq!(
         validate_git_historical_blobs_with_budget(&repo.0, &blob_entry, &policy, 64, 9),
         Err("oversized-hygiene-input".to_owned())
+    );
+
+    // Repository binding: a linked worktree `.git` file at `wt` succeeds under
+    // `GIT_CEILING_DIRECTORIES`, while a non-Git subdirectory inside `repo` fails closed
+    // with `git-repository-not-found` instead of climbing up to `repo/.git`.
+    let wt = create_private_temp_dir("munio-git-worktree")?;
+    let git_dir_portable = git_dir.to_string_lossy().replace('\\', "/");
+    fs::write(wt.0.join(".git"), format!("gitdir: {git_dir_portable}\n"))
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            &wt.0,
+            &format!("{c_base}..{c_clean}"),
+            &policy,
+            true,
+        ),
+        Ok(())
+    );
+    let nested_non_repo = repo.0.join("nested-non-repo");
+    fs::create_dir_all(&nested_non_repo).map_err(|e| e.to_string())?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            &nested_non_repo,
+            &format!("{c_base}..{c_clean}"),
+            &policy,
+            true,
+        ),
+        Err("git-repository-not-found".to_owned())
+    );
+    // Unrepresentable Unix `GIT_CEILING_DIRECTORIES` parent (legal directory name containing `:`)
+    // must fail closed before spawning Git instead of losing the ceiling and discovering `repo/.git`.
+    #[cfg(unix)]
+    {
+        let colon_parent_nested = repo.0.join("dir:with:colon").join("nested");
+        fs::create_dir_all(&colon_parent_nested).map_err(|e| e.to_string())?;
+        assert_eq!(
+            git_command(&colon_parent_nested).err(),
+            Some("unrepresentable-git-ceiling".to_owned())
+        );
+        assert_eq!(
+            validate_git_commit_range_with_policy(
+                &colon_parent_nested,
+                &format!("{c_base}..{c_clean}"),
+                &policy,
+                true,
+            ),
+            Err("unrepresentable-git-ceiling".to_owned())
+        );
+    }
+
+    // Missing objects + promisor lazy-fetch ban (`GIT_NO_LAZY_FETCH=1` + `GIT_ALLOW_PROTOCOL=""`):
+    // configure a promisor remote pointing to a local full-object mirror on disk and delete
+    // a referenced blob, tree, and parent commit in turn; each must fail closed with
+    // `missing-git-object` without fetching from the promisor mirror.
+    let mirror = create_private_temp_dir("munio-git-promisor-mirror")?;
+    let mirror_git = mirror.0.join(".git");
+    fs::create_dir_all(mirror_git.join("objects")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(mirror_git.join("refs/heads")).map_err(|e| e.to_string())?;
+    fs::write(mirror_git.join("HEAD"), "ref: refs/heads/main\n").map_err(|e| e.to_string())?;
+    fs::write(
+        mirror_git.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let (_, missing_blob_oid) = write_obj("blob", b"unique-promisor-blob\n")?;
+    let mirror_blob_dir = mirror_git.join("objects").join(&missing_blob_oid[..2]);
+    fs::create_dir_all(&mirror_blob_dir).map_err(|e| e.to_string())?;
+    let repo_blob_path = git_dir
+        .join("objects")
+        .join(&missing_blob_oid[..2])
+        .join(&missing_blob_oid[2..]);
+    let saved_blob_bytes = fs::read(&repo_blob_path).map_err(|e| e.to_string())?;
+    fs::write(
+        mirror_blob_dir.join(&missing_blob_oid[2..]),
+        &saved_blob_bytes,
+    )
+    .map_err(|e| e.to_string())?;
+    let t_promisor = write_tree(&[
+        ("README.md", b"hello\n"),
+        ("promisor.txt", b"unique-promisor-blob\n"),
+    ])?;
+    let c_promisor = write_commit(&t_promisor, &[&c_base], "chore: promisor fixture")?;
+    let mirror_portable = mirror.0.to_string_lossy().replace('\\', "/");
+    let mirror_url = if mirror_portable.starts_with('/') {
+        format!("file://{mirror_portable}")
+    } else {
+        format!("file:///{mirror_portable}")
+    };
+    fs::write(
+        git_dir.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 1\n\tfilemode = false\n\tbare = false\n\
+             [extensions]\n\tpartialclone = origin\n\
+             [remote \"origin\"]\n\turl = {mirror_url}\n\tpromisor = true\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::remove_file(&repo_blob_path).map_err(|e| e.to_string())?;
+    let missing_blob_start = Instant::now();
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            &repo.0,
+            &format!("{c_base}..{c_promisor}"),
+            &policy,
+            true,
+        ),
+        Err("missing-git-object".to_owned())
+    );
+    assert!(missing_blob_start.elapsed() < Duration::from_secs(15));
+    // Restore blob and verify missing tree object fails closed with `missing-git-object`.
+    fs::write(&repo_blob_path, &saved_blob_bytes).map_err(|e| e.to_string())?;
+    let repo_tree_path = git_dir
+        .join("objects")
+        .join(&t_promisor[..2])
+        .join(&t_promisor[2..]);
+    let saved_tree_bytes = fs::read(&repo_tree_path).map_err(|e| e.to_string())?;
+    fs::remove_file(&repo_tree_path).map_err(|e| e.to_string())?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            &repo.0,
+            &format!("{c_base}..{c_promisor}"),
+            &policy,
+            true,
+        ),
+        Err("missing-git-object".to_owned())
+    );
+    // Restore tree and verify missing parent commit in merge-base traversal fails closed
+    // across both commit-range validation and commit-identity collection.
+    fs::write(&repo_tree_path, &saved_tree_bytes).map_err(|e| e.to_string())?;
+    let c_mid = write_commit(&t_promisor, &[&c_base], "chore: mid commit")?;
+    let c_tip = write_commit(&t_promisor, &[&c_mid], "chore: tip commit")?;
+    let mid_commit_path = git_dir.join("objects").join(&c_mid[..2]).join(&c_mid[2..]);
+    fs::remove_file(&mid_commit_path).map_err(|e| e.to_string())?;
+    assert_eq!(
+        validate_git_commit_range_with_policy(
+            &repo.0,
+            &format!("{c_base}..{c_tip}"),
+            &policy,
+            true,
+        ),
+        Err("missing-git-object".to_owned())
+    );
+    assert_eq!(
+        super::collect_commit_range_identities(&repo.0, &c_base, &c_tip),
+        Err("missing-git-object".to_owned())
     );
 
     Ok(())
