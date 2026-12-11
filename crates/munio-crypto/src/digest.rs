@@ -5,9 +5,10 @@ use core::fmt;
 pub use munio_contracts::digest::{DomainTag, DomainTagError};
 
 use munio_contracts::digest::{
-    DOMAIN_AUTHZ_INPUT_SHA256_TAG, DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
-    DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, DOMAIN_CAS_OBJECT_SHA256_TAG,
-    DOMAIN_PLAN_CANONICAL_SHA512_TAG, Sha3_512Digest, Sha256Digest, Sha512Digest,
+    DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG, DOMAIN_AUTHZ_INPUT_SHA256_TAG,
+    DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG, DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
+    DOMAIN_CAS_OBJECT_SHA256_TAG, DOMAIN_PLAN_CANONICAL_SHA512_TAG, Sha3_512Digest, Sha256Digest,
+    Sha512Digest,
 };
 
 use crate::sha3::Sha3_512Hasher;
@@ -214,6 +215,19 @@ pub fn try_digest_authz_schema_snapshot(
     canonical_bytes: &[u8],
 ) -> Result<Sha256Digest, DigestError> {
     try_sha256_domain(DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, canonical_bytes)
+}
+
+/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 authorization entity-store
+/// snapshot bytes, preserving length-overflow errors.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the domain prefix plus `canonical_bytes` exceeds
+/// `(2^64 - 1) / 8` bytes.
+pub fn try_digest_authz_entities_snapshot(
+    canonical_bytes: &[u8],
+) -> Result<Sha256Digest, DigestError> {
+    try_sha256_domain(DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG, canonical_bytes)
 }
 
 /// Compute the SHA-512 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated), returning
@@ -1014,9 +1028,60 @@ mod tests {
             try_digest_cas_object(payload),
             Ok(digest_cas_object(payload))
         );
+        // Independently precomputed fixed known-answer vectors for every authorization digest domain.
+        assert_eq!(
+            try_digest_authz_input(b"").map(|d| d.to_hex()),
+            Ok(alloc::string::String::from(
+                "8d0b2d9a24894e585685206e5c22d7fc500dcffc8e3f7780b58f6a8a7d7e818c"
+            ))
+        );
+        assert_eq!(
+            try_digest_authz_input(b"abc").map(|d| d.to_hex()),
+            Ok(alloc::string::String::from(
+                "2ae1c4aaab947496ca1295982acca44970081febd5631fc5fda65d86e1f213e3"
+            ))
+        );
+        assert_eq!(
+            try_digest_authz_policy_snapshot(b"").map(|d| d.to_hex()),
+            Ok(alloc::string::String::from(
+                "66f80dc8deb5799f775312fc830c8670935daf9aa3f403869a61356552cd6b1f"
+            ))
+        );
+        assert_eq!(
+            try_digest_authz_policy_snapshot(b"abc").map(|d| d.to_hex()),
+            Ok(alloc::string::String::from(
+                "383d16d1002c35a5ddd68c5fa9797a3db5d9965c9ab76670707b0eda646e683f"
+            ))
+        );
+        assert_eq!(
+            try_digest_authz_schema_snapshot(b"").map(|d| d.to_hex()),
+            Ok(alloc::string::String::from(
+                "4e107bcf97953c734de1156563e5271b6d8df6e050384bde87182c8527e2c6b2"
+            ))
+        );
+        assert_eq!(
+            try_digest_authz_schema_snapshot(b"abc").map(|d| d.to_hex()),
+            Ok(alloc::string::String::from(
+                "ac3fe843d8ebe055134f79940ed811541fbead1e65b74cccd5b19a11e19bf4f5"
+            ))
+        );
+        assert_eq!(
+            try_digest_authz_entities_snapshot(b"").map(|d| d.to_hex()),
+            Ok(alloc::string::String::from(
+                "e5c8622b09071e78c82dc55d533986fbb2ac2f7fb83cd3d2f99861034639560c"
+            ))
+        );
+        assert_eq!(
+            try_digest_authz_entities_snapshot(b"abc").map(|d| d.to_hex()),
+            Ok(alloc::string::String::from(
+                "498966b08a31dc065209826cf2a2212db5bde5c4f97f862eaef709fb3552cd8d"
+            ))
+        );
+
         let authz_input_d = try_digest_authz_input(payload);
         let authz_policy_d = try_digest_authz_policy_snapshot(payload);
         let authz_schema_d = try_digest_authz_schema_snapshot(payload);
+        let authz_entities_d = try_digest_authz_entities_snapshot(payload);
         assert_eq!(
             authz_input_d,
             try_sha256_domain(DOMAIN_AUTHZ_INPUT_SHA256_TAG, payload)
@@ -1029,12 +1094,20 @@ mod tests {
             authz_schema_d,
             try_sha256_domain(DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, payload)
         );
+        assert_eq!(
+            authz_entities_d,
+            try_sha256_domain(DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG, payload)
+        );
         assert_ne!(authz_input_d, authz_policy_d);
         assert_ne!(authz_input_d, authz_schema_d);
+        assert_ne!(authz_input_d, authz_entities_d);
         assert_ne!(authz_policy_d, authz_schema_d);
+        assert_ne!(authz_policy_d, authz_entities_d);
+        assert_ne!(authz_schema_d, authz_entities_d);
         assert_ne!(authz_input_d, Ok(sha256(payload)));
         assert_ne!(authz_policy_d, Ok(sha256(payload)));
         assert_ne!(authz_schema_d, Ok(sha256(payload)));
+        assert_ne!(authz_entities_d, Ok(sha256(payload)));
         assert_eq!(try_sha512(b""), Ok(sha512(b"")));
         assert_eq!(try_sha512(b"abc"), Ok(sha512(b"abc")));
         assert_eq!(

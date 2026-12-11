@@ -24,7 +24,7 @@ pub struct AuthzGateInput<'a> {
 /// Evaluate the total five-term authorization truth table over `input`.
 ///
 /// Returns [`AuthzDecision::Allow`] if and only if:
-/// - `input.principal_tenant == input.resource_tenant`, AND
+/// - `!input.principal_tenant.is_nil()` AND `input.principal_tenant == input.resource_tenant`, AND
 /// - `!input.has_diagnostics`, AND
 /// - `input.matching_permits >= 1`, AND
 /// - `input.matching_forbids == 0`, AND
@@ -33,7 +33,8 @@ pub struct AuthzGateInput<'a> {
 /// Every other combination fails closed with [`AuthzDecision::Deny`].
 #[must_use]
 pub fn decide(input: &AuthzGateInput<'_>) -> AuthzDecision {
-    if input.principal_tenant == input.resource_tenant
+    if !input.principal_tenant.is_nil()
+        && input.principal_tenant == input.resource_tenant
         && !input.has_diagnostics
         && input.matching_permits >= 1
         && input.matching_forbids == 0
@@ -47,16 +48,21 @@ pub fn decide(input: &AuthzGateInput<'_>) -> AuthzDecision {
 
 /// Re-evaluate an [`AuthzDecisionRecord`] through the pure five-term kernel gate.
 ///
-/// Fails closed with [`AuthzDecision::Deny`] if the record violates internal invariants
-/// or if any of the five gate terms fails.
+/// Fails closed with [`AuthzDecision::Deny`] if the record violates internal invariants,
+/// lacks either tenant identifier, or fails any of the five gate terms.
 #[must_use]
 pub fn decide_record(record: &AuthzDecisionRecord) -> AuthzDecision {
     if record.validate_invariants().is_err() {
         return AuthzDecision::Deny;
     }
+    let (Some(principal_tenant), Some(resource_tenant)) =
+        (&record.principal_tenant, &record.resource_tenant)
+    else {
+        return AuthzDecision::Deny;
+    };
     let gate_input = AuthzGateInput {
-        principal_tenant: &record.principal_tenant,
-        resource_tenant: &record.resource_tenant,
+        principal_tenant,
+        resource_tenant,
         has_diagnostics: !record.diagnostic_policy_ids.is_empty(),
         matching_permits: usize::from(record.vector.permit_matched),
         matching_forbids: usize::from(!record.vector.forbid_absent),
@@ -76,7 +82,12 @@ mod kani_proofs {
         let Ok(t1) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac") else {
             unreachable!();
         };
-        if kani::any() { t0 } else { t1 }
+        let choice: u8 = kani::any();
+        match choice {
+            0 => TenantId::nil(),
+            1 => t0,
+            _ => t1,
+        }
     }
 
     #[kani::proof]
@@ -100,17 +111,20 @@ mod kani_proofs {
         };
         let decision = decide(&input);
         // Independent security invariants:
-        // 1. Allow strictly requires same tenant, zero diagnostics, >= 1 permit, zero forbids,
-        //    and admissible input.
+        // 1. Allow strictly requires non-nil same tenant, zero diagnostics, >= 1 permit, zero
+        //    forbids, and admissible input.
         if decision == AuthzDecision::Allow {
+            assert!(!principal_tenant.is_nil());
+            assert!(!resource_tenant.is_nil());
             assert_eq!(principal_tenant, resource_tenant);
             assert!(!has_diagnostics);
             assert!(matching_permits >= 1);
             assert_eq!(matching_forbids, 0);
             assert!(input_admissible);
         }
-        // 2. Any single deny condition independently forces Deny.
-        if principal_tenant != resource_tenant
+        // 2. Any single deny condition (including nil tenant) independently forces Deny.
+        if principal_tenant.is_nil()
+            || principal_tenant != resource_tenant
             || has_diagnostics
             || matching_permits == 0
             || matching_forbids > 0
@@ -122,6 +136,11 @@ mod kani_proofs {
         }
         kani::cover!(decision == AuthzDecision::Allow);
         kani::cover!(decision == AuthzDecision::Deny);
+        kani::cover!(
+            principal_tenant.is_nil()
+                && resource_tenant.is_nil()
+                && decision == AuthzDecision::Deny
+        );
     }
 
     #[kani::proof]
@@ -201,6 +220,19 @@ mod tests {
                 }
             }
         }
+        // Nil tenant is always denied even when principal and resource both carry nil.
+        let nil = TenantId::nil();
+        assert_eq!(
+            decide(&AuthzGateInput {
+                principal_tenant: &nil,
+                resource_tenant: &nil,
+                has_diagnostics: false,
+                matching_permits: 1,
+                matching_forbids: 0,
+                input_admissible: true,
+            }),
+            AuthzDecision::Deny
+        );
         Ok(())
     }
 
@@ -219,8 +251,8 @@ mod tests {
                 tenant_equal: true,
                 input_admissible: true,
             },
-            principal_tenant: t1.clone(),
-            resource_tenant: t1.clone(),
+            principal_tenant: Some(t1.clone()),
+            resource_tenant: Some(t1.clone()),
             determining_policy_ids: BTreeSet::from([String::from("p1")]),
             diagnostic_policy_ids: BTreeSet::new(),
             input_digest: Some(Sha256Digest::from_bytes([0x22; 32])),
@@ -269,6 +301,9 @@ mod tests {
         deny_inadmissible.deny_reason = Some(AuthzDenyReason::Validation);
         deny_inadmissible.vector.input_admissible = false;
         deny_inadmissible.vector.permit_matched = false;
+        deny_inadmissible.vector.tenant_equal = false;
+        deny_inadmissible.principal_tenant = None;
+        deny_inadmissible.resource_tenant = None;
         deny_inadmissible.determining_policy_ids.clear();
         assert_eq!(deny_inadmissible.validate_invariants(), Ok(()));
         assert_eq!(decide_record(&deny_inadmissible), AuthzDecision::Deny);
@@ -277,7 +312,7 @@ mod tests {
         deny_tenant.decision = AuthzDecision::Deny;
         deny_tenant.deny_reason = Some(AuthzDenyReason::TenantMismatch);
         deny_tenant.vector.tenant_equal = false;
-        deny_tenant.resource_tenant = t2;
+        deny_tenant.resource_tenant = Some(t2);
         assert_eq!(deny_tenant.validate_invariants(), Ok(()));
         assert_eq!(decide_record(&deny_tenant), AuthzDecision::Deny);
 

@@ -46,21 +46,24 @@ where
     NativePolicyEvaluator.evaluate_with_hasher(input, hash_domain)
 }
 
-/// Order-independent tenant lookup for rejected inputs: returns the unique tenant when every
-/// matching entity record agrees on the same tenant, or [`TenantId::nil()`] if absent or
+/// Order-independent tenant lookup for rejected inputs: returns `Some(tenant)` when every
+/// matching entity record agrees on the same non-nil tenant, or `None` if absent, nil, or
 /// conflicting across duplicate records.
-fn find_entity_tenant(input: &AuthzInput, uid: &EntityUid) -> TenantId {
+fn find_entity_tenant(input: &AuthzInput, uid: &EntityUid) -> Option<TenantId> {
     let mut found: Option<&TenantId> = None;
     for entity in &input.entities {
         if entity.uid == *uid {
+            if entity.tenant.is_nil() {
+                return None;
+            }
             match found {
                 None => found = Some(&entity.tenant),
                 Some(prev) if *prev == entity.tenant => {}
-                Some(_) => return TenantId::nil(),
+                Some(_) => return None,
             }
         }
     }
-    found.cloned().unwrap_or_else(TenantId::nil)
+    found.cloned()
 }
 
 fn try_bounded_audit_digest<F, E>(
@@ -70,12 +73,9 @@ fn try_bounded_audit_digest<F, E>(
 where
     F: Fn(DomainTag<'_>, &[u8]) -> Result<Sha256Digest, E>,
 {
-    let Ok(canonical) = input.to_canonical_json() else {
+    let Ok(canonical) = input.to_canonical_json_bounded(HARD_MAX_INPUT_BYTES) else {
         return (None, None);
     };
-    if canonical.len() > HARD_MAX_INPUT_BYTES {
-        return (None, None);
-    }
     match hash_domain(DOMAIN_AUTHZ_INPUT_SHA256_TAG, canonical.as_bytes()) {
         Ok(digest) => (Some(digest), Some(AUTHZ_INPUT_DIGEST_PROFILE.to_owned())),
         Err(_) => (None, None),
@@ -129,6 +129,7 @@ struct EvalDiagnostic;
 fn eval_expr(
     expr: &Expr,
     request: &AuthzRequest,
+    principal_tenant: &TenantId,
     entities: &BTreeMap<&EntityUid, &EntityRecord>,
 ) -> Result<Value, EvalDiagnostic> {
     match expr {
@@ -141,59 +142,65 @@ fn eval_expr(
         Expr::Resource => Ok(Value::Entity(request.resource.clone())),
         Expr::ContextAttr(attr) => request.context.get(attr).cloned().ok_or(EvalDiagnostic),
         Expr::GetAttr { target, attr } => {
-            let Value::Entity(uid) = eval_expr(target, request, entities)? else {
+            let Value::Entity(uid) = eval_expr(target, request, principal_tenant, entities)? else {
                 return Err(EvalDiagnostic);
             };
             let rec = entities.get(&uid).ok_or(EvalDiagnostic)?;
+            if rec.tenant != *principal_tenant {
+                return Err(EvalDiagnostic);
+            }
             rec.attrs.get(attr).cloned().ok_or(EvalDiagnostic)
         }
         Expr::HasAttr { target, attr } => {
-            let Value::Entity(uid) = eval_expr(target, request, entities)? else {
+            let Value::Entity(uid) = eval_expr(target, request, principal_tenant, entities)? else {
                 return Err(EvalDiagnostic);
             };
             let rec = entities.get(&uid).ok_or(EvalDiagnostic)?;
+            if rec.tenant != *principal_tenant {
+                return Err(EvalDiagnostic);
+            }
             Ok(Value::Bool(rec.attrs.contains_key(attr)))
         }
         Expr::In { lhs, rhs } => {
-            let Value::Entity(l_uid) = eval_expr(lhs, request, entities)? else {
+            let Value::Entity(l_uid) = eval_expr(lhs, request, principal_tenant, entities)? else {
                 return Err(EvalDiagnostic);
             };
-            let Value::Entity(r_uid) = eval_expr(rhs, request, entities)? else {
+            let Value::Entity(r_uid) = eval_expr(rhs, request, principal_tenant, entities)? else {
                 return Err(EvalDiagnostic);
             };
             Ok(Value::Bool(is_in_hierarchy(&l_uid, &r_uid, entities)))
         }
         Expr::Eq { lhs, rhs } => {
-            let l_val = eval_expr(lhs, request, entities)?;
-            let r_val = eval_expr(rhs, request, entities)?;
+            let l_val = eval_expr(lhs, request, principal_tenant, entities)?;
+            let r_val = eval_expr(rhs, request, principal_tenant, entities)?;
             Ok(Value::Bool(l_val == r_val))
         }
         Expr::Not(inner) => {
-            let Value::Bool(b) = eval_expr(inner, request, entities)? else {
+            let Value::Bool(b) = eval_expr(inner, request, principal_tenant, entities)? else {
                 return Err(EvalDiagnostic);
             };
             Ok(Value::Bool(!b))
         }
         Expr::And { lhs, rhs } => {
-            let Value::Bool(l_bool) = eval_expr(lhs, request, entities)? else {
+            let Value::Bool(l_bool) = eval_expr(lhs, request, principal_tenant, entities)? else {
                 return Err(EvalDiagnostic);
             };
             if !l_bool {
                 return Ok(Value::Bool(false));
             }
-            let Value::Bool(r_bool) = eval_expr(rhs, request, entities)? else {
+            let Value::Bool(r_bool) = eval_expr(rhs, request, principal_tenant, entities)? else {
                 return Err(EvalDiagnostic);
             };
             Ok(Value::Bool(r_bool))
         }
         Expr::Or { lhs, rhs } => {
-            let Value::Bool(l_bool) = eval_expr(lhs, request, entities)? else {
+            let Value::Bool(l_bool) = eval_expr(lhs, request, principal_tenant, entities)? else {
                 return Err(EvalDiagnostic);
             };
             if l_bool {
                 return Ok(Value::Bool(true));
             }
-            let Value::Bool(r_bool) = eval_expr(rhs, request, entities)? else {
+            let Value::Bool(r_bool) = eval_expr(rhs, request, principal_tenant, entities)? else {
                 return Err(EvalDiagnostic);
             };
             Ok(Value::Bool(r_bool))
@@ -205,6 +212,7 @@ fn eval_expr(
 fn eval_policy(
     policy: &Policy,
     request: &AuthzRequest,
+    principal_tenant: &TenantId,
     entities: &BTreeMap<&EntityUid, &EntityRecord>,
 ) -> Result<bool, EvalDiagnostic> {
     if !scope_matches(&policy.principal, &request.principal, entities)
@@ -216,7 +224,7 @@ fn eval_policy(
     let Some(cond) = &policy.condition else {
         return Ok(true);
     };
-    match eval_expr(cond, request, entities)? {
+    match eval_expr(cond, request, principal_tenant, entities)? {
         Value::Bool(matched) => Ok(matched),
         _ => Err(EvalDiagnostic),
     }
@@ -236,7 +244,10 @@ impl PolicyEvaluator for NativePolicyEvaluator {
             Err(reason) => {
                 let principal_tenant = find_entity_tenant(input, &input.request.principal);
                 let resource_tenant = find_entity_tenant(input, &input.request.resource);
-                let tenant_equal = principal_tenant == resource_tenant;
+                let tenant_equal = matches!(
+                    (&principal_tenant, &resource_tenant),
+                    (Some(p), Some(r)) if p == r
+                );
                 let (input_digest, input_digest_profile) =
                     try_bounded_audit_digest(input, &hash_domain);
                 return AuthzDecisionRecord {
@@ -265,7 +276,12 @@ impl PolicyEvaluator for NativePolicyEvaluator {
         let mut diagnostic_policy_ids = BTreeSet::new();
 
         for policy in &input.policies {
-            match eval_policy(policy, &input.request, &admitted.entities) {
+            match eval_policy(
+                policy,
+                &input.request,
+                admitted.principal_tenant,
+                &admitted.entities,
+            ) {
                 Ok(true) => match policy.effect {
                     PolicyEffect::Permit => {
                         matching_permits.insert(policy.id.clone());
@@ -281,20 +297,14 @@ impl PolicyEvaluator for NativePolicyEvaluator {
             }
         }
 
-        let principal_tenant = admitted
-            .entities
-            .get(&input.request.principal)
-            .map_or_else(TenantId::nil, |e| e.tenant.clone());
-        let resource_tenant = admitted
-            .entities
-            .get(&input.request.resource)
-            .map_or_else(TenantId::nil, |e| e.tenant.clone());
+        let principal_tenant = Some(admitted.principal_tenant.clone());
+        let resource_tenant = Some(admitted.resource_tenant.clone());
 
         let vector = AuthzFiveTermVector {
             diagnostics_empty: diagnostic_policy_ids.is_empty(),
             permit_matched: !matching_permits.is_empty(),
             forbid_absent: matching_forbids.is_empty(),
-            tenant_equal: principal_tenant == resource_tenant,
+            tenant_equal: admitted.principal_tenant == admitted.resource_tenant,
             input_admissible: true,
         };
 
@@ -334,13 +344,14 @@ impl PolicyEvaluator for NativePolicyEvaluator {
 #[cfg(test)]
 mod tests {
     use munio_contracts::digest::{
-        DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG, DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
+        DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG, DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
+        DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
     };
 
     use super::*;
     use crate::model::{
         ActionSchema, AttrType, AuthzSchema, EntitySchema, EvalBudget, SnapshotRevisions,
-        canonical_policies_json,
+        canonical_entities_json, canonical_policies_json,
     };
 
     fn test_hash_domain(tag: DomainTag<'_>, bytes: &[u8]) -> Result<Sha256Digest, ()> {
@@ -356,6 +367,7 @@ mod tests {
     fn sync_revisions(input: &mut AuthzInput) -> Result<(), Box<dyn std::error::Error>> {
         let schema_json = input.schema.to_canonical_json()?;
         let policies_json = canonical_policies_json(&input.policies)?;
+        let entities_json = canonical_entities_json(&input.entities)?;
         let expected_schema_digest = test_hash_domain(
             DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
             schema_json.as_bytes(),
@@ -366,9 +378,15 @@ mod tests {
             policies_json.as_bytes(),
         )
         .map_err(|()| "policy hash failed")?;
+        let expected_entities_digest = test_hash_domain(
+            DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG,
+            entities_json.as_bytes(),
+        )
+        .map_err(|()| "entities hash failed")?;
         input.revisions = SnapshotRevisions {
             expected_policy_digest,
             expected_schema_digest,
+            expected_entities_digest,
         };
         Ok(())
     }
@@ -470,6 +488,7 @@ mod tests {
             revisions: SnapshotRevisions {
                 expected_policy_digest: d,
                 expected_schema_digest: d,
+                expected_entities_digest: d,
             },
             budget: EvalBudget::default(),
         };
@@ -576,10 +595,49 @@ mod tests {
         // Cross-tenant request denied with TenantMismatch.
         let mut xten = base.clone();
         xten.entities[3].tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac")?;
+        sync_revisions(&mut xten)?;
         let xten_rec = evaluate(&xten, test_hash_domain);
         assert_eq!(xten_rec.decision, AuthzDecision::Deny);
         assert_eq!(xten_rec.deny_reason, Some(AuthzDenyReason::TenantMismatch));
         assert_eq!(xten_rec.validate_invariants(), Ok(()));
+
+        // Cross-tenant GetAttr/HasAttr on request.resource fails closed with DiagnosticError
+        // (defense-in-depth attribute tenant isolation).
+        let mut xten_read = xten.clone();
+        if let Some(ps) = xten_read.schema.entity_types.get_mut("Plan") {
+            ps.attrs.insert("secret".to_owned(), AttrType::String);
+        }
+        xten_read.entities[3]
+            .attrs
+            .insert("secret".to_owned(), Value::String("top".to_owned()));
+        xten_read.policies[0].condition = Some(Expr::HasAttr {
+            target: Box::new(Expr::Resource),
+            attr: "secret".to_owned(),
+        });
+        sync_revisions(&mut xten_read)?;
+        let xten_has_rec = evaluate(&xten_read, test_hash_domain);
+        assert_eq!(xten_has_rec.decision, AuthzDecision::Deny);
+        assert_eq!(
+            xten_has_rec.deny_reason,
+            Some(AuthzDenyReason::DiagnosticError)
+        );
+        assert_eq!(xten_has_rec.validate_invariants(), Ok(()));
+
+        xten_read.policies[0].condition = Some(Expr::Eq {
+            lhs: Box::new(Expr::GetAttr {
+                target: Box::new(Expr::Resource),
+                attr: "secret".to_owned(),
+            }),
+            rhs: Box::new(Expr::String("top".to_owned())),
+        });
+        sync_revisions(&mut xten_read)?;
+        let xten_get_rec = evaluate(&xten_read, test_hash_domain);
+        assert_eq!(xten_get_rec.decision, AuthzDecision::Deny);
+        assert_eq!(
+            xten_get_rec.deny_reason,
+            Some(AuthzDenyReason::DiagnosticError)
+        );
+        assert_eq!(xten_get_rec.validate_invariants(), Ok(()));
 
         // Default deny when zero permits match.
         let mut no_perm = base;
@@ -662,7 +720,7 @@ mod tests {
             assert_eq!(rec.validate_invariants(), Ok(()));
         }
 
-        // Inadmissible input with missing resource falls back to nil tenant and passes invariants.
+        // Inadmissible input with missing resource records None for resource_tenant and passes invariants.
         let mut missing_res = base.clone();
         missing_res.entities.pop();
         let rec = evaluate(&missing_res, test_hash_domain);
@@ -671,7 +729,8 @@ mod tests {
             rec.deny_reason,
             Some(AuthzDenyReason::IncompleteEntityClosure)
         );
-        assert_eq!(rec.resource_tenant, TenantId::nil());
+        assert_eq!(rec.resource_tenant, None);
+        assert!(!rec.vector.tenant_equal);
         assert_eq!(rec.validate_invariants(), Ok(()));
 
         // Direct `eval_expr` coverage for ExtensionCall fail-closed branch.
@@ -684,6 +743,7 @@ mod tests {
                     args: vec![],
                 },
                 &base.request,
+                &base.entities[0].tenant,
                 &entity_map,
             ),
             Err(EvalDiagnostic)
@@ -740,7 +800,7 @@ mod tests {
         assert_eq!(fail_rec.input_digest_profile, None);
         assert_eq!(fail_rec.validate_invariants(), Ok(()));
 
-        // Duplicate conflicting-tenant entities in both orders yield identical TenantId::nil().
+        // Duplicate conflicting-tenant entities in both orders yield identical `None` tenant.
         let t2 = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac")?;
         let mut dup_a = base.clone();
         let mut conflicting = dup_a.entities[0].clone();
@@ -752,18 +812,34 @@ mod tests {
         let rec_a = evaluate(&dup_a, test_hash_domain);
         let rec_b = evaluate(&dup_b, test_hash_domain);
         assert_eq!(rec_a.deny_reason, Some(AuthzDenyReason::Validation));
-        assert_eq!(rec_a.principal_tenant, TenantId::nil());
-        assert_eq!(rec_b.principal_tenant, TenantId::nil());
+        assert_eq!(rec_a.principal_tenant, None);
+        assert_eq!(rec_b.principal_tenant, None);
+        assert!(!rec_a.vector.tenant_equal);
         assert_eq!(rec_a, rec_b);
         assert_eq!(rec_a.to_canonical_json(), rec_b.to_canonical_json());
 
-        // Duplicate same-tenant entities still resolve unambiguously to that tenant.
+        // Nil-tenant entities fail Validation with `None` tenant and `tenant_equal == false` even
+        // when both principal and resource carry nil tenants.
+        let mut nil_both = base.clone();
+        nil_both.entities[0].tenant = TenantId::nil();
+        nil_both.entities[3].tenant = TenantId::nil();
+        let rec_nil = evaluate(&nil_both, test_hash_domain);
+        assert_eq!(rec_nil.deny_reason, Some(AuthzDenyReason::Validation));
+        assert_eq!(rec_nil.principal_tenant, None);
+        assert_eq!(rec_nil.resource_tenant, None);
+        assert!(!rec_nil.vector.tenant_equal);
+        assert_eq!(rec_nil.validate_invariants(), Ok(()));
+
+        // Duplicate same-tenant entities still resolve unambiguously to `Some(tenant)`.
         let mut dup_same = base;
         let same_copy = dup_same.entities[0].clone();
         dup_same.entities.push(same_copy);
         let rec_same = evaluate(&dup_same, test_hash_domain);
         assert_eq!(rec_same.deny_reason, Some(AuthzDenyReason::Validation));
-        assert_eq!(rec_same.principal_tenant, dup_same.entities[0].tenant);
+        assert_eq!(
+            rec_same.principal_tenant,
+            Some(dup_same.entities[0].tenant.clone())
+        );
 
         // Exact HARD_MAX_INPUT_BYTES boundary for bounded audit digest:
         // canonical.len() == HARD_MAX_INPUT_BYTES produces input_digest Some(_);
@@ -782,6 +858,7 @@ mod tests {
         exact_bytes.entities[0]
             .attrs
             .insert("pad".to_owned(), Value::String("a".repeat(pad_len)));
+        sync_revisions(&mut exact_bytes)?;
         assert_eq!(exact_bytes.to_canonical_json()?.len(), HARD_MAX_INPUT_BYTES);
         let at_limit = evaluate(&exact_bytes, test_hash_domain);
         assert_eq!(at_limit.decision, AuthzDecision::Allow);
@@ -814,6 +891,7 @@ mod tests {
         exact_bytes.entities[0]
             .attrs
             .insert("pad".to_owned(), Value::String("a".repeat(pad_len + 1)));
+        sync_revisions(&mut exact_bytes)?;
         assert_eq!(
             exact_bytes.to_canonical_json()?.len(),
             HARD_MAX_INPUT_BYTES + 1

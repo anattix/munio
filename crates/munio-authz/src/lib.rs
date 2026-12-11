@@ -8,7 +8,7 @@
 //! 1. Validation (schema, entity hierarchy, attribute types, cross-tenant parent edges, cycles,
 //!    and caller-invented context attributes)
 //! 2. Incomplete entity closure / incomplete required context
-//! 3. Stale policy or schema snapshot revisions
+//! 3. Stale policy, schema, or entity-store snapshot revisions
 //! 4. Unsupported language features (such as extension calls outside the admitted subset)
 //! 5. Budget exhaustion (canonical input bytes, policy count, entity count, AST nodes, nesting depth)
 //!
@@ -28,5 +28,6 @@ pub use model::{
     DEFAULT_MAX_NESTING_DEPTH, DEFAULT_MAX_POLICIES, EntityRecord, EntitySchema, EntityUid,
     EvalBudget, Expr, HARD_MAX_AST_NODES, HARD_MAX_ENTITIES, HARD_MAX_INPUT_BYTES,
     HARD_MAX_NESTING_DEPTH, HARD_MAX_POLICIES, Policy, PolicyEffect, ScopeConstraint,
-    SnapshotRevisions, Value, canonical_policies_json,
+    SnapshotRevisions, Value, canonical_entities_json, canonical_entities_json_bounded,
+    canonical_policies_json, canonical_policies_json_bounded,
 };

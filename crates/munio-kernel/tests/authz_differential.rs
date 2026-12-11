@@ -9,21 +9,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use munio_authz::{
     ActionSchema, AttrType, AuthzInput, AuthzRequest, AuthzSchema, EntityRecord, EntitySchema,
     EntityUid, EvalBudget, Expr, HARD_MAX_ENTITIES, HARD_MAX_NESTING_DEPTH, HARD_MAX_POLICIES,
-    Policy, PolicyEffect, ScopeConstraint, SnapshotRevisions, Value, canonical_policies_json,
-    evaluate,
+    Policy, PolicyEffect, ScopeConstraint, SnapshotRevisions, Value, canonical_entities_json,
+    canonical_policies_json, evaluate,
 };
 use munio_authz_ref::{
+    REF_DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256, REF_DOMAIN_AUTHZ_INPUT_SHA256,
+    REF_DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256, REF_DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256,
     RefActionSchema, RefAttrType, RefAuthzInput, RefBudget, RefDecision, RefDenyReason,
-    RefDerivedDigests, RefEntityRecord, RefEntitySchema, RefEntityUid, RefExpr, RefPolicy,
-    RefPolicyEffect, RefRequest, RefSchema, RefScopeConstraint, RefSnapshotRevisions, RefValue,
+    RefEntityRecord, RefEntitySchema, RefEntityUid, RefExpr, RefPolicy, RefPolicyEffect,
+    RefRequest, RefSchema, RefScopeConstraint, RefSnapshotRevisions, RefValue,
+    ref_canonical_entities_json_bounded, ref_canonical_input_json_bounded,
+    ref_canonical_policies_json_bounded, ref_canonical_schema_json_bounded, ref_sha256_domain,
 };
 use munio_contracts::authz::{AuthzDecision, AuthzDenyReason};
 use munio_contracts::digest::{AUTHZ_INPUT_DIGEST_PROFILE, Sha256Digest};
 use munio_contracts::ids::TenantId;
 use munio_contracts::mcj1::{JsonValue, parse as mcj1_parse};
 use munio_crypto::digest::{
-    DigestError, try_digest_authz_policy_snapshot, try_digest_authz_schema_snapshot,
-    try_sha256_domain,
+    DigestError, try_digest_authz_entities_snapshot, try_digest_authz_input,
+    try_digest_authz_policy_snapshot, try_digest_authz_schema_snapshot, try_sha256_domain,
 };
 use munio_kernel::authz_gate::{AuthzGateInput, decide, decide_record};
 
@@ -276,6 +280,7 @@ fn to_ref_input(input: &AuthzInput) -> RefAuthzInput {
     let revisions = RefSnapshotRevisions {
         expected_policy_digest: *input.revisions.expected_policy_digest.as_bytes(),
         expected_schema_digest: *input.revisions.expected_schema_digest.as_bytes(),
+        expected_entities_digest: *input.revisions.expected_entities_digest.as_bytes(),
     };
     let budget = RefBudget {
         max_input_bytes: input.budget.max_input_bytes,
@@ -324,23 +329,6 @@ fn map_reason(r: AuthzDenyReason) -> Result<RefDenyReason, String> {
     }
 }
 
-fn derive_ref_digests(input: &AuthzInput) -> RefDerivedDigests {
-    let actual_schema_digest = input
-        .schema
-        .to_canonical_json()
-        .ok()
-        .and_then(|s| try_digest_authz_schema_snapshot(s.as_bytes()).ok())
-        .map(|d| *d.as_bytes());
-    let actual_policy_digest = canonical_policies_json(&input.policies)
-        .ok()
-        .and_then(|s| try_digest_authz_policy_snapshot(s.as_bytes()).ok())
-        .map(|d| *d.as_bytes());
-    RefDerivedDigests {
-        actual_policy_digest,
-        actual_schema_digest,
-    }
-}
-
 fn sync_snapshot_revisions(input: &mut AuthzInput) -> Result<(), String> {
     let schema_json = input
         .schema
@@ -348,12 +336,17 @@ fn sync_snapshot_revisions(input: &mut AuthzInput) -> Result<(), String> {
         .map_err(|e| format!("schema canonical json failed: {e}"))?;
     let policy_json = canonical_policies_json(&input.policies)
         .map_err(|e| format!("policy canonical json failed: {e}"))?;
+    let entities_json = canonical_entities_json(&input.entities)
+        .map_err(|e| format!("entities canonical json failed: {e}"))?;
     input.revisions.expected_schema_digest =
         try_digest_authz_schema_snapshot(schema_json.as_bytes())
             .map_err(|e| format!("schema snapshot digest failed: {e}"))?;
     input.revisions.expected_policy_digest =
         try_digest_authz_policy_snapshot(policy_json.as_bytes())
             .map_err(|e| format!("policy snapshot digest failed: {e}"))?;
+    input.revisions.expected_entities_digest =
+        try_digest_authz_entities_snapshot(entities_json.as_bytes())
+            .map_err(|e| format!("entities snapshot digest failed: {e}"))?;
     Ok(())
 }
 
@@ -366,9 +359,8 @@ fn assert_differential_agreement(
         .map_err(|e| format!("{label}: record failed validate_invariants: {e}"))?;
 
     let canonical_json = input.to_canonical_json().ok();
-    let canonical_len = canonical_json.as_ref().map(String::len);
     let ref_input = to_ref_input(input);
-    let ref_rec = munio_authz_ref::evaluate(&ref_input, canonical_len, derive_ref_digests(input));
+    let ref_rec = munio_authz_ref::evaluate(&ref_input);
 
     if map_decision(rec.decision) != ref_rec.decision {
         return Err(format!(
@@ -394,11 +386,11 @@ fn assert_differential_agreement(
             rec.vector, ref_rec.vector
         ));
     }
-    if rec.principal_tenant.as_str() != ref_rec.principal_tenant
-        || rec.resource_tenant.as_str() != ref_rec.resource_tenant
+    if rec.principal_tenant.as_ref().map(TenantId::as_str) != ref_rec.principal_tenant.as_deref()
+        || rec.resource_tenant.as_ref().map(TenantId::as_str) != ref_rec.resource_tenant.as_deref()
     {
         return Err(format!(
-            "{label}: tenant mismatch (sut=({},{}) ref=({},{}))",
+            "{label}: tenant mismatch (sut=({:?},{:?}) ref=({:?},{:?}))",
             rec.principal_tenant,
             rec.resource_tenant,
             ref_rec.principal_tenant,
@@ -419,12 +411,13 @@ fn assert_differential_agreement(
     }
 
     // Kernel gate must agree both via direct vector and via decide_record.
+    let nil_tenant = TenantId::nil();
     let gate_direct = decide(&AuthzGateInput {
         has_diagnostics: !rec.vector.diagnostics_empty,
         matching_permits: usize::from(rec.vector.permit_matched),
         matching_forbids: usize::from(!rec.vector.forbid_absent),
-        principal_tenant: &rec.principal_tenant,
-        resource_tenant: &rec.resource_tenant,
+        principal_tenant: rec.principal_tenant.as_ref().unwrap_or(&nil_tenant),
+        resource_tenant: rec.resource_tenant.as_ref().unwrap_or(&nil_tenant),
         input_admissible: rec.vector.input_admissible,
     });
     if gate_direct != rec.decision {
@@ -475,6 +468,7 @@ fn baseline_input() -> Result<AuthzInput, String> {
     let ta = tenant_a()?;
     let d_pol = Sha256Digest::from_bytes([0x11; 32]);
     let d_sch = Sha256Digest::from_bytes([0x22; 32]);
+    let d_ent = Sha256Digest::from_bytes([0x33; 32]);
 
     let entity_types = BTreeMap::from([
         (
@@ -637,6 +631,7 @@ fn baseline_input() -> Result<AuthzInput, String> {
         revisions: SnapshotRevisions {
             expected_policy_digest: d_pol,
             expected_schema_digest: d_sch,
+            expected_entities_digest: d_ent,
         },
         budget: EvalBudget::default(),
     };
@@ -1100,6 +1095,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
         for ent in &mut inp.entities {
             if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
                 ent.tenant = tb.clone();
+                ent.attrs.remove("owner");
             }
         }
         vectors.push((
@@ -1116,6 +1112,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
         for ent in &mut inp.entities {
             if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
                 ent.tenant = tb.clone();
+                ent.attrs.remove("owner");
             }
         }
         inp.policies.push(Policy {
@@ -1642,8 +1639,136 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
         ));
     }
 
+    // 71: stale expected_entities_digest -> StaleSnapshot
+    {
+        let mut inp = baseline_input()?;
+        inp.revisions.expected_entities_digest = Sha256Digest::from_bytes([0xFE; 32]);
+        vectors.push((
+            "71-deny-stale-entities-digest",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::StaleSnapshot),
+        ));
+    }
+
+    // 72: cross-tenant entity attribute reference (Plan in Tenant B pointing to User in Tenant A) -> Validation
+    {
+        let mut inp = baseline_input()?;
+        for ent in &mut inp.entities {
+            if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
+                ent.tenant = tb.clone();
+            }
+        }
+        vectors.push((
+            "72-deny-cross-tenant-entity-attr-ref",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::Validation),
+        ));
+    }
+
+    // 73: cross-tenant context entity reference -> Validation
+    {
+        let mut inp = baseline_input()?;
+        let carol = EntityUid::new("User", "carol");
+        inp.entities.push(EntityRecord {
+            uid: carol.clone(),
+            tenant: tb.clone(),
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::from([("active".to_owned(), Value::Bool(true))]),
+        });
+        inp.request
+            .context
+            .insert("approver".to_owned(), Value::Entity(carol));
+        vectors.push((
+            "73-deny-cross-tenant-context-entity-ref",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::Validation),
+        ));
+    }
+
+    // 74: cross-tenant policy entity literal referencing non-resource entity -> Validation
+    {
+        let mut inp = baseline_input()?;
+        let foreign_grp = EntityUid::new("Group", "foreign");
+        inp.entities.push(EntityRecord {
+            uid: foreign_grp.clone(),
+            tenant: tb.clone(),
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
+        inp.policies[0].condition = Some(Expr::HasAttr {
+            target: Box::new(Expr::Entity(foreign_grp)),
+            attr: "tier".to_owned(),
+        });
+        vectors.push((
+            "74-deny-cross-tenant-policy-entity-literal",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::Validation),
+        ));
+    }
+
+    // 75: defense-in-depth cross-tenant GetAttr on Resource -> DiagnosticError
+    {
+        let mut inp = baseline_input()?;
+        for ent in &mut inp.entities {
+            if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
+                ent.tenant = tb.clone();
+                ent.attrs.remove("owner");
+            }
+        }
+        inp.policies[0].condition = Some(Expr::Eq {
+            lhs: Box::new(Expr::GetAttr {
+                target: Box::new(Expr::Resource),
+                attr: "env".to_owned(),
+            }),
+            rhs: Box::new(Expr::String("prod".to_owned())),
+        });
+        vectors.push((
+            "75-deny-cross-tenant-getattr-resource",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::DiagnosticError),
+        ));
+    }
+
+    // 76: defense-in-depth cross-tenant HasAttr on Resource -> DiagnosticError
+    {
+        let mut inp = baseline_input()?;
+        for ent in &mut inp.entities {
+            if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
+                ent.tenant = tb.clone();
+                ent.attrs.remove("owner");
+            }
+        }
+        inp.policies[0].condition = Some(Expr::HasAttr {
+            target: Box::new(Expr::Resource),
+            attr: "env".to_owned(),
+        });
+        vectors.push((
+            "76-deny-cross-tenant-hasattr-resource",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::DiagnosticError),
+        ));
+    }
+
+    // 77: nil tenant on entity -> Validation
+    {
+        let mut inp = baseline_input()?;
+        inp.entities[0].tenant = TenantId::nil();
+        vectors.push((
+            "77-deny-nil-tenant-entity",
+            inp,
+            AuthzDecision::Deny,
+            Some(AuthzDenyReason::Validation),
+        ));
+    }
+
     // Sync expected snapshot digests for every non-stale, within-hard-bounds vector whose
-    // policies/schema were customized.
+    // policies/schema/entities were customized.
     let skip_sync_vectors = [
         "55-deny-stale-policy-digest",
         "56-deny-stale-schema-digest",
@@ -1651,6 +1776,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
         "68-priority-closure-beats-context-and-stale",
         "69-priority-context-beats-stale-and-ext",
         "70-priority-stale-beats-ext",
+        "71-deny-stale-entities-digest",
     ];
     for (name, inp, _, _) in &mut vectors {
         if !skip_sync_vectors.contains(name) {
@@ -1765,10 +1891,112 @@ fn hardening_regressions_tamper_deep_ast_budget_clamping_hasher_and_duplicate_te
         let rec_ba = assert_differential_agreement("dup-tenant-ba", &inp_ba)?;
         assert_eq!(rec_ab.decision, AuthzDecision::Deny);
         assert_eq!(rec_ab.deny_reason, Some(AuthzDenyReason::Validation));
-        assert_eq!(rec_ab.principal_tenant, TenantId::nil());
+        assert_eq!(rec_ab.principal_tenant, None);
         assert_eq!(rec_ab, rec_ba);
         assert_eq!(rec_ab.to_canonical_json(), rec_ba.to_canonical_json());
     }
+
+    // 5. Nil tenant on an entity is refused with None tenant attribution and tenant_equal == false.
+    {
+        let mut inp = baseline_input()?;
+        inp.entities[0].tenant = TenantId::nil();
+        sync_snapshot_revisions(&mut inp)?;
+        let rec = assert_differential_agreement("nil-tenant-principal", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::Validation));
+        assert_eq!(rec.principal_tenant, None);
+        assert!(!rec.vector.tenant_equal);
+        assert_eq!(decide_record(&rec), AuthzDecision::Deny);
+    }
+
+    // 6. UnknownField diagnostic escapes control chars and bounds overlong keys to <= 128 chars.
+    {
+        let overlong = format!(r#"bad\u001b\r\n{}"#, "k".repeat(200));
+        let json = format!(r#"{{"{overlong}":1}}"#);
+        let err = match AuthzInput::from_json_str(&json) {
+            Ok(_) => return Err("expected unknown field error".to_owned()),
+            Err(e) => e.to_string(),
+        };
+        assert!(!err.contains('\x1b'));
+        assert!(!err.contains('\r'));
+        assert!(!err.contains('\n'));
+        assert!(err.contains("[truncated]"), "err: {err}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn independent_reference_oracle_matches_canonical_bytes_and_domain_digests() -> Result<(), String> {
+    let mut inp = baseline_input()?;
+    // Include escaped quotes, backslashes, control characters, and multi-byte UTF-8 to cross-check
+    // streaming MCJ-1 canonical encoding and domain-separated SHA-256 byte-for-byte.
+    inp.request.context.insert(
+        "ticket".to_owned(),
+        Value::String("INC-\"42\"\\é\n\t\x01".to_owned()),
+    );
+    sync_snapshot_revisions(&mut inp)?;
+    let ref_inp = to_ref_input(&inp);
+
+    let sut_schema = inp
+        .schema
+        .to_canonical_json()
+        .map_err(|e| format!("sut schema: {e}"))?;
+    let ref_schema = ref_canonical_schema_json_bounded(&ref_inp.schema, usize::MAX)
+        .ok_or_else(|| "ref schema failed".to_owned())?;
+    assert_eq!(sut_schema, ref_schema);
+    assert_eq!(
+        *try_digest_authz_schema_snapshot(sut_schema.as_bytes())
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+        ref_sha256_domain(
+            REF_DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256,
+            ref_schema.as_bytes()
+        )
+    );
+
+    let sut_policies =
+        canonical_policies_json(&inp.policies).map_err(|e| format!("sut policies: {e}"))?;
+    let ref_policies = ref_canonical_policies_json_bounded(&ref_inp.policies, usize::MAX)
+        .ok_or_else(|| "ref policies failed".to_owned())?;
+    assert_eq!(sut_policies, ref_policies);
+    assert_eq!(
+        *try_digest_authz_policy_snapshot(sut_policies.as_bytes())
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+        ref_sha256_domain(
+            REF_DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256,
+            ref_policies.as_bytes()
+        )
+    );
+
+    let sut_entities =
+        canonical_entities_json(&inp.entities).map_err(|e| format!("sut entities: {e}"))?;
+    let ref_entities = ref_canonical_entities_json_bounded(&ref_inp.entities, usize::MAX)
+        .ok_or_else(|| "ref entities failed".to_owned())?;
+    assert_eq!(sut_entities, ref_entities);
+    assert_eq!(
+        *try_digest_authz_entities_snapshot(sut_entities.as_bytes())
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+        ref_sha256_domain(
+            REF_DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256,
+            ref_entities.as_bytes()
+        )
+    );
+
+    let sut_input = inp
+        .to_canonical_json()
+        .map_err(|e| format!("sut input: {e}"))?;
+    let ref_input = ref_canonical_input_json_bounded(&ref_inp, usize::MAX)
+        .ok_or_else(|| "ref input failed".to_owned())?;
+    assert_eq!(sut_input, ref_input);
+    assert_eq!(
+        *try_digest_authz_input(sut_input.as_bytes())
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+        ref_sha256_domain(REF_DOMAIN_AUTHZ_INPUT_SHA256, ref_input.as_bytes())
+    );
 
     Ok(())
 }
@@ -1958,14 +2186,16 @@ fn seeded_differential_fuzz_2048_cases_exact_agreement() -> Result<(), String> {
         sync_snapshot_revisions(&mut inp)?;
 
         // Inject varied edge-case faults at controlled rates so all branches get heavy coverage.
-        match rng.gen_range(24) {
+        match rng.gen_range(25) {
             0 => {
                 // Cross-tenant resource
                 for ent in &mut inp.entities {
                     if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
                         ent.tenant = tb.clone();
+                        ent.attrs.remove("owner");
                     }
                 }
+                sync_snapshot_revisions(&mut inp)?;
             }
             1 => {
                 // Cross-tenant parent edge
@@ -2021,6 +2251,10 @@ fn seeded_differential_fuzz_2048_cases_exact_agreement() -> Result<(), String> {
             11 => {
                 // Switch principal to bob
                 inp.request.principal = EntityUid::new("User", "bob");
+            }
+            12 => {
+                // Stale entities digest
+                inp.revisions.expected_entities_digest = Sha256Digest::from_bytes([0xEF; 32]);
             }
             _ => {}
         }

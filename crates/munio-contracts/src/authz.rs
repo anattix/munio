@@ -197,7 +197,8 @@ pub enum AuthzRecordError {
     DecisionVectorMismatch,
     /// `deny_reason` is `Some` on `Allow`, `None` on `Deny`, or inconsistent with admissibility.
     DenyReasonMismatch,
-    /// `vector.tenant_equal` disagrees with `principal_tenant == resource_tenant`.
+    /// `vector.tenant_equal` disagrees with `principal_tenant` / `resource_tenant`, a tenant is
+    /// the nil sentinel, or an admissible record is missing a tenant identifier.
     TenantEqualityMismatch,
     /// `vector.diagnostics_empty` disagrees with `diagnostic_policy_ids.is_empty()`.
     DiagnosticsMismatch,
@@ -250,10 +251,12 @@ pub struct AuthzDecisionRecord {
     pub deny_reason: Option<AuthzDenyReason>,
     /// Five-term boolean vector evaluated by the kernel gate.
     pub vector: AuthzFiveTermVector,
-    /// Acting principal tenant identifier.
-    pub principal_tenant: TenantId,
-    /// Target resource tenant identifier.
-    pub resource_tenant: TenantId,
+    /// Acting principal tenant identifier (`None` when an inadmissible request lacked a unique
+    /// valid principal entity record).
+    pub principal_tenant: Option<TenantId>,
+    /// Target resource tenant identifier (`None` when an inadmissible request lacked a unique
+    /// valid resource entity record).
+    pub resource_tenant: Option<TenantId>,
     /// Sorted set of policy IDs determining the decision (matching forbids if non-empty,
     /// otherwise matching permits).
     pub determining_policy_ids: BTreeSet<String>,
@@ -299,7 +302,20 @@ impl AuthzDecisionRecord {
             }
             _ => return Err(AuthzRecordError::InvalidInputDigest),
         }
-        let tenants_eq = self.principal_tenant == self.resource_tenant;
+        if self.principal_tenant.as_ref().is_some_and(TenantId::is_nil)
+            || self.resource_tenant.as_ref().is_some_and(TenantId::is_nil)
+        {
+            return Err(AuthzRecordError::TenantEqualityMismatch);
+        }
+        if self.vector.input_admissible
+            && (self.principal_tenant.is_none() || self.resource_tenant.is_none())
+        {
+            return Err(AuthzRecordError::TenantEqualityMismatch);
+        }
+        let tenants_eq = matches!(
+            (&self.principal_tenant, &self.resource_tenant),
+            (Some(p), Some(r)) if p == r
+        );
         if self.vector.tenant_equal != tenants_eq {
             return Err(AuthzRecordError::TenantEqualityMismatch);
         }
@@ -414,11 +430,17 @@ impl AuthzDecisionRecord {
         );
         obj.insert(
             String::from("principal_tenant"),
-            JsonValue::String(self.principal_tenant.as_str().to_string()),
+            match &self.principal_tenant {
+                Some(tenant) => JsonValue::String(tenant.as_str().to_string()),
+                None => JsonValue::Null,
+            },
         );
         obj.insert(
             String::from("resource_tenant"),
-            JsonValue::String(self.resource_tenant.as_str().to_string()),
+            match &self.resource_tenant {
+                Some(tenant) => JsonValue::String(tenant.as_str().to_string()),
+                None => JsonValue::Null,
+            },
         );
         obj.insert(String::from("vector"), self.vector.to_json_value());
         JsonValue::Object(obj)
@@ -519,8 +541,8 @@ mod tests {
                 tenant_equal: true,
                 input_admissible: true,
             },
-            principal_tenant: t1.clone(),
-            resource_tenant: t1.clone(),
+            principal_tenant: Some(t1.clone()),
+            resource_tenant: Some(t1.clone()),
             determining_policy_ids: BTreeSet::from([String::from("p1")]),
             diagnostic_policy_ids: BTreeSet::new(),
             input_digest: Some(digest),
@@ -605,11 +627,35 @@ mod tests {
             );
         }
 
-        // Tenant equality mismatch.
+        // Tenant equality mismatch (different tenants, nil sentinel, or missing tenant on admissible record).
         let mut bad_tenant = allow_rec.clone();
-        bad_tenant.resource_tenant = t2.clone();
+        bad_tenant.resource_tenant = Some(t2.clone());
         assert_eq!(
             bad_tenant.validate_invariants(),
+            Err(AuthzRecordError::TenantEqualityMismatch)
+        );
+        let mut bad_nil_principal = allow_rec.clone();
+        bad_nil_principal.principal_tenant = Some(TenantId::nil());
+        bad_nil_principal.resource_tenant = Some(TenantId::nil());
+        assert_eq!(
+            bad_nil_principal.validate_invariants(),
+            Err(AuthzRecordError::TenantEqualityMismatch)
+        );
+        let mut bad_nil_resource = allow_rec.clone();
+        bad_nil_resource.resource_tenant = Some(TenantId::nil());
+        bad_nil_resource.vector.tenant_equal = false;
+        assert_eq!(
+            bad_nil_resource.validate_invariants(),
+            Err(AuthzRecordError::TenantEqualityMismatch)
+        );
+        let mut bad_missing_admissible = allow_rec.clone();
+        bad_missing_admissible.principal_tenant = None;
+        bad_missing_admissible.resource_tenant = None;
+        bad_missing_admissible.vector.tenant_equal = false;
+        bad_missing_admissible.decision = AuthzDecision::Deny;
+        bad_missing_admissible.deny_reason = Some(AuthzDenyReason::TenantMismatch);
+        assert_eq!(
+            bad_missing_admissible.validate_invariants(),
             Err(AuthzRecordError::TenantEqualityMismatch)
         );
         assert!(
@@ -660,8 +706,8 @@ mod tests {
                 tenant_equal: true,
                 input_admissible: true,
             },
-            principal_tenant: t1.clone(),
-            resource_tenant: t1.clone(),
+            principal_tenant: Some(t1.clone()),
+            resource_tenant: Some(t1.clone()),
             determining_policy_ids: BTreeSet::new(),
             diagnostic_policy_ids: BTreeSet::new(),
             input_digest: Some(digest),
@@ -728,7 +774,7 @@ mod tests {
         let mut forbid_deny = deny_rec.clone();
         forbid_deny.vector.forbid_absent = false;
         forbid_deny.vector.tenant_equal = false;
-        forbid_deny.resource_tenant = t2.clone();
+        forbid_deny.resource_tenant = Some(t2.clone());
         forbid_deny
             .determining_policy_ids
             .insert(String::from("f1"));
@@ -743,7 +789,7 @@ mod tests {
         // Tenant mismatch takes precedence over default deny.
         let mut tenant_deny = deny_rec.clone();
         tenant_deny.vector.tenant_equal = false;
-        tenant_deny.resource_tenant = t2;
+        tenant_deny.resource_tenant = Some(t2);
         tenant_deny.deny_reason = Some(AuthzDenyReason::DefaultDeny);
         assert_eq!(
             tenant_deny.validate_invariants(),
@@ -766,10 +812,23 @@ mod tests {
         let mut inad_no_digest = deny_rec.clone();
         inad_no_digest.input_digest = None;
         inad_no_digest.input_digest_profile = None;
+        inad_no_digest.principal_tenant = None;
+        inad_no_digest.resource_tenant = None;
+        inad_no_digest.vector.tenant_equal = false;
         assert_eq!(inad_no_digest.validate_invariants(), Ok(()));
         let inad_json = inad_no_digest.to_canonical_json()?;
         assert!(inad_json.contains(r#""input_digest":null"#));
         assert!(inad_json.contains(r#""input_digest_profile":null"#));
+        assert!(inad_json.contains(r#""principal_tenant":null"#));
+        assert!(inad_json.contains(r#""resource_tenant":null"#));
+
+        // Missing tenants on an inadmissible record must NEVER claim tenant_equal = true.
+        let mut inad_none_equal = inad_no_digest;
+        inad_none_equal.vector.tenant_equal = true;
+        assert_eq!(
+            inad_none_equal.validate_invariants(),
+            Err(AuthzRecordError::TenantEqualityMismatch)
+        );
 
         // Inadmissible deny must not carry determining policies or post-eval vector flags.
         let mut inad_det = deny_rec.clone();
@@ -796,6 +855,22 @@ mod tests {
         assert_eq!(
             inad_diag.validate_invariants(),
             Err(AuthzRecordError::DeterminingPoliciesMismatch)
+        );
+
+        // Admissible record with only one missing tenant must fail closed even when
+        // `vector.tenant_equal` is already `false`.
+        let mut missing_resource_tenant = tenant_deny.clone();
+        missing_resource_tenant.resource_tenant = None;
+        assert_eq!(
+            missing_resource_tenant.validate_invariants(),
+            Err(AuthzRecordError::TenantEqualityMismatch)
+        );
+
+        let mut missing_principal_tenant = tenant_deny;
+        missing_principal_tenant.principal_tenant = None;
+        assert_eq!(
+            missing_principal_tenant.validate_invariants(),
+            Err(AuthzRecordError::TenantEqualityMismatch)
         );
         Ok(())
     }

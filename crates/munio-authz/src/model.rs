@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use munio_contracts::digest::Sha256Digest;
-use munio_contracts::ids::TenantId;
+use munio_contracts::ids::{TenantId, format_escaped_bounded};
 use munio_contracts::mcj1::{self, JsonValue, Mcj1Error};
 
 /// Default ceiling for canonical MCJ-1 authorization input bytes (256 KiB).
@@ -579,14 +579,16 @@ pub struct Policy {
     pub condition: Option<Expr>,
 }
 
-/// Expected policy-set and schema snapshot digests against which the evaluator verifies
-/// the actual canonical policy-set and schema digests derived from the input snapshot.
+/// Expected policy-set, schema, and entity-store snapshot digests against which the evaluator
+/// verifies the actual canonical digests derived from the input snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotRevisions {
     /// Policy-set digest expected by the trusted snapshot table (domain-separated SHA-256).
     pub expected_policy_digest: Sha256Digest,
     /// Schema digest expected by the trusted snapshot table (domain-separated SHA-256).
     pub expected_schema_digest: Sha256Digest,
+    /// Entity-store snapshot digest expected by the trusted snapshot table (domain-separated SHA-256).
+    pub expected_entities_digest: Sha256Digest,
 }
 
 /// Concrete authorization request tuple and context attributes.
@@ -638,7 +640,11 @@ impl fmt::Display for AuthzCodecError {
         match self {
             Self::Mcj1(err) => write!(f, "authz codec: {err}"),
             Self::MissingField(field) => write!(f, "authz codec: missing field `{field}`"),
-            Self::UnknownField(field) => write!(f, "authz codec: unknown field `{field}`"),
+            Self::UnknownField(field) => write!(
+                f,
+                "authz codec: unknown field `{}`",
+                format_escaped_bounded(field, 128)
+            ),
             Self::InvalidField(field) => write!(f, "authz codec: invalid value for `{field}`"),
         }
     }
@@ -710,7 +716,9 @@ fn reject_unknown_keys(
 ) -> Result<(), AuthzCodecError> {
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(AuthzCodecError::UnknownField(key.clone()));
+            return Err(AuthzCodecError::UnknownField(format_escaped_bounded(
+                key, 128,
+            )));
         }
     }
     Ok(())
@@ -1387,13 +1395,759 @@ impl AuthzSchema {
         JsonValue::Object(schema_obj)
     }
 
+    /// Serialize the schema into canonical MCJ-1 JSON text while enforcing an explicit output
+    /// byte ceiling without allocating an intermediate JSON value tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Mcj1Error`] if canonicalization exceeds `max_bytes` or MCJ-1 bounds.
+    pub fn to_canonical_json_bounded(&self, max_bytes: usize) -> Result<String, Mcj1Error> {
+        let mut writer = BoundedMcj1Writer::new(max_bytes);
+        writer.write_schema(self, 0)?;
+        Ok(writer.into_string())
+    }
+
     /// Serialize the schema into canonical MCJ-1 JSON text.
     ///
     /// # Errors
     ///
     /// Returns [`Mcj1Error`] if canonicalization exceeds MCJ-1 bounds.
     pub fn to_canonical_json(&self) -> Result<String, Mcj1Error> {
-        self.to_json_value().to_canonical_string()
+        self.to_canonical_json_bounded(usize::MAX)
+    }
+}
+
+const fn hex_nibble(n: u8) -> u8 {
+    let low = n & 0x0f;
+    if low < 10 {
+        b'0' + low
+    } else {
+        b'a' + (low - 10)
+    }
+}
+
+const fn validate_safe_int(n: i64) -> Result<i64, Mcj1Error> {
+    if n < mcj1::MCJ1_MIN_SAFE_INT || n > mcj1::MCJ1_MAX_SAFE_INT {
+        Err(Mcj1Error::IntegerOutOfRange)
+    } else {
+        Ok(n)
+    }
+}
+
+fn validate_usize_safe(val: usize) -> Result<i64, Mcj1Error> {
+    let n = i64::try_from(val).map_err(|_| Mcj1Error::IntegerOutOfRange)?;
+    validate_safe_int(n)
+}
+
+enum ExprStreamFrame<'a> {
+    Visit {
+        expr: &'a Expr,
+        expr_depth: usize,
+        json_depth: usize,
+    },
+    Comma,
+    CommaKey(&'static str),
+    CommaKeyStr {
+        key: &'static str,
+        val: &'a str,
+        json_depth: usize,
+    },
+    EndObject,
+    EndArray,
+}
+
+/// Streaming MCJ-1 serializer that enforces `max_output_bytes`, `MCJ1_MAX_DEPTH`,
+/// `MCJ1_MAX_NODES`, `MCJ1_MAX_STRING_BYTES`, and safe 53-bit integer bounds on the fly without
+/// materializing an intermediate [`JsonValue`] tree.
+struct BoundedMcj1Writer {
+    out: String,
+    max_output_bytes: usize,
+    node_count: usize,
+    string_bytes: usize,
+}
+
+impl BoundedMcj1Writer {
+    const fn new(max_output_bytes: usize) -> Self {
+        Self {
+            out: String::new(),
+            max_output_bytes,
+            node_count: 0,
+            string_bytes: 0,
+        }
+    }
+
+    fn into_string(self) -> String {
+        self.out
+    }
+
+    fn push_str(&mut self, s: &str) -> Result<(), Mcj1Error> {
+        let next_len = self.out.len().saturating_add(s.len());
+        if next_len > self.max_output_bytes {
+            return Err(Mcj1Error::LimitExceeded {
+                limit: "max_input_bytes",
+            });
+        }
+        self.out.push_str(s);
+        Ok(())
+    }
+
+    fn push_char(&mut self, ch: char) -> Result<(), Mcj1Error> {
+        let mut buf = [0u8; 4];
+        self.push_str(ch.encode_utf8(&mut buf))
+    }
+
+    fn account_node(&mut self) -> Result<(), Mcj1Error> {
+        self.node_count = self.node_count.saturating_add(1);
+        if self.node_count > mcj1::MCJ1_MAX_NODES {
+            return Err(Mcj1Error::LimitExceeded { limit: "max_nodes" });
+        }
+        Ok(())
+    }
+
+    fn account_string_bytes(&mut self, added: usize) -> Result<(), Mcj1Error> {
+        let next = self.string_bytes.saturating_add(added);
+        if next > mcj1::MCJ1_MAX_STRING_BYTES {
+            return Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes",
+            });
+        }
+        self.string_bytes = next;
+        Ok(())
+    }
+
+    const fn check_depth(depth: usize) -> Result<(), Mcj1Error> {
+        if depth > mcj1::MCJ1_MAX_DEPTH {
+            Err(Mcj1Error::MaxDepthExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write_escaped_str(&mut self, s: &str) -> Result<(), Mcj1Error> {
+        self.push_char('"')?;
+        for ch in s.chars() {
+            match ch {
+                '"' => self.push_str("\\\"")?,
+                '\\' => self.push_str("\\\\")?,
+                '\u{0008}' => self.push_str("\\b")?,
+                '\u{000C}' => self.push_str("\\f")?,
+                '\n' => self.push_str("\\n")?,
+                '\r' => self.push_str("\\r")?,
+                '\t' => self.push_str("\\t")?,
+                c if (c as u32) < 0x20 => {
+                    let code = c as u8;
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        hex_nibble(code >> 4),
+                        hex_nibble(code),
+                    ];
+                    let esc_str =
+                        std::str::from_utf8(&esc).map_err(|_| Mcj1Error::UnescapedControlChar)?;
+                    self.push_str(esc_str)?;
+                }
+                c => self.push_char(c)?,
+            }
+        }
+        self.push_char('"')
+    }
+
+    fn write_key(&mut self, key: &str, comma: bool) -> Result<(), Mcj1Error> {
+        if comma {
+            self.push_char(',')?;
+        }
+        self.account_string_bytes(key.len())?;
+        self.write_escaped_str(key)?;
+        self.push_char(':')
+    }
+
+    fn write_null(&mut self, depth: usize) -> Result<(), Mcj1Error> {
+        Self::check_depth(depth)?;
+        self.account_node()?;
+        self.push_str("null")
+    }
+
+    fn write_bool(&mut self, val: bool, depth: usize) -> Result<(), Mcj1Error> {
+        Self::check_depth(depth)?;
+        self.account_node()?;
+        self.push_str(if val { "true" } else { "false" })
+    }
+
+    fn write_int(&mut self, val: i64, depth: usize) -> Result<(), Mcj1Error> {
+        Self::check_depth(depth)?;
+        self.account_node()?;
+        let checked = validate_safe_int(val)?;
+        self.push_str(&checked.to_string())
+    }
+
+    fn write_string(&mut self, val: &str, depth: usize) -> Result<(), Mcj1Error> {
+        Self::check_depth(depth)?;
+        self.account_node()?;
+        self.account_string_bytes(val.len())?;
+        self.write_escaped_str(val)
+    }
+
+    fn open_object(&mut self, depth: usize) -> Result<(), Mcj1Error> {
+        Self::check_depth(depth)?;
+        self.account_node()?;
+        Self::check_depth(depth.saturating_add(1))?;
+        self.push_char('{')
+    }
+
+    fn open_array(&mut self, depth: usize) -> Result<(), Mcj1Error> {
+        Self::check_depth(depth)?;
+        self.account_node()?;
+        Self::check_depth(depth.saturating_add(1))?;
+        self.push_char('[')
+    }
+
+    fn write_string_set(&mut self, set: &BTreeSet<String>, depth: usize) -> Result<(), Mcj1Error> {
+        self.open_array(depth)?;
+        let child_depth = depth.saturating_add(1);
+        for (idx, item) in set.iter().enumerate() {
+            if idx > 0 {
+                self.push_char(',')?;
+            }
+            self.write_string(item, child_depth)?;
+        }
+        self.push_char(']')
+    }
+
+    fn write_entity_uid(&mut self, uid: &EntityUid, depth: usize) -> Result<(), Mcj1Error> {
+        self.open_object(depth)?;
+        let child_depth = depth.saturating_add(1);
+        self.write_key("id", false)?;
+        self.write_string(&uid.id, child_depth)?;
+        self.write_key("type", true)?;
+        self.write_string(&uid.entity_type, child_depth)?;
+        self.push_char('}')
+    }
+
+    fn write_attr_type(&mut self, ty: &AttrType, depth: usize) -> Result<(), Mcj1Error> {
+        self.open_object(depth)?;
+        let child_depth = depth.saturating_add(1);
+        match ty {
+            AttrType::Bool => {
+                self.write_key("kind", false)?;
+                self.write_string("bool", child_depth)?;
+            }
+            AttrType::Int => {
+                self.write_key("kind", false)?;
+                self.write_string("int", child_depth)?;
+            }
+            AttrType::String => {
+                self.write_key("kind", false)?;
+                self.write_string("string", child_depth)?;
+            }
+            AttrType::EntityRef(et) => {
+                self.write_key("entity_type", false)?;
+                self.write_string(et, child_depth)?;
+                self.write_key("kind", true)?;
+                self.write_string("entity", child_depth)?;
+            }
+        }
+        self.push_char('}')
+    }
+
+    fn write_attr_type_map(
+        &mut self,
+        map: &BTreeMap<String, AttrType>,
+        depth: usize,
+    ) -> Result<(), Mcj1Error> {
+        self.open_object(depth)?;
+        let child_depth = depth.saturating_add(1);
+        let mut entries: Vec<(&String, &AttrType)> = map.iter().collect();
+        entries.sort_by(|(a, _), (b, _)| mcj1::cmp_utf16_code_units(a, b));
+        for (idx, (k, v)) in entries.into_iter().enumerate() {
+            self.write_key(k, idx > 0)?;
+            self.write_attr_type(v, child_depth)?;
+        }
+        self.push_char('}')
+    }
+
+    fn write_value(&mut self, val: &Value, depth: usize) -> Result<(), Mcj1Error> {
+        self.open_object(depth)?;
+        let child_depth = depth.saturating_add(1);
+        match val {
+            Value::Bool(b) => {
+                self.write_key("kind", false)?;
+                self.write_string("bool", child_depth)?;
+                self.write_key("value", true)?;
+                self.write_bool(*b, child_depth)?;
+            }
+            Value::Int(n) => {
+                self.write_key("kind", false)?;
+                self.write_string("int", child_depth)?;
+                self.write_key("value", true)?;
+                self.write_int(*n, child_depth)?;
+            }
+            Value::String(s) => {
+                self.write_key("kind", false)?;
+                self.write_string("string", child_depth)?;
+                self.write_key("value", true)?;
+                self.write_string(s, child_depth)?;
+            }
+            Value::Entity(uid) => {
+                self.write_key("kind", false)?;
+                self.write_string("entity", child_depth)?;
+                self.write_key("value", true)?;
+                self.write_entity_uid(uid, child_depth)?;
+            }
+        }
+        self.push_char('}')
+    }
+
+    fn write_value_map(
+        &mut self,
+        map: &BTreeMap<String, Value>,
+        depth: usize,
+    ) -> Result<(), Mcj1Error> {
+        self.open_object(depth)?;
+        let child_depth = depth.saturating_add(1);
+        let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+        entries.sort_by(|(a, _), (b, _)| mcj1::cmp_utf16_code_units(a, b));
+        for (idx, (k, v)) in entries.into_iter().enumerate() {
+            self.write_key(k, idx > 0)?;
+            self.write_value(v, child_depth)?;
+        }
+        self.push_char('}')
+    }
+
+    fn write_scope(&mut self, scope: &ScopeConstraint, depth: usize) -> Result<(), Mcj1Error> {
+        self.open_object(depth)?;
+        let child_depth = depth.saturating_add(1);
+        match scope {
+            ScopeConstraint::Any => {
+                self.write_key("op", false)?;
+                self.write_string("any", child_depth)?;
+            }
+            ScopeConstraint::Equals(uid) => {
+                self.write_key("entity", false)?;
+                self.write_entity_uid(uid, child_depth)?;
+                self.write_key("op", true)?;
+                self.write_string("eq", child_depth)?;
+            }
+            ScopeConstraint::In(uid) => {
+                self.write_key("entity", false)?;
+                self.write_entity_uid(uid, child_depth)?;
+                self.write_key("op", true)?;
+                self.write_string("in", child_depth)?;
+            }
+        }
+        self.push_char('}')
+    }
+
+    fn write_schema(&mut self, schema: &AuthzSchema, depth: usize) -> Result<(), Mcj1Error> {
+        self.open_object(depth)?;
+        let child_depth = depth.saturating_add(1);
+
+        // "actions"
+        self.write_key("actions", false)?;
+        self.open_object(child_depth)?;
+        let act_depth = child_depth.saturating_add(1);
+        let act_field_depth = act_depth.saturating_add(1);
+        let mut actions: Vec<(&String, &ActionSchema)> = schema.actions.iter().collect();
+        actions.sort_by(|(a, _), (b, _)| mcj1::cmp_utf16_code_units(a, b));
+        for (idx, (name, ac)) in actions.into_iter().enumerate() {
+            self.write_key(name, idx > 0)?;
+            self.open_object(act_depth)?;
+            self.write_key("optional_context", false)?;
+            self.write_attr_type_map(&ac.optional_context, act_field_depth)?;
+            self.write_key("principal_types", true)?;
+            self.write_string_set(&ac.principal_types, act_field_depth)?;
+            self.write_key("required_context", true)?;
+            self.write_attr_type_map(&ac.required_context, act_field_depth)?;
+            self.write_key("resource_types", true)?;
+            self.write_string_set(&ac.resource_types, act_field_depth)?;
+            self.push_char('}')?;
+        }
+        self.push_char('}')?;
+
+        // "entity_types"
+        self.write_key("entity_types", true)?;
+        self.open_object(child_depth)?;
+        let et_depth = child_depth.saturating_add(1);
+        let et_field_depth = et_depth.saturating_add(1);
+        let mut entity_types: Vec<(&String, &EntitySchema)> = schema.entity_types.iter().collect();
+        entity_types.sort_by(|(a, _), (b, _)| mcj1::cmp_utf16_code_units(a, b));
+        for (idx, (name, es)) in entity_types.into_iter().enumerate() {
+            self.write_key(name, idx > 0)?;
+            self.open_object(et_depth)?;
+            self.write_key("allowed_parent_types", false)?;
+            self.write_string_set(&es.allowed_parent_types, et_field_depth)?;
+            self.write_key("attrs", true)?;
+            self.write_attr_type_map(&es.attrs, et_field_depth)?;
+            self.push_char('}')?;
+        }
+        self.push_char('}')?;
+
+        self.push_char('}')
+    }
+
+    fn write_expr_leaf(&mut self, expr: &Expr, json_depth: usize) -> Result<bool, Mcj1Error> {
+        let child_depth = json_depth.saturating_add(1);
+        match expr {
+            Expr::Bool(b) => {
+                self.open_object(json_depth)?;
+                self.write_key("op", false)?;
+                self.write_string("bool", child_depth)?;
+                self.write_key("value", true)?;
+                self.write_bool(*b, child_depth)?;
+                self.push_char('}')?;
+                Ok(true)
+            }
+            Expr::Int(n) => {
+                self.open_object(json_depth)?;
+                self.write_key("op", false)?;
+                self.write_string("int", child_depth)?;
+                self.write_key("value", true)?;
+                self.write_int(*n, child_depth)?;
+                self.push_char('}')?;
+                Ok(true)
+            }
+            Expr::String(s) => {
+                self.open_object(json_depth)?;
+                self.write_key("op", false)?;
+                self.write_string("string", child_depth)?;
+                self.write_key("value", true)?;
+                self.write_string(s, child_depth)?;
+                self.push_char('}')?;
+                Ok(true)
+            }
+            Expr::Entity(uid) => {
+                self.open_object(json_depth)?;
+                self.write_key("op", false)?;
+                self.write_string("entity", child_depth)?;
+                self.write_key("value", true)?;
+                self.write_entity_uid(uid, child_depth)?;
+                self.push_char('}')?;
+                Ok(true)
+            }
+            Expr::Principal => {
+                self.open_object(json_depth)?;
+                self.write_key("op", false)?;
+                self.write_string("principal", child_depth)?;
+                self.push_char('}')?;
+                Ok(true)
+            }
+            Expr::Action => {
+                self.open_object(json_depth)?;
+                self.write_key("op", false)?;
+                self.write_string("action", child_depth)?;
+                self.push_char('}')?;
+                Ok(true)
+            }
+            Expr::Resource => {
+                self.open_object(json_depth)?;
+                self.write_key("op", false)?;
+                self.write_string("resource", child_depth)?;
+                self.push_char('}')?;
+                Ok(true)
+            }
+            Expr::ContextAttr(attr) => {
+                self.open_object(json_depth)?;
+                self.write_key("attr", false)?;
+                self.write_string(attr, child_depth)?;
+                self.write_key("op", true)?;
+                self.write_string("context_attr", child_depth)?;
+                self.push_char('}')?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn write_expr(
+        &mut self,
+        root: &Expr,
+        start_json_depth: usize,
+        max_expr_depth: usize,
+        remaining_ast_nodes: &mut usize,
+    ) -> Result<(), Mcj1Error> {
+        let mut work = vec![ExprStreamFrame::Visit {
+            expr: root,
+            expr_depth: 1,
+            json_depth: start_json_depth,
+        }];
+
+        while let Some(frame) = work.pop() {
+            match frame {
+                ExprStreamFrame::Comma => self.push_char(',')?,
+                ExprStreamFrame::CommaKey(key) => self.write_key(key, true)?,
+                ExprStreamFrame::CommaKeyStr {
+                    key,
+                    val,
+                    json_depth,
+                } => {
+                    self.write_key(key, true)?;
+                    self.write_string(val, json_depth)?;
+                }
+                ExprStreamFrame::EndObject => self.push_char('}')?,
+                ExprStreamFrame::EndArray => self.push_char(']')?,
+                ExprStreamFrame::Visit {
+                    expr,
+                    expr_depth,
+                    json_depth,
+                } => {
+                    if expr_depth > max_expr_depth {
+                        return Err(Mcj1Error::MaxDepthExceeded);
+                    }
+                    if *remaining_ast_nodes == 0 {
+                        return Err(Mcj1Error::LimitExceeded { limit: "max_nodes" });
+                    }
+                    *remaining_ast_nodes -= 1;
+
+                    if self.write_expr_leaf(expr, json_depth)? {
+                        continue;
+                    }
+
+                    let next_expr_depth = expr_depth.saturating_add(1);
+                    let child_json_depth = json_depth.saturating_add(1);
+                    match expr {
+                        Expr::GetAttr { target, attr } | Expr::HasAttr { target, attr } => {
+                            let op = if matches!(expr, Expr::GetAttr { .. }) {
+                                "get_attr"
+                            } else {
+                                "has_attr"
+                            };
+                            self.open_object(json_depth)?;
+                            self.write_key("attr", false)?;
+                            self.write_string(attr, child_json_depth)?;
+                            self.write_key("op", true)?;
+                            self.write_string(op, child_json_depth)?;
+                            self.write_key("target", true)?;
+                            work.push(ExprStreamFrame::EndObject);
+                            work.push(ExprStreamFrame::Visit {
+                                expr: target,
+                                expr_depth: next_expr_depth,
+                                json_depth: child_json_depth,
+                            });
+                        }
+                        Expr::Not(inner) => {
+                            self.open_object(json_depth)?;
+                            self.write_key("expr", false)?;
+                            work.push(ExprStreamFrame::EndObject);
+                            work.push(ExprStreamFrame::CommaKeyStr {
+                                key: "op",
+                                val: "not",
+                                json_depth: child_json_depth,
+                            });
+                            work.push(ExprStreamFrame::Visit {
+                                expr: inner,
+                                expr_depth: next_expr_depth,
+                                json_depth: child_json_depth,
+                            });
+                        }
+                        Expr::In { lhs, rhs }
+                        | Expr::Eq { lhs, rhs }
+                        | Expr::And { lhs, rhs }
+                        | Expr::Or { lhs, rhs } => {
+                            let op = match expr {
+                                Expr::In { .. } => "in",
+                                Expr::Eq { .. } => "eq",
+                                Expr::And { .. } => "and",
+                                _ => "or",
+                            };
+                            self.open_object(json_depth)?;
+                            self.write_key("lhs", false)?;
+                            work.push(ExprStreamFrame::EndObject);
+                            work.push(ExprStreamFrame::Visit {
+                                expr: rhs,
+                                expr_depth: next_expr_depth,
+                                json_depth: child_json_depth,
+                            });
+                            work.push(ExprStreamFrame::CommaKey("rhs"));
+                            work.push(ExprStreamFrame::CommaKeyStr {
+                                key: "op",
+                                val: op,
+                                json_depth: child_json_depth,
+                            });
+                            work.push(ExprStreamFrame::Visit {
+                                expr: lhs,
+                                expr_depth: next_expr_depth,
+                                json_depth: child_json_depth,
+                            });
+                        }
+                        Expr::ExtensionCall { name, args } => {
+                            let arg_json_depth = child_json_depth.saturating_add(1);
+                            self.open_object(json_depth)?;
+                            self.write_key("args", false)?;
+                            self.open_array(child_json_depth)?;
+                            work.push(ExprStreamFrame::EndObject);
+                            work.push(ExprStreamFrame::CommaKeyStr {
+                                key: "op",
+                                val: "ext",
+                                json_depth: child_json_depth,
+                            });
+                            work.push(ExprStreamFrame::CommaKeyStr {
+                                key: "name",
+                                val: name,
+                                json_depth: child_json_depth,
+                            });
+                            work.push(ExprStreamFrame::EndArray);
+                            for (idx, arg) in args.iter().enumerate().rev() {
+                                work.push(ExprStreamFrame::Visit {
+                                    expr: arg,
+                                    expr_depth: next_expr_depth,
+                                    json_depth: arg_json_depth,
+                                });
+                                if idx > 0 {
+                                    work.push(ExprStreamFrame::Comma);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_policies(&mut self, policies: &[Policy], depth: usize) -> Result<(), Mcj1Error> {
+        if policies.len() > HARD_MAX_POLICIES {
+            return Err(Mcj1Error::LimitExceeded {
+                limit: "max_policies",
+            });
+        }
+        let mut sorted: Vec<&Policy> = policies.iter().collect();
+        sorted.sort();
+        let mut remaining_ast_nodes = HARD_MAX_AST_NODES;
+
+        self.open_array(depth)?;
+        let item_depth = depth.saturating_add(1);
+        let field_depth = item_depth.saturating_add(1);
+        for (idx, p) in sorted.into_iter().enumerate() {
+            if idx > 0 {
+                self.push_char(',')?;
+            }
+            self.open_object(item_depth)?;
+            self.write_key("action", false)?;
+            self.write_scope(&p.action, field_depth)?;
+            self.write_key("condition", true)?;
+            match &p.condition {
+                Some(expr) => self.write_expr(
+                    expr,
+                    field_depth,
+                    HARD_MAX_NESTING_DEPTH,
+                    &mut remaining_ast_nodes,
+                )?,
+                None => self.write_null(field_depth)?,
+            }
+            self.write_key("effect", true)?;
+            self.write_string(
+                match p.effect {
+                    PolicyEffect::Permit => "permit",
+                    PolicyEffect::Forbid => "forbid",
+                },
+                field_depth,
+            )?;
+            self.write_key("id", true)?;
+            self.write_string(&p.id, field_depth)?;
+            self.write_key("principal", true)?;
+            self.write_scope(&p.principal, field_depth)?;
+            self.write_key("resource", true)?;
+            self.write_scope(&p.resource, field_depth)?;
+            self.push_char('}')?;
+        }
+        self.push_char(']')
+    }
+
+    fn write_entities(&mut self, entities: &[EntityRecord], depth: usize) -> Result<(), Mcj1Error> {
+        if entities.len() > HARD_MAX_ENTITIES {
+            return Err(Mcj1Error::LimitExceeded {
+                limit: "max_entities",
+            });
+        }
+        let mut sorted: Vec<&EntityRecord> = entities.iter().collect();
+        sorted.sort();
+
+        self.open_array(depth)?;
+        let item_depth = depth.saturating_add(1);
+        let field_depth = item_depth.saturating_add(1);
+        let parent_depth = field_depth.saturating_add(1);
+        for (idx, e) in sorted.into_iter().enumerate() {
+            if idx > 0 {
+                self.push_char(',')?;
+            }
+            self.open_object(item_depth)?;
+            self.write_key("attrs", false)?;
+            self.write_value_map(&e.attrs, field_depth)?;
+            self.write_key("parents", true)?;
+            self.open_array(field_depth)?;
+            for (p_idx, parent) in e.parents.iter().enumerate() {
+                if p_idx > 0 {
+                    self.push_char(',')?;
+                }
+                self.write_entity_uid(parent, parent_depth)?;
+            }
+            self.push_char(']')?;
+            self.write_key("tenant", true)?;
+            self.write_string(e.tenant.as_str(), field_depth)?;
+            self.write_key("uid", true)?;
+            self.write_entity_uid(&e.uid, field_depth)?;
+            self.push_char('}')?;
+        }
+        self.push_char(']')
+    }
+
+    fn write_input(&mut self, input: &AuthzInput) -> Result<(), Mcj1Error> {
+        self.open_object(0)?;
+
+        // "budget"
+        self.write_key("budget", false)?;
+        self.open_object(1)?;
+        self.write_key("max_ast_nodes", false)?;
+        self.write_int(validate_usize_safe(input.budget.max_ast_nodes)?, 2)?;
+        self.write_key("max_entities", true)?;
+        self.write_int(validate_usize_safe(input.budget.max_entities)?, 2)?;
+        self.write_key("max_input_bytes", true)?;
+        self.write_int(validate_usize_safe(input.budget.max_input_bytes)?, 2)?;
+        self.write_key("max_nesting_depth", true)?;
+        self.write_int(validate_usize_safe(input.budget.max_nesting_depth)?, 2)?;
+        self.write_key("max_policies", true)?;
+        self.write_int(validate_usize_safe(input.budget.max_policies)?, 2)?;
+        self.push_char('}')?;
+
+        // "entities"
+        self.write_key("entities", true)?;
+        self.write_entities(&input.entities, 1)?;
+
+        // "policies"
+        self.write_key("policies", true)?;
+        self.write_policies(&input.policies, 1)?;
+
+        // "request"
+        self.write_key("request", true)?;
+        self.open_object(1)?;
+        self.write_key("action", false)?;
+        self.write_entity_uid(&input.request.action, 2)?;
+        self.write_key("context", true)?;
+        self.write_value_map(&input.request.context, 2)?;
+        self.write_key("principal", true)?;
+        self.write_entity_uid(&input.request.principal, 2)?;
+        self.write_key("resource", true)?;
+        self.write_entity_uid(&input.request.resource, 2)?;
+        self.push_char('}')?;
+
+        // "revisions"
+        self.write_key("revisions", true)?;
+        self.open_object(1)?;
+        self.write_key("expected_entities_digest", false)?;
+        self.write_string(&input.revisions.expected_entities_digest.to_hex(), 2)?;
+        self.write_key("expected_policy_digest", true)?;
+        self.write_string(&input.revisions.expected_policy_digest.to_hex(), 2)?;
+        self.write_key("expected_schema_digest", true)?;
+        self.write_string(&input.revisions.expected_schema_digest.to_hex(), 2)?;
+        self.push_char('}')?;
+
+        // "schema"
+        self.write_key("schema", true)?;
+        self.write_schema(&input.schema, 1)?;
+
+        self.push_char('}')
     }
 }
 
@@ -1435,6 +2189,22 @@ fn encode_policies_json_value(policies: &[Policy]) -> Result<JsonValue, Mcj1Erro
     Ok(JsonValue::Array(encoded))
 }
 
+/// Serialize a policy set into canonical, order-independent MCJ-1 JSON text while enforcing
+/// `max_bytes` and hard bounds without allocating an intermediate JSON value tree.
+///
+/// # Errors
+///
+/// Returns [`Mcj1Error`] if `max_bytes`, policy count, cumulative AST node count, expression
+/// depth, or MCJ-1 serialization bounds are exceeded.
+pub fn canonical_policies_json_bounded(
+    policies: &[Policy],
+    max_bytes: usize,
+) -> Result<String, Mcj1Error> {
+    let mut writer = BoundedMcj1Writer::new(max_bytes);
+    writer.write_policies(policies, 0)?;
+    Ok(writer.into_string())
+}
+
 /// Serialize a policy set into canonical, order-independent MCJ-1 JSON text within hard bounds.
 ///
 /// # Errors
@@ -1442,7 +2212,32 @@ fn encode_policies_json_value(policies: &[Policy]) -> Result<JsonValue, Mcj1Erro
 /// Returns [`Mcj1Error`] if policy count, cumulative AST node count, expression depth, or MCJ-1
 /// serialization bounds are exceeded.
 pub fn canonical_policies_json(policies: &[Policy]) -> Result<String, Mcj1Error> {
-    encode_policies_json_value(policies)?.to_canonical_string()
+    canonical_policies_json_bounded(policies, usize::MAX)
+}
+
+/// Serialize an entity-store snapshot into canonical, order-independent MCJ-1 JSON text while
+/// enforcing `max_bytes` and [`HARD_MAX_ENTITIES`] without allocating an intermediate JSON tree.
+///
+/// # Errors
+///
+/// Returns [`Mcj1Error`] if `max_bytes`, entity count, or MCJ-1 serialization bounds are exceeded.
+pub fn canonical_entities_json_bounded(
+    entities: &[EntityRecord],
+    max_bytes: usize,
+) -> Result<String, Mcj1Error> {
+    let mut writer = BoundedMcj1Writer::new(max_bytes);
+    writer.write_entities(entities, 0)?;
+    Ok(writer.into_string())
+}
+
+/// Serialize an entity-store snapshot into canonical, order-independent MCJ-1 JSON text within
+/// hard bounds.
+///
+/// # Errors
+///
+/// Returns [`Mcj1Error`] if entity count or MCJ-1 serialization bounds are exceeded.
+pub fn canonical_entities_json(entities: &[EntityRecord]) -> Result<String, Mcj1Error> {
+    canonical_entities_json_bounded(entities, usize::MAX)
 }
 
 impl AuthzInput {
@@ -1497,6 +2292,10 @@ impl AuthzInput {
 
         let mut rev_map = BTreeMap::new();
         rev_map.insert(
+            "expected_entities_digest".to_owned(),
+            JsonValue::String(self.revisions.expected_entities_digest.to_hex()),
+        );
+        rev_map.insert(
             "expected_policy_digest".to_owned(),
             JsonValue::String(self.revisions.expected_policy_digest.to_hex()),
         );
@@ -1537,13 +2336,26 @@ impl AuthzInput {
         Ok(JsonValue::Object(root))
     }
 
+    /// Serialize this input into canonical MCJ-1 JSON text while enforcing an explicit output byte
+    /// ceiling without materializing an intermediate [`JsonValue`] tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Mcj1Error`] if canonicalization exceeds `max_bytes`, hard bounds, or MCJ-1
+    /// bounds.
+    pub fn to_canonical_json_bounded(&self, max_bytes: usize) -> Result<String, Mcj1Error> {
+        let mut writer = BoundedMcj1Writer::new(max_bytes);
+        writer.write_input(self)?;
+        Ok(writer.into_string())
+    }
+
     /// Serialize this input into canonical MCJ-1 JSON text.
     ///
     /// # Errors
     ///
     /// Returns [`Mcj1Error`] if canonicalization exceeds hard or MCJ-1 bounds.
     pub fn to_canonical_json(&self) -> Result<String, Mcj1Error> {
-        self.to_json_value()?.to_canonical_string()
+        self.to_canonical_json_bounded(usize::MAX)
     }
 
     /// Parse a closed-schema [`AuthzInput`] from strict MCJ-1 JSON text.
@@ -1678,7 +2490,11 @@ impl AuthzInput {
         let rev_map = req_obj(req_field(root, "revisions")?, "revisions")?;
         reject_unknown_keys(
             rev_map,
-            &["expected_policy_digest", "expected_schema_digest"],
+            &[
+                "expected_entities_digest",
+                "expected_policy_digest",
+                "expected_schema_digest",
+            ],
         )?;
         let revisions = SnapshotRevisions {
             expected_policy_digest: Sha256Digest::from_hex(req_str(
@@ -1691,6 +2507,11 @@ impl AuthzInput {
                 "expected_schema_digest",
             )?)
             .map_err(|_| AuthzCodecError::InvalidField("expected_schema_digest"))?,
+            expected_entities_digest: Sha256Digest::from_hex(req_str(
+                rev_map,
+                "expected_entities_digest",
+            )?)
+            .map_err(|_| AuthzCodecError::InvalidField("expected_entities_digest"))?,
         };
 
         let budget_map = req_obj(req_field(root, "budget")?, "budget")?;
@@ -1904,6 +2725,7 @@ mod tests {
             revisions: SnapshotRevisions {
                 expected_policy_digest: digest,
                 expected_schema_digest: digest,
+                expected_entities_digest: digest,
             },
             budget: EvalBudget::default(),
         })
@@ -2034,6 +2856,11 @@ mod tests {
                 "expected_schema_digest",
             ),
             (
+                r#""expected_entities_digest":"3333333333333333333333333333333333333333333333333333333333333333""#,
+                r#""expected_entities_digest":"zz""#,
+                "expected_entities_digest",
+            ),
+            (
                 r#""max_input_bytes":262144"#,
                 r#""max_input_bytes":262145"#,
                 "max_input_bytes",
@@ -2090,7 +2917,8 @@ mod tests {
             ))
         );
 
-        // Display strings are non-empty for all codec error variants.
+        // Display strings are non-empty for all codec error variants, and unknown fields escape
+        // control characters and bound output length.
         for err in [
             AuthzCodecError::Mcj1(Mcj1Error::TrailingData),
             AuthzCodecError::MissingField("x"),
@@ -2099,6 +2927,110 @@ mod tests {
         ] {
             assert!(!err.to_string().is_empty());
         }
+
+        // Control-character and overlong unknown field names are escaped and bounded.
+        let with_ctrl_unknown = valid_json.replacen('{', r#"{"bad\n\r\u001b[31mfield":1,"#, 1);
+        let ctrl_err = match AuthzInput::from_json_str(&with_ctrl_unknown) {
+            Err(err) => err,
+            Ok(_) => return Err("control-char unknown key must fail".into()),
+        };
+        let ctrl_display = ctrl_err.to_string();
+        assert!(!ctrl_display.contains('\n'));
+        assert!(!ctrl_display.contains('\r'));
+        assert!(!ctrl_display.contains('\x1b'));
+        assert!(ctrl_display.contains("\\n"));
+        assert!(ctrl_display.contains("\\r"));
+
+        let long_key = "k".repeat(200);
+        let with_long_unknown = valid_json.replacen('{', &format!(r#"{{"{long_key}":1,"#), 1);
+        let long_err = match AuthzInput::from_json_str(&with_long_unknown) {
+            Err(err) => err,
+            Ok(_) => return Err("overlong unknown key must fail".into()),
+        };
+        assert!(long_err.to_string().contains("[truncated]"));
+
+        // Manually constructed UnknownField also escapes and bounds in Display.
+        let raw_ctrl = AuthzCodecError::UnknownField("a\nb\x1bc".to_owned());
+        assert!(!raw_ctrl.to_string().contains('\n'));
+        assert!(!raw_ctrl.to_string().contains('\x1b'));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_canonicalizer_matches_json_value_and_bounds_oversized_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut input = sample_input()?;
+        // Include non-ASCII keys where UTF-8 vs UTF-16 order differs (U+E000 vs U+1F600) and
+        // control characters inside string values to verify exact MCJ-1 equivalence.
+        input.request.context.insert(
+            "\u{E000}".to_owned(),
+            Value::String("a\"b\\c\n\r\t\u{0008}\u{000C}\u{0001}\u{001F}".to_owned()),
+        );
+        input
+            .request
+            .context
+            .insert("\u{1F600}".to_owned(), Value::String("emoji".to_owned()));
+
+        let via_stream = input.to_canonical_json()?;
+        let via_tree = input.to_json_value()?.to_canonical_string()?;
+        assert_eq!(via_stream, via_tree);
+
+        let schema_stream = input.schema.to_canonical_json()?;
+        let schema_tree = input.schema.to_json_value().to_canonical_string()?;
+        assert_eq!(schema_stream, schema_tree);
+
+        let entities_stream = canonical_entities_json(&input.entities)?;
+        let mut rev_entities = input.entities.clone();
+        rev_entities.reverse();
+        assert_eq!(entities_stream, canonical_entities_json(&rev_entities)?);
+
+        // Exact output byte bound on to_canonical_json_bounded: len Ok, len - 1 Err.
+        let exact_len = via_stream.len();
+        assert_eq!(input.to_canonical_json_bounded(exact_len)?, via_stream);
+        assert_eq!(
+            input.to_canonical_json_bounded(exact_len.saturating_sub(1)),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_input_bytes",
+            })
+        );
+
+        // Oversized in-memory attribute (> 256 KiB, <= 1 MiB) fails early on `max_input_bytes`.
+        let mut over_input = sample_input()?;
+        over_input.entities[2].attrs.insert(
+            "role".to_owned(),
+            Value::String("x".repeat(HARD_MAX_INPUT_BYTES + 1024)),
+        );
+        assert_eq!(
+            over_input.to_canonical_json_bounded(HARD_MAX_INPUT_BYTES),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_input_bytes",
+            })
+        );
+        assert_eq!(
+            canonical_entities_json_bounded(&over_input.entities, HARD_MAX_INPUT_BYTES),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_input_bytes",
+            })
+        );
+
+        // Multi-MiB in-memory attribute (> 1 MiB) fails early on `max_string_bytes` before allocation.
+        let mut huge = sample_input()?;
+        huge.entities[2].attrs.insert(
+            "role".to_owned(),
+            Value::String("x".repeat(4 * 1024 * 1024)),
+        );
+        assert_eq!(
+            huge.to_canonical_json_bounded(HARD_MAX_INPUT_BYTES),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes",
+            })
+        );
+        assert_eq!(
+            canonical_entities_json_bounded(&huge.entities, HARD_MAX_INPUT_BYTES),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes",
+            })
+        );
         Ok(())
     }
 
@@ -2327,6 +3259,258 @@ mod tests {
                 assert_eq!(a.partial_cmp(b), Some(expected), "partial pair ({i}, {j})");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_mcj1_writer_enforces_exact_boundaries_and_delimiters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // hex_nibble exact boundary at nibble == 10 (0x0a -> 'a', not ':') and space (0x20).
+        assert_eq!(hex_nibble(0x0a), b'a');
+        let mut w_esc = BoundedMcj1Writer::new(usize::MAX);
+        w_esc.write_escaped_str("\u{001a} ")?;
+        assert_eq!(w_esc.into_string(), "\"\\u001a \"");
+
+        // validate_safe_int exact lower boundary and strictly below.
+        assert_eq!(
+            validate_safe_int(mcj1::MCJ1_MIN_SAFE_INT),
+            Ok(mcj1::MCJ1_MIN_SAFE_INT)
+        );
+        assert_eq!(
+            validate_safe_int(mcj1::MCJ1_MIN_SAFE_INT - 1),
+            Err(Mcj1Error::IntegerOutOfRange)
+        );
+        assert_eq!(
+            validate_safe_int(mcj1::MCJ1_MIN_SAFE_INT - 2),
+            Err(Mcj1Error::IntegerOutOfRange)
+        );
+
+        // account_node exact limit, +1, and +2.
+        let mut w_nodes = BoundedMcj1Writer::new(usize::MAX);
+        for _ in 0..mcj1::MCJ1_MAX_NODES {
+            w_nodes.account_node()?;
+        }
+        assert_eq!(
+            w_nodes.account_node(),
+            Err(Mcj1Error::LimitExceeded { limit: "max_nodes" })
+        );
+        assert_eq!(
+            w_nodes.account_node(),
+            Err(Mcj1Error::LimitExceeded { limit: "max_nodes" })
+        );
+
+        // account_string_bytes exact limit and +1.
+        let mut w_bytes = BoundedMcj1Writer::new(usize::MAX);
+        w_bytes.account_string_bytes(mcj1::MCJ1_MAX_STRING_BYTES)?;
+        assert_eq!(
+            w_bytes.account_string_bytes(1),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes"
+            })
+        );
+
+        // check_depth exact limit, +1, and +2.
+        assert_eq!(BoundedMcj1Writer::check_depth(mcj1::MCJ1_MAX_DEPTH), Ok(()));
+        assert_eq!(
+            BoundedMcj1Writer::check_depth(mcj1::MCJ1_MAX_DEPTH + 1),
+            Err(Mcj1Error::MaxDepthExceeded)
+        );
+        assert_eq!(
+            BoundedMcj1Writer::check_depth(mcj1::MCJ1_MAX_DEPTH + 2),
+            Err(Mcj1Error::MaxDepthExceeded)
+        );
+
+        // write_string_set with 2 entries produces valid comma-delimited JSON array.
+        let mut w_set = BoundedMcj1Writer::new(usize::MAX);
+        let mut set = BTreeSet::new();
+        set.insert("a".to_owned());
+        set.insert("b".to_owned());
+        w_set.write_string_set(&set, 0)?;
+        assert_eq!(w_set.into_string(), r#"["a","b"]"#);
+
+        // write_schema with 2 actions produces valid comma-delimited JSON.
+        let mut schema = AuthzSchema::default();
+        schema
+            .entity_types
+            .insert("User".to_owned(), EntitySchema::default());
+        schema
+            .entity_types
+            .insert("Plan".to_owned(), EntitySchema::default());
+        for action_name in ["apply", "validate"] {
+            let mut ac = ActionSchema::default();
+            ac.principal_types.insert("User".to_owned());
+            ac.resource_types.insert("Plan".to_owned());
+            schema.actions.insert(action_name.to_owned(), ac);
+        }
+        let mut w_schema = BoundedMcj1Writer::new(usize::MAX);
+        w_schema.write_schema(&schema, 0)?;
+        let schema_json = w_schema.into_string();
+        assert!(schema_json.contains(r#""apply":{"#));
+        assert!(schema_json.contains(r#"},"validate":{"#));
+        let _ = mcj1::parse(&schema_json)?;
+
+        // write_expr exact depth boundary (max_expr_depth = 2 accepts depth 2; max_expr_depth = 0
+        // rejects depth 1), exact AST node budget countdown, and multi-arg ExtensionCall commas.
+        let depth2_expr = Expr::Not(Box::new(Expr::Bool(true)));
+        let mut rem_ok = 2;
+        let mut w_expr = BoundedMcj1Writer::new(usize::MAX);
+        w_expr.write_expr(&depth2_expr, 0, 2, &mut rem_ok)?;
+        assert_eq!(rem_ok, 0);
+        let _ = mcj1::parse(&w_expr.into_string())?;
+
+        let mut rem_zero_depth = 4;
+        let mut w_zero_depth = BoundedMcj1Writer::new(usize::MAX);
+        assert_eq!(
+            w_zero_depth.write_expr(&Expr::Bool(true), 0, 0, &mut rem_zero_depth),
+            Err(Mcj1Error::MaxDepthExceeded)
+        );
+
+        let three_nodes = Expr::And {
+            lhs: Box::new(Expr::Bool(true)),
+            rhs: Box::new(Expr::Bool(false)),
+        };
+        let mut rem_short = 2;
+        let mut w_short = BoundedMcj1Writer::new(usize::MAX);
+        assert_eq!(
+            w_short.write_expr(&three_nodes, 0, 4, &mut rem_short),
+            Err(Mcj1Error::LimitExceeded { limit: "max_nodes" })
+        );
+        let mut rem_exact = 3;
+        let mut w_exact = BoundedMcj1Writer::new(usize::MAX);
+        w_exact.write_expr(&three_nodes, 0, 4, &mut rem_exact)?;
+        assert_eq!(rem_exact, 0);
+        let _ = mcj1::parse(&w_exact.into_string())?;
+
+        let ext_two_args = Expr::ExtensionCall {
+            name: "starts_with".to_owned(),
+            args: vec![Expr::String("abc".to_owned()), Expr::String("a".to_owned())],
+        };
+        let mut rem_ext = 4;
+        let mut w_ext = BoundedMcj1Writer::new(usize::MAX);
+        w_ext.write_expr(&ext_two_args, 0, 4, &mut rem_ext)?;
+        let ext_json = w_ext.into_string();
+        assert!(ext_json.contains(r#""value":"abc"},{"op":"string","value":"a""#));
+        let _ = mcj1::parse(&ext_json)?;
+
+        // write_entities: multi-parent comma separator + exact HARD_MAX_ENTITIES vs +1/+2.
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let mut parents = BTreeSet::new();
+        parents.insert(EntityUid::new("Group", "g1"));
+        parents.insert(EntityUid::new("Group", "g2"));
+        let multi_parent = EntityRecord {
+            uid: EntityUid::new("User", "alice"),
+            tenant: tenant.clone(),
+            parents,
+            attrs: BTreeMap::new(),
+        };
+        let mut w_parents = BoundedMcj1Writer::new(usize::MAX);
+        w_parents.write_entities(&[multi_parent], 0)?;
+        let parents_json = w_parents.into_string();
+        assert!(parents_json.contains(r#""id":"g1","type":"Group"},{"id":"g2","type":"Group""#));
+        let _ = mcj1::parse(&parents_json)?;
+
+        let exact_entities: Vec<EntityRecord> = (0..HARD_MAX_ENTITIES)
+            .map(|i| EntityRecord {
+                uid: EntityUid::new("Plan", format!("p{i}")),
+                tenant: tenant.clone(),
+                parents: BTreeSet::new(),
+                attrs: BTreeMap::new(),
+            })
+            .collect();
+        let mut w_ent_exact = BoundedMcj1Writer::new(usize::MAX);
+        w_ent_exact.write_entities(&exact_entities, 0)?;
+
+        let mut over1 = exact_entities;
+        over1.push(EntityRecord {
+            uid: EntityUid::new("Plan", "extra-1"),
+            tenant: tenant.clone(),
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
+        let mut w_ent_over1 = BoundedMcj1Writer::new(usize::MAX);
+        assert_eq!(
+            w_ent_over1.write_entities(&over1, 0),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_entities"
+            })
+        );
+
+        over1.push(EntityRecord {
+            uid: EntityUid::new("Plan", "extra-2"),
+            tenant,
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
+        let mut w_ent_over2 = BoundedMcj1Writer::new(usize::MAX);
+        assert_eq!(
+            w_ent_over2.write_entities(&over1, 0),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_entities"
+            })
+        );
+
+        // usize_to_json exact MCJ1_MAX_SAFE_INT boundary (exact accepted, +1/+2/MAX rejected).
+        if let Ok(max_safe) = usize::try_from(mcj1::MCJ1_MAX_SAFE_INT) {
+            assert_eq!(
+                usize_to_json(max_safe)?,
+                JsonValue::Int(mcj1::MCJ1_MAX_SAFE_INT)
+            );
+            assert_eq!(
+                usize_to_json(max_safe + 1),
+                Err(Mcj1Error::IntegerOutOfRange)
+            );
+            assert_eq!(
+                usize_to_json(max_safe + 2),
+                Err(Mcj1Error::IntegerOutOfRange)
+            );
+        }
+        assert_eq!(usize_to_json(usize::MAX), Err(Mcj1Error::IntegerOutOfRange));
+
+        // encode_policies_json_value exact HARD_MAX_POLICIES boundary (exact accepted, +1/+2 rejected).
+        let mut policies: Vec<Policy> = (0..HARD_MAX_POLICIES)
+            .map(|i| Policy {
+                id: format!("pol-{i}"),
+                effect: PolicyEffect::Permit,
+                principal: ScopeConstraint::Any,
+                action: ScopeConstraint::Any,
+                resource: ScopeConstraint::Any,
+                condition: None,
+            })
+            .collect();
+        let encoded_exact = encode_policies_json_value(&policies)?;
+        assert!(
+            matches!(encoded_exact, JsonValue::Array(items) if items.len() == HARD_MAX_POLICIES)
+        );
+
+        policies.push(Policy {
+            id: "pol-over-1".to_owned(),
+            effect: PolicyEffect::Permit,
+            principal: ScopeConstraint::Any,
+            action: ScopeConstraint::Any,
+            resource: ScopeConstraint::Any,
+            condition: None,
+        });
+        assert_eq!(
+            encode_policies_json_value(&policies),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_policies"
+            })
+        );
+
+        policies.push(Policy {
+            id: "pol-over-2".to_owned(),
+            effect: PolicyEffect::Permit,
+            principal: ScopeConstraint::Any,
+            action: ScopeConstraint::Any,
+            resource: ScopeConstraint::Any,
+            condition: None,
+        });
+        assert_eq!(
+            encode_policies_json_value(&policies),
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_policies"
+            })
+        );
         Ok(())
     }
 }

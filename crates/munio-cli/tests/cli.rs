@@ -2,8 +2,10 @@
 
 use std::io::Cursor;
 
-use munio_authz::{AuthzInput, canonical_policies_json};
-use munio_cli::{CliIo, GatedCommandModule, MAX_PLAN_INPUT_BYTES, run_with_args};
+use munio_authz::{AuthzInput, canonical_entities_json, canonical_policies_json};
+use munio_cli::{
+    CliIo, GatedCommandModule, MAX_AUTHZ_INPUT_BYTES, MAX_PLAN_INPUT_BYTES, run_with_args,
+};
 use munio_contracts::digest::{
     AUTHZ_INPUT_DIGEST_PROFILE, CAS_OBJECT_DIGEST_PROFILE, DOMAIN_CAS_OBJECT_SHA256,
     DOMAIN_PLAN_CANONICAL_SHA512, PLAN_CANONICAL_DIGEST_PROFILE,
@@ -11,8 +13,8 @@ use munio_contracts::digest::{
 use munio_contracts::ids::MunioExitCode;
 use munio_contracts::mcj1::{JsonValue, Mcj1Error, parse};
 use munio_crypto::digest::{
-    digest_cas_object, digest_plan_canonical, sha256, sha512, try_digest_authz_policy_snapshot,
-    try_digest_authz_schema_snapshot,
+    digest_cas_object, digest_plan_canonical, sha256, sha512, try_digest_authz_entities_snapshot,
+    try_digest_authz_policy_snapshot, try_digest_authz_schema_snapshot,
 };
 
 struct DummyModule;
@@ -1978,7 +1980,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
                 }},
                 "revisions": {{
                     "expected_policy_digest": "{placeholder_hex}",
-                    "expected_schema_digest": "{placeholder_hex}"
+                    "expected_schema_digest": "{placeholder_hex}",
+                    "expected_entities_digest": "{placeholder_hex}"
                 }},
                 "budget": {{
                     "max_input_bytes": 262144,
@@ -1992,30 +1995,32 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
     };
 
     let compute_snapshot_digests =
-        |json_str: &str| -> Result<(String, String), Box<dyn std::error::Error>> {
+        |json_str: &str| -> Result<(String, String, String), Box<dyn std::error::Error>> {
             let parsed = AuthzInput::from_json_str(json_str)?;
             let policy_json = canonical_policies_json(&parsed.policies)?;
             let schema_json = parsed.schema.to_canonical_json()?;
+            let entities_json = canonical_entities_json(&parsed.entities)?;
             let pol_hex = try_digest_authz_policy_snapshot(policy_json.as_bytes())?.to_hex();
             let sch_hex = try_digest_authz_schema_snapshot(schema_json.as_bytes())?.to_hex();
-            Ok((pol_hex, sch_hex))
+            let ent_hex = try_digest_authz_entities_snapshot(entities_json.as_bytes())?.to_hex();
+            Ok((pol_hex, sch_hex, ent_hex))
         };
 
     let allow_json = make_authz_json(plan_tenant, true, "validate", "Plan", "plan-authz-1", 128);
-    let (allow_pol_hex, allow_sch_hex) = compute_snapshot_digests(&allow_json)?;
+    let (allow_pol_hex, allow_sch_hex, allow_ent_hex) = compute_snapshot_digests(&allow_json)?;
     let allow_path = dir.join("authz-allow.json");
     std::fs::write(&allow_path, allow_json.as_bytes())?;
     let allow_path_str = allow_path.to_string_lossy().into_owned();
 
     let deny_json = make_authz_json(plan_tenant, false, "validate", "Plan", "plan-authz-1", 128);
-    let (deny_pol_hex, deny_sch_hex) = compute_snapshot_digests(&deny_json)?;
+    let (deny_pol_hex, deny_sch_hex, deny_ent_hex) = compute_snapshot_digests(&deny_json)?;
     let deny_path = dir.join("authz-deny.json");
     std::fs::write(&deny_path, deny_json.as_bytes())?;
     let deny_path_str = deny_path.to_string_lossy().into_owned();
 
     let wrong_tenant_json =
         make_authz_json(other_tenant, true, "validate", "Plan", "plan-authz-1", 128);
-    let (wt_pol_hex, wt_sch_hex) = compute_snapshot_digests(&wrong_tenant_json)?;
+    let (wt_pol_hex, wt_sch_hex, wt_ent_hex) = compute_snapshot_digests(&wrong_tenant_json)?;
     let wrong_tenant_path = dir.join("authz-other-tenant.json");
     std::fs::write(&wrong_tenant_path, wrong_tenant_json.as_bytes())?;
     let wrong_tenant_str = wrong_tenant_path.to_string_lossy().into_owned();
@@ -2028,28 +2033,28 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
         ),
         1,
     );
-    let (st_pol_hex, st_sch_hex) = compute_snapshot_digests(&split_tenant_json)?;
+    let (st_pol_hex, st_sch_hex, st_ent_hex) = compute_snapshot_digests(&split_tenant_json)?;
     let split_tenant_path = dir.join("authz-split-tenant.json");
     std::fs::write(&split_tenant_path, split_tenant_json.as_bytes())?;
     let split_tenant_str = split_tenant_path.to_string_lossy().into_owned();
 
     let wrong_plan_id_json =
         make_authz_json(plan_tenant, true, "validate", "Plan", "plan-other-99", 128);
-    let (wp_pol_hex, wp_sch_hex) = compute_snapshot_digests(&wrong_plan_id_json)?;
+    let (wp_pol_hex, wp_sch_hex, wp_ent_hex) = compute_snapshot_digests(&wrong_plan_id_json)?;
     let wrong_plan_id_path = dir.join("authz-wrong-plan-id.json");
     std::fs::write(&wrong_plan_id_path, wrong_plan_id_json.as_bytes())?;
     let wrong_plan_id_str = wrong_plan_id_path.to_string_lossy().into_owned();
 
     let wrong_res_type_json =
         make_authz_json(plan_tenant, true, "validate", "User", "plan-authz-1", 128);
-    let (wrt_pol_hex, wrt_sch_hex) = compute_snapshot_digests(&wrong_res_type_json)?;
+    let (wrt_pol_hex, wrt_sch_hex, wrt_ent_hex) = compute_snapshot_digests(&wrong_res_type_json)?;
     let wrong_res_type_path = dir.join("authz-wrong-res-type.json");
     std::fs::write(&wrong_res_type_path, wrong_res_type_json.as_bytes())?;
     let wrong_res_type_str = wrong_res_type_path.to_string_lossy().into_owned();
 
     let wrong_action_json =
         make_authz_json(plan_tenant, true, "apply", "Plan", "plan-authz-1", 128);
-    let (wa_pol_hex, wa_sch_hex) = compute_snapshot_digests(&wrong_action_json)?;
+    let (wa_pol_hex, wa_sch_hex, wa_ent_hex) = compute_snapshot_digests(&wrong_action_json)?;
     let wrong_action_path = dir.join("authz-wrong-action.json");
     std::fs::write(&wrong_action_path, wrong_action_json.as_bytes())?;
     let wrong_action_str = wrong_action_path.to_string_lossy().into_owned();
@@ -2065,8 +2070,19 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
     let bad_utf8_str = bad_utf8_path.to_string_lossy().into_owned();
 
     let bad_json_path = dir.join("authz-bad.json");
-    std::fs::write(&bad_json_path, b"{\"invalid\":true}")?;
+    let overlong_bad_key = format!(r#"bad\u001b\r{}"#, "z".repeat(160));
+    std::fs::write(
+        &bad_json_path,
+        format!(r#"{{"{overlong_bad_key}":true}}"#).as_bytes(),
+    )?;
     let bad_json_str = bad_json_path.to_string_lossy().into_owned();
+
+    let oversize_authz_path = dir.join("authz-oversize.json");
+    {
+        let big_file = std::fs::File::create(&oversize_authz_path)?;
+        big_file.set_len(MAX_AUTHZ_INPUT_BYTES + 1)?;
+    }
+    let oversize_authz_str = oversize_authz_path.to_string_lossy().into_owned();
 
     // 1. Allow via space-separated flags with plan from stdin.
     let (code, out, err) = invoke(
@@ -2080,6 +2096,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             "-",
         ],
         plan_json.as_bytes(),
@@ -2108,6 +2126,7 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             "--authz-input=-",
             &format!("--expected-policy-sha256={allow_pol_hex}"),
             &format!("--expected-schema-sha256={allow_sch_hex}"),
+            &format!("--expected-entities-sha256={allow_ent_hex}"),
             &plan_path_str,
         ],
         allow_json.as_bytes(),
@@ -2127,6 +2146,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &deny_pol_hex,
             "--expected-schema-sha256",
             &deny_sch_hex,
+            "--expected-entities-sha256",
+            &deny_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2144,7 +2165,7 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
         "err: {err}"
     );
 
-    // 4. Snapshot digest mismatch (wrong policy or schema digest) -> StaleSnapshot even if JSON revisions matched.
+    // 4. Snapshot digest mismatch (wrong policy, schema, or entities digest) -> StaleSnapshot.
     let (code, out, err) = invoke(
         &[
             "self",
@@ -2156,6 +2177,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             wrong_digest_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2182,6 +2205,32 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             wrong_digest_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
+            &plan_path_str,
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::AuthDenied, "stderr: {err}");
+    assert!(
+        out.contains(r#""deny_reason":"stale_snapshot""#),
+        "out: {out}"
+    );
+
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &allow_path_str,
+            "--expected-policy-sha256",
+            &allow_pol_hex,
+            "--expected-schema-sha256",
+            &allow_sch_hex,
+            "--expected-entities-sha256",
+            wrong_digest_hex,
             &plan_path_str,
         ],
         b"",
@@ -2205,6 +2254,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &wt_pol_hex,
             "--expected-schema-sha256",
             &wt_sch_hex,
+            "--expected-entities-sha256",
+            &wt_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2230,6 +2281,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &st_pol_hex,
             "--expected-schema-sha256",
             &st_sch_hex,
+            "--expected-entities-sha256",
+            &st_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2255,6 +2308,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &wp_pol_hex,
             "--expected-schema-sha256",
             &wp_sch_hex,
+            "--expected-entities-sha256",
+            &wp_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2279,6 +2334,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &wrt_pol_hex,
             "--expected-schema-sha256",
             &wrt_sch_hex,
+            "--expected-entities-sha256",
+            &wrt_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2300,6 +2357,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &wa_pol_hex,
             "--expected-schema-sha256",
             &wa_sch_hex,
+            "--expected-entities-sha256",
+            &wa_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2322,6 +2381,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2330,7 +2391,51 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
     assert_eq!(code, MunioExitCode::ValidationError, "err: {err}");
     assert!(err.contains("invalid authorization input"), "err: {err}");
 
-    // 9. Bad UTF-8 / bad JSON / missing file.
+    // 8b. Oversized authz input (> MAX_AUTHZ_INPUT_BYTES) rejected before parsing (file and stdin).
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &oversize_authz_str,
+            "--expected-policy-sha256",
+            &allow_pol_hex,
+            "--expected-schema-sha256",
+            &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
+            &plan_path_str,
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::ValidationError, "err: {err}");
+    assert!(err.contains("exceeds maximum size"), "err: {err}");
+
+    let oversize_authz_stdin =
+        vec![b' '; usize::try_from(MAX_AUTHZ_INPUT_BYTES + 1).unwrap_or(512 * 1024 + 1)];
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input=-",
+            "--expected-policy-sha256",
+            &allow_pol_hex,
+            "--expected-schema-sha256",
+            &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
+            &plan_path_str,
+        ],
+        &oversize_authz_stdin,
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::ValidationError, "err: {err}");
+    assert!(err.contains("exceeds maximum size"), "err: {err}");
+
+    // 9. Bad UTF-8 / bad JSON (with escaped + bounded unknown field) / missing file.
     let (code, _out, err) = invoke(
         &[
             "self",
@@ -2342,6 +2447,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2361,6 +2468,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2368,6 +2477,9 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
     );
     assert_eq!(code, MunioExitCode::ValidationError, "err: {err}");
     assert!(err.contains("invalid authorization input"), "err: {err}");
+    assert!(!err.contains('\x1b'), "raw escape leaked: {err}");
+    assert!(!err.contains('\r'), "raw CR leaked: {err}");
+    assert!(err.contains("[truncated]"), "expected bounded key: {err}");
 
     let missing_str = dir
         .join("does-not-exist.json")
@@ -2384,6 +2496,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ],
         b"",
@@ -2404,6 +2518,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2415,6 +2531,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2441,6 +2559,20 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_path_str,
             "--expected-policy-sha256",
             &allow_pol_hex,
+            "--expected-schema-sha256",
+            &allow_sch_hex,
+            &plan_path_str,
+        ][..],
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &allow_path_str,
+            "--expected-policy-sha256",
+            &allow_pol_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2451,6 +2583,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_path_str,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2469,8 +2603,17 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_sch_hex,
             &plan_path_str,
         ][..],
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--expected-entities-sha256",
+            &allow_ent_hex,
+            &plan_path_str,
+        ][..],
         &["self", "plan", "validate", "--expected-policy-sha256"][..],
         &["self", "plan", "validate", "--expected-schema-sha256"][..],
+        &["self", "plan", "validate", "--expected-entities-sha256"][..],
         &[
             "self",
             "plan",
@@ -2481,6 +2624,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             "not-hex",
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2492,6 +2637,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             "--expected-policy-sha256=not-hex",
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2504,6 +2651,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             "not-hex",
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2515,6 +2664,35 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             "--expected-policy-sha256",
             &allow_pol_hex,
             "--expected-schema-sha256=not-hex",
+            "--expected-entities-sha256",
+            &allow_ent_hex,
+            &plan_path_str,
+        ][..],
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &allow_path_str,
+            "--expected-policy-sha256",
+            &allow_pol_hex,
+            "--expected-schema-sha256",
+            &allow_sch_hex,
+            "--expected-entities-sha256",
+            "not-hex",
+            &plan_path_str,
+        ][..],
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &allow_path_str,
+            "--expected-policy-sha256",
+            &allow_pol_hex,
+            "--expected-schema-sha256",
+            &allow_sch_hex,
+            "--expected-entities-sha256=not-hex",
             &plan_path_str,
         ][..],
         &[
@@ -2529,6 +2707,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2543,6 +2723,24 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_sch_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
+            &plan_path_str,
+        ][..],
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &allow_path_str,
+            "--expected-policy-sha256",
+            &allow_pol_hex,
+            "--expected-schema-sha256",
+            &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2557,6 +2755,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2570,6 +2770,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             &plan_path_str,
         ][..],
         &[
@@ -2582,6 +2784,8 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
             &allow_pol_hex,
             "--expected-schema-sha256",
             &allow_sch_hex,
+            "--expected-entities-sha256",
+            &allow_ent_hex,
             "-",
         ][..],
     ] {
@@ -2590,7 +2794,7 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
         assert!(out.is_empty(), "expected empty stdout for {bad_args:?}");
     }
 
-    // 11. Help text documents `--authz-input`, `--expected-policy-sha256`, and `--expected-schema-sha256`.
+    // 11. Help text documents `--authz-input` and all three expected snapshot digest flags.
     let (help_code, help_out, _) = invoke(&["--help"], b"", &[]);
     assert_eq!(help_code, MunioExitCode::Ok);
     assert!(help_out.contains("--authz-input"), "help: {help_out}");
@@ -2600,6 +2804,10 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
     );
     assert!(
         help_out.contains("--expected-schema-sha256"),
+        "help: {help_out}"
+    );
+    assert!(
+        help_out.contains("--expected-entities-sha256"),
         "help: {help_out}"
     );
 

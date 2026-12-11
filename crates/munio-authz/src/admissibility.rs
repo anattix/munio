@@ -11,24 +11,29 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::authz::AuthzDenyReason;
 use munio_contracts::digest::{
-    DOMAIN_AUTHZ_INPUT_SHA256_TAG, DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
-    DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, DomainTag, Sha256Digest,
+    DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG, DOMAIN_AUTHZ_INPUT_SHA256_TAG,
+    DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG, DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, DomainTag,
+    Sha256Digest,
 };
 
 use crate::model::{
-    ActionSchema, AuthzInput, EntityRecord, EntityUid, Expr, Policy, ScopeConstraint, Value,
-    canonical_policies_json,
+    ActionSchema, AuthzInput, EntityRecord, EntityUid, Expr, HARD_MAX_INPUT_BYTES, Policy,
+    ScopeConstraint, Value, canonical_entities_json_bounded, canonical_policies_json_bounded,
 };
 
 /// Canonical action entity type name.
 pub const ACTION_ENTITY_TYPE: &str = "Action";
 
-/// Validated entity index and input digest produced only when all pre-evaluation admissibility
-/// gates succeed.
+/// Validated entity index, resolved request tenants, and input digest produced only when all
+/// pre-evaluation admissibility gates succeed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AdmittedSnapshot<'a> {
     /// Indexed entity records keyed by [`EntityUid`].
     pub entities: BTreeMap<&'a EntityUid, &'a EntityRecord>,
+    /// Verified non-nil owning tenant of `request.principal`.
+    pub principal_tenant: &'a munio_contracts::ids::TenantId,
+    /// Verified non-nil owning tenant of `request.resource`.
+    pub resource_tenant: &'a munio_contracts::ids::TenantId,
     /// Domain-separated SHA-256 digest of the canonical MCJ-1 authorization input.
     pub input_digest: Sha256Digest,
 }
@@ -154,10 +159,11 @@ fn validate_schema_and_entities(
         validate_scope_constraint(&policy.resource, false, input)?;
     }
 
-    // Index entities and reject duplicates, unknown types, unknown/mistyped attrs, disallowed parent types.
+    // Index entities and reject duplicates, nil tenants, unknown types, unknown/mistyped attrs,
+    // and disallowed parent types.
     let mut entity_map = BTreeMap::new();
     for entity in &input.entities {
-        if !is_valid_uid(&entity.uid) {
+        if !is_valid_uid(&entity.uid) || entity.tenant.is_nil() {
             return Err(AuthzDenyReason::Validation);
         }
         let Some(es) = input.schema.entity_types.get(&entity.uid.entity_type) else {
@@ -186,11 +192,20 @@ fn validate_schema_and_entities(
         }
     }
 
-    // Refuse any cross-tenant parent edge among present entities.
+    // Refuse any cross-tenant parent edge or cross-tenant entity attribute reference among present
+    // entities.
     for entity in &input.entities {
         for parent in &entity.parents {
             if let Some(parent_rec) = entity_map.get(parent)
                 && parent_rec.tenant != entity.tenant
+            {
+                return Err(AuthzDenyReason::Validation);
+            }
+        }
+        for attr_val in entity.attrs.values() {
+            if let Value::Entity(ref_uid) = attr_val
+                && let Some(target_rec) = entity_map.get(ref_uid)
+                && target_rec.tenant != entity.tenant
             {
                 return Err(AuthzDenyReason::Validation);
             }
@@ -219,7 +234,80 @@ fn validate_schema_and_entities(
         }
     }
 
+    // Refuse cross-tenant entity references in request context and policy entity literals
+    // relative to the principal's tenant (excluding `request.resource`, whose cross-tenant
+    // handling belongs to post-evaluation `TenantMismatch` / `ForbidOverride` strengthening).
+    if let Some(principal_rec) = entity_map.get(&input.request.principal) {
+        for ctx_val in input.request.context.values() {
+            if let Value::Entity(ref_uid) = ctx_val
+                && let Some(target_rec) = entity_map.get(ref_uid)
+                && target_rec.tenant != principal_rec.tenant
+            {
+                return Err(AuthzDenyReason::Validation);
+            }
+        }
+        for policy in &input.policies {
+            if let Some(cond) = &policy.condition
+                && expr_has_cross_tenant_entity_literal(
+                    cond,
+                    &principal_rec.tenant,
+                    &input.request.resource,
+                    &entity_map,
+                )
+            {
+                return Err(AuthzDenyReason::Validation);
+            }
+        }
+    }
+
     Ok((entity_map, action_schema))
+}
+
+fn expr_has_cross_tenant_entity_literal(
+    root: &Expr,
+    principal_tenant: &munio_contracts::ids::TenantId,
+    request_resource: &EntityUid,
+    entity_map: &BTreeMap<&EntityUid, &EntityRecord>,
+) -> bool {
+    let mut stack: Vec<&Expr> = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Entity(uid) => {
+                if uid != request_resource
+                    && let Some(target_rec) = entity_map.get(uid)
+                    && target_rec.tenant != *principal_tenant
+                {
+                    return true;
+                }
+            }
+            Expr::GetAttr { target, .. } | Expr::HasAttr { target, .. } => {
+                stack.push(target);
+            }
+            Expr::Not(inner) => {
+                stack.push(inner);
+            }
+            Expr::In { lhs, rhs }
+            | Expr::Eq { lhs, rhs }
+            | Expr::And { lhs, rhs }
+            | Expr::Or { lhs, rhs } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            Expr::ExtensionCall { args, .. } => {
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+            Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::String(_)
+            | Expr::Principal
+            | Expr::Action
+            | Expr::Resource
+            | Expr::ContextAttr(_) => {}
+        }
+    }
+    false
 }
 
 fn has_entity_cycle(entity_map: &BTreeMap<&EntityUid, &EntityRecord>) -> bool {
@@ -260,16 +348,23 @@ fn has_entity_cycle(entity_map: &BTreeMap<&EntityUid, &EntityRecord>) -> bool {
     false
 }
 
-fn check_closure_and_context(
+fn check_closure_and_context<'a>(
     input: &AuthzInput,
-    entity_map: &BTreeMap<&EntityUid, &EntityRecord>,
+    entity_map: &BTreeMap<&'a EntityUid, &'a EntityRecord>,
     action_schema: &ActionSchema,
-) -> Result<(), AuthzDenyReason> {
-    if !entity_map.contains_key(&input.request.principal)
-        || !entity_map.contains_key(&input.request.resource)
-    {
+) -> Result<
+    (
+        &'a munio_contracts::ids::TenantId,
+        &'a munio_contracts::ids::TenantId,
+    ),
+    AuthzDenyReason,
+> {
+    let Some(principal_rec) = entity_map.get(&input.request.principal) else {
         return Err(AuthzDenyReason::IncompleteEntityClosure);
-    }
+    };
+    let Some(resource_rec) = entity_map.get(&input.request.resource) else {
+        return Err(AuthzDenyReason::IncompleteEntityClosure);
+    };
     for entity in &input.entities {
         for parent in &entity.parents {
             if !entity_map.contains_key(parent) {
@@ -297,7 +392,7 @@ fn check_closure_and_context(
             return Err(AuthzDenyReason::IncompleteContext);
         }
     }
-    Ok(())
+    Ok((&principal_rec.tenant, &resource_rec.tenant))
 }
 
 /// Iteratively walk a policy expression to check for unsupported extension calls and measure
@@ -376,10 +471,12 @@ where
     let (entity_map, action_schema) = validate_schema_and_entities(input)?;
 
     // (b) Incomplete entity closure and missing required context attributes.
-    check_closure_and_context(input, &entity_map, action_schema)?;
+    let (principal_tenant, resource_tenant) =
+        check_closure_and_context(input, &entity_map, action_schema)?;
 
-    // (c) Stale policy-set or schema snapshot revision derived directly from the input snapshot.
-    let schema_canonical = match input.schema.to_canonical_json() {
+    // (c) Stale policy-set, schema, or entity-store snapshot revision derived directly from the
+    // input snapshot via streaming bounded MCJ-1 canonicalization.
+    let schema_canonical = match input.schema.to_canonical_json_bounded(HARD_MAX_INPUT_BYTES) {
         Ok(text) => text,
         Err(_) => {
             let _ = check_unsupported_features(&input.policies)?;
@@ -397,13 +494,14 @@ where
         return Err(AuthzDenyReason::StaleSnapshot);
     }
 
-    let policies_canonical = match canonical_policies_json(&input.policies) {
-        Ok(text) => text,
-        Err(_) => {
-            let _ = check_unsupported_features(&input.policies)?;
-            return Err(AuthzDenyReason::BudgetExhausted);
-        }
-    };
+    let policies_canonical =
+        match canonical_policies_json_bounded(&input.policies, HARD_MAX_INPUT_BYTES) {
+            Ok(text) => text,
+            Err(_) => {
+                let _ = check_unsupported_features(&input.policies)?;
+                return Err(AuthzDenyReason::BudgetExhausted);
+            }
+        };
     let Ok(actual_policy_digest) = hash_domain(
         DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
         policies_canonical.as_bytes(),
@@ -415,10 +513,29 @@ where
         return Err(AuthzDenyReason::StaleSnapshot);
     }
 
+    let entities_canonical =
+        match canonical_entities_json_bounded(&input.entities, HARD_MAX_INPUT_BYTES) {
+            Ok(text) => text,
+            Err(_) => {
+                let _ = check_unsupported_features(&input.policies)?;
+                return Err(AuthzDenyReason::BudgetExhausted);
+            }
+        };
+    let Ok(actual_entities_digest) = hash_domain(
+        DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG,
+        entities_canonical.as_bytes(),
+    ) else {
+        let _ = check_unsupported_features(&input.policies)?;
+        return Err(AuthzDenyReason::BudgetExhausted);
+    };
+    if actual_entities_digest != input.revisions.expected_entities_digest {
+        return Err(AuthzDenyReason::StaleSnapshot);
+    }
+
     // (d) Unsupported language features (evaluated before budget checks per strict priority).
     let (total_ast_nodes, max_nesting_depth) = check_unsupported_features(&input.policies)?;
 
-    // (e) Budget exhaustion across all five clamped dimensions plus canonical input digesting.
+    // (e) Budget exhaustion across all five clamped dimensions plus streaming canonical digesting.
     let eff = input.budget.clamped();
     if input.policies.len() > eff.max_policies
         || input.entities.len() > eff.max_entities
@@ -428,12 +545,9 @@ where
         return Err(AuthzDenyReason::BudgetExhausted);
     }
 
-    let Ok(canonical_input) = input.to_canonical_json() else {
+    let Ok(canonical_input) = input.to_canonical_json_bounded(eff.max_input_bytes) else {
         return Err(AuthzDenyReason::BudgetExhausted);
     };
-    if canonical_input.len() > eff.max_input_bytes {
-        return Err(AuthzDenyReason::BudgetExhausted);
-    }
     let Ok(input_digest) = hash_domain(DOMAIN_AUTHZ_INPUT_SHA256_TAG, canonical_input.as_bytes())
     else {
         return Err(AuthzDenyReason::BudgetExhausted);
@@ -441,6 +555,8 @@ where
 
     Ok(AdmittedSnapshot {
         entities: entity_map,
+        principal_tenant,
+        resource_tenant,
         input_digest,
     })
 }
@@ -454,7 +570,7 @@ mod tests {
     use crate::model::{
         ActionSchema, AttrType, AuthzRequest, AuthzSchema, EntitySchema, EvalBudget,
         HARD_MAX_ENTITIES, HARD_MAX_NESTING_DEPTH, HARD_MAX_POLICIES, Policy, PolicyEffect,
-        SnapshotRevisions,
+        SnapshotRevisions, canonical_entities_json, canonical_policies_json,
     };
 
     fn test_hash_domain(tag: DomainTag<'_>, bytes: &[u8]) -> Result<Sha256Digest, ()> {
@@ -470,6 +586,7 @@ mod tests {
     fn sync_revisions(input: &mut AuthzInput) -> Result<(), Box<dyn std::error::Error>> {
         let schema_json = input.schema.to_canonical_json()?;
         let policies_json = canonical_policies_json(&input.policies)?;
+        let entities_json = canonical_entities_json(&input.entities)?;
         let expected_schema_digest = test_hash_domain(
             DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
             schema_json.as_bytes(),
@@ -480,9 +597,15 @@ mod tests {
             policies_json.as_bytes(),
         )
         .map_err(|()| "policy hash failed")?;
+        let expected_entities_digest = test_hash_domain(
+            DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG,
+            entities_json.as_bytes(),
+        )
+        .map_err(|()| "entities hash failed")?;
         input.revisions = SnapshotRevisions {
             expected_policy_digest,
             expected_schema_digest,
+            expected_entities_digest,
         };
         Ok(())
     }
@@ -564,6 +687,7 @@ mod tests {
             revisions: SnapshotRevisions {
                 expected_policy_digest: d,
                 expected_schema_digest: d,
+                expected_entities_digest: d,
             },
             budget: EvalBudget::default(),
         };
@@ -655,6 +779,37 @@ mod tests {
         assert_eq!(
             check_admissibility(&tampered_schema, &test_hash_domain),
             Err(AuthzDenyReason::StaleSnapshot)
+        );
+
+        // Mutating entities without updating expected_entities_digest MUST fail with StaleSnapshot.
+        let mut tampered_entities = valid.clone();
+        tampered_entities.entities[0]
+            .attrs
+            .insert("active".to_owned(), Value::Bool(false));
+        assert_eq!(
+            check_admissibility(&tampered_entities, &test_hash_domain),
+            Err(AuthzDenyReason::StaleSnapshot)
+        );
+
+        // Multi-MiB in-memory entity attribute fails closed with BudgetExhausted during streaming.
+        let mut huge_entities = valid.clone();
+        if let Some(us) = huge_entities.schema.entity_types.get_mut("User") {
+            us.attrs.insert("blob".to_owned(), AttrType::String);
+        }
+        huge_entities.entities[0].attrs.insert(
+            "blob".to_owned(),
+            Value::String("z".repeat(2 * 1024 * 1024)),
+        );
+        // Update schema digest so gate (c) reaches entities canonicalization.
+        let huge_schema_json = huge_entities.schema.to_canonical_json()?;
+        huge_entities.revisions.expected_schema_digest = test_hash_domain(
+            DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
+            huge_schema_json.as_bytes(),
+        )
+        .map_err(|()| "schema hash failed")?;
+        assert_eq!(
+            check_admissibility(&huge_entities, &test_hash_domain),
+            Err(AuthzDenyReason::BudgetExhausted)
         );
 
         // Deep AST (20_000 nodes) fails closed with BudgetExhausted without stack overflow.
@@ -803,7 +958,68 @@ mod tests {
         diamond.entities[0]
             .parents
             .insert(EntityUid::new("Group", "sec"));
+        sync_revisions(&mut diamond)?;
         assert!(check_admissibility(&diamond, &test_hash_domain).is_ok());
+
+        // Nil tenant on any entity is rejected at Validation.
+        let mut nil_tenant = valid.clone();
+        nil_tenant.entities[0].tenant = TenantId::nil();
+        assert_eq!(
+            check_admissibility(&nil_tenant, &test_hash_domain),
+            Err(AuthzDenyReason::Validation)
+        );
+
+        // Cross-tenant entity attribute reference is rejected at Validation.
+        let t2_ref = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac")?;
+        let mut cross_attr = valid.clone();
+        cross_attr.entities.push(EntityRecord {
+            uid: EntityUid::new("User", "bob-t2"),
+            tenant: t2_ref.clone(),
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
+        cross_attr.entities[0].attrs.insert(
+            "sponsor".to_owned(),
+            Value::Entity(EntityUid::new("User", "bob-t2")),
+        );
+        assert_eq!(
+            check_admissibility(&cross_attr, &test_hash_domain),
+            Err(AuthzDenyReason::Validation)
+        );
+
+        // Cross-tenant context entity reference is rejected at Validation.
+        let mut cross_ctx = valid.clone();
+        cross_ctx.entities.push(EntityRecord {
+            uid: EntityUid::new("User", "bob-t2"),
+            tenant: t2_ref.clone(),
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
+        cross_ctx.request.context.insert(
+            "actor".to_owned(),
+            Value::Entity(EntityUid::new("User", "bob-t2")),
+        );
+        assert_eq!(
+            check_admissibility(&cross_ctx, &test_hash_domain),
+            Err(AuthzDenyReason::Validation)
+        );
+
+        // Cross-tenant Expr::Entity literal (other than request.resource) is rejected at Validation.
+        let mut cross_lit = valid.clone();
+        cross_lit.entities.push(EntityRecord {
+            uid: EntityUid::new("User", "bob-t2"),
+            tenant: t2_ref,
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::from([("active".to_owned(), Value::Bool(true))]),
+        });
+        cross_lit.policies[0].condition = Some(Expr::HasAttr {
+            target: Box::new(Expr::Entity(EntityUid::new("User", "bob-t2"))),
+            attr: "active".to_owned(),
+        });
+        assert_eq!(
+            check_admissibility(&cross_lit, &test_hash_domain),
+            Err(AuthzDenyReason::Validation)
+        );
 
         // Missing entity referenced by parent edge, entity attr, or context attr.
         let mut missing_parent = valid.clone();
@@ -952,6 +1168,7 @@ mod tests {
         diamond.entities[0]
             .parents
             .insert(EntityUid::new("Group", "root"));
+        sync_revisions(&mut diamond)?;
         assert!(check_admissibility(&diamond, &test_hash_domain).is_ok());
 
         // Helper for asserting Validation denial on a single mutation.
