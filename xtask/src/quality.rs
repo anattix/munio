@@ -30,16 +30,18 @@ use crate::policy::{
     resolve_ambient_cargo_home_abs, resolve_cargo_executable, run_policy_check,
     validate_ambient_cargo_env_os, validate_ambient_cargo_home_dir, validate_neutral_cwd_ancestors,
 };
-#[cfg(target_os = "linux")]
-use crate::supervisor::parse_linux_proc_stat_state;
 use crate::supervisor::resolve_temp_base_dir;
 #[cfg(unix)]
 use crate::supervisor::{
-    PgidKillErrorAction, ProcessState, build_supervisor_shell_args, classify_pgid_kill_error,
-    evaluate_completed_step_outcome, read_completed_exit_code,
+    PgidKillErrorAction, ProcessGroupState, ProcessState, build_supervisor_shell_args,
+    classify_pgid_kill_error, evaluate_completed_step_outcome, read_completed_exit_code,
 };
+#[cfg(target_os = "linux")]
+use crate::supervisor::{parse_linux_proc_stat_pgid_and_state, parse_linux_proc_stat_state};
 #[cfg(all(unix, not(target_os = "linux")))]
-use crate::supervisor::{parse_unix_ps_pgid_has_live_members, parse_unix_ps_state};
+use crate::supervisor::{
+    parse_unix_ps_group_state, parse_unix_ps_pgid_has_live_members, parse_unix_ps_state,
+};
 
 fn cargo_bin() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
@@ -205,6 +207,55 @@ pub(crate) fn probe_process_state(pid: u32) -> Result<ProcessState, String> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     parse_unix_ps_state(output.status.success(), &stdout, &stderr)
         .map_err(|err| format!("`/bin/ps -o state= -p {pid}` {err}"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_process_group_state(leader_pid: u32) -> Result<ProcessGroupState, String> {
+    if probe_process_state(leader_pid)? == ProcessState::Alive {
+        return Ok(ProcessGroupState::LeaderAlive);
+    }
+    let entries = fs::read_dir("/proc").map_err(|err| format!("failed to read `/proc`: {err}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read `/proc` entry: {err}"))?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == leader_pid {
+            continue;
+        }
+        let path = format!("/proc/{pid}/stat");
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Ok(ProcessGroupState::ExitedWithLiveMembers),
+        };
+        match parse_linux_proc_stat_pgid_and_state(&contents) {
+            Ok((pgrp, ProcessState::Alive)) if pgrp == leader_pid => {
+                return Ok(ProcessGroupState::ExitedWithLiveMembers);
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(ProcessGroupState::ExitedWithLiveMembers),
+        }
+    }
+    Ok(ProcessGroupState::ExitedNoLiveMembers)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn probe_process_group_state(leader_pid: u32) -> Result<ProcessGroupState, String> {
+    let output = Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["-ax", "-o", "pid=,pgid=,state="])
+        .output()
+        .map_err(|e| format!("failed to spawn `/bin/ps -ax -o pid=,pgid=,state=`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_unix_ps_group_state(leader_pid, output.status.success(), &stdout, &stderr)
+        .map_err(|err| format!("`/bin/ps -ax -o pid=,pgid=,state=` {err}"))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]

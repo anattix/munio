@@ -8,18 +8,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ### Fixed
 - Contained `xtask/src/hygiene/git.rs` Git subprocess trees on Unix in dedicated process groups
   (`setpgid(0, 0)`, excluding descendants that call `setsid()`/`setpgid()`) with fallible
-  `std::thread::Builder::spawn` detached bounded pipe readers, an armed RAII child-teardown guard,
-  immediate single-pass exited-leader process-group cleanup (no redundant grace sleeps), and
-  fail-closed error propagation preserving teardown diagnostics across reader-start, pipe-overflow,
-  timeout, process-state probe, and process-group cleanup failures while reaping the leader (on
-  Windows/non-Unix targets, no Job Object is used and teardown kills and waits for only the direct
-  child); explicitly disabled lazy object fetching and remote transports (`GIT_NO_LAZY_FETCH=1`,
-  `GIT_ALLOW_PROTOCOL=""`), enforced fallible platform-aware `GIT_CEILING_DIRECTORIES` validation
-  before spawning Git (rejecting unrepresentable `:` on Unix or `;` on Windows instead of omitting
-  the ceiling), surfaced explicit `missing-git-object` (object-kind/OID-anchored diagnostics only)
-  and `git-repository-not-found` errors on missing history, and documented the quality-gate
-  runner's per-process address-space (`ulimit -v`), Unix `setsid()`/`setpgid()`, and Windows
-  direct-child containment boundaries in `docs/decisions/0006-quality-proofs.md`.
+  `std::thread::Builder::spawn` detached bounded pipe I/O threads, exponential-backoff process
+  polling (`15ms` to `250ms`), single-snapshot unreaped group-member probing that skips redundant
+  post-exit group kills when no live members remain, an armed-until-reaped RAII child-teardown
+  guard that preserves teardown diagnostics across every error path, and batched
+  `git cat-file --batch` historical blob scanning (up to 512 unique OIDs per invocation).
+- Disabled lazy object fetching and remote transports (`GIT_NO_LAZY_FETCH=1`,
+  `GIT_ALLOW_PROTOCOL=""`) and enforced fallible platform-aware `GIT_CEILING_DIRECTORIES`
+  validation before spawning Git (rejecting unrepresentable `:` on Unix or `;` on Windows instead
+  of omitting the ceiling).
+- Surfaced explicit `missing-git-object` (object-kind/OID-anchored diagnostics only),
+  `git-repository-not-found`, and `unrepresentable-git-ceiling` errors across commit-range
+  validation, merge-base resolution, historical blob reads, and commit-identity collection.
+- Documented the quality-gate runner's per-process address-space (`ulimit -v`), Unix
+  `setsid()`/`setpgid()`, and Windows direct-child containment boundaries (no Job Object on
+  Windows/non-Unix targets; teardown kills and waits for only the direct child) in
+  `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
 - Active matcher consumption of the pinned `technical_compound_exemption` rules from

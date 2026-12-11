@@ -149,14 +149,18 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   descendants calling `setsid()`/`setpgid()` escape group-directed teardown (`setpgid(0, 0)` /
   negative-PGID signaling). Hardened the bounded Git runner in `xtask/src/hygiene/git.rs` without
   `unsafe` code to isolate Unix Git invocations in dedicated process groups (`CommandExt::process_group(0)`),
-  start detached bounded stdout/stderr pipe readers fallibly via `std::thread::Builder::spawn`,
-  guard spawned children with an armed RAII teardown guard so early returns and unwinds tear down
-  the child before drop, preserve teardown errors alongside pipe-overflow, timeout, reader-start,
-  probe, and cleanup failures, tear down the Unix process group before reaping the direct child,
-  explicitly disable lazy object fetching and remote transports (`GIT_NO_LAZY_FETCH=1`,
-  `GIT_ALLOW_PROTOCOL=""`), bind repository discovery with `GIT_CEILING_DIRECTORIES`, and fail
-  closed with explicit `missing-git-object` and `git-repository-not-found` errors on missing
-  history or unbound paths. On Windows/non-Unix targets, the pure-std runner uses no Job Object
+  start detached bounded pipe I/O threads fallibly via `std::thread::Builder::spawn`, back off
+  process-state polling exponentially (`15ms` to `250ms`) while waiting on slow commands, probe
+  live process-group membership before reaping so normal single-process completions skip redundant
+  post-exit group kills while surviving descendants are still terminated before leader reaping,
+  batch historical blob reads through `git cat-file --batch` (up to 512 unique OIDs per command),
+  keep the RAII child-teardown guard armed until `Child::wait()` succeeds so failed waits still
+  tear down and preserve teardown diagnostics alongside pipe-overflow, timeout, I/O-thread-start,
+  probe, and cleanup failures, explicitly disable lazy object fetching and remote transports
+  (`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=""`), bind repository discovery with validated
+  `GIT_CEILING_DIRECTORIES`, and fail closed with explicit `missing-git-object`,
+  `git-repository-not-found`, and `unrepresentable-git-ceiling` errors across range validation and
+  commit-identity collection. On Windows/non-Unix targets, the pure-std runner uses no Job Object
   and teardown kills and waits for only the direct child (surviving descendants are not explicitly
   terminated and can keep detached pipe readers blocked until their pipes close or they exit;
   stronger Windows containment would require a reviewed safe Job Object wrapper).

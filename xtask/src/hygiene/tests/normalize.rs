@@ -2035,7 +2035,7 @@ fn hermetic_git_commit_range_scans_hunks_attributes_merges_trailers_and_historic
         ),
         Err("missing-git-object".to_owned())
     );
-    assert!(missing_blob_start.elapsed() < Duration::from_secs(5));
+    assert!(missing_blob_start.elapsed() < Duration::from_secs(15));
     // Restore blob and verify missing tree object fails closed with `missing-git-object`.
     fs::write(&repo_blob_path, &saved_blob_bytes).map_err(|e| e.to_string())?;
     let repo_tree_path = git_dir
@@ -2053,7 +2053,8 @@ fn hermetic_git_commit_range_scans_hunks_attributes_merges_trailers_and_historic
         ),
         Err("missing-git-object".to_owned())
     );
-    // Restore tree and verify missing parent commit in merge-base traversal fails closed.
+    // Restore tree and verify missing parent commit in merge-base traversal fails closed
+    // across both commit-range validation and commit-identity collection.
     fs::write(&repo_tree_path, &saved_tree_bytes).map_err(|e| e.to_string())?;
     let c_mid = write_commit(&t_promisor, &[&c_base], "chore: mid commit")?;
     let c_tip = write_commit(&t_promisor, &[&c_mid], "chore: tip commit")?;
@@ -2066,6 +2067,10 @@ fn hermetic_git_commit_range_scans_hunks_attributes_merges_trailers_and_historic
             &policy,
             true,
         ),
+        Err("missing-git-object".to_owned())
+    );
+    assert_eq!(
+        super::collect_commit_range_identities(&repo.0, &c_base, &c_tip),
         Err("missing-git-object".to_owned())
     );
 

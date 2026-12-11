@@ -124,6 +124,20 @@ pub(crate) enum ProcessState {
     Terminated,
 }
 
+/// Observed lifecycle state of a monitored Unix process group anchored by its unreaped leader.
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessGroupState {
+    /// The process-group leader is still executing (not a zombie or dead task).
+    LeaderAlive,
+    /// The leader has exited (zombie/dead/absent) and at least one other live member remains
+    /// in the process group (or absence of other live members could not be established).
+    ExitedWithLiveMembers,
+    /// The leader has exited (zombie/dead/absent) and zero other live members remain in the
+    /// process group.
+    ExitedNoLiveMembers,
+}
+
 /// Disposition for a non-zero `/bin/kill -s <SIG> -- -<pgid>` stderr message.
 #[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +175,36 @@ pub(crate) fn parse_linux_proc_stat_state(stat_contents: &str) -> Result<Process
         .filter(char::is_ascii_alphabetic)
         .ok_or_else(|| "malformed /proc/<pid>/stat: missing state field".to_owned())?;
     Ok(classify_unix_state_char(state_char))
+}
+
+/// Parse the process-group ID (`pgrp`) and process state from Linux `/proc/<pid>/stat`,
+/// skipping the parenthesized `comm` field via the last `')'`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_proc_stat_pgid_and_state(
+    stat_contents: &str,
+) -> Result<(u32, ProcessState), String> {
+    let close_paren = stat_contents
+        .rfind(')')
+        .ok_or_else(|| "malformed /proc/<pid>/stat: missing closing parenthesis".to_owned())?;
+    let mut fields = stat_contents[close_paren + 1..].split_whitespace();
+    let state_token = fields
+        .next()
+        .ok_or_else(|| "malformed /proc/<pid>/stat: missing state field".to_owned())?;
+    let state_char = state_token
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)
+        .ok_or_else(|| "malformed /proc/<pid>/stat: missing state field".to_owned())?;
+    let _ppid = fields
+        .next()
+        .ok_or_else(|| "malformed /proc/<pid>/stat: missing ppid field".to_owned())?;
+    let pgrp_str = fields
+        .next()
+        .ok_or_else(|| "malformed /proc/<pid>/stat: missing pgrp field".to_owned())?;
+    let pgrp = pgrp_str
+        .parse::<u32>()
+        .map_err(|_| format!("malformed /proc/<pid>/stat: invalid pgrp `{pgrp_str}`"))?;
+    Ok((pgrp, classify_unix_state_char(state_char)))
 }
 
 /// Return whether `ch` is a documented Darwin/BSD `ps(1)` secondary state modifier.
@@ -247,6 +291,68 @@ pub(crate) fn parse_unix_ps_pgid_has_live_members(
         }
     }
     Ok(false)
+}
+
+/// Inspect `/bin/ps -ax -o pid=,pgid=,state=` output on non-Linux Unix hosts to establish in
+/// one snapshot both whether `leader_pid` has exited and whether any other live member remains
+/// in process group `leader_pid`.
+///
+/// Fails closed on non-zero `ps` exit, empty output, or malformed rows.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+pub(crate) fn parse_unix_ps_group_state(
+    leader_pid: u32,
+    succeeded: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<ProcessGroupState, String> {
+    if !succeeded {
+        return Err(format!("ps failed: {}", stderr.trim()));
+    }
+    let mut saw_row = false;
+    let mut leader_state: Option<ProcessState> = None;
+    let mut other_live_member = false;
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let pid = pid_str
+            .parse::<u32>()
+            .map_err(|_| format!("malformed ps row invalid pid `{pid_str}`"))?;
+        let Some(pgid_str) = parts.next() else {
+            return Err(format!("malformed ps row missing pgid for pid {pid}"));
+        };
+        let pgid = pgid_str
+            .parse::<u32>()
+            .map_err(|_| format!("malformed ps row invalid pgid `{pgid_str}` for pid {pid}"))?;
+        saw_row = true;
+        if pid == leader_pid {
+            let Some(state_str) = parts.next() else {
+                return Err(format!("malformed ps row missing state for pid {pid}"));
+            };
+            leader_state = Some(classify_unix_ps_state_token(state_str)?);
+        } else if pgid == leader_pid {
+            let Some(state_str) = parts.next() else {
+                return Err(format!(
+                    "malformed ps row missing state for pgid {leader_pid}"
+                ));
+            };
+            if classify_unix_ps_state_token(state_str)? == ProcessState::Alive {
+                other_live_member = true;
+            }
+        }
+    }
+    if !saw_row {
+        return Err("malformed ps output: empty process table".to_owned());
+    }
+    if leader_state == Some(ProcessState::Alive) {
+        return Ok(ProcessGroupState::LeaderAlive);
+    }
+    if other_live_member {
+        Ok(ProcessGroupState::ExitedWithLiveMembers)
+    } else {
+        Ok(ProcessGroupState::ExitedNoLiveMembers)
+    }
 }
 
 /// Classify a failed `/bin/kill -s <SIG> -- -<pgid>` stderr payload according to OS semantics.
@@ -620,6 +726,76 @@ mod tests {
         );
         assert!(parse_unix_ps_pgid_has_live_members(4242, true, "  4242 9+\n", "").is_err());
         assert!(parse_unix_ps_pgid_has_live_members(4242, false, "", "ps: denied").is_err());
+
+        // Linux `/proc/<pid>/stat` (pgrp, state) parser.
+        assert_eq!(
+            parse_linux_proc_stat_pgid_and_state("4243 (sleep (nested)) S 4242 4242 4242 0 -1"),
+            Ok((4242, ProcessState::Alive))
+        );
+        assert_eq!(
+            parse_linux_proc_stat_pgid_and_state("4242 (git) Z 1 4242 4242 0 -1"),
+            Ok((4242, ProcessState::Terminated))
+        );
+        assert_eq!(
+            parse_linux_proc_stat_pgid_and_state("4244 (dead) X 1 4242 4242 0 -1"),
+            Ok((4242, ProcessState::Terminated))
+        );
+        assert!(parse_linux_proc_stat_pgid_and_state("123 (no-close S 1 123").is_err());
+        assert!(parse_linux_proc_stat_pgid_and_state("123 (empty)   ").is_err());
+        assert!(parse_linux_proc_stat_pgid_and_state("123 (bad-state) 9 1 123").is_err());
+        assert!(parse_linux_proc_stat_pgid_and_state("123 (no-ppid) S").is_err());
+        assert!(parse_linux_proc_stat_pgid_and_state("123 (no-pgrp) S 1").is_err());
+        assert!(parse_linux_proc_stat_pgid_and_state("123 (bad-pgrp) S 1 nope").is_err());
+
+        // Non-Linux Unix `ps -ax -o pid=,pgid=,state=` process-group snapshot parser.
+        assert_eq!(
+            parse_unix_ps_group_state(4242, true, "  100 100 Ss\n  4242 4242 S+\n", ""),
+            Ok(ProcessGroupState::LeaderAlive)
+        );
+        assert_eq!(
+            parse_unix_ps_group_state(
+                4242,
+                true,
+                "  100 100 Ss\n  4242 4242 ?E\n  4243 4242 S+\n",
+                ""
+            ),
+            Ok(ProcessGroupState::LeaderAlive)
+        );
+        assert_eq!(
+            parse_unix_ps_group_state(
+                4242,
+                true,
+                "\n  100 100 Ss\n  4242 4242 Z+\n  4243 4242 Z\n",
+                ""
+            ),
+            Ok(ProcessGroupState::ExitedNoLiveMembers)
+        );
+        assert_eq!(
+            parse_unix_ps_group_state(4242, true, "  100 100 Ss\n", ""),
+            Ok(ProcessGroupState::ExitedNoLiveMembers)
+        );
+        assert_eq!(
+            parse_unix_ps_group_state(
+                4242,
+                true,
+                "  100 100 Ss\n  4242 4242 Z+\n  4243 4242 S\n",
+                ""
+            ),
+            Ok(ProcessGroupState::ExitedWithLiveMembers)
+        );
+        assert_eq!(
+            parse_unix_ps_group_state(4242, true, "  100 100 Ss\n  4243 4242 ?E\n", ""),
+            Ok(ProcessGroupState::ExitedWithLiveMembers)
+        );
+        assert!(parse_unix_ps_group_state(4242, false, "  100 100 Ss\n", "ps: denied").is_err());
+        assert!(parse_unix_ps_group_state(4242, true, "   \n\n", "").is_err());
+        assert!(parse_unix_ps_group_state(4242, true, "  bad 100 S\n", "").is_err());
+        assert!(parse_unix_ps_group_state(4242, true, "  100\n", "").is_err());
+        assert!(parse_unix_ps_group_state(4242, true, "  100 bad S\n", "").is_err());
+        assert!(parse_unix_ps_group_state(4242, true, "  4242 4242\n", "").is_err());
+        assert!(parse_unix_ps_group_state(4242, true, "  4242 4242 9+\n", "").is_err());
+        assert!(parse_unix_ps_group_state(4242, true, "  4243 4242\n", "").is_err());
+        assert!(parse_unix_ps_group_state(4242, true, "  4243 4242 ?+\n", "").is_err());
     }
 
     #[test]
