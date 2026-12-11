@@ -352,6 +352,45 @@ impl fmt::Display for Sha256Digest {
     }
 }
 
+/// 48-byte SHA-384 digest value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sha384Digest([u8; 48]);
+
+impl Sha384Digest {
+    /// Construct from raw 48-byte digest output.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 48]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the raw 48-byte digest.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 48] {
+        &self.0
+    }
+
+    /// Format as a 96-character lowercase hex string.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        encode_lower_hex(&self.0)
+    }
+
+    /// Parse a strict 96-character lowercase hex string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DigestParseError`] if length or hex characters are invalid.
+    pub fn from_hex(hex: &str) -> Result<Self, DigestParseError> {
+        decode_lower_hex::<48>(hex).map(Self)
+    }
+}
+
+impl fmt::Display for Sha384Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
 /// 64-byte SHA-512 digest value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sha512Digest([u8; 64]);
@@ -510,6 +549,19 @@ mod tests {
         assert_eq!(
             format!("{}", DigestParseError::InvalidHexByte { index: 10 }),
             "invalid lowercase hex byte at index 10"
+        );
+
+        let h384 = format!("{h256}0123456789abcdef0123456789abcdef");
+        let d384 = Sha384Digest::from_hex(&h384)?;
+        assert_eq!(d384.to_hex(), h384);
+        assert_eq!(format!("{d384}"), h384);
+        assert_eq!(Sha384Digest::from_bytes(*d384.as_bytes()), d384);
+        assert_eq!(
+            Sha384Digest::from_hex("abcd"),
+            Err(DigestParseError::InvalidLength {
+                expected: 96,
+                actual: 4,
+            })
         );
 
         let h512 = format!("{h256}{h256}");

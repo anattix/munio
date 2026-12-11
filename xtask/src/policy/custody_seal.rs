@@ -12,6 +12,7 @@ use super::{extract_toml_array, unquote_toml_string};
 
 pub(super) const CUSTODY_SEAL_GATE_CRATE: &str = "munio-contracts";
 pub(super) const CUSTODY_SEAL_GATE_FEATURE: &str = "custody-seal-gate";
+const CUSTODY_PACKAGE_NAME: &str = "munio-custody";
 
 fn parse_custody_seal_gate_allowlist(gates_toml: &str) -> Result<BTreeSet<String>, String> {
     let array_body = extract_toml_array(gates_toml, "gates.custody_seal_gate", "allowed_crates")
@@ -2193,6 +2194,642 @@ fn validate_custody_seal_source_usage_with_budget(
         };
         validate_package_targets_for_custody_seal(pkg, pkg_dir, graph.target_directory.as_deref())?;
         scan_crate_dir_for_custody_seal_usage(
+            pkg_dir,
+            graph.target_directory.as_deref(),
+            &mut budget,
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct BackendSealCounts {
+    sealed_mods: usize,
+    backend_traits: usize,
+    production_backend_impls: usize,
+    production_sealed_impls: usize,
+}
+
+fn validate_sealed_module_body(after_lbrace: &str) -> Result<&str, String> {
+    let mut rest = after_lbrace;
+    while let Some((tok, next_rest)) = next_rust_token(rest)? {
+        if tok == RustToken::Punct('#') {
+            let Some((RustToken::Punct('['), after_lb)) = next_rust_token(next_rest)? else {
+                return Err("invalid-custody-backend-seal".to_owned());
+            };
+            let (kind, after_attr) = parse_protection_outer_attr(after_lb)?;
+            if kind != ProtectionAttrKind::Doc {
+                return Err("invalid-custody-backend-seal".to_owned());
+            }
+            rest = after_attr;
+            continue;
+        }
+        if tok
+            != (RustToken::Ident {
+                text: "pub",
+                raw: false,
+            })
+        {
+            return Err("invalid-custody-backend-seal".to_owned());
+        }
+        let Some((
+            RustToken::Ident {
+                text: "trait",
+                raw: false,
+            },
+            after_trait,
+        )) = next_rust_token(next_rest)?
+        else {
+            return Err("invalid-custody-backend-seal".to_owned());
+        };
+        let Some((
+            RustToken::Ident {
+                text: "Sealed",
+                raw: false,
+            },
+            after_name,
+        )) = next_rust_token(after_trait)?
+        else {
+            return Err("invalid-custody-backend-seal".to_owned());
+        };
+        let Some((RustToken::Punct('{'), after_trait_lb)) = next_rust_token(after_name)? else {
+            return Err("invalid-custody-backend-seal".to_owned());
+        };
+        let Some((RustToken::Punct('}'), after_trait_rb)) = next_rust_token(after_trait_lb)? else {
+            return Err("invalid-custody-backend-seal".to_owned());
+        };
+        let Some((RustToken::Punct('}'), after_mod_rb)) = next_rust_token(after_trait_rb)? else {
+            return Err("invalid-custody-backend-seal".to_owned());
+        };
+        return Ok(after_mod_rb);
+    }
+    Err("invalid-custody-backend-seal".to_owned())
+}
+
+type ParsedImplHeader<'a> = (Option<(&'a str, bool)>, &'a str);
+
+fn parse_impl_trait_and_target(after_impl: &str) -> Result<ParsedImplHeader<'_>, String> {
+    let mut rest = after_impl;
+    // Skip optional `impl<...>` generic parameter list.
+    if let Some((RustToken::Punct('<'), mut gen_rest)) = next_rust_token(rest)? {
+        let mut angle_depth: usize = 1;
+        let mut group_depth: usize = 0;
+        while let Some((tok, next_rest)) = next_rust_token(gen_rest)? {
+            gen_rest = next_rest;
+            match tok {
+                RustToken::Punct('(' | '[') => group_depth = group_depth.saturating_add(1),
+                RustToken::Punct(')' | ']') => group_depth = group_depth.saturating_sub(1),
+                RustToken::Punct('<') if group_depth == 0 => {
+                    angle_depth = angle_depth.saturating_add(1);
+                }
+                RustToken::Punct('>') if group_depth == 0 => {
+                    angle_depth -= 1;
+                    if angle_depth == 0 {
+                        rest = gen_rest;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if angle_depth != 0 {
+            return Err("invalid-custody-backend-seal".to_owned());
+        }
+    }
+
+    let mut angle_depth: usize = 0;
+    let mut group_depth: usize = 0;
+    let mut last_depth0_ident: Option<&str> = None;
+    let mut after_for: Option<&str> = None;
+    while let Some((tok, next_rest)) = next_rust_token(rest)? {
+        rest = next_rest;
+        match tok {
+            RustToken::Punct('(' | '[') => group_depth = group_depth.saturating_add(1),
+            RustToken::Punct(')' | ']') => {
+                if group_depth == 0 {
+                    return Ok((None, after_impl));
+                }
+                group_depth -= 1;
+            }
+            RustToken::Punct('<') if group_depth == 0 => {
+                angle_depth = angle_depth.saturating_add(1);
+            }
+            RustToken::Punct('>') if group_depth == 0 => {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            RustToken::Punct('{' | ';' | ',' | '=') if group_depth == 0 && angle_depth == 0 => {
+                return Ok((None, after_impl));
+            }
+            RustToken::Ident {
+                text: "for",
+                raw: false,
+            } if group_depth == 0 && angle_depth == 0 => {
+                if !matches!(next_rust_token(rest)?, Some((RustToken::Punct('<'), _))) {
+                    after_for = Some(rest);
+                    break;
+                }
+            }
+            RustToken::Ident { text, .. } if group_depth == 0 && angle_depth == 0 => {
+                last_depth0_ident = Some(text);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(mut target_rest) = after_for else {
+        return Ok((None, after_impl));
+    };
+    let mut target_tokens: usize = 0;
+    let mut target_is_stop_gate = false;
+    let mut target_group_depth: usize = 0;
+    while let Some((tok, next_rest)) = next_rust_token(target_rest)? {
+        target_rest = next_rest;
+        match tok {
+            RustToken::Punct('(' | '[') => {
+                target_group_depth = target_group_depth.saturating_add(1);
+                target_tokens = target_tokens.saturating_add(1);
+                target_is_stop_gate = false;
+            }
+            RustToken::Punct(')' | ']') => {
+                target_group_depth = target_group_depth.saturating_sub(1);
+                target_tokens = target_tokens.saturating_add(1);
+                target_is_stop_gate = false;
+            }
+            RustToken::Punct('{' | ';') if target_group_depth == 0 => {
+                let exact_stop_gate = target_tokens == 1 && target_is_stop_gate;
+                return Ok((
+                    last_depth0_ident.map(|trait_ident| (trait_ident, exact_stop_gate)),
+                    target_rest,
+                ));
+            }
+            RustToken::Ident {
+                text: "ProductionHqcStopGate",
+                raw: false,
+            } => {
+                target_tokens = target_tokens.saturating_add(1);
+                target_is_stop_gate = target_tokens == 1;
+            }
+            _ => {
+                target_tokens = target_tokens.saturating_add(1);
+                target_is_stop_gate = false;
+            }
+        }
+    }
+    Err("invalid-custody-backend-seal".to_owned())
+}
+
+fn validate_custody_protection_backend_source(
+    source: &str,
+    file_dir: Option<&Path>,
+    cargo_target_dir: Option<&Path>,
+) -> Result<(), String> {
+    validate_rust_source_with_mode(
+        source,
+        file_dir,
+        cargo_target_dir,
+        RestrictedIdentMode::ForbidIncludeOnly,
+    )?;
+    let mut rest = strip_rust_bom_and_shebang(source);
+    let mut pending_attrs = ProtectionItemAttrs::new();
+    let mut saw_pub = false;
+    let mut counts = BackendSealCounts::default();
+
+    while let Some((tok, next_rest)) = next_rust_token(rest)? {
+        if tok == RustToken::Punct('#') {
+            match next_rust_token(next_rest)? {
+                Some((RustToken::Punct('['), after_lb)) => {
+                    let (kind, after_attr) = parse_protection_outer_attr(after_lb)?;
+                    pending_attrs.record(kind);
+                    rest = after_attr;
+                    continue;
+                }
+                Some((RustToken::Punct('!'), after_bang)) => {
+                    let Some((RustToken::Punct('['), after_lb)) = next_rust_token(after_bang)?
+                    else {
+                        return Err("invalid-custody-backend-seal".to_owned());
+                    };
+                    rest = skip_balanced_rust_group(after_lb, '[', ']')?;
+                    continue;
+                }
+                _ => return Err("invalid-custody-backend-seal".to_owned()),
+            }
+        }
+
+        if pending_attrs.is_exact_cfg_test() {
+            rest = skip_cfg_test_item(rest)?;
+            pending_attrs = ProtectionItemAttrs::new();
+            saw_pub = false;
+            continue;
+        }
+
+        let item_has_cfg = pending_attrs.has_other_cfg || pending_attrs.has_cfg_gate;
+        match tok {
+            RustToken::Ident {
+                text: "pub",
+                raw: false,
+            } => {
+                saw_pub = true;
+                rest = if let Some((RustToken::Punct('('), after_lp)) = next_rust_token(next_rest)?
+                {
+                    skip_balanced_rust_group(after_lp, '(', ')')?
+                } else {
+                    next_rest
+                };
+            }
+            RustToken::Ident {
+                text: "mod",
+                raw: false,
+            } => {
+                let Some((RustToken::Ident { text: mod_name, .. }, after_name)) =
+                    next_rust_token(next_rest)?
+                else {
+                    return Err("invalid-custody-backend-seal".to_owned());
+                };
+                match next_rust_token(after_name)? {
+                    Some((RustToken::Punct(';'), _)) => {
+                        return Err("unauthorized-custody-backend-submodule".to_owned());
+                    }
+                    Some((RustToken::Punct('{'), after_lb)) if mod_name == "sealed" => {
+                        if saw_pub || item_has_cfg {
+                            return Err("invalid-custody-backend-seal".to_owned());
+                        }
+                        rest = validate_sealed_module_body(after_lb)?;
+                        counts.sealed_mods = counts.sealed_mods.saturating_add(1);
+                    }
+                    Some((RustToken::Punct('{'), after_lb)) => {
+                        rest = after_lb;
+                    }
+                    _ => return Err("invalid-custody-backend-seal".to_owned()),
+                }
+                pending_attrs = ProtectionItemAttrs::new();
+                saw_pub = false;
+            }
+            RustToken::Ident {
+                text: "trait",
+                raw: false,
+            } => {
+                if let Some((RustToken::Ident { text: name, .. }, after_name)) =
+                    next_rust_token(next_rest)?
+                {
+                    if name == "ProtectedEnvelopeBackend" {
+                        if !saw_pub || item_has_cfg {
+                            return Err("invalid-custody-backend-seal".to_owned());
+                        }
+                        let Some((RustToken::Punct(':'), after_colon)) =
+                            next_rust_token(after_name)?
+                        else {
+                            return Err("invalid-custody-backend-seal".to_owned());
+                        };
+                        let Some((
+                            RustToken::Ident {
+                                text: "sealed",
+                                raw: false,
+                            },
+                            after_mod,
+                        )) = next_rust_token(after_colon)?
+                        else {
+                            return Err("invalid-custody-backend-seal".to_owned());
+                        };
+                        let Some((RustToken::Punct(':'), after_c1)) = next_rust_token(after_mod)?
+                        else {
+                            return Err("invalid-custody-backend-seal".to_owned());
+                        };
+                        let Some((RustToken::Punct(':'), after_c2)) = next_rust_token(after_c1)?
+                        else {
+                            return Err("invalid-custody-backend-seal".to_owned());
+                        };
+                        let Some((
+                            RustToken::Ident {
+                                text: "Sealed",
+                                raw: false,
+                            },
+                            after_sealed,
+                        )) = next_rust_token(after_c2)?
+                        else {
+                            return Err("invalid-custody-backend-seal".to_owned());
+                        };
+                        match next_rust_token(after_sealed)? {
+                            Some((RustToken::Punct('{' | '+'), _))
+                            | Some((
+                                RustToken::Ident {
+                                    text: "where",
+                                    raw: false,
+                                },
+                                _,
+                            )) => {}
+                            _ => return Err("invalid-custody-backend-seal".to_owned()),
+                        }
+                        counts.backend_traits = counts.backend_traits.saturating_add(1);
+                    } else if name == "Sealed" {
+                        return Err("invalid-custody-backend-seal".to_owned());
+                    }
+                }
+                pending_attrs = ProtectionItemAttrs::new();
+                saw_pub = false;
+                rest = next_rest;
+            }
+            RustToken::Ident {
+                text: "use",
+                raw: false,
+            } => {
+                if !matches!(
+                    next_rust_token(next_rest)?,
+                    Some((RustToken::Punct('<'), _))
+                ) {
+                    let mut use_rest = next_rest;
+                    while let Some((use_tok, after_use)) = next_rust_token(use_rest)? {
+                        use_rest = after_use;
+                        match use_tok {
+                            RustToken::Punct(';') => break,
+                            RustToken::Ident { text, .. }
+                                if text == "sealed"
+                                    || text == "ProtectedEnvelopeBackend"
+                                    || (saw_pub && text == "Sealed") =>
+                            {
+                                return Err("invalid-custody-backend-seal".to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    rest = use_rest;
+                } else {
+                    rest = next_rest;
+                }
+                pending_attrs = ProtectionItemAttrs::new();
+                saw_pub = false;
+            }
+            RustToken::Ident {
+                text: "type",
+                raw: false,
+            } => {
+                let mut type_rest = next_rest;
+                while let Some((type_tok, after_type)) = next_rust_token(type_rest)? {
+                    type_rest = after_type;
+                    match type_tok {
+                        RustToken::Punct(';') => break,
+                        RustToken::Ident { text, .. }
+                            if text == "sealed" || text == "ProtectedEnvelopeBackend" =>
+                        {
+                            return Err("invalid-custody-backend-seal".to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                pending_attrs = ProtectionItemAttrs::new();
+                saw_pub = false;
+                rest = type_rest;
+            }
+            RustToken::Ident {
+                text: "impl",
+                raw: false,
+            } => {
+                let (parsed_impl, after_impl_hdr) = parse_impl_trait_and_target(next_rest)?;
+                if let Some((trait_ident, is_stop_gate)) = parsed_impl {
+                    if trait_ident == "ProtectedEnvelopeBackend" {
+                        if !is_stop_gate || item_has_cfg {
+                            return Err("unauthorized-custody-backend-impl".to_owned());
+                        }
+                        counts.production_backend_impls =
+                            counts.production_backend_impls.saturating_add(1);
+                    } else if trait_ident == "Sealed" {
+                        if !is_stop_gate || item_has_cfg {
+                            return Err("unauthorized-custody-backend-impl".to_owned());
+                        }
+                        counts.production_sealed_impls =
+                            counts.production_sealed_impls.saturating_add(1);
+                    }
+                }
+                pending_attrs = ProtectionItemAttrs::new();
+                saw_pub = false;
+                rest = after_impl_hdr;
+            }
+            _ => {
+                pending_attrs = ProtectionItemAttrs::new();
+                saw_pub = false;
+                rest = next_rest;
+            }
+        }
+    }
+
+    if counts.sealed_mods != 1
+        || counts.backend_traits != 1
+        || counts.production_backend_impls != 1
+        || counts.production_sealed_impls != 1
+    {
+        return Err("invalid-custody-backend-seal".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_non_protection_backend_source(source: &str) -> Result<(), String> {
+    let mut rest = strip_rust_bom_and_shebang(source);
+    while let Some((tok, next_rest)) = next_rust_token(rest)? {
+        match tok {
+            RustToken::Ident {
+                text: "trait",
+                raw: false,
+            } => {
+                if let Some((
+                    RustToken::Ident {
+                        text: "ProtectedEnvelopeBackend",
+                        ..
+                    },
+                    _,
+                )) = next_rust_token(next_rest)?
+                {
+                    return Err("unauthorized-custody-backend-impl".to_owned());
+                }
+                rest = next_rest;
+            }
+            RustToken::Ident {
+                text: "use",
+                raw: false,
+            } => {
+                if !matches!(
+                    next_rust_token(next_rest)?,
+                    Some((RustToken::Punct('<'), _))
+                ) {
+                    let mut use_rest = next_rest;
+                    let mut prev_was_backend = false;
+                    while let Some((use_tok, after_use)) = next_rust_token(use_rest)? {
+                        use_rest = after_use;
+                        match use_tok {
+                            RustToken::Punct(';') => break,
+                            RustToken::Ident {
+                                text: "ProtectedEnvelopeBackend",
+                                ..
+                            } => {
+                                prev_was_backend = true;
+                            }
+                            RustToken::Ident {
+                                text: "as",
+                                raw: false,
+                            } if prev_was_backend => {
+                                return Err("unauthorized-custody-backend-impl".to_owned());
+                            }
+                            _ => {
+                                prev_was_backend = false;
+                            }
+                        }
+                    }
+                    rest = use_rest;
+                } else {
+                    rest = next_rest;
+                }
+            }
+            RustToken::Ident {
+                text: "impl",
+                raw: false,
+            } => {
+                let (parsed_impl, after_impl_hdr) = parse_impl_trait_and_target(next_rest)?;
+                if matches!(parsed_impl, Some(("ProtectedEnvelopeBackend", _))) {
+                    return Err("unauthorized-custody-backend-impl".to_owned());
+                }
+                rest = after_impl_hdr;
+            }
+            _ => {
+                rest = next_rest;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_custody_dir_for_backend_seal(
+    dir: &Path,
+    canonical_protection_rs: &Path,
+    cargo_target_dir: Option<&Path>,
+    budget: &mut CustodySealSourceBudget,
+    saw_protection_rs: &mut bool,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            return Err("symlink-in-custody-seal-source-scan".to_owned());
+        }
+        if file_type.is_dir() {
+            if let Some(target_dir) = cargo_target_dir
+                && canonical_or_raw_path(&path) == target_dir
+            {
+                continue;
+            }
+            scan_custody_dir_for_backend_seal(
+                &path,
+                canonical_protection_rs,
+                cargo_target_dir,
+                budget,
+                saw_protection_rs,
+            )?;
+        } else if file_type.is_file() && classify_rust_source_extension(&path)? {
+            let content = read_custody_seal_source_bounded(&path, budget)?;
+            if canonical_or_raw_path(&path) == canonical_protection_rs {
+                *saw_protection_rs = true;
+                validate_custody_protection_backend_source(&content, Some(dir), cargo_target_dir)?;
+            } else {
+                validate_rust_source_with_mode(
+                    &content,
+                    Some(dir),
+                    cargo_target_dir,
+                    RestrictedIdentMode::ForbidIncludeOnly,
+                )?;
+                validate_non_protection_backend_source(&content)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_non_custody_dir_for_backend_seal(
+    dir: &Path,
+    cargo_target_dir: Option<&Path>,
+    budget: &mut CustodySealSourceBudget,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            return Err("symlink-in-custody-seal-source-scan".to_owned());
+        }
+        if file_type.is_dir() {
+            if let Some(target_dir) = cargo_target_dir
+                && canonical_or_raw_path(&path) == target_dir
+            {
+                continue;
+            }
+            scan_non_custody_dir_for_backend_seal(&path, cargo_target_dir, budget)?;
+        } else if file_type.is_file() && classify_rust_source_extension(&path)? {
+            let content = read_custody_seal_source_bounded(&path, budget)?;
+            validate_non_protection_backend_source(&content)?;
+        }
+    }
+    Ok(())
+}
+
+/// Enforce that `munio-custody`'s `ProtectedEnvelopeBackend` trait remains sealed behind private
+/// `mod sealed { pub trait Sealed {} }` and that `ProductionHqcStopGate` is the sole non-test
+/// workspace implementor of `ProtectedEnvelopeBackend` and `sealed::Sealed`.
+pub(crate) fn validate_custody_protected_backend_seal(
+    cargo_metadata_json: &str,
+) -> Result<(), String> {
+    let mut budget = CustodySealSourceBudget::default_limits();
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let graph = parse_cargo_metadata_graph(&parsed)?;
+    let (_, member_dirs) = validate_custody_seal_metadata_boundary(&graph)?;
+
+    let mut custody_pkg: Option<&MetadataPackage<'_>> = None;
+    for pkg in &graph.packages {
+        if pkg.name == CUSTODY_PACKAGE_NAME {
+            if custody_pkg.is_some() {
+                return Err("duplicate-munio-custody-package".to_owned());
+            }
+            if !member_dirs.contains_key(pkg.id) {
+                return Err("missing-munio-custody-package".to_owned());
+            }
+            custody_pkg = Some(pkg);
+        }
+    }
+    let custody_pkg = custody_pkg.ok_or_else(|| "missing-munio-custody-package".to_owned())?;
+    let custody_dir = member_dirs
+        .get(custody_pkg.id)
+        .ok_or_else(|| "missing-package-manifest-path".to_owned())?;
+    validate_package_targets_for_custody_seal(
+        custody_pkg,
+        custody_dir,
+        graph.target_directory.as_deref(),
+    )?;
+
+    let canonical_protection_rs = canonical_or_raw_path(&custody_dir.join("src/protection.rs"));
+    let mut saw_protection_rs = false;
+    scan_custody_dir_for_backend_seal(
+        custody_dir,
+        &canonical_protection_rs,
+        graph.target_directory.as_deref(),
+        &mut budget,
+        &mut saw_protection_rs,
+    )?;
+    if !saw_protection_rs {
+        return Err("missing-custody-backend-protection-source".to_owned());
+    }
+
+    for pkg in &graph.packages {
+        if pkg.id == custody_pkg.id {
+            continue;
+        }
+        let Some(pkg_dir) = member_dirs.get(pkg.id) else {
+            continue;
+        };
+        validate_package_targets_for_custody_seal(pkg, pkg_dir, graph.target_directory.as_deref())?;
+        scan_non_custody_dir_for_backend_seal(
             pkg_dir,
             graph.target_directory.as_deref(),
             &mut budget,
@@ -5495,6 +6132,391 @@ impl Sealed {\n\
                 "metadata parser must fail closed on malformed payload: {bad_json}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn custody_protected_backend_seal_enforces_sealed_trait_and_sole_stop_gate_impl()
+    -> Result<(), String> {
+        let valid_protection = "\
+            #![forbid(unsafe_code)]\n\
+            use munio_contracts::protection::Sealed;\n\
+            mod sealed {\n\
+                /// Private marker trait.\n\
+                pub trait Sealed {}\n\
+            }\n\
+            pub trait ProtectedEnvelopeBackend: sealed::Sealed {\n\
+                fn availability(&self) -> bool;\n\
+            }\n\
+            pub struct ProductionHqcStopGate;\n\
+            impl sealed::Sealed for ProductionHqcStopGate {}\n\
+            impl ProtectedEnvelopeBackend for ProductionHqcStopGate {\n\
+                fn availability(&self) -> bool { false }\n\
+            }\n\
+            pub(crate) fn helper(b: impl ProtectedEnvelopeBackend) -> impl Copy + use<'_> {\n\
+                let _ = &b;\n\
+                ()\n\
+            }\n\
+            #[cfg(kani)]\n\
+            mod kani_proofs {\n\
+                trait Dummy {}\n\
+                struct S;\n\
+                impl<T: for<'a> Fn(&'a u8)> Dummy for (S, T) {}\n\
+            }\n\
+            #[cfg(test)]\n\
+            mod tests {\n\
+                use super::*;\n\
+                struct TestBackend;\n\
+                impl sealed::Sealed for TestBackend {}\n\
+                impl ProtectedEnvelopeBackend for TestBackend {\n\
+                    fn availability(&self) -> bool { true }\n\
+                }\n\
+            }\n";
+
+        assert_eq!(
+            validate_custody_protection_backend_source(valid_protection, None, None),
+            Ok(())
+        );
+
+        let base_invalid_cases = [
+            // Public `mod sealed` leaks the seal trait.
+            valid_protection.replace("mod sealed {", "pub mod sealed {"),
+            // Cfg-gated `mod sealed`.
+            valid_protection.replace("mod sealed {", "#[cfg(feature = \"x\")]\nmod sealed {"),
+            // Non-empty `Sealed` trait body.
+            valid_protection.replace("pub trait Sealed {}", "pub trait Sealed { fn f(&self); }"),
+            // Non-pub `Sealed` trait.
+            valid_protection.replace("pub trait Sealed {}", "trait Sealed {}"),
+            // Non-doc attr inside `mod sealed`.
+            valid_protection.replace("/// Private marker trait.", "#[allow(dead_code)]"),
+            // Missing `: sealed::Sealed` supertrait bound.
+            valid_protection.replace(
+                "pub trait ProtectedEnvelopeBackend: sealed::Sealed {",
+                "pub trait ProtectedEnvelopeBackend {",
+            ),
+            // Non-pub `ProtectedEnvelopeBackend`.
+            valid_protection.replace(
+                "pub trait ProtectedEnvelopeBackend: sealed::Sealed {",
+                "trait ProtectedEnvelopeBackend: sealed::Sealed {",
+            ),
+            // Cfg-gated `ProtectedEnvelopeBackend`.
+            valid_protection.replace(
+                "pub trait ProtectedEnvelopeBackend: sealed::Sealed {",
+                "#[cfg(feature = \"x\")]\npub trait ProtectedEnvelopeBackend: sealed::Sealed {",
+            ),
+            // Shadow `trait Sealed` outside `mod sealed`.
+            format!("{valid_protection}\npub trait Sealed {{}}\n"),
+            // Re-exporting or aliasing `sealed` or `ProtectedEnvelopeBackend`.
+            format!("{valid_protection}\npub use sealed::Sealed;\n"),
+            format!("{valid_protection}\nuse sealed::Sealed as Alias;\n"),
+            format!("{valid_protection}\nuse self::ProtectedEnvelopeBackend as Alias;\n"),
+            format!("{valid_protection}\ntype Alias = dyn ProtectedEnvelopeBackend;\n"),
+            // Duplicate production impl (count == 2).
+            format!(
+                "{valid_protection}\nimpl ProtectedEnvelopeBackend for ProductionHqcStopGate {{ fn availability(&self) -> bool {{ true }} }}\n"
+            ),
+            // Missing `impl sealed::Sealed`.
+            valid_protection.replace("impl sealed::Sealed for ProductionHqcStopGate {}", ""),
+        ];
+        for bad in &base_invalid_cases {
+            assert_eq!(
+                validate_custody_protection_backend_source(bad, None, None),
+                Err("invalid-custody-backend-seal".to_owned()),
+                "expected invalid-custody-backend-seal for:\n{bad}"
+            );
+        }
+
+        // External submodule in protection.rs fails closed.
+        assert_eq!(
+            validate_custody_protection_backend_source(
+                &format!("{valid_protection}\nmod extra;\n"),
+                None,
+                None
+            ),
+            Err("unauthorized-custody-backend-submodule".to_owned())
+        );
+
+        // Unauthorized non-test backend or sealed impls (top-level, generic, function-nested,
+        // where-clause, or cfg-gated) fail closed.
+        for bad_impl in [
+            format!(
+                "{valid_protection}\nstruct Evil;\nimpl sealed::Sealed for Evil {{}}\n"
+            ),
+            format!(
+                "{valid_protection}\nstruct Evil;\nimpl ProtectedEnvelopeBackend for Evil {{ fn availability(&self) -> bool {{ true }} }}\n"
+            ),
+            format!(
+                "{valid_protection}\nfn leak() {{ struct Evil; impl sealed::Sealed for Evil {{}} }}\n"
+            ),
+            format!(
+                "{valid_protection}\nstruct Evil<T>(T);\nimpl<T> ProtectedEnvelopeBackend for Evil<T> {{ fn availability(&self) -> bool {{ true }} }}\n"
+            ),
+            valid_protection.replace(
+                "impl sealed::Sealed for ProductionHqcStopGate {}",
+                "impl sealed::Sealed for ProductionHqcStopGate where (): Copy {}",
+            ),
+            valid_protection.replace(
+                "impl ProtectedEnvelopeBackend for ProductionHqcStopGate {",
+                "#[cfg(feature = \"x\")]\nimpl ProtectedEnvelopeBackend for ProductionHqcStopGate {",
+            ),
+        ] {
+            assert_eq!(
+                validate_custody_protection_backend_source(&bad_impl, None, None),
+                Err("unauthorized-custody-backend-impl".to_owned()),
+                "expected unauthorized-custody-backend-impl for:\n{bad_impl}"
+            );
+        }
+
+        // Non-protection sources reject trait shadowing, alias imports, and impls, while allowing
+        // plain re-exports and `impl ProtectedEnvelopeBackend` in parameter/return positions.
+        assert_eq!(
+            validate_non_protection_backend_source(
+                "pub use protection::{ProtectedEnvelopeBackend, ProductionHqcStopGate};\n\
+                 pub fn call(b: &impl ProtectedEnvelopeBackend) -> impl Copy + use<'_> { let _ = b; () }\n"
+            ),
+            Ok(())
+        );
+        for bad_ext in [
+            "impl munio_custody::ProtectedEnvelopeBackend for Fake {}\n",
+            "impl<T> ProtectedEnvelopeBackend for Fake<T> {}\n",
+            "pub trait ProtectedEnvelopeBackend {}\n",
+            "use munio_custody::ProtectedEnvelopeBackend as B;\n",
+        ] {
+            assert_eq!(
+                validate_non_protection_backend_source(bad_ext),
+                Err("unauthorized-custody-backend-impl".to_owned()),
+                "expected unauthorized-custody-backend-impl for external source:\n{bad_ext}"
+            );
+        }
+
+        // End-to-end workspace metadata scan: valid workspace passes, external impl fails,
+        // missing `src/protection.rs` fails, missing/duplicate `munio-custody` fails.
+        let temp_dir = create_private_temp_dir("munio-backend-seal")?;
+        let root = temp_dir.path();
+        let contracts_dir = root.join("crates/munio-contracts");
+        let custody_dir = root.join("crates/munio-custody");
+        let consumer_dir = root.join("crates/munio-consumer");
+        let target_dir = root.join("target");
+        for dir in [
+            contracts_dir.join("src"),
+            custody_dir.join("src"),
+            consumer_dir.join("src"),
+            target_dir.clone(),
+        ] {
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
+        fs::write(contracts_dir.join("src/lib.rs"), "pub mod protection;\n")
+            .map_err(|e| e.to_string())?;
+        fs::write(
+            contracts_dir.join("src/protection.rs"),
+            MINIMAL_VALID_PROTECTION_RS,
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            custody_dir.join("src/lib.rs"),
+            "pub mod protection;\npub use protection::ProtectedEnvelopeBackend;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(custody_dir.join("src/protection.rs"), valid_protection)
+            .map_err(|e| e.to_string())?;
+        fs::write(consumer_dir.join("src/lib.rs"), "pub fn ok() {}\n")
+            .map_err(|e| e.to_string())?;
+
+        let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+        let meta_json = format!(
+            r#"{{
+                "workspace_root": "{root}",
+                "target_directory": "{target}",
+                "workspace_members": ["ws:munio-contracts", "ws:munio-custody", "ws:munio-consumer"],
+                "packages": [
+                    {{"id":"ws:munio-contracts","name":"munio-contracts","source":null,"edition":"2024","manifest_path":"{root}/crates/munio-contracts/Cargo.toml","features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[],"targets":[{{"kind":["lib"],"src_path":"{root}/crates/munio-contracts/src/lib.rs","edition":"2024"}}]}},
+                    {{"id":"ws:munio-custody","name":"munio-custody","source":null,"edition":"2024","manifest_path":"{root}/crates/munio-custody/Cargo.toml","features":{{"default":[]}},"dependencies":[],"targets":[{{"kind":["lib"],"src_path":"{root}/crates/munio-custody/src/lib.rs","edition":"2024"}}]}},
+                    {{"id":"ws:munio-consumer","name":"munio-consumer","source":null,"edition":"2024","manifest_path":"{root}/crates/munio-consumer/Cargo.toml","features":{{"default":[]}},"dependencies":[],"targets":[{{"kind":["lib"],"src_path":"{root}/crates/munio-consumer/src/lib.rs","edition":"2024"}}]}}
+                ],
+                "resolve": {{"nodes": [
+                    {{"id":"ws:munio-contracts","dependencies":[],"features":[]}},
+                    {{"id":"ws:munio-custody","dependencies":[],"features":[]}},
+                    {{"id":"ws:munio-consumer","dependencies":[],"features":[]}}
+                ]}}
+            }}"#,
+            root = esc(root),
+            target = esc(&target_dir),
+        );
+        assert_eq!(validate_custody_protected_backend_seal(&meta_json), Ok(()));
+
+        // Sneaky impl inside consumer crate fails closed.
+        fs::write(
+            consumer_dir.join("src/lib.rs"),
+            "struct Fake;\nimpl munio_custody::ProtectedEnvelopeBackend for Fake {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_protected_backend_seal(&meta_json),
+            Err("unauthorized-custody-backend-impl".to_owned())
+        );
+        fs::write(consumer_dir.join("src/lib.rs"), "pub fn ok() {}\n")
+            .map_err(|e| e.to_string())?;
+
+        // Sneaky impl inside sibling file of munio-custody fails closed.
+        fs::write(
+            custody_dir.join("src/lib.rs"),
+            "pub mod protection;\nstruct Fake;\nimpl protection::ProtectedEnvelopeBackend for Fake {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_protected_backend_seal(&meta_json),
+            Err("unauthorized-custody-backend-impl".to_owned())
+        );
+        fs::write(
+            custody_dir.join("src/lib.rs"),
+            "pub mod protection;\npub use protection::ProtectedEnvelopeBackend;\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Missing `crates/munio-custody/src/protection.rs` fails closed.
+        fs::remove_file(custody_dir.join("src/protection.rs")).map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_protected_backend_seal(&meta_json),
+            Err("missing-custody-backend-protection-source".to_owned())
+        );
+
+        // Missing `munio-custody` workspace member fails closed.
+        let missing_custody_meta = format!(
+            r#"{{
+                "workspace_root": "{root}",
+                "workspace_members": ["ws:munio-contracts"],
+                "packages": [
+                    {{"id":"ws:munio-contracts","name":"munio-contracts","source":null,"edition":"2024","manifest_path":"{root}/crates/munio-contracts/Cargo.toml","features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[],"targets":[{{"kind":["lib"],"src_path":"{root}/crates/munio-contracts/src/lib.rs","edition":"2024"}}]}}
+                ],
+                "resolve": {{"nodes": [{{"id":"ws:munio-contracts","dependencies":[],"features":[]}}]}}
+            }}"#,
+            root = esc(root),
+        );
+        assert_eq!(
+            validate_custody_protected_backend_seal(&missing_custody_meta),
+            Err("missing-munio-custody-package".to_owned())
+        );
+
+        // Non-Rust files in both custody and non-custody directories are ignored even if their
+        // text looks like a rogue backend impl.
+        fs::write(custody_dir.join("src/protection.rs"), valid_protection)
+            .map_err(|e| e.to_string())?;
+        fs::write(
+            custody_dir.join("notes.txt"),
+            "impl ProtectedEnvelopeBackend for Rogue {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            consumer_dir.join("notes.txt"),
+            "impl ProtectedEnvelopeBackend for Rogue {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(validate_custody_protected_backend_seal(&meta_json), Ok(()));
+
+        // Direct parser & validator branch matrix:
+        // 1. Generic parameter lists with separated `<`/`>` inside parens and nested `<>` followed
+        //    by another generic parameter so premature closing hits depth-0 `,`.
+        assert_eq!(
+            parse_impl_trait_and_target(
+                "<const A: bool = (1 < 2)> ProtectedEnvelopeBackend for Rogue {}"
+            )?
+            .0,
+            Some(("ProtectedEnvelopeBackend", false))
+        );
+        assert_eq!(
+            parse_impl_trait_and_target(
+                "<const B: bool = (2 > 1)> ProtectedEnvelopeBackend for Rogue {}"
+            )?
+            .0,
+            Some(("ProtectedEnvelopeBackend", false))
+        );
+        assert_eq!(
+            parse_impl_trait_and_target(
+                "<T: Foo<u8>, const C: usize = 0> ProtectedEnvelopeBackend for Rogue {}"
+            )?
+            .0,
+            Some(("ProtectedEnvelopeBackend", false))
+        );
+        // 2. Trait paths with nested groups (`(())`), `<`/`>` inside parens, nested `<>`, `,`/`=`
+        //    inside groups/angles, `for` inside groups/angles, and depth>0 identifiers.
+        assert_eq!(
+            parse_impl_trait_and_target(
+                "ProtectedEnvelopeBackend<((u8, u8)), (1 < 2), (2 > 1), Foo<u8>, Bar = u8, for, Other> for ProductionHqcStopGate {}"
+            )?.0,
+            Some(("ProtectedEnvelopeBackend", true))
+        );
+        assert_eq!(
+            parse_impl_trait_and_target(
+                "ProtectedEnvelopeBackend(u8, for, Other) for ProductionHqcStopGate {}"
+            )?
+            .0,
+            Some(("ProtectedEnvelopeBackend", true))
+        );
+        // 3. Inherent impls terminate cleanly at depth-0 `{` even when `for` appears inside the body.
+        assert_eq!(
+            parse_impl_trait_and_target("MyType { fn f() { for x in y {} } }")?.0,
+            None
+        );
+        assert_eq!(
+            parse_impl_trait_and_target("MyType; impl ProtectedEnvelopeBackend for Rogue {}")?.0,
+            None
+        );
+        // 4. Target types with `{` inside array length expressions and `where` clauses.
+        assert_eq!(
+            parse_impl_trait_and_target("ProtectedEnvelopeBackend for [u8; { 1 }] { fn f() {} }")?,
+            (Some(("ProtectedEnvelopeBackend", false)), " fn f() {} }")
+        );
+        assert_eq!(
+            parse_impl_trait_and_target(
+                "ProtectedEnvelopeBackend for ProductionHqcStopGate where u8: Copy {}"
+            )?
+            .0,
+            Some(("ProtectedEnvelopeBackend", false))
+        );
+        assert_eq!(
+            parse_impl_trait_and_target("ProtectedEnvelopeBackend for ProductionHqcStopGate {}")?.0,
+            Some(("ProtectedEnvelopeBackend", true))
+        );
+        assert_eq!(
+            parse_impl_trait_and_target("ProtectedEnvelopeBackend for (ProductionHqcStopGate) {}")?
+                .0,
+            Some(("ProtectedEnvelopeBackend", false))
+        );
+
+        // 5. Benign `pub use` and `type` aliases pass inside `protection.rs`, while each missing
+        //    required count individually fails closed.
+        let valid_with_pub_use_and_type =
+            format!("pub use core::fmt::Display;\ntype BenignAlias = u32;\n{valid_protection}");
+        assert_eq!(
+            validate_custody_protection_backend_source(&valid_with_pub_use_and_type, None, None),
+            Ok(())
+        );
+        let missing_backend_trait_only = "\
+            mod sealed { pub trait Sealed {} }\n\
+            pub struct ProductionHqcStopGate;\n\
+            impl sealed::Sealed for ProductionHqcStopGate {}\n\
+            impl ProtectedEnvelopeBackend for ProductionHqcStopGate {}\n";
+        assert_eq!(
+            validate_custody_protection_backend_source(missing_backend_trait_only, None, None),
+            Err("invalid-custody-backend-seal".to_owned())
+        );
+        let missing_sealed_mod_only = "\
+            pub trait ProtectedEnvelopeBackend: sealed::Sealed {}\n\
+            pub struct ProductionHqcStopGate;\n\
+            impl sealed::Sealed for ProductionHqcStopGate {}\n\
+            impl ProtectedEnvelopeBackend for ProductionHqcStopGate {}\n";
+        assert_eq!(
+            validate_custody_protection_backend_source(missing_sealed_mod_only, None, None),
+            Err("invalid-custody-backend-seal".to_owned())
+        );
+        // 6. `use` statement followed by rogue impl in non-protection source still catches the impl.
+        assert_eq!(
+            validate_non_protection_backend_source(
+                "use core::fmt::Debug;\nstruct Rogue;\nimpl ProtectedEnvelopeBackend for Rogue {}\n"
+            ),
+            Err("unauthorized-custody-backend-impl".to_owned())
+        );
+
         Ok(())
     }
 }

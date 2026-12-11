@@ -1,4 +1,4 @@
-//! Pure-Rust FIPS 180-4 SHA-512 implementation.
+//! Pure-Rust FIPS 180-4 SHA-512 and SHA-384 implementations.
 
 use crate::digest::DigestError;
 
@@ -14,6 +14,17 @@ const INITIAL_STATE: [u64; 8] = [
     0x9b05_688c_2b3e_6c1f,
     0x1f83_d9ab_fb41_bd6b,
     0x5be0_cd19_137e_2179,
+];
+
+const SHA384_INITIAL_STATE: [u64; 8] = [
+    0xcbbb_9d5d_c105_9ed8,
+    0x629a_292a_367c_d507,
+    0x9159_015a_3070_dd17,
+    0x152f_ecd8_f70e_5939,
+    0x6733_2667_ffc0_0b31,
+    0x8eb4_4a87_6858_1511,
+    0xdb0c_2e0d_64f9_8fa7,
+    0x47b5_481d_befa_4fa4,
 ];
 
 const ROUND_CONSTANTS: [u64; 80] = [
@@ -116,6 +127,11 @@ pub(crate) fn checked_sha512_length_within(
 }
 
 /// Streaming FIPS 180-4 SHA-512 hasher.
+///
+/// Clears completed staging blocks immediately after compression and performs best-effort
+/// safe-Rust scrubbing of its internal chaining state and staging buffer on drop (`fill(0)` +
+/// [`core::hint::black_box`], without volatile guarantees against compiler optimization or stack
+/// copies under `#![forbid(unsafe_code)]`).
 pub(crate) struct Sha512Hasher {
     state: [u64; 8],
     buffer: [u8; 128],
@@ -123,6 +139,11 @@ pub(crate) struct Sha512Hasher {
     total_bytes: u128,
     max_bytes: u128,
     overflowed: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SHA512_DROP_SCRUBS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 impl Sha512Hasher {
@@ -133,14 +154,29 @@ impl Sha512Hasher {
 
     #[must_use]
     pub(crate) const fn with_max_bytes(max_bytes: u128) -> Self {
+        Self::with_initial_state(INITIAL_STATE, max_bytes)
+    }
+
+    #[must_use]
+    const fn with_initial_state(state: [u64; 8], max_bytes: u128) -> Self {
         Self {
-            state: INITIAL_STATE,
+            state,
             buffer: [0u8; 128],
             buffer_len: 0,
             total_bytes: 0,
             max_bytes,
             overflowed: false,
         }
+    }
+
+    fn scrub(&mut self) {
+        self.state.fill(0);
+        self.buffer.fill(0);
+        self.buffer_len = 0;
+        self.total_bytes = 0;
+        let _ = core::hint::black_box((&self.state, &self.buffer));
+        #[cfg(test)]
+        TEST_SHA512_DROP_SCRUBS.with(|count| count.set(count.get() + 1));
     }
 
     pub(crate) fn try_update(&mut self, mut data: &[u8]) -> Result<(), DigestError> {
@@ -162,23 +198,20 @@ impl Sha512Hasher {
             data = &data[take..];
 
             if self.buffer_len == 128 {
-                let block = self.buffer;
-                compress(&mut self.state, &block);
+                compress(&mut self.state, &self.buffer);
                 self.buffer.fill(0);
                 self.buffer_len = 0;
             }
         }
 
-        while data.len() >= 128 {
-            let mut block = [0u8; 128];
-            block.copy_from_slice(&data[..128]);
-            compress(&mut self.state, &block);
-            data = &data[128..];
+        let (blocks, remainder) = data.as_chunks::<128>();
+        for block in blocks {
+            compress(&mut self.state, block);
         }
 
-        if !data.is_empty() {
-            self.buffer[..data.len()].copy_from_slice(data);
-            self.buffer_len = data.len();
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buffer_len = remainder.len();
         }
         Ok(())
     }
@@ -187,7 +220,7 @@ impl Sha512Hasher {
         let _ = self.try_update(data);
     }
 
-    pub(crate) fn try_finalize(mut self) -> Result<[u8; 64], DigestError> {
+    pub(crate) fn try_finalize_into(mut self, out: &mut [u8; 64]) -> Result<(), DigestError> {
         if self.overflowed {
             return Err(DigestError::InputTooLong);
         }
@@ -201,8 +234,7 @@ impl Sha512Hasher {
 
         if self.buffer_len > 112 {
             self.buffer[self.buffer_len..128].fill(0);
-            let block = self.buffer;
-            compress(&mut self.state, &block);
+            compress(&mut self.state, &self.buffer);
             self.buffer.fill(0);
             self.buffer_len = 0;
         } else {
@@ -210,19 +242,79 @@ impl Sha512Hasher {
         }
 
         self.buffer[112..128].copy_from_slice(&total_bits.to_be_bytes());
-        let block = self.buffer;
-        compress(&mut self.state, &block);
+        compress(&mut self.state, &self.buffer);
 
-        let mut out = [0u8; 64];
         for (idx, word) in self.state.iter().enumerate() {
             out[idx * 8..idx * 8 + 8].copy_from_slice(&word.to_be_bytes());
         }
+        Ok(())
+    }
+
+    pub(crate) fn try_finalize(self) -> Result<[u8; 64], DigestError> {
+        let mut out = [0u8; 64];
+        self.try_finalize_into(&mut out)?;
         Ok(out)
     }
 
     #[must_use]
     pub(crate) fn finalize(self) -> [u8; 64] {
         self.try_finalize().unwrap_or([0u8; 64])
+    }
+}
+
+impl Drop for Sha512Hasher {
+    fn drop(&mut self) {
+        self.scrub();
+    }
+}
+
+/// Streaming FIPS 180-4 SHA-384 hasher (reuses the SHA-512 compression function with FIPS 180-4
+/// §5.3.4 initial hash values and 48-byte truncation).
+pub(crate) struct Sha384Hasher {
+    inner: Sha512Hasher,
+}
+
+impl Sha384Hasher {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self::with_max_bytes(MAX_SHA512_BYTES)
+    }
+
+    #[must_use]
+    pub(crate) const fn with_max_bytes(max_bytes: u128) -> Self {
+        Self {
+            inner: Sha512Hasher::with_initial_state(SHA384_INITIAL_STATE, max_bytes),
+        }
+    }
+
+    pub(crate) fn try_update(&mut self, data: &[u8]) -> Result<(), DigestError> {
+        self.inner.try_update(data)
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub(crate) fn try_finalize_into(self, out: &mut [u8; 48]) -> Result<(), DigestError> {
+        let mut full = [0u8; 64];
+        let res = self.inner.try_finalize_into(&mut full);
+        if res.is_ok() {
+            out.copy_from_slice(&full[..48]);
+        }
+        full.fill(0);
+        let _ = core::hint::black_box(&full);
+        res
+    }
+
+    pub(crate) fn try_finalize(self) -> Result<[u8; 48], DigestError> {
+        let mut out = [0u8; 48];
+        self.try_finalize_into(&mut out)?;
+        Ok(out)
+    }
+
+    #[must_use]
+    pub(crate) fn finalize(self) -> [u8; 48] {
+        self.try_finalize().unwrap_or([0u8; 48])
     }
 }
 
@@ -281,6 +373,8 @@ fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+    w.fill(0);
+    let _ = core::hint::black_box(&w);
 }
 
 #[cfg(test)]
@@ -338,6 +432,68 @@ mod tests {
         assert_eq!(hasher.buffer_len, 7);
         assert_eq!(&hasher.buffer[..7], &[0x5Au8; 7]);
         assert_eq!(&hasher.buffer[7..], &[0u8; 121]);
+        Ok(())
+    }
+
+    #[test]
+    fn sha384_hasher_enforces_length_bounds_and_sentinel_fallback() {
+        let mut bounded = Sha384Hasher::with_max_bytes(4);
+        assert_eq!(bounded.try_update(b"1234"), Ok(()));
+        assert_eq!(bounded.try_update(b"5"), Err(DigestError::InputTooLong));
+        assert_eq!(bounded.try_finalize(), Err(DigestError::InputTooLong));
+
+        let mut latched = Sha384Hasher::with_max_bytes(2);
+        latched.update(b"abc");
+        assert_eq!(latched.finalize(), [0u8; 48]);
+    }
+
+    #[test]
+    fn sha512_and_sha384_scrub_state_on_drop_and_finalize_into() -> Result<(), DigestError> {
+        let mut hasher = Sha512Hasher::new();
+        hasher.try_update(b"secret-material")?;
+        assert_ne!(hasher.buffer_len, 0);
+        assert_ne!(hasher.total_bytes, 0);
+        hasher.scrub();
+        assert_eq!(hasher.state, [0u64; 8]);
+        assert_eq!(hasher.buffer, [0u8; 128]);
+        assert_eq!(hasher.buffer_len, 0);
+        assert_eq!(hasher.total_bytes, 0);
+
+        TEST_SHA512_DROP_SCRUBS.with(|count| count.set(0));
+        {
+            let mut h512 = Sha512Hasher::new();
+            h512.try_update(b"abc")?;
+            let mut out512 = [0u8; 64];
+            h512.try_finalize_into(&mut out512)?;
+            let mut h512_ref = Sha512Hasher::new();
+            h512_ref.try_update(b"abc")?;
+            assert_eq!(out512, h512_ref.try_finalize()?);
+        }
+        assert_eq!(TEST_SHA512_DROP_SCRUBS.with(core::cell::Cell::get), 2);
+
+        TEST_SHA512_DROP_SCRUBS.with(|count| count.set(0));
+        {
+            let mut h384 = Sha384Hasher::new();
+            h384.try_update(b"abc")?;
+            let mut out384 = [0u8; 48];
+            h384.try_finalize_into(&mut out384)?;
+            let mut h384_ref = Sha384Hasher::new();
+            h384_ref.try_update(b"abc")?;
+            assert_eq!(out384, h384_ref.try_finalize()?);
+        }
+        assert_eq!(TEST_SHA512_DROP_SCRUBS.with(core::cell::Cell::get), 2);
+
+        let mut failing384 = Sha384Hasher::with_max_bytes(2);
+        assert_eq!(
+            failing384.try_update(b"abc"),
+            Err(DigestError::InputTooLong)
+        );
+        let mut untouched = [0xAAu8; 48];
+        assert_eq!(
+            failing384.try_finalize_into(&mut untouched),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(untouched, [0xAAu8; 48]);
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-//! Pure-Rust FIPS 202 SHA3-512 (Keccak-f[1600], rate = 72 bytes) implementation.
+//! Pure-Rust FIPS 202 SHA3-512 (`Keccak-f[1600]`, rate = 72 bytes) implementation.
 
 const RATE_BYTES: usize = 72;
 
@@ -38,10 +38,20 @@ const PI_LANES: [usize; 24] = [
 ];
 
 /// Streaming FIPS 202 SHA3-512 hasher.
+///
+/// Clears completed staging blocks immediately after absorption and performs best-effort
+/// safe-Rust scrubbing of its sponge state and staging buffer on drop (`fill(0)` +
+/// [`core::hint::black_box`], without volatile guarantees against compiler optimization or stack
+/// copies under `#![forbid(unsafe_code)]`).
 pub(crate) struct Sha3_512Hasher {
     state: [u64; 25],
     buffer: [u8; RATE_BYTES],
     buffer_len: usize,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SHA3_DROP_SCRUBS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 impl Sha3_512Hasher {
@@ -54,6 +64,15 @@ impl Sha3_512Hasher {
         }
     }
 
+    fn scrub(&mut self) {
+        self.state.fill(0);
+        self.buffer.fill(0);
+        self.buffer_len = 0;
+        let _ = core::hint::black_box((&self.state, &self.buffer));
+        #[cfg(test)]
+        TEST_SHA3_DROP_SCRUBS.with(|count| count.set(count.get() + 1));
+    }
+
     pub(crate) fn update(&mut self, mut data: &[u8]) {
         if self.buffer_len != 0 {
             let take = (RATE_BYTES - self.buffer_len).min(data.len());
@@ -62,27 +81,24 @@ impl Sha3_512Hasher {
             data = &data[take..];
 
             if self.buffer_len == RATE_BYTES {
-                let block = self.buffer;
-                absorb_block(&mut self.state, &block);
+                absorb_block(&mut self.state, &self.buffer);
+                self.buffer.fill(0);
                 self.buffer_len = 0;
             }
         }
 
-        while data.len() >= RATE_BYTES {
-            let mut block = [0u8; RATE_BYTES];
-            block.copy_from_slice(&data[..RATE_BYTES]);
-            absorb_block(&mut self.state, &block);
-            data = &data[RATE_BYTES..];
+        let (blocks, remainder) = data.as_chunks::<RATE_BYTES>();
+        for block in blocks {
+            absorb_block(&mut self.state, block);
         }
 
-        if !data.is_empty() {
-            self.buffer[..data.len()].copy_from_slice(data);
-            self.buffer_len = data.len();
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buffer_len = remainder.len();
         }
     }
 
-    #[must_use]
-    pub(crate) fn finalize(mut self) -> [u8; 64] {
+    pub(crate) fn finalize_into(mut self, out: &mut [u8; 64]) {
         // FIPS 202 domain suffix 0x06 + pad10*1 final bit 0x80.
         self.buffer[self.buffer_len..RATE_BYTES].fill(0);
         if self.buffer_len == RATE_BYTES - 1 {
@@ -91,14 +107,25 @@ impl Sha3_512Hasher {
             self.buffer[self.buffer_len] = 0x06;
             self.buffer[RATE_BYTES - 1] = 0x80;
         }
-        let block = self.buffer;
-        absorb_block(&mut self.state, &block);
+        absorb_block(&mut self.state, &self.buffer);
 
-        let mut out = [0u8; 64];
         for (idx, lane) in self.state.iter().take(8).enumerate() {
             out[idx * 8..idx * 8 + 8].copy_from_slice(&lane.to_le_bytes());
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn finalize(self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        self.finalize_into(&mut out);
         out
+    }
+}
+
+impl Drop for Sha3_512Hasher {
+    fn drop(&mut self) {
+        self.scrub();
     }
 }
 
@@ -133,6 +160,8 @@ fn keccak_f1600(state: &mut [u64; 25]) {
                 state[x + y * 5] ^= d;
             }
         }
+        c.fill(0);
+        let _ = core::hint::black_box(&c);
 
         // Rho + Pi
         let mut current = state[1];
@@ -146,7 +175,7 @@ fn keccak_f1600(state: &mut [u64; 25]) {
         // Chi
         for y in 0..5 {
             let row = y * 5;
-            let t = [
+            let mut t = [
                 state[row],
                 state[row + 1],
                 state[row + 2],
@@ -156,9 +185,52 @@ fn keccak_f1600(state: &mut [u64; 25]) {
             for x in 0..5 {
                 state[row + x] = t[x] ^ ((!t[(x + 1) % 5]) & t[(x + 2) % 5]);
             }
+            t.fill(0);
+            let _ = core::hint::black_box(&t);
         }
 
         // Iota
         state[0] ^= rc;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha3_clears_staging_buffer_scrubs_on_drop_and_finalizes_into() {
+        let mut hasher = Sha3_512Hasher::new();
+        hasher.update(&[0xABu8; 30]);
+        assert_eq!(hasher.buffer_len, 30);
+        hasher.update(&[0xCDu8; 42]);
+        assert_eq!(hasher.buffer_len, 0);
+        assert_eq!(hasher.buffer, [0u8; RATE_BYTES]);
+
+        hasher.update(&[0x5Au8; 5]);
+        assert_eq!(hasher.buffer_len, 5);
+        assert_eq!(&hasher.buffer[..5], &[0x5Au8; 5]);
+        assert_eq!(&hasher.buffer[5..], &[0u8; RATE_BYTES - 5]);
+
+        hasher.scrub();
+        assert_eq!(hasher.state, [0u64; 25]);
+        assert_eq!(hasher.buffer, [0u8; RATE_BYTES]);
+        assert_eq!(hasher.buffer_len, 0);
+
+        TEST_SHA3_DROP_SCRUBS.with(|count| count.set(0));
+        {
+            let mut h1 = Sha3_512Hasher::new();
+            h1.update(b"abc");
+            let mut out = [0u8; 64];
+            h1.finalize_into(&mut out);
+
+            let mut h2 = Sha3_512Hasher::new();
+            h2.update(b"abc");
+            let mut out2 = [0u8; 64];
+            h2.finalize_into(&mut out2);
+            assert_eq!(out, out2);
+            assert_ne!(out, [0u8; 64]);
+        }
+        assert_eq!(TEST_SHA3_DROP_SCRUBS.with(core::cell::Cell::get), 2);
     }
 }

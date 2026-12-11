@@ -8,7 +8,7 @@ use alloc::string::String;
 use core::fmt;
 use core::marker::PhantomData;
 
-use crate::digest::{Sha3_512Digest, Sha256Digest, Sha512Digest};
+use crate::digest::{Sha3_512Digest, Sha256Digest, Sha384Digest, Sha512Digest};
 use crate::ids::{PrincipalId, TenantId};
 
 /// Normative suite identifier required for all six protected payload classes.
@@ -176,11 +176,13 @@ pub struct EncryptedEnvelopeRef {
     payload_class: PayloadClass,
     tenant_id: TenantId,
     recipient_keyset_id: String,
+    recipient_keyset_epoch: u64,
     envelope_digest: Sha512Digest,
 }
 
 impl EncryptedEnvelopeRef {
-    /// Construct a validated reference bound to [`MNE3_SUITE_ID`] and a protected [`PayloadClass`].
+    /// Construct a validated reference bound to [`MNE3_SUITE_ID`], a protected [`PayloadClass`],
+    /// and an immutable `(recipient_keyset_id, recipient_keyset_epoch)` version.
     ///
     /// # Errors
     ///
@@ -194,6 +196,7 @@ impl EncryptedEnvelopeRef {
         payload_class: PayloadClass,
         tenant_id: TenantId,
         recipient_keyset_id: String,
+        recipient_keyset_epoch: u64,
         envelope_digest: Sha512Digest,
     ) -> Result<Self, ProtectionError> {
         if suite_id != MNE3_SUITE_ID {
@@ -213,6 +216,7 @@ impl EncryptedEnvelopeRef {
             payload_class,
             tenant_id,
             recipient_keyset_id,
+            recipient_keyset_epoch,
             envelope_digest,
         })
     }
@@ -239,6 +243,12 @@ impl EncryptedEnvelopeRef {
     #[must_use]
     pub fn recipient_keyset_id(&self) -> &str {
         &self.recipient_keyset_id
+    }
+
+    /// Immutable recipient key-set epoch bound to this sealed envelope reference.
+    #[must_use]
+    pub const fn recipient_keyset_epoch(&self) -> u64 {
+        self.recipient_keyset_epoch
     }
 
     /// Canonical SHA-512 digest of the sealed envelope bytes.
@@ -339,6 +349,9 @@ impl Unprotected for PrincipalId {}
 impl sealed::UnprotectedSealed for Sha256Digest {}
 impl Unprotected for Sha256Digest {}
 
+impl sealed::UnprotectedSealed for Sha384Digest {}
+impl Unprotected for Sha384Digest {}
+
 impl sealed::UnprotectedSealed for Sha512Digest {}
 impl Unprotected for Sha512Digest {}
 
@@ -409,7 +422,7 @@ impl Unprotected for bool {}
 )]
 #[cfg_attr(
     feature = "custody-seal-gate",
-    doc = "When `custody-seal-gate` is enabled, callers that assert a validated custody envelope can construct [`Sealed`] explicitly:\n\n```rust\n# fn main() -> Result<(), Box<dyn std::error::Error>> {\nuse munio_contracts::digest::Sha512Digest;\nuse munio_contracts::ids::TenantId;\nuse munio_contracts::protection::{\n    AssertedCustodySeal, EncryptedEnvelopeRef, EscrowSecret, MNE3_SUITE_ID, PayloadClass, Sealed,\n};\n\nlet tenant = TenantId::parse(\"0193a8b2-7c4d-7e01-8a9b-0123456789ab\")?;\nlet env = EncryptedEnvelopeRef::new(\n    MNE3_SUITE_ID,\n    PayloadClass::EscrowSecret,\n    tenant,\n    String::from(\"ks-custody\"),\n    Sha512Digest::from_bytes([0xAB; 64]),\n)?;\nlet sealed = Sealed::<EscrowSecret>::seal_with_assertion(\n    env,\n    &AssertedCustodySeal::ASSERTED_SEAL,\n)?;\nassert_eq!(sealed.class(), PayloadClass::EscrowSecret);\n# Ok(())\n# }\n```"
+    doc = "When `custody-seal-gate` is enabled, callers that assert a validated custody envelope can construct [`Sealed`] explicitly:\n\n```rust\n# fn main() -> Result<(), Box<dyn std::error::Error>> {\nuse munio_contracts::digest::Sha512Digest;\nuse munio_contracts::ids::TenantId;\nuse munio_contracts::protection::{\n    AssertedCustodySeal, EncryptedEnvelopeRef, EscrowSecret, MNE3_SUITE_ID, PayloadClass, Sealed,\n};\n\nlet tenant = TenantId::parse(\"0193a8b2-7c4d-7e01-8a9b-0123456789ab\")?;\nlet env = EncryptedEnvelopeRef::new(\n    MNE3_SUITE_ID,\n    PayloadClass::EscrowSecret,\n    tenant,\n    String::from(\"ks-custody\"),\n    1,\n    Sha512Digest::from_bytes([0xAB; 64]),\n)?;\nlet sealed = Sealed::<EscrowSecret>::seal_with_assertion(\n    env,\n    &AssertedCustodySeal::ASSERTED_SEAL,\n)?;\nassert_eq!(sealed.class(), PayloadClass::EscrowSecret);\n# Ok(())\n# }\n```"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssertedCustodySeal {
@@ -540,6 +553,7 @@ mod tests {
                 PayloadClass::PlanWithSealedRefs,
                 tenant.clone(),
                 String::from("ks-1"),
+                1,
                 digest,
             ),
             Err(ProtectionError::InvalidSuite)
@@ -550,6 +564,7 @@ mod tests {
                 PayloadClass::Unprotected,
                 tenant.clone(),
                 String::from("ks-1"),
+                1,
                 digest,
             ),
             Err(ProtectionError::UnprotectedClass)
@@ -560,6 +575,7 @@ mod tests {
                 PayloadClass::PlanWithSealedRefs,
                 tenant.clone(),
                 String::new(),
+                1,
                 digest,
             ),
             Err(ProtectionError::EmptyRecipientKeyset)
@@ -572,6 +588,7 @@ mod tests {
                 PayloadClass::Backup,
                 tenant.clone(),
                 max_ks,
+                1,
                 digest,
             )
             .is_ok()
@@ -583,6 +600,7 @@ mod tests {
                 PayloadClass::Backup,
                 tenant.clone(),
                 too_long_ks,
+                1,
                 digest,
             ),
             Err(ProtectionError::InvalidRecipientKeyset)
@@ -597,6 +615,7 @@ mod tests {
                     PayloadClass::Backup,
                     tenant.clone(),
                     String::from(bad_ks),
+                    1,
                     digest,
                 ),
                 Err(ProtectionError::InvalidRecipientKeyset)
@@ -608,6 +627,7 @@ mod tests {
             PayloadClass::PlanWithSealedRefs,
             tenant.clone(),
             String::from("ks:prod/key_1.v2-a"),
+            7,
             digest,
         );
         assert!(env.is_ok());
@@ -616,6 +636,7 @@ mod tests {
             assert_eq!(env_ref.payload_class(), PayloadClass::PlanWithSealedRefs);
             assert_eq!(env_ref.tenant_id(), &tenant);
             assert_eq!(env_ref.recipient_keyset_id(), "ks:prod/key_1.v2-a");
+            assert_eq!(env_ref.recipient_keyset_epoch(), 7);
             assert_eq!(env_ref.envelope_digest(), &digest);
 
             let assertion = AssertedCustodySeal::for_unit_tests();
@@ -674,6 +695,7 @@ mod tests {
             PayloadClass::EscrowSecret,
             tenant,
             String::from("ks-custody"),
+            3,
             digest,
         );
         assert!(env.is_ok());

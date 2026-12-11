@@ -2826,3 +2826,191 @@ fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn self_crypto_unknown_registry_values_and_domain_allow_unavailable_exit_codes() {
+    for args in [
+        &["self", "crypto", "inspect", "--suite", "unknown-suite"][..],
+        &["self", "crypto", "inspect", "--role", "unknown-role"][..],
+        &[
+            "self",
+            "crypto",
+            "inspect",
+            "--artifact-profile",
+            "unknown-artifact-profile",
+        ][..],
+        &[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "unknown-profile",
+            "--suite",
+            "cnsa2-mldsa87-01",
+            "--domain",
+            "delivery",
+        ][..],
+        &[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "cnsa-2.0",
+            "--suite",
+            "unknown-suite",
+            "--domain",
+            "delivery",
+        ][..],
+        &[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "cnsa-2.0",
+            "--suite",
+            "cnsa2-mlkem1024-aes256gcm-01",
+            "--payload-class",
+            "unknown-class",
+        ][..],
+        &[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "cnsa-2.0",
+            "--suite",
+            "cnsa2-mldsa87-01",
+            "--domain",
+            "unknown-domain",
+        ][..],
+        &[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "cnsa-2.0",
+            "--suite",
+            "cnsa2-mldsa87-01",
+            "--domain",
+            "delivery",
+            "--assurance-label",
+            "unknown-label",
+        ][..],
+        &[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile",
+            "unknown-profile",
+            "--category",
+            "signature",
+            "--local",
+            "cnsa2-mldsa87-01",
+            "--peer",
+            "cnsa2-mldsa87-01",
+        ][..],
+        &[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile",
+            "cnsa-2.0",
+            "--category",
+            "unknown-category",
+            "--local",
+            "cnsa2-mldsa87-01",
+            "--peer",
+            "cnsa2-mldsa87-01",
+        ][..],
+        &[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile",
+            "cnsa-2.0",
+            "--category",
+            "signature",
+            "--local",
+            "unknown-suite",
+            "--peer",
+            "cnsa2-mldsa87-01",
+        ][..],
+        &[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile",
+            "cnsa-2.0",
+            "--category",
+            "signature",
+            "--local",
+            "cnsa2-mldsa87-01",
+            "--peer",
+            "unknown-suite",
+        ][..],
+    ] {
+        let (code, stdout, stderr) = invoke(args, b"", &[]);
+        assert_eq!(
+            code,
+            MunioExitCode::NotFound,
+            "unknown closed-registry value must exit NotFound for args={args:?}, stderr={stderr}"
+        );
+        assert!(stdout.is_empty(), "expected empty stdout for args={args:?}");
+        assert!(
+            stderr.contains("unknown"),
+            "expected unknown-identifier diagnostic for args={args:?}, stderr={stderr}"
+        );
+    }
+
+    let (code, stdout, stderr) = invoke(
+        &[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "cnsa-2.0",
+            "--suite",
+            "cnsa2-mldsa87-01",
+            "--domain",
+            "delivery",
+            "--allow-unavailable",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::UsageError, "stderr={stderr}");
+    assert!(stdout.is_empty(), "expected empty stdout, got: {stdout}");
+    assert!(
+        stderr.contains("--allow-unavailable is only valid with --payload-class"),
+        "expected explicit usage diagnostic, got: {stderr}"
+    );
+
+    // Production negotiation of [mne3, mne2] refuses silent fallback to reduced suite mne2.
+    let (code, stdout, stderr) = invoke(
+        &[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile",
+            "hybrid-defense-in-depth",
+            "--category",
+            "envelope",
+            "--local",
+            "mne3-x25519-mlkem768-hqc3-r20261012-01,mne2-x25519-mlkem768-01",
+            "--peer",
+            "mne3-x25519-mlkem768-hqc3-r20261012-01,mne2-x25519-mlkem768-01",
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(
+        code,
+        MunioExitCode::CryptoProfileUnavailable,
+        "stderr={stderr}"
+    );
+    assert!(stdout.is_empty(), "expected empty stdout, got: {stdout}");
+    assert!(
+        stderr.contains("LIM-PROTECTED-CLASS-HQC"),
+        "expected stop-gate refusal, got: {stderr}"
+    );
+}

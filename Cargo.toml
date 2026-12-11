@@ -6,6 +6,7 @@ members = [
     "crates/munio-cli",
     "crates/munio-contracts",
     "crates/munio-crypto",
+    "crates/munio-custody",
     "crates/munio-evidence",
     "crates/munio-kernel",
     "crates/munio-store-local",

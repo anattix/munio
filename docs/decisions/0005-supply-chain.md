@@ -19,18 +19,35 @@ All Munio crates are licensed `Apache-2.0`. Supply-chain admission enforces:
    backed by `qualified-advice`.
 4. **Cryptography (`RFC-0002`):** no production network artifact ships before `RFC-0002`
    accepts the per-role cryptography provider family. For the offline foundational digest
-   crate (`munio-crypto`), Munio intentionally ships zero-dependency, `#![forbid(unsafe_code)]`
-   pure-Rust implementations of SHA-256, SHA-512 (FIPS 180-4), and SHA3-512 (FIPS 202) to
-   keep the core dependency graph minimal and hermetic prior to `RFC-0002` provider-family
-   ratification. These primitives are explicitly documented as non-CMVP-validated, are verified
-   against NIST FIPS 180-4/202 short, long (1,000,000 `'a'`), block/rate-boundary, streaming,
-   and SHAVS/SHA3VS-procedure iterated-hash regression vectors (self-seeded, cross-verified
-   against FIPS 180-4 / FIPS 202 reference implementations), plus a randomized differential
-   corpus cross-checked against OpenSSL (`hashlib`), and carry a zero-surviving-mutant gate
-   in `ci/gates.toml`. Any future migration to an externally audited provider crate (such as
-   RustCrypto `sha2`/`sha3`) or hardware-backed FIPS module is governed by `RFC-0002` and
-   `cargo-vet`, with a mandatory independent cryptographic review or `RFC-0002` backend
-   replacement review date of **2027-06-01**.
+   crate (`munio-crypto`) and custody KDF/MAC primitives (`munio-custody`), Munio
+   intentionally ships zero-dependency, `#![forbid(unsafe_code)]` pure-Rust implementations
+   of SHA-256, SHA-384, SHA-512 (FIPS 180-4), SHA3-512 (FIPS 202), RFC 2104
+   HMAC-SHA-384/512, and RFC 5869 HKDF-SHA-384/512 to keep the core dependency graph minimal
+   and hermetic prior to `RFC-0002` provider-family ratification.
+   - **Non-validation notice:** these primitives are explicitly documented as
+     **non-CMVP-validated**; profile and suite identifiers (including FIPS and CNSA 2.0
+     labels) encode protocol selection policy only and do **not** imply FIPS 140-3/CMVP
+     validation or CNSA 2.0 deployment qualification.
+   - **Compensating verification controls (owners: `supply-chain`, `security`):**
+     - NIST FIPS 180-4/202 short, long (1,000,000 `'a'`), block/rate-boundary, streaming,
+       and SHAVS/SHA3VS-procedure iterated-hash regression vectors for SHA-256, SHA-384,
+       SHA-512, and SHA3-512;
+     - RFC 4231 HMAC-SHA-384/512 Test Cases 1–7 (including 128-bit truncation in Test Case
+       5) and RFC 5869 multi-block + `255 * HashLen` HKDF-SHA-384/512 vectors;
+     - Randomized differential corpora cross-checked against OpenSSL (`hashlib`/`hmac`)
+       covering digest, HMAC, and HKDF primitives, enforced by
+       `[gates.crypto_differential_vectors]` and zero-surviving-mutant gates in
+       `ci/gates.toml`;
+     - Mandatory independent cryptographic review or `RFC-0002` backend replacement (such as
+       audited RustCrypto providers or hardware-backed FIPS modules governed by `RFC-0002`
+       and `cargo-vet`) by **2027-06-01**.
+   - **Accepted interim secret-erasure risk (owners: `supply-chain`, `security`):** because
+     `munio-crypto` and `munio-custody` enforce `#![forbid(unsafe_code)]`, in-memory secret
+     scrubbing (`scrub_bytes` / `fill(0)` + `core::hint::black_box`) is **best-effort only**
+     and provides no compiler guarantee against dead-store elimination, stack spills, or
+     register copies (including by-value secret returns such as `SecretBytes<N>`). This
+     interim limitation is explicitly accepted until the **2027-06-01** `RFC-0002` review /
+     migration to an audited zeroization crate or hardware-backed custody module.
 
 ## Alternatives Considered
 
