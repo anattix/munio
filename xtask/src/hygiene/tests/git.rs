@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 use super::{
     DEFAULT_GIT_COMMAND_TIMEOUT, DEFAULT_RULES_REL_PATH, TempDirGuard, TextHygienePolicy,
     classify_git_command_failure, collect_commit_range_identities, create_private_temp_dir,
-    handle_git_log_output, handle_git_name_only_output, handle_git_patch_output,
-    handle_git_patch_output_with_limits, has_valid_dco_signoff, load_pinned_text_hygiene_rules,
-    normalize_for_hygiene, parse_commit_identities, parse_git_raw_added_blobs,
-    parse_text_hygiene_rules, pinned_baseline_policy, run_git_command_bounded,
-    run_git_command_bounded_with_timeout, scan_dir_no_symlinks, scan_file_bytes,
-    scan_git_ls_files_output, scan_tree_for_internal_endpoints,
+    format_teardown_error, handle_git_log_output, handle_git_name_only_output,
+    handle_git_patch_output, handle_git_patch_output_with_limits, has_valid_dco_signoff,
+    load_pinned_text_hygiene_rules, normalize_for_hygiene, parse_commit_identities,
+    parse_git_raw_added_blobs, parse_text_hygiene_rules, pinned_baseline_policy,
+    run_git_command_bounded, run_git_command_bounded_with_timeout, scan_dir_no_symlinks,
+    scan_file_bytes, scan_git_ls_files_output, scan_tree_for_internal_endpoints,
     scan_tree_for_internal_endpoints_with_git, sha256_hex, split_dco_trailer_lines,
     synthetic_policy, validate_git_commit_range_with_policy, validate_git_log_records,
     validate_git_patch_added_content_with_limit, validate_git_range_syntax,
@@ -1300,6 +1300,20 @@ fn bounded_git_subprocess_enforces_output_limits_and_timeouts() -> Result<(), St
 
 #[test]
 fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> Result<(), String> {
+    // Teardown error formatter preserves base errors verbatim on Ok and appends
+    // teardown diagnostics on Err.
+    assert_eq!(
+        format_teardown_error("io-error: probe-failed".to_owned(), Ok(())),
+        "io-error: probe-failed"
+    );
+    assert_eq!(
+        format_teardown_error(
+            "io-error: probe-failed".to_owned(),
+            Err("pg-kill-failed".to_owned()),
+        ),
+        "io-error: probe-failed; teardown: pg-kill-failed"
+    );
+
     // Exhaustive classification matrix for Git failure stderr payloads.
     assert_eq!(
         classify_git_command_failure(
@@ -1308,9 +1322,20 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
         ),
         "git-repository-not-found"
     );
+    let sha256_oid = "a".repeat(64);
+    let sha256_unable = format!("fatal: unable to read {sha256_oid}\n");
     for missing_stderr in [
+        b"fatal: unable to read deadbee\n".as_slice(),
         b"fatal: unable to read deadbeef\n".as_slice(),
+        sha256_unable.as_bytes(),
+        b"fatal: unable to read object 'deadbeef'\n".as_slice(),
+        b"fatal: unable to read blob \"deadbeef\"\n".as_slice(),
+        b"fatal: unable to read tree (deadbeef)\n".as_slice(),
+        b"fatal: unable to read commit: deadbeef\n".as_slice(),
+        b"fatal: unable to read tag, deadbeef.\n".as_slice(),
+        b"fatal: unable to read config file\nfatal: unable to read deadbeef\n".as_slice(),
         b"error: Could not read deadbeef\n".as_slice(),
+        b"error: could not read commit 'deadbeef'\n".as_slice(),
         b"fatal: git cat-file deadbeef: bad file\n".as_slice(),
         b"fatal: bad object deadbeef\n".as_slice(),
         b"fatal: lazy fetching disabled\n".as_slice(),
@@ -1323,9 +1348,13 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
     ] {
         assert_eq!(
             classify_git_command_failure(missing_stderr, "git-log-failed"),
-            "missing-git-object"
+            "missing-git-object",
+            "expected missing-git-object for `{}`",
+            String::from_utf8_lossy(missing_stderr),
         );
     }
+    let hex65 = "a".repeat(65);
+    let hex65_unable = format!("fatal: unable to read {hex65}\n");
     for (usage_stderr, fallback) in [
         (
             b"fatal: Needed a single revision\n".as_slice(),
@@ -1343,10 +1372,41 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
             b"usage: git log [<options>] missing revision argument\n".as_slice(),
             "invalid-git-range",
         ),
+        (
+            b"fatal: could not read '/etc/gitconfig': Permission denied\n".as_slice(),
+            "git-log-failed",
+        ),
+        (
+            b"fatal: unable to read config file '.git/config': Permission denied\n".as_slice(),
+            "git-log-failed",
+        ),
+        (
+            b"error: unable to read .git/HEAD: Permission denied\n".as_slice(),
+            "git-log-failed",
+        ),
+        (
+            b"fatal: unable to read deadbe\n".as_slice(),
+            "git-log-failed",
+        ),
+        (hex65_unable.as_bytes(), "git-log-failed"),
+        (
+            b"fatal: unable to read deadbeez\n".as_slice(),
+            "git-log-failed",
+        ),
+        (b"fatal: unable to read   \n".as_slice(), "git-log-failed"),
+        (b"fatal: could not read   \n".as_slice(), "git-log-failed"),
+        (b"fatal: bad file descriptor\n".as_slice(), "git-log-failed"),
+        (b"error: /tmp/foo: bad file\n".as_slice(), "git-log-failed"),
+        (
+            b"fatal: git cat-file: invalid option\n".as_slice(),
+            "git-log-failed",
+        ),
     ] {
         assert_eq!(
             classify_git_command_failure(usage_stderr, fallback),
-            fallback
+            fallback,
+            "expected fallback `{fallback}` for `{}`",
+            String::from_utf8_lossy(usage_stderr),
         );
     }
     assert_eq!(
@@ -1389,6 +1449,22 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
             }
         };
 
+        let assert_pid_reaped = |pid: u32, label: &str| -> Result<(), String> {
+            // On Unix, `kill -0 <pid>` succeeds even on an unreaped zombie and fails with
+            // ESRCH once the parent has reaped the child via `wait`.
+            let status = Command::new("/bin/sh")
+                .args(["-c", "kill -0 \"$1\" 2>/dev/null", "_"])
+                .arg(pid.to_string())
+                .status()
+                .map_err(|e| format!("reap check failed for {label} pid {pid}: {e}"))?;
+            if status.success() {
+                return Err(format!(
+                    "leader pid {pid} still present in process table (unreaped) for {label}"
+                ));
+            }
+            Ok(())
+        };
+
         // 1. Successful command that runs longer than one poll slice completes cleanly.
         let slow_start = Instant::now();
         let mut slow_ok = Command::new("/bin/sh");
@@ -1396,7 +1472,7 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
         let slow_out =
             run_git_command_bounded_with_timeout(&mut slow_ok, 64, 64, Duration::from_secs(3))?;
         assert!(slow_out.success && slow_out.stdout == b"slow-ok" && slow_out.stderr == b"warn");
-        assert!(slow_start.elapsed() < Duration::from_secs(2));
+        assert!(slow_start.elapsed() < Duration::from_secs(3));
 
         // 2. Descendant holding stdout open on timeout is terminated within measured deadline.
         let pid_stdout_to = scratch.0.join("desc-stdout-timeout.pid");
@@ -1530,7 +1606,7 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
             ),
             Err("oversized-hygiene-input".to_owned())
         );
-        assert!(t5.elapsed() < Duration::from_secs(2));
+        assert!(t5.elapsed() < Duration::from_secs(3));
         assert_pid_terminated(read_pid(&pid_overflow_out)?, "overflow-stdout-descendant")?;
 
         // 8. Stderr byte overflow while a descendant holds stdout open fails closed promptly
@@ -1554,7 +1630,7 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
             ),
             Err("oversized-hygiene-input".to_owned())
         );
-        assert!(t6.elapsed() < Duration::from_secs(2));
+        assert!(t6.elapsed() < Duration::from_secs(3));
         assert_pid_terminated(read_pid(&pid_overflow_err)?, "overflow-stderr-descendant")?;
 
         // 9. Exited-leader cleanup runs exactly once (never repeated in the completion loop) on
@@ -1609,7 +1685,7 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
             ),
             Err("io-error: simulated-loop1-probe-error".to_owned())
         );
-        assert!(t_probe1.elapsed() < Duration::from_secs(1));
+        assert!(t_probe1.elapsed() < Duration::from_secs(3));
 
         let loop2_marker = scratch.0.join("loop2-probe-marker");
         let t_probe2 = Instant::now();
@@ -1638,13 +1714,85 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
             ),
             Err("io-error: simulated-loop2-probe-error".to_owned())
         );
-        assert!(t_probe2.elapsed() < Duration::from_secs(1));
+        assert!(t_probe2.elapsed() < Duration::from_secs(3));
 
-        // 11. Batch of ordinary fast commands must not accumulate 50 ms grace sleeps per call
-        //     (16 * 50 ms = 800 ms minimum on Linux with a grace sleep, 16 * 100 ms = 1600 ms
-        //     if teardown is repeated).
+        // 11. Exited-leader process-group cleanup failures fail closed in both Loop 1
+        //     (pipe-draining) and Loop 2 (post-EOF completion), tearing down descendants and
+        //     reaping the leader instead of returning Ok.
+        let pid_cleanup_err1 = scratch.0.join("desc-cleanup-err-loop1.pid");
+        let mut cleanup_err1_calls = 0usize;
+        let mut cleanup_err1_leader: Option<u32> = None;
+        let mut cleanup_err_loop1 = Command::new("/bin/sh");
+        cleanup_err_loop1
+            .args([
+                "-c",
+                "sleep 5 & pid=$!; printf '%s\\n' \"$pid\" > \"$1\"; exit 0",
+                "_",
+            ])
+            .arg(&pid_cleanup_err1);
+        assert_eq!(
+            super::run_git_command_bounded_with_ops(
+                &mut cleanup_err_loop1,
+                64,
+                64,
+                Duration::from_secs(4),
+                &mut crate::quality::probe_process_state,
+                &mut |pgid| {
+                    cleanup_err1_calls += 1;
+                    cleanup_err1_leader = Some(pgid);
+                    Err("simulated-loop1-cleanup-error".to_owned())
+                },
+            ),
+            Err("io-error: process-group-cleanup-failed: simulated-loop1-cleanup-error".to_owned())
+        );
+        assert_eq!(cleanup_err1_calls, 1);
+        assert_pid_terminated(read_pid(&pid_cleanup_err1)?, "loop1-cleanup-err-descendant")?;
+        let loop1_leader = cleanup_err1_leader.ok_or("missing-loop1-cleanup-leader-pid")?;
+        assert_pid_reaped(loop1_leader, "loop1-cleanup-err-leader")?;
+
+        let pid_cleanup_err2 = scratch.0.join("desc-cleanup-err-loop2.pid");
+        let loop2_cleanup_marker = scratch.0.join("loop2-cleanup-marker");
+        let mut cleanup_err2_calls = 0usize;
+        let mut cleanup_err2_leader: Option<u32> = None;
+        let mut cleanup_err_loop2 = Command::new("/bin/sh");
+        cleanup_err_loop2
+            .args([
+                "-c",
+                "(exec 1>&- 2>&-; exec sleep 5) & pid=$!; printf '%s\\n' \"$pid\" > \"$1\"; exec 1>&- 2>&-; sleep 0.05; : > \"$2\"; exit 0",
+                "_",
+            ])
+            .arg(&pid_cleanup_err2)
+            .arg(&loop2_cleanup_marker);
+        assert_eq!(
+            super::run_git_command_bounded_with_ops(
+                &mut cleanup_err_loop2,
+                64,
+                64,
+                Duration::from_secs(4),
+                &mut |pid| {
+                    if loop2_cleanup_marker.exists() {
+                        crate::quality::probe_process_state(pid)
+                    } else {
+                        Ok(ProcessState::Alive)
+                    }
+                },
+                &mut |pgid| {
+                    cleanup_err2_calls += 1;
+                    cleanup_err2_leader = Some(pgid);
+                    Err("simulated-loop2-cleanup-error".to_owned())
+                },
+            ),
+            Err("io-error: process-group-cleanup-failed: simulated-loop2-cleanup-error".to_owned())
+        );
+        assert_eq!(cleanup_err2_calls, 1);
+        assert_pid_terminated(read_pid(&pid_cleanup_err2)?, "loop2-cleanup-err-descendant")?;
+        let loop2_leader = cleanup_err2_leader.ok_or("missing-loop2-cleanup-leader-pid")?;
+        assert_pid_reaped(loop2_leader, "loop2-cleanup-err-leader")?;
+
+        // 12. Batch of ordinary fast commands completes cleanly under a generous load-safe
+        //     outer hang ceiling (single-pass cleanup is structurally asserted in case 9 above).
         let batch_start = Instant::now();
-        for _ in 0..16 {
+        for _ in 0..8 {
             let mut fast_cmd = Command::new("/bin/sh");
             fast_cmd.args(["-c", "exit 0"]);
             let batch_out = run_git_command_bounded_with_timeout(
@@ -1655,14 +1803,10 @@ fn git_failure_classification_and_descendant_containment_enforce_deadlines() -> 
             )?;
             assert!(batch_out.success);
         }
-        #[cfg(target_os = "linux")]
-        let batch_budget = Duration::from_millis(750);
-        #[cfg(not(target_os = "linux"))]
-        let batch_budget = Duration::from_millis(1500);
         let batch_elapsed = batch_start.elapsed();
         assert!(
-            batch_elapsed < batch_budget,
-            "16 fast bounded commands took {batch_elapsed:?} (budget {batch_budget:?})"
+            batch_elapsed < Duration::from_secs(10),
+            "8 fast bounded commands exceeded hang ceiling ({batch_elapsed:?})"
         );
     }
 

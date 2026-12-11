@@ -318,6 +318,23 @@ pub(super) fn git_command_with_bin(git_bin: &str, repo_root: &Path) -> Result<Co
     Ok(cmd)
 }
 
+fn is_git_object_read_diagnostic(lower: &str, prefix: &str) -> bool {
+    for (idx, _) in lower.match_indices(prefix) {
+        let rest = &lower[idx + prefix.len()..];
+        let Some(first_token) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let token = first_token
+            .trim_matches(|ch: char| matches!(ch, '\'' | '"' | '(' | ')' | ':' | ',' | '.'));
+        if matches!(token, "object" | "blob" | "tree" | "commit" | "tag")
+            || ((7..=64).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Classify a non-zero Git subprocess stderr payload into a clear fail-closed reason code,
 /// surfacing unbound directories and missing repository objects explicitly before falling back.
 pub(super) fn classify_git_command_failure(stderr: &[u8], fallback: &str) -> String {
@@ -325,9 +342,9 @@ pub(super) fn classify_git_command_failure(stderr: &[u8], fallback: &str) -> Str
     if lower.contains("not a git repository") {
         return "git-repository-not-found".to_owned();
     }
-    if lower.contains("unable to read")
-        || lower.contains("could not read")
-        || lower.contains("bad file")
+    if is_git_object_read_diagnostic(&lower, "unable to read ")
+        || is_git_object_read_diagnostic(&lower, "could not read ")
+        || (lower.contains("cat-file") && lower.contains(": bad file"))
         || lower.contains("bad object")
         || lower.contains("lazy fetch")
         || lower.contains("missing blob object")
@@ -355,13 +372,21 @@ struct PipeReadState {
     stderr: Option<Result<Vec<u8>, String>>,
 }
 
-fn teardown_git_child(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let _ = crate::quality::terminate_process_group(child.id());
+pub(super) fn format_teardown_error(base: String, teardown_res: Result<(), String>) -> String {
+    match teardown_res {
+        Ok(()) => base,
+        Err(teardown_err) => format!("{base}; teardown: {teardown_err}"),
     }
+}
+
+fn teardown_git_child(child: &mut Child) -> Result<(), String> {
+    #[cfg(unix)]
+    let pg_res = crate::quality::terminate_process_group(child.id());
+    #[cfg(not(unix))]
+    let pg_res: Result<(), String> = Ok(());
     let _ = child.kill();
     let _ = child.wait();
+    pg_res
 }
 
 fn spawn_pipe_reader<R>(
@@ -445,12 +470,18 @@ pub(super) fn run_git_command_bounded_with_ops(
     }
     let mut child = cmd.spawn().map_err(|e| format!("io-error: {e}"))?;
     let Some(stdout_pipe) = child.stdout.take() else {
-        teardown_git_child(&mut child);
-        return Err("io-error: missing-child-stdout".to_owned());
+        let teardown_res = teardown_git_child(&mut child);
+        return Err(format_teardown_error(
+            "io-error: missing-child-stdout".to_owned(),
+            teardown_res,
+        ));
     };
     let Some(stderr_pipe) = child.stderr.take() else {
-        teardown_git_child(&mut child);
-        return Err("io-error: missing-child-stderr".to_owned());
+        let teardown_res = teardown_git_child(&mut child);
+        return Err(format_teardown_error(
+            "io-error: missing-child-stderr".to_owned(),
+            teardown_res,
+        ));
     };
 
     let pipes = Arc::new((
@@ -474,7 +505,7 @@ pub(super) fn run_git_command_bounded_with_ops(
         match (guard.stdout.take(), guard.stderr.take()) {
             (Some(Err(err)), _) | (Some(Ok(_)) | None, Some(Err(err))) => {
                 drop(guard);
-                teardown_git_child(&mut child);
+                let _ = teardown_git_child(&mut child);
                 return Err(err);
             }
             (Some(Ok(stdout)), Some(Ok(stderr))) => {
@@ -490,7 +521,7 @@ pub(super) fn run_git_command_bounded_with_ops(
         let now = Instant::now();
         if now >= deadline {
             drop(guard);
-            teardown_git_child(&mut child);
+            let _ = teardown_git_child(&mut child);
             return Err("git-command-timed-out".to_owned());
         }
         let wait_for = deadline
@@ -505,13 +536,22 @@ pub(super) fn run_git_command_bounded_with_ops(
         if !group_terminated {
             match probe_state(child.id()) {
                 Ok(ProcessState::Terminated) => {
-                    let _ = cleanup_exited_group(child.id());
+                    if let Err(cleanup_err) = cleanup_exited_group(child.id()) {
+                        let teardown_res = teardown_git_child(&mut child);
+                        return Err(format_teardown_error(
+                            format!("io-error: process-group-cleanup-failed: {cleanup_err}"),
+                            teardown_res,
+                        ));
+                    }
                     group_terminated = true;
                 }
                 Ok(ProcessState::Alive) => {}
                 Err(probe_err) => {
-                    teardown_git_child(&mut child);
-                    return Err(format!("io-error: {probe_err}"));
+                    let teardown_res = teardown_git_child(&mut child);
+                    return Err(format_teardown_error(
+                        format!("io-error: {probe_err}"),
+                        teardown_res,
+                    ));
                 }
             }
         }
@@ -521,8 +561,12 @@ pub(super) fn run_git_command_bounded_with_ops(
         #[cfg(unix)]
         match probe_state(child.id()) {
             Ok(ProcessState::Terminated) => {
-                if !group_terminated {
-                    let _ = cleanup_exited_group(child.id());
+                if !group_terminated && let Err(cleanup_err) = cleanup_exited_group(child.id()) {
+                    let teardown_res = teardown_git_child(&mut child);
+                    return Err(format_teardown_error(
+                        format!("io-error: process-group-cleanup-failed: {cleanup_err}"),
+                        teardown_res,
+                    ));
                 }
                 let status = child.wait().map_err(|e| format!("io-error: {e}"))?;
                 return Ok(BoundedCommandOutput {
@@ -533,8 +577,11 @@ pub(super) fn run_git_command_bounded_with_ops(
             }
             Ok(ProcessState::Alive) => {}
             Err(probe_err) => {
-                teardown_git_child(&mut child);
-                return Err(format!("io-error: {probe_err}"));
+                let teardown_res = teardown_git_child(&mut child);
+                return Err(format_teardown_error(
+                    format!("io-error: {probe_err}"),
+                    teardown_res,
+                ));
             }
         }
         #[cfg(not(unix))]
@@ -548,13 +595,16 @@ pub(super) fn run_git_command_bounded_with_ops(
             }
             Ok(None) => {}
             Err(e) => {
-                teardown_git_child(&mut child);
-                return Err(format!("io-error: {e}"));
+                let teardown_res = teardown_git_child(&mut child);
+                return Err(format_teardown_error(
+                    format!("io-error: {e}"),
+                    teardown_res,
+                ));
             }
         }
         let now = Instant::now();
         if now >= deadline {
-            teardown_git_child(&mut child);
+            let _ = teardown_git_child(&mut child);
             return Err("git-command-timed-out".to_owned());
         }
         let remaining = deadline.saturating_duration_since(now);
