@@ -247,6 +247,19 @@ fn validate_schema_and_entities(
             }
         }
         for policy in &input.policies {
+            if scope_has_cross_tenant_entity_literal(
+                &policy.principal,
+                &principal_rec.tenant,
+                &input.request.resource,
+                &entity_map,
+            ) || scope_has_cross_tenant_entity_literal(
+                &policy.resource,
+                &principal_rec.tenant,
+                &input.request.resource,
+                &entity_map,
+            ) {
+                return Err(AuthzDenyReason::Validation);
+            }
             if let Some(cond) = &policy.condition
                 && expr_has_cross_tenant_entity_literal(
                     cond,
@@ -261,6 +274,22 @@ fn validate_schema_and_entities(
     }
 
     Ok((entity_map, action_schema))
+}
+
+fn scope_has_cross_tenant_entity_literal(
+    constraint: &ScopeConstraint,
+    principal_tenant: &munio_contracts::ids::TenantId,
+    request_resource: &EntityUid,
+    entity_map: &BTreeMap<&EntityUid, &EntityRecord>,
+) -> bool {
+    let uid = match constraint {
+        ScopeConstraint::Any => return false,
+        ScopeConstraint::Equals(uid) | ScopeConstraint::In(uid) => uid,
+    };
+    uid != request_resource
+        && entity_map
+            .get(uid)
+            .is_some_and(|target_rec| target_rec.tenant != *principal_tenant)
 }
 
 fn expr_has_cross_tenant_entity_literal(
@@ -475,67 +504,64 @@ where
         check_closure_and_context(input, &entity_map, action_schema)?;
 
     // (c) Stale policy-set, schema, or entity-store snapshot revision derived directly from the
-    // input snapshot via streaming bounded MCJ-1 canonicalization.
-    let schema_canonical = match input.schema.to_canonical_json_bounded(HARD_MAX_INPUT_BYTES) {
-        Ok(text) => text,
-        Err(_) => {
-            let _ = check_unsupported_features(&input.policies)?;
-            return Err(AuthzDenyReason::BudgetExhausted);
-        }
-    };
-    let Ok(actual_schema_digest) = hash_domain(
-        DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
-        schema_canonical.as_bytes(),
-    ) else {
-        let _ = check_unsupported_features(&input.policies)?;
-        return Err(AuthzDenyReason::BudgetExhausted);
-    };
-    if actual_schema_digest != input.revisions.expected_schema_digest {
-        return Err(AuthzDenyReason::StaleSnapshot);
+    // input snapshot via streaming bounded MCJ-1 canonicalization. Canonicalization or hasher
+    // budget failures are deferred until every independently boundable snapshot component has been
+    // verified against its expected digest, preserving strict priority:
+    // `StaleSnapshot > UnsupportedLanguageFeature > BudgetExhausted`.
+    let mut snapshot_budget_exceeded = false;
+
+    match input.schema.to_canonical_json_bounded(HARD_MAX_INPUT_BYTES) {
+        Ok(schema_canonical) => match hash_domain(
+            DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
+            schema_canonical.as_bytes(),
+        ) {
+            Ok(actual_schema_digest) => {
+                if actual_schema_digest != input.revisions.expected_schema_digest {
+                    return Err(AuthzDenyReason::StaleSnapshot);
+                }
+            }
+            Err(_) => snapshot_budget_exceeded = true,
+        },
+        Err(_) => snapshot_budget_exceeded = true,
     }
 
-    let policies_canonical =
-        match canonical_policies_json_bounded(&input.policies, HARD_MAX_INPUT_BYTES) {
-            Ok(text) => text,
-            Err(_) => {
-                let _ = check_unsupported_features(&input.policies)?;
-                return Err(AuthzDenyReason::BudgetExhausted);
+    match canonical_policies_json_bounded(&input.policies, HARD_MAX_INPUT_BYTES) {
+        Ok(policies_canonical) => match hash_domain(
+            DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
+            policies_canonical.as_bytes(),
+        ) {
+            Ok(actual_policy_digest) => {
+                if actual_policy_digest != input.revisions.expected_policy_digest {
+                    return Err(AuthzDenyReason::StaleSnapshot);
+                }
             }
-        };
-    let Ok(actual_policy_digest) = hash_domain(
-        DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
-        policies_canonical.as_bytes(),
-    ) else {
-        let _ = check_unsupported_features(&input.policies)?;
-        return Err(AuthzDenyReason::BudgetExhausted);
-    };
-    if actual_policy_digest != input.revisions.expected_policy_digest {
-        return Err(AuthzDenyReason::StaleSnapshot);
+            Err(_) => snapshot_budget_exceeded = true,
+        },
+        Err(_) => snapshot_budget_exceeded = true,
     }
 
-    let entities_canonical =
-        match canonical_entities_json_bounded(&input.entities, HARD_MAX_INPUT_BYTES) {
-            Ok(text) => text,
-            Err(_) => {
-                let _ = check_unsupported_features(&input.policies)?;
-                return Err(AuthzDenyReason::BudgetExhausted);
+    match canonical_entities_json_bounded(&input.entities, HARD_MAX_INPUT_BYTES) {
+        Ok(entities_canonical) => match hash_domain(
+            DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG,
+            entities_canonical.as_bytes(),
+        ) {
+            Ok(actual_entities_digest) => {
+                if actual_entities_digest != input.revisions.expected_entities_digest {
+                    return Err(AuthzDenyReason::StaleSnapshot);
+                }
             }
-        };
-    let Ok(actual_entities_digest) = hash_domain(
-        DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG,
-        entities_canonical.as_bytes(),
-    ) else {
-        let _ = check_unsupported_features(&input.policies)?;
-        return Err(AuthzDenyReason::BudgetExhausted);
-    };
-    if actual_entities_digest != input.revisions.expected_entities_digest {
-        return Err(AuthzDenyReason::StaleSnapshot);
+            Err(_) => snapshot_budget_exceeded = true,
+        },
+        Err(_) => snapshot_budget_exceeded = true,
     }
 
     // (d) Unsupported language features (evaluated before budget checks per strict priority).
     let (total_ast_nodes, max_nesting_depth) = check_unsupported_features(&input.policies)?;
 
     // (e) Budget exhaustion across all five clamped dimensions plus streaming canonical digesting.
+    if snapshot_budget_exceeded {
+        return Err(AuthzDenyReason::BudgetExhausted);
+    }
     let eff = input.budget.clamped();
     if input.policies.len() > eff.max_policies
         || input.entities.len() > eff.max_entities
@@ -1310,6 +1336,247 @@ mod tests {
                 Value::Entity(EntityUid::new("User", "bad id")),
             );
         });
+
+        // Cross-tenant scope literals (Equals and In) on principal and resource must fail Validation.
+        let t2 = TenantId::parse("22222222-2222-4222-8222-222222222222")?;
+        assert_validation(&|inp| {
+            inp.entities.push(EntityRecord {
+                uid: EntityUid::new("Group", "foreign-grp"),
+                tenant: t2.clone(),
+                parents: BTreeSet::new(),
+                attrs: BTreeMap::new(),
+            });
+            inp.policies[0].principal = ScopeConstraint::In(EntityUid::new("Group", "foreign-grp"));
+        });
+        assert_validation(&|inp| {
+            inp.entities.push(EntityRecord {
+                uid: EntityUid::new("User", "foreign-user"),
+                tenant: t2.clone(),
+                parents: BTreeSet::new(),
+                attrs: BTreeMap::new(),
+            });
+            inp.policies[0].principal =
+                ScopeConstraint::Equals(EntityUid::new("User", "foreign-user"));
+        });
+        assert_validation(&|inp| {
+            inp.entities.push(EntityRecord {
+                uid: EntityUid::new("Plan", "foreign-plan"),
+                tenant: t2.clone(),
+                parents: BTreeSet::new(),
+                attrs: BTreeMap::new(),
+            });
+            inp.policies[0].resource =
+                ScopeConstraint::Equals(EntityUid::new("Plan", "foreign-plan"));
+        });
+        assert_validation(&|inp| {
+            inp.entities.push(EntityRecord {
+                uid: EntityUid::new("Plan", "foreign-plan"),
+                tenant: t2.clone(),
+                parents: BTreeSet::new(),
+                attrs: BTreeMap::new(),
+            });
+            inp.policies[0].resource = ScopeConstraint::In(EntityUid::new("Plan", "foreign-plan"));
+        });
+
+        // Requesting a cross-tenant resource directly while referencing `request.resource` in scope
+        // must remain admitted so post-evaluation routes to TenantMismatch / ForbidOverride.
+        let mut cross_req = base_input()?;
+        cross_req.entities.push(EntityRecord {
+            uid: EntityUid::new("Plan", "p-other"),
+            tenant: t2,
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
+        cross_req.request.resource = EntityUid::new("Plan", "p-other");
+        cross_req.policies[0].resource = ScopeConstraint::Equals(EntityUid::new("Plan", "p-other"));
+        sync_revisions(&mut cross_req)?;
+        assert!(check_admissibility(&cross_req, &test_hash_domain).is_ok());
+
+        Ok(())
+    }
+
+    #[test]
+    fn stale_snapshot_precedes_deferred_component_budget_and_hasher_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 129 policies (> HARD_MAX_POLICIES) + stale entities digest -> StaleSnapshot.
+        let mut over_pol_stale_ent = base_input()?;
+        for idx in 1..=HARD_MAX_POLICIES {
+            over_pol_stale_ent.policies.push(Policy {
+                id: format!("extra-pol-{idx}"),
+                effect: PolicyEffect::Permit,
+                principal: ScopeConstraint::Any,
+                action: ScopeConstraint::Any,
+                resource: ScopeConstraint::Any,
+                condition: None,
+            });
+        }
+        over_pol_stale_ent.revisions.expected_entities_digest =
+            Sha256Digest::from_bytes([0x5A; 32]);
+        assert_eq!(
+            check_admissibility(&over_pol_stale_ent, &test_hash_domain).err(),
+            Some(AuthzDenyReason::StaleSnapshot)
+        );
+
+        // 129 policies + stale schema digest -> StaleSnapshot.
+        let mut over_pol_stale_schema = base_input()?;
+        for idx in 1..=HARD_MAX_POLICIES {
+            over_pol_stale_schema.policies.push(Policy {
+                id: format!("extra-pol-{idx}"),
+                effect: PolicyEffect::Permit,
+                principal: ScopeConstraint::Any,
+                action: ScopeConstraint::Any,
+                resource: ScopeConstraint::Any,
+                condition: None,
+            });
+        }
+        over_pol_stale_schema.revisions.expected_schema_digest =
+            Sha256Digest::from_bytes([0x6B; 32]);
+        assert_eq!(
+            check_admissibility(&over_pol_stale_schema, &test_hash_domain).err(),
+            Some(AuthzDenyReason::StaleSnapshot)
+        );
+
+        // 129 policies + matching schema/entities + unsupported feature -> UnsupportedLanguageFeature.
+        let mut over_pol_unsup = base_input()?;
+        for idx in 1..=HARD_MAX_POLICIES {
+            over_pol_unsup.policies.push(Policy {
+                id: format!("extra-pol-{idx}"),
+                effect: PolicyEffect::Permit,
+                principal: ScopeConstraint::Any,
+                action: ScopeConstraint::Any,
+                resource: ScopeConstraint::Any,
+                condition: (idx == HARD_MAX_POLICIES).then(|| Expr::ExtensionCall {
+                    name: "ip".to_owned(),
+                    args: vec![Expr::String("10.0.0.1".to_owned())],
+                }),
+            });
+        }
+        assert_eq!(
+            check_admissibility(&over_pol_unsup, &test_hash_domain).err(),
+            Some(AuthzDenyReason::UnsupportedLanguageFeature)
+        );
+
+        // 129 policies + matching schema/entities + valid expr -> BudgetExhausted.
+        let mut over_pol_budget = base_input()?;
+        for idx in 1..=HARD_MAX_POLICIES {
+            over_pol_budget.policies.push(Policy {
+                id: format!("extra-pol-{idx}"),
+                effect: PolicyEffect::Permit,
+                principal: ScopeConstraint::Any,
+                action: ScopeConstraint::Any,
+                resource: ScopeConstraint::Any,
+                condition: None,
+            });
+        }
+        assert_eq!(
+            check_admissibility(&over_pol_budget, &test_hash_domain).err(),
+            Some(AuthzDenyReason::BudgetExhausted)
+        );
+
+        // Oversized schema (> HARD_MAX_INPUT_BYTES) + stale policy digest -> StaleSnapshot.
+        let mut big_schema_stale_pol = base_input()?;
+        let long_prefix = "a".repeat(200);
+        for idx in 0..1400 {
+            big_schema_stale_pol.schema.entity_types.insert(
+                format!("{long_prefix}-{idx}"),
+                EntitySchema {
+                    attrs: BTreeMap::new(),
+                    allowed_parent_types: BTreeSet::new(),
+                },
+            );
+        }
+        big_schema_stale_pol.revisions.expected_policy_digest =
+            Sha256Digest::from_bytes([0x7C; 32]);
+        assert_eq!(
+            check_admissibility(&big_schema_stale_pol, &test_hash_domain).err(),
+            Some(AuthzDenyReason::StaleSnapshot)
+        );
+
+        // Oversized schema + matching policy/entities -> BudgetExhausted.
+        let mut big_schema_budget = base_input()?;
+        for idx in 0..1400 {
+            big_schema_budget.schema.entity_types.insert(
+                format!("{long_prefix}-{idx}"),
+                EntitySchema {
+                    attrs: BTreeMap::new(),
+                    allowed_parent_types: BTreeSet::new(),
+                },
+            );
+        }
+        assert_eq!(
+            check_admissibility(&big_schema_budget, &test_hash_domain).err(),
+            Some(AuthzDenyReason::BudgetExhausted)
+        );
+
+        // 513 entities (> HARD_MAX_ENTITIES) + stale policy digest -> StaleSnapshot.
+        let mut over_ent_stale_pol = base_input()?;
+        let t1 = over_ent_stale_pol.entities[0].tenant.clone();
+        for idx in 0..=HARD_MAX_ENTITIES {
+            over_ent_stale_pol.entities.push(EntityRecord {
+                uid: EntityUid::new("Plan", format!("bulk-{idx}")),
+                tenant: t1.clone(),
+                parents: BTreeSet::new(),
+                attrs: BTreeMap::new(),
+            });
+        }
+        over_ent_stale_pol.revisions.expected_policy_digest = Sha256Digest::from_bytes([0x8D; 32]);
+        assert_eq!(
+            check_admissibility(&over_ent_stale_pol, &test_hash_domain).err(),
+            Some(AuthzDenyReason::StaleSnapshot)
+        );
+
+        // Hasher error on schema + stale policy digest -> StaleSnapshot; matching -> BudgetExhausted.
+        let mut hash_err_stale = base_input()?;
+        hash_err_stale.revisions.expected_policy_digest = Sha256Digest::from_bytes([0x9E; 32]);
+        let fail_schema_hash = |tag: DomainTag<'_>, bytes: &[u8]| {
+            if tag == DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG {
+                Err(())
+            } else {
+                test_hash_domain(tag, bytes)
+            }
+        };
+        assert_eq!(
+            check_admissibility(&hash_err_stale, &fail_schema_hash).err(),
+            Some(AuthzDenyReason::StaleSnapshot)
+        );
+        let hash_err_ok = base_input()?;
+        assert_eq!(
+            check_admissibility(&hash_err_ok, &fail_schema_hash).err(),
+            Some(AuthzDenyReason::BudgetExhausted)
+        );
+
+        // Hasher error on policies + stale entities digest -> StaleSnapshot; matching -> BudgetExhausted.
+        let mut pol_hash_err_stale = base_input()?;
+        pol_hash_err_stale.revisions.expected_entities_digest =
+            Sha256Digest::from_bytes([0xAF; 32]);
+        let fail_policy_hash = |tag: DomainTag<'_>, bytes: &[u8]| {
+            if tag == DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG {
+                Err(())
+            } else {
+                test_hash_domain(tag, bytes)
+            }
+        };
+        assert_eq!(
+            check_admissibility(&pol_hash_err_stale, &fail_policy_hash).err(),
+            Some(AuthzDenyReason::StaleSnapshot)
+        );
+        assert_eq!(
+            check_admissibility(&hash_err_ok, &fail_policy_hash).err(),
+            Some(AuthzDenyReason::BudgetExhausted)
+        );
+
+        // Hasher error on entities + matching schema/policies -> BudgetExhausted.
+        let fail_entities_hash = |tag: DomainTag<'_>, bytes: &[u8]| {
+            if tag == DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG {
+                Err(())
+            } else {
+                test_hash_domain(tag, bytes)
+            }
+        };
+        assert_eq!(
+            check_admissibility(&hash_err_ok, &fail_entities_hash).err(),
+            Some(AuthzDenyReason::BudgetExhausted)
+        );
 
         Ok(())
     }

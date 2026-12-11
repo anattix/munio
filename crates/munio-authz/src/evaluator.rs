@@ -27,6 +27,12 @@ pub trait PolicyEvaluator {
 
     /// Evaluate `input` deterministically using the caller-supplied fallible domain-separated
     /// SHA-256 hash function.
+    ///
+    /// # Security
+    ///
+    /// Callers MUST supply `input.revisions` from an independently trusted source (never trusting
+    /// self-supplied digests decoded from an untrusted [`AuthzInput`] document) and authenticate
+    /// the request principal and entity snapshot at their own trust boundary.
     fn evaluate_with_hasher<F, E>(&self, input: &AuthzInput, hash_domain: F) -> AuthzDecisionRecord
     where
         F: Fn(DomainTag<'_>, &[u8]) -> Result<Sha256Digest, E>;
@@ -38,6 +44,12 @@ pub struct NativePolicyEvaluator;
 
 /// Convenience entry point executing [`NativePolicyEvaluator`] with a caller-supplied fallible
 /// domain-separated SHA-256 hasher.
+///
+/// # Security
+///
+/// Callers MUST populate `input.revisions` from an independently trusted source (rather than
+/// trusting revisions decoded from an untrusted [`AuthzInput`] payload) so `StaleSnapshot`
+/// verification binds the schema, policy set, and entity snapshot to authoritative pins.
 #[must_use]
 pub fn evaluate<F, E>(input: &AuthzInput, hash_domain: F) -> AuthzDecisionRecord
 where

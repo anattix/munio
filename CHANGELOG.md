@@ -36,9 +36,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   kernel record gate (`munio-kernel::authz_gate::decide_record` with `input_admissible` and
   non-nil tenant enforcement), independent zero-dependency differential reference oracle
   (`munio-authz-ref`, with standalone FIPS 180-4 SHA-256 and streaming MCJ-1 canonicalizer) with
-  golden and seeded differential suites, and optional `--authz-input <path|->` plan-validation
-  enforcement (`--expected-policy-sha256`, `--expected-schema-sha256`,
-  `--expected-entities-sha256`, bounded `MAX_AUTHZ_INPUT_BYTES`) in `munio self plan validate`.
+  golden and seeded differential suites, `cargo xtask policy-check` dev-dependency-only isolation
+  for `munio-authz-ref`, and optional `--authz-input <path|->` caller-attested preflight
+  consistency gate (`--expected-policy-sha256`, `--expected-schema-sha256`,
+  `--expected-entities-sha256`, bounded `MAX_AUTHZ_INPUT_BYTES`, assuming trusted pins and
+  environment-authenticated principal) in `munio self plan validate`.
 - Active matcher consumption of the pinned `technical_compound_exemption` rules from
   `ci/hygiene-rules.toml` in `xtask/src/hygiene/` for cross-token single-line code contexts
   (single-colon type annotations `:`, closed `<...>`/`[...]` delimiters, `->`, and horizontal

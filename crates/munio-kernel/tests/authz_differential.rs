@@ -1092,6 +1092,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
     // 32: cross-tenant request (Plan + Folder in Tenant B, User in Tenant A) -> TenantMismatch
     {
         let mut inp = baseline_input()?;
+        inp.policies[0].resource = ScopeConstraint::Any;
         for ent in &mut inp.entities {
             if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
                 ent.tenant = tb.clone();
@@ -1109,6 +1110,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
     // 33: cross-tenant request + forbid -> ForbidOverride takes priority over TenantMismatch
     {
         let mut inp = baseline_input()?;
+        inp.policies[0].resource = ScopeConstraint::Any;
         for ent in &mut inp.entities {
             if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
                 ent.tenant = tb.clone();
@@ -1713,6 +1715,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
     // 75: defense-in-depth cross-tenant GetAttr on Resource -> DiagnosticError
     {
         let mut inp = baseline_input()?;
+        inp.policies[0].resource = ScopeConstraint::Any;
         for ent in &mut inp.entities {
             if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
                 ent.tenant = tb.clone();
@@ -1737,6 +1740,7 @@ fn golden_vectors_at_least_64_cover_all_normative_classes() -> Result<(), String
     // 76: defense-in-depth cross-tenant HasAttr on Resource -> DiagnosticError
     {
         let mut inp = baseline_input()?;
+        inp.policies[0].resource = ScopeConstraint::Any;
         for ent in &mut inp.entities {
             if ent.uid.entity_type == "Plan" || ent.uid.entity_type == "Folder" {
                 ent.tenant = tb.clone();
@@ -2358,4 +2362,164 @@ fn independent_decimal_string_oracle_matches_mcj1_integer_boundaries() {
             assert_eq!(val.to_string(), expected);
         }
     }
+}
+
+#[test]
+fn explicit_denial_priority_and_cross_tenant_scope_regressions()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. 129 policies (> HARD_MAX_POLICIES) + stale entities digest MUST return StaleSnapshot
+    //    (not BudgetExhausted) in both primary and reference evaluators.
+    {
+        let mut inp = baseline_input()?;
+        for idx in 1..=HARD_MAX_POLICIES {
+            inp.policies.push(Policy {
+                id: format!("overflow-pol-{idx}"),
+                effect: PolicyEffect::Permit,
+                principal: ScopeConstraint::Any,
+                action: ScopeConstraint::Any,
+                resource: ScopeConstraint::Any,
+                condition: None,
+            });
+        }
+        inp.revisions.expected_entities_digest = Sha256Digest::from_bytes([0x5A; 32]);
+        let rec = assert_differential_agreement("129-policies-stale-entities", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::StaleSnapshot));
+    }
+
+    // 2. 129 policies + stale schema digest -> StaleSnapshot.
+    {
+        let mut inp = baseline_input()?;
+        for idx in 1..=HARD_MAX_POLICIES {
+            inp.policies.push(Policy {
+                id: format!("overflow-pol-{idx}"),
+                effect: PolicyEffect::Permit,
+                principal: ScopeConstraint::Any,
+                action: ScopeConstraint::Any,
+                resource: ScopeConstraint::Any,
+                condition: None,
+            });
+        }
+        inp.revisions.expected_schema_digest = Sha256Digest::from_bytes([0x6B; 32]);
+        let rec = assert_differential_agreement("129-policies-stale-schema", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::StaleSnapshot));
+    }
+
+    // 3. 129 policies + matching schema/entities + unsupported feature -> UnsupportedLanguageFeature.
+    {
+        let mut inp = baseline_input()?;
+        for idx in 1..=HARD_MAX_POLICIES {
+            inp.policies.push(Policy {
+                id: format!("overflow-pol-{idx}"),
+                effect: PolicyEffect::Permit,
+                principal: ScopeConstraint::Any,
+                action: ScopeConstraint::Any,
+                resource: ScopeConstraint::Any,
+                condition: (idx == HARD_MAX_POLICIES).then(|| Expr::ExtensionCall {
+                    name: "ip".to_owned(),
+                    args: vec![Expr::String("192.0.2.1".to_owned())],
+                }),
+            });
+        }
+        let rec = assert_differential_agreement("129-policies-unsupported-feature", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(
+            rec.deny_reason,
+            Some(AuthzDenyReason::UnsupportedLanguageFeature)
+        );
+    }
+
+    // 4. 513 entities (> HARD_MAX_ENTITIES) + stale policy digest -> StaleSnapshot.
+    {
+        let mut inp = baseline_input()?;
+        let t1 = inp.entities[0].tenant.clone();
+        for idx in 0..=HARD_MAX_ENTITIES {
+            inp.entities.push(EntityRecord {
+                uid: EntityUid::new("Plan", format!("bulk-{idx}")),
+                tenant: t1.clone(),
+                parents: BTreeSet::new(),
+                attrs: BTreeMap::new(),
+            });
+        }
+        inp.revisions.expected_policy_digest = Sha256Digest::from_bytes([0x7C; 32]);
+        let rec = assert_differential_agreement("513-entities-stale-policy", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::StaleSnapshot));
+    }
+
+    // 5. Oversized schema (> HARD_MAX_INPUT_BYTES) + stale entities digest -> StaleSnapshot.
+    {
+        let mut inp = baseline_input()?;
+        let long_prefix = "s".repeat(200);
+        for idx in 0..1400 {
+            inp.schema.entity_types.insert(
+                format!("{long_prefix}-{idx}"),
+                EntitySchema {
+                    attrs: BTreeMap::new(),
+                    allowed_parent_types: BTreeSet::new(),
+                },
+            );
+        }
+        inp.revisions.expected_entities_digest = Sha256Digest::from_bytes([0x8D; 32]);
+        let rec = assert_differential_agreement("oversized-schema-stale-entities", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::StaleSnapshot));
+    }
+
+    // 6. Cross-tenant scope In(<foreign-folder>) and Equals(<foreign-group>) MUST return Validation
+    //    (preventing foreign hierarchy membership from changing deny reasons).
+    {
+        let mut inp = baseline_input()?;
+        let t2 = TenantId::parse("22222222-2222-4222-8222-222222222222")?;
+        inp.entities.push(EntityRecord {
+            uid: EntityUid::new("Folder", "foreign-folder"),
+            tenant: t2.clone(),
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
+        inp.entities.push(EntityRecord {
+            uid: EntityUid::new("Plan", "foreign-plan"),
+            tenant: t2,
+            parents: BTreeSet::from([EntityUid::new("Folder", "foreign-folder")]),
+            attrs: BTreeMap::new(),
+        });
+        inp.request.resource = EntityUid::new("Plan", "foreign-plan");
+        inp.policies.push(Policy {
+            id: "forbid-foreign-folder".to_owned(),
+            effect: PolicyEffect::Forbid,
+            principal: ScopeConstraint::Any,
+            action: ScopeConstraint::Any,
+            resource: ScopeConstraint::In(EntityUid::new("Folder", "foreign-folder")),
+            condition: None,
+        });
+        sync_snapshot_revisions(&mut inp)?;
+        let rec = assert_differential_agreement("cross-tenant-scope-in-folder", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::Validation));
+    }
+    {
+        let mut inp = baseline_input()?;
+        let t2 = TenantId::parse("22222222-2222-4222-8222-222222222222")?;
+        inp.entities.push(EntityRecord {
+            uid: EntityUid::new("Group", "foreign-ops"),
+            tenant: t2,
+            parents: BTreeSet::new(),
+            attrs: BTreeMap::new(),
+        });
+        inp.policies.push(Policy {
+            id: "permit-foreign-group".to_owned(),
+            effect: PolicyEffect::Permit,
+            principal: ScopeConstraint::In(EntityUid::new("Group", "foreign-ops")),
+            action: ScopeConstraint::Any,
+            resource: ScopeConstraint::Any,
+            condition: None,
+        });
+        sync_snapshot_revisions(&mut inp)?;
+        let rec = assert_differential_agreement("cross-tenant-scope-in-principal-group", &inp)?;
+        assert_eq!(rec.decision, AuthzDecision::Deny);
+        assert_eq!(rec.deny_reason, Some(AuthzDenyReason::Validation));
+    }
+
+    Ok(())
 }

@@ -31,6 +31,60 @@ pub(crate) use workflow::{
     validate_scheduled_workflow_bindings,
 };
 
+const DEV_ONLY_REFERENCE_CRATES: [&str; 1] = ["munio-authz-ref"];
+
+/// Verify that test-only reference crates remain unpublishable (`publish = false`) and appear
+/// exclusively under `[dev-dependencies]` across the Cargo metadata graph.
+pub(crate) fn validate_dev_only_reference_crates(cargo_metadata_json: &str) -> Result<(), String> {
+    use crate::evidence::JsonValue;
+
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let JsonValue::Object(root) = parsed else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    let Some(JsonValue::Array(packages)) = root.get("packages") else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    for raw_pkg in packages {
+        let JsonValue::Object(pkg) = raw_pkg else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(JsonValue::String(pkg_name)) = pkg.get("name") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        if DEV_ONLY_REFERENCE_CRATES.contains(&pkg_name.as_str()) {
+            let Some(JsonValue::Array(publish)) = pkg.get("publish") else {
+                return Err("dev-only-reference-crate-publishable".to_owned());
+            };
+            if !publish.is_empty() {
+                return Err("dev-only-reference-crate-publishable".to_owned());
+            }
+        }
+        let Some(JsonValue::Array(deps)) = pkg.get("dependencies") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        for raw_dep in deps {
+            let JsonValue::Object(dep) = raw_dep else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let Some(JsonValue::String(dep_name)) = dep.get("name") else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            if DEV_ONLY_REFERENCE_CRATES.contains(&dep_name.as_str()) {
+                let is_dev = matches!(
+                    dep.get("kind"),
+                    Some(JsonValue::String(kind)) if kind == "dev"
+                );
+                if !is_dev {
+                    return Err("dev-only-reference-crate-in-non-dev-dependencies".to_owned());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 const REQUIRED_ADRS: [&str; 6] = [
     "docs/decisions/0001-topology.md",
     "docs/decisions/0002-gatekeeper.md",
@@ -1153,6 +1207,8 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &cargo_metadata_all_features_json,
     )?;
     validate_custody_seal_source_usage(&gates_toml, &cargo_metadata_json)?;
+    validate_dev_only_reference_crates(&cargo_metadata_json)?;
+    validate_dev_only_reference_crates(&cargo_metadata_all_features_json)?;
     validate_workspace_unsafe_boundary(
         &root_cargo_toml,
         &ownership_toml,
@@ -2397,6 +2453,95 @@ cover_exempt_harnesses = []
             assert!(
                 matches!(result, Err(ref err) if err.contains(expected_err)),
                 "expected error containing `{expected_err}`, got `{result:?}` for:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn dev_only_reference_crates_reject_production_build_and_publishable() {
+        let valid = r#"{
+            "packages": [
+                {"name": "munio-authz-ref", "publish": [], "dependencies": []},
+                {"name": "munio-kernel", "publish": null, "dependencies": [
+                    {"name": "munio-contracts", "kind": null},
+                    {"name": "munio-authz-ref", "kind": "dev"}
+                ]}
+            ]
+        }"#;
+        assert_eq!(validate_dev_only_reference_crates(valid), Ok(()));
+
+        let normal_dep = r#"{
+            "packages": [
+                {"name": "munio-authz-ref", "publish": [], "dependencies": []},
+                {"name": "munio-cli", "publish": null, "dependencies": [
+                    {"name": "munio-authz-ref", "kind": null}
+                ]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_reference_crates(normal_dep),
+            Err("dev-only-reference-crate-in-non-dev-dependencies".to_owned())
+        );
+
+        let build_dep = r#"{
+            "packages": [
+                {"name": "munio-authz-ref", "publish": [], "dependencies": []},
+                {"name": "munio-cli", "publish": null, "dependencies": [
+                    {"name": "munio-authz-ref", "kind": "build"}
+                ]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_reference_crates(build_dep),
+            Err("dev-only-reference-crate-in-non-dev-dependencies".to_owned())
+        );
+
+        let missing_kind = r#"{
+            "packages": [
+                {"name": "munio-authz-ref", "publish": [], "dependencies": []},
+                {"name": "munio-cli", "publish": null, "dependencies": [
+                    {"name": "munio-authz-ref"}
+                ]}
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_reference_crates(missing_kind),
+            Err("dev-only-reference-crate-in-non-dev-dependencies".to_owned())
+        );
+
+        let publish_null = r#"{
+            "packages": [
+                {"name": "munio-authz-ref", "publish": null, "dependencies": []}
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_reference_crates(publish_null),
+            Err("dev-only-reference-crate-publishable".to_owned())
+        );
+
+        let publish_non_empty = r#"{
+            "packages": [
+                {"name": "munio-authz-ref", "publish": ["crates-io"], "dependencies": []}
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_reference_crates(publish_non_empty),
+            Err("dev-only-reference-crate-publishable".to_owned())
+        );
+
+        for malformed in [
+            "not-json",
+            "[]",
+            "{}",
+            r#"{"packages": [1]}"#,
+            r#"{"packages": [{}]}"#,
+            r#"{"packages": [{"name": "a"}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [1]}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [{}]}]}"#,
+        ] {
+            assert_eq!(
+                validate_dev_only_reference_crates(malformed),
+                Err("invalid-cargo-metadata-json".to_owned())
             );
         }
     }

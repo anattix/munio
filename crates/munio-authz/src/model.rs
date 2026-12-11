@@ -2360,6 +2360,14 @@ impl AuthzInput {
 
     /// Parse a closed-schema [`AuthzInput`] from strict MCJ-1 JSON text.
     ///
+    /// # Security
+    ///
+    /// `from_json_str` decodes [`AuthzInput::revisions`] from the same untrusted JSON document.
+    /// Before calling [`crate::evaluate`] or [`crate::admissibility::check_admissibility`], callers MUST replace
+    /// `input.revisions` with independently trusted expected digests (for example from signed
+    /// policy metadata or explicit CLI/CI pins); otherwise the `StaleSnapshot` check compares the
+    /// snapshot against self-supplied digests.
+    ///
     /// # Errors
     ///
     /// Returns [`AuthzCodecError`] on malformed MCJ-1 JSON, missing fields, unknown fields,

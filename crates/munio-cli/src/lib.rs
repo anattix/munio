@@ -1,8 +1,18 @@
 //! Command-line composition root for Munio.
 //!
-//! `munio-cli` wires `munio-contracts`, `munio-kernel`, `munio-crypto`, `munio-evidence`, and
-//! `munio-support-profiles` behind a stable command tree and [`GatedCommandModule`] extension
-//! boundary so feature modules remain decoupled from the thin `munio` binary root.
+//! `munio-cli` wires `munio-contracts`, `munio-kernel`, `munio-crypto`, `munio-evidence`,
+//! `munio-authz`, and `munio-support-profiles` behind a stable command tree and
+//! [`GatedCommandModule`] extension boundary so feature modules remain decoupled from the thin
+//! `munio` binary root.
+//!
+//! # Security
+//!
+//! `munio self plan validate --authz-input ...` operates as a **caller-attested preflight gate**:
+//! it enforces fail-closed cryptographic consistency between the supplied authorization snapshot,
+//! the explicit `--expected-policy-sha256` / `--expected-schema-sha256` /
+//! `--expected-entities-sha256` pins, and the target plan identity, action, and tenant. Callers
+//! MUST source the expected digest pins from a trusted channel (such as signed policy metadata or
+//! CI configuration) and authenticate the principal and environment at their own trust boundary.
 
 #![forbid(unsafe_code)]
 
@@ -166,7 +176,7 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self plan validate [--expected-sha512 <hex>] [--authz-input <path|-> --expected-policy-sha256 <hex> --expected-schema-sha256 <hex> --expected-entities-sha256 <hex>] [--] <path|->  Validate a plan (domain-separated {PLAN_CANONICAL_DIGEST_PROFILE} SHA-512)"
+        "  self plan validate [--expected-sha512 <hex>] [--authz-input <path|-> --expected-policy-sha256 <hex> --expected-schema-sha256 <hex> --expected-entities-sha256 <hex>] [--] <path|->  Validate a plan (domain-separated {PLAN_CANONICAL_DIGEST_PROFILE} SHA-512; --authz-input is a caller-attested preflight requiring trusted expected pins)"
     )?;
     writeln!(
         out,

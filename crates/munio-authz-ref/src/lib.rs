@@ -4,6 +4,13 @@
 //! `munio-contracts`. It uses straightforward, unoptimized algorithms (linear entity lookups,
 //! explicit fixpoint reachability, and simple recursive AST evaluation bounded by the hard
 //! nesting cap) so differential tests against `munio-authz` expose semantic or boundary drift.
+//!
+//! # Security
+//!
+//! This crate is **strictly test-only** (`publish = false`) and contains a standalone reference
+//! SHA-256 implementation (`RefSha256`) intended solely for offline differential verification.
+//! It MUST NEVER be added to `[dependencies]` or `[build-dependencies]` of any production crate
+//! (enforced by `cargo xtask policy-check`).
 
 #![forbid(unsafe_code)]
 
@@ -1832,6 +1839,21 @@ fn check_extensions_and_measure(policies: &[RefPolicy]) -> Result<(usize, usize)
     Ok((total_nodes, max_depth))
 }
 
+fn ref_scope_has_cross_tenant_entity_literal(
+    constraint: &RefScopeConstraint,
+    principal_tenant: &str,
+    request_resource: &RefEntityUid,
+    entities: &[RefEntityRecord],
+) -> bool {
+    let uid = match constraint {
+        RefScopeConstraint::Any => return false,
+        RefScopeConstraint::Equals(u) | RefScopeConstraint::In(u) => u,
+    };
+    uid != request_resource
+        && find_entity(entities, uid)
+            .is_some_and(|target_rec| target_rec.tenant != principal_tenant)
+}
+
 fn ref_expr_has_cross_tenant_entity_literal(
     root: &RefExpr,
     principal_tenant: &str,
@@ -2049,6 +2071,19 @@ fn check_admissibility(input: &RefAuthzInput) -> Result<&str, RefDenyReason> {
             }
         }
         for pol in &input.policies {
+            if ref_scope_has_cross_tenant_entity_literal(
+                &pol.principal,
+                &principal_rec.tenant,
+                &input.request.resource,
+                &input.entities,
+            ) || ref_scope_has_cross_tenant_entity_literal(
+                &pol.resource,
+                &principal_rec.tenant,
+                &input.request.resource,
+                &input.entities,
+            ) {
+                return Err(RefDenyReason::Validation);
+            }
             if let Some(cond) = &pol.condition
                 && ref_expr_has_cross_tenant_entity_literal(
                     cond,
@@ -2097,52 +2132,56 @@ fn check_admissibility(input: &RefAuthzInput) -> Result<&str, RefDenyReason> {
     }
 
     // (c) Stale snapshot revisions verified directly via independent MCJ-1 + FIPS 180-4 SHA-256.
-    let Some(schema_json) =
-        ref_canonical_schema_json_bounded(&input.schema, REF_HARD_MAX_INPUT_BYTES)
-    else {
-        let _ = check_extensions_and_measure(&input.policies)?;
-        return Err(RefDenyReason::BudgetExhausted);
-    };
-    if ref_sha256_domain(
-        REF_DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256,
-        schema_json.as_bytes(),
-    ) != input.revisions.expected_schema_digest
-    {
-        return Err(RefDenyReason::StaleSnapshot);
+    // Defer component canonicalization budget failures until all independently boundable snapshot
+    // digests have been verified, preserving `StaleSnapshot > UnsupportedLanguageFeature > BudgetExhausted`.
+    let mut snapshot_budget_exceeded = false;
+
+    match ref_canonical_schema_json_bounded(&input.schema, REF_HARD_MAX_INPUT_BYTES) {
+        Some(schema_json) => {
+            if ref_sha256_domain(
+                REF_DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256,
+                schema_json.as_bytes(),
+            ) != input.revisions.expected_schema_digest
+            {
+                return Err(RefDenyReason::StaleSnapshot);
+            }
+        }
+        None => snapshot_budget_exceeded = true,
     }
 
-    let Some(policies_json) =
-        ref_canonical_policies_json_bounded(&input.policies, REF_HARD_MAX_INPUT_BYTES)
-    else {
-        let _ = check_extensions_and_measure(&input.policies)?;
-        return Err(RefDenyReason::BudgetExhausted);
-    };
-    if ref_sha256_domain(
-        REF_DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256,
-        policies_json.as_bytes(),
-    ) != input.revisions.expected_policy_digest
-    {
-        return Err(RefDenyReason::StaleSnapshot);
+    match ref_canonical_policies_json_bounded(&input.policies, REF_HARD_MAX_INPUT_BYTES) {
+        Some(policies_json) => {
+            if ref_sha256_domain(
+                REF_DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256,
+                policies_json.as_bytes(),
+            ) != input.revisions.expected_policy_digest
+            {
+                return Err(RefDenyReason::StaleSnapshot);
+            }
+        }
+        None => snapshot_budget_exceeded = true,
     }
 
-    let Some(entities_json) =
-        ref_canonical_entities_json_bounded(&input.entities, REF_HARD_MAX_INPUT_BYTES)
-    else {
-        let _ = check_extensions_and_measure(&input.policies)?;
-        return Err(RefDenyReason::BudgetExhausted);
-    };
-    if ref_sha256_domain(
-        REF_DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256,
-        entities_json.as_bytes(),
-    ) != input.revisions.expected_entities_digest
-    {
-        return Err(RefDenyReason::StaleSnapshot);
+    match ref_canonical_entities_json_bounded(&input.entities, REF_HARD_MAX_INPUT_BYTES) {
+        Some(entities_json) => {
+            if ref_sha256_domain(
+                REF_DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256,
+                entities_json.as_bytes(),
+            ) != input.revisions.expected_entities_digest
+            {
+                return Err(RefDenyReason::StaleSnapshot);
+            }
+        }
+        None => snapshot_budget_exceeded = true,
     }
 
     // (d) Unsupported language features (before budget checks).
     let (total_nodes, max_depth) = check_extensions_and_measure(&input.policies)?;
 
     // (e) Budget checks clamped across all five hard ceilings plus bounded canonicalization.
+    if snapshot_budget_exceeded {
+        return Err(RefDenyReason::BudgetExhausted);
+    }
     let eff_bytes = input.budget.max_input_bytes.min(REF_HARD_MAX_INPUT_BYTES);
     let eff_policies = input.budget.max_policies.min(REF_HARD_MAX_POLICIES);
     let eff_entities = input.budget.max_entities.min(REF_HARD_MAX_ENTITIES);
