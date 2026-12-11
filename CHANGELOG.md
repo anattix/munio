@@ -26,6 +26,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Embedded fail-closed authorization policy decision point (`munio-authz`) depending exclusively on
+  `munio-contracts` with a caller-supplied SHA-256 hasher, ordered pre-evaluation admissibility
+  gates (schema/hierarchy/cycle/cross-tenant-parent/caller-invented-context validation, entity
+  closure and required-context completeness, policy/schema snapshot freshness, unsupported
+  language feature rejection, and resource/nesting-depth ceilings), fail-closed post-evaluation
+  strengthening, canonical MCJ-1 authorization decision models (`munio-contracts::authz`),
+  kernel record gate (`munio-kernel::authz_gate::decide_record` with `input_admissible`),
+  independent zero-dependency differential reference oracle (`munio-authz-ref`) with golden and
+  seeded differential suites, and optional `--authz-input <path|->` plan-validation enforcement in
+  `munio self plan validate`.
 - Active matcher consumption of the pinned `technical_compound_exemption` rules from
   `ci/hygiene-rules.toml` in `xtask/src/hygiene/` for cross-token single-line code contexts
   (single-colon type annotations `:`, closed `<...>`/`[...]` delimiters, `->`, and horizontal

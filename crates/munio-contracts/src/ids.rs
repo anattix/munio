@@ -53,6 +53,12 @@ impl TenantId {
         Ok(Self(String::from(raw)))
     }
 
+    /// Return the canonical all-zero nil tenant identifier (`00000000-0000-0000-0000-000000000000`).
+    #[must_use]
+    pub fn nil() -> Self {
+        Self(String::from("00000000-0000-0000-0000-000000000000"))
+    }
+
     /// Return the canonical string representation.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -373,5 +379,9 @@ mod tests {
         assert!(err.source().is_none());
         let perr: &dyn core::error::Error = &PrincipalIdError::InvalidFormat;
         assert!(perr.source().is_none());
+
+        let nil = TenantId::nil();
+        assert_eq!(nil.as_str(), "00000000-0000-0000-0000-000000000000");
+        assert_eq!(TenantId::parse(nil.as_str()), Ok(nil));
     }
 }

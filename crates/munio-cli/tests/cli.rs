@@ -1899,3 +1899,280 @@ fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
         );
     }
 }
+
+#[test]
+fn self_plan_validate_with_authz_input_allow_deny_tenant_mismatch_and_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base_tmp = std::env::var_os("MUNIO_TEST_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = base_tmp.join(format!("munio-cli-authz-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+
+    let plan_tenant = "0193a8b2-7c4d-7e01-8a9b-0123456789ab";
+    let other_tenant = "0193a8b2-7c4d-7e01-8a9b-fedcba987654";
+    let digest_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    let plan_json = format!(
+        r#"{{"schema_version":1,"tenant_id":"{plan_tenant}","plan_id":"plan-authz-1","actions":[{{"action_id":"a1","target":"host-1","kind":"verify","priority":10}}]}}"#
+    );
+    let plan_path = dir.join("plan.json");
+    std::fs::write(&plan_path, plan_json.as_bytes())?;
+    let plan_path_str = plan_path.to_string_lossy().into_owned();
+
+    let make_authz_json = |tenant: &str, mfa: bool| -> String {
+        format!(
+            r#"{{
+                "schema": {{
+                    "entity_types": {{
+                        "User": {{"attrs": {{}}, "allowed_parent_types": []}},
+                        "Plan": {{"attrs": {{}}, "allowed_parent_types": []}}
+                    }},
+                    "actions": {{
+                        "apply": {{
+                            "principal_types": ["User"],
+                            "resource_types": ["Plan"],
+                            "required_context": {{"mfa": {{"kind": "bool"}}}},
+                            "optional_context": {{}}
+                        }}
+                    }}
+                }},
+                "entities": [
+                    {{"uid": {{"type": "User", "id": "alice"}}, "tenant": "{tenant}", "parents": [], "attrs": {{}}}},
+                    {{"uid": {{"type": "Plan", "id": "plan-authz-1"}}, "tenant": "{tenant}", "parents": [], "attrs": {{}}}}
+                ],
+                "policies": [
+                    {{
+                        "id": "permit-mfa",
+                        "effect": "permit",
+                        "principal": {{"op": "any"}},
+                        "action": {{"op": "eq", "entity": {{"type": "Action", "id": "apply"}}}},
+                        "resource": {{"op": "any"}},
+                        "condition": {{"op": "context_attr", "attr": "mfa"}}
+                    }}
+                ],
+                "request": {{
+                    "principal": {{"type": "User", "id": "alice"}},
+                    "action": {{"type": "Action", "id": "apply"}},
+                    "resource": {{"type": "Plan", "id": "plan-authz-1"}},
+                    "context": {{"mfa": {{"kind": "bool", "value": {mfa}}}}}
+                }},
+                "revisions": {{
+                    "expected_policy_digest": "{digest_hex}",
+                    "actual_policy_digest": "{digest_hex}",
+                    "expected_schema_digest": "{digest_hex}",
+                    "actual_schema_digest": "{digest_hex}"
+                }},
+                "budget": {{
+                    "max_input_bytes": 262144,
+                    "max_policies": 128,
+                    "max_entities": 512,
+                    "max_ast_nodes": 2048,
+                    "max_nesting_depth": 16
+                }}
+            }}"#
+        )
+    };
+
+    let allow_path = dir.join("authz-allow.json");
+    std::fs::write(&allow_path, make_authz_json(plan_tenant, true).as_bytes())?;
+    let allow_path_str = allow_path.to_string_lossy().into_owned();
+
+    let deny_path = dir.join("authz-deny.json");
+    std::fs::write(&deny_path, make_authz_json(plan_tenant, false).as_bytes())?;
+    let deny_path_str = deny_path.to_string_lossy().into_owned();
+
+    let wrong_tenant_path = dir.join("authz-other-tenant.json");
+    std::fs::write(
+        &wrong_tenant_path,
+        make_authz_json(other_tenant, true).as_bytes(),
+    )?;
+    let wrong_tenant_str = wrong_tenant_path.to_string_lossy().into_owned();
+
+    let bad_utf8_path = dir.join("authz-bad-utf8.bin");
+    std::fs::write(&bad_utf8_path, [0xFF, 0xFE, 0xFD])?;
+    let bad_utf8_str = bad_utf8_path.to_string_lossy().into_owned();
+
+    let bad_json_path = dir.join("authz-bad.json");
+    std::fs::write(&bad_json_path, b"{\"invalid\":true}")?;
+    let bad_json_str = bad_json_path.to_string_lossy().into_owned();
+
+    // 1. Allow via space-separated `--authz-input <path>` with plan from stdin.
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &allow_path_str,
+            "-",
+        ],
+        plan_json.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(err.is_empty());
+    assert!(out.contains(r#""status":"valid""#), "out: {out}");
+    assert!(out.contains(r#""plan_tenant_match":true"#), "out: {out}");
+    assert!(out.contains(r#""decision":"allow""#), "out: {out}");
+
+    // 2. Allow via inline `--authz-input=-` (reading authz from stdin, plan from file).
+    let allow_bytes = make_authz_json(plan_tenant, true);
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input=-",
+            &plan_path_str,
+        ],
+        allow_bytes.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+    assert!(out.contains(r#""status":"valid""#), "out: {out}");
+
+    // 3. Policy deny -> exit AuthDenied, status == "denied" (never "valid").
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            &format!("--authz-input={deny_path_str}"),
+            &plan_path_str,
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::AuthDenied, "stderr: {err}");
+    assert!(out.contains(r#""status":"denied""#), "out: {out}");
+    assert!(!out.contains(r#""status":"valid""#), "out: {out}");
+    assert!(
+        out.contains(r#""deny_reason":"default_deny""#),
+        "out: {out}"
+    );
+    assert!(
+        err.contains("authorization denied (default_deny)"),
+        "err: {err}"
+    );
+
+    // 4. Authz allows within Tenant B, but plan belongs to Tenant A -> AuthDenied + plan_tenant_match false.
+    let (code, out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &wrong_tenant_str,
+            &plan_path_str,
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::AuthDenied, "stderr: {err}");
+    assert!(out.contains(r#""status":"denied""#), "out: {out}");
+    assert!(out.contains(r#""plan_tenant_match":false"#), "out: {out}");
+    assert!(
+        err.contains("tenant mismatch with plan tenant"),
+        "err: {err}"
+    );
+
+    // 5. Bad UTF-8 / bad JSON / missing file.
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &bad_utf8_str,
+            &plan_path_str,
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::ValidationError, "err: {err}");
+    assert!(err.contains("not valid UTF-8"), "err: {err}");
+
+    let (code, _out, err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &bad_json_str,
+            &plan_path_str,
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::ValidationError, "err: {err}");
+    assert!(err.contains("invalid authorization input"), "err: {err}");
+
+    let missing_str = dir
+        .join("does-not-exist.json")
+        .to_string_lossy()
+        .into_owned();
+    let (code, _out, _err) = invoke(
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &missing_str,
+            &plan_path_str,
+        ],
+        b"",
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::NotFound);
+
+    // 6. Usage error matrix: duplicate, missing value, empty value, stdin collision.
+    for bad_args in [
+        &["self", "plan", "validate", "--authz-input"][..],
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            "",
+            &plan_path_str,
+        ][..],
+        &["self", "plan", "validate", "--authz-input=", &plan_path_str][..],
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &allow_path_str,
+            "--authz-input",
+            &allow_path_str,
+            &plan_path_str,
+        ][..],
+        &[
+            "self",
+            "plan",
+            "validate",
+            "--authz-input",
+            &allow_path_str,
+            &format!("--authz-input={allow_path_str}"),
+            &plan_path_str,
+        ][..],
+        &["self", "plan", "validate", "--authz-input", "-", "-"][..],
+    ] {
+        let (c, out, err) = invoke(bad_args, b"", &[]);
+        assert_eq!(c, MunioExitCode::UsageError, "args={bad_args:?} err={err}");
+        assert!(out.is_empty(), "expected empty stdout for {bad_args:?}");
+    }
+
+    // 7. Help text documents `--authz-input`.
+    let (help_code, help_out, _) = invoke(&["--help"], b"", &[]);
+    assert_eq!(help_code, MunioExitCode::Ok);
+    assert!(help_out.contains("--authz-input"), "help: {help_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

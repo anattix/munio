@@ -1,0 +1,628 @@
+//! Canonical authorization decision models and deterministic MCJ-1 encoding.
+//!
+//! `munio-contracts::authz` is `#![no_std]` (with `alloc`) and owns only the
+//! pure data structures exchanged between authorization evaluators (`munio-authz`)
+//! and the authorization gate in `munio-kernel`.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::digest::Sha256Digest;
+use crate::ids::TenantId;
+use crate::mcj1::{JsonValue, Mcj1Error};
+
+/// Deterministic authorization outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthzDecision {
+    /// Request is explicitly permitted within the same tenant with admissible input,
+    /// zero diagnostics, at least one matching permit, and zero matching forbids.
+    Allow,
+    /// Request is denied (inadmissible input, diagnostic error, forbid override,
+    /// tenant mismatch, or default deny).
+    Deny,
+}
+
+impl AuthzDecision {
+    /// Return the canonical lowercase wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// Parse a canonical wire string into an [`AuthzDecision`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "allow" => Some(Self::Allow),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// Typed denial reason emitted alongside [`AuthzDecision::Deny`].
+///
+/// Pre-evaluation admissibility failures follow a strict deterministic priority:
+/// 1. [`Self::Validation`]
+/// 2. [`Self::IncompleteEntityClosure`] / [`Self::IncompleteContext`]
+/// 3. [`Self::StaleSnapshot`]
+/// 4. [`Self::UnsupportedLanguageFeature`]
+/// 5. [`Self::BudgetExhausted`]
+///
+/// Post-evaluation denials follow:
+/// 6. [`Self::DiagnosticError`]
+/// 7. [`Self::ForbidOverride`]
+/// 8. [`Self::TenantMismatch`]
+/// 9. [`Self::DefaultDeny`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AuthzDenyReason {
+    /// Schema, entity-hierarchy, attribute-type, or caller-invented context validation failed.
+    Validation,
+    /// One or more referenced or reachable entities are absent from the entity closure.
+    IncompleteEntityClosure,
+    /// One or more schema-required context attributes are absent from the request.
+    IncompleteContext,
+    /// Request policy-set or schema digest does not match the current snapshot revision table.
+    StaleSnapshot,
+    /// Policy uses an extension function or language construct outside the admitted feature set.
+    UnsupportedLanguageFeature,
+    /// Input size, policy count, entity count, AST node count, or nesting depth exceeded budget.
+    BudgetExhausted,
+    /// Policy evaluation produced one or more runtime diagnostics (fail-closed strengthening).
+    DiagnosticError,
+    /// One or more `forbid` policies matched the request.
+    ForbidOverride,
+    /// Acting principal tenant differs from target resource tenant.
+    TenantMismatch,
+    /// Zero `permit` policies matched the request.
+    DefaultDeny,
+}
+
+impl AuthzDenyReason {
+    /// Return the canonical snake_case wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::IncompleteEntityClosure => "incomplete_entity_closure",
+            Self::IncompleteContext => "incomplete_context",
+            Self::StaleSnapshot => "stale_snapshot",
+            Self::UnsupportedLanguageFeature => "unsupported_language_feature",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::DiagnosticError => "diagnostic_error",
+            Self::ForbidOverride => "forbid_override",
+            Self::TenantMismatch => "tenant_mismatch",
+            Self::DefaultDeny => "default_deny",
+        }
+    }
+
+    /// Parse a canonical snake_case wire string into an [`AuthzDenyReason`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "validation" => Some(Self::Validation),
+            "incomplete_entity_closure" => Some(Self::IncompleteEntityClosure),
+            "incomplete_context" => Some(Self::IncompleteContext),
+            "stale_snapshot" => Some(Self::StaleSnapshot),
+            "unsupported_language_feature" => Some(Self::UnsupportedLanguageFeature),
+            "budget_exhausted" => Some(Self::BudgetExhausted),
+            "diagnostic_error" => Some(Self::DiagnosticError),
+            "forbid_override" => Some(Self::ForbidOverride),
+            "tenant_mismatch" => Some(Self::TenantMismatch),
+            "default_deny" => Some(Self::DefaultDeny),
+            _ => None,
+        }
+    }
+
+    /// Return whether this denial reason represents a pre-evaluation admissibility failure.
+    #[must_use]
+    pub const fn is_admissibility_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Validation
+                | Self::IncompleteEntityClosure
+                | Self::IncompleteContext
+                | Self::StaleSnapshot
+                | Self::UnsupportedLanguageFeature
+                | Self::BudgetExhausted
+        )
+    }
+}
+
+/// Five-term boolean authorization decision vector consumed by the kernel gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AuthzFiveTermVector {
+    /// True iff zero evaluation diagnostics occurred.
+    pub diagnostics_empty: bool,
+    /// True iff at least one `permit` policy matched.
+    pub permit_matched: bool,
+    /// True iff zero `forbid` policies matched.
+    pub forbid_absent: bool,
+    /// True iff principal tenant equals resource tenant.
+    pub tenant_equal: bool,
+    /// True iff all ordered pre-evaluation admissibility gates succeeded.
+    pub input_admissible: bool,
+}
+
+impl AuthzFiveTermVector {
+    /// Return `true` if and only if all five boolean terms hold simultaneously.
+    #[must_use]
+    pub const fn is_allow(self) -> bool {
+        self.diagnostics_empty
+            && self.permit_matched
+            && self.forbid_absent
+            && self.tenant_equal
+            && self.input_admissible
+    }
+
+    /// Encode the five-term vector into a canonical [`JsonValue::Object`].
+    #[must_use]
+    pub fn to_json_value(self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            String::from("diagnostics_empty"),
+            JsonValue::Bool(self.diagnostics_empty),
+        );
+        obj.insert(
+            String::from("forbid_absent"),
+            JsonValue::Bool(self.forbid_absent),
+        );
+        obj.insert(
+            String::from("input_admissible"),
+            JsonValue::Bool(self.input_admissible),
+        );
+        obj.insert(
+            String::from("permit_matched"),
+            JsonValue::Bool(self.permit_matched),
+        );
+        obj.insert(
+            String::from("tenant_equal"),
+            JsonValue::Bool(self.tenant_equal),
+        );
+        JsonValue::Object(obj)
+    }
+}
+
+/// Validation failure returned by [`AuthzDecisionRecord::validate_invariants`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthzRecordError {
+    /// `decision` disagrees with the five-term boolean vector.
+    DecisionVectorMismatch,
+    /// `deny_reason` is `Some` on `Allow`, `None` on `Deny`, or inconsistent with admissibility.
+    DenyReasonMismatch,
+    /// `vector.tenant_equal` disagrees with `principal_tenant == resource_tenant`.
+    TenantEqualityMismatch,
+    /// `vector.diagnostics_empty` disagrees with `diagnostic_policy_ids.is_empty()`.
+    DiagnosticsMismatch,
+    /// `evaluator_revision` is empty or contains non-printable ASCII characters.
+    InvalidEvaluatorRevision,
+}
+
+impl fmt::Display for AuthzRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DecisionVectorMismatch => {
+                f.write_str("authorization decision disagrees with five-term boolean vector")
+            }
+            Self::DenyReasonMismatch => {
+                f.write_str("authorization deny_reason is inconsistent with decision/admissibility")
+            }
+            Self::TenantEqualityMismatch => {
+                f.write_str("authorization vector.tenant_equal disagrees with tenant identifiers")
+            }
+            Self::DiagnosticsMismatch => {
+                f.write_str("authorization vector.diagnostics_empty disagrees with diagnostics set")
+            }
+            Self::InvalidEvaluatorRevision => {
+                f.write_str("authorization evaluator_revision must be non-empty printable ASCII")
+            }
+        }
+    }
+}
+
+impl core::error::Error for AuthzRecordError {}
+
+/// Canonical, deterministic authorization decision record emitted by `munio-authz`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthzDecisionRecord {
+    /// Final authorization decision.
+    pub decision: AuthzDecision,
+    /// Typed denial reason (`None` iff `decision == AuthzDecision::Allow`).
+    pub deny_reason: Option<AuthzDenyReason>,
+    /// Five-term boolean vector evaluated by the kernel gate.
+    pub vector: AuthzFiveTermVector,
+    /// Acting principal tenant identifier.
+    pub principal_tenant: TenantId,
+    /// Target resource tenant identifier.
+    pub resource_tenant: TenantId,
+    /// Sorted set of policy IDs determining the decision (matching forbids if non-empty,
+    /// otherwise matching permits).
+    pub determining_policy_ids: BTreeSet<String>,
+    /// Sorted set of policy IDs that encountered evaluation diagnostics.
+    pub diagnostic_policy_ids: BTreeSet<String>,
+    /// SHA-256 digest of the canonical MCJ-1 authorization input snapshot.
+    pub input_digest: Sha256Digest,
+    /// Immutable identifier and version of the policy evaluator that produced this record.
+    pub evaluator_revision: String,
+}
+
+impl AuthzDecisionRecord {
+    /// Verify internal consistency invariants on this decision record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthzRecordError`] if any invariant between `decision`, `deny_reason`,
+    /// `vector`, tenants, diagnostics, or `evaluator_revision` is violated.
+    pub fn validate_invariants(&self) -> Result<(), AuthzRecordError> {
+        if self.evaluator_revision.is_empty()
+            || !self
+                .evaluator_revision
+                .bytes()
+                .all(|b| (0x21..=0x7E).contains(&b))
+        {
+            return Err(AuthzRecordError::InvalidEvaluatorRevision);
+        }
+        let tenants_eq = self.principal_tenant == self.resource_tenant;
+        if self.vector.tenant_equal != tenants_eq {
+            return Err(AuthzRecordError::TenantEqualityMismatch);
+        }
+        if self.vector.diagnostics_empty != self.diagnostic_policy_ids.is_empty() {
+            return Err(AuthzRecordError::DiagnosticsMismatch);
+        }
+        let expected_decision = if self.vector.is_allow() {
+            AuthzDecision::Allow
+        } else {
+            AuthzDecision::Deny
+        };
+        if self.decision != expected_decision {
+            return Err(AuthzRecordError::DecisionVectorMismatch);
+        }
+        match (self.decision, self.deny_reason) {
+            (AuthzDecision::Allow, None) => Ok(()),
+            (AuthzDecision::Deny, Some(reason)) => {
+                if !self.vector.input_admissible {
+                    if !reason.is_admissibility_failure() {
+                        return Err(AuthzRecordError::DenyReasonMismatch);
+                    }
+                    return Ok(());
+                }
+                let expected_reason = if !self.vector.diagnostics_empty {
+                    AuthzDenyReason::DiagnosticError
+                } else if !self.vector.forbid_absent {
+                    AuthzDenyReason::ForbidOverride
+                } else if !self.vector.tenant_equal {
+                    AuthzDenyReason::TenantMismatch
+                } else {
+                    AuthzDenyReason::DefaultDeny
+                };
+                if reason != expected_reason {
+                    return Err(AuthzRecordError::DenyReasonMismatch);
+                }
+                Ok(())
+            }
+            _ => Err(AuthzRecordError::DenyReasonMismatch),
+        }
+    }
+
+    /// Encode this record into a deterministic [`JsonValue::Object`].
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            String::from("decision"),
+            JsonValue::String(String::from(self.decision.as_str())),
+        );
+        obj.insert(
+            String::from("deny_reason"),
+            match self.deny_reason {
+                Some(reason) => JsonValue::String(String::from(reason.as_str())),
+                None => JsonValue::Null,
+            },
+        );
+        obj.insert(
+            String::from("determining_policy_ids"),
+            JsonValue::Array(
+                self.determining_policy_ids
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        obj.insert(
+            String::from("diagnostic_policy_ids"),
+            JsonValue::Array(
+                self.diagnostic_policy_ids
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        obj.insert(
+            String::from("evaluator_revision"),
+            JsonValue::String(self.evaluator_revision.clone()),
+        );
+        obj.insert(
+            String::from("input_digest"),
+            JsonValue::String(self.input_digest.to_hex()),
+        );
+        obj.insert(
+            String::from("principal_tenant"),
+            JsonValue::String(self.principal_tenant.as_str().to_string()),
+        );
+        obj.insert(
+            String::from("resource_tenant"),
+            JsonValue::String(self.resource_tenant.as_str().to_string()),
+        );
+        obj.insert(String::from("vector"), self.vector.to_json_value());
+        JsonValue::Object(obj)
+    }
+
+    /// Serialize this record to canonical MCJ-1 UTF-8 JSON bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Mcj1Error`] if canonicalization violates MCJ-1 bounds.
+    pub fn to_canonical_json(&self) -> Result<String, Mcj1Error> {
+        self.to_json_value().to_canonical_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+
+    use super::*;
+    use crate::ids::TenantIdError;
+
+    fn sample_tenant(suffix: &str) -> Result<TenantId, TenantIdError> {
+        let mut raw = String::from("0193a8b2-7c4d-7e01-8a9b-0123456789");
+        raw.push_str(suffix);
+        TenantId::parse(&raw)
+    }
+
+    #[test]
+    fn decision_and_deny_reason_round_trip_wire_strings() {
+        for d in [AuthzDecision::Allow, AuthzDecision::Deny] {
+            assert_eq!(AuthzDecision::parse(d.as_str()), Some(d));
+        }
+        assert_eq!(AuthzDecision::parse("ALLOW"), None);
+        assert_eq!(AuthzDecision::parse(""), None);
+
+        let admissibility = [
+            AuthzDenyReason::Validation,
+            AuthzDenyReason::IncompleteEntityClosure,
+            AuthzDenyReason::IncompleteContext,
+            AuthzDenyReason::StaleSnapshot,
+            AuthzDenyReason::UnsupportedLanguageFeature,
+            AuthzDenyReason::BudgetExhausted,
+        ];
+        for r in admissibility {
+            assert_eq!(AuthzDenyReason::parse(r.as_str()), Some(r));
+            assert!(r.is_admissibility_failure());
+        }
+
+        let post_eval = [
+            AuthzDenyReason::DiagnosticError,
+            AuthzDenyReason::ForbidOverride,
+            AuthzDenyReason::TenantMismatch,
+            AuthzDenyReason::DefaultDeny,
+        ];
+        for r in post_eval {
+            assert_eq!(AuthzDenyReason::parse(r.as_str()), Some(r));
+            assert!(!r.is_admissibility_failure());
+        }
+        assert_eq!(AuthzDenyReason::parse("unknown"), None);
+    }
+
+    #[test]
+    fn five_term_vector_allows_only_when_all_five_terms_true() {
+        for diag in [false, true] {
+            for perm in [false, true] {
+                for forb in [false, true] {
+                    for ten in [false, true] {
+                        for adm in [false, true] {
+                            let vec = AuthzFiveTermVector {
+                                diagnostics_empty: diag,
+                                permit_matched: perm,
+                                forbid_absent: forb,
+                                tenant_equal: ten,
+                                input_admissible: adm,
+                            };
+                            assert_eq!(vec.is_allow(), diag && perm && forb && ten && adm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn record_invariants_and_canonical_json_encoding() -> Result<(), Box<dyn core::error::Error>> {
+        let t1 = sample_tenant("ab")?;
+        let t2 = sample_tenant("ac")?;
+        let digest = Sha256Digest::from_bytes([0x11; 32]);
+
+        let mut allow_rec = AuthzDecisionRecord {
+            decision: AuthzDecision::Allow,
+            deny_reason: None,
+            vector: AuthzFiveTermVector {
+                diagnostics_empty: true,
+                permit_matched: true,
+                forbid_absent: true,
+                tenant_equal: true,
+                input_admissible: true,
+            },
+            principal_tenant: t1.clone(),
+            resource_tenant: t1.clone(),
+            determining_policy_ids: BTreeSet::from([String::from("p1")]),
+            diagnostic_policy_ids: BTreeSet::new(),
+            input_digest: digest,
+            evaluator_revision: String::from("munio-authz-subset@0.1.0"),
+        };
+        assert_eq!(allow_rec.validate_invariants(), Ok(()));
+        let canonical = allow_rec.to_canonical_json()?;
+        assert!(canonical.contains(r#""decision":"allow""#));
+        assert!(canonical.contains(r#""deny_reason":null"#));
+        assert!(canonical.contains(r#""determining_policy_ids":["p1"]"#));
+        assert!(canonical.contains(r#""evaluator_revision":"munio-authz-subset@0.1.0""#));
+        assert_eq!(allow_rec.to_canonical_json()?, canonical);
+
+        // Bad evaluator revision (empty, space, DEL, non-ASCII).
+        for bad_rev in ["", "bad rev", "bad\x7frev", "bad\u{00E9}"] {
+            let mut bad = allow_rec.clone();
+            bad.evaluator_revision = String::from(bad_rev);
+            assert_eq!(
+                bad.validate_invariants(),
+                Err(AuthzRecordError::InvalidEvaluatorRevision)
+            );
+            assert!(
+                !AuthzRecordError::InvalidEvaluatorRevision
+                    .to_string()
+                    .is_empty()
+            );
+        }
+
+        // Tenant equality mismatch.
+        let mut bad_tenant = allow_rec.clone();
+        bad_tenant.resource_tenant = t2.clone();
+        assert_eq!(
+            bad_tenant.validate_invariants(),
+            Err(AuthzRecordError::TenantEqualityMismatch)
+        );
+        assert!(
+            !AuthzRecordError::TenantEqualityMismatch
+                .to_string()
+                .is_empty()
+        );
+
+        // Diagnostics mismatch.
+        let mut bad_diag = allow_rec.clone();
+        bad_diag.diagnostic_policy_ids.insert(String::from("p2"));
+        assert_eq!(
+            bad_diag.validate_invariants(),
+            Err(AuthzRecordError::DiagnosticsMismatch)
+        );
+        assert!(!AuthzRecordError::DiagnosticsMismatch.to_string().is_empty());
+
+        // Decision disagrees with vector.
+        let mut bad_dec = allow_rec.clone();
+        bad_dec.decision = AuthzDecision::Deny;
+        bad_dec.deny_reason = Some(AuthzDenyReason::DefaultDeny);
+        assert_eq!(
+            bad_dec.validate_invariants(),
+            Err(AuthzRecordError::DecisionVectorMismatch)
+        );
+        assert!(
+            !AuthzRecordError::DecisionVectorMismatch
+                .to_string()
+                .is_empty()
+        );
+
+        // Allow with Some(deny_reason).
+        allow_rec.deny_reason = Some(AuthzDenyReason::DefaultDeny);
+        assert_eq!(
+            allow_rec.validate_invariants(),
+            Err(AuthzRecordError::DenyReasonMismatch)
+        );
+        assert!(!AuthzRecordError::DenyReasonMismatch.to_string().is_empty());
+
+        // Deny with None deny_reason.
+        let mut deny_rec = AuthzDecisionRecord {
+            decision: AuthzDecision::Deny,
+            deny_reason: None,
+            vector: AuthzFiveTermVector {
+                diagnostics_empty: true,
+                permit_matched: false,
+                forbid_absent: true,
+                tenant_equal: true,
+                input_admissible: true,
+            },
+            principal_tenant: t1.clone(),
+            resource_tenant: t1.clone(),
+            determining_policy_ids: BTreeSet::new(),
+            diagnostic_policy_ids: BTreeSet::new(),
+            input_digest: digest,
+            evaluator_revision: String::from("munio-authz-subset@0.1.0"),
+        };
+        assert_eq!(
+            deny_rec.validate_invariants(),
+            Err(AuthzRecordError::DenyReasonMismatch)
+        );
+
+        // Admissible deny with admissibility reason -> mismatch.
+        deny_rec.deny_reason = Some(AuthzDenyReason::Validation);
+        assert_eq!(
+            deny_rec.validate_invariants(),
+            Err(AuthzRecordError::DenyReasonMismatch)
+        );
+
+        // Admissible deny with post-eval reason matching priority -> ok; wrong post-eval reason -> mismatch.
+        deny_rec.deny_reason = Some(AuthzDenyReason::ForbidOverride);
+        assert_eq!(
+            deny_rec.validate_invariants(),
+            Err(AuthzRecordError::DenyReasonMismatch)
+        );
+        deny_rec.deny_reason = Some(AuthzDenyReason::DefaultDeny);
+        assert_eq!(deny_rec.validate_invariants(), Ok(()));
+        let deny_json = deny_rec.to_canonical_json()?;
+        assert!(deny_json.contains(r#""deny_reason":"default_deny""#));
+
+        // Diagnostic error takes precedence over forbid/tenant/default.
+        let mut diag_deny = deny_rec.clone();
+        diag_deny.vector.diagnostics_empty = false;
+        diag_deny.diagnostic_policy_ids.insert(String::from("p1"));
+        diag_deny.deny_reason = Some(AuthzDenyReason::ForbidOverride);
+        assert_eq!(
+            diag_deny.validate_invariants(),
+            Err(AuthzRecordError::DenyReasonMismatch)
+        );
+        diag_deny.deny_reason = Some(AuthzDenyReason::DiagnosticError);
+        assert_eq!(diag_deny.validate_invariants(), Ok(()));
+
+        // Forbid override takes precedence over tenant mismatch and default deny.
+        let mut forbid_deny = deny_rec.clone();
+        forbid_deny.vector.forbid_absent = false;
+        forbid_deny.vector.tenant_equal = false;
+        forbid_deny.resource_tenant = t2.clone();
+        forbid_deny.deny_reason = Some(AuthzDenyReason::TenantMismatch);
+        assert_eq!(
+            forbid_deny.validate_invariants(),
+            Err(AuthzRecordError::DenyReasonMismatch)
+        );
+        forbid_deny.deny_reason = Some(AuthzDenyReason::ForbidOverride);
+        assert_eq!(forbid_deny.validate_invariants(), Ok(()));
+
+        // Tenant mismatch takes precedence over default deny.
+        let mut tenant_deny = deny_rec.clone();
+        tenant_deny.vector.tenant_equal = false;
+        tenant_deny.resource_tenant = t2;
+        tenant_deny.deny_reason = Some(AuthzDenyReason::DefaultDeny);
+        assert_eq!(
+            tenant_deny.validate_invariants(),
+            Err(AuthzRecordError::DenyReasonMismatch)
+        );
+        tenant_deny.deny_reason = Some(AuthzDenyReason::TenantMismatch);
+        assert_eq!(tenant_deny.validate_invariants(), Ok(()));
+
+        // Inadmissible deny with post-eval reason -> mismatch.
+        deny_rec.vector.input_admissible = false;
+        assert_eq!(
+            deny_rec.validate_invariants(),
+            Err(AuthzRecordError::DenyReasonMismatch)
+        );
+
+        // Inadmissible deny with admissibility reason -> ok.
+        deny_rec.deny_reason = Some(AuthzDenyReason::StaleSnapshot);
+        assert_eq!(deny_rec.validate_invariants(), Ok(()));
+        Ok(())
+    }
+}

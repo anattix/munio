@@ -17,6 +17,7 @@
 
 extern crate alloc;
 
+pub mod authz;
 pub mod digest;
 pub mod envelope_frame;
 pub mod ids;
