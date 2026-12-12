@@ -33,6 +33,8 @@ use munio_contracts::digest::{
     DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG, DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256,
     DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, Sha256Digest,
 };
+pub(crate) use munio_contracts::ids::MANAGEMENT_STORE_KIND_FILE as STORE_KIND_FILE;
+use munio_contracts::ids::TRUST_ANCHOR_KIND_FILE;
 use munio_crypto::digest::{DigestError, Sha256DomainHasher, try_sha256_domain};
 
 use crate::LocalStoreError;
@@ -46,7 +48,6 @@ pub const MAX_STAGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_JOURNAL_FILE_BYTES: u64 =
     (u64::MAX / 8) - (DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256.len() as u64);
 
-pub(crate) const STORE_KIND_FILE: &str = ".munio-store-kind";
 pub(crate) const STAGING_STORE_KIND: &str = "munio-staging-store-v1";
 pub(crate) const FLOOR_STORE_KIND: &str = "munio-floor-store-v1";
 pub(crate) const RECEIPT_STORE_KIND: &str = "munio-receipt-journal-v1";
@@ -1659,10 +1660,60 @@ pub(crate) fn verify_existing_plain_dir_with_identity(
     Ok(meta)
 }
 
+fn check_ancestors_for_trust_anchor_marker(
+    path: &Path,
+    expected_kind: &'static str,
+) -> Result<(), LocalStoreError> {
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        let marker = anc.join(TRUST_ANCHOR_KIND_FILE);
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => {
+                return Err(LocalStoreError::StoreKindMismatch {
+                    expected: expected_kind,
+                    found: format!(
+                        "overlapping trust-anchor directory marker `{TRUST_ANCHOR_KIND_FILE}`"
+                    ),
+                });
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(err) => return Err(LocalStoreError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Fail closed if `dir` or any of its ancestor directories contains the isolated freshness-anchor
+/// marker (`.munio-anchor-kind`), enforcing bidirectional separation between local management-plane
+/// stores and independent trust-anchor storage.
+fn ensure_no_trust_anchor_marker_in_ancestors(
+    dir: &Path,
+    expected_kind: &'static str,
+) -> Result<(), LocalStoreError> {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+    check_ancestors_for_trust_anchor_marker(&abs, expected_kind)?;
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        check_ancestors_for_trust_anchor_marker(&canon, expected_kind)?;
+    }
+    Ok(())
+}
+
 fn preflight_existing_store_root(
     dir: &Path,
+    expected_kind: &'static str,
     expected_root_id: Option<&DirIdentity>,
 ) -> Result<(), LocalStoreError> {
+    ensure_no_trust_anchor_marker_in_ancestors(dir, expected_kind)?;
     let _ = verify_existing_plain_dir_with_identity(dir, expected_root_id)?;
     let marker_path = dir.join(STORE_KIND_FILE);
     match fs::symlink_metadata(&marker_path) {
@@ -1679,6 +1730,7 @@ fn verify_locked_store_root(
     expected_kind: &'static str,
     expected_root_id: Option<&DirIdentity>,
 ) -> Result<(), LocalStoreError> {
+    ensure_no_trust_anchor_marker_in_ancestors(dir, expected_kind)?;
     let _ = verify_existing_plain_dir_with_identity(dir, expected_root_id)?;
     let marker_path = dir.join(STORE_KIND_FILE);
     let Some(raw) = read_regular_utf8_bounded(&marker_path, 128)? else {
@@ -1695,7 +1747,7 @@ pub(crate) fn lock_existing_store_exclusive(
     expected_kind: &'static str,
     expected_root_id: &DirIdentity,
 ) -> Result<ExclusiveDirLock, LocalStoreError> {
-    preflight_existing_store_root(dir, Some(expected_root_id))?;
+    preflight_existing_store_root(dir, expected_kind, Some(expected_root_id))?;
     let lock = ExclusiveDirLock::acquire_in_existing_dir(dir, expected_root_id)?;
     verify_locked_store_root(dir, expected_kind, Some(expected_root_id))?;
     Ok(lock)
@@ -1709,7 +1761,7 @@ pub(crate) fn lock_existing_store_shared(
     expected_kind: &'static str,
     expected_root_id: &DirIdentity,
 ) -> Result<SharedDirLock, LocalStoreError> {
-    preflight_existing_store_root(dir, Some(expected_root_id))?;
+    preflight_existing_store_root(dir, expected_kind, Some(expected_root_id))?;
     let lock = SharedDirLock::acquire_in_existing_dir(dir, expected_root_id)?;
     verify_locked_store_root(dir, expected_kind, Some(expected_root_id))?;
     Ok(lock)
@@ -1770,12 +1822,15 @@ pub(crate) fn open_and_initialize_store_root(
     forbidden_existing_entries: &[&str],
 ) -> Result<(DirIdentity, ExclusiveDirLock), LocalStoreError> {
     ensure_store_root_not_symlink(dir)?;
+    ensure_no_trust_anchor_marker_in_ancestors(dir, expected_kind)?;
     ensure_dir_durable(dir)?;
+    ensure_no_trust_anchor_marker_in_ancestors(dir, expected_kind)?;
     let root_id = capture_dir_identity(dir)?;
     preflight_uninitialized_dir_before_lock(dir, expected_kind, forbidden_existing_entries)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
     let lock = ExclusiveDirLock::acquire_in_existing_dir(dir, &root_id)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
+    ensure_no_trust_anchor_marker_in_ancestors(dir, expected_kind)?;
     prepare_locked_store_root(dir, &root_id)?;
     ensure_store_kind(dir, &root_id, expected_kind, forbidden_existing_entries)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
@@ -1790,7 +1845,7 @@ pub(crate) fn prepare_existing_store_for_repair(
     dir: &Path,
     expected_kind: &'static str,
 ) -> Result<(DirIdentity, ExclusiveDirLock), LocalStoreError> {
-    preflight_existing_store_root(dir, None)?;
+    preflight_existing_store_root(dir, expected_kind, None)?;
     let root_id = capture_dir_identity(dir)?;
     let lock = ExclusiveDirLock::acquire_in_existing_dir(dir, &root_id)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
@@ -4346,6 +4401,83 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&work);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_management_store_inside_or_nested_under_trust_anchor_directory()
+    -> Result<(), LocalStoreError> {
+        let base_root = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = base_root.join(format!(
+            "munio-anchor-isolation-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let anchor_root = base.join("anchor");
+        fs::create_dir_all(&anchor_root)?;
+        fs::write(
+            anchor_root.join(TRUST_ANCHOR_KIND_FILE),
+            b"munio-freshness-anchor-v1\n",
+        )?;
+
+        // Direct overlap with an isolated trust-anchor root fails closed without creating lock or
+        // store-kind markers.
+        assert!(matches!(
+            open_and_initialize_store_root(&anchor_root, FLOOR_STORE_KIND, &[]),
+            Err(LocalStoreError::StoreKindMismatch {
+                expected,
+                ref found,
+            }) if expected == FLOOR_STORE_KIND && found.contains(TRUST_ANCHOR_KIND_FILE)
+        ));
+        assert!(!anchor_root.join(".munio.lock").exists());
+        assert!(!anchor_root.join(STORE_KIND_FILE).exists());
+
+        // Nested subdirectory (non-existent and existing) beneath an isolated trust-anchor root
+        // also fails closed without creating the nested directory.
+        let nested_new = anchor_root.join("nested").join("floors");
+        assert!(matches!(
+            open_and_initialize_store_root(&nested_new, FLOOR_STORE_KIND, &[]),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(!anchor_root.join("nested").exists());
+
+        let nested_existing = anchor_root.join("existing-sub");
+        fs::create_dir(&nested_existing)?;
+        assert!(matches!(
+            open_and_initialize_store_root(&nested_existing, STAGING_STORE_KIND, &[]),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(!nested_existing.join(".munio.lock").exists());
+        assert!(!nested_existing.join(STORE_KIND_FILE).exists());
+
+        // Even an already-initialized local store refuses locked access or repair if a trust
+        // anchor marker appears in an ancestor directory.
+        let isolated_parent = base.join("later-overlapped");
+        let existing_store = isolated_parent.join("store");
+        let (root_id, lock) =
+            open_and_initialize_store_root(&existing_store, FLOOR_STORE_KIND, &[])?;
+        drop(lock);
+        fs::write(
+            isolated_parent.join(TRUST_ANCHOR_KIND_FILE),
+            b"munio-freshness-anchor-v1\n",
+        )?;
+        assert!(matches!(
+            lock_existing_store_shared(&existing_store, FLOOR_STORE_KIND, &root_id),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(matches!(
+            lock_existing_store_exclusive(&existing_store, FLOOR_STORE_KIND, &root_id),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(matches!(
+            prepare_existing_store_for_repair(&existing_store, FLOOR_STORE_KIND),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }

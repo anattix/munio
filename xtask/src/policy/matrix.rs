@@ -492,6 +492,7 @@ fn step_runs_native_nextest_suite(step: &WorkflowStep) -> bool {
     lines
         == [
             "set -euo pipefail",
+            "cargo fetch --locked",
             "cargo nextest run --workspace --locked --profile ci",
             "cargo nextest run --workspace --all-features --locked --profile ci",
         ]
@@ -561,7 +562,12 @@ fn step_runs_primary_coverage_gate(step: &WorkflowStep) -> bool {
     let Some(lines) = step_clean_shell_lines(step, false) else {
         return false;
     };
-    lines == ["cargo xtask verify-coverage"]
+    lines
+        == [
+            "set -euo pipefail",
+            "cargo fetch --locked",
+            "cargo xtask verify-coverage",
+        ]
 }
 
 fn step_installs_pinned_mutants(step: &WorkflowStep, mutants_version: &str) -> bool {
@@ -598,6 +604,7 @@ fn step_runs_primary_mutation_shard(step: &WorkflowStep) -> bool {
     lines
         == [
             "set -euo pipefail",
+            "cargo fetch --locked",
             "plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"",
             "printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"",
             "cargo xtask verify-mutants --plan-file \"${plan_file}\" --expected-plan-digest \"${PLAN_DIGEST}\" --shard \"${MUTANT_SHARD}\"",
@@ -643,7 +650,13 @@ fn step_is_allowed_primary_linux_auxiliary_step(
                     "cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc",
                     "cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings",
                     "cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
-                ];
+                ]
+                || lines
+                    == [
+                        "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd",
+                        "cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu",
+                        "cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd",
+                    ];
         }
         if step.env.get("RUSTDOCFLAGS").map(String::as_str) == Some("-D warnings") {
             return lines
@@ -1123,7 +1136,10 @@ jobs:
           rustup component add llvm-tools-preview
           cargo install --locked cargo-llvm-cov@0.9.2
       - name: Enforce per-file coverage floors
-        run: cargo xtask verify-coverage
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo xtask verify-coverage
   mutation-shards:
     needs: [mutation-plan]
     if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''
@@ -1151,6 +1167,7 @@ jobs:
           PLAN_JSON: ${{ needs.mutation-plan.outputs.plan_json }}
         run: |
           set -euo pipefail
+          cargo fetch --locked
           plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"
           printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"
           cargo xtask verify-mutants \\
@@ -1204,6 +1221,7 @@ jobs:
           MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"1\"
         run: |
           set -euo pipefail
+          cargo fetch --locked
           cargo nextest run --workspace --locked --profile ci
           cargo nextest run --workspace --all-features --locked --profile ci
       - name: Doc tests
@@ -1941,15 +1959,15 @@ jobs:
                 "      - name: Install LLVM tools and pinned coverage runner\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
-                "        run: cargo xtask verify-coverage\n",
-                "        run: cargo xtask verify-coverage || true\n",
+                "          cargo xtask verify-coverage\n",
+                "          cargo xtask verify-coverage || true\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Enforce per-file coverage floors\n        run: cargo xtask verify-coverage\n",
-                "      - name: Enforce per-file coverage floors\n        env:\n          EXTRA: \"1\"\n        run: cargo xtask verify-coverage\n",
+                "      - name: Enforce per-file coverage floors\n        run: |\n",
+                "      - name: Enforce per-file coverage floors\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Enforce per-file coverage floors\n        run: cargo xtask verify-coverage\n",
+                "      - name: Enforce per-file coverage floors\n        run: |\n          set -euo pipefail\n          cargo fetch --locked\n          cargo xtask verify-coverage\n",
                 "",
             ),
             SAMPLE_CI.replace(
@@ -2363,6 +2381,7 @@ jobs:
             )]),
             run: Some(
                 "set -euo pipefail\n\
+                 cargo fetch --locked\n\
                  cargo nextest run --workspace --locked --profile ci\n\
                  cargo nextest run --workspace --all-features --locked --profile ci\n"
                     .to_owned(),
@@ -2618,6 +2637,12 @@ jobs:
                      cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc\n\
                      cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings\n\
                      cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
+                    &[("RUSTFLAGS", "-D warnings")],
+                ),
+                make_shell_step(
+                    "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                     cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                     cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd",
                     &[("RUSTFLAGS", "-D warnings")],
                 ),
                 make_shell_step(

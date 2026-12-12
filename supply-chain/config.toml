@@ -3,3 +3,38 @@
 
 [cargo-vet]
 version = "0.10"
+
+[[exemptions.bitflags]]
+version = "2.13.2"
+criteria = "safe-to-deploy"
+notes = "Tracked exemption pending full line-by-line audit or vetted upstream import; transitive bitmask helper pulled by rustix 1.1.6."
+
+[[exemptions.errno]]
+version = "0.3.15"
+criteria = "safe-to-deploy"
+notes = "Tracked exemption pending full line-by-line audit or vetted upstream import; transitive Unix errno accessor pulled by rustix 1.1.6 libc backend."
+
+[[exemptions.libc]]
+version = "0.2.191"
+criteria = "safe-to-deploy"
+notes = "Tracked exemption pending full line-by-line audit or vetted upstream import; platform C ABI bindings, helper routines, and target-detection build script pulled by rustix 1.1.6 libc backend on Unix."
+
+[[exemptions.linux-raw-sys]]
+version = "0.12.1"
+criteria = "safe-to-deploy"
+notes = "Tracked exemption pending full line-by-line audit or vetted upstream import; Linux ABI definitions referenced in Cargo.lock metadata by rustix 1.1.6."
+
+[[exemptions.rustix]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "Tracked exemption pending full line-by-line audit or vetted upstream import; typed Unix syscall wrappers (fs, process, std, use-libc) used by munio-trust-anchor for dirfd-relative custody operations while preserving #![forbid(unsafe_code)]."
+
+[[exemptions.windows-link]]
+version = "0.2.1"
+criteria = "safe-to-deploy"
+notes = "Tracked exemption pending full line-by-line audit or vetted upstream import; target-gated Windows linkage crate present in Cargo.lock via rustix metadata."
+
+[[exemptions.windows-sys]]
+version = "0.61.2"
+criteria = "safe-to-deploy"
+notes = "Tracked exemption pending full line-by-line audit or vetted upstream import; target-gated Windows FFI bindings present in Cargo.lock via rustix metadata."

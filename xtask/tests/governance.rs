@@ -748,7 +748,9 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/hygiene/git.rs",
         "xtask/src/evidence.rs",
         "xtask/src/mutants.rs",
+        "xtask/src/policy/dependency_firewalls.rs",
         "xtask/src/supervisor.rs",
+        "crates/munio-approver-app/src/lib.rs",
         "crates/munio-authz/src/admissibility.rs",
         "crates/munio-authz/src/evaluator.rs",
         "crates/munio-authz/src/model.rs",
@@ -801,6 +803,12 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-store-local/src/staging.rs",
         "crates/munio-support-profiles/src/register.rs",
         "crates/munio-support-profiles/src/resolver.rs",
+        "crates/munio-trust-anchor/src/authority.rs",
+        "crates/munio-trust-anchor/src/client.rs",
+        "crates/munio-trust-anchor/src/codec.rs",
+        "crates/munio-trust-anchor/src/error.rs",
+        "crates/munio-trust-anchor/src/fs_guard.rs",
+        "crates/munio-trust-anchor/src/model.rs",
     ];
     let make_segments = |count: u64, covered: u64| -> String {
         let mut segs = Vec::with_capacity((count as usize) * 2);

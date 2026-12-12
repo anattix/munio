@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/munio",
+    "crates/munio-approver-app",
     "crates/munio-authz",
     "crates/munio-authz-ref",
     "crates/munio-bundle",
@@ -13,6 +14,7 @@ members = [
     "crates/munio-store-local",
     "crates/munio-support-profiles",
     "crates/munio-test-support",
+    "crates/munio-trust-anchor",
     "xtask",
 ]
 resolver = "3"

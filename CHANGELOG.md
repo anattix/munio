@@ -26,6 +26,33 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Isolated freshness-anchor protocol crate (`munio-trust-anchor`, `#![forbid(unsafe_code)]`),
+  firewalled approver host CLI (`munio-approver-app`, binary `munio-approve`), and workspace
+  Cargo dependency firewall enforcement (`xtask/src/policy/dependency_firewalls.rs`):
+  - Domain-separated freshness-anchor request, receipt, checkpoint, and trust-floor quorum models
+    (`munio-trust-anchor::model`, `munio-trust-anchor::codec`, `munio-trust-anchor::error`) with
+    fail-closed strict pipe-delimited canonical ASCII signing-subject and append-only log-frame
+    codecs (bounded line count and hex-length caps) and 5 bounded Kani harnesses.
+  - Independent anchor authority (`munio-trust-anchor::authority`, `munio-trust-anchor::fs_guard`)
+    requiring an explicit pluggable `TenantHighWaterStore` (durable out-of-domain storage required
+    for cross-restart rollback resistance, with explicit opt-in
+    `with_ephemeral_in_memory_high_water_store()` for tests/ephemeral harnesses), authenticating
+    co-signed logs before chain/replay verification, enforcing confined owner-only Unix filesystem
+    custody (failing closed on non-Unix platforms), and mutual directory-marker exclusion with
+    `munio-store-local` via shared marker constants in `munio-contracts`.
+  - Isolated anchor client (`munio-trust-anchor::client`) enforcing independent signed receipt and
+    signed conflict verification, live nonce generation (`OsRngNonceProvider`) with bounded nonce
+    tracking, explicit floor-checkpoint monotonicity, and distinguished missing vs. compacted
+    restore replay evidence.
+  - Firewalled approver binary (`munio-approver-app`, `munio-approve`) providing `init`, `status`,
+    `inspect-log`, `verify-log` (requiring an injected cryptographic verifier backend), and `serve`
+    (failing closed until an isolated external signing custody provider is configured), with strict
+    principal separation, fail-closed non-empty excluded principals (unless explicitly opted in),
+    bound anchor key pinning, and structured MCJ-1 JSON error reporting.
+  - Workspace Cargo metadata dependency firewalls (`xtask::policy::dependency_firewalls`) failing
+    closed on incomplete resolve graphs, enforcing mutual isolation between `munio-trust-anchor`
+    and all `munio-store-*` management stores, strict runtime external dependency allowlisting for
+    `munio-approver-app`, and complete isolation between management surfaces and approver crates.
 - Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
   implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
   bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and

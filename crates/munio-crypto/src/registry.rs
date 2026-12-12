@@ -529,7 +529,7 @@ impl fmt::Display for SignatureSuite {
     }
 }
 
-/// Closed set of six cryptographic signature domains.
+/// Closed set of seven cryptographic signature domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureDomain {
     /// Control-plane delivery signature (`delivery`).
@@ -544,17 +544,20 @@ pub enum SignatureDomain {
     TrustRootUpdate,
     /// Online key-exchange handshake authentication (`handshake-authentication`).
     HandshakeAuthentication,
+    /// Independent freshness-anchor checkpoint, acknowledgement, head, and rollover (`freshness-anchor`).
+    FreshnessAnchor,
 }
 
 impl SignatureDomain {
-    /// All six registered signature domains in canonical order.
-    pub const ALL: [Self; 6] = [
+    /// All seven registered signature domains in canonical order.
+    pub const ALL: [Self; 7] = [
         Self::Delivery,
         Self::TenantAuthorization,
         Self::Evidence,
         Self::ContentManifest,
         Self::TrustRootUpdate,
         Self::HandshakeAuthentication,
+        Self::FreshnessAnchor,
     ];
 
     /// Canonical wire string for this domain.
@@ -567,6 +570,7 @@ impl SignatureDomain {
             Self::ContentManifest => "content-manifest",
             Self::TrustRootUpdate => "trust-root-update",
             Self::HandshakeAuthentication => "handshake-authentication",
+            Self::FreshnessAnchor => "freshness-anchor",
         }
     }
 
@@ -580,6 +584,7 @@ impl SignatureDomain {
             "content-manifest" => Some(Self::ContentManifest),
             "trust-root-update" => Some(Self::TrustRootUpdate),
             "handshake-authentication" => Some(Self::HandshakeAuthentication),
+            "freshness-anchor" => Some(Self::FreshnessAnchor),
             _ => None,
         }
     }
@@ -594,22 +599,29 @@ impl SignatureDomain {
             Self::ContentManifest => "munio/01/content-manifest",
             Self::TrustRootUpdate => "munio/01/trust-root-update",
             Self::HandshakeAuthentication => "munio/01/handshake-authentication",
+            Self::FreshnessAnchor => "munio/01/freshness-anchor",
         }
     }
 
     /// Returns `true` iff this domain admits `cnsa2-mldsa87-slh256s-01`.
     #[must_use]
     pub const fn admits_cnsa_hash_hedged(self) -> bool {
-        matches!(self, Self::TrustRootUpdate | Self::Evidence)
+        matches!(
+            self,
+            Self::TrustRootUpdate | Self::Evidence | Self::FreshnessAnchor
+        )
     }
 
-    /// Returns `true` for long-lived governance/evidence domains that emit the
+    /// Returns `true` for long-lived governance/evidence/anchor domains that emit the
     /// `reduced-family-diversity` warning under `cnsa-2.0`.
     #[must_use]
     pub const fn is_long_lived_governance_domain(self) -> bool {
         matches!(
             self,
-            Self::TenantAuthorization | Self::TrustRootUpdate | Self::Evidence
+            Self::TenantAuthorization
+                | Self::TrustRootUpdate
+                | Self::Evidence
+                | Self::FreshnessAnchor
         )
     }
 }
@@ -621,7 +633,7 @@ impl fmt::Display for SignatureDomain {
 }
 
 const _: () = {
-    assert!(SignatureDomain::ALL.len() == 6);
+    assert!(SignatureDomain::ALL.len() == 7);
     assert!(SignatureDomain::Delivery.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::TenantAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -635,6 +647,7 @@ const _: () = {
             .len()
             <= MAX_SIGNATURE_CONTEXT_BYTES
     );
+    assert!(SignatureDomain::FreshnessAnchor.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
 };
 
 /// Closed set of four assurance labels bound into negotiations, envelopes, and telemetry.
@@ -972,7 +985,8 @@ pub enum CryptoPolicyError {
         /// Reduced suite for which the exception scope did not match.
         suite: SuiteId,
     },
-    /// `cnsa2-mldsa87-slh256s-01` is admitted only in `trust-root-update` and `evidence`.
+    /// `cnsa2-mldsa87-slh256s-01` is admitted only in `trust-root-update`, `evidence`, and
+    /// `freshness-anchor`.
     CnsaHashHedgedDomainNotAdmitted {
         /// Rejected signature domain.
         domain: SignatureDomain,
@@ -1063,7 +1077,7 @@ impl fmt::Display for CryptoPolicyError {
             ),
             Self::CnsaHashHedgedDomainNotAdmitted { domain } => write!(
                 f,
-                "cnsa2-mldsa87-slh256s-01 is admitted only in trust-root-update and evidence domains, got `{domain}`"
+                "cnsa2-mldsa87-slh256s-01 is admitted only in trust-root-update, evidence, and freshness-anchor domains, got `{domain}`"
             ),
             Self::AssuranceLabelMismatch { expected, observed } => write!(
                 f,
@@ -1246,7 +1260,8 @@ pub fn validate_envelope_policy(
 /// - `mns3` and both `cnsa2-*` suites forbid any [`VerifiedProfileException`], while `mns2`
 ///   requires a [`VerifiedProfileException`] bound to `(profile, profile_epoch, mns2,
 ///   ExceptionScope::SignatureDomain(domain))`,
-/// - `cnsa2-mldsa87-slh256s-01` is admitted only in `trust-root-update` and `evidence`,
+/// - `cnsa2-mldsa87-slh256s-01` is admitted only in `trust-root-update`, `evidence`, and
+///   `freshness-anchor`,
 /// - exact assurance-label agreement when `observed_assurance_label` is provided, and
 /// - `reduced-family-diversity` warning/telemetry on long-lived `cnsa-2.0` governance domains.
 ///
@@ -2645,6 +2660,7 @@ mod tests {
             SignatureDomain::TenantAuthorization,
             SignatureDomain::TrustRootUpdate,
             SignatureDomain::Evidence,
+            SignatureDomain::FreshnessAnchor,
         ] {
             let dec = validate_signature_policy(
                 CryptoProfile::Cnsa2_0,
@@ -2685,8 +2701,12 @@ mod tests {
             })
         );
 
-        // CNSA hash-hedged admitted ONLY in TrustRootUpdate and Evidence.
-        for domain in [SignatureDomain::TrustRootUpdate, SignatureDomain::Evidence] {
+        // CNSA hash-hedged admitted ONLY in TrustRootUpdate, Evidence, and FreshnessAnchor.
+        for domain in [
+            SignatureDomain::TrustRootUpdate,
+            SignatureDomain::Evidence,
+            SignatureDomain::FreshnessAnchor,
+        ] {
             assert_eq!(
                 validate_signature_policy(
                     CryptoProfile::Cnsa2_0,
@@ -3192,6 +3212,13 @@ mod tests {
             let dyn_err: &dyn core::error::Error = &err;
             assert!(dyn_err.source().is_none());
         }
+        let cnsa_err = CryptoPolicyError::CnsaHashHedgedDomainNotAdmitted {
+            domain: SignatureDomain::Delivery,
+        };
+        assert_eq!(
+            format!("{cnsa_err}"),
+            "cnsa2-mldsa87-slh256s-01 is admitted only in trust-root-update, evidence, and freshness-anchor domains, got `delivery`"
+        );
     }
 
     #[test]
