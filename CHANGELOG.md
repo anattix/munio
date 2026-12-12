@@ -26,6 +26,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
+  implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
+  bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and
+  detached signature models (`munio-bundle::manifest`), fail-closed TUF verify-before-plan import
+  transactions with contiguous `N -> N+1` cross-signed root rotation, monotonic trust-floor
+  verification, signed cross-tenant provenance-preserving adoption ceremonies, production
+  protected-class stop-gate enforcement, embedded `munio-evidence` validation, and storage-neutral
+  atomic staging (`munio-bundle::import`), plus deterministic custody-signed export and lossless
+  MCJ-1 round-trip comparison (`munio-bundle::roundtrip`).
 - Closed cryptographic profile, suite, domain, assurance-label, signed governance witness, and
   stop-gate registry (`munio-crypto::registry`: `CryptoProfile`, `SuiteCategory`,
   `StopGateLimitation`, `SuiteAvailability`, `SuiteId`, `EnvelopeSuite`, `SignatureSuite`,

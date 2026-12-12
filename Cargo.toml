@@ -3,6 +3,7 @@ members = [
     "crates/munio",
     "crates/munio-authz",
     "crates/munio-authz-ref",
+    "crates/munio-bundle",
     "crates/munio-cli",
     "crates/munio-contracts",
     "crates/munio-crypto",

@@ -114,6 +114,12 @@ paths = [
     "crates/munio-authz/src/admissibility.rs",
     "crates/munio-authz/src/evaluator.rs",
     "crates/munio-authz/src/model.rs",
+    "crates/munio-bundle/src/error.rs",
+    "crates/munio-bundle/src/import.rs",
+    "crates/munio-bundle/src/limits.rs",
+    "crates/munio-bundle/src/manifest.rs",
+    "crates/munio-bundle/src/roundtrip.rs",
+    "crates/munio-bundle/src/ustar.rs",
     "crates/munio-contracts/src/authz.rs",
     "crates/munio-contracts/src/digest.rs",
     "crates/munio-contracts/src/envelope_frame.rs",
@@ -249,6 +255,9 @@ harness_timeout_seconds = 120
 harness_memory_limit_bytes = 12884901888
 solver = "cadical"
 harnesses = [
+    "munio_bundle::limits::kani_proofs::kani_bundle_limits_validate_enforces_invariants",
+    "munio_bundle::ustar::kani_proofs::kani_format_checksum_field_canonical_octal",
+    "munio_bundle::ustar::kani_proofs::kani_write_canonical_octal_exact_range_and_format",
     "munio_contracts::digest::kani_proofs::digest_byte_hex_roundtrip",
     "munio_contracts::digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex",
     "munio_contracts::envelope_frame::kani_proofs::kani_chunk_nonce_injective",

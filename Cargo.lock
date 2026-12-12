@@ -21,6 +21,17 @@ name = "munio-authz-ref"
 version = "0.1.0"
 
 [[package]]
+name = "munio-bundle"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+ "munio-custody",
+ "munio-evidence",
+ "munio-kernel",
+]
+
+[[package]]
 name = "munio-cli"
 version = "0.1.0"
 dependencies = [
