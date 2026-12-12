@@ -1,0 +1,17 @@
+[package]
+name = "munio-inventory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Tenant-scoped asset inventory, identity correlation, device safety profiles, relationship graph, and OCSF 5001 projection for Munio"
+
+[lints]
+workspace = true
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-evidence = { version = "0.1.0", path = "../munio-evidence" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
