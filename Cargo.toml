@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/munio",
+    "crates/munio-approver",
     "crates/munio-authz",
     "crates/munio-authz-ref",
     "crates/munio-bundle",

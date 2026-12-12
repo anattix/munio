@@ -26,6 +26,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Standalone human approval ceremony, hardware-custody enrollment, and quorum verification crate
+  (`munio-approver`, `#![forbid(unsafe_code)]`, isolated from management-plane binaries)
+  implementing signer-independent MCJ-1 `AuthorizationSubject` and SHA-512 subject digests,
+  domain-separated `ApproverAttestation` envelopes (`munio/auth01/approver/01`), fail-closed
+  `ComponentCustody` enforcement rejecting management-plane software keys and classical-software
+  hybrids, canonical `ApproverSetSnapshot` and `ApprovalPolicy` digests with monotonic epoch floors,
+  explicit `CeremonySession` state transitions (`Prepared -> Reviewed -> Activated -> Signed ->
+  Verified -> Consumed`) with independent `CompiledPlan` digest re-verification and live hardware
+  activation proofs, custody-backed composite co-signing (`CustodySplitSigner`), and distinct-human
+  quorum verification (`verify_quorum`) with `ReplayGuard` single-use consumption tracking.
 - Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
   implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
   bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and

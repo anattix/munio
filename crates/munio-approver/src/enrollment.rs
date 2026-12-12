@@ -1,0 +1,704 @@
+//! Approver key custody, immutable principal-sorted enrollment snapshots, and pinned approval
+//! policies.
+//!
+//! Classical approval keys remain non-exportable hardware keys (`HardwareToken` or `TenantHsm`).
+//! Post-quantum components may reside in a tenant-controlled HSM or an explicitly labeled
+//! tenant-local sealed signing service (`TenantLocalSealedSoftware`). Management-plane software
+//! custody is unconditionally refused.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use munio_contracts::digest::Sha512Digest;
+use munio_contracts::envelope_frame::check_component_order;
+use munio_contracts::ids::{PrincipalId, is_canonical_identifier};
+use munio_contracts::mcj1::JsonValue;
+use munio_crypto::digest::try_sha512;
+use munio_crypto::registry::{AssuranceLabel, CryptoProfile, SignatureSuite};
+use munio_crypto::verify::TrustedComponentKey;
+
+use crate::error::ApproverError;
+use crate::subject::{QuorumSpec, checked_mcj1_u64};
+
+/// Maximum permitted validity window for a single authorization subject (24 hours).
+pub const MAX_SUBJECT_VALIDITY_SECS: u64 = 86_400;
+
+/// Recorded real custody origin of a single signature component key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ComponentCustody {
+    /// Non-exportable classical or PQ hardware token (smart card / PKCS#11 device) with
+    /// per-signature user presence activation.
+    HardwareToken,
+    /// Tenant-controlled Hardware Security Module with certified non-exportable keys.
+    TenantHsm,
+    /// Separately protected tenant local-sealed post-quantum signing service gated by hardware
+    /// activation and explicitly labeled with its real software custody.
+    TenantLocalSealedSoftware,
+    /// Management-plane software key — unconditionally forbidden for tenant authorization.
+    ManagementPlaneSoftware,
+}
+
+impl ComponentCustody {
+    /// Canonical wire string for custody attribution.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HardwareToken => "hardware-token",
+            Self::TenantHsm => "tenant-hsm",
+            Self::TenantLocalSealedSoftware => "tenant-local-sealed-software",
+            Self::ManagementPlaneSoftware => "management-plane-software",
+        }
+    }
+
+    /// Return `true` iff this custody tier represents certified non-exportable hardware custody.
+    #[must_use]
+    pub const fn is_hardware_backed(self) -> bool {
+        matches!(self, Self::HardwareToken | Self::TenantHsm)
+    }
+}
+
+impl fmt::Display for ComponentCustody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Hardware activation and custody policy enforced on every approver signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareActivationPolicy {
+    /// Require PIN or equivalent user verification prior to each signature.
+    pub require_pin: bool,
+    /// Require fresh per-signature physical presence (cached touch is never valid consent).
+    pub require_per_signature_presence: bool,
+    /// Require hardware-backed keys to be certified non-exportable.
+    pub require_certified_non_exportable: bool,
+    /// Whether explicitly labeled `TenantLocalSealedSoftware` is admitted for PQ components.
+    pub allow_local_sealed_pq_software: bool,
+}
+
+impl HardwareActivationPolicy {
+    /// Validate policy invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidPolicy`] if `require_per_signature_presence` or
+    /// `require_certified_non_exportable` is disabled.
+    pub const fn validate(&self) -> Result<(), ApproverError> {
+        if !self.require_per_signature_presence {
+            return Err(ApproverError::InvalidPolicy(
+                "per-signature hardware presence cannot be disabled",
+            ));
+        }
+        if !self.require_certified_non_exportable {
+            return Err(ApproverError::InvalidPolicy(
+                "certified non-exportability cannot be disabled",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verify that a component's `(algorithm, custody, certified_non_exportable)` satisfies this
+    /// policy and non-negotiable separation invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::CustodyViolation`] if management-plane custody is attempted, if a
+    /// classical `ed25519` key is not hardware-backed, if a hardware key lacks non-exportable
+    /// certification, or if local-sealed PQ software is disallowed by policy.
+    pub fn check_component_custody(
+        &self,
+        algorithm: &str,
+        custody: ComponentCustody,
+        certified_non_exportable: bool,
+    ) -> Result<(), ApproverError> {
+        match custody {
+            ComponentCustody::ManagementPlaneSoftware => Err(ApproverError::CustodyViolation(
+                "management-plane software keys cannot perform tenant authorization",
+            )),
+            ComponentCustody::TenantLocalSealedSoftware => {
+                if algorithm == "ed25519" {
+                    return Err(ApproverError::CustodyViolation(
+                        "classical Ed25519 approval keys must remain hardware-backed",
+                    ));
+                }
+                if !self.allow_local_sealed_pq_software {
+                    return Err(ApproverError::CustodyViolation(
+                        "policy disallows local-sealed software custody for PQ components",
+                    ));
+                }
+                Ok(())
+            }
+            ComponentCustody::HardwareToken | ComponentCustody::TenantHsm => {
+                if self.require_certified_non_exportable && !certified_non_exportable {
+                    return Err(ApproverError::CustodyViolation(
+                        "hardware approval key lacks certified non-exportability",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Enrolled public key material and real custody metadata for a single signature component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrolledComponentKey {
+    /// Canonical algorithm identifier matching the suite's component slot.
+    pub algorithm: String,
+    /// Stable component key identifier bound inside [`munio_crypto::verify::ComponentSignature`].
+    pub key_id: String,
+    /// Raw public key bytes verified by [`munio_crypto::roles::SignatureVerifier`].
+    pub public_key: Vec<u8>,
+    /// Recorded real custody tier for this component.
+    pub custody: ComponentCustody,
+    /// Whether the hardware token/HSM certified this key as non-exportable.
+    pub certified_non_exportable: bool,
+}
+
+/// Single enrolled composite key-set bound to one canonical human principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApproverEnrollment {
+    principal_id: PrincipalId,
+    key_id: String,
+    suite: SignatureSuite,
+    components: Vec<EnrolledComponentKey>,
+    revoked: bool,
+    binding_digest: Sha512Digest,
+}
+
+impl ApproverEnrollment {
+    /// Validate and construct an enrolled composite key-set for `principal_id`.
+    ///
+    /// Enforces exact suite component ordering, non-empty canonical component key IDs and public
+    /// keys, unique component key IDs within the enrollment, hardware custody for classical
+    /// `ed25519`, and prohibition of management-plane software custody.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidEnrollment`] or [`ApproverError::CustodyViolation`] on any
+    /// structural or custody defect.
+    pub fn new(
+        principal_id: PrincipalId,
+        key_id: String,
+        suite: SignatureSuite,
+        components: Vec<EnrolledComponentKey>,
+        revoked: bool,
+    ) -> Result<Self, ApproverError> {
+        if !is_canonical_identifier(&key_id) {
+            return Err(ApproverError::InvalidEnrollment(
+                "composite key_id must be a canonical identifier",
+            ));
+        }
+        let observed_algs: Vec<&str> = components.iter().map(|c| c.algorithm.as_str()).collect();
+        check_component_order(suite.component_algorithms(), &observed_algs).map_err(|_| {
+            ApproverError::InvalidEnrollment(
+                "enrolled component algorithms do not match suite in exact order",
+            )
+        })?;
+
+        let baseline_custody = HardwareActivationPolicy {
+            require_pin: false,
+            require_per_signature_presence: true,
+            require_certified_non_exportable: true,
+            allow_local_sealed_pq_software: true,
+        };
+        let mut seen_comp_ids = BTreeSet::new();
+        for comp in &components {
+            if !is_canonical_identifier(&comp.key_id) {
+                return Err(ApproverError::InvalidEnrollment(
+                    "component key_id must be a canonical identifier",
+                ));
+            }
+            if !seen_comp_ids.insert(comp.key_id.as_str()) {
+                return Err(ApproverError::InvalidEnrollment(
+                    "duplicate component key_id within enrollment",
+                ));
+            }
+            if comp.public_key.is_empty() {
+                return Err(ApproverError::InvalidEnrollment(
+                    "component public_key cannot be empty",
+                ));
+            }
+            baseline_custody.check_component_custody(
+                &comp.algorithm,
+                comp.custody,
+                comp.certified_non_exportable,
+            )?;
+        }
+
+        let binding_digest =
+            compute_enrollment_binding_digest(&principal_id, &key_id, suite, &components)?;
+        Ok(Self {
+            principal_id,
+            key_id,
+            suite,
+            components,
+            revoked,
+            binding_digest,
+        })
+    }
+
+    /// Enrolled human principal identifier.
+    #[must_use]
+    pub const fn principal_id(&self) -> &PrincipalId {
+        &self.principal_id
+    }
+
+    /// Composite key-set identifier.
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Bound signature suite.
+    #[must_use]
+    pub const fn suite(&self) -> SignatureSuite {
+        self.suite
+    }
+
+    /// Ordered enrolled component keys.
+    #[must_use]
+    pub fn components(&self) -> &[EnrolledComponentKey] {
+        &self.components
+    }
+
+    /// Whether this enrollment has been revoked.
+    #[must_use]
+    pub const fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+
+    /// Immutable SHA-512 enrollment binding digest committed inside `ApproverAttestation`.
+    #[must_use]
+    pub const fn binding_digest(&self) -> Sha512Digest {
+        self.binding_digest
+    }
+
+    /// Project ordered trusted component keys for [`munio_crypto::verify`].
+    #[must_use]
+    pub fn trusted_component_keys(&self) -> Vec<TrustedComponentKey> {
+        self.components
+            .iter()
+            .map(|c| TrustedComponentKey {
+                algorithm: c.algorithm.clone(),
+                key_id: c.key_id.clone(),
+                public_key: c.public_key.clone(),
+            })
+            .collect()
+    }
+
+    /// Verify every enrolled component satisfies `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::CustodyViolation`] if any component violates `policy`.
+    pub fn validate_against_activation_policy(
+        &self,
+        policy: &HardwareActivationPolicy,
+    ) -> Result<(), ApproverError> {
+        for comp in &self.components {
+            policy.check_component_custody(
+                &comp.algorithm,
+                comp.custody,
+                comp.certified_non_exportable,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+fn enrollment_json(
+    principal_id: &PrincipalId,
+    key_id: &str,
+    suite: SignatureSuite,
+    components: &[EnrolledComponentKey],
+    revoked: Option<bool>,
+) -> JsonValue {
+    let mut map = BTreeMap::new();
+    map.insert(
+        String::from("principal_id"),
+        JsonValue::String(String::from(principal_id.as_str())),
+    );
+    map.insert(
+        String::from("key_id"),
+        JsonValue::String(String::from(key_id)),
+    );
+    map.insert(
+        String::from("suite_id"),
+        JsonValue::String(String::from(suite.as_str())),
+    );
+    let comp_vals = components
+        .iter()
+        .map(|c| {
+            let mut cm = BTreeMap::new();
+            cm.insert(
+                String::from("algorithm"),
+                JsonValue::String(c.algorithm.clone()),
+            );
+            cm.insert(String::from("key_id"), JsonValue::String(c.key_id.clone()));
+            cm.insert(
+                String::from("public_key_hex"),
+                JsonValue::String(hex_lower(&c.public_key)),
+            );
+            cm.insert(
+                String::from("custody"),
+                JsonValue::String(String::from(c.custody.as_str())),
+            );
+            cm.insert(
+                String::from("certified_non_exportable"),
+                JsonValue::Bool(c.certified_non_exportable),
+            );
+            JsonValue::Object(cm)
+        })
+        .collect();
+    map.insert(String::from("components"), JsonValue::Array(comp_vals));
+    if let Some(is_revoked) = revoked {
+        map.insert(String::from("revoked"), JsonValue::Bool(is_revoked));
+    }
+    JsonValue::Object(map)
+}
+
+fn compute_enrollment_binding_digest(
+    principal_id: &PrincipalId,
+    key_id: &str,
+    suite: SignatureSuite,
+    components: &[EnrolledComponentKey],
+) -> Result<Sha512Digest, ApproverError> {
+    let canonical = enrollment_json(principal_id, key_id, suite, components, None)
+        .to_canonical_string()
+        .map_err(|_| ApproverError::CanonicalEncode("failed to serialize enrollment binding"))?;
+    try_sha512(canonical.as_bytes())
+        .map_err(|_| ApproverError::CanonicalEncode("failed to hash enrollment binding"))
+}
+
+/// Immutable, stable-principal-sorted snapshot of enrolled approver key-sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApproverSetSnapshot {
+    enrollments: Vec<ApproverEnrollment>,
+    distinct_eligible_humans: usize,
+    snapshot_digest: Sha512Digest,
+}
+
+impl ApproverSetSnapshot {
+    /// Construct a canonical snapshot sorted stably by `(principal_id, key_id)`.
+    ///
+    /// Enforces globally unique composite `key_id` values and computes `approver_set_digest` as
+    /// `sha512(MCJ-1(snapshot))`. Multiple keys bound to the same human principal are allowed and
+    /// collapse to a single distinct eligible human for quorum counting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidEnrollment`] if `enrollments` is empty, contains duplicate
+    /// composite `key_id` values, or has zero active (non-revoked) eligible humans.
+    pub fn new(mut enrollments: Vec<ApproverEnrollment>) -> Result<Self, ApproverError> {
+        if enrollments.is_empty() {
+            return Err(ApproverError::InvalidEnrollment(
+                "approver set snapshot cannot be empty",
+            ));
+        }
+        enrollments.sort_by(|a, b| {
+            a.principal_id
+                .cmp(&b.principal_id)
+                .then_with(|| a.key_id.cmp(&b.key_id))
+        });
+
+        let mut seen_key_ids = BTreeSet::new();
+        let mut eligible_humans = BTreeSet::new();
+        for enrollment in &enrollments {
+            if !seen_key_ids.insert(enrollment.key_id.as_str()) {
+                return Err(ApproverError::InvalidEnrollment(
+                    "duplicate composite key_id in approver set snapshot",
+                ));
+            }
+            if !enrollment.revoked {
+                eligible_humans.insert(enrollment.principal_id.as_str());
+            }
+        }
+        if eligible_humans.is_empty() {
+            return Err(ApproverError::InvalidEnrollment(
+                "approver set snapshot must contain at least one non-revoked human",
+            ));
+        }
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            String::from("schema_version"),
+            JsonValue::String(String::from("0.1")),
+        );
+        root.insert(
+            String::from("enrollments"),
+            JsonValue::Array(
+                enrollments
+                    .iter()
+                    .map(|e| {
+                        enrollment_json(
+                            &e.principal_id,
+                            &e.key_id,
+                            e.suite,
+                            &e.components,
+                            Some(e.revoked),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        let canonical = JsonValue::Object(root)
+            .to_canonical_string()
+            .map_err(|_| ApproverError::CanonicalEncode("failed to serialize approver snapshot"))?;
+        let snapshot_digest = try_sha512(canonical.as_bytes())
+            .map_err(|_| ApproverError::CanonicalEncode("failed to hash approver snapshot"))?;
+
+        let distinct_eligible_humans = eligible_humans.len();
+        drop(eligible_humans);
+        drop(seen_key_ids);
+
+        Ok(Self {
+            enrollments,
+            distinct_eligible_humans,
+            snapshot_digest,
+        })
+    }
+
+    /// Immutable SHA-512 digest (`approver_set_digest`).
+    #[must_use]
+    pub const fn snapshot_digest(&self) -> Sha512Digest {
+        self.snapshot_digest
+    }
+
+    /// Count of distinct non-revoked eligible human principals (`N`).
+    #[must_use]
+    pub const fn distinct_eligible_humans(&self) -> usize {
+        self.distinct_eligible_humans
+    }
+
+    /// Stable-sorted enrolled key-set records.
+    #[must_use]
+    pub fn enrollments(&self) -> &[ApproverEnrollment] {
+        &self.enrollments
+    }
+
+    /// Resolve a non-revoked enrollment matching both `key_id` and `principal_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::ApproverNotEnrolled`] if no enrollment matches both `key_id` and
+    /// `principal_id`, or [`ApproverError::KeyRevoked`] if the matching enrollment is revoked.
+    pub fn resolve_active(
+        &self,
+        key_id: &str,
+        principal_id: &PrincipalId,
+    ) -> Result<&ApproverEnrollment, ApproverError> {
+        let enrollment = self
+            .enrollments
+            .iter()
+            .find(|e| e.key_id == key_id && e.principal_id == *principal_id)
+            .ok_or(ApproverError::ApproverNotEnrolled)?;
+        if enrollment.revoked {
+            return Err(ApproverError::KeyRevoked);
+        }
+        Ok(enrollment)
+    }
+}
+
+/// Raw construction parameters for a pinned [`ApprovalPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalPolicyInput {
+    /// Required M-of-N human quorum.
+    pub quorum: QuorumSpec,
+    /// Mandatory requester/approver separation flag (must be `true`).
+    pub enforce_requester_separation: bool,
+    /// Cryptographic profile governing signature verification.
+    pub profile: CryptoProfile,
+    /// Required signature suite for approver attestations.
+    pub suite: SignatureSuite,
+    /// Expected assurance label for envelopes under this policy.
+    pub assurance_label: AssuranceLabel,
+    /// Per-signature hardware activation and custody policy.
+    pub activation_policy: HardwareActivationPolicy,
+    /// Maximum allowed subject validity duration in seconds (`1..=MAX_SUBJECT_VALIDITY_SECS`).
+    pub max_validity_secs: u64,
+    /// Minimum required monotonic recovery generation.
+    pub min_recovery_generation: u64,
+    /// Minimum required monotonic trust epoch.
+    pub min_trust_epoch: u64,
+    /// Minimum required monotonic revocation epoch.
+    pub min_revocation_epoch: u64,
+    /// Minimum required monotonic profile epoch.
+    pub min_profile_epoch: u64,
+    /// Minimum required monotonic key-set epoch.
+    pub min_key_set_epoch: u64,
+}
+
+/// Immutable pinned approval policy with deterministic SHA-512 `approval_policy_digest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalPolicy {
+    input: ApprovalPolicyInput,
+    policy_digest: Sha512Digest,
+}
+
+impl ApprovalPolicy {
+    /// Validate `input` and compute `approval_policy_digest = sha512(MCJ-1(policy))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidPolicy`] if requester separation is disabled, activation
+    /// policy is weakened, `max_validity_secs` is zero or exceeds [`MAX_SUBJECT_VALIDITY_SECS`],
+    /// or `suite` does not belong to `profile`.
+    pub fn new(input: ApprovalPolicyInput) -> Result<Self, ApproverError> {
+        if !input.enforce_requester_separation {
+            return Err(ApproverError::InvalidPolicy(
+                "requester/approver separation is mandatory",
+            ));
+        }
+        input.activation_policy.validate()?;
+        if input.max_validity_secs == 0 || input.max_validity_secs > MAX_SUBJECT_VALIDITY_SECS {
+            return Err(ApproverError::InvalidPolicy(
+                "max_validity_secs must be within 1..=86400 seconds",
+            ));
+        }
+        if input.suite.as_suite_id().profile() != input.profile {
+            return Err(ApproverError::InvalidPolicy(
+                "signature suite does not belong to the declared cryptographic profile",
+            ));
+        }
+
+        let mut map = BTreeMap::new();
+        map.insert(
+            String::from("schema_version"),
+            JsonValue::String(String::from("0.1")),
+        );
+        let mut q = BTreeMap::new();
+        q.insert(
+            String::from("m"),
+            JsonValue::Int(checked_mcj1_u64(input.quorum.required() as u64)?),
+        );
+        q.insert(
+            String::from("n"),
+            JsonValue::Int(checked_mcj1_u64(input.quorum.eligible() as u64)?),
+        );
+        map.insert(String::from("quorum"), JsonValue::Object(q));
+        map.insert(
+            String::from("enforce_requester_separation"),
+            JsonValue::Bool(input.enforce_requester_separation),
+        );
+        map.insert(
+            String::from("profile"),
+            JsonValue::String(String::from(input.profile.as_str())),
+        );
+        map.insert(
+            String::from("suite_id"),
+            JsonValue::String(String::from(input.suite.as_str())),
+        );
+        map.insert(
+            String::from("assurance_label"),
+            JsonValue::String(String::from(input.assurance_label.as_str())),
+        );
+        let mut act = BTreeMap::new();
+        act.insert(
+            String::from("require_pin"),
+            JsonValue::Bool(input.activation_policy.require_pin),
+        );
+        act.insert(
+            String::from("require_per_signature_presence"),
+            JsonValue::Bool(input.activation_policy.require_per_signature_presence),
+        );
+        act.insert(
+            String::from("require_certified_non_exportable"),
+            JsonValue::Bool(input.activation_policy.require_certified_non_exportable),
+        );
+        act.insert(
+            String::from("allow_local_sealed_pq_software"),
+            JsonValue::Bool(input.activation_policy.allow_local_sealed_pq_software),
+        );
+        map.insert(String::from("activation_policy"), JsonValue::Object(act));
+        map.insert(
+            String::from("max_validity_secs"),
+            JsonValue::Int(checked_mcj1_u64(input.max_validity_secs)?),
+        );
+        map.insert(
+            String::from("min_recovery_generation"),
+            JsonValue::Int(checked_mcj1_u64(input.min_recovery_generation)?),
+        );
+        map.insert(
+            String::from("min_trust_epoch"),
+            JsonValue::Int(checked_mcj1_u64(input.min_trust_epoch)?),
+        );
+        map.insert(
+            String::from("min_revocation_epoch"),
+            JsonValue::Int(checked_mcj1_u64(input.min_revocation_epoch)?),
+        );
+        map.insert(
+            String::from("min_profile_epoch"),
+            JsonValue::Int(checked_mcj1_u64(input.min_profile_epoch)?),
+        );
+        map.insert(
+            String::from("min_key_set_epoch"),
+            JsonValue::Int(checked_mcj1_u64(input.min_key_set_epoch)?),
+        );
+
+        let canonical = JsonValue::Object(map)
+            .to_canonical_string()
+            .map_err(|_| ApproverError::CanonicalEncode("failed to serialize approval policy"))?;
+        let policy_digest = try_sha512(canonical.as_bytes())
+            .map_err(|_| ApproverError::CanonicalEncode("failed to hash approval policy"))?;
+
+        Ok(Self {
+            input,
+            policy_digest,
+        })
+    }
+
+    /// Borrow validated policy parameters.
+    #[must_use]
+    pub const fn fields(&self) -> &ApprovalPolicyInput {
+        &self.input
+    }
+
+    /// Immutable SHA-512 digest (`approval_policy_digest`).
+    #[must_use]
+    pub const fn policy_digest(&self) -> Sha512Digest {
+        self.policy_digest
+    }
+
+    /// Validate that `snapshot` can satisfy this policy's exact `N` eligible human count and that
+    /// `requester` leaves at least `M` distinct eligible non-requester humans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidPolicy`] if `snapshot.distinct_eligible_humans() != quorum.n`
+    /// or if requester separation makes the quorum mathematically impossible.
+    pub fn validate_against_snapshot(
+        &self,
+        snapshot: &ApproverSetSnapshot,
+        requester: &PrincipalId,
+    ) -> Result<(), ApproverError> {
+        if snapshot.distinct_eligible_humans() != self.input.quorum.eligible() {
+            return Err(ApproverError::InvalidPolicy(
+                "policy quorum n must equal distinct eligible human count in snapshot",
+            ));
+        }
+        let non_requester_eligible = snapshot
+            .enrollments()
+            .iter()
+            .filter(|e| !e.is_revoked() && e.principal_id() != requester)
+            .map(ApproverEnrollment::principal_id)
+            .collect::<BTreeSet<_>>()
+            .len();
+        if non_requester_eligible < self.input.quorum.required() {
+            return Err(ApproverError::InvalidPolicy(
+                "impossible quorum after excluding requester principal",
+            ));
+        }
+        Ok(())
+    }
+}
