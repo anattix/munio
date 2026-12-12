@@ -6,10 +6,14 @@
 //!   [`subject::ApproverAttestation`] MCJ-1 encoding and closed-schema decoding,
 //! - hardware-custody enforcement, immutable principal-sorted [`enrollment::ApproverSetSnapshot`],
 //!   and pinned [`enrollment::ApprovalPolicy`],
-//! - independent [`ceremony::CeremonySession`] with plan digest verification, deterministic review
-//!   rendering, per-signature hardware activation, and composite co-signature emission,
-//! - executor-side [`verifier::verify_quorum`] and logical [`verifier::ReplayGuard`] delegating
-//!   distinct-human counting to `munio-kernel::quorum::evaluate_quorum`.
+//! - independent [`ceremony::CeremonySession`] with plan, scope, window, content, and impact
+//!   verification, deterministic review rendering, challenge-response hardware activation over
+//!   opaque [`ceremony::HardwareKeyHandle`] handles backed by [`ceremony::HardwareDeviceBackend`],
+//!   single-use [`ceremony::ActivatedCeremonyPermit`] permits, and split-custody
+//!   [`ceremony::HardwareSplitApproverSigner`] composite co-signature emission,
+//! - executor-side [`verifier::verify_quorum`], opaque [`verifier::VerifiedQuorum`], and logical
+//!   [`verifier::ReplayStore`] / [`verifier::ReplayGuard`] delegating distinct-human counting to
+//!   `munio-kernel::quorum::evaluate_quorum`.
 //!
 //! # Example
 //!
@@ -36,12 +40,13 @@ pub mod verifier;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::error::Error as _;
 
     use munio_contracts::digest::{Sha256Digest, Sha512Digest};
     use munio_contracts::ids::{MunioExitCode, PrincipalId, TenantId};
-    use munio_contracts::mcj1::MCJ1_MAX_SAFE_INT;
+    use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
     use munio_contracts::plan::{
         ActionKind, CompiledPlan, PLAN_SCHEMA_VERSION, PlanAction, PlanSnapshot,
     };
@@ -54,7 +59,7 @@ mod tests {
     use munio_crypto::verify::{
         CoSignatureEnvelope, FailClosedGovernanceVerifier, GovernanceTrustRootEntry,
         GovernanceTrustRootRegister, GovernanceVerifyError, TrustedComponentKey, VerifyError,
-        encode_profile_exception_record, encode_profile_selection_record,
+        encode_profile_exception_record, encode_profile_selection_record, signature_context,
         verify_profile_exception_envelope, verify_profile_selection_envelope,
     };
     use munio_custody::secret::SecretVec;
@@ -65,13 +70,19 @@ mod tests {
     use munio_kernel::quorum::MAX_QUORUM_APPROVERS;
 
     use crate::ceremony::{
-        CeremonySession, CeremonyState, CustodySplitSigner, HardwareActivationProof,
-        HardwareApproverSigner, verify_and_render_plan,
+        ActivatedCeremonyPermit, ActivationNonceGuard, ApproverKeySlot, CeremonySession,
+        CeremonyState, DeviceActivationAssertion, HardwareActivationChallenge,
+        HardwareApproverSigner, HardwareDeviceBackend, HardwareKeyAttestation, HardwareKeyHandle,
+        HardwareSplitApproverSigner, LocalSealedPqSlot, QuorumRequirement,
+        compute_target_scope_digests, compute_window_digest, derive_minimum_impact_class,
+        encode_activation_assertion_preimage, evaluate_quorum_requirement,
+        extract_plan_content_digests, verify_and_render_plan,
     };
     use crate::enrollment::{
+        APPROVAL_POLICY_DOMAIN, APPROVER_OBJECT_SCHEMA_VERSION, APPROVER_SET_DOMAIN,
         ApprovalPolicy, ApprovalPolicyInput, ApproverEnrollment, ApproverSetSnapshot,
-        ComponentCustody, EnrolledComponentKey, HardwareActivationPolicy,
-        MAX_SUBJECT_VALIDITY_SECS,
+        ComponentCustody, ENROLLMENT_BINDING_DOMAIN, EnrolledComponentKey,
+        HardwareActivationPolicy, MAX_SUBJECT_VALIDITY_SECS,
     };
     use crate::error::{ApproverError, HARDWARE_PROFILE_UNAVAILABLE_CODE};
     use crate::subject::{
@@ -80,13 +91,11 @@ mod tests {
         AuthorityScope, AuthorizationSubject, AuthorizationSubjectInput, ImpactClass,
         MAX_CEREMONY_TOKEN_LEN, MAX_SUBJECT_LIST_ITEMS, QuorumSpec,
     };
-    use crate::verifier::{ReplayGuard, ReplayKey, VerificationContext, verify_quorum};
+    use crate::verifier::{
+        ReplayGuard, ReplayKey, ReplayStore, VerificationContext, verify_quorum,
+    };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-    type EnrolledKeyBundle = (
-        ApproverEnrollment,
-        Vec<(SigningComponentKey, ComponentCustody)>,
-    );
 
     struct TestSignerVerifier;
 
@@ -144,11 +153,308 @@ mod tests {
         }
     }
 
+    /// Simulated hardware device holding private keys exclusively behind opaque slot IDs.
+    struct MockHardwareSlot {
+        algorithm: String,
+        secret_key: SecretVec,
+        public_key: Vec<u8>,
+        custody: ComponentCustody,
+        certified_non_exportable: bool,
+    }
+
+    struct MockHardwareDeviceBackend {
+        slots: RefCell<BTreeMap<String, MockHardwareSlot>>,
+        pin_verified: bool,
+        per_signature_presence_verified: bool,
+        tamper_activation_sig: bool,
+        empty_activation_sig: bool,
+        empty_component_sig: bool,
+        override_activation_subject: Option<Sha512Digest>,
+        override_activation_nonce: Option<[u8; 32]>,
+    }
+
+    impl MockHardwareDeviceBackend {
+        fn new() -> Self {
+            Self {
+                slots: RefCell::new(BTreeMap::new()),
+                pin_verified: true,
+                per_signature_presence_verified: true,
+                tamper_activation_sig: false,
+                empty_activation_sig: false,
+                empty_component_sig: false,
+                override_activation_subject: None,
+                override_activation_nonce: None,
+            }
+        }
+
+        fn insert_slot(
+            &self,
+            slot_id: String,
+            algorithm: &str,
+            secret_key: Vec<u8>,
+            custody: ComponentCustody,
+            certified_non_exportable: bool,
+        ) -> Vec<u8> {
+            let pk = TestSignerVerifier::derive_pk(algorithm, &secret_key);
+            self.slots.borrow_mut().insert(
+                slot_id,
+                MockHardwareSlot {
+                    algorithm: String::from(algorithm),
+                    secret_key: SecretVec::new(secret_key),
+                    public_key: pk.clone(),
+                    custody,
+                    certified_non_exportable,
+                },
+            );
+            pk
+        }
+
+        fn clone_with_flags(
+            &self,
+            pin_verified: bool,
+            per_signature_presence_verified: bool,
+        ) -> Self {
+            let mut cloned = BTreeMap::new();
+            for (k, v) in self.slots.borrow().iter() {
+                cloned.insert(
+                    k.clone(),
+                    MockHardwareSlot {
+                        algorithm: v.algorithm.clone(),
+                        secret_key: SecretVec::new(v.secret_key.as_slice().to_vec()),
+                        public_key: v.public_key.clone(),
+                        custody: v.custody,
+                        certified_non_exportable: v.certified_non_exportable,
+                    },
+                );
+            }
+            Self {
+                slots: RefCell::new(cloned),
+                pin_verified,
+                per_signature_presence_verified,
+                tamper_activation_sig: false,
+                empty_activation_sig: false,
+                empty_component_sig: false,
+                override_activation_subject: None,
+                override_activation_nonce: None,
+            }
+        }
+    }
+
+    impl HardwareDeviceBackend for MockHardwareDeviceBackend {
+        fn inspect_key(
+            &self,
+            handle: &HardwareKeyHandle,
+        ) -> Result<HardwareKeyAttestation, ApproverError> {
+            let slots = self.slots.borrow();
+            let slot = slots.get(handle.device_slot_id()).ok_or(
+                ApproverError::HardwareProfileUnavailable(
+                    "hardware key slot not present on device",
+                ),
+            )?;
+            if slot.algorithm != handle.algorithm() {
+                return Err(ApproverError::HardwareProfileUnavailable(
+                    "hardware key slot algorithm mismatch",
+                ));
+            }
+            Ok(HardwareKeyAttestation {
+                custody: slot.custody,
+                certified_non_exportable: slot.certified_non_exportable,
+                public_key: slot.public_key.clone(),
+            })
+        }
+
+        fn activate_and_sign_challenge(
+            &self,
+            handle: &HardwareKeyHandle,
+            challenge: &HardwareActivationChallenge,
+            component_custodies: Vec<(String, ComponentCustody, bool)>,
+        ) -> Result<DeviceActivationAssertion, ApproverError> {
+            let slots = self.slots.borrow();
+            let slot = slots.get(handle.device_slot_id()).ok_or(
+                ApproverError::HardwareProfileUnavailable(
+                    "hardware key slot not present on device",
+                ),
+            )?;
+            let mut assertion = DeviceActivationAssertion {
+                subject_digest: self
+                    .override_activation_subject
+                    .unwrap_or_else(|| challenge.subject_digest()),
+                challenge_nonce: self
+                    .override_activation_nonce
+                    .unwrap_or_else(|| challenge.challenge_nonce()),
+                principal_id: challenge.principal_id().clone(),
+                key_id: String::from(challenge.key_id()),
+                domain: challenge.domain(),
+                suite: challenge.suite(),
+                pin_verified: self.pin_verified,
+                per_signature_presence_verified: self.per_signature_presence_verified,
+                hardware_component_algorithm: String::from(handle.algorithm()),
+                hardware_component_key_id: String::from(handle.key_id()),
+                component_custodies,
+                device_signature: Vec::new(),
+            };
+            let preimage = encode_activation_assertion_preimage(&assertion)?;
+            let context = signature_context(assertion.domain, handle.algorithm())
+                .map_err(ApproverError::SignatureVerify)?;
+            let mut sig = TestSignerVerifier
+                .sign_component(
+                    handle.algorithm(),
+                    slot.secret_key.as_slice(),
+                    &preimage,
+                    context,
+                )
+                .map_err(ApproverError::CustodySign)?;
+            if self.tamper_activation_sig
+                && let Some(first) = sig.first_mut()
+            {
+                *first ^= 0xff;
+            }
+            if self.empty_activation_sig {
+                sig.clear();
+            }
+            assertion.device_signature = sig;
+            Ok(assertion)
+        }
+
+        fn sign_with_handle(
+            &self,
+            handle: &HardwareKeyHandle,
+            _domain: SignatureDomain,
+            _suite: SignatureSuite,
+            preimage: &[u8],
+            context: Option<&[u8]>,
+            _assertion: &DeviceActivationAssertion,
+        ) -> Result<Vec<u8>, ApproverError> {
+            if self.empty_component_sig {
+                return Ok(Vec::new());
+            }
+            let slots = self.slots.borrow();
+            let slot = slots.get(handle.device_slot_id()).ok_or(
+                ApproverError::HardwareProfileUnavailable(
+                    "hardware key slot not present on device",
+                ),
+            )?;
+            TestSignerVerifier
+                .sign_component(
+                    handle.algorithm(),
+                    slot.secret_key.as_slice(),
+                    preimage,
+                    context,
+                )
+                .map_err(ApproverError::CustodySign)
+        }
+    }
+
+    struct EnrolledApproverFixture {
+        enrollment: ApproverEnrollment,
+        slots: Vec<ApproverKeySlot>,
+        raw_signing_keys: Vec<SigningComponentKey>,
+    }
+
+    fn make_enrollment_and_slots(
+        backend: &MockHardwareDeviceBackend,
+        principal: &str,
+        key_id: &str,
+        suite: SignatureSuite,
+        pq_custody: ComponentCustody,
+        revoked: bool,
+    ) -> Result<EnrolledApproverFixture, Box<dyn std::error::Error>> {
+        let principal_id = PrincipalId::parse(principal)?;
+        let mut enrolled_comps = Vec::new();
+        let mut slots = Vec::new();
+        let mut raw_signing_keys = Vec::new();
+
+        for (idx, alg) in suite.component_algorithms().iter().enumerate() {
+            let comp_key_id = format!("{key_id}:{alg}:{idx}");
+            let slot_id = format!("slot:{key_id}:{alg}:{idx}");
+            let sk_bytes = format!("sk:{principal}:{key_id}:{alg}").into_bytes();
+            let custody = if suite.is_classical_component(alg) {
+                ComponentCustody::HardwareToken
+            } else {
+                pq_custody
+            };
+            let certified_non_exportable = custody.is_hardware_backed();
+            let pk = if custody.is_hardware_backed() {
+                let hw_pk = backend.insert_slot(
+                    slot_id.clone(),
+                    alg,
+                    sk_bytes.clone(),
+                    custody,
+                    certified_non_exportable,
+                );
+                let handle = HardwareKeyHandle::new(
+                    String::from(*alg),
+                    comp_key_id.clone(),
+                    slot_id,
+                    hw_pk.clone(),
+                )?;
+                slots.push(ApproverKeySlot::Hardware(handle));
+                hw_pk
+            } else {
+                let sw_pk = TestSignerVerifier::derive_pk(alg, &sk_bytes);
+                let pq_slot = LocalSealedPqSlot::new(
+                    suite,
+                    SigningComponentKey {
+                        algorithm: String::from(*alg),
+                        key_id: comp_key_id.clone(),
+                        secret_key: SecretVec::new(sk_bytes.clone()),
+                    },
+                    sw_pk.clone(),
+                )?;
+                slots.push(ApproverKeySlot::LocalSealedPq(pq_slot));
+                sw_pk
+            };
+            enrolled_comps.push(EnrolledComponentKey {
+                algorithm: String::from(*alg),
+                key_id: comp_key_id.clone(),
+                public_key: pk,
+                custody,
+                certified_non_exportable,
+            });
+            raw_signing_keys.push(SigningComponentKey {
+                algorithm: String::from(*alg),
+                key_id: comp_key_id,
+                secret_key: SecretVec::new(sk_bytes),
+            });
+        }
+
+        let enrollment = ApproverEnrollment::new(
+            principal_id,
+            String::from(key_id),
+            suite,
+            enrolled_comps,
+            revoked,
+        )?;
+        Ok(EnrolledApproverFixture {
+            enrollment,
+            slots,
+            raw_signing_keys,
+        })
+    }
+
     fn sample_tenant() -> Result<TenantId, Box<dyn std::error::Error>> {
         Ok(TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?)
     }
 
     fn sample_plan(tenant_id: &TenantId) -> Result<CompiledPlan, Box<dyn std::error::Error>> {
+        let pkg_digest = try_sha256(b"content:pkg-1")?;
+        let mut extra_fields = BTreeMap::new();
+        extra_fields.insert(
+            String::from("content_digests"),
+            JsonValue::Array(vec![JsonValue::String(format!(
+                "sha256:{}",
+                pkg_digest.to_hex()
+            ))]),
+        );
+        let mut window_obj = BTreeMap::new();
+        window_obj.insert(
+            String::from("window_id"),
+            JsonValue::String(String::from("maint-1")),
+        );
+        extra_fields.insert(
+            String::from("execution_window"),
+            JsonValue::Object(window_obj),
+        );
         let snapshot = PlanSnapshot {
             schema_version: PLAN_SCHEMA_VERSION,
             tenant_id: tenant_id.clone(),
@@ -169,54 +475,9 @@ mod tests {
                     extra_fields: BTreeMap::new(),
                 },
             ],
-            extra_fields: BTreeMap::new(),
+            extra_fields,
         };
         Ok(CompiledPlan::from_snapshot(snapshot)?)
-    }
-
-    fn make_enrollment_and_keys(
-        principal: &str,
-        key_id: &str,
-        suite: SignatureSuite,
-        pq_custody: ComponentCustody,
-        revoked: bool,
-    ) -> Result<EnrolledKeyBundle, Box<dyn std::error::Error>> {
-        let principal_id = PrincipalId::parse(principal)?;
-        let mut enrolled_comps = Vec::new();
-        let mut secret_comps = Vec::new();
-        for (idx, alg) in suite.component_algorithms().iter().enumerate() {
-            let comp_key_id = format!("{key_id}:{alg}:{idx}");
-            let sk_bytes = format!("sk:{principal}:{key_id}:{alg}").into_bytes();
-            let pk = TestSignerVerifier::derive_pk(alg, &sk_bytes);
-            let custody = if *alg == "ed25519" {
-                ComponentCustody::HardwareToken
-            } else {
-                pq_custody
-            };
-            enrolled_comps.push(EnrolledComponentKey {
-                algorithm: String::from(*alg),
-                key_id: comp_key_id.clone(),
-                public_key: pk,
-                custody,
-                certified_non_exportable: true,
-            });
-            secret_comps.push((
-                SigningComponentKey {
-                    algorithm: String::from(*alg),
-                    key_id: comp_key_id,
-                    secret_key: SecretVec::new(sk_bytes),
-                },
-                custody,
-            ));
-        }
-        let enrollment = ApproverEnrollment::new(
-            principal_id,
-            String::from(key_id),
-            suite,
-            enrolled_comps,
-            revoked,
-        )?;
-        Ok((enrollment, secret_comps))
     }
 
     fn default_activation_policy() -> HardwareActivationPolicy {
@@ -257,15 +518,14 @@ mod tests {
         snapshot: &ApproverSetSnapshot,
         policy: &ApprovalPolicy,
         requester: &str,
-        profile_exception_ref: Option<Sha256Digest>,
+        profile_exception_ref: Option<Sha512Digest>,
         profile_selection_ref: Option<Sha512Digest>,
     ) -> Result<AuthorizationSubject, Box<dyn std::error::Error>> {
         let plan_digest = try_sha256(plan.canonical_bytes())?;
         let secure_plan_digest = try_sha512(plan.canonical_bytes())?;
-        let target_scope_digest = try_sha256(b"scope:ring-0")?;
-        let secure_scope_digest = try_sha512(b"scope:ring-0")?;
-        let content_digest = try_sha256(b"content:pkg-1")?;
-        let window_digest = try_sha256(b"window:maint-1")?;
+        let (target_scope_digest, secure_scope_digest) = compute_target_scope_digests(plan)?;
+        let content_digests = extract_plan_content_digests(plan)?;
+        let window_digest = compute_window_digest(plan)?;
         let policy_rev = try_sha256(b"policy-rev:1")?;
         let p = policy.fields();
         Ok(AuthorizationSubject::new(AuthorizationSubjectInput {
@@ -278,7 +538,7 @@ mod tests {
             target_scope_digest,
             secure_scope_digest,
             impact_class: ImpactClass::Destructive,
-            content_digests: vec![content_digest],
+            content_digests,
             window_digest,
             approval_refs: vec![String::from("CHG-10042")],
             approval_policy_revision: policy_rev,
@@ -310,28 +570,33 @@ mod tests {
         let tenant = sample_tenant()?;
         let plan = sample_plan(&tenant)?;
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-        let (alice_enr, alice_keys) = make_enrollment_and_keys(
+        let hw = MockHardwareDeviceBackend::new();
+        let alice1 = make_enrollment_and_slots(
+            &hw,
             "alice@hospital.example",
             "key:alice-1",
             suite,
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let (alice_enr2, alice_keys2) = make_enrollment_and_keys(
+        let alice2 = make_enrollment_and_slots(
+            &hw,
             "alice@hospital.example",
             "key:alice-2",
             suite,
             ComponentCustody::TenantLocalSealedSoftware,
             false,
         )?;
-        let (bob_enr, bob_keys) = make_enrollment_and_keys(
+        let bob = make_enrollment_and_slots(
+            &hw,
             "bob@hospital.example",
             "key:bob-1",
             suite,
             ComponentCustody::TenantLocalSealedSoftware,
             false,
         )?;
-        let (carol_enr, _carol_keys) = make_enrollment_and_keys(
+        let carol = make_enrollment_and_slots(
+            &hw,
             "carol@hospital.example",
             "key:carol-1",
             suite,
@@ -341,12 +606,17 @@ mod tests {
 
         // Pass unsorted to prove canonical stable-principal sorting gives identical digests.
         let snap_a = ApproverSetSnapshot::new(vec![
-            carol_enr.clone(),
-            alice_enr2.clone(),
-            bob_enr.clone(),
-            alice_enr.clone(),
+            carol.enrollment.clone(),
+            alice2.enrollment.clone(),
+            bob.enrollment.clone(),
+            alice1.enrollment.clone(),
         ])?;
-        let snap_b = ApproverSetSnapshot::new(vec![alice_enr, alice_enr2, bob_enr, carol_enr])?;
+        let snap_b = ApproverSetSnapshot::new(vec![
+            alice1.enrollment,
+            alice2.enrollment,
+            bob.enrollment,
+            carol.enrollment,
+        ])?;
         assert_eq!(snap_a.snapshot_digest(), snap_b.snapshot_digest());
         assert_eq!(snap_a.distinct_eligible_humans(), 3);
         assert_eq!(snap_a.enrollments().len(), 4);
@@ -377,16 +647,15 @@ mod tests {
 
         let now = 1_700_000_500;
         let tv = TestSignerVerifier;
+        let mut nonce_guard = ActivationNonceGuard::new();
 
         // Alice signs with key-1 and also with key-2 (still counts as 1 human!).
-        let alice_signer_1 = CustodySplitSigner::new(
+        let alice_signer_1 = HardwareSplitApproverSigner::new(
             String::from("key:alice-1"),
             suite,
-            alice_keys,
-            &tv,
-            true,
-            true,
-            [0x11; 32],
+            alice1.slots,
+            &hw,
+            None,
         )?;
         let mut s_a1 = CeremonySession::prepare(
             &subject,
@@ -394,6 +663,7 @@ mod tests {
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-1"),
+            SignatureDomain::TenantAuthorization,
             now,
         )?;
         assert_eq!(s_a1.state(), CeremonyState::Prepared);
@@ -401,30 +671,31 @@ mod tests {
         assert_eq!(view.plan_id, "plan:patch-ring-0");
         assert_eq!(view.action_count, 2);
         assert_eq!(view.converge_action_count, 1);
+        assert_eq!(view.derived_minimum_impact, ImpactClass::StandardChange);
+        assert!(view.requires_tenant_quorum);
         assert_eq!(
             view.targets,
             vec![String::from("host:srv-01"), String::from("host:srv-02")]
         );
         assert_eq!(s_a1.state(), CeremonyState::Reviewed);
-        let act = s_a1.activate(&alice_signer_1)?;
+        let act = s_a1.activate(&alice_signer_1, [0x11; 32], &tv, &mut nonce_guard)?;
         assert_eq!(act.subject_digest, subject.subject_digest());
+        assert_eq!(act.challenge_nonce, [0x11; 32]);
+        assert!(nonce_guard.is_consumed(&[0x11; 32]));
         assert_eq!(s_a1.state(), CeremonyState::Activated);
         let env_a1 = s_a1.sign(
             &alice_signer_1,
-            SignatureDomain::TenantAuthorization,
             AttestationSubjectType::AuthorizationSubject,
             now,
         )?;
         assert_eq!(s_a1.state(), CeremonyState::Signed);
 
-        let alice_signer_2 = CustodySplitSigner::new(
+        let alice_signer_2 = HardwareSplitApproverSigner::new(
             String::from("key:alice-2"),
             suite,
-            alice_keys2,
-            &tv,
-            true,
-            true,
-            [0x22; 32],
+            alice2.slots,
+            &hw,
+            Some(&tv),
         )?;
         let mut s_a2 = CeremonySession::prepare(
             &subject,
@@ -432,18 +703,19 @@ mod tests {
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-2"),
+            SignatureDomain::TenantAuthorization,
             now,
         )?;
         let _ = s_a2.review_plan(&plan)?;
-        let _ = s_a2.activate(&alice_signer_2)?;
+        let _ = s_a2.activate(&alice_signer_2, [0x22; 32], &tv, &mut nonce_guard)?;
         let env_a2 = s_a2.sign(
             &alice_signer_2,
-            SignatureDomain::TenantAuthorization,
             AttestationSubjectType::AuthorizationSubject,
             now,
         )?;
 
         let ctx = VerificationContext {
+            logical_operation: "op:apply-ring-0",
             expected_domain: SignatureDomain::TenantAuthorization,
             expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             now,
@@ -470,14 +742,12 @@ mod tests {
         );
 
         // Bob signs -> 2 distinct verified humans (Alice + Bob) satisfy 2-of-3 quorum!
-        let bob_signer = CustodySplitSigner::new(
+        let bob_signer = HardwareSplitApproverSigner::new(
             String::from("key:bob-1"),
             suite,
-            bob_keys,
-            &tv,
-            true,
-            true,
-            [0x33; 32],
+            bob.slots,
+            &hw,
+            Some(&tv),
         )?;
         let mut s_bob = CeremonySession::prepare(
             &subject,
@@ -485,47 +755,199 @@ mod tests {
             &policy,
             PrincipalId::parse("bob@hospital.example")?,
             String::from("key:bob-1"),
+            SignatureDomain::TenantAuthorization,
             now,
         )?;
         let _ = s_bob.review_plan(&plan)?;
-        let _ = s_bob.activate(&bob_signer)?;
+        let _ = s_bob.activate(&bob_signer, [0x33; 32], &tv, &mut nonce_guard)?;
         let env_bob = s_bob.sign(
             &bob_signer,
-            SignatureDomain::TenantAuthorization,
             AttestationSubjectType::AuthorizationSubject,
             now,
         )?;
 
         let mut verified =
             verify_quorum(&subject, &plan, &snap_a, &policy, &[env_a1, env_bob], &ctx)?;
-        assert_eq!(verified.distinct_approvers, 2);
-        assert_eq!(verified.state, CeremonyState::Verified);
-        assert_eq!(verified.verified_humans.len(), 2);
+        assert_eq!(verified.distinct_approvers(), 2);
+        assert_eq!(verified.state(), CeremonyState::Verified);
+        assert_eq!(verified.verified_humans().len(), 2);
+        assert_eq!(verified.tenant_id(), &tenant);
+        assert_eq!(verified.ceremony_id(), "ceremony:2026-001");
+        assert_eq!(verified.logical_operation(), "op:apply-ring-0");
+        assert_eq!(verified.subject_digest(), subject.subject_digest());
+        assert_eq!(verified.plan_view().plan_id, "plan:patch-ring-0");
+        assert_eq!(
+            verified.policy_decision().assurance_label,
+            AssuranceLabel::FullDiversity
+        );
 
-        // Consume with replay protection.
+        // Consume with replay protection through opaque VerifiedQuorum & ReplayStore.
         let mut replay = ReplayGuard::new();
-        let rkey = ReplayKey::for_subject(&subject, "op:apply-ring-0")?;
-        assert_eq!(rkey.tenant_id(), &tenant);
-        assert_eq!(rkey.ceremony_id(), "ceremony:2026-001");
-        assert_eq!(rkey.logical_operation(), "op:apply-ring-0");
-        assert_eq!(rkey.subject_digest(), subject.subject_digest());
-        assert!(!replay.is_consumed(&rkey));
+        let expected_rkey = ReplayKey::for_subject(&subject, "op:apply-ring-0")?;
+        assert_eq!(verified.replay_key(), expected_rkey);
+        assert_eq!(expected_rkey.tenant_id(), &tenant);
+        assert_eq!(expected_rkey.ceremony_id(), "ceremony:2026-001");
+        assert_eq!(expected_rkey.logical_operation(), "op:apply-ring-0");
+        assert_eq!(expected_rkey.subject_digest(), subject.subject_digest());
+        assert!(!replay.is_consumed(&expected_rkey));
 
-        verified.consume(&mut replay, rkey.clone())?;
-        assert_eq!(verified.state, CeremonyState::Consumed);
-        assert!(replay.is_consumed(&rkey));
+        // Mismatched expected replay key fails closed with MixedSubject without consuming.
+        let wrong_op_key = ReplayKey::for_subject(&subject, "op:other-operation")?;
+        assert_eq!(
+            verified.consume_expected(&mut replay, &wrong_op_key),
+            Err(ApproverError::MixedSubject)
+        );
+        assert_eq!(verified.state(), CeremonyState::Verified);
+        assert!(!replay.is_consumed(&expected_rkey));
+
+        // Consuming with the internally bound key succeeds.
+        let consumed_key = verified.consume(&mut replay)?;
+        assert_eq!(consumed_key, expected_rkey);
+        assert_eq!(verified.state(), CeremonyState::Consumed);
+        assert!(replay.is_consumed(&expected_rkey));
 
         // Second consume on same VerifiedQuorum fails with InvalidTransition.
         assert_eq!(
-            verified.consume(&mut replay, rkey.clone()),
+            verified.consume(&mut replay),
             Err(ApproverError::InvalidTransition {
                 from: CeremonyState::Consumed,
                 to: CeremonyState::Consumed,
             })
         );
         // Replay guard rejects duplicate consumption of same ReplayKey.
-        assert_eq!(replay.consume(rkey), Err(ApproverError::ReplayDetected));
+        assert_eq!(
+            replay.consume(expected_rkey),
+            Err(ApproverError::ReplayDetected)
+        );
         assert!(ReplayKey::for_subject(&subject, "BAD OP").is_err());
+
+        // Non-canonical logical_operation rejected by verify_quorum.
+        let bad_op_ctx = VerificationContext {
+            logical_operation: "BAD OP",
+            ..ctx
+        };
+        assert!(matches!(
+            verify_quorum(&subject, &plan, &snap_a, &policy, &[], &bad_op_ctx),
+            Err(ApproverError::InvalidSubject(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_replay_store_and_consume_expected_paths() -> TestResult {
+        struct DurableMockStore {
+            keys: BTreeSet<ReplayKey>,
+            fail_writes: bool,
+        }
+
+        impl ReplayStore for DurableMockStore {
+            fn is_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError> {
+                Ok(self.keys.contains(key))
+            }
+
+            fn consume(&mut self, key: ReplayKey) -> Result<(), ApproverError> {
+                if self.fail_writes {
+                    return Err(ApproverError::ReplayDetected);
+                }
+                if !self.keys.insert(key) {
+                    return Err(ApproverError::ReplayDetected);
+                }
+                Ok(())
+            }
+        }
+
+        let tenant = sample_tenant()?;
+        let plan = sample_plan(&tenant)?;
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let hw = MockHardwareDeviceBackend::new();
+        let alice = make_enrollment_and_slots(
+            &hw,
+            "alice@hospital.example",
+            "key:alice-dur",
+            suite,
+            ComponentCustody::TenantHsm,
+            false,
+        )?;
+        let snap = ApproverSetSnapshot::new(vec![alice.enrollment])?;
+        let policy = build_policy(
+            1,
+            1,
+            CryptoProfile::HybridDefenseInDepth,
+            suite,
+            AssuranceLabel::FullDiversity,
+        )?;
+        let subject = build_subject(
+            &tenant,
+            &plan,
+            &snap,
+            &policy,
+            "req@hospital.example",
+            None,
+            None,
+        )?;
+        let now = 1_700_000_100;
+        let tv = TestSignerVerifier;
+        let mut nonce_guard = ActivationNonceGuard::new();
+        let signer = HardwareSplitApproverSigner::new(
+            String::from("key:alice-dur"),
+            suite,
+            alice.slots,
+            &hw,
+            None,
+        )?;
+        let mut session = CeremonySession::prepare(
+            &subject,
+            &snap,
+            &policy,
+            PrincipalId::parse("alice@hospital.example")?,
+            String::from("key:alice-dur"),
+            SignatureDomain::TenantAuthorization,
+            now,
+        )?;
+        let _ = session.review_plan(&plan)?;
+        let _ = session.activate(&signer, [0x91; 32], &tv, &mut nonce_guard)?;
+        let env = session.sign(&signer, AttestationSubjectType::AuthorizationSubject, now)?;
+
+        let ctx = VerificationContext {
+            logical_operation: "op:durable-test",
+            expected_domain: SignatureDomain::TenantAuthorization,
+            expected_subject_type: AttestationSubjectType::AuthorizationSubject,
+            now,
+            profile_selection: None,
+            profile_exception: None,
+            expected_trust_root: None,
+            verifier: &tv,
+        };
+        let mut verified = verify_quorum(&subject, &plan, &snap, &policy, &[env], &ctx)?;
+        let key = ReplayKey::for_subject(&subject, "op:durable-test")?;
+
+        let mut failing_store = DurableMockStore {
+            keys: BTreeSet::new(),
+            fail_writes: true,
+        };
+        assert_eq!(
+            verified.consume_expected(&mut failing_store, &key),
+            Err(ApproverError::ReplayDetected)
+        );
+        // Failed durable write leaves verified state unchanged.
+        assert_eq!(verified.state(), CeremonyState::Verified);
+
+        let mut store = DurableMockStore {
+            keys: BTreeSet::new(),
+            fail_writes: false,
+        };
+        assert!(!store.is_consumed(&key)?);
+        verified.consume_expected(&mut store, &key)?;
+        assert_eq!(verified.state(), CeremonyState::Consumed);
+        assert!(store.is_consumed(&key)?);
+        // Second consume_expected on same witness fails with InvalidTransition.
+        assert_eq!(
+            verified.consume_expected(&mut store, &key),
+            Err(ApproverError::InvalidTransition {
+                from: CeremonyState::Consumed,
+                to: CeremonyState::Consumed,
+            })
+        );
         Ok(())
     }
 
@@ -546,6 +968,11 @@ mod tests {
             assert_eq!(expected.requires_tenant_quorum(), req);
         }
         assert_eq!(ImpactClass::parse("unknown"), None);
+        assert!(ImpactClass::Observe < ImpactClass::StandardChange);
+        assert!(ImpactClass::StandardChange < ImpactClass::DisruptiveChange);
+        assert!(ImpactClass::DisruptiveChange < ImpactClass::Destructive);
+        assert!(ImpactClass::Destructive < ImpactClass::PrivilegedAccess);
+        assert!(ImpactClass::PrivilegedAccess < ImpactClass::TrustChange);
 
         // AuthorityScope roundtrip.
         for (raw, expected) in [
@@ -595,14 +1022,16 @@ mod tests {
         let tenant = sample_tenant()?;
         let plan = sample_plan(&tenant)?;
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-        let (a_enr, _) = make_enrollment_and_keys(
+        let hw = MockHardwareDeviceBackend::new();
+        let a_fix = make_enrollment_and_slots(
+            &hw,
             "alice@hospital.example",
             "key:a1",
             suite,
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![a_enr])?;
+        let snap = ApproverSetSnapshot::new(vec![a_fix.enrollment])?;
         let policy = build_policy(
             1,
             1,
@@ -678,9 +1107,9 @@ mod tests {
         bad.required_components = vec![String::from("BAD ALG")];
         assert!(AuthorizationSubject::new(bad).is_err());
 
-        // Assurance label coupling rules.
+        // Assurance label coupling rules (both refs are SHA-512 matching munio-crypto).
         let mut bad = base.clone();
-        bad.profile_exception_ref = Some(try_sha256(b"exc")?);
+        bad.profile_exception_ref = Some(try_sha512(b"exc")?);
         assert!(AuthorizationSubject::new(bad).is_err());
 
         let mut bad = base.clone();
@@ -689,7 +1118,7 @@ mod tests {
 
         let mut ok_reduced = base.clone();
         ok_reduced.assurance_label = AssuranceLabel::ReducedDiversity;
-        ok_reduced.profile_exception_ref = Some(try_sha256(b"exc")?);
+        ok_reduced.profile_exception_ref = Some(try_sha512(b"exc")?);
         assert!(AuthorizationSubject::new(ok_reduced).is_ok());
 
         let mut bad = base.clone();
@@ -699,7 +1128,7 @@ mod tests {
         let mut bad = base.clone();
         bad.assurance_label = AssuranceLabel::CnsaHashHedged;
         bad.profile_selection_ref = Some(try_sha512(b"sel")?);
-        bad.profile_exception_ref = Some(try_sha256(b"exc")?);
+        bad.profile_exception_ref = Some(try_sha512(b"exc")?);
         assert!(AuthorizationSubject::new(bad).is_err());
 
         let mut ok_cnsa = base.clone();
@@ -792,7 +1221,17 @@ mod tests {
             assert_eq!(format!("{c}"), c.as_str());
         }
 
-        // HardwareActivationPolicy validation & custody enforcement.
+        // SignatureSuite::is_classical_component registry classification.
+        assert!(SignatureSuite::Mns3Ed25519MlDsa65Slh192s.is_classical_component("ed25519"));
+        assert!(!SignatureSuite::Mns3Ed25519MlDsa65Slh192s.is_classical_component("ml-dsa-65"));
+        assert!(
+            !SignatureSuite::Mns3Ed25519MlDsa65Slh192s.is_classical_component("slh-dsa-sha2-192s")
+        );
+        assert!(SignatureSuite::Mns2Ed25519MlDsa65.is_classical_component("ed25519"));
+        assert!(!SignatureSuite::Cnsa2MlDsa87.is_classical_component("ml-dsa-87"));
+        assert!(!SignatureSuite::Cnsa2MlDsa87.is_classical_component("ed25519"));
+
+        // HardwareActivationPolicy validation & suite-aware custody enforcement.
         let bad_presence = HardwareActivationPolicy {
             require_pin: true,
             require_per_signature_presence: false,
@@ -815,37 +1254,124 @@ mod tests {
             require_certified_non_exportable: true,
             allow_local_sealed_pq_software: false,
         };
+        let hybrid_suite = SignatureSuite::Mns2Ed25519MlDsa65;
         assert!(
             strict_hw
-                .check_component_custody("ed25519", ComponentCustody::ManagementPlaneSoftware, true)
+                .check_component_custody(
+                    hybrid_suite,
+                    "ed25519",
+                    ComponentCustody::ManagementPlaneSoftware,
+                    true,
+                )
                 .is_err()
         );
         assert!(
             strict_hw
                 .check_component_custody(
+                    hybrid_suite,
                     "ed25519",
                     ComponentCustody::TenantLocalSealedSoftware,
-                    true
+                    false,
                 )
                 .is_err()
         );
         assert!(
             strict_hw
                 .check_component_custody(
+                    hybrid_suite,
                     "ml-dsa-65",
                     ComponentCustody::TenantLocalSealedSoftware,
-                    true
+                    false,
                 )
                 .is_err()
         );
         assert!(
             strict_hw
-                .check_component_custody("ed25519", ComponentCustody::HardwareToken, false)
+                .check_component_custody(
+                    hybrid_suite,
+                    "ed25519",
+                    ComponentCustody::HardwareToken,
+                    false,
+                )
                 .is_err()
         );
         assert!(
             strict_hw
-                .check_component_custody("ml-dsa-65", ComponentCustody::TenantHsm, true)
+                .check_component_custody(
+                    hybrid_suite,
+                    "unknown-alg",
+                    ComponentCustody::TenantHsm,
+                    true,
+                )
+                .is_err()
+        );
+        assert!(
+            strict_hw
+                .check_component_custody(
+                    hybrid_suite,
+                    "ml-dsa-65",
+                    ComponentCustody::TenantHsm,
+                    true
+                )
+                .is_ok()
+        );
+
+        // CNSA 2.0 all-software custody is unconditionally rejected even when
+        // allow_local_sealed_pq_software is enabled (at least one hardware-backed component).
+        let split_policy = default_activation_policy();
+        assert_eq!(
+            split_policy.check_suite_custodies(
+                SignatureSuite::Cnsa2MlDsa87,
+                &[(
+                    "ml-dsa-87",
+                    ComponentCustody::TenantLocalSealedSoftware,
+                    false
+                )],
+            ),
+            Err(ApproverError::CustodyViolation(
+                "at least one enrolled component must be hardware-backed",
+            ))
+        );
+        assert!(
+            split_policy
+                .check_suite_custodies(
+                    SignatureSuite::Cnsa2MlDsa87Slh256s,
+                    &[
+                        (
+                            "ml-dsa-87",
+                            ComponentCustody::TenantLocalSealedSoftware,
+                            false
+                        ),
+                        (
+                            "slh-dsa-sha2-256s",
+                            ComponentCustody::TenantLocalSealedSoftware,
+                            false,
+                        ),
+                    ],
+                )
+                .is_err()
+        );
+        assert!(
+            split_policy
+                .check_suite_custodies(
+                    SignatureSuite::Cnsa2MlDsa87Slh256s,
+                    &[
+                        ("ml-dsa-87", ComponentCustody::TenantHsm, true),
+                        (
+                            "slh-dsa-sha2-256s",
+                            ComponentCustody::TenantLocalSealedSoftware,
+                            false,
+                        ),
+                    ],
+                )
+                .is_ok()
+        );
+        assert!(
+            split_policy
+                .check_suite_custodies(
+                    SignatureSuite::Cnsa2MlDsa87,
+                    &[("ml-dsa-87", ComponentCustody::TenantHsm, true)],
+                )
                 .is_ok()
         );
 
@@ -865,7 +1391,7 @@ mod tests {
                 key_id: String::from("k:ml"),
                 public_key: vec![4, 5, 6],
                 custody: ComponentCustody::TenantLocalSealedSoftware,
-                certified_non_exportable: true,
+                certified_non_exportable: false,
             },
         ];
 
@@ -875,7 +1401,7 @@ mod tests {
                 String::from("BAD"),
                 suite,
                 good_comps.clone(),
-                false
+                false,
             )
             .is_err()
         );
@@ -888,7 +1414,7 @@ mod tests {
                 String::from("k:1"),
                 suite,
                 wrong_order,
-                false
+                false,
             )
             .is_err()
         );
@@ -913,6 +1439,25 @@ mod tests {
             ApproverEnrollment::new(alice.clone(), String::from("k:1"), suite, empty_pk, false)
                 .is_err()
         );
+        // All-software CNSA enrollment is rejected directly at construction.
+        assert_eq!(
+            ApproverEnrollment::new(
+                alice.clone(),
+                String::from("k:cnsa-sw"),
+                SignatureSuite::Cnsa2MlDsa87,
+                vec![EnrolledComponentKey {
+                    algorithm: String::from("ml-dsa-87"),
+                    key_id: String::from("k:cnsa-sw:ml"),
+                    public_key: vec![9, 8, 7],
+                    custody: ComponentCustody::TenantLocalSealedSoftware,
+                    certified_non_exportable: false,
+                }],
+                false,
+            ),
+            Err(ApproverError::CustodyViolation(
+                "at least one enrolled component must be hardware-backed",
+            ))
+        );
 
         // Snapshot rejections: empty, duplicate composite key_id, all revoked.
         assert!(ApproverSetSnapshot::new(Vec::new()).is_err());
@@ -935,7 +1480,7 @@ mod tests {
             alice.clone(),
             String::from("key:rev"),
             suite,
-            good_comps.clone(),
+            good_comps,
             true,
         )?;
         assert!(ApproverSetSnapshot::new(vec![revoked_e.clone()]).is_err());
@@ -981,7 +1526,7 @@ mod tests {
         assert!(ApprovalPolicy::new(bad_p.clone()).is_ok());
 
         bad_p.profile = CryptoProfile::Cnsa2_0;
-        assert!(ApprovalPolicy::new(bad_p.clone()).is_err());
+        assert!(ApprovalPolicy::new(bad_p).is_err());
 
         // Validate against snapshot: impossible when sole enrolled human is the requester.
         let pol_1_of_1 = build_policy(
@@ -1004,6 +1549,237 @@ mod tests {
                 .validate_against_snapshot(&snap, &PrincipalId::parse("other@hospital.example")?)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_handles_slots_and_challenge_response_activation_guards() -> TestResult {
+        // HardwareKeyHandle validation.
+        assert!(
+            HardwareKeyHandle::new(
+                String::from("BAD"),
+                String::from("k:1"),
+                String::from("slot:1"),
+                vec![1],
+            )
+            .is_err()
+        );
+        assert!(
+            HardwareKeyHandle::new(
+                String::from("ed25519"),
+                String::from("BAD"),
+                String::from("slot:1"),
+                vec![1],
+            )
+            .is_err()
+        );
+        assert!(
+            HardwareKeyHandle::new(
+                String::from("ed25519"),
+                String::from("k:1"),
+                String::from("BAD"),
+                vec![1],
+            )
+            .is_err()
+        );
+        assert!(
+            HardwareKeyHandle::new(
+                String::from("ed25519"),
+                String::from("k:1"),
+                String::from("slot:1"),
+                Vec::new(),
+            )
+            .is_err()
+        );
+
+        // LocalSealedPqSlot rejects classical components and malformed inputs.
+        let suite = SignatureSuite::Mns2Ed25519MlDsa65;
+        assert!(matches!(
+            LocalSealedPqSlot::new(
+                suite,
+                SigningComponentKey {
+                    algorithm: String::from("ed25519"),
+                    key_id: String::from("k:ed"),
+                    secret_key: SecretVec::new(vec![1, 2, 3]),
+                },
+                vec![4, 5, 6],
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        assert!(matches!(
+            LocalSealedPqSlot::new(
+                suite,
+                SigningComponentKey {
+                    algorithm: String::from("ml-dsa-87"),
+                    key_id: String::from("k:ml"),
+                    secret_key: SecretVec::new(vec![1, 2, 3]),
+                },
+                vec![4, 5, 6],
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        assert!(
+            LocalSealedPqSlot::new(
+                suite,
+                SigningComponentKey {
+                    algorithm: String::from("ml-dsa-65"),
+                    key_id: String::from("BAD"),
+                    secret_key: SecretVec::new(vec![1, 2, 3]),
+                },
+                vec![4, 5, 6],
+            )
+            .is_err()
+        );
+        assert!(
+            LocalSealedPqSlot::new(
+                suite,
+                SigningComponentKey {
+                    algorithm: String::from("ml-dsa-65"),
+                    key_id: String::from("k:ml"),
+                    secret_key: SecretVec::new(Vec::new()),
+                },
+                vec![4, 5, 6],
+            )
+            .is_err()
+        );
+        assert!(
+            LocalSealedPqSlot::new(
+                suite,
+                SigningComponentKey {
+                    algorithm: String::from("ml-dsa-65"),
+                    key_id: String::from("k:ml"),
+                    secret_key: SecretVec::new(vec![1, 2, 3]),
+                },
+                Vec::new(),
+            )
+            .is_err()
+        );
+
+        // HardwareSplitApproverSigner rejects all-software CNSA suite, missing PQ adapter,
+        // non-hardware backend report, and mismatched public key.
+        let hw = MockHardwareDeviceBackend::new();
+        let tv = TestSignerVerifier;
+        let cnsa_sw_slot = ApproverKeySlot::LocalSealedPq(LocalSealedPqSlot::new(
+            SignatureSuite::Cnsa2MlDsa87,
+            SigningComponentKey {
+                algorithm: String::from("ml-dsa-87"),
+                key_id: String::from("k:cnsa:ml"),
+                secret_key: SecretVec::new(vec![7, 8, 9]),
+            },
+            vec![1, 2, 3],
+        )?);
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("key:cnsa-sw"),
+                SignatureSuite::Cnsa2MlDsa87,
+                vec![cnsa_sw_slot],
+                &hw,
+                Some(&tv),
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        let fix_split = make_enrollment_and_slots(
+            &hw,
+            "alice@hospital.example",
+            "key:alice-split",
+            suite,
+            ComponentCustody::TenantLocalSealedSoftware,
+            false,
+        )?;
+        // Missing pq_software_signer when a LocalSealedPq slot is present fails closed.
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("key:alice-split"),
+                suite,
+                fix_split.slots,
+                &hw,
+                None,
+            ),
+            Err(ApproverError::HardwareProfileUnavailable(_))
+        ));
+
+        // Hardware backend reporting non-hardware custody or mismatched public key rejected.
+        let bad_custody_hw = MockHardwareDeviceBackend::new();
+        let bad_pk = bad_custody_hw.insert_slot(
+            String::from("slot:bad-custody"),
+            "ml-dsa-87",
+            vec![1, 2, 3],
+            ComponentCustody::ManagementPlaneSoftware,
+            false,
+        );
+        let bad_handle = HardwareKeyHandle::new(
+            String::from("ml-dsa-87"),
+            String::from("k:bad"),
+            String::from("slot:bad-custody"),
+            bad_pk,
+        )?;
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("key:bad"),
+                SignatureSuite::Cnsa2MlDsa87,
+                vec![ApproverKeySlot::Hardware(bad_handle)],
+                &bad_custody_hw,
+                None,
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        let mismatched_pk_hw = MockHardwareDeviceBackend::new();
+        let _real_pk = mismatched_pk_hw.insert_slot(
+            String::from("slot:mismatch"),
+            "ml-dsa-87",
+            vec![1, 2, 3],
+            ComponentCustody::TenantHsm,
+            true,
+        );
+        let mismatch_handle = HardwareKeyHandle::new(
+            String::from("ml-dsa-87"),
+            String::from("k:mismatch"),
+            String::from("slot:mismatch"),
+            vec![0xff; 32],
+        )?;
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("key:mismatch"),
+                SignatureSuite::Cnsa2MlDsa87,
+                vec![ApproverKeySlot::Hardware(mismatch_handle)],
+                &mismatched_pk_hw,
+                None,
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        // ActivationNonceGuard & HardwareActivationChallenge checks.
+        let alice = PrincipalId::parse("alice@hospital.example")?;
+        let subj_digest = try_sha512(b"kat-subject")?;
+        assert!(
+            HardwareActivationChallenge::new(
+                subj_digest,
+                [0u8; 32],
+                alice.clone(),
+                String::from("key:a1"),
+                SignatureDomain::TenantAuthorization,
+                suite,
+            )
+            .is_err()
+        );
+        assert!(
+            HardwareActivationChallenge::new(
+                subj_digest,
+                [1u8; 32],
+                alice.clone(),
+                String::from("BAD"),
+                SignatureDomain::TenantAuthorization,
+                suite,
+            )
+            .is_err()
+        );
+        let mut guard = ActivationNonceGuard::new();
+        assert!(guard.record_fresh([0u8; 32]).is_err());
+        guard.record_fresh([0xaa; 32])?;
+        assert!(guard.is_consumed(&[0xaa; 32]));
+        assert!(guard.record_fresh([0xaa; 32]).is_err());
         Ok(())
     }
 
@@ -1079,21 +1855,24 @@ mod tests {
         let tenant = sample_tenant()?;
         let plan = sample_plan(&tenant)?;
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-        let (alice_enr, alice_keys) = make_enrollment_and_keys(
+        let hw = MockHardwareDeviceBackend::new();
+        let alice = make_enrollment_and_slots(
+            &hw,
             "alice@hospital.example",
             "key:alice-1",
             suite,
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let (bob_enr, _bob_keys) = make_enrollment_and_keys(
+        let bob = make_enrollment_and_slots(
+            &hw,
             "bob@hospital.example",
             "key:bob-1",
             SignatureSuite::Mns2Ed25519MlDsa65,
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice_enr, bob_enr])?;
+        let snap = ApproverSetSnapshot::new(vec![alice.enrollment.clone(), bob.enrollment])?;
         let policy = build_policy(
             1,
             2,
@@ -1112,7 +1891,7 @@ mod tests {
         )?;
         let now = 1_700_000_000; // inclusive issued_at boundary!
 
-        // Plan mismatch checks (tenant mismatch & plan digest mismatch).
+        // Plan mismatch checks (tenant, plan digest, scope, window, content, impact).
         let other_tenant = TenantId::parse("11111111-1111-1111-1111-111111111111")?;
         let other_tenant_plan = sample_plan(&other_tenant)?;
         assert_eq!(
@@ -1127,7 +1906,104 @@ mod tests {
             Err(ApproverError::PlanDigestMismatch)
         );
 
-        // Prepare error branches: requester self-approval, wrong enrolled suite, policy/snap mismatch.
+        // Scope digest, window digest, and content digest tampering are each independently caught.
+        let mut bad_scope = subject.fields().clone();
+        bad_scope.target_scope_digest = try_sha256(b"wrong-scope")?;
+        assert_eq!(
+            verify_and_render_plan(&AuthorizationSubject::new(bad_scope)?, &plan),
+            Err(ApproverError::PlanDigestMismatch)
+        );
+        let mut bad_sec_scope = subject.fields().clone();
+        bad_sec_scope.secure_scope_digest = try_sha512(b"wrong-sec-scope")?;
+        assert_eq!(
+            verify_and_render_plan(&AuthorizationSubject::new(bad_sec_scope)?, &plan),
+            Err(ApproverError::PlanDigestMismatch)
+        );
+        let mut bad_window = subject.fields().clone();
+        bad_window.window_digest = try_sha256(b"wrong-window")?;
+        assert_eq!(
+            verify_and_render_plan(&AuthorizationSubject::new(bad_window)?, &plan),
+            Err(ApproverError::PlanDigestMismatch)
+        );
+        let mut bad_content = subject.fields().clone();
+        bad_content.content_digests = vec![try_sha256(b"wrong-content")?];
+        assert_eq!(
+            verify_and_render_plan(&AuthorizationSubject::new(bad_content)?, &plan),
+            Err(ApproverError::PlanDigestMismatch)
+        );
+
+        // Understated impact_class fails closed (Converge plan cannot be labeled Observe).
+        let mut understated = subject.fields().clone();
+        understated.impact_class = ImpactClass::Observe;
+        assert!(matches!(
+            verify_and_render_plan(&AuthorizationSubject::new(understated)?, &plan),
+            Err(ApproverError::InvalidSubject(_))
+        ));
+
+        // Plan with embedded destructive impact_class elevates minimum impact and rejects StandardChange.
+        let mut destructive_snap = plan.snapshot().clone();
+        destructive_snap.actions[1].extra_fields.insert(
+            String::from("impact_class"),
+            JsonValue::String(String::from("destructive")),
+        );
+        let destructive_plan = CompiledPlan::from_snapshot(destructive_snap)?;
+        assert_eq!(
+            derive_minimum_impact_class(&destructive_plan)?,
+            ImpactClass::Destructive
+        );
+        assert_eq!(
+            evaluate_quorum_requirement(&destructive_plan, ImpactClass::Destructive)?,
+            QuorumRequirement::MandatoryHardwareQuorum
+        );
+        assert!(
+            evaluate_quorum_requirement(&destructive_plan, ImpactClass::DisruptiveChange).is_err()
+        );
+
+        // Observe-only plan allows Optional quorum requirement.
+        let observe_plan = CompiledPlan::from_snapshot(PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("plan:obs-only"),
+            actions: vec![PlanAction {
+                action_id: String::from("act-1"),
+                target: String::from("host:srv-01"),
+                kind: ActionKind::Observe,
+                priority: 1,
+                extra_fields: BTreeMap::new(),
+            }],
+            extra_fields: BTreeMap::new(),
+        })?;
+        assert_eq!(
+            derive_minimum_impact_class(&observe_plan)?,
+            ImpactClass::Observe
+        );
+        assert_eq!(
+            evaluate_quorum_requirement(&observe_plan, ImpactClass::Observe)?,
+            QuorumRequirement::Optional
+        );
+
+        // Malformed impact_class or content_digest in plan metadata fails closed.
+        let mut bad_meta_snap = plan.snapshot().clone();
+        bad_meta_snap.extra_fields.insert(
+            String::from("impact_class"),
+            JsonValue::String(String::from("not-an-impact")),
+        );
+        let bad_meta_plan = CompiledPlan::from_snapshot(bad_meta_snap)?;
+        assert!(derive_minimum_impact_class(&bad_meta_plan).is_err());
+
+        let mut bad_content_meta = plan.snapshot().clone();
+        bad_content_meta.extra_fields.insert(
+            String::from("content_digest"),
+            JsonValue::String(String::from("not-a-sha256")),
+        );
+        let bad_content_plan = CompiledPlan::from_snapshot(bad_content_meta)?;
+        assert_eq!(
+            extract_plan_content_digests(&bad_content_plan),
+            Err(ApproverError::PlanDigestMismatch)
+        );
+
+        // Prepare error branches: requester self-approval, wrong enrolled suite, TrustRootUpdate
+        // without TrustChange impact class.
         assert_eq!(
             CeremonySession::prepare(
                 &subject,
@@ -1135,6 +2011,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("req@hospital.example")?,
                 String::from("key:alice-1"),
+                SignatureDomain::TenantAuthorization,
                 now,
             )
             .err(),
@@ -1147,9 +2024,22 @@ mod tests {
                 &policy,
                 PrincipalId::parse("bob@hospital.example")?,
                 String::from("key:bob-1"),
+                SignatureDomain::TenantAuthorization,
                 now,
             ),
             Err(ApproverError::HardwareProfileUnavailable(_))
+        ));
+        assert!(matches!(
+            CeremonySession::prepare(
+                &subject,
+                &snap,
+                &policy,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-1"),
+                SignatureDomain::TrustRootUpdate,
+                now,
+            ),
+            Err(ApproverError::InvalidSubject(_))
         ));
 
         // Deny transition works from Prepared.
@@ -1159,226 +2049,208 @@ mod tests {
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-1"),
+            SignatureDomain::TenantAuthorization,
             now,
         )?;
         deny_session.deny()?;
         assert_eq!(deny_session.state(), CeremonyState::Denied);
         assert!(deny_session.review_plan(&plan).is_err());
 
-        // Hardware activation failures: missing component key, cached touch, missing PIN, zero nonce,
-        // custody mismatch with enrollment, wrong subject digest, wrong signer key_id.
+        // Hardware activation failures: cached touch, missing PIN, zero nonce, tampered signature,
+        // empty signature, wrong subject digest, nonce reuse, custody mismatch, wrong signer key_id.
         let tv = TestSignerVerifier;
-        let truncated_keys = alice_keys[..2]
-            .iter()
-            .map(|(k, c)| {
-                (
-                    SigningComponentKey {
-                        algorithm: k.algorithm.clone(),
-                        key_id: k.key_id.clone(),
-                        secret_key: SecretVec::new(k.secret_key.as_slice().to_vec()),
-                    },
-                    *c,
-                )
-            })
-            .collect();
-        assert!(matches!(
-            CustodySplitSigner::new(
-                String::from("key:alice-1"),
-                suite,
-                truncated_keys,
-                &tv,
-                true,
-                true,
-                [1; 32],
-            ),
-            Err(ApproverError::HardwareProfileUnavailable(_))
-        ));
+        let mut nonce_guard = ActivationNonceGuard::new();
 
-        let clone_keys = |custody_override: Option<ComponentCustody>| {
-            alice_keys
-                .iter()
-                .map(|(k, c)| {
-                    let chosen = if k.algorithm == "ed25519" {
-                        *c
-                    } else {
-                        custody_override.unwrap_or(*c)
-                    };
-                    (
-                        SigningComponentKey {
-                            algorithm: k.algorithm.clone(),
-                            key_id: k.key_id.clone(),
-                            secret_key: SecretVec::new(k.secret_key.as_slice().to_vec()),
-                        },
-                        chosen,
-                    )
-                })
-                .collect::<Vec<_>>()
+        let make_alice_slots = |backend: &MockHardwareDeviceBackend| -> Result<Vec<ApproverKeySlot>, Box<dyn std::error::Error>> {
+            let mut slots = Vec::new();
+            for (idx, comp) in alice.enrollment.components().iter().enumerate() {
+                let slot_id = format!("slot:key:alice-1:{}:{idx}", comp.algorithm);
+                let _ = backend.insert_slot(
+                    slot_id.clone(),
+                    &comp.algorithm,
+                    format!("sk:alice@hospital.example:key:alice-1:{}", comp.algorithm).into_bytes(),
+                    comp.custody,
+                    comp.certified_non_exportable,
+                );
+                slots.push(ApproverKeySlot::Hardware(HardwareKeyHandle::new(
+                    comp.algorithm.clone(),
+                    comp.key_id.clone(),
+                    slot_id,
+                    comp.public_key.clone(),
+                )?));
+            }
+            Ok(slots)
         };
 
-        // Cached touch rejected.
-        let cached_touch_signer = CustodySplitSigner::new(
-            String::from("key:alice-1"),
-            suite,
-            clone_keys(None),
-            &tv,
-            true,
-            false,
-            [1; 32],
-        )?;
         let mut s = CeremonySession::prepare(
             &subject,
             &snap,
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-1"),
+            SignatureDomain::TenantAuthorization,
             now,
         )?;
         let _ = s.review_plan(&plan)?;
+
+        // Cached touch rejected.
+        let hw_cached = hw.clone_with_flags(true, false);
+        let cached_signer = HardwareSplitApproverSigner::new(
+            String::from("key:alice-1"),
+            suite,
+            make_alice_slots(&hw_cached)?,
+            &hw_cached,
+            None,
+        )?;
         assert!(matches!(
-            s.activate(&cached_touch_signer),
+            s.activate(&cached_signer, [0x01; 32], &tv, &mut nonce_guard),
             Err(ApproverError::ActivationRequired(_))
         ));
 
         // Missing PIN rejected.
-        let no_pin_signer = CustodySplitSigner::new(
+        let hw_nopin = hw.clone_with_flags(false, true);
+        let nopin_signer = HardwareSplitApproverSigner::new(
             String::from("key:alice-1"),
             suite,
-            clone_keys(None),
-            &tv,
-            false,
-            true,
-            [1; 32],
+            make_alice_slots(&hw_nopin)?,
+            &hw_nopin,
+            None,
         )?;
         assert!(matches!(
-            s.activate(&no_pin_signer),
+            s.activate(&nopin_signer, [0x02; 32], &tv, &mut nonce_guard),
             Err(ApproverError::ActivationRequired(_))
         ));
 
-        // Zero activation nonce rejected.
-        let zero_nonce_signer = CustodySplitSigner::new(
+        // Zero challenge nonce rejected.
+        let valid_signer = HardwareSplitApproverSigner::new(
             String::from("key:alice-1"),
             suite,
-            clone_keys(None),
-            &tv,
-            true,
-            true,
-            [0; 32],
+            make_alice_slots(&hw)?,
+            &hw,
+            None,
         )?;
         assert!(matches!(
-            s.activate(&zero_nonce_signer),
+            s.activate(&valid_signer, [0x00; 32], &tv, &mut nonce_guard),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // Tampered device signature rejected and does NOT consume nonce.
+        let mut hw_tampered = hw.clone_with_flags(true, true);
+        hw_tampered.tamper_activation_sig = true;
+        let tampered_signer = HardwareSplitApproverSigner::new(
+            String::from("key:alice-1"),
+            suite,
+            make_alice_slots(&hw_tampered)?,
+            &hw_tampered,
+            None,
+        )?;
+        assert!(matches!(
+            s.activate(&tampered_signer, [0x03; 32], &tv, &mut nonce_guard),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+        assert!(!nonce_guard.is_consumed(&[0x03; 32]));
+
+        // Empty device signature rejected.
+        let mut hw_empty = hw.clone_with_flags(true, true);
+        hw_empty.empty_activation_sig = true;
+        let empty_sig_signer = HardwareSplitApproverSigner::new(
+            String::from("key:alice-1"),
+            suite,
+            make_alice_slots(&hw_empty)?,
+            &hw_empty,
+            None,
+        )?;
+        assert!(matches!(
+            s.activate(&empty_sig_signer, [0x04; 32], &tv, &mut nonce_guard),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // Subject digest mismatch in device assertion rejected.
+        let mut hw_wrong_subj = hw.clone_with_flags(true, true);
+        hw_wrong_subj.override_activation_subject = Some(try_sha512(b"wrong-subject")?);
+        let wrong_subj_signer = HardwareSplitApproverSigner::new(
+            String::from("key:alice-1"),
+            suite,
+            make_alice_slots(&hw_wrong_subj)?,
+            &hw_wrong_subj,
+            None,
+        )?;
+        assert_eq!(
+            s.activate(&wrong_subj_signer, [0x05; 32], &tv, &mut nonce_guard),
+            Err(ApproverError::SubjectDigestMismatch)
+        );
+
+        // Challenge nonce mismatch in device assertion rejected.
+        let mut hw_wrong_nonce = hw.clone_with_flags(true, true);
+        hw_wrong_nonce.override_activation_nonce = Some([0xee; 32]);
+        let wrong_nonce_signer = HardwareSplitApproverSigner::new(
+            String::from("key:alice-1"),
+            suite,
+            make_alice_slots(&hw_wrong_nonce)?,
+            &hw_wrong_nonce,
+            None,
+        )?;
+        assert!(matches!(
+            s.activate(&wrong_nonce_signer, [0x06; 32], &tv, &mut nonce_guard),
             Err(ApproverError::ActivationRequired(_))
         ));
 
         // Live custody mismatch vs enrollment rejected.
-        let wrong_custody_signer = CustodySplitSigner::new(
+        let hw_wrong_cust = MockHardwareDeviceBackend::new();
+        let wrong_cust_fix = make_enrollment_and_slots(
+            &hw_wrong_cust,
+            "alice@hospital.example",
+            "key:alice-1",
+            suite,
+            ComponentCustody::TenantLocalSealedSoftware,
+            false,
+        )?;
+        let wrong_cust_signer = HardwareSplitApproverSigner::new(
             String::from("key:alice-1"),
             suite,
-            clone_keys(Some(ComponentCustody::TenantLocalSealedSoftware)),
-            &tv,
-            true,
-            true,
-            [1; 32],
+            wrong_cust_fix.slots,
+            &hw_wrong_cust,
+            Some(&tv),
         )?;
         assert!(matches!(
-            s.activate(&wrong_custody_signer),
+            s.activate(&wrong_cust_signer, [0x07; 32], &tv, &mut nonce_guard),
             Err(ApproverError::CustodyViolation(_))
         ));
 
         // Wrong signer key_id returns HardwareProfileUnavailable.
-        let other_key_signer = CustodySplitSigner::new(
+        let other_key_signer = HardwareSplitApproverSigner::new(
             String::from("key:other"),
             suite,
-            clone_keys(None),
-            &tv,
-            true,
-            true,
-            [1; 32],
+            make_alice_slots(&hw)?,
+            &hw,
+            None,
         )?;
         assert!(matches!(
-            s.activate(&other_key_signer),
+            s.activate(&other_key_signer, [0x08; 32], &tv, &mut nonce_guard),
             Err(ApproverError::HardwareProfileUnavailable(_))
         ));
 
-        // Direct HardwareActivationProof edge validations.
-        let mut proof = HardwareActivationProof {
-            subject_digest: try_sha512(b"wrong")?,
-            principal_id: PrincipalId::parse("alice@hospital.example")?,
-            key_id: String::from("key:alice-1"),
-            pin_verified: true,
-            per_signature_presence_verified: true,
-            fresh_activation_nonce: [7; 32],
-            component_custodies: vec![
-                (String::from("ed25519"), ComponentCustody::HardwareToken),
-                (String::from("ml-dsa-65"), ComponentCustody::TenantHsm),
-                (
-                    String::from("slh-dsa-sha2-192s"),
-                    ComponentCustody::TenantHsm,
-                ),
-            ],
-        };
-        let alice_p = PrincipalId::parse("alice@hospital.example")?;
-        let act_pol = default_activation_policy();
-        assert_eq!(
-            proof.validate(
-                subject.subject_digest(),
-                &alice_p,
-                "key:alice-1",
-                suite,
-                &act_pol
-            ),
-            Err(ApproverError::SubjectDigestMismatch)
-        );
-        proof.subject_digest = subject.subject_digest();
+        // Successful activation records nonce; replaying the SAME nonce in a second session fails!
+        let _ = s.activate(&valid_signer, [0x09; 32], &tv, &mut nonce_guard)?;
+        let mut s_replay = CeremonySession::prepare(
+            &subject,
+            &snap,
+            &policy,
+            PrincipalId::parse("alice@hospital.example")?,
+            String::from("key:alice-1"),
+            SignatureDomain::TenantAuthorization,
+            now,
+        )?;
+        let _ = s_replay.review_plan(&plan)?;
         assert!(matches!(
-            proof.validate(
-                subject.subject_digest(),
-                &alice_p,
-                "key:other",
-                suite,
-                &act_pol
-            ),
+            s_replay.activate(&valid_signer, [0x09; 32], &tv, &mut nonce_guard),
             Err(ApproverError::ActivationRequired(_))
-        ));
-        proof.component_custodies.pop();
-        assert!(matches!(
-            proof.validate(
-                subject.subject_digest(),
-                &alice_p,
-                "key:alice-1",
-                suite,
-                &act_pol
-            ),
-            Err(ApproverError::HardwareProfileUnavailable(_))
-        ));
-        proof
-            .component_custodies
-            .push((String::from("wrong-alg"), ComponentCustody::TenantHsm));
-        assert!(matches!(
-            proof.validate(
-                subject.subject_digest(),
-                &alice_p,
-                "key:alice-1",
-                suite,
-                &act_pol
-            ),
-            Err(ApproverError::HardwareProfileUnavailable(_))
         ));
 
         // Expiry at exact exclusive boundary expires_at fails; expires_at - 1 succeeds.
-        let valid_signer = CustodySplitSigner::new(
-            String::from("key:alice-1"),
-            suite,
-            clone_keys(None),
-            &tv,
-            true,
-            true,
-            [9; 32],
-        )?;
-        let _ = s.activate(&valid_signer)?;
         assert!(matches!(
             s.sign(
                 &valid_signer,
-                SignatureDomain::TenantAuthorization,
                 AttestationSubjectType::AuthorizationSubject,
                 1_700_003_600,
             ),
@@ -1387,56 +2259,94 @@ mod tests {
         assert!(
             s.sign(
                 &valid_signer,
-                SignatureDomain::TenantAuthorization,
                 AttestationSubjectType::AuthorizationSubject,
                 1_700_003_599,
             )
             .is_ok()
         );
 
-        // CustodySplitSigner::sign_attestation mismatch returns HardwareProfileUnavailable.
-        let bogus_act = HardwareActivationProof {
-            subject_digest: subject.subject_digest(),
-            principal_id: alice_p,
-            key_id: String::from("key:other"),
-            pin_verified: true,
-            per_signature_presence_verified: true,
-            fresh_activation_nonce: [9; 32],
-            component_custodies: Vec::new(),
-        };
+        // Direct ActivatedCeremonyPermit verification edge cases: mismatched signer/domain on sign_attestation.
+        let ch = HardwareActivationChallenge::new(
+            subject.subject_digest(),
+            [0x0a; 32],
+            PrincipalId::parse("alice@hospital.example")?,
+            String::from("key:alice-1"),
+            SignatureDomain::TenantAuthorization,
+            suite,
+        )?;
+        let assertion = valid_signer.activate_for_challenge(&ch)?;
+        let permit = ActivatedCeremonyPermit::verify_and_mint(
+            &ch,
+            &alice.enrollment,
+            &policy.fields().activation_policy,
+            assertion,
+            &tv,
+            &mut nonce_guard,
+        )?;
+        assert_eq!(permit.challenge_nonce(), [0x0a; 32]);
+        // Wrong domain fails closed when consuming permit.
         assert!(matches!(
-            valid_signer.sign_attestation(
-                SignatureDomain::TenantAuthorization,
-                suite,
-                b"{}",
-                &bogus_act,
+            valid_signer.sign_attestation(SignatureDomain::TrustRootUpdate, suite, b"{}", permit,),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // Empty component signature returned by hardware backend fails closed.
+        let mut hw_empty_comp = hw.clone_with_flags(true, true);
+        hw_empty_comp.empty_component_sig = true;
+        let empty_comp_signer = HardwareSplitApproverSigner::new(
+            String::from("key:alice-1"),
+            suite,
+            make_alice_slots(&hw_empty_comp)?,
+            &hw_empty_comp,
+            None,
+        )?;
+        let mut s_empty = CeremonySession::prepare(
+            &subject,
+            &snap,
+            &policy,
+            PrincipalId::parse("alice@hospital.example")?,
+            String::from("key:alice-1"),
+            SignatureDomain::TenantAuthorization,
+            now,
+        )?;
+        let _ = s_empty.review_plan(&plan)?;
+        let _ = s_empty.activate(&empty_comp_signer, [0x0b; 32], &tv, &mut nonce_guard)?;
+        assert!(matches!(
+            s_empty.sign(
+                &empty_comp_signer,
+                AttestationSubjectType::AuthorizationSubject,
+                now,
             ),
-            Err(ApproverError::HardwareProfileUnavailable(_))
+            Err(ApproverError::CustodySign(_))
         ));
         Ok(())
     }
 
     #[test]
-    fn verifier_rejects_epochs_mixed_subjects_tampered_sigs_and_supports_cnsa_and_mns2()
+    fn verifier_rejects_epochs_mixed_subjects_tampered_sigs_and_verifies_governance_witnesses()
     -> TestResult {
         let tenant = sample_tenant()?;
         let plan = sample_plan(&tenant)?;
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-        let (alice_enr, alice_keys) = make_enrollment_and_keys(
+        let hw = MockHardwareDeviceBackend::new();
+        let alice = make_enrollment_and_slots(
+            &hw,
             "alice@hospital.example",
             "key:alice-1",
             suite,
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let (alice_alt_enr, alice_alt_keys) = make_enrollment_and_keys(
+        let alice_alt = make_enrollment_and_slots(
+            &hw,
             "alice@hospital.example",
             "key:alice-mns2-alt",
             SignatureSuite::Mns2Ed25519MlDsa65,
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let (req_enr, req_keys) = make_enrollment_and_keys(
+        let req = make_enrollment_and_slots(
+            &hw,
             "req@hospital.example",
             "key:req-1",
             suite,
@@ -1444,9 +2354,9 @@ mod tests {
             false,
         )?;
         let snap = ApproverSetSnapshot::new(vec![
-            alice_enr.clone(),
-            alice_alt_enr.clone(),
-            req_enr.clone(),
+            alice.enrollment.clone(),
+            alice_alt.enrollment.clone(),
+            req.enrollment.clone(),
         ])?;
         let policy = build_policy(
             1,
@@ -1466,15 +2376,14 @@ mod tests {
         )?;
         let now = 1_700_000_100;
         let tv = TestSignerVerifier;
+        let mut nonce_guard = ActivationNonceGuard::new();
 
-        let alice_signer = CustodySplitSigner::new(
+        let alice_signer = HardwareSplitApproverSigner::new(
             String::from("key:alice-1"),
             suite,
-            alice_keys,
-            &tv,
-            true,
-            true,
-            [0x44; 32],
+            alice.slots,
+            &hw,
+            None,
         )?;
         let mut s = CeremonySession::prepare(
             &subject,
@@ -1482,18 +2391,19 @@ mod tests {
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-1"),
+            SignatureDomain::TenantAuthorization,
             now,
         )?;
         let _ = s.review_plan(&plan)?;
-        let _ = s.activate(&alice_signer)?;
+        let _ = s.activate(&alice_signer, [0x44; 32], &tv, &mut nonce_guard)?;
         let env_alice = s.sign(
             &alice_signer,
-            SignatureDomain::TenantAuthorization,
             AttestationSubjectType::AuthorizationSubject,
             now,
         )?;
 
         let ctx = VerificationContext {
+            logical_operation: "op:verify-test",
             expected_domain: SignatureDomain::TenantAuthorization,
             expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             now,
@@ -1512,6 +2422,23 @@ mod tests {
             })
         );
 
+        // TrustRootUpdate domain requires TrustChange impact_class.
+        let trust_ctx = VerificationContext {
+            expected_domain: SignatureDomain::TrustRootUpdate,
+            ..ctx
+        };
+        assert!(matches!(
+            verify_quorum(
+                &subject,
+                &plan,
+                &snap,
+                &policy,
+                std::slice::from_ref(&env_alice),
+                &trust_ctx,
+            ),
+            Err(ApproverError::InvalidSubject(_))
+        ));
+
         // Mixed subject type rejected.
         let wrong_type_ctx = VerificationContext {
             expected_subject_type: AttestationSubjectType::ProfileException,
@@ -1524,7 +2451,7 @@ mod tests {
                 &snap,
                 &policy,
                 std::slice::from_ref(&env_alice),
-                &wrong_type_ctx
+                &wrong_type_ctx,
             ),
             Err(ApproverError::MixedSubject)
         );
@@ -1543,15 +2470,13 @@ mod tests {
             subject_digest: subject.subject_digest(),
             key_id: String::from("key:req-1"),
             signer_principal_id: PrincipalId::parse("req@hospital.example")?,
-            enrollment_binding_digest: req_enr.binding_digest(),
+            enrollment_binding_digest: req.enrollment.binding_digest(),
         };
-        let req_signing_keys: Vec<SigningComponentKey> =
-            req_keys.into_iter().map(|(k, _)| k).collect();
         let req_env = sign_cosignature_envelope(
             SignatureDomain::TenantAuthorization,
             suite,
             &req_att.to_canonical_bytes()?,
-            &req_signing_keys,
+            &req.raw_signing_keys,
             &tv,
         )?;
         assert_eq!(
@@ -1582,15 +2507,13 @@ mod tests {
             subject_digest: subject.subject_digest(),
             key_id: String::from("key:alice-mns2-alt"),
             signer_principal_id: PrincipalId::parse("alice@hospital.example")?,
-            enrollment_binding_digest: alice_alt_enr.binding_digest(),
+            enrollment_binding_digest: alice_alt.enrollment.binding_digest(),
         };
-        let alt_signing_keys: Vec<SigningComponentKey> =
-            alice_alt_keys.into_iter().map(|(k, _)| k).collect();
         let alt_env = sign_cosignature_envelope(
             SignatureDomain::TenantAuthorization,
             SignatureSuite::Mns2Ed25519MlDsa65,
             &alt_att.to_canonical_bytes()?,
-            &alt_signing_keys,
+            &alice_alt.raw_signing_keys,
             &tv,
         )?;
         assert!(matches!(
@@ -1620,7 +2543,7 @@ mod tests {
                 &snap,
                 &policy,
                 std::slice::from_ref(&env_alice),
-                &expired_early
+                &expired_early,
             ),
             Err(ApproverError::Expired { .. })
         ));
@@ -1635,7 +2558,7 @@ mod tests {
                 &snap,
                 &policy,
                 std::slice::from_ref(&env_alice),
-                &expired_late
+                &expired_late,
             ),
             Err(ApproverError::Expired { .. })
         ));
@@ -1657,7 +2580,6 @@ mod tests {
                 assert!(matches!(res, Err(ApproverError::EpochRegression { .. })));
             }
         }
-        // Dedicated profile_epoch regression check against a non-genesis policy floor.
         let mut high_pe_input = policy.fields().clone();
         high_pe_input.min_profile_epoch = 5;
         let high_pe_policy = ApprovalPolicy::new(high_pe_input)?;
@@ -1690,7 +2612,7 @@ mod tests {
                 &snap,
                 &policy,
                 &[],
-                &ctx
+                &ctx,
             ),
             Err(ApproverError::PolicyDigestMismatch)
         );
@@ -1703,7 +2625,7 @@ mod tests {
                 &snap,
                 &policy,
                 &[],
-                &ctx
+                &ctx,
             ),
             Err(ApproverError::ApproverSetDigestMismatch)
         );
@@ -1716,13 +2638,13 @@ mod tests {
                 &snap,
                 &policy,
                 &[],
-                &ctx
+                &ctx,
             ),
             Err(ApproverError::InvalidPolicy(_))
         ));
         let mut wrong_al = subject.fields().clone();
         wrong_al.assurance_label = AssuranceLabel::ReducedDiversity;
-        wrong_al.profile_exception_ref = Some(try_sha256(b"exc")?);
+        wrong_al.profile_exception_ref = Some(try_sha512(b"exc")?);
         assert!(matches!(
             verify_quorum(
                 &AuthorizationSubject::new(wrong_al)?,
@@ -1730,7 +2652,7 @@ mod tests {
                 &snap,
                 &policy,
                 &[],
-                &ctx
+                &ctx,
             ),
             Err(ApproverError::InvalidPolicy(_))
         ));
@@ -1743,13 +2665,13 @@ mod tests {
                 &snap,
                 &policy,
                 &[],
-                &ctx
+                &ctx,
             ),
             Err(ApproverError::InvalidPolicy(_))
         ));
 
-        // Reduced suite (mns2) and CNSA 2.0 fail closed without sealed governance witnesses,
-        // and external governance verification fails closed via FailClosedGovernanceVerifier.
+        // Sealed governance verifier boundary and fail-closed witness binding checks for
+        // `mns2` (VerifiedProfileException) and `CNSA 2.0` (VerifiedProfileSelection).
         let gov_keys: Vec<SigningComponentKey> = SignatureSuite::Mns3Ed25519MlDsa65Slh192s
             .component_algorithms()
             .iter()
@@ -1776,7 +2698,7 @@ mod tests {
             }])?;
         let exc_bytes = encode_profile_exception_record(
             CryptoProfile::HybridDefenseInDepth,
-            5,
+            0,
             SuiteId::Mns2Ed25519MlDsa65,
             ExceptionScope::SignatureDomain(SignatureDomain::TenantAuthorization),
         )?;
@@ -1791,19 +2713,22 @@ mod tests {
             verify_profile_exception_envelope(
                 &exc_env,
                 gov_reg.active_root(),
-                &FailClosedGovernanceVerifier
+                &FailClosedGovernanceVerifier,
             ),
             Err(GovernanceVerifyError::Integrity(VerifyError::Integrity))
         );
+        let exc_digest = try_sha512(&exc_bytes)?;
+
         let mns2_suite = SignatureSuite::Mns2Ed25519MlDsa65;
-        let (m2_enr, m2_keys) = make_enrollment_and_keys(
+        let m2 = make_enrollment_and_slots(
+            &hw,
             "alice@hospital.example",
             "key:alice-mns2",
             mns2_suite,
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let m2_snap = ApproverSetSnapshot::new(vec![m2_enr])?;
+        let m2_snap = ApproverSetSnapshot::new(vec![m2.enrollment])?;
         let m2_policy = build_policy(
             1,
             1,
@@ -1817,17 +2742,15 @@ mod tests {
             &m2_snap,
             &m2_policy,
             "req@hospital.example",
-            Some(try_sha256(&exc_bytes)?),
+            Some(exc_digest),
             None,
         )?;
-        let m2_signer = CustodySplitSigner::new(
+        let m2_signer = HardwareSplitApproverSigner::new(
             String::from("key:alice-mns2"),
             mns2_suite,
-            m2_keys,
-            &tv,
-            true,
-            true,
-            [0x55; 32],
+            m2.slots,
+            &hw,
+            None,
         )?;
         let mut s_m2 = CeremonySession::prepare(
             &m2_subject,
@@ -1835,26 +2758,50 @@ mod tests {
             &m2_policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-mns2"),
+            SignatureDomain::TenantAuthorization,
             now,
         )?;
         let _ = s_m2.review_plan(&plan)?;
-        let _ = s_m2.activate(&m2_signer)?;
+        let _ = s_m2.activate(&m2_signer, [0x55; 32], &tv, &mut nonce_guard)?;
         let env_m2 = s_m2.sign(
             &m2_signer,
-            SignatureDomain::TenantAuthorization,
             AttestationSubjectType::AuthorizationSubject,
             now,
         )?;
+
+        // Missing exception witness fails closed when subject carries profile_exception_ref.
+        assert!(matches!(
+            verify_quorum(
+                &m2_subject,
+                &plan,
+                &m2_snap,
+                &m2_policy,
+                std::slice::from_ref(&env_m2),
+                &ctx,
+            ),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+
+        // Unwaived reduced-diversity subject fails closed at subject construction.
+        let unwaived_err = build_subject(
+            &tenant,
+            &plan,
+            &m2_snap,
+            &m2_policy,
+            "req@hospital.example",
+            None,
+            None,
+        )
+        .err()
+        .ok_or("expected reduced-diversity subject without exception ref to fail")?;
         assert_eq!(
-            verify_quorum(&m2_subject, &plan, &m2_snap, &m2_policy, &[env_m2], &ctx),
-            Err(ApproverError::CryptoPolicy(
-                CryptoPolicyError::ExceptionRequiredForReducedSuite {
-                    suite: SuiteId::Mns2Ed25519MlDsa65,
-                }
+            unwaived_err.downcast_ref::<ApproverError>(),
+            Some(&ApproverError::InvalidSubject(
+                "reduced-diversity subject requires profile_exception_ref",
             ))
         );
 
-        // CNSA 2.0 selection record fail-closed test.
+        // CNSA 2.0 sealed governance verifier boundary and missing selection witness checks.
         let cnsa_gov_keys: Vec<SigningComponentKey> = SignatureSuite::Cnsa2MlDsa87
             .component_algorithms()
             .iter()
@@ -1891,26 +2838,36 @@ mod tests {
             verify_profile_selection_envelope(
                 &sel_env,
                 cnsa_reg.active_root(),
-                &FailClosedGovernanceVerifier
+                &FailClosedGovernanceVerifier,
             ),
             Err(GovernanceVerifyError::Integrity(VerifyError::Integrity))
         );
+        let sel_digest = try_sha512(&sel_bytes)?;
+
         let cnsa_suite = SignatureSuite::Cnsa2MlDsa87;
-        let (c_enr, c_keys) = make_enrollment_and_keys(
+        let c_fix = make_enrollment_and_slots(
+            &hw,
             "alice@hospital.example",
             "key:alice-cnsa",
             cnsa_suite,
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let c_snap = ApproverSetSnapshot::new(vec![c_enr])?;
-        let c_policy = build_policy(
-            1,
-            1,
-            CryptoProfile::Cnsa2_0,
-            cnsa_suite,
-            AssuranceLabel::CnsaSingleFamily,
-        )?;
+        let c_snap = ApproverSetSnapshot::new(vec![c_fix.enrollment])?;
+        let c_policy = ApprovalPolicy::new(ApprovalPolicyInput {
+            quorum: QuorumSpec::new(1, 1)?,
+            enforce_requester_separation: true,
+            profile: CryptoProfile::Cnsa2_0,
+            suite: cnsa_suite,
+            assurance_label: AssuranceLabel::CnsaSingleFamily,
+            activation_policy: default_activation_policy(),
+            max_validity_secs: 3_600,
+            min_recovery_generation: 2,
+            min_trust_epoch: 3,
+            min_revocation_epoch: 4,
+            min_profile_epoch: 5,
+            min_key_set_epoch: 6,
+        })?;
         let c_subject = build_subject(
             &tenant,
             &plan,
@@ -1918,16 +2875,14 @@ mod tests {
             &c_policy,
             "req@hospital.example",
             None,
-            Some(try_sha512(&sel_bytes)?),
+            Some(sel_digest),
         )?;
-        let c_signer = CustodySplitSigner::new(
+        let c_signer = HardwareSplitApproverSigner::new(
             String::from("key:alice-cnsa"),
             cnsa_suite,
-            c_keys,
-            &tv,
-            true,
-            true,
-            [0x66; 32],
+            c_fix.slots,
+            &hw,
+            None,
         )?;
         let mut s_c = CeremonySession::prepare(
             &c_subject,
@@ -1935,25 +2890,193 @@ mod tests {
             &c_policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-cnsa"),
+            SignatureDomain::TenantAuthorization,
             now,
         )?;
         let _ = s_c.review_plan(&plan)?;
-        let _ = s_c.activate(&c_signer)?;
-        let env_c = s_c.sign(
-            &c_signer,
-            SignatureDomain::TenantAuthorization,
-            AttestationSubjectType::AuthorizationSubject,
-            now,
-        )?;
+        let _ = s_c.activate(&c_signer, [0x66; 32], &tv, &mut nonce_guard)?;
+        let env_c = s_c.sign(&c_signer, AttestationSubjectType::AuthorizationSubject, now)?;
+
+        // Missing selection witness fails closed when subject carries profile_selection_ref.
+        assert!(matches!(
+            verify_quorum(
+                &c_subject,
+                &plan,
+                &c_snap,
+                &c_policy,
+                std::slice::from_ref(&env_c),
+                &ctx,
+            ),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+
+        // CNSA 2.0 subject without profile_selection_ref fails closed at subject construction.
+        let unselected_err = build_subject(
+            &tenant,
+            &plan,
+            &c_snap,
+            &c_policy,
+            "req@hospital.example",
+            None,
+            None,
+        )
+        .err()
+        .ok_or("expected CNSA subject without profile selection ref to fail")?;
         assert_eq!(
-            verify_quorum(&c_subject, &plan, &c_snap, &c_policy, &[env_c], &ctx),
-            Err(ApproverError::CryptoPolicy(
-                CryptoPolicyError::SelectionRefRequired {
-                    profile: CryptoProfile::Cnsa2_0,
-                    profile_epoch: 0,
-                }
+            unselected_err.downcast_ref::<ApproverError>(),
+            Some(&ApproverError::InvalidSubject(
+                "CNSA subject requires profile_selection_ref",
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_mcj1_known_answer_vectors_for_all_canonical_objects() -> TestResult {
+        // Independently precomputed canonical MCJ-1 JSON strings and SHA-256/SHA-512 digests
+        // locking wire compatibility across enrollment, snapshot, policy, subject, and attestation.
+        const ENR_BYTES: &str = concat!(
+            "{\"components\":[",
+            "{\"algorithm\":\"ed25519\",\"certified_non_exportable\":true,",
+            "\"custody\":\"hardware-token\",\"key_id\":\"key:kat-alice-1:ed\",",
+            "\"public_key_hex\":\"01020304\"},",
+            "{\"algorithm\":\"ml-dsa-65\",\"certified_non_exportable\":true,",
+            "\"custody\":\"tenant-hsm\",\"key_id\":\"key:kat-alice-1:ml\",",
+            "\"public_key_hex\":\"05060708\"}],",
+            "\"domain\":\"munio/auth01/enrollment/01\",",
+            "\"key_id\":\"key:kat-alice-1\",",
+            "\"principal_id\":\"alice@hospital.example\",",
+            "\"schema_version\":\"0.1\",",
+            "\"suite_id\":\"mns2-ed25519-mldsa65-01\"}",
+        );
+        const ENR_SHA512: &str = "317ed9c6190bb5e62df6cdbc4a346cfcc5d2182063afc75c2137bb89892168c73727e132da01bdb95ec7f87b911e475bd74df8ea2b5b18e2f13cb7e11eaa950e";
+        const SNAP_SHA512: &str = "f30d049aca61c08fcc01b0e87e4824b12b6f989d62a191eab9a5a27d8f9eda59f3bb8b64e2afed6d5ae400d4df86650611c4610bfa5b052dc3a8fe2c12a1bb26";
+        const POL_SHA512: &str = "0aa131deb9dec2ef931ce2562ba7df456064134d18cd7da3419bfe1c17f01e373c1ef71335e48e98506b174837659ca12ef636766507319caf1f9ee9d009727b";
+        const SUBJ_STD_SHA256: &str =
+            "2cf335a924bf11989192965d9dc22f84a771fe3602723000f92ce404d7c3b1e4";
+        const SUBJ_STD_SHA512: &str = "1f2718689bcfde6c4cc85fa83edcf837094070378aa12dcad63cf4e85503463b7e705c826eac82f0b2195a6b5f6d934d4056e1d1b3655ec88f1f763d5620d85f";
+        const SUBJ_NULL_SHA512: &str = "36d040445e8d1dc295e68e4b3fdf5f8064b741a83248a9d8aa5646b32a22d1d0968b5ee95f1e0ac40b1f974b95ce1fb0d64905182a5e0ebc96a8d15a06323902";
+        const ATT_BYTES: &str = concat!(
+            "{\"attestation_domain\":\"munio/auth01/approver/01\",",
+            "\"enrollment_binding_digest\":\"sha512:317ed9c6190bb5e62df6cdbc4a346cfcc5d2182063afc75c2137bb89892168c73727e132da01bdb95ec7f87b911e475bd74df8ea2b5b18e2f13cb7e11eaa950e\",",
+            "\"key_id\":\"key:kat-alice-1\",",
+            "\"signer_principal_id\":\"alice@hospital.example\",",
+            "\"subject_digest\":\"sha512:1f2718689bcfde6c4cc85fa83edcf837094070378aa12dcad63cf4e85503463b7e705c826eac82f0b2195a6b5f6d934d4056e1d1b3655ec88f1f763d5620d85f\",",
+            "\"subject_type\":\"AuthorizationSubject\"}",
+        );
+        const ATT_SHA256: &str = "718ad81c64c4839dabace2de5f4e8e03db78da445be02a96570e1d763f70ecdb";
+        const ATT_SHA512: &str = "3c03c34b6a0bb3b90ed05983784c1fe1f5aff3b1f2a6f0dc6d2888f8225b99652663479b1c8c372a7aa7fc51710a652a5987c7377bf98e8b89f81793a4c7e441";
+
+        assert_eq!(APPROVER_OBJECT_SCHEMA_VERSION, "0.1");
+        assert_eq!(ENROLLMENT_BINDING_DOMAIN, "munio/auth01/enrollment/01");
+        assert_eq!(APPROVER_SET_DOMAIN, "munio/auth01/approver-set/01");
+        assert_eq!(APPROVAL_POLICY_DOMAIN, "munio/auth01/approval-policy/01");
+
+        let enr = ApproverEnrollment::new(
+            PrincipalId::parse("alice@hospital.example")?,
+            String::from("key:kat-alice-1"),
+            SignatureSuite::Mns2Ed25519MlDsa65,
+            vec![
+                EnrolledComponentKey {
+                    algorithm: String::from("ed25519"),
+                    key_id: String::from("key:kat-alice-1:ed"),
+                    public_key: vec![1, 2, 3, 4],
+                    custody: ComponentCustody::HardwareToken,
+                    certified_non_exportable: true,
+                },
+                EnrolledComponentKey {
+                    algorithm: String::from("ml-dsa-65"),
+                    key_id: String::from("key:kat-alice-1:ml"),
+                    public_key: vec![5, 6, 7, 8],
+                    custody: ComponentCustody::TenantHsm,
+                    certified_non_exportable: true,
+                },
+            ],
+            false,
+        )?;
+        assert_eq!(enr.binding_digest().to_hex(), ENR_SHA512);
+        assert_eq!(try_sha512(ENR_BYTES.as_bytes())?.to_hex(), ENR_SHA512);
+
+        let snap = ApproverSetSnapshot::new(vec![enr.clone()])?;
+        assert_eq!(snap.snapshot_digest().to_hex(), SNAP_SHA512);
+
+        let pol = ApprovalPolicy::new(ApprovalPolicyInput {
+            quorum: QuorumSpec::new(1, 1)?,
+            enforce_requester_separation: true,
+            profile: CryptoProfile::HybridDefenseInDepth,
+            suite: SignatureSuite::Mns2Ed25519MlDsa65,
+            assurance_label: AssuranceLabel::ReducedDiversity,
+            activation_policy: HardwareActivationPolicy {
+                require_pin: true,
+                require_per_signature_presence: true,
+                require_certified_non_exportable: true,
+                allow_local_sealed_pq_software: false,
+            },
+            max_validity_secs: 3_600,
+            min_recovery_generation: 1,
+            min_trust_epoch: 2,
+            min_revocation_epoch: 3,
+            min_profile_epoch: 4,
+            min_key_set_epoch: 5,
+        })?;
+        assert_eq!(pol.policy_digest().to_hex(), POL_SHA512);
+
+        let subj_input = AuthorizationSubjectInput {
+            ceremony_id: String::from("ceremony:kat-01"),
+            nonce_b64: String::from("a2F0LW5vbmNlLTAx"),
+            tenant_id: sample_tenant()?,
+            authority: AuthorityScope::Tenant,
+            plan_digest: Sha256Digest::from_bytes([0x11; 32]),
+            secure_plan_digest: Sha512Digest::from_bytes([0x22; 64]),
+            target_scope_digest: Sha256Digest::from_bytes([0x33; 32]),
+            secure_scope_digest: Sha512Digest::from_bytes([0x44; 64]),
+            impact_class: ImpactClass::Destructive,
+            content_digests: vec![Sha256Digest::from_bytes([0x55; 32])],
+            window_digest: Sha256Digest::from_bytes([0x66; 32]),
+            approval_refs: vec![String::from("CHG-KAT-1")],
+            approval_policy_revision: Sha256Digest::from_bytes([0x77; 32]),
+            requester: PrincipalId::parse("req@hospital.example")?,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_003_600,
+            recovery_generation: u64::try_from(MCJ1_MAX_SAFE_INT)?,
+            trust_epoch: 2,
+            revocation_epoch: 3,
+            profile_epoch: 4,
+            key_set_epoch: 5,
+            required_components: vec![String::from("ed25519"), String::from("ml-dsa-65")],
+            approver_set_digest: snap.snapshot_digest(),
+            approval_policy_digest: pol.policy_digest(),
+            quorum: QuorumSpec::new(1, 1)?,
+            profile_exception_ref: Some(Sha512Digest::from_bytes([0x88; 64])),
+            profile_selection_ref: Some(Sha512Digest::from_bytes([0x99; 64])),
+            assurance_label: AssuranceLabel::ReducedDiversity,
+        };
+        let subj_std = AuthorizationSubject::new(subj_input.clone())?;
+        assert_eq!(
+            try_sha256(subj_std.canonical_bytes())?.to_hex(),
+            SUBJ_STD_SHA256
+        );
+        assert_eq!(subj_std.subject_digest().to_hex(), SUBJ_STD_SHA512);
+
+        let mut null_input = subj_input;
+        null_input.profile_exception_ref = None;
+        null_input.profile_selection_ref = None;
+        null_input.assurance_label = AssuranceLabel::FullDiversity;
+        let subj_null = AuthorizationSubject::new(null_input)?;
+        assert_eq!(subj_null.subject_digest().to_hex(), SUBJ_NULL_SHA512);
+
+        let att = ApproverAttestation {
+            subject_type: AttestationSubjectType::AuthorizationSubject,
+            subject_digest: subj_std.subject_digest(),
+            key_id: String::from("key:kat-alice-1"),
+            signer_principal_id: PrincipalId::parse("alice@hospital.example")?,
+            enrollment_binding_digest: enr.binding_digest(),
+        };
+        let att_bytes = att.to_canonical_bytes()?;
+        assert_eq!(core::str::from_utf8(&att_bytes)?, ATT_BYTES);
+        assert_eq!(try_sha256(&att_bytes)?.to_hex(), ATT_SHA256);
+        assert_eq!(try_sha512(&att_bytes)?.to_hex(), ATT_SHA512);
+        assert_eq!(ApproverAttestation::from_canonical_bytes(&att_bytes)?, att);
         Ok(())
     }
 
@@ -2139,9 +3262,6 @@ mod tests {
 
     #[test]
     fn exact_wire_strings_accessors_and_boundary_invariants() -> TestResult {
-        use munio_contracts::mcj1::MCJ1_MAX_SAFE_INT;
-        use munio_kernel::quorum::MAX_QUORUM_APPROVERS;
-
         // Exact CeremonyState::as_str wire strings.
         for (state, expected) in [
             (CeremonyState::Prepared, "prepared"),
@@ -2178,24 +3298,27 @@ mod tests {
 
         // Enrollment accessors: key_id and is_revoked.
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-        let (active_enr, _) = make_enrollment_and_keys(
+        let hw = MockHardwareDeviceBackend::new();
+        let active = make_enrollment_and_slots(
+            &hw,
             "alice@hospital.example",
             "key:alice-exact",
             suite,
             ComponentCustody::HardwareToken,
             false,
         )?;
-        assert_eq!(active_enr.key_id(), "key:alice-exact");
-        assert!(!active_enr.is_revoked());
-        let (revoked_enr, _) = make_enrollment_and_keys(
+        assert_eq!(active.enrollment.key_id(), "key:alice-exact");
+        assert!(!active.enrollment.is_revoked());
+        let revoked = make_enrollment_and_slots(
+            &hw,
             "bob@hospital.example",
             "key:bob-revoked",
             suite,
             ComponentCustody::TenantHsm,
             true,
         )?;
-        assert_eq!(revoked_enr.key_id(), "key:bob-revoked");
-        assert!(revoked_enr.is_revoked());
+        assert_eq!(revoked.enrollment.key_id(), "key:bob-revoked");
+        assert!(revoked.enrollment.is_revoked());
 
         // verify_and_render_plan: mixed Observe (2) + Converge (1) action counts and single-digest mismatches.
         let tenant = sample_tenant()?;
@@ -2228,14 +3351,15 @@ mod tests {
             ],
             extra_fields: BTreeMap::new(),
         })?;
-        let (bob_active, _) = make_enrollment_and_keys(
+        let bob_active = make_enrollment_and_slots(
+            &hw,
             "bob@hospital.example",
             "key:bob-exact",
             suite,
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![active_enr, bob_active])?;
+        let snap = ApproverSetSnapshot::new(vec![active.enrollment, bob_active.enrollment])?;
         let policy = build_policy(
             1,
             2,
@@ -2298,6 +3422,7 @@ mod tests {
         // MAX_QUORUM_APPROVERS exact boundary: len == MAX passes DoS guard, len == MAX + 2 fails.
         let tv = TestSignerVerifier;
         let ctx = VerificationContext {
+            logical_operation: "op:boundary-test",
             expected_domain: SignatureDomain::TenantAuthorization,
             expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             now: 1_700_000_100,
@@ -2336,6 +3461,728 @@ mod tests {
                 found: MAX_QUORUM_APPROVERS + 2,
             }))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ceremony_activation_impact_and_canonical_bytes_boundaries() -> TestResult {
+        // 1. Plan impact derivation & content_digests parsing branches.
+        let tenant = sample_tenant()?;
+        let valid_digest = try_sha256(b"artifact-bytes")?;
+        let mut plan_extra = BTreeMap::new();
+        plan_extra.insert(
+            String::from("impact_class"),
+            JsonValue::String(String::from("disruptive-change")),
+        );
+        plan_extra.insert(
+            String::from("content_digests"),
+            JsonValue::Array(vec![JsonValue::String(format!(
+                "sha256:{}",
+                valid_digest.to_hex()
+            ))]),
+        );
+        let mut action_obs_extra = BTreeMap::new();
+        action_obs_extra.insert(
+            String::from("impact_class"),
+            JsonValue::String(String::from("observe")),
+        );
+        let mut action_trust_extra = BTreeMap::new();
+        action_trust_extra.insert(
+            String::from("impact_class"),
+            JsonValue::String(String::from("trust-change")),
+        );
+        let plan_high = CompiledPlan::from_snapshot(PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("plan:high"),
+            actions: vec![PlanAction {
+                action_id: String::from("act:1"),
+                kind: ActionKind::Observe,
+                target: String::from("host:a"),
+                priority: 1,
+                extra_fields: action_obs_extra.clone(),
+            }],
+            extra_fields: plan_extra,
+        })?;
+        assert_eq!(
+            derive_minimum_impact_class(&plan_high)?,
+            ImpactClass::DisruptiveChange
+        );
+        assert_eq!(
+            extract_plan_content_digests(&plan_high)?,
+            vec![valid_digest]
+        );
+
+        let plan_converge_and_trust = CompiledPlan::from_snapshot(PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("plan:trust"),
+            actions: vec![
+                PlanAction {
+                    action_id: String::from("act:1"),
+                    kind: ActionKind::Converge,
+                    target: String::from("host:a"),
+                    priority: 1,
+                    extra_fields: action_obs_extra,
+                },
+                PlanAction {
+                    action_id: String::from("act:2"),
+                    kind: ActionKind::Observe,
+                    target: String::from("host:b"),
+                    priority: 2,
+                    extra_fields: action_trust_extra,
+                },
+            ],
+            extra_fields: BTreeMap::new(),
+        })?;
+        assert_eq!(
+            derive_minimum_impact_class(&plan_converge_and_trust)?,
+            ImpactClass::TrustChange
+        );
+
+        let mut bad_impact_extra = BTreeMap::new();
+        bad_impact_extra.insert(String::from("impact_class"), JsonValue::Bool(true));
+        let bad_impact_plan = CompiledPlan::from_snapshot(PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("plan:bad-impact"),
+            actions: vec![PlanAction {
+                action_id: String::from("act:1"),
+                kind: ActionKind::Observe,
+                target: String::from("host:a"),
+                priority: 1,
+                extra_fields: BTreeMap::new(),
+            }],
+            extra_fields: bad_impact_extra,
+        })?;
+        assert!(matches!(
+            derive_minimum_impact_class(&bad_impact_plan),
+            Err(ApproverError::InvalidSubject(_))
+        ));
+
+        let mut bad_digests_extra = BTreeMap::new();
+        bad_digests_extra.insert(String::from("content_digests"), JsonValue::Bool(false));
+        let bad_digests_plan = CompiledPlan::from_snapshot(PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("plan:bad-digests"),
+            actions: vec![PlanAction {
+                action_id: String::from("act:1"),
+                kind: ActionKind::Observe,
+                target: String::from("host:a"),
+                priority: 1,
+                extra_fields: BTreeMap::new(),
+            }],
+            extra_fields: bad_digests_extra,
+        })?;
+        assert_eq!(
+            extract_plan_content_digests(&bad_digests_plan),
+            Err(ApproverError::PlanDigestMismatch)
+        );
+
+        let mut bad_digest_item_extra = BTreeMap::new();
+        bad_digest_item_extra.insert(String::from("content_digest"), JsonValue::Bool(true));
+        let bad_digest_item_plan = CompiledPlan::from_snapshot(PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("plan:bad-digest-item"),
+            actions: vec![PlanAction {
+                action_id: String::from("act:1"),
+                kind: ActionKind::Observe,
+                target: String::from("host:a"),
+                priority: 1,
+                extra_fields: BTreeMap::new(),
+            }],
+            extra_fields: bad_digest_item_extra,
+        })?;
+        assert_eq!(
+            extract_plan_content_digests(&bad_digest_item_plan),
+            Err(ApproverError::PlanDigestMismatch)
+        );
+
+        // 2. ApproverKeySlot::public_key, LocalSealedPqSlot::public_key, and canonical bytes getters.
+        let hw = MockHardwareDeviceBackend::new();
+        let tv = TestSignerVerifier;
+        let split_suite = SignatureSuite::Mns2Ed25519MlDsa65;
+        let alice = make_enrollment_and_slots(
+            &hw,
+            "alice@hospital.example",
+            "key:alice-split",
+            split_suite,
+            ComponentCustody::TenantLocalSealedSoftware,
+            false,
+        )?;
+        let bob = make_enrollment_and_slots(
+            &hw,
+            "bob@hospital.example",
+            "key:bob-split",
+            split_suite,
+            ComponentCustody::TenantHsm,
+            false,
+        )?;
+        assert_eq!(alice.slots.len(), 2);
+        assert_eq!(
+            alice.slots[0].public_key(),
+            alice.enrollment.components()[0].public_key.as_slice()
+        );
+        assert_eq!(
+            alice.slots[1].public_key(),
+            alice.enrollment.components()[1].public_key.as_slice()
+        );
+        assert!(!alice.enrollment.binding_canonical_bytes().is_empty());
+        assert_eq!(
+            try_sha512(alice.enrollment.binding_canonical_bytes())?,
+            alice.enrollment.binding_digest()
+        );
+
+        let snap =
+            ApproverSetSnapshot::new(vec![alice.enrollment.clone(), bob.enrollment.clone()])?;
+        assert!(!snap.canonical_bytes().is_empty());
+        assert_eq!(try_sha512(snap.canonical_bytes())?, snap.snapshot_digest());
+
+        let mut split_act_policy = default_activation_policy();
+        split_act_policy.allow_local_sealed_pq_software = true;
+        let mut pol_input = ApprovalPolicyInput {
+            quorum: QuorumSpec::new(1, 2)?,
+            enforce_requester_separation: true,
+            profile: CryptoProfile::HybridDefenseInDepth,
+            suite: split_suite,
+            assurance_label: AssuranceLabel::ReducedDiversity,
+            activation_policy: split_act_policy,
+            max_validity_secs: 600,
+            min_recovery_generation: 1,
+            min_trust_epoch: 1,
+            min_revocation_epoch: 1,
+            min_profile_epoch: 1,
+            min_key_set_epoch: 1,
+        };
+        let policy = ApprovalPolicy::new(pol_input.clone())?;
+        assert!(!policy.canonical_bytes().is_empty());
+        assert_eq!(
+            try_sha512(policy.canonical_bytes())?,
+            policy.policy_digest()
+        );
+
+        // 3. ActivatedCeremonyPermit::verify_and_mint single-field binding & custody checks.
+        let subject_digest = try_sha512(b"ceremony-subject")?;
+        let base_challenge = HardwareActivationChallenge::new(
+            subject_digest,
+            [0x55; 32],
+            alice.enrollment.principal_id().clone(),
+            String::from(alice.enrollment.key_id()),
+            SignatureDomain::TenantAuthorization,
+            split_suite,
+        )?;
+        let alice_signer = HardwareSplitApproverSigner::new(
+            String::from(alice.enrollment.key_id()),
+            split_suite,
+            alice.slots,
+            &hw,
+            Some(&tv),
+        )?;
+        let base_assertion = alice_signer.activate_for_challenge(&base_challenge)?;
+
+        // 3a. Challenge principal differs (assertion matches enrollment & key_id).
+        let ch_wrong_principal = HardwareActivationChallenge::new(
+            subject_digest,
+            [0x55; 32],
+            bob.enrollment.principal_id().clone(),
+            String::from(alice.enrollment.key_id()),
+            SignatureDomain::TenantAuthorization,
+            split_suite,
+        )?;
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &ch_wrong_principal,
+                &alice.enrollment,
+                &split_act_policy,
+                base_assertion.clone(),
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // 3b. Challenge key_id differs (assertion matches enrollment & principal).
+        let ch_wrong_key = HardwareActivationChallenge::new(
+            subject_digest,
+            [0x55; 32],
+            alice.enrollment.principal_id().clone(),
+            String::from("key:other"),
+            SignatureDomain::TenantAuthorization,
+            split_suite,
+        )?;
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &ch_wrong_key,
+                &alice.enrollment,
+                &split_act_policy,
+                base_assertion.clone(),
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        let resign_assertion = |a: &mut DeviceActivationAssertion| -> TestResult {
+            let preimage = encode_activation_assertion_preimage(a)?;
+            let hw_comp = &alice.enrollment.components()[0];
+            let context = signature_context(a.domain, &hw_comp.algorithm)?;
+            a.device_signature = TestSignerVerifier::compute_sig(
+                &hw_comp.algorithm,
+                &hw_comp.public_key,
+                &preimage,
+                context,
+            );
+            Ok(())
+        };
+
+        // 3c. Assertion matches challenge principal/key_id, but principal differs from enrollment.
+        let mut a_wrong_enr_principal = base_assertion.clone();
+        a_wrong_enr_principal.principal_id = bob.enrollment.principal_id().clone();
+        resign_assertion(&mut a_wrong_enr_principal)?;
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &ch_wrong_principal,
+                &alice.enrollment,
+                &split_act_policy,
+                a_wrong_enr_principal,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // 3d. Assertion matches challenge principal/key_id, but key_id differs from enrollment.
+        let mut a_wrong_enr_key = base_assertion.clone();
+        a_wrong_enr_key.key_id = String::from("key:other");
+        resign_assertion(&mut a_wrong_enr_key)?;
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &ch_wrong_key,
+                &alice.enrollment,
+                &split_act_policy,
+                a_wrong_enr_key,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // 3e. Domain-only mismatch and suite-only mismatch.
+        let mut a_wrong_domain = base_assertion.clone();
+        a_wrong_domain.domain = SignatureDomain::TrustRootUpdate;
+        resign_assertion(&mut a_wrong_domain)?;
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &base_challenge,
+                &alice.enrollment,
+                &split_act_policy,
+                a_wrong_domain,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        let mut a_wrong_suite = base_assertion.clone();
+        a_wrong_suite.suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        resign_assertion(&mut a_wrong_suite)?;
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &base_challenge,
+                &alice.enrollment,
+                &split_act_policy,
+                a_wrong_suite,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // 3f. Challenge & assertion suite match each other but differ from enrollment suite.
+        let ch_mns3 = HardwareActivationChallenge::new(
+            subject_digest,
+            [0x55; 32],
+            alice.enrollment.principal_id().clone(),
+            String::from(alice.enrollment.key_id()),
+            SignatureDomain::TenantAuthorization,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+        )?;
+        let mut a_mns3 = base_assertion.clone();
+        a_mns3.suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &ch_mns3,
+                &alice.enrollment,
+                &split_act_policy,
+                a_mns3,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::HardwareProfileUnavailable(_))
+        ));
+
+        // 3g. Mismatched component_custodies vector.
+        let mut a_bad_custodies = base_assertion.clone();
+        a_bad_custodies.component_custodies.pop();
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &base_challenge,
+                &alice.enrollment,
+                &split_act_policy,
+                a_bad_custodies,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        // 3h. Unenrolled hardware component: matching algorithm + wrong key_id, and wrong algorithm + matching key_id.
+        let mut a_wrong_hw_kid = base_assertion.clone();
+        a_wrong_hw_kid.hardware_component_key_id = String::from("key:unknown-comp");
+        resign_assertion(&mut a_wrong_hw_kid)?;
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &base_challenge,
+                &alice.enrollment,
+                &split_act_policy,
+                a_wrong_hw_kid,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        let mut a_wrong_hw_alg = base_assertion.clone();
+        a_wrong_hw_alg.hardware_component_algorithm = String::from("ml-dsa-65");
+        resign_assertion(&mut a_wrong_hw_alg)?;
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &base_challenge,
+                &alice.enrollment,
+                &split_act_policy,
+                a_wrong_hw_alg,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // 3i. Software-only enrolled component referenced as activation signer.
+        let mut a_sw_comp = base_assertion.clone();
+        a_sw_comp.hardware_component_algorithm = alice.enrollment.components()[1].algorithm.clone();
+        a_sw_comp.hardware_component_key_id = alice.enrollment.components()[1].key_id.clone();
+        assert!(matches!(
+            ActivatedCeremonyPermit::verify_and_mint(
+                &base_challenge,
+                &alice.enrollment,
+                &split_act_policy,
+                a_sw_comp,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        // 3j. Uncertified non-exportability on hardware component is rejected at enrollment.
+        let mut uncert_comps = alice.enrollment.components().to_vec();
+        uncert_comps[0].certified_non_exportable = false;
+        assert!(matches!(
+            ApproverEnrollment::new(
+                alice.enrollment.principal_id().clone(),
+                String::from("key:alice-uncert"),
+                split_suite,
+                uncert_comps,
+                false,
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        // 4. HardwareSplitApproverSigner::sign_attestation single-field guard checks.
+        let mint_alice_permit = |nonce_byte: u8| -> Result<ActivatedCeremonyPermit, ApproverError> {
+            let ch = HardwareActivationChallenge::new(
+                subject_digest,
+                [nonce_byte; 32],
+                alice.enrollment.principal_id().clone(),
+                String::from(alice.enrollment.key_id()),
+                SignatureDomain::TenantAuthorization,
+                split_suite,
+            )?;
+            let assertion = alice_signer.activate_for_challenge(&ch)?;
+            ActivatedCeremonyPermit::verify_and_mint(
+                &ch,
+                &alice.enrollment,
+                &split_act_policy,
+                assertion,
+                &tv,
+                &mut ActivationNonceGuard::new(),
+            )
+        };
+        let bob_signer = HardwareSplitApproverSigner::new(
+            String::from(bob.enrollment.key_id()),
+            split_suite,
+            bob.slots,
+            &hw,
+            Some(&tv),
+        )?;
+        let valid_att = ApproverAttestation {
+            subject_type: AttestationSubjectType::AuthorizationSubject,
+            subject_digest,
+            signer_principal_id: alice.enrollment.principal_id().clone(),
+            key_id: String::from(alice.enrollment.key_id()),
+            enrollment_binding_digest: alice.enrollment.binding_digest(),
+        };
+        let valid_att_bytes = valid_att.to_canonical_bytes()?;
+
+        // 4a. Suite mismatch only (permit.key_id() matches signer.key_id).
+        assert!(matches!(
+            alice_signer.sign_attestation(
+                SignatureDomain::TenantAuthorization,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                &valid_att_bytes,
+                mint_alice_permit(0x61)?,
+            ),
+            Err(ApproverError::HardwareProfileUnavailable(_))
+        ));
+        // 4b. Key-id mismatch only (suite matches signer.suite, permit belongs to alice, signer is bob).
+        assert!(matches!(
+            bob_signer.sign_attestation(
+                SignatureDomain::TenantAuthorization,
+                split_suite,
+                &valid_att_bytes,
+                mint_alice_permit(0x62)?,
+            ),
+            Err(ApproverError::HardwareProfileUnavailable(_))
+        ));
+        // 4c. Domain mismatch between request and permit.
+        assert!(matches!(
+            alice_signer.sign_attestation(
+                SignatureDomain::TrustRootUpdate,
+                split_suite,
+                &valid_att_bytes,
+                mint_alice_permit(0x63)?,
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+        // 4d. Attestation subject_digest mismatch.
+        let mut att_bad_subj = valid_att.clone();
+        att_bad_subj.subject_digest = try_sha512(b"other-subject")?;
+        assert_eq!(
+            alice_signer.sign_attestation(
+                SignatureDomain::TenantAuthorization,
+                split_suite,
+                &att_bad_subj.to_canonical_bytes()?,
+                mint_alice_permit(0x64)?,
+            ),
+            Err(ApproverError::SubjectDigestMismatch)
+        );
+        // 4e. Attestation signer_principal_id mismatch only (key_id matches).
+        let mut att_bad_principal = valid_att.clone();
+        att_bad_principal.signer_principal_id = bob.enrollment.principal_id().clone();
+        assert!(matches!(
+            alice_signer.sign_attestation(
+                SignatureDomain::TenantAuthorization,
+                split_suite,
+                &att_bad_principal.to_canonical_bytes()?,
+                mint_alice_permit(0x65)?,
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+        // 4f. Attestation key_id mismatch only (signer_principal_id matches).
+        let mut att_bad_kid = valid_att;
+        att_bad_kid.key_id = String::from(bob.enrollment.key_id());
+        assert!(matches!(
+            alice_signer.sign_attestation(
+                SignatureDomain::TenantAuthorization,
+                split_suite,
+                &att_bad_kid.to_canonical_bytes()?,
+                mint_alice_permit(0x66)?,
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // 5. HardwareSplitApproverSigner constructor/describe_custody & CeremonySession::prepare guards.
+        assert!(matches!(
+            alice_signer.describe_custody(
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                alice.enrollment.key_id()
+            ),
+            Err(ApproverError::HardwareProfileUnavailable(_))
+        ));
+        assert!(matches!(
+            alice_signer.describe_custody(split_suite, "key:other"),
+            Err(ApproverError::HardwareProfileUnavailable(_))
+        ));
+        let bad_slot_a = make_enrollment_and_slots(
+            &hw,
+            "carol@hospital.example",
+            "key:carol-bad-id",
+            split_suite,
+            ComponentCustody::TenantHsm,
+            false,
+        )?;
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("BAD ID"),
+                split_suite,
+                bad_slot_a.slots,
+                &hw,
+                Some(&tv),
+            ),
+            Err(ApproverError::InvalidEnrollment(_))
+        ));
+        let mut bad_slot_b = make_enrollment_and_slots(
+            &hw,
+            "carol@hospital.example",
+            "key:carol-rev",
+            split_suite,
+            ComponentCustody::TenantHsm,
+            false,
+        )?;
+        bad_slot_b.slots.reverse();
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("key:carol-rev"),
+                split_suite,
+                bad_slot_b.slots,
+                &hw,
+                Some(&tv),
+            ),
+            Err(ApproverError::HardwareProfileUnavailable(_))
+        ));
+        // Hardware backend reporting non-hardware custody or changed public key.
+        let bad_custody_hw = MockHardwareDeviceBackend::new();
+        let bad_pk = bad_custody_hw.insert_slot(
+            String::from("slot:sw-lie"),
+            "ed25519",
+            vec![1, 2, 3],
+            ComponentCustody::TenantLocalSealedSoftware,
+            false,
+        );
+        let hw_handle_lie = HardwareKeyHandle::new(
+            String::from("ed25519"),
+            String::from("k:lie:ed"),
+            String::from("slot:sw-lie"),
+            bad_pk,
+        )?;
+        let pq_for_lie = ApproverKeySlot::LocalSealedPq(LocalSealedPqSlot::new(
+            split_suite,
+            SigningComponentKey {
+                algorithm: String::from("ml-dsa-65"),
+                key_id: String::from("k:lie:ml"),
+                secret_key: SecretVec::new(vec![4, 5, 6]),
+            },
+            vec![7, 8, 9],
+        )?);
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("key:lie"),
+                split_suite,
+                vec![ApproverKeySlot::Hardware(hw_handle_lie), pq_for_lie],
+                &bad_custody_hw,
+                Some(&tv),
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        bad_custody_hw.insert_slot(
+            String::from("slot:pk-drift"),
+            "ed25519",
+            vec![9, 9, 9],
+            ComponentCustody::TenantHsm,
+            true,
+        );
+        let hw_handle_drift = HardwareKeyHandle::new(
+            String::from("ed25519"),
+            String::from("k:drift:ed"),
+            String::from("slot:pk-drift"),
+            vec![1, 1, 1],
+        )?;
+        let pq_for_drift = ApproverKeySlot::LocalSealedPq(LocalSealedPqSlot::new(
+            split_suite,
+            SigningComponentKey {
+                algorithm: String::from("ml-dsa-65"),
+                key_id: String::from("k:drift:ml"),
+                secret_key: SecretVec::new(vec![4, 5, 6]),
+            },
+            vec![7, 8, 9],
+        )?);
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("key:drift"),
+                split_suite,
+                vec![ApproverKeySlot::Hardware(hw_handle_drift), pq_for_drift],
+                &bad_custody_hw,
+                Some(&tv),
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        // CeremonySession::prepare digest/quorum/domain mismatches.
+        let plan_obs = CompiledPlan::from_snapshot(PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("plan:obs"),
+            actions: vec![PlanAction {
+                action_id: String::from("act:1"),
+                kind: ActionKind::Observe,
+                target: String::from("host:a"),
+                priority: 1,
+                extra_fields: BTreeMap::new(),
+            }],
+            extra_fields: BTreeMap::new(),
+        })?;
+        let exc_digest = try_sha512(b"reduced-diversity-exception")?;
+        let subject = build_subject(
+            &tenant,
+            &plan_obs,
+            &snap,
+            &policy,
+            "req@hospital.example",
+            Some(exc_digest),
+            None,
+        )?;
+        pol_input.max_validity_secs = 599;
+        let other_policy = ApprovalPolicy::new(pol_input)?;
+        assert_eq!(
+            CeremonySession::prepare(
+                &subject,
+                &snap,
+                &other_policy,
+                alice.enrollment.principal_id().clone(),
+                String::from(alice.enrollment.key_id()),
+                SignatureDomain::TenantAuthorization,
+                1_700_000_050,
+            )
+            .err(),
+            Some(ApproverError::PolicyDigestMismatch)
+        );
+        let other_snap = ApproverSetSnapshot::new(vec![alice.enrollment.clone()])?;
+        assert_eq!(
+            CeremonySession::prepare(
+                &subject,
+                &other_snap,
+                &policy,
+                alice.enrollment.principal_id().clone(),
+                String::from(alice.enrollment.key_id()),
+                SignatureDomain::TenantAuthorization,
+                1_700_000_050,
+            )
+            .err(),
+            Some(ApproverError::ApproverSetDigestMismatch)
+        );
+        assert!(matches!(
+            CeremonySession::prepare(
+                &subject,
+                &snap,
+                &policy,
+                alice.enrollment.principal_id().clone(),
+                String::from(alice.enrollment.key_id()),
+                SignatureDomain::TrustRootUpdate,
+                1_700_000_050,
+            ),
+            Err(ApproverError::InvalidSubject(_))
+        ));
         Ok(())
     }
 }

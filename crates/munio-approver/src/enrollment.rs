@@ -23,6 +23,18 @@ use crate::subject::{QuorumSpec, checked_mcj1_u64};
 /// Maximum permitted validity window for a single authorization subject (24 hours).
 pub const MAX_SUBJECT_VALIDITY_SECS: u64 = 86_400;
 
+/// Normative schema version for hashed enrollment, approver-set, and policy objects.
+pub const APPROVER_OBJECT_SCHEMA_VERSION: &str = "0.1";
+
+/// Normative domain-separation string for [`ApproverEnrollment`] binding digests.
+pub const ENROLLMENT_BINDING_DOMAIN: &str = "munio/auth01/enrollment/01";
+
+/// Normative domain-separation string for [`ApproverSetSnapshot`] digests.
+pub const APPROVER_SET_DOMAIN: &str = "munio/auth01/approver-set/01";
+
+/// Normative domain-separation string for [`ApprovalPolicy`] digests.
+pub const APPROVAL_POLICY_DOMAIN: &str = "munio/auth01/approval-policy/01";
+
 /// Recorded real custody origin of a single signature component key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ComponentCustody {
@@ -97,28 +109,35 @@ impl HardwareActivationPolicy {
         Ok(())
     }
 
-    /// Verify that a component's `(algorithm, custody, certified_non_exportable)` satisfies this
-    /// policy and non-negotiable separation invariants.
+    /// Verify that a component's `(suite, algorithm, custody, certified_non_exportable)` satisfies
+    /// this policy and non-negotiable separation invariants.
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::CustodyViolation`] if management-plane custody is attempted, if a
-    /// classical `ed25519` key is not hardware-backed, if a hardware key lacks non-exportable
-    /// certification, or if local-sealed PQ software is disallowed by policy.
+    /// Returns [`ApproverError::CustodyViolation`] if `algorithm` does not belong to `suite`, if
+    /// management-plane custody is attempted, if a classical component (as classified by
+    /// [`SignatureSuite::is_classical_component`]) is not hardware-backed, if a hardware key lacks
+    /// non-exportable certification, or if local-sealed PQ software is disallowed by policy.
     pub fn check_component_custody(
         &self,
+        suite: SignatureSuite,
         algorithm: &str,
         custody: ComponentCustody,
         certified_non_exportable: bool,
     ) -> Result<(), ApproverError> {
+        if !suite.component_algorithms().contains(&algorithm) {
+            return Err(ApproverError::CustodyViolation(
+                "component algorithm does not belong to declared signature suite",
+            ));
+        }
         match custody {
             ComponentCustody::ManagementPlaneSoftware => Err(ApproverError::CustodyViolation(
                 "management-plane software keys cannot perform tenant authorization",
             )),
             ComponentCustody::TenantLocalSealedSoftware => {
-                if algorithm == "ed25519" {
+                if suite.is_classical_component(algorithm) {
                     return Err(ApproverError::CustodyViolation(
-                        "classical Ed25519 approval keys must remain hardware-backed",
+                        "classical approval keys must remain hardware-backed",
                     ));
                 }
                 if !self.allow_local_sealed_pq_software {
@@ -137,6 +156,42 @@ impl HardwareActivationPolicy {
                 Ok(())
             }
         }
+    }
+
+    /// Verify a complete ordered set of suite components against this policy, enforcing that:
+    /// - component algorithms match `suite.component_algorithms()` in exact order,
+    /// - every component satisfies [`Self::check_component_custody`], and
+    /// - at least one component is hardware-backed (`HardwareToken` or `TenantHsm`).
+    ///
+    /// For single-component post-quantum suites (such as `cnsa2-mldsa87-01`), this requires the
+    /// sole component to be hardware-backed even when `allow_local_sealed_pq_software` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::CustodyViolation`] if component ordering, per-component custody,
+    /// or the minimum-one-hardware-component invariant fails.
+    pub fn check_suite_custodies(
+        &self,
+        suite: SignatureSuite,
+        components: &[(&str, ComponentCustody, bool)],
+    ) -> Result<(), ApproverError> {
+        let observed_algs: Vec<&str> = components.iter().map(|(alg, _, _)| *alg).collect();
+        check_component_order(suite.component_algorithms(), &observed_algs).map_err(|_| {
+            ApproverError::CustodyViolation("component algorithms do not match suite order")
+        })?;
+        let mut has_hardware_component = false;
+        for &(algorithm, custody, certified_non_exportable) in components {
+            self.check_component_custody(suite, algorithm, custody, certified_non_exportable)?;
+            if custody.is_hardware_backed() {
+                has_hardware_component = true;
+            }
+        }
+        if !has_hardware_component {
+            return Err(ApproverError::CustodyViolation(
+                "at least one enrolled component must be hardware-backed",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -163,6 +218,7 @@ pub struct ApproverEnrollment {
     suite: SignatureSuite,
     components: Vec<EnrolledComponentKey>,
     revoked: bool,
+    binding_canonical_bytes: Vec<u8>,
     binding_digest: Sha512Digest,
 }
 
@@ -170,8 +226,9 @@ impl ApproverEnrollment {
     /// Validate and construct an enrolled composite key-set for `principal_id`.
     ///
     /// Enforces exact suite component ordering, non-empty canonical component key IDs and public
-    /// keys, unique component key IDs within the enrollment, hardware custody for classical
-    /// `ed25519`, and prohibition of management-plane software custody.
+    /// keys, unique component key IDs within the enrollment, hardware custody for every classical
+    /// component, at least one certified hardware-backed component per enrollment, and prohibition
+    /// of management-plane software custody.
     ///
     /// # Errors
     ///
@@ -219,21 +276,22 @@ impl ApproverEnrollment {
                     "component public_key cannot be empty",
                 ));
             }
-            baseline_custody.check_component_custody(
-                &comp.algorithm,
-                comp.custody,
-                comp.certified_non_exportable,
-            )?;
         }
+        let custody_tuples: Vec<(&str, ComponentCustody, bool)> = components
+            .iter()
+            .map(|c| (c.algorithm.as_str(), c.custody, c.certified_non_exportable))
+            .collect();
+        baseline_custody.check_suite_custodies(suite, &custody_tuples)?;
 
-        let binding_digest =
-            compute_enrollment_binding_digest(&principal_id, &key_id, suite, &components)?;
+        let (binding_canonical_bytes, binding_digest) =
+            compute_enrollment_binding(&principal_id, &key_id, suite, &components)?;
         Ok(Self {
             principal_id,
             key_id,
             suite,
             components,
             revoked,
+            binding_canonical_bytes,
             binding_digest,
         })
     }
@@ -268,6 +326,12 @@ impl ApproverEnrollment {
         self.revoked
     }
 
+    /// Canonical MCJ-1 UTF-8 bytes hashed to produce [`Self::binding_digest`].
+    #[must_use]
+    pub fn binding_canonical_bytes(&self) -> &[u8] {
+        &self.binding_canonical_bytes
+    }
+
     /// Immutable SHA-512 enrollment binding digest committed inside `ApproverAttestation`.
     #[must_use]
     pub const fn binding_digest(&self) -> Sha512Digest {
@@ -287,23 +351,23 @@ impl ApproverEnrollment {
             .collect()
     }
 
-    /// Verify every enrolled component satisfies `policy`.
+    /// Verify every enrolled component satisfies `policy` and at least one component is
+    /// hardware-backed.
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::CustodyViolation`] if any component violates `policy`.
+    /// Returns [`ApproverError::CustodyViolation`] if any component or aggregate hardware
+    /// invariant violates `policy`.
     pub fn validate_against_activation_policy(
         &self,
         policy: &HardwareActivationPolicy,
     ) -> Result<(), ApproverError> {
-        for comp in &self.components {
-            policy.check_component_custody(
-                &comp.algorithm,
-                comp.custody,
-                comp.certified_non_exportable,
-            )?;
-        }
-        Ok(())
+        let custody_tuples: Vec<(&str, ComponentCustody, bool)> = self
+            .components
+            .iter()
+            .map(|c| (c.algorithm.as_str(), c.custody, c.certified_non_exportable))
+            .collect();
+        policy.check_suite_custodies(self.suite, &custody_tuples)
     }
 }
 
@@ -368,17 +432,33 @@ fn enrollment_json(
     JsonValue::Object(map)
 }
 
-fn compute_enrollment_binding_digest(
+fn compute_enrollment_binding(
     principal_id: &PrincipalId,
     key_id: &str,
     suite: SignatureSuite,
     components: &[EnrolledComponentKey],
-) -> Result<Sha512Digest, ApproverError> {
-    let canonical = enrollment_json(principal_id, key_id, suite, components, None)
+) -> Result<(Vec<u8>, Sha512Digest), ApproverError> {
+    let JsonValue::Object(mut map) = enrollment_json(principal_id, key_id, suite, components, None)
+    else {
+        return Err(ApproverError::CanonicalEncode(
+            "failed to build enrollment binding object",
+        ));
+    };
+    map.insert(
+        String::from("schema_version"),
+        JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
+    );
+    map.insert(
+        String::from("domain"),
+        JsonValue::String(String::from(ENROLLMENT_BINDING_DOMAIN)),
+    );
+    let canonical = JsonValue::Object(map)
         .to_canonical_string()
         .map_err(|_| ApproverError::CanonicalEncode("failed to serialize enrollment binding"))?;
-    try_sha512(canonical.as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to hash enrollment binding"))
+    let bytes = canonical.into_bytes();
+    let digest = try_sha512(&bytes)
+        .map_err(|_| ApproverError::CanonicalEncode("failed to hash enrollment binding"))?;
+    Ok((bytes, digest))
 }
 
 /// Immutable, stable-principal-sorted snapshot of enrolled approver key-sets.
@@ -386,6 +466,7 @@ fn compute_enrollment_binding_digest(
 pub struct ApproverSetSnapshot {
     enrollments: Vec<ApproverEnrollment>,
     distinct_eligible_humans: usize,
+    canonical_bytes: Vec<u8>,
     snapshot_digest: Sha512Digest,
 }
 
@@ -433,7 +514,11 @@ impl ApproverSetSnapshot {
         let mut root = BTreeMap::new();
         root.insert(
             String::from("schema_version"),
-            JsonValue::String(String::from("0.1")),
+            JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
+        );
+        root.insert(
+            String::from("domain"),
+            JsonValue::String(String::from(APPROVER_SET_DOMAIN)),
         );
         root.insert(
             String::from("enrollments"),
@@ -455,7 +540,8 @@ impl ApproverSetSnapshot {
         let canonical = JsonValue::Object(root)
             .to_canonical_string()
             .map_err(|_| ApproverError::CanonicalEncode("failed to serialize approver snapshot"))?;
-        let snapshot_digest = try_sha512(canonical.as_bytes())
+        let canonical_bytes = canonical.into_bytes();
+        let snapshot_digest = try_sha512(&canonical_bytes)
             .map_err(|_| ApproverError::CanonicalEncode("failed to hash approver snapshot"))?;
 
         let distinct_eligible_humans = eligible_humans.len();
@@ -465,8 +551,15 @@ impl ApproverSetSnapshot {
         Ok(Self {
             enrollments,
             distinct_eligible_humans,
+            canonical_bytes,
             snapshot_digest,
         })
+    }
+
+    /// Canonical MCJ-1 UTF-8 bytes hashed to produce [`Self::snapshot_digest`].
+    #[must_use]
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical_bytes
     }
 
     /// Immutable SHA-512 digest (`approver_set_digest`).
@@ -543,6 +636,7 @@ pub struct ApprovalPolicyInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalPolicy {
     input: ApprovalPolicyInput,
+    canonical_bytes: Vec<u8>,
     policy_digest: Sha512Digest,
 }
 
@@ -575,7 +669,11 @@ impl ApprovalPolicy {
         let mut map = BTreeMap::new();
         map.insert(
             String::from("schema_version"),
-            JsonValue::String(String::from("0.1")),
+            JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
+        );
+        map.insert(
+            String::from("domain"),
+            JsonValue::String(String::from(APPROVAL_POLICY_DOMAIN)),
         );
         let mut q = BTreeMap::new();
         q.insert(
@@ -649,11 +747,13 @@ impl ApprovalPolicy {
         let canonical = JsonValue::Object(map)
             .to_canonical_string()
             .map_err(|_| ApproverError::CanonicalEncode("failed to serialize approval policy"))?;
-        let policy_digest = try_sha512(canonical.as_bytes())
+        let canonical_bytes = canonical.into_bytes();
+        let policy_digest = try_sha512(&canonical_bytes)
             .map_err(|_| ApproverError::CanonicalEncode("failed to hash approval policy"))?;
 
         Ok(Self {
             input,
+            canonical_bytes,
             policy_digest,
         })
     }
@@ -662,6 +762,12 @@ impl ApprovalPolicy {
     #[must_use]
     pub const fn fields(&self) -> &ApprovalPolicyInput {
         &self.input
+    }
+
+    /// Canonical MCJ-1 UTF-8 bytes hashed to produce [`Self::policy_digest`].
+    #[must_use]
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical_bytes
     }
 
     /// Immutable SHA-512 digest (`approval_policy_digest`).

@@ -277,8 +277,8 @@ pub struct AuthorizationSubjectInput {
     pub approval_policy_digest: Sha512Digest,
     /// Required M-of-N distinct human quorum.
     pub quorum: QuorumSpec,
-    /// Optional SHA-256 digest of a verified `ProfileException` (required iff `ReducedDiversity`).
-    pub profile_exception_ref: Option<Sha256Digest>,
+    /// Optional SHA-512 digest of a verified `ProfileException` (required iff `ReducedDiversity`).
+    pub profile_exception_ref: Option<Sha512Digest>,
     /// Optional SHA-512 digest of a verified `CryptoProfileSelection`.
     pub profile_selection_ref: Option<Sha512Digest>,
     /// Cryptographic assurance label bound to the subject.
@@ -573,7 +573,7 @@ fn encode_subject_mcj1(input: &AuthorizationSubjectInput) -> Result<Vec<u8>, App
     map.insert(
         String::from("profile_exception_ref"),
         match input.profile_exception_ref {
-            Some(digest) => JsonValue::String(format!("sha256:{}", digest.to_hex())),
+            Some(digest) => JsonValue::String(format!("sha512:{}", digest.to_hex())),
             None => JsonValue::Null,
         },
     );
