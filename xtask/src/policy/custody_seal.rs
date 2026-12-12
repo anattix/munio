@@ -42,9 +42,10 @@ fn parse_custody_seal_gate_allowlist(gates_toml: &str) -> Result<BTreeSet<String
     Ok(allowed)
 }
 
-struct MetadataDependency<'a> {
-    name: &'a str,
+pub(super) struct MetadataDependency<'a> {
+    pub(super) name: &'a str,
     rename: Option<&'a str>,
+    pub(super) kind: Option<&'a str>,
     features: Vec<&'a str>,
     uses_default_features: bool,
     optional: bool,
@@ -64,21 +65,21 @@ pub(super) struct MetadataPackage<'a> {
     pub(super) manifest_path: Option<&'a str>,
     edition: Option<&'a str>,
     features: BTreeMap<&'a str, Vec<&'a str>>,
-    dependencies: Vec<MetadataDependency<'a>>,
+    pub(super) dependencies: Vec<MetadataDependency<'a>>,
     pub(super) targets: Option<Vec<MetadataTarget<'a>>>,
 }
 
-struct MetadataResolveNode<'a> {
-    dependencies: Vec<&'a str>,
+pub(super) struct MetadataResolveNode<'a> {
+    pub(super) dependencies: Vec<&'a str>,
     features: Vec<&'a str>,
 }
 
 pub(super) struct CargoMetadataGraph<'a> {
     pub(super) workspace_root: &'a str,
     pub(super) target_directory: Option<std::path::PathBuf>,
-    workspace_members: BTreeSet<&'a str>,
+    pub(super) workspace_members: BTreeSet<&'a str>,
     pub(super) packages: Vec<MetadataPackage<'a>>,
-    resolve_nodes: BTreeMap<&'a str, MetadataResolveNode<'a>>,
+    pub(super) resolve_nodes: BTreeMap<&'a str, MetadataResolveNode<'a>>,
 }
 
 fn parse_json_string_array(val: &crate::evidence::JsonValue) -> Result<Vec<&str>, String> {
@@ -188,6 +189,11 @@ pub(super) fn parse_cargo_metadata_graph(
                 Some(JsonValue::String(r)) if !r.is_empty() => Some(r.as_str()),
                 _ => return Err("invalid-cargo-metadata-json".to_owned()),
             };
+            let kind = match dep_obj.get("kind") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(k)) if !k.is_empty() => Some(k.as_str()),
+                _ => return Err("invalid-cargo-metadata-json".to_owned()),
+            };
             let Some(raw_dep_features) = dep_obj.get("features") else {
                 return Err("invalid-cargo-metadata-json".to_owned());
             };
@@ -209,6 +215,7 @@ pub(super) fn parse_cargo_metadata_graph(
             dependencies.push(MetadataDependency {
                 name: dep_name.as_str(),
                 rename,
+                kind,
                 features: parse_json_string_array(raw_dep_features)?,
                 uses_default_features,
                 optional,

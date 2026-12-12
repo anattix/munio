@@ -9,6 +9,20 @@ pub const MAX_PRINCIPAL_ID_LEN: usize = 128;
 /// Maximum byte length for canonical plan, action, and target identifiers.
 pub const MAX_CANONICAL_IDENTIFIER_LEN: usize = 256;
 
+/// Canonical directory marker file identifying a local management-plane store root.
+///
+/// Both local management-plane stores (`munio-store-local`) and isolated freshness-anchor
+/// directories (`munio-trust-anchor`) reference this shared constant so neither store can ever
+/// initialize inside or overlap with the other's storage hierarchy.
+pub const MANAGEMENT_STORE_KIND_FILE: &str = ".munio-store-kind";
+
+/// Canonical directory marker file identifying an isolated freshness-anchor authority root.
+///
+/// Both local management-plane stores (`munio-store-local`) and isolated freshness-anchor
+/// directories (`munio-trust-anchor`) reference this shared constant so neither store can ever
+/// initialize inside or overlap with the other's storage hierarchy.
+pub const TRUST_ANCHOR_KIND_FILE: &str = ".munio-anchor-kind";
+
 /// Canonical lowercase UUID tenant identifier (`8-4-4-4-12`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TenantId(String);

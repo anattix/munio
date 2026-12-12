@@ -10,6 +10,7 @@ paths = [
     "xtask/src/policy/workflow.rs",
     "xtask/src/policy/rust_lexer.rs",
     "xtask/src/policy/custody_seal.rs",
+    "xtask/src/policy/dependency_firewalls.rs",
     "xtask/src/policy/cargo_config.rs",
     "xtask/src/policy/unsafe_boundary.rs",
     "xtask/src/hygiene/mod.rs",
@@ -111,6 +112,7 @@ missing_input_result = "blocked"
 owner = "lead"
 decision = "ADR-0006"
 paths = [
+    "crates/munio-approver-app/src/lib.rs",
     "crates/munio-authz/src/admissibility.rs",
     "crates/munio-authz/src/evaluator.rs",
     "crates/munio-authz/src/model.rs",
@@ -163,6 +165,12 @@ paths = [
     "crates/munio-store-local/src/staging.rs",
     "crates/munio-support-profiles/src/register.rs",
     "crates/munio-support-profiles/src/resolver.rs",
+    "crates/munio-trust-anchor/src/authority.rs",
+    "crates/munio-trust-anchor/src/client.rs",
+    "crates/munio-trust-anchor/src/codec.rs",
+    "crates/munio-trust-anchor/src/error.rs",
+    "crates/munio-trust-anchor/src/fs_guard.rs",
+    "crates/munio-trust-anchor/src/model.rs",
 ]
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0
@@ -310,6 +318,11 @@ harnesses = [
     "munio_store_local::staging::kani_proofs::kani_parse_canonical_u64_exact_grammar",
     "munio_store_local::staging::kani_proofs::kani_split_lf_lines_rejects_cr_and_unterminated",
     "munio_store_local::staging::kani_proofs::kani_validate_confined_file_name_blocks_traversal_and_reserved",
+    "munio_trust_anchor::codec::kani_proofs::kani_anchor_nonce_rejects_all_zero_and_roundtrips_fixed_hex",
+    "munio_trust_anchor::codec::kani_proofs::kani_decode_hex_fixed_accepts_only_lowercase_and_roundtrips",
+    "munio_trust_anchor::codec::kani_proofs::kani_decode_hex_vec_bounds_and_roundtrip",
+    "munio_trust_anchor::codec::kani_proofs::kani_parse_canonical_u64_strict_grammar",
+    "munio_trust_anchor::codec::kani_proofs::kani_parse_canonical_u64_twenty_digit_and_overflow_bounds",
 ]
 cover_exempt_max_count = 0
 cover_exempt_harnesses = []
