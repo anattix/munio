@@ -26,3 +26,4 @@ pub mod mnb1_header;
 pub mod plan;
 pub mod ports;
 pub mod protection;
+pub mod tenancy;

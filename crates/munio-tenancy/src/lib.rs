@@ -1,0 +1,88 @@
+//! Tenancy bounded context for Munio.
+//!
+//! `munio-tenancy` implements the IO-free tenancy domain model and repository ports:
+//! - Tenant aggregate lifecycle (`Provisioning`, `Active`, `Suspended`, `Offboarding`, `Purged`)
+//!   with legal-hold, compliance retention, and signed offboarding evidence guards.
+//! - Data residency policies with lock ratcheting, per-tenant fairness quotas, and privacy
+//!   processing/erasure precedence evaluation.
+//! - Tenant-scoped organisational hierarchies with cycle detection, depth bounds, and GPO-class
+//!   inheritance (`Inherit`, `BlockInheritance`, `Enforced`).
+//! - Site CIDR network boundaries strictly scoped to non-authoritative location hints.
+//! - Verified identities, direct principal bindings, scoped time-bounded cross-tenant delegations,
+//!   and fail-closed tenant context resolution producing fixed transaction-local PostgreSQL GUC
+//!   bindings.
+//! - Human-only, strongly authenticated, time-bounded break-glass sessions with mandatory post-hoc
+//!   M-of-N distinct-principal quorum review.
+//!
+//! # Example
+//!
+//! ```
+//! use munio_contracts::digest::Sha256Digest;
+//! use munio_contracts::ids::PrincipalId;
+//! use munio_contracts::tenancy::{ContextGucStatement, TenantId};
+//! use munio_tenancy::identity::{
+//!     ActionScope, AuthAssurance, IssuerId, OrgScope, PrincipalBinding, PrincipalKind, RequestId,
+//!     SubjectId, TenantResolutionRequest, VerifiedIdentity, resolve_tenant_context,
+//! };
+//! use munio_tenancy::tenant::{
+//!     CanonicalSlug, DataResidencyPolicy, RegionId, Tenant, TenantQuotas,
+//! };
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let tenant_id = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+//! let fr = RegionId::parse("eu-west-fr")?;
+//! let mut tenant = Tenant::new_provisioning(
+//!     tenant_id.clone(),
+//!     CanonicalSlug::parse("hospital-lyon")?,
+//!     "Hospital Lyon",
+//!     None,
+//!     DataResidencyPolicy::new(fr.clone(), vec![fr], true)?,
+//!     TenantQuotas::new(1_000, 500, 128, 100)?,
+//! )?;
+//! tenant.activate()?;
+//!
+//! let principal = PrincipalId::parse("alice@hospital.invalid")?;
+//! let issuer = IssuerId::parse("oidc.hospital.invalid")?;
+//! let subject = SubjectId::parse("alice")?;
+//! let identity = VerifiedIdentity::new(
+//!     principal.clone(),
+//!     PrincipalKind::Human,
+//!     issuer.clone(),
+//!     subject.clone(),
+//!     AuthAssurance::PhishingResistantMfa,
+//! )?;
+//! let binding = PrincipalBinding::new(
+//!     tenant_id,
+//!     principal,
+//!     PrincipalKind::Human,
+//!     issuer,
+//!     subject,
+//!     true,
+//!     OrgScope::whole_tenant(),
+//! )?;
+//! let req = TenantResolutionRequest {
+//!     identity,
+//!     action: ActionScope::parse("fleet.read")?,
+//!     target_org_unit: None,
+//!     request_id: RequestId::parse("req-1")?,
+//!     policy_revision: Sha256Digest::from_bytes([0x11; 32]),
+//!     recovery_generation: 1,
+//!     now_unix_secs: 1_700_000_000,
+//!     allow_ai_assistant: false,
+//! };
+//! let ctx = resolve_tenant_context(&req, &tenant, Some(&binding), None, None)?;
+//! let gucs = ctx.context_guc_bindings();
+//! assert_eq!(gucs[0].0, ContextGucStatement::TenantId);
+//! assert_eq!(gucs[0].1, "0193a8b2-7c4d-7e01-8a9b-0123456789ab");
+//! # Ok(())
+//! # }
+//! ```
+
+#![forbid(unsafe_code)]
+
+pub mod break_glass;
+pub mod error;
+pub mod hierarchy;
+pub mod identity;
+pub mod ports;
+pub mod tenant;

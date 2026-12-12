@@ -26,6 +26,31 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Multi-tenant domain contracts (`munio-contracts::tenancy`) and IO-free tenancy bounded context
+  crate (`munio-tenancy`, `#![forbid(unsafe_code)]`, depending on `munio-contracts` and
+  `munio-kernel`) providing canonical RFC 4122 lowercase hyphenated tenant UUID validation
+  (`TenantId`, `TenantIdError`), fixed parameterized transaction-local PostgreSQL context GUC
+  statements (`ContextGucStatement` across the six `munio.*` session settings `munio.tenant_id`,
+  `munio.principal_id`, `munio.delegation_id`, `munio.policy_revision`, `munio.request_id`, and
+  `munio.recovery_generation`) and restrictive RLS predicate (`RLS_RESTRICTIVE_TENANT_PREDICATE`)
+  backed by three bounded Kani proof harnesses in `ci/gates.toml`, tenant aggregate lifecycle with
+  data-residency lock ratcheting, per-tenant fairness quotas, legal-hold/retention offboarding
+  guards, and privacy erasure precedence (`Tenant`, `TenantLifecycleState`, `DataResidencyPolicy`,
+  `TenantQuotas`, `ProcessingRecord`, `PrivacyErasureDecision`), loop-free bounded organisational
+  hierarchies with GPO-class inheritance and validated longest-prefix CIDR site location hints
+  including IPv4-mapped IPv6 normalization and `https://`/`tls://` relay URI validation
+  (`OrgHierarchy`, `OrgUnit`, `OrgUnitId`, `InheritanceMode`, `Site`, `SiteId`, `IpPrefix`),
+  cryptographically issuer/subject-bound principal bindings and cross-tenant MSP delegation
+  resolution enforcing active grantee tenant and technician membership (`VerifiedIdentity`,
+  `OrgScope`, `BreakGlassPermissions`, `PrincipalBinding`, `Delegation`, `DelegationContext`,
+  `TenantResolutionRequest`, `ResolvedTenantContext`, `resolve_tenant_context`), tenant-scoped
+  repository port traits (`TenantRepository`, `PrincipalBindingRepository`,
+  `DelegationRepository`, `OrgHierarchyRepository`, `SiteRepository`, `BreakGlassRepository`),
+  and human-only, strongly authenticated, tenant-entitled, time-bounded break-glass emergency
+  access sessions with preserved termination history, non-waivable device safety exclusions, and
+  mandatory post-hoc M-of-N (`>= 2`) tenant-authorized distinct-reviewer quorum governance
+  (`BreakGlassSession`, `BreakGlassSessionId`, `BreakGlassEntitlement`, `BreakGlassReviewPolicy`,
+  `AuthenticatedReviewer`, `BreakGlassTermination`, `BreakGlassMandatoryControls`).
 - Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
   implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
   bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and

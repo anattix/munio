@@ -1,0 +1,16 @@
+[package]
+name = "munio-tenancy"
+description = "Tenancy bounded context: tenant lifecycle, organisation hierarchy, sites, principal bindings, scoped delegations, break-glass lifecycle, and repository ports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+munio-contracts = { version = "=0.1.0", path = "../munio-contracts" }
+munio-kernel = { version = "=0.1.0", path = "../munio-kernel" }
+
+[lints]
+workspace = true
