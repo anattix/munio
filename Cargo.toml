@@ -9,6 +9,7 @@ members = [
     "crates/munio-crypto",
     "crates/munio-custody",
     "crates/munio-evidence",
+    "crates/munio-inventory",
     "crates/munio-kernel",
     "crates/munio-store-local",
     "crates/munio-support-profiles",

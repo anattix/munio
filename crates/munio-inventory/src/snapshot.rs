@@ -1,0 +1,625 @@
+//! Bounded inventory snapshots (hardware, OS, boot chain, virtualization/VDI lineage,
+//! normalized software inventory), freshness evaluation, and pinned OCSF 1.10.0 class 5001
+//! projection via `munio-evidence`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use munio_contracts::digest::Sha256Digest;
+use munio_contracts::ids::{PrincipalId, TenantId};
+use munio_contracts::mcj1::JsonValue;
+use munio_evidence::EVIDENCE_SCHEMA_VERSION;
+use munio_evidence::ocsf::{OcsfProjection, project_to_ocsf};
+use munio_evidence::verifier::{AuthoritySource, validate_evidence_schema_bytes};
+
+use crate::error::InventoryError;
+use crate::identity::{
+    Asset, AssetId, validate_canonical_token, validate_entity_id, validate_printable_bounded,
+};
+
+/// Maximum software items permitted in a single [`InventorySnapshot`].
+pub const MAX_SOFTWARE_ITEMS: usize = 4096;
+
+/// Maximum historical snapshots retained per asset in memory.
+pub const MAX_SNAPSHOT_HISTORY_PER_ASSET: usize = 64;
+
+/// Maximum Base64 signature payload bytes forwarded to Evidence 0.2 schema validation.
+pub const MAX_EVIDENCE_SIGNATURE_B64_BYTES: usize = 8192;
+
+/// UEFI, Secure Boot, CA trust state, SBAT, and TPM boot-chain facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootChainFacts {
+    /// Whether UEFI firmware mode is active.
+    pub uefi_enabled: bool,
+    /// Whether UEFI Secure Boot enforcement is enabled.
+    pub secure_boot_enabled: bool,
+    /// Whether the 2011 UEFI CA certificate is present in `db`.
+    pub db_2011_ca_present: bool,
+    /// Whether the 2023 UEFI CA certificate is present in `db`.
+    pub db_2023_ca_present: bool,
+    /// Optional SBAT revocation generation string.
+    pub sbat_level: Option<String>,
+    /// Optional TPM specification version string (for example `"2.0"`).
+    pub tpm_version: Option<String>,
+    /// Whether measured boot attestation succeeded on the most recent boot.
+    pub measured_boot_verified: bool,
+}
+
+impl BootChainFacts {
+    /// Validate optional bounded string fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::InvalidField`] if `sbat_level` or `tpm_version` is empty or
+    /// contains control characters.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        if let Some(sbat) = &self.sbat_level {
+            validate_printable_bounded(sbat, "boot_chain.sbat_level")?;
+        }
+        if let Some(tpm) = &self.tpm_version {
+            validate_printable_bounded(tpm, "boot_chain.tpm_version")?;
+        }
+        Ok(())
+    }
+}
+
+/// Virtualization or VDI execution host category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VirtualizationKind {
+    /// Bare-metal physical machine.
+    Physical,
+    /// Standard persistent virtual machine.
+    VirtualMachine,
+    /// Non-persistent pooled VDI instance reset on logoff/reboot.
+    VdiNonPersistent,
+    /// Dedicated persistent VDI instance.
+    VdiPersistent,
+    /// Container or microVM guest.
+    Container,
+}
+
+impl VirtualizationKind {
+    /// Canonical lowercase wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Physical => "physical",
+            Self::VirtualMachine => "virtual-machine",
+            Self::VdiNonPersistent => "vdi-non-persistent",
+            Self::VdiPersistent => "vdi-persistent",
+            Self::Container => "container",
+        }
+    }
+}
+
+impl fmt::Display for VirtualizationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Virtualization and VDI lineage facts distinguishing physical hosts from pooled clones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualizationLineage {
+    /// Host virtualization category.
+    pub kind: VirtualizationKind,
+    /// Optional hypervisor or cloud platform name.
+    pub hypervisor: Option<String>,
+    /// Optional VDI delivery pool identifier.
+    pub pool_id: Option<String>,
+    /// Optional golden image or template identifier.
+    pub template_id: Option<String>,
+}
+
+impl VirtualizationLineage {
+    /// Validate optional bounded string fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::InvalidField`] if any optional field is blank or malformed.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        if let Some(hv) = &self.hypervisor {
+            validate_printable_bounded(hv, "virtualization.hypervisor")?;
+        }
+        if let Some(pool) = &self.pool_id {
+            validate_canonical_token(pool, "virtualization.pool_id")?;
+        }
+        if let Some(tmpl) = &self.template_id {
+            validate_canonical_token(tmpl, "virtualization.template_id")?;
+        }
+        Ok(())
+    }
+}
+
+/// Normalized hardware, operating system, boot-chain, and virtualization facts for an asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareOsFacts {
+    /// Canonical lowercase OS family (for example `"linux"`, `"windows"`, `"macos"`).
+    pub os_family: String,
+    /// OS product name.
+    pub os_name: String,
+    /// OS release version string.
+    pub os_version: String,
+    /// Kernel version string.
+    pub kernel_version: String,
+    /// CPU architecture (for example `"x86_64"`, `"aarch64"`).
+    pub architecture: String,
+    /// Logical CPU core count (`>= 1`).
+    pub cpu_cores: u32,
+    /// Installed physical memory in MiB (`>= 1`).
+    pub memory_mib: u64,
+    /// Firmware, Secure Boot, SBAT, and TPM facts.
+    pub boot_chain: BootChainFacts,
+    /// Virtualization / VDI lineage facts.
+    pub virtualization: VirtualizationLineage,
+}
+
+impl HardwareOsFacts {
+    /// Validate all hardware, OS, boot-chain, and virtualization invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::InvalidField`] if any required field is invalid or zero.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        validate_canonical_token(&self.os_family, "hardware_os.os_family")?;
+        validate_printable_bounded(&self.os_name, "hardware_os.os_name")?;
+        validate_printable_bounded(&self.os_version, "hardware_os.os_version")?;
+        validate_printable_bounded(&self.kernel_version, "hardware_os.kernel_version")?;
+        validate_canonical_token(&self.architecture, "hardware_os.architecture")?;
+        if self.cpu_cores == 0 {
+            return Err(InventoryError::InvalidField {
+                field: "hardware_os.cpu_cores",
+                detail: "must be >= 1",
+            });
+        }
+        if self.memory_mib == 0 {
+            return Err(InventoryError::InvalidField {
+                field: "hardware_os.memory_mib",
+                detail: "must be >= 1 MiB",
+            });
+        }
+        self.boot_chain.validate()?;
+        self.virtualization.validate()?;
+        Ok(())
+    }
+}
+
+/// Installation scope of a normalized software inventory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SoftwareScope {
+    /// Machine-wide installation affecting all users.
+    Machine,
+    /// Per-user installation scoped to a user profile.
+    User,
+}
+
+impl SoftwareScope {
+    /// Canonical lowercase wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::User => "user",
+        }
+    }
+}
+
+/// Normalized software installation record with optional catalog correlation beyond display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftwareItem {
+    /// Software publisher or vendor.
+    pub publisher: String,
+    /// Normalized product name.
+    pub product: String,
+    /// Installed version string.
+    pub version: String,
+    /// Target architecture (canonical lowercase token).
+    pub architecture: String,
+    /// Machine-wide versus per-user installation scope.
+    pub scope: SoftwareScope,
+    /// Package manager or installation source (canonical lowercase token, e.g. `dpkg`, `msi`, `winget`).
+    pub install_source: String,
+    /// Optional normalized catalog identifier (for example PURL-style or canonical catalog ID).
+    pub catalog_id: Option<String>,
+    /// Optional content digest of the installed package or binary.
+    pub package_digest: Option<Sha256Digest>,
+}
+
+impl SoftwareItem {
+    /// Validate bounded fields of this software record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::InvalidField`] if any field is empty, malformed, or out of bounds.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        validate_printable_bounded(&self.publisher, "software.publisher")?;
+        validate_printable_bounded(&self.product, "software.product")?;
+        validate_printable_bounded(&self.version, "software.version")?;
+        validate_canonical_token(&self.architecture, "software.architecture")?;
+        validate_canonical_token(&self.install_source, "software.install_source")?;
+        if let Some(catalog_id) = &self.catalog_id {
+            validate_printable_bounded(catalog_id, "software.catalog_id")?;
+        }
+        Ok(())
+    }
+}
+
+/// Freshness and liveness classification of an asset's inventory state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FreshnessState {
+    /// Asset liveness and full inventory snapshot are within the freshness window.
+    Fresh,
+    /// Asset has been observed previously, but liveness or full inventory is stale or clock-skewed.
+    Stale,
+    /// Asset has never completed an inventory observation.
+    NeverObserved,
+}
+
+impl FreshnessState {
+    /// Canonical lowercase wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Stale => "stale",
+            Self::NeverObserved => "never-observed",
+        }
+    }
+}
+
+/// Evaluate asset freshness from `last_seen_unix` and `last_full_inventory_unix`.
+///
+/// An asset is [`FreshnessState::Fresh`] only when both `last_seen_unix` and
+/// `last_full_inventory_unix` are present, neither is in the future relative to `now_unix`,
+/// and both are within `max_stale_secs`.
+#[must_use]
+pub const fn evaluate_freshness(
+    last_seen_unix: Option<u64>,
+    last_full_inventory_unix: Option<u64>,
+    now_unix: u64,
+    max_stale_secs: u64,
+) -> FreshnessState {
+    match (last_seen_unix, last_full_inventory_unix) {
+        (None, None) => FreshnessState::NeverObserved,
+        (Some(_), None) | (None, Some(_)) => FreshnessState::Stale,
+        (Some(seen), Some(full)) => {
+            if seen > now_unix || full > now_unix {
+                FreshnessState::Stale
+            } else if now_unix - seen <= max_stale_secs && now_unix - full <= max_stale_secs {
+                FreshnessState::Fresh
+            } else {
+                FreshnessState::Stale
+            }
+        }
+    }
+}
+
+/// Authenticated, bounded point-in-time inventory snapshot for a tenant-scoped asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventorySnapshot {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Target asset identifier.
+    pub asset_id: AssetId,
+    /// Canonical snapshot record identifier.
+    pub snapshot_id: String,
+    /// Inventory snapshot schema version token (for example `"1.0"`).
+    pub schema_version: String,
+    /// RFC 3339 collection timestamp string.
+    pub collected_at_rfc3339: String,
+    /// Collection timestamp in Unix seconds (must agree with `collected_at_rfc3339`).
+    pub collected_at_unix: u64,
+    /// Authenticated collector principal (agent or agentless collector).
+    pub collector: PrincipalId,
+    /// Cryptographic SHA-256 digest of the canonical snapshot payload.
+    pub snapshot_digest: Sha256Digest,
+    /// Whether the snapshot transport/signature was authenticated prior to ingest.
+    pub authenticated_ingest: bool,
+    /// Hardware, OS, boot-chain, and virtualization facts.
+    pub hardware_os: HardwareOsFacts,
+    /// Bounded normalized software inventory items.
+    pub software: Vec<SoftwareItem>,
+}
+
+impl InventorySnapshot {
+    /// Validate authentication, tenant binding, RFC 3339 consistency, and bounded limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::UnauthenticatedIngest`],
+    /// [`InventoryError::LimitExceeded`], or [`InventoryError::InvalidField`] on violation.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        if self.tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        if !self.authenticated_ingest {
+            return Err(InventoryError::UnauthenticatedIngest);
+        }
+        validate_canonical_token(&self.snapshot_id, "snapshot.snapshot_id")?;
+        validate_canonical_token(&self.schema_version, "snapshot.schema_version")?;
+        let parsed_secs = parse_rfc3339_utc_seconds(&self.collected_at_rfc3339).ok_or(
+            InventoryError::InvalidField {
+                field: "snapshot.collected_at_rfc3339",
+                detail: "must be a valid UTC RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SSZ, >= 1970)",
+            },
+        )?;
+        if parsed_secs != self.collected_at_unix {
+            return Err(InventoryError::InvalidField {
+                field: "snapshot.collected_at_unix",
+                detail: "must match collected_at_rfc3339 epoch seconds",
+            });
+        }
+        if self.software.len() > MAX_SOFTWARE_ITEMS {
+            return Err(InventoryError::LimitExceeded {
+                limit: "snapshot.software",
+                max: MAX_SOFTWARE_ITEMS,
+                found: self.software.len(),
+            });
+        }
+        self.hardware_os.validate()?;
+        for item in &self.software {
+            item.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Signature envelope metadata supplied by the caller when rendering an Evidence 0.2
+/// `inventory-observation` record for pinned OCSF 1.10.0 class 5001 projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryEvidenceSignature {
+    /// Signer principal or key identifier.
+    pub signer: String,
+    /// Canonical signature algorithm label (for example `"ml-dsa-65"`).
+    pub algorithm: String,
+    /// Canonical SHA-256 digest of the decoded inline signature bytes (`sha256:<hex>`).
+    pub digest: Sha256Digest,
+    /// Standard Base64-encoded signature bytes.
+    pub value_b64: String,
+}
+
+impl InventoryEvidenceSignature {
+    /// Validate signature metadata fields prior to Evidence 0.2 construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::InvalidField`] if any field is invalid or out of bounds.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        validate_entity_id(&self.signer, "evidence_signature.signer")?;
+        validate_canonical_token(&self.algorithm, "evidence_signature.algorithm")?;
+        if self.value_b64.is_empty() || self.value_b64.len() > MAX_EVIDENCE_SIGNATURE_B64_BYTES {
+            return Err(InventoryError::InvalidField {
+                field: "evidence_signature.value_b64",
+                detail: "must be 1..=8192 Base64 bytes",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Build an Evidence 0.2 `inventory-observation` JSON object for `asset` and `snapshot`.
+///
+/// # Errors
+///
+/// Returns [`InventoryError`] if tenant/asset bindings mismatch or snapshot/signature fields fail
+/// validation.
+pub fn build_inventory_evidence_record(
+    asset: &Asset,
+    snapshot: &InventorySnapshot,
+    authority_source: AuthoritySource,
+    signature: &InventoryEvidenceSignature,
+) -> Result<JsonValue, InventoryError> {
+    snapshot.validate()?;
+    signature.validate()?;
+    if asset.tenant_id != snapshot.tenant_id {
+        return Err(InventoryError::TenantMismatch);
+    }
+    if asset.asset_id != snapshot.asset_id {
+        return Err(InventoryError::InvalidField {
+            field: "snapshot.asset_id",
+            detail: "snapshot asset_id does not match asset",
+        });
+    }
+
+    let mut subject = BTreeMap::new();
+    subject.insert("kind".to_owned(), JsonValue::String("asset".to_owned()));
+    subject.insert(
+        "id".to_owned(),
+        JsonValue::String(asset.asset_id.as_str().to_owned()),
+    );
+    subject.insert(
+        "name".to_owned(),
+        JsonValue::String(asset.display_name.clone()),
+    );
+    if let Some(hostname) = &asset.hostname {
+        subject.insert("hostname".to_owned(), JsonValue::String(hostname.clone()));
+    }
+
+    let executed_via = match authority_source {
+        AuthoritySource::Server => "server-inventory",
+        AuthoritySource::SelfMode => "self-inventory",
+    };
+
+    let mut authority = BTreeMap::new();
+    authority.insert("origin".to_owned(), JsonValue::String("native".to_owned()));
+    authority.insert(
+        "source".to_owned(),
+        JsonValue::String(authority_source.as_str().to_owned()),
+    );
+    authority.insert(
+        "executed_via".to_owned(),
+        JsonValue::String(executed_via.to_owned()),
+    );
+    authority.insert("import_ref".to_owned(), JsonValue::Null);
+
+    let mut observation = BTreeMap::new();
+    observation.insert("method".to_owned(), JsonValue::String("agent".to_owned()));
+    observation.insert(
+        "collected_at".to_owned(),
+        JsonValue::String(snapshot.collected_at_rfc3339.clone()),
+    );
+    observation.insert(
+        "collector".to_owned(),
+        JsonValue::String(snapshot.collector.as_str().to_owned()),
+    );
+
+    let mut result = BTreeMap::new();
+    result.insert(
+        "status".to_owned(),
+        JsonValue::String("observed".to_owned()),
+    );
+
+    let mut sig = BTreeMap::new();
+    sig.insert(
+        "signer".to_owned(),
+        JsonValue::String(signature.signer.clone()),
+    );
+    sig.insert(
+        "algorithm".to_owned(),
+        JsonValue::String(signature.algorithm.clone()),
+    );
+    sig.insert(
+        "digest".to_owned(),
+        JsonValue::String(format!("sha256:{}", signature.digest.to_hex())),
+    );
+    sig.insert(
+        "value".to_owned(),
+        JsonValue::String(signature.value_b64.clone()),
+    );
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "schema_version".to_owned(),
+        JsonValue::String(EVIDENCE_SCHEMA_VERSION.to_owned()),
+    );
+    root.insert(
+        "profile".to_owned(),
+        JsonValue::String("inventory-observation".to_owned()),
+    );
+    root.insert(
+        "record_id".to_owned(),
+        JsonValue::String(snapshot.snapshot_id.clone()),
+    );
+    root.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(snapshot.tenant_id.as_str().to_owned()),
+    );
+    root.insert("authority".to_owned(), JsonValue::Object(authority));
+    root.insert(
+        "critical_extensions".to_owned(),
+        JsonValue::Array(Vec::new()),
+    );
+    root.insert("subject".to_owned(), JsonValue::Object(subject));
+    root.insert("observation".to_owned(), JsonValue::Object(observation));
+    root.insert("result".to_owned(), JsonValue::Object(result));
+    root.insert(
+        "inventory_schema_version".to_owned(),
+        JsonValue::String(snapshot.schema_version.clone()),
+    );
+    root.insert(
+        "snapshot_digest".to_owned(),
+        JsonValue::String(format!("sha256:{}", snapshot.snapshot_digest.to_hex())),
+    );
+    root.insert("signature".to_owned(), JsonValue::Object(sig));
+
+    Ok(JsonValue::Object(root))
+}
+
+/// Project an authenticated [`InventorySnapshot`] into a pinned OCSF 1.10.0 Device Inventory Info
+/// (class `5001`) projection via `munio-evidence`.
+///
+/// # Errors
+///
+/// Returns [`InventoryError::EvidenceProjection`] if Evidence 0.2 schema validation fails or the
+/// resulting projection cannot be serialized canonically.
+pub fn project_snapshot_to_ocsf(
+    asset: &Asset,
+    snapshot: &InventorySnapshot,
+    authority_source: AuthoritySource,
+    signature: &InventoryEvidenceSignature,
+) -> Result<OcsfProjection, InventoryError> {
+    let record = build_inventory_evidence_record(asset, snapshot, authority_source, signature)?;
+    let canonical = record
+        .to_canonical_string()
+        .map_err(|err| InventoryError::EvidenceProjection(err.to_string()))?;
+    let validated = validate_evidence_schema_bytes(canonical.as_bytes())
+        .map_err(|err| InventoryError::EvidenceProjection(err.to_string()))?;
+    Ok(project_to_ocsf(&validated))
+}
+
+fn parse_rfc3339_utc_seconds(raw: &str) -> Option<u64> {
+    let b = raw.as_bytes();
+    if b.len() != 20 {
+        return None;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let year: i64 = parse_ascii_digits(&b[0..4])?;
+    let month: u32 = u32::try_from(parse_ascii_digits(&b[5..7])?).ok()?;
+    let day: u32 = u32::try_from(parse_ascii_digits(&b[8..10])?).ok()?;
+    let hour: u64 = u64::try_from(parse_ascii_digits(&b[11..13])?).ok()?;
+    let minute: u64 = u64::try_from(parse_ascii_digits(&b[14..16])?).ok()?;
+    let second: u64 = u64::try_from(parse_ascii_digits(&b[17..19])?).ok()?;
+
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let days = days_from_unix_epoch(year, month, day)?;
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3_600)?
+        .checked_add(minute * 60)?
+        .checked_add(second)
+}
+
+fn parse_ascii_digits(slice: &[u8]) -> Option<i64> {
+    let mut acc: i64 = 0;
+    for &byte in slice {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + i64::from(byte - b'0');
+    }
+    Some(acc)
+}
+
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_unix_epoch(year: i64, month: u32, day: u32) -> Option<u64> {
+    let m = i64::from(month);
+    let y = if m <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let adj_m = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * adj_m + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    u64::try_from(days_since_epoch).ok()
+}
