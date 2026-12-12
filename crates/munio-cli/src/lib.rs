@@ -29,7 +29,13 @@ use munio_contracts::digest::{
 use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
+use munio_contracts::protection::PayloadClass;
 use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, try_sha256_domain};
+use munio_crypto::registry::{
+    AssuranceLabel, CryptoProfile, SignatureDomain, SuiteCategory, SuiteId, negotiate_suite,
+    validate_envelope_policy, validate_signature_policy,
+};
+use munio_crypto::roles::{ArtifactCryptoProfile, CryptoRole};
 use munio_evidence::ocsf::{JsonBudgetUsage, measure_object_budget, project_to_ocsf};
 use munio_evidence::verifier::validate_evidence_schema_bytes;
 use munio_kernel::authz_gate::decide_record;
@@ -186,6 +192,22 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
         out,
         "  self capability resolve --capability <id> --mode <m> (--profile <p> | --os-family <f> --release <r> --edition <e> --arch <a>) [--mdm-state <state>]  Resolve a capability"
     )?;
+    writeln!(
+        out,
+        "  self crypto profiles                         List cryptographic profiles, suites, and stop-gate status"
+    )?;
+    writeln!(
+        out,
+        "  self crypto inspect (--suite <id> | --role <role> | --artifact-profile <p>)  Inspect a suite, role, or artifact profile"
+    )?;
+    writeln!(
+        out,
+        "  self crypto validate --profile <p> --suite <s> (--payload-class <c> | --domain <d>) [--profile-epoch <n>] [--assurance-label <l>] [--allow-unavailable]  Validate cryptographic policy (genesis-only offline; non-genesis or exception-scoped suites require signed governance verification)"
+    )?;
+    writeln!(
+        out,
+        "  self crypto negotiate --profile <p> --category <cat> --local <csv> --peer <csv> [--allow-unavailable]  Negotiate strongest common suite"
+    )?;
     for module in modules {
         writeln!(out, "  {:<44} {}", module.name(), module.summary())?;
     }
@@ -287,7 +309,7 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     let Some((sub, rest)) = args.split_first() else {
         let _ = writeln!(
             io.stderr,
-            "error: expected subcommand after `self` (`plan`, `evidence`, or `capability`)"
+            "error: expected subcommand after `self` (`plan`, `evidence`, `capability`, or `crypto`)"
         );
         return MunioExitCode::UsageError;
     };
@@ -340,6 +362,26 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
                         io.stderr,
                         "error: unknown `self capability` action `{safe}`"
                     );
+                    MunioExitCode::UsageError
+                }
+            }
+        }
+        "crypto" => {
+            let Some((action, action_args)) = rest.split_first() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: expected `profiles`, `inspect`, `validate`, or `negotiate` after `self crypto`"
+                );
+                return MunioExitCode::UsageError;
+            };
+            match action.as_str() {
+                "profiles" => handle_crypto_profiles(action_args, io),
+                "inspect" => handle_crypto_inspect(action_args, io),
+                "validate" => handle_crypto_validate(action_args, io),
+                "negotiate" => handle_crypto_negotiate(action_args, io),
+                other => {
+                    let safe = format_escaped_bounded(other, 128);
+                    let _ = writeln!(io.stderr, "error: unknown `self crypto` action `{safe}`");
                     MunioExitCode::UsageError
                 }
             }
@@ -1441,6 +1483,651 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
     }
 }
 
+fn suite_to_json_object(suite: SuiteId) -> JsonValue {
+    let availability = suite.production_availability();
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "suite".to_owned(),
+        JsonValue::String(suite.as_str().to_owned()),
+    );
+    obj.insert(
+        "profile".to_owned(),
+        JsonValue::String(suite.profile().as_str().to_owned()),
+    );
+    obj.insert(
+        "category".to_owned(),
+        JsonValue::String(suite.category().as_str().to_owned()),
+    );
+    obj.insert(
+        "components".to_owned(),
+        JsonValue::Array(
+            suite
+                .component_algorithms()
+                .iter()
+                .map(|alg| JsonValue::String((*alg).to_owned()))
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "assurance_label".to_owned(),
+        JsonValue::String(suite.assurance_label().as_str().to_owned()),
+    );
+    obj.insert(
+        "requires_exception".to_owned(),
+        JsonValue::Bool(suite.requires_exception()),
+    );
+    obj.insert(
+        "available_in_production".to_owned(),
+        JsonValue::Bool(availability.is_available()),
+    );
+    obj.insert(
+        "stop_gate_limitation".to_owned(),
+        match availability.limitation() {
+            Some(lim) => JsonValue::String(lim.as_str().to_owned()),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(obj)
+}
+
+fn handle_crypto_profiles(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    if let Some(unexpected) = args.first() {
+        let safe = format_escaped_bounded(unexpected, 64);
+        let _ = writeln!(io.stderr, "error: unexpected argument `{safe}`");
+        return MunioExitCode::UsageError;
+    }
+
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "profiles".to_owned(),
+        JsonValue::Array(
+            CryptoProfile::ALL
+                .iter()
+                .map(|p| JsonValue::String(p.as_str().to_owned()))
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "suites".to_owned(),
+        JsonValue::Array(
+            SuiteId::ALL
+                .iter()
+                .copied()
+                .map(suite_to_json_object)
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "roles_count".to_owned(),
+        JsonValue::Int(i64::try_from(CryptoRole::ALL.len()).unwrap_or(0)),
+    );
+    obj.insert(
+        "artifact_profiles".to_owned(),
+        JsonValue::Array(
+            ArtifactCryptoProfile::ALL
+                .iter()
+                .map(|ap| JsonValue::String(ap.as_str().to_owned()))
+                .collect(),
+        ),
+    );
+    write_json_line(io, &JsonValue::Object(obj))
+}
+
+fn read_flag_value<'a>(
+    args: &'a [String],
+    idx: usize,
+    flag: &str,
+    inline_val: Option<&'a str>,
+    io: &mut CliIo<'_>,
+) -> Result<(&'a str, usize), MunioExitCode> {
+    let (val, step) = if let Some(v) = inline_val {
+        (v, 1usize)
+    } else {
+        let Some(v) = args.get(idx + 1).map(String::as_str) else {
+            let safe = format_escaped_bounded(flag, 64);
+            let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
+            return Err(MunioExitCode::UsageError);
+        };
+        (v, 2usize)
+    };
+    if val.is_empty() {
+        let safe = format_escaped_bounded(flag, 64);
+        let _ = writeln!(io.stderr, "error: empty value for `{safe}`");
+        return Err(MunioExitCode::UsageError);
+    }
+    if val.starts_with("--") {
+        let safe = format_escaped_bounded(flag, 64);
+        let _ = writeln!(io.stderr, "error: missing value for `{safe}`");
+        return Err(MunioExitCode::UsageError);
+    }
+    Ok((val, step))
+}
+
+fn handle_crypto_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    let mut suite_arg: Option<&str> = None;
+    let mut role_arg: Option<&str> = None;
+    let mut artifact_profile_arg: Option<&str> = None;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw_arg = args[idx].as_str();
+        let (flag, inline_val) = match raw_arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw_arg, None),
+        };
+        let target = match flag {
+            "--suite" => &mut suite_arg,
+            "--role" => &mut role_arg,
+            "--artifact-profile" => &mut artifact_profile_arg,
+            _ => {
+                let safe = format_escaped_bounded(raw_arg, 64);
+                let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
+                return MunioExitCode::UsageError;
+            }
+        };
+        if target.is_some() {
+            let _ = writeln!(io.stderr, "error: duplicate {flag} option");
+            return MunioExitCode::UsageError;
+        }
+        let (val, step) = match read_flag_value(args, idx, flag, inline_val, io) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+        *target = Some(val);
+        idx += step;
+    }
+
+    let provided = usize::from(suite_arg.is_some())
+        + usize::from(role_arg.is_some())
+        + usize::from(artifact_profile_arg.is_some());
+    if provided != 1 {
+        let _ = writeln!(
+            io.stderr,
+            "error: supply exactly one of --suite, --role, or --artifact-profile"
+        );
+        return MunioExitCode::UsageError;
+    }
+
+    if let Some(raw_suite) = suite_arg {
+        let Some(suite) = SuiteId::parse(raw_suite) else {
+            let safe = format_escaped_bounded(raw_suite, 64);
+            let _ = writeln!(io.stderr, "error: unknown cryptographic suite `{safe}`");
+            return MunioExitCode::NotFound;
+        };
+        let mut obj = match suite_to_json_object(suite) {
+            JsonValue::Object(map) => map,
+            _ => BTreeMap::new(),
+        };
+        obj.insert("kind".to_owned(), JsonValue::String("suite".to_owned()));
+        return write_json_line(io, &JsonValue::Object(obj));
+    }
+
+    if let Some(raw_role) = role_arg {
+        let Some(role) = CryptoRole::parse(raw_role) else {
+            let safe = format_escaped_bounded(raw_role, 64);
+            let _ = writeln!(io.stderr, "error: unknown cryptographic role `{safe}`");
+            return MunioExitCode::NotFound;
+        };
+        let mut obj = BTreeMap::new();
+        obj.insert("kind".to_owned(), JsonValue::String("role".to_owned()));
+        obj.insert(
+            "role".to_owned(),
+            JsonValue::String(role.as_str().to_owned()),
+        );
+        obj.insert(
+            "owner_crate".to_owned(),
+            JsonValue::String(role.owner().crate_name().to_owned()),
+        );
+        obj.insert(
+            "custody_role".to_owned(),
+            JsonValue::Bool(role.is_custody_role()),
+        );
+        return write_json_line(io, &JsonValue::Object(obj));
+    }
+
+    if let Some(raw_profile) = artifact_profile_arg {
+        let Some(ap) = ArtifactCryptoProfile::parse(raw_profile) else {
+            let safe = format_escaped_bounded(raw_profile, 64);
+            let _ = writeln!(io.stderr, "error: unknown artifact crypto profile `{safe}`");
+            return MunioExitCode::NotFound;
+        };
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            "kind".to_owned(),
+            JsonValue::String("artifact-profile".to_owned()),
+        );
+        obj.insert(
+            "artifact_profile".to_owned(),
+            JsonValue::String(ap.as_str().to_owned()),
+        );
+        obj.insert(
+            "permits_custody".to_owned(),
+            JsonValue::Bool(ap.permits_custody()),
+        );
+        obj.insert(
+            "admitted_roles".to_owned(),
+            JsonValue::Array(
+                ap.admitted_roles()
+                    .iter()
+                    .map(|r| JsonValue::String(r.as_str().to_owned()))
+                    .collect(),
+            ),
+        );
+        return write_json_line(io, &JsonValue::Object(obj));
+    }
+
+    MunioExitCode::UsageError
+}
+
+fn handle_crypto_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    let mut profile: Option<CryptoProfile> = None;
+    let mut suite: Option<SuiteId> = None;
+    let mut payload_class: Option<PayloadClass> = None;
+    let mut domain: Option<SignatureDomain> = None;
+    let mut profile_epoch: Option<u64> = None;
+    let mut assurance_label: Option<AssuranceLabel> = None;
+    let mut allow_unavailable = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw_arg = args[idx].as_str();
+        if raw_arg == "--allow-unavailable" {
+            if allow_unavailable {
+                let _ = writeln!(io.stderr, "error: duplicate --allow-unavailable option");
+                return MunioExitCode::UsageError;
+            }
+            allow_unavailable = true;
+            idx += 1;
+            continue;
+        }
+        let (flag, inline_val) = match raw_arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw_arg, None),
+        };
+        if !matches!(
+            flag,
+            "--profile"
+                | "--suite"
+                | "--payload-class"
+                | "--domain"
+                | "--profile-epoch"
+                | "--assurance-label"
+        ) {
+            let safe = format_escaped_bounded(raw_arg, 64);
+            let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
+            return MunioExitCode::UsageError;
+        }
+        let (val, step) = match read_flag_value(args, idx, flag, inline_val, io) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+        match flag {
+            "--profile" => {
+                if profile.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --profile option");
+                    return MunioExitCode::UsageError;
+                }
+                match CryptoProfile::parse(val) {
+                    Some(parsed) => profile = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: unknown crypto profile `{safe}`");
+                        return MunioExitCode::NotFound;
+                    }
+                }
+            }
+            "--suite" => {
+                if suite.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --suite option");
+                    return MunioExitCode::UsageError;
+                }
+                match SuiteId::parse(val) {
+                    Some(parsed) => suite = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: unknown cryptographic suite `{safe}`");
+                        return MunioExitCode::NotFound;
+                    }
+                }
+            }
+            "--payload-class" => {
+                if payload_class.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --payload-class option");
+                    return MunioExitCode::UsageError;
+                }
+                match PayloadClass::parse(val) {
+                    Some(parsed) => payload_class = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: unknown payload class `{safe}`");
+                        return MunioExitCode::NotFound;
+                    }
+                }
+            }
+            "--domain" => {
+                if domain.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --domain option");
+                    return MunioExitCode::UsageError;
+                }
+                match SignatureDomain::parse(val) {
+                    Some(parsed) => domain = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: unknown signature domain `{safe}`");
+                        return MunioExitCode::NotFound;
+                    }
+                }
+            }
+            "--profile-epoch" => {
+                if profile_epoch.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --profile-epoch option");
+                    return MunioExitCode::UsageError;
+                }
+                match val.parse::<u64>() {
+                    Ok(parsed) => profile_epoch = Some(parsed),
+                    Err(_) => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: invalid --profile-epoch `{safe}`");
+                        return MunioExitCode::UsageError;
+                    }
+                }
+            }
+            "--assurance-label" => {
+                if assurance_label.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --assurance-label option");
+                    return MunioExitCode::UsageError;
+                }
+                match AssuranceLabel::parse(val) {
+                    Some(parsed) => assurance_label = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: unknown assurance label `{safe}`");
+                        return MunioExitCode::NotFound;
+                    }
+                }
+            }
+            _ => return MunioExitCode::UsageError,
+        }
+        idx += step;
+    }
+
+    let (Some(profile), Some(suite)) = (profile, suite) else {
+        let _ = writeln!(
+            io.stderr,
+            "error: --profile and --suite are required for `self crypto validate`"
+        );
+        return MunioExitCode::UsageError;
+    };
+
+    let epoch = profile_epoch.unwrap_or(0);
+    let decision = match (payload_class, domain) {
+        (Some(class), None) => {
+            let Some(env_suite) = suite.as_envelope_suite() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: suite `{suite}` is not an application-envelope suite"
+                );
+                return MunioExitCode::UsageError;
+            };
+            validate_envelope_policy(
+                profile,
+                env_suite,
+                class,
+                epoch,
+                None,
+                None,
+                None,
+                assurance_label,
+                !allow_unavailable,
+            )
+        }
+        (None, Some(sig_domain)) => {
+            if allow_unavailable {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: --allow-unavailable is only valid with --payload-class"
+                );
+                return MunioExitCode::UsageError;
+            }
+            let Some(sig_suite) = suite.as_signature_suite() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: suite `{suite}` is not a co-signature suite"
+                );
+                return MunioExitCode::UsageError;
+            };
+            validate_signature_policy(
+                profile,
+                sig_suite,
+                sig_domain,
+                epoch,
+                None,
+                None,
+                None,
+                assurance_label,
+            )
+        }
+        _ => {
+            let _ = writeln!(
+                io.stderr,
+                "error: supply exactly one of --payload-class or --domain"
+            );
+            return MunioExitCode::UsageError;
+        }
+    };
+
+    match decision {
+        Ok(admitted) => {
+            let availability = admitted.suite.production_availability();
+            let status = if availability.is_available() {
+                "admitted"
+            } else {
+                "admitted-unavailable"
+            };
+            let warning = match (admitted.warning(), availability.limitation()) {
+                (Some(w), Some(lim)) => {
+                    Some(format!("{w}; suite is unavailable in production ({lim})"))
+                }
+                (Some(w), None) => Some(w.to_owned()),
+                (None, Some(lim)) => Some(format!(
+                    "suite is policy-admitted for offline inspection only and unavailable in production ({lim})"
+                )),
+                (None, None) => None,
+            };
+
+            let mut obj = BTreeMap::new();
+            obj.insert("status".to_owned(), JsonValue::String(status.to_owned()));
+            obj.insert(
+                "profile".to_owned(),
+                JsonValue::String(admitted.profile.as_str().to_owned()),
+            );
+            obj.insert(
+                "suite".to_owned(),
+                JsonValue::String(admitted.suite.as_str().to_owned()),
+            );
+            obj.insert(
+                "assurance_label".to_owned(),
+                JsonValue::String(admitted.assurance_label.as_str().to_owned()),
+            );
+            obj.insert(
+                "crypto_reduced_family_diversity".to_owned(),
+                JsonValue::Bool(admitted.crypto_reduced_family_diversity),
+            );
+            obj.insert(
+                "available_in_production".to_owned(),
+                JsonValue::Bool(availability.is_available()),
+            );
+            obj.insert(
+                "stop_gate_limitation".to_owned(),
+                match availability.limitation() {
+                    Some(lim) => JsonValue::String(lim.as_str().to_owned()),
+                    None => JsonValue::Null,
+                },
+            );
+            obj.insert(
+                "warning".to_owned(),
+                match warning {
+                    Some(w) => JsonValue::String(w),
+                    None => JsonValue::Null,
+                },
+            );
+            write_json_line(io, &JsonValue::Object(obj))
+        }
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
+            err.exit_code()
+        }
+    }
+}
+
+fn parse_suite_csv(
+    raw: &str,
+    flag: &str,
+    io: &mut CliIo<'_>,
+) -> Result<Vec<SuiteId>, MunioExitCode> {
+    let mut suites = Vec::new();
+    for part in raw.split(',') {
+        let Some(parsed) = SuiteId::parse(part) else {
+            let safe = format_escaped_bounded(part, 64);
+            let _ = writeln!(
+                io.stderr,
+                "error: unknown suite `{safe}` in {flag} suite list"
+            );
+            return Err(MunioExitCode::NotFound);
+        };
+        suites.push(parsed);
+    }
+    Ok(suites)
+}
+
+fn handle_crypto_negotiate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+    let mut profile: Option<CryptoProfile> = None;
+    let mut category: Option<SuiteCategory> = None;
+    let mut local_suites: Option<Vec<SuiteId>> = None;
+    let mut peer_suites: Option<Vec<SuiteId>> = None;
+    let mut allow_unavailable = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw_arg = args[idx].as_str();
+        if raw_arg == "--allow-unavailable" {
+            if allow_unavailable {
+                let _ = writeln!(io.stderr, "error: duplicate --allow-unavailable option");
+                return MunioExitCode::UsageError;
+            }
+            allow_unavailable = true;
+            idx += 1;
+            continue;
+        }
+        let (flag, inline_val) = match raw_arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw_arg, None),
+        };
+        if !matches!(flag, "--profile" | "--category" | "--local" | "--peer") {
+            let safe = format_escaped_bounded(raw_arg, 64);
+            let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
+            return MunioExitCode::UsageError;
+        }
+        let (val, step) = match read_flag_value(args, idx, flag, inline_val, io) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+        match flag {
+            "--profile" => {
+                if profile.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --profile option");
+                    return MunioExitCode::UsageError;
+                }
+                match CryptoProfile::parse(val) {
+                    Some(parsed) => profile = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: unknown crypto profile `{safe}`");
+                        return MunioExitCode::NotFound;
+                    }
+                }
+            }
+            "--category" => {
+                if category.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --category option");
+                    return MunioExitCode::UsageError;
+                }
+                match SuiteCategory::parse(val) {
+                    Some(parsed) => category = Some(parsed),
+                    None => {
+                        let safe = format_escaped_bounded(val, 64);
+                        let _ = writeln!(io.stderr, "error: unknown suite category `{safe}`");
+                        return MunioExitCode::NotFound;
+                    }
+                }
+            }
+            "--local" => {
+                if local_suites.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --local option");
+                    return MunioExitCode::UsageError;
+                }
+                match parse_suite_csv(val, "--local", io) {
+                    Ok(parsed) => local_suites = Some(parsed),
+                    Err(code) => return code,
+                }
+            }
+            "--peer" => {
+                if peer_suites.is_some() {
+                    let _ = writeln!(io.stderr, "error: duplicate --peer option");
+                    return MunioExitCode::UsageError;
+                }
+                match parse_suite_csv(val, "--peer", io) {
+                    Ok(parsed) => peer_suites = Some(parsed),
+                    Err(code) => return code,
+                }
+            }
+            _ => return MunioExitCode::UsageError,
+        }
+        idx += step;
+    }
+
+    let (Some(profile), Some(category), Some(local), Some(peer)) =
+        (profile, category, local_suites, peer_suites)
+    else {
+        let _ = writeln!(
+            io.stderr,
+            "error: --profile, --category, --local, and --peer are required for `self crypto negotiate`"
+        );
+        return MunioExitCode::UsageError;
+    };
+
+    match negotiate_suite(
+        profile,
+        category,
+        &local,
+        &peer,
+        !allow_unavailable,
+        None,
+        None,
+    ) {
+        Ok(advisory) => {
+            let mut obj = match suite_to_json_object(advisory.suite()) {
+                JsonValue::Object(map) => map,
+                _ => BTreeMap::new(),
+            };
+            obj.insert(
+                "status".to_owned(),
+                JsonValue::String("negotiated".to_owned()),
+            );
+            obj.insert("advisory".to_owned(), JsonValue::Bool(true));
+            obj.insert(
+                "policy_validation_required".to_owned(),
+                JsonValue::Bool(true),
+            );
+            write_json_line(io, &JsonValue::Object(obj))
+        }
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
+            err.exit_code()
+        }
+    }
+}
+
 fn exit_code_for_target_error(err: &TargetError) -> MunioExitCode {
     match err {
         TargetError::UnknownCapability { .. } | TargetError::UnknownProfile { .. } => {
@@ -1745,5 +2432,650 @@ mod tests {
         assert_eq!(exact_res, Ok(b"1234".to_vec()));
         assert_eq!(over_res, Err(MunioExitCode::ValidationError));
         Ok(())
+    }
+
+    fn run_cli_capture(args: &[&str]) -> (MunioExitCode, String, String) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let mut stdin: &[u8] = b"";
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut io = CliIo {
+            stdin: &mut stdin,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
+        let code = run_with_args(&owned, &[], &mut io);
+        (
+            code,
+            String::from_utf8_lossy(&stdout).into_owned(),
+            String::from_utf8_lossy(&stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn self_crypto_profiles_and_inspect_report_registry_and_stop_gates() {
+        let (code, stdout, stderr) = run_cli_capture(&["self", "crypto", "profiles"]);
+        assert_eq!(code, MunioExitCode::Ok, "stderr: {stderr}");
+        assert!(stdout.contains("\"hybrid-defense-in-depth\""));
+        assert!(stdout.contains("\"cnsa-2.0\""));
+        assert!(stdout.contains("\"LIM-PROTECTED-CLASS-HQC\""));
+        assert!(stdout.contains("\"roles_count\":19"));
+
+        let (code, _, stderr) = run_cli_capture(&["self", "crypto", "profiles", "extra"]);
+        assert_eq!(code, MunioExitCode::UsageError);
+        assert!(stderr.contains("unexpected argument"));
+
+        let (code, _, stderr) = run_cli_capture(&["self", "crypto"]);
+        assert_eq!(code, MunioExitCode::UsageError);
+        assert!(stderr.contains("expected `profiles`"));
+
+        let (code, _, stderr) = run_cli_capture(&["self", "crypto", "bogus"]);
+        assert_eq!(code, MunioExitCode::UsageError);
+        assert!(stderr.contains("unknown `self crypto` action"));
+
+        let (code, stdout, _) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "inspect",
+            "--suite",
+            "mne3-x25519-mlkem768-hqc3-r20261012-01",
+        ]);
+        assert_eq!(code, MunioExitCode::Ok);
+        assert!(stdout.contains("\"assurance_label\":\"full-diversity\""));
+        assert!(stdout.contains("\"requires_exception\":false"));
+        assert!(stdout.contains("\"available_in_production\":false"));
+        assert!(stdout.contains("\"LIM-PROTECTED-CLASS-HQC\""));
+
+        let (code, stdout, _) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "inspect",
+            "--suite",
+            "mne2-x25519-mlkem768-01",
+        ]);
+        assert_eq!(code, MunioExitCode::Ok);
+        assert!(stdout.contains("\"assurance_label\":\"reduced-diversity\""));
+        assert!(stdout.contains("\"requires_exception\":true"));
+
+        let (code, stdout, _) =
+            run_cli_capture(&["self", "crypto", "inspect", "--role=app-kem-hqc"]);
+        assert_eq!(code, MunioExitCode::Ok);
+        assert!(stdout.contains("\"owner_crate\":\"munio-custody\""));
+        assert!(stdout.contains("\"custody_role\":true"));
+
+        let (code, stdout, _) =
+            run_cli_capture(&["self", "crypto", "inspect", "--artifact-profile", "wasm"]);
+        assert_eq!(code, MunioExitCode::Ok);
+        assert!(stdout.contains("\"permits_custody\":false"));
+
+        // Inspect error paths: unknown items, missing/multiple targets, duplicates, bad values.
+        assert_eq!(
+            run_cli_capture(&["self", "crypto", "inspect", "--suite", "unknown"]).0,
+            MunioExitCode::NotFound
+        );
+        assert_eq!(
+            run_cli_capture(&["self", "crypto", "inspect", "--role", "unknown"]).0,
+            MunioExitCode::NotFound
+        );
+        assert_eq!(
+            run_cli_capture(&["self", "crypto", "inspect", "--artifact-profile", "unknown"]).0,
+            MunioExitCode::NotFound
+        );
+        assert_eq!(
+            run_cli_capture(&["self", "crypto", "inspect"]).0,
+            MunioExitCode::UsageError
+        );
+        assert_eq!(
+            run_cli_capture(&[
+                "self",
+                "crypto",
+                "inspect",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--role",
+                "digest",
+            ])
+            .0,
+            MunioExitCode::UsageError
+        );
+        assert_eq!(
+            run_cli_capture(&[
+                "self",
+                "crypto",
+                "inspect",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--suite",
+                "cnsa2-mldsa87-01",
+            ])
+            .0,
+            MunioExitCode::UsageError
+        );
+        assert_eq!(
+            run_cli_capture(&["self", "crypto", "inspect", "--unknown", "x"]).0,
+            MunioExitCode::UsageError
+        );
+        assert_eq!(
+            run_cli_capture(&["self", "crypto", "inspect", "--suite"]).0,
+            MunioExitCode::UsageError
+        );
+        assert_eq!(
+            run_cli_capture(&["self", "crypto", "inspect", "--suite="]).0,
+            MunioExitCode::UsageError
+        );
+        assert_eq!(
+            run_cli_capture(&["self", "crypto", "inspect", "--suite", "--role"]).0,
+            MunioExitCode::UsageError
+        );
+    }
+
+    #[test]
+    fn self_crypto_validate_and_negotiate_enforce_closed_policy_and_exit_8() {
+        // Protected class under mne3 fails closed in production with exit 8 (LIM-PROTECTED-CLASS-HQC).
+        let (code, _, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "hybrid-defense-in-depth",
+            "--suite",
+            "mne3-x25519-mlkem768-hqc3-r20261012-01",
+            "--payload-class",
+            "escrow-secret",
+        ]);
+        assert_eq!(code, MunioExitCode::CryptoProfileUnavailable);
+        assert!(stderr.contains("crypto_profile_unavailable"));
+        assert!(stderr.contains("LIM-PROTECTED-CLASS-HQC"));
+
+        // With --allow-unavailable, genesis hybrid policy validation succeeds for offline
+        // inspection only while explicitly signaling production unavailability and stop-gate code.
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "validate",
+            "--profile=hybrid-defense-in-depth",
+            "--suite=mne3-x25519-mlkem768-hqc3-r20261012-01",
+            "--payload-class=escrow-secret",
+            "--profile-epoch=0",
+            "--assurance-label=full-diversity",
+            "--allow-unavailable",
+        ]);
+        assert_eq!(code, MunioExitCode::Ok, "stderr: {stderr}");
+        assert!(stdout.contains("\"status\":\"admitted-unavailable\""));
+        assert!(stdout.contains("\"assurance_label\":\"full-diversity\""));
+        assert!(stdout.contains("\"available_in_production\":false"));
+        assert!(stdout.contains("\"stop_gate_limitation\":\"LIM-PROTECTED-CLASS-HQC\""));
+        assert!(stdout.contains("\"warning\":\"suite is policy-admitted for offline inspection only and unavailable in production (LIM-PROTECTED-CLASS-HQC)\""));
+
+        // Genesis hybrid mns3 signature succeeds offline with full-diversity and production availability.
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "hybrid-defense-in-depth",
+            "--suite",
+            "mns3-ed25519-mldsa65-slh192s-01",
+            "--domain",
+            "trust-root-update",
+            "--assurance-label",
+            "full-diversity",
+        ]);
+        assert_eq!(code, MunioExitCode::Ok, "stderr: {stderr}");
+        assert!(stdout.contains("\"status\":\"admitted\""));
+        assert!(stdout.contains("\"available_in_production\":true"));
+        assert!(stdout.contains("\"stop_gate_limitation\":null"));
+        assert!(stdout.contains("\"crypto_reduced_family_diversity\":false"));
+        assert!(stdout.contains("\"warning\":null"));
+
+        // Exception-scoped mne2 without a cryptographically verified governance exception fails closed.
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "hybrid-defense-in-depth",
+            "--suite",
+            "mne2-x25519-mlkem768-01",
+            "--payload-class",
+            "unprotected",
+        ]);
+        assert_eq!(code, MunioExitCode::CryptoProfileUnavailable);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("crypto_profile_unavailable"));
+
+        // Non-genesis profile epoch and cnsa-2.0 require a cryptographically verified selection envelope.
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "cnsa-2.0",
+            "--suite",
+            "cnsa2-mldsa87-slh256s-01",
+            "--domain",
+            "trust-root-update",
+        ]);
+        assert_eq!(code, MunioExitCode::CryptoProfileUnavailable);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("crypto_profile_unavailable"));
+
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "hybrid-defense-in-depth",
+            "--suite",
+            "mns3-ed25519-mldsa65-slh192s-01",
+            "--domain",
+            "delivery",
+            "--profile-epoch",
+            "1",
+        ]);
+        assert_eq!(code, MunioExitCode::CryptoProfileUnavailable);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("crypto_profile_unavailable"));
+
+        // Unknown suite identifiers must return NotFound consistently across `validate` and `inspect`.
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "cnsa-2.0",
+            "--suite",
+            "bad",
+            "--domain",
+            "delivery",
+        ]);
+        assert_eq!(code, MunioExitCode::NotFound);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("unknown cryptographic suite"));
+
+        // `--allow-unavailable` is only valid with `--payload-class` and must fail closed on `--domain`.
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "validate",
+            "--profile",
+            "cnsa-2.0",
+            "--suite",
+            "cnsa2-mldsa87-01",
+            "--domain",
+            "delivery",
+            "--allow-unavailable",
+        ]);
+        assert_eq!(code, MunioExitCode::UsageError);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("--allow-unavailable is only valid with --payload-class"));
+
+        // Unknown closed-registry identifiers in `validate` exit NotFound consistently across all
+        // registry-backed flags (`--profile`, `--suite`, `--payload-class`, `--domain`,
+        // `--assurance-label`).
+        for not_found_args in [
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "bad",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--domain",
+                "delivery",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--suite",
+                "bad",
+                "--domain",
+                "delivery",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--payload-class",
+                "bad",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--domain",
+                "bad",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--domain",
+                "delivery",
+                "--assurance-label",
+                "bad",
+            ],
+        ] {
+            let (code, stdout, stderr) = run_cli_capture(&not_found_args);
+            assert_eq!(
+                code,
+                MunioExitCode::NotFound,
+                "expected NotFound for {not_found_args:?}, stderr={stderr}"
+            );
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("unknown"));
+        }
+
+        // Validate usage error paths (mismatched suite category, missing/duplicate/bad flags,
+        // non-numeric epoch, and removed unverified raw-hex --selection-ref / --exception-ref flags).
+        for bad_args in [
+            vec!["self", "crypto", "validate"],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--domain",
+                "delivery",
+                "--profile-epoch",
+                "nope",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--domain",
+                "delivery",
+                "--selection-ref",
+                "11",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "hybrid-defense-in-depth",
+                "--suite",
+                "mne2-x25519-mlkem768-01",
+                "--payload-class",
+                "unprotected",
+                "--exception-ref",
+                "22",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--payload-class",
+                "unprotected",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--suite",
+                "cnsa2-mlkem1024-aes256gcm-01",
+                "--domain",
+                "delivery",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--suite",
+                "cnsa2-mldsa87-01",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--allow-unavailable",
+                "--allow-unavailable",
+            ],
+            vec!["self", "crypto", "validate", "--bogus", "1"],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "cnsa-2.0",
+                "--profile",
+                "cnsa-2.0",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--suite",
+                "cnsa2-mldsa87-01",
+                "--suite",
+                "cnsa2-mldsa87-01",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--payload-class",
+                "backup",
+                "--payload-class",
+                "backup",
+            ],
+            vec![
+                "self", "crypto", "validate", "--domain", "delivery", "--domain", "delivery",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--profile-epoch",
+                "1",
+                "--profile-epoch",
+                "1",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "validate",
+                "--assurance-label",
+                "full-diversity",
+                "--assurance-label",
+                "full-diversity",
+            ],
+        ] {
+            assert_eq!(
+                run_cli_capture(&bad_args).0,
+                MunioExitCode::UsageError,
+                "expected UsageError for {bad_args:?}"
+            );
+        }
+
+        // Negotiate strongest common suite & stop-gate refusal (zero silent fallback to mne2).
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile",
+            "hybrid-defense-in-depth",
+            "--category",
+            "signature",
+            "--local",
+            "mns2-ed25519-mldsa65-01,mns3-ed25519-mldsa65-slh192s-01",
+            "--peer",
+            "mns3-ed25519-mldsa65-slh192s-01,mns2-ed25519-mldsa65-01",
+        ]);
+        assert_eq!(code, MunioExitCode::Ok, "stderr: {stderr}");
+        assert!(stdout.contains("\"status\":\"negotiated\""));
+        assert!(stdout.contains("\"mns3-ed25519-mldsa65-slh192s-01\""));
+        assert!(stdout.contains("\"assurance_label\":\"full-diversity\""));
+        assert!(stdout.contains("\"requires_exception\":false"));
+        assert!(stdout.contains("\"advisory\":true"));
+        assert!(stdout.contains("\"policy_validation_required\":true"));
+
+        // Offering [mne3, mne2] in production MUST fail closed on LIM-PROTECTED-CLASS-HQC and
+        // never silently downgrade to mne2.
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile",
+            "hybrid-defense-in-depth",
+            "--category",
+            "envelope",
+            "--local",
+            "mne3-x25519-mlkem768-hqc3-r20261012-01,mne2-x25519-mlkem768-01",
+            "--peer",
+            "mne3-x25519-mlkem768-hqc3-r20261012-01,mne2-x25519-mlkem768-01",
+        ]);
+        assert_eq!(code, MunioExitCode::CryptoProfileUnavailable);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("LIM-PROTECTED-CLASS-HQC"));
+
+        // Offering only mne2 without a verified exception MUST fail closed.
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile",
+            "hybrid-defense-in-depth",
+            "--category",
+            "envelope",
+            "--local",
+            "mne2-x25519-mlkem768-01",
+            "--peer",
+            "mne2-x25519-mlkem768-01",
+        ]);
+        assert_eq!(code, MunioExitCode::CryptoProfileUnavailable);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("crypto_profile_unavailable"));
+
+        let (code, _, stderr) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile",
+            "cnsa-2.0",
+            "--category",
+            "tls",
+            "--local",
+            "cnsa2-tls-draft06",
+            "--peer",
+            "cnsa2-tls-draft06",
+        ]);
+        assert_eq!(code, MunioExitCode::CryptoProfileUnavailable);
+        assert!(stderr.contains("LIM-CNSA2-TLS-DRAFT"));
+
+        let (code, stdout, _) = run_cli_capture(&[
+            "self",
+            "crypto",
+            "negotiate",
+            "--profile=cnsa-2.0",
+            "--category=tls",
+            "--local=cnsa2-tls-draft06",
+            "--peer=cnsa2-tls-draft06",
+            "--allow-unavailable",
+        ]);
+        assert_eq!(code, MunioExitCode::Ok);
+        assert!(stdout.contains("\"cnsa2-tls-draft06\""));
+
+        for bad_args in [
+            vec!["self", "crypto", "negotiate"],
+            vec![
+                "self",
+                "crypto",
+                "negotiate",
+                "--allow-unavailable",
+                "--allow-unavailable",
+            ],
+            vec!["self", "crypto", "negotiate", "--unknown", "x"],
+            vec![
+                "self",
+                "crypto",
+                "negotiate",
+                "--profile",
+                "cnsa-2.0",
+                "--profile",
+                "cnsa-2.0",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "negotiate",
+                "--category",
+                "tls",
+                "--category",
+                "tls",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "negotiate",
+                "--local",
+                "cnsa2-tls-draft06",
+                "--local",
+                "cnsa2-tls-draft06",
+            ],
+            vec![
+                "self",
+                "crypto",
+                "negotiate",
+                "--peer",
+                "cnsa2-tls-draft06",
+                "--peer",
+                "cnsa2-tls-draft06",
+            ],
+        ] {
+            assert_eq!(
+                run_cli_capture(&bad_args).0,
+                MunioExitCode::UsageError,
+                "expected UsageError for {bad_args:?}"
+            );
+        }
+
+        for not_found_args in [
+            vec!["self", "crypto", "negotiate", "--profile", "bad"],
+            vec!["self", "crypto", "negotiate", "--category", "bad"],
+            vec!["self", "crypto", "negotiate", "--local", "bad-suite"],
+            vec!["self", "crypto", "negotiate", "--peer", "bad-suite"],
+        ] {
+            let (code, stdout, stderr) = run_cli_capture(&not_found_args);
+            assert_eq!(
+                code,
+                MunioExitCode::NotFound,
+                "expected NotFound for {not_found_args:?}"
+            );
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("unknown"));
+        }
     }
 }

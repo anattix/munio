@@ -8,12 +8,12 @@ use munio_contracts::digest::{
     DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG, DOMAIN_AUTHZ_INPUT_SHA256_TAG,
     DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG, DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
     DOMAIN_CAS_OBJECT_SHA256_TAG, DOMAIN_PLAN_CANONICAL_SHA512_TAG, Sha3_512Digest, Sha256Digest,
-    Sha512Digest,
+    Sha384Digest, Sha512Digest,
 };
 
 use crate::sha3::Sha3_512Hasher;
 use crate::sha256::{MAX_SHA256_BYTES, Sha256Hasher};
-use crate::sha512::{MAX_SHA512_BYTES, Sha512Hasher};
+use crate::sha512::{MAX_SHA512_BYTES, Sha384Hasher, Sha512Hasher};
 
 /// Error returned when a digest input violates the algorithm's FIPS 180-4 length contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +114,66 @@ impl Sha256DomainHasher {
     }
 }
 
+/// Checked streaming SHA-512 hasher (FIPS 180-4 algorithm; not CMVP-validated).
+///
+/// Feeds arbitrary byte slices incrementally without requiring a concatenated intermediate buffer
+/// and propagates [`DigestError::InputTooLong`] whenever the cumulative byte count exceeds
+/// `(2^128 - 1) / 8` bytes. Overflow latches permanently so callers never observe an all-zero
+/// sentinel digest.
+///
+/// Internal chaining state and staging buffers are scrubbed on drop using best-effort safe-Rust
+/// zeroization (`fill(0)` + [`core::hint::black_box`]), and [`core::fmt::Debug`] is opaque
+/// (`Sha512StreamHasher { .. }`).
+pub struct Sha512StreamHasher {
+    inner: Sha512Hasher,
+}
+
+impl Default for Sha512StreamHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for Sha512StreamHasher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Sha512StreamHasher").finish_non_exhaustive()
+    }
+}
+
+impl Sha512StreamHasher {
+    /// Construct an empty streaming SHA-512 hasher.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_max_bytes(MAX_SHA512_BYTES)
+    }
+
+    #[must_use]
+    const fn with_max_bytes(max_bytes: u128) -> Self {
+        Self {
+            inner: Sha512Hasher::with_max_bytes(max_bytes),
+        }
+    }
+
+    /// Feed `bytes` into the running SHA-512 state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DigestError::InputTooLong`] if the cumulative byte count exceeds
+    /// `(2^128 - 1) / 8` bytes, or if an earlier update already overflowed.
+    pub fn try_update(&mut self, bytes: &[u8]) -> Result<(), DigestError> {
+        self.inner.try_update(bytes)
+    }
+
+    /// Finalize and return the [`Sha512Digest`], consuming this hasher.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DigestError::InputTooLong`] if any update overflowed the FIPS 180-4 length bound.
+    pub fn try_finalize(self) -> Result<Sha512Digest, DigestError> {
+        self.inner.try_finalize().map(Sha512Digest::from_bytes)
+    }
+}
+
 fn try_sha256_with_max_bytes(bytes: &[u8], max_bytes: u64) -> Result<Sha256Digest, DigestError> {
     let mut hasher = Sha256Hasher::with_max_bytes(max_bytes);
     hasher.try_update(bytes)?;
@@ -134,6 +194,54 @@ fn try_sha512_with_max_bytes(bytes: &[u8], max_bytes: u128) -> Result<Sha512Dige
     let mut hasher = Sha512Hasher::with_max_bytes(max_bytes);
     hasher.try_update(bytes)?;
     hasher.try_finalize().map(Sha512Digest::from_bytes)
+}
+
+fn try_sha384_with_max_bytes(bytes: &[u8], max_bytes: u128) -> Result<Sha384Digest, DigestError> {
+    let mut hasher = Sha384Hasher::with_max_bytes(max_bytes);
+    hasher.try_update(bytes)?;
+    hasher.try_finalize().map(Sha384Digest::from_bytes)
+}
+
+fn try_sha512_parts_into_with_max_bytes(
+    parts: &[&[u8]],
+    out: &mut [u8; 64],
+    max_bytes: u128,
+) -> Result<(), DigestError> {
+    let mut hasher = Sha512Hasher::with_max_bytes(max_bytes);
+    for part in parts {
+        hasher.try_update(part)?;
+    }
+    hasher.try_finalize_into(out)
+}
+
+fn try_sha384_parts_into_with_max_bytes(
+    parts: &[&[u8]],
+    out: &mut [u8; 48],
+    max_bytes: u128,
+) -> Result<(), DigestError> {
+    let mut hasher = Sha384Hasher::with_max_bytes(max_bytes);
+    for part in parts {
+        hasher.try_update(part)?;
+    }
+    hasher.try_finalize_into(out)
+}
+
+fn try_sha512_parts_with_max_bytes(
+    parts: &[&[u8]],
+    max_bytes: u128,
+) -> Result<Sha512Digest, DigestError> {
+    let mut out = [0u8; 64];
+    try_sha512_parts_into_with_max_bytes(parts, &mut out, max_bytes)?;
+    Ok(Sha512Digest::from_bytes(out))
+}
+
+fn try_sha384_parts_with_max_bytes(
+    parts: &[&[u8]],
+    max_bytes: u128,
+) -> Result<Sha384Digest, DigestError> {
+    let mut out = [0u8; 48];
+    try_sha384_parts_into_with_max_bytes(parts, &mut out, max_bytes)?;
+    Ok(Sha384Digest::from_bytes(out))
 }
 
 fn try_sha512_domain_with_max_bytes(
@@ -241,6 +349,69 @@ pub fn try_sha512(bytes: &[u8]) -> Result<Sha512Digest, DigestError> {
     try_sha512_with_max_bytes(bytes, MAX_SHA512_BYTES)
 }
 
+/// Compute the SHA-384 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated), returning
+/// an error instead of a sentinel digest if `bytes` exceeds the FIPS 180-4 128-bit bit-length
+/// bound.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if `bytes.len()` exceeds `(2^128 - 1) / 8` bytes.
+pub fn try_sha384(bytes: &[u8]) -> Result<Sha384Digest, DigestError> {
+    try_sha384_with_max_bytes(bytes, MAX_SHA512_BYTES)
+}
+
+/// Compute a streaming SHA-512 digest over multiple byte slices and write the 64-byte result
+/// directly into caller-owned storage `out`.
+///
+/// Internal hasher state and staging buffers are scrubbed on drop (safe-Rust best effort) so
+/// callers deriving key material can target a drop-scrubbed output buffer without copying through
+/// an unguarded digest value. On error, `out` is left unmodified.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the cumulative byte length across `parts` exceeds
+/// `(2^128 - 1) / 8` bytes.
+pub fn try_sha512_parts_into(parts: &[&[u8]], out: &mut [u8; 64]) -> Result<(), DigestError> {
+    try_sha512_parts_into_with_max_bytes(parts, out, MAX_SHA512_BYTES)
+}
+
+/// Compute a streaming SHA-384 digest over multiple byte slices and write the 48-byte result
+/// directly into caller-owned storage `out`.
+///
+/// Internal hasher state and staging buffers are scrubbed on drop (safe-Rust best effort) so
+/// callers deriving key material can target a drop-scrubbed output buffer without copying through
+/// an unguarded digest value. On error, `out` is left unmodified.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the cumulative byte length across `parts` exceeds
+/// `(2^128 - 1) / 8` bytes.
+pub fn try_sha384_parts_into(parts: &[&[u8]], out: &mut [u8; 48]) -> Result<(), DigestError> {
+    try_sha384_parts_into_with_max_bytes(parts, out, MAX_SHA512_BYTES)
+}
+
+/// Compute a streaming SHA-512 digest over multiple byte slices without allocating a concatenated
+/// buffer.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the cumulative byte length across `parts` exceeds
+/// `(2^128 - 1) / 8` bytes.
+pub fn try_sha512_parts(parts: &[&[u8]]) -> Result<Sha512Digest, DigestError> {
+    try_sha512_parts_with_max_bytes(parts, MAX_SHA512_BYTES)
+}
+
+/// Compute a streaming SHA-384 digest over multiple byte slices without allocating a concatenated
+/// buffer.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the cumulative byte length across `parts` exceeds
+/// `(2^128 - 1) / 8` bytes.
+pub fn try_sha384_parts(parts: &[&[u8]]) -> Result<Sha384Digest, DigestError> {
+    try_sha384_parts_with_max_bytes(parts, MAX_SHA512_BYTES)
+}
+
 /// Compute a streaming domain-separated SHA-512 digest over a validated NUL-terminated
 /// [`DomainTag`] without allocating a combined buffer, counting the domain-prefix bytes toward
 /// the FIPS 180-4 128-bit bit-length bound.
@@ -297,12 +468,34 @@ pub fn sha512(bytes: &[u8]) -> Sha512Digest {
     Sha512Digest::from_bytes(hasher.finalize())
 }
 
+/// Compute the SHA-384 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated).
+///
+/// Prefer [`try_sha384`] for new callers and streaming interfaces.
+#[must_use]
+pub fn sha384(bytes: &[u8]) -> Sha384Digest {
+    let mut hasher = Sha384Hasher::new();
+    hasher.update(bytes);
+    Sha384Digest::from_bytes(hasher.finalize())
+}
+
+/// Compute the SHA3-512 digest of `bytes` (FIPS 202 algorithm; not CMVP-validated) and write the
+/// 64-byte result directly into caller-owned storage `out`.
+///
+/// Internal sponge state and staging buffers are scrubbed on drop (safe-Rust best effort) so
+/// callers combining secret material can target a drop-scrubbed output buffer without copying
+/// through an unguarded digest value.
+pub fn sha3_512_into(bytes: &[u8], out: &mut [u8; 64]) {
+    let mut hasher = Sha3_512Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize_into(out);
+}
+
 /// Compute the SHA3-512 digest of `bytes` (FIPS 202 algorithm; not CMVP-validated).
 #[must_use]
 pub fn sha3_512(bytes: &[u8]) -> Sha3_512Digest {
-    let mut hasher = Sha3_512Hasher::new();
-    hasher.update(bytes);
-    Sha3_512Digest::from_bytes(hasher.finalize())
+    let mut out = [0u8; 64];
+    sha3_512_into(bytes, &mut out);
+    Sha3_512Digest::from_bytes(out)
 }
 
 /// Compute a streaming domain-separated SHA-512 digest over a validated NUL-terminated
@@ -830,156 +1023,181 @@ mod tests {
         }
 
         // Precomputed against an independent OpenSSL / Python hashlib implementation.
-        let corpus: &[(usize, &str, &str, &str)] = &[
+        let corpus: &[(usize, &str, &str, &str, &str)] = &[
             (
                 0,
                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
                 "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
                 "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
             ),
             (
                 1,
                 "9d1e0e2d9459d06523ad13e28a4093c2316baafe7aec5b25f30eba2e113599c4",
+                "7d5d757ae15b98de35a81e794a617420734f4ab8ef87622a104bbfe5c299132ebc15b0e415f3c1db8d4e10e9afd15458",
                 "9f7102ccf37b042af0a2f9d84ff258807b205c5c0d99da7ccd44ce0e7ee4d27465c19f66198a2afef699e0db38b5dfca0437df66e7f9140612296930a4881b2c",
                 "e3c07e0dcd7b408668e011ad21385f8b74b384162f409cea0639b7672e30acf6d0b98141e35ee6316c3dce1014cea2acad2844e047a0a95e581a1d13c5329da8",
             ),
             (
                 2,
                 "b2e389f259b2094efe9ff16044c9e8a2b9f6159b13efad78dbee7fe90523d429",
+                "9e0b5e247b861aa3f012cf247d38ff411691ce7e9280701756308bc7a5b51ed7a3b1848ab3b03f5c46f4f9b48d3fb775",
                 "37f8acd56b6529e6426783a0d0f34e521d637b451ec955b4bb908d55d326dc9da6cb6df6e4b6814e1185b4e47dd739c4aac0b831a7ed42e80c45c16465e87a6c",
                 "e911ed3addb64e6d19d65fe32366ca14224a1372cdc542f02ef3df0a2a090ad23804ee3c5a6c8b96b19fee707866305038f033f2858c005cd20d4961d91e398c",
             ),
             (
                 7,
                 "fe500bd0c8c73cf0c5a28cb48312fb4937a7b6ca862f9f42b9fde1f8fd0a58c3",
+                "8a13ae598f3605357af04abe22c33b7a70ccbddccd0db65306dc5bff3a26b78c7eed90f5766e376f1876227e68916441",
                 "4272500877c94e7a1817d1682137ef7145ca88c3680de9c2e82b11e51977ca9f83d14382749b7c559b586cde23609b23930b1269560b93633ccb768b0a2de41a",
                 "b9f65fccc9b50d53f0621318054269d169140a6d2b0f3e4b999f8db1955b24e8f06611b0afbaf7208e6898e274e898cc435b943da8557759e4e5a4c6033e9a4d",
             ),
             (
                 15,
                 "a135fb6cff411ce7686661e59f4724af91b7ae644aee65d04320a2a5b04acbb6",
+                "57cbe50d4d5bc9fe85bb4259144b0fcd6431d049eee684c55d713ab022acf19197bab227883ddd6027d7bfbd38395f78",
                 "6b414e2824ab38e0dbbc111254a5df62f08002c908f6a4c6e0c54bd99ba03d6d35bde638b12df130de32ee7a74d20e61d653cdb492a7215a44e9e2182d861c9e",
                 "7dc843cca83c7f223671699241d167b106187908b48ed69436db16b0fc3cd68872de7ddae4385e8c57fbf72bbd3e3ff75187ae70651bf88a1e81a5cc5bcc99bf",
             ),
             (
                 31,
                 "2cd076b75dc2a82643fea5d92bc75d801b3ed70c89d72c8426ff761772890768",
+                "933f25a3c069282fe06bb9965409a117a578abd8a27a018f5ce721ba8a3eb4a54d5e86bffd91cff686bfb490031f99ba",
                 "92e96f86743b03d7469300d229022ff91aec59575c64fd5639a21be0b37c19db91dd0ad179fcb6e58ba6a1899e86195ff7ff4214f5d1833605765a8ba2ed5b0c",
                 "6cfa4d1e9471be5e6cc0425cc02a4b9f9eb05cdf29952dfb87c5875b6c2a7446ac0efb0718f4a0203a17fc67dcbfca9e3be7f168025407ba66ae404b4489af24",
             ),
             (
                 55,
                 "ef78f9727a25b6323f4ddfc1697fd8141720daf4fb25e704d8180719027cfbbe",
+                "cd37ece13bf7548186a5388e394bf805143ae5823021a6dbbeed029fc14a05876b14229f52f8847a9cfc1b7268038be1",
                 "5db1ca5efe09fa854751368411974b6143b5e9c3232f790d54945d794b7543caa5700d7b5d0dc06a3f6acf934c1f1876c158cb9102e763ac87959b6011bc9f1c",
                 "9ffced81933609a343481e3880e74bbdeaccf9d0cddbe06853d717e84d1214d373eb3e26b0701dc461a6277ba611cc81a2079abe4c15a463c6371bc86794ca2b",
             ),
             (
                 56,
                 "b5d0510be758a696c7531d5a68389070640a8621e53e7204729ca46799a0470e",
+                "bf41c7c6624fd856bc33945fc62dd87076b205b5bec4149dfbba2377d320ca5af4cb5a5a15a85ffb17986213e0496c31",
                 "d32250212e362d616ba097fa4562f48da6651893a142f51a7aec7c321c46fe779c406d261e347fbdc9cb5a9858fa46bb52a62d4bac3fd935270d9eb4070b9a01",
                 "22ab8b1f591c5a40ae22fc7c6d7bae027528e97a0b5a91f5f320aba1311c4228eb435ce9b2e7ad95fb45a317952f15a27dbe463e123bbf11a4e76ab1661af824",
             ),
             (
                 63,
                 "ea941ded3e82cd2699de4837e2ff06d074e5c6bdf543d04cf268ff5510a5de41",
+                "d92a89c28bdbb0bd0ee4ad4d2c3470efb1baadf0e51f4ab93f49c4992191b005066422becacaf86b37b80507b9058e7c",
                 "ec9fcb87e97e9317bde417a9bcbbdaebcb8d9278eca2220bf80999883a192dcb3f60cff1e8a5d6d2da7e30cb7540a08ce8b2cf1a9fecd16c3463731a024a820c",
                 "89fdd73940a513a148abff0d1d1e4b5f1e1a715a3947d82ed94ef3a3a518f7090472f28a1b8dfa3613744120ef42ca29b88d207eb847b0776e465ef007c7a3dc",
             ),
             (
                 64,
                 "2e1d064ac109719f56ec15dd4a737863f644c3f5ba3c00b183648126f26cc03c",
+                "57ff1f7f908a1a6c8251fe57ad55f66d2a126679485c80c8ee2ff3ee20f4925ecedde8d85fafc0f169b076145b51c53a",
                 "11cc5b21a3ee070b9cd91a3051a985decb9a41a17cca22ccee6f400d89062d17fdb8780d94c3d0b1949d5fddef27c4753df999eb93135b46823cf5a46f976ef6",
                 "cc07c7b4f82602b2c1ea2c09bd0f9f387750c54b8180ba356034c579949a3637be52788f612c600b5dbb076a1888bc65bd4c06b53c5311e90987149f76336b5a",
             ),
             (
                 65,
                 "4a697c1d58bb542d29d8b463aca87e57c6325bcf83095b7c2bc0557560bb2e1f",
+                "880ff9d3d84e3878af8c714ecbc7de94b4910f1d1e9040a4231b00d463c1725cc5d56735df209d85da719a673c6eba68",
                 "06b613c9e3afc4ebf240513a7efc9580203b62c75fac798088db66c4483fcf519d3e8ed0ad8d21e0f917523eccaffc9bdb31896ae9fcb1b68c3a829ad57ec6a8",
                 "795bb47e0157f3dcec61d4784be10eedc12b54dad18148673c1186710509c07ac3434529b8ad3f9a3cc6d2e90e5f0b2426f387752003b58486dcf66926f60431",
             ),
             (
                 71,
                 "8f3e9a9daaeb2479ecd5a80bed5f31d3061ceb0c0c47237d9309722895aebc4b",
+                "222bdb7cd4e67312074273e6d768cf2b6e9cd0222ea807d19ebe861c81f5db9983231625639b64e2b957573e7489209b",
                 "7774c46a33940ab3594ce612aab994b2a99be685ffe8ba0e8c7cc877e3429069f644e9f7c74dd21ff58d30ad0f62abe0d88e2bbbeec831238590f91c0a9c5302",
                 "9f94e3751aad729c00ef0c14c4b07ec761089fb79f1d4d11dfc30ed42574bdd4b8f3aa1597945b98e33ac28d895ff9d2ce818427c83e8cd2541528e99ead00a5",
             ),
             (
                 72,
                 "dd1bb338b03a9ed6db038262d1b0fc4c711126b800567dab09ecb143f976a6d2",
+                "50419e95a1255eccdbc49bc66ba3b16073c1304155e42c450e172de3496d5103d8dc4035e8b08d35cfcc4e3807528bf7",
                 "3282e5a7efb886cb94d336937594971aa135b72b16b4be02dc677e579c5d2a06b8d2341dc1482cf9c067bcee776b02cee981bec0ae75c7e6706cf2f16bebf338",
                 "9765c2cb003c9a2a0999cb78a5c21ae52768b9a6d767ffb186781336573f29fbfb293bc97e269e1deb4006713d5443c66f391c5f68e02fafd52870bfc4a2f1f1",
             ),
             (
                 73,
                 "0310b9c8ea695aef11952885f9cc02ec21c241f8907245e15c97d0d01a80f887",
+                "c9a1ba3b23b3bc5adee957865a716dee5218c938075c789d72c9d98292c778fc7bb793e23f5f0e3fc712da304a74dfe0",
                 "58fc86481c45c2b6408d5fc290fb7c4fc37c01eb8fe96ef384d864d14e8a694ff31057dc0c087db3c2465049ea744ca0b246a1f910aff5fc767b83232c465967",
                 "b0322ed49b67c8995685cfd3b20d99630f675a244da1eebee3f60f36d67a04c17a2b1b3e4dd8ad5cee36e60b55a60408e0e96c1275ce41e0609382e31aab5a83",
             ),
             (
                 111,
                 "7bc804b15b15566056ac594bc17ae333841a98138c1e2be853c28b971f27cd6f",
+                "1337e9bf447e6c4d6f405c7a36efec5d7ad8d4eb0664603a736a4c7217bc2d09278c42cab066f7c799b450ba5733c6fd",
                 "62da92151182fa3b6fd9b3b24f0eca569807ca8fa09771bf6c61c937bc583047175403c76aa35be5a489327062e41bd1badd819e11b9ca48f1d183d0a80a5d78",
                 "dedca15e99b154303c9fcc1e4071b3254e54215b716b018c830cdf3edaf998deb3eb7fd3e4fca690d9f71722ef6551c050355ded41aace357bbec9eff79ffb40",
             ),
             (
                 112,
                 "88c9e8e97cf45959092295b83546e513d627af4112f7d5415bcda054443f79f4",
+                "52002141a668679eebddfb766dc0d5be5f3837d5bff9a4ac95d2adf977803d8e9727fb4233377b3a3d05526c3722b887",
                 "bf7ecb116e29c7b459a379090a0494936483b00422d8374300c6c0d46d47220f0763783ada531570e5ee5a9bcd3b1d5858aabcdca53a7da6714bee9cf922274a",
                 "448fba18f3976f3cb5f41e017647e8db3d2dc4c9127f5e32e173179b5cc9ad184cfdffca73de47c3f521d4e36ce1d9d0ec2845087b6be47cd17d91ecd28c4dc6",
             ),
             (
                 127,
                 "09a3ad9bda13d190a22e881fda56a55b212429c6b6a5f691dd9837a7d767b9be",
+                "46b8719085472088ace4667256c6975b4ab2f9bf23ebe0f2be10f7a69f7e24259bb11ee73cecc3e79f4c53f87803a833",
                 "1b68b263e5752cf5c3e5ef267ea8d8e0c195b49c906e194b46f4f98048fdc181e2dd08c552b5d4ce6780792e693942b754a742677fff1ff5cf855a99d9ad29c0",
                 "ba1101181889f5cf67f8abe15d53e2f3a75510e63e20c5d8418a1a7a13e3bb94b8da76cedfc0a0ce3b4e8a20b5b297150b373fb46a44f055ac101a3d1b5fe647",
             ),
             (
                 128,
                 "fa0e31e9e01ecc6c9475d0bb08e99e5776cfed0beaa5e824ef16188a9c56cf54",
+                "b5658bea554f72f74b44154ccf29c65c21700e41c51893c7282b102330218e3579308104338a66e14f5f3e4340dd4ad9",
                 "9317764228210562b2b0abd0e97bedd1a842dfeb13dcf62e26aca799095f68b7ae824814f8b4b5bab0c8724b407182618d09ac53ab82b9c992a8068bb1450ec3",
                 "7ace9184ec43bf627abcd2c32706276ad648459a86cdbd627dc1bfb515bddcde1c744262d9b4152a35e526d280e98da5d5bc6dc68ef76927e60ae1385dec53e4",
             ),
             (
                 129,
                 "16f8b77850eb5bd27efe2a0b83268bd40ea4c20199ebe1acfada23a23e93b6ea",
+                "607b64c58a2d18be45968627d5f66845723e28e0ebb2f513dc8aa3b6315887e970b916aa1c1edd319c5cc3b0104194c8",
                 "47f41bb9b1f361c10261d4404a9edc0cc361ebbef9c201c948bb4dc1e8baae9c03ab4f8a807aa30e4091a5a68aa637a3057c71dfb160ee165624a3b7f2d35b0e",
                 "2743e546df3eca5453a9090084a617f59ebac9d061fc837930e3cadffd5d43bf4761dd0a217c5f6b7a85a2c99630be4c0e5c311373dc44e80d53d005fae17ecc",
             ),
             (
                 135,
                 "4126a1b775c7b67b53092195d11a4b901f03432319878c16a85893015b7db710",
+                "4f851f1b444e3428c7d730116872e46a6355f3fe803b1f267d78987e24a6e3551333c064e96c26524bba04273a32b54e",
                 "6a1e2c92800a35edfc6ce85a43b6c1d37fa417f141c297bd9f813772cf055ec392ce797c496a60788f39b23f6766f4ee042110bb579a671a82dacf9b767c5699",
                 "1804d298eefd46bb62bc9a65e7dcdb29cc20ebc85f5b012bfda0d21c168a61ea94d66cb90655b3e1df17881248d7fab04668337a9ed90c5e455171d375d3254f",
             ),
             (
                 136,
                 "83b5da2b64c3e57c8394d2baeb57f8758c8e2c6dbee3eed5b0c583b47885a25c",
+                "b0cdbeabb90619fc4c5385329e9aa8d119fa2decce67eb48981be930747d402e9da515bcc2ce4b3904fe79bf7a0386e7",
                 "0434e16380cc2a672d4b0a3c913e2f6b5f5d6e642ca1e6957bc6a7f202df07458bf36aba485bad8deaba140e286fd1d0ae48aa0bd04639743837182b0d84ad73",
                 "5badb5cdac4bc4be75fd7aa3e69d9ea1d5d390aa8dbf3999804d282466d3c6c48565a6b79bb056fdee4fde50e4cc8929cc74e32525940eb2bbe657d60be7fa19",
             ),
             (
                 137,
                 "b4d35a6ed8542030f916756f21bf2108fcb98ae0aa181109416cedd724b6a6eb",
+                "0ce6c97b4539e10bc55aa1b4a832b82d2cd27e9a0a17e70bcec36fa4dc1fed231c408afb3c99aa9ece8cbea2b2631556",
                 "857fd7de398449298ed0e77588208ef5375696aa6591f96c5f13322f91720513d46a0f4fd857b68d3e90135cf78ffc3f7ae2d9d18434753db06b1737a804c622",
                 "edcd6ef5f0e0ee4741e028b29070caa209350d359d98190425fead7d02e447b5ccc1e17e491e531bd2ad9c536dbf32bc95f4e7585df9205e259d3424510d8ec1",
             ),
             (
                 255,
                 "ed862d9377c454d98de8739cdae4d993c367060ce2a6daef47656a7b6489ec22",
+                "7a93283fc211a39f68df7fab65919de48e9752faf8531c1764b82835deee0734866b36b13e0c69d7c7102dd06e4760d2",
                 "6bacdbd764176fb65f0299c41e04215f596933e272609f9e9db3065993909e478a1d49e7071dbb13f532950e3e79feae608b1acae20b347a5d0bd19840ced3e3",
                 "52c167c9f74872c9a64ba0d9c75e2e212b35225925c28bd98ab753493dd56235ce1fa4f1c560a4fcf1cc9c104af88ba7270cd2ccd9de2bf2a7b7f0570572c38d",
             ),
             (
                 513,
                 "4132347cf09abd5bbf3c903f2b5c54b27b8aedaa3fe7b1ef1488d642d3b26ce4",
+                "f0c2eede28a3cf4bd52dc9227dd5761f40889801ed2fd4921e2f7cb0437a91743c626a1b13b4afbc85f88dd3296894bf",
                 "515754a267895c2443a39a89495d654936d43bafd61fb447f2ba68f759fbf55a937ed1b2fd201e32a2d65cacea702f025e37ab5bb886ee0bcfa66ead6f25b846",
                 "31ffd30c0c58624e55518454ebb4eb486c94c2e00214c16d4098639fc2610f7dee0cad6d1b3a6d3ae9cfac9eaf0e755e095458f90aa59153d4bc5f963be91aac",
             ),
         ];
 
-        for &(len, expected_256, expected_512, expected_3_512) in corpus {
+        for &(len, expected_256, expected_384, expected_512, expected_3_512) in corpus {
             let msg = xorshift64star_bytes(len);
             assert_eq!(sha256(&msg).to_hex(), expected_256, "sha256 len={len}");
+            assert_eq!(sha384(&msg).to_hex(), expected_384, "sha384 len={len}");
             assert_eq!(sha512(&msg).to_hex(), expected_512, "sha512 len={len}");
             assert_eq!(
                 sha3_512(&msg).to_hex(),
@@ -991,7 +1209,8 @@ mod tests {
                 let mut h256 = Sha256Hasher::new();
                 let mut h512 = Sha512Hasher::new();
                 let mut h3 = Sha3_512Hasher::new();
-                for chunk in msg.chunks(chunk_size) {
+                let chunks: alloc::vec::Vec<&[u8]> = msg.chunks(chunk_size).collect();
+                for chunk in &chunks {
                     h256.update(chunk);
                     h512.update(chunk);
                     h3.update(chunk);
@@ -1000,6 +1219,13 @@ mod tests {
                     Sha256Digest::from_bytes(h256.finalize()).to_hex(),
                     expected_256,
                     "streaming sha256 len={len} chunk={chunk_size}"
+                );
+                assert_eq!(
+                    try_sha384_parts(&chunks)
+                        .map(|d| d.to_hex())
+                        .unwrap_or_default(),
+                    expected_384,
+                    "streaming sha384 len={len} chunk={chunk_size}"
                 );
                 assert_eq!(
                     Sha512Digest::from_bytes(h512.finalize()).to_hex(),
@@ -1294,6 +1520,113 @@ mod tests {
         assert_eq!(alloc::format!("{domain:#?}"), "Sha256DomainHasher { .. }");
         let _ = domain.try_finalize()?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn sha384_and_multi_part_helpers_match_fips_180_4_vectors() -> Result<(), DigestError> {
+        assert_eq!(
+            sha384(b"").to_hex(),
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+        );
+        assert_eq!(
+            try_sha384(b"abc")?.to_hex(),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+        let two_block = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        assert_eq!(
+            try_sha384(two_block)?.to_hex(),
+            "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+        );
+        assert_eq!(
+            try_sha384_parts(&[&two_block[..19], b"", &two_block[19..71], &two_block[71..]])?,
+            try_sha384(two_block)?
+        );
+        assert_eq!(
+            try_sha512_parts(&[&two_block[..19], b"", &two_block[19..71], &two_block[71..]])?,
+            try_sha512(two_block)?
+        );
+        assert_eq!(
+            try_sha384_with_max_bytes(b"abc", 2),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(
+            try_sha384_parts_with_max_bytes(&[b"ab", b"cd"], 3),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(
+            try_sha512_parts_with_max_bytes(&[b"ab", b"cd"], 3),
+            Err(DigestError::InputTooLong)
+        );
+        let mut out512 = [0u8; 64];
+        try_sha512_parts_into(
+            &[&two_block[..19], b"", &two_block[19..71], &two_block[71..]],
+            &mut out512,
+        )?;
+        assert_eq!(out512, *try_sha512(two_block)?.as_bytes());
+        let mut out384 = [0u8; 48];
+        try_sha384_parts_into(
+            &[&two_block[..19], b"", &two_block[19..71], &two_block[71..]],
+            &mut out384,
+        )?;
+        assert_eq!(out384, *try_sha384(two_block)?.as_bytes());
+        let mut out_sha3 = [0u8; 64];
+        sha3_512_into(two_block, &mut out_sha3);
+        assert_eq!(out_sha3, *sha3_512(two_block).as_bytes());
+
+        let mut untouched512 = [0xCCu8; 64];
+        assert_eq!(
+            try_sha512_parts_into_with_max_bytes(&[b"ab", b"cd"], &mut untouched512, 3),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(untouched512, [0xCCu8; 64]);
+
+        let mut untouched384 = [0xDDu8; 48];
+        assert_eq!(
+            try_sha384_parts_into_with_max_bytes(&[b"ab", b"cd"], &mut untouched384, 3),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(untouched384, [0xDDu8; 48]);
+
+        // Sha512StreamHasher matches single-shot try_sha512 across arbitrary slice splits,
+        // latches overflow, and keeps Debug formatting opaque.
+        let mut stream = Sha512StreamHasher::default();
+        assert_eq!(alloc::format!("{stream:?}"), "Sha512StreamHasher { .. }");
+        stream.try_update(&two_block[..19])?;
+        stream.try_update(b"")?;
+        stream.try_update(&two_block[19..71])?;
+        stream.try_update(&two_block[71..])?;
+        assert_eq!(stream.try_finalize()?, try_sha512(two_block)?);
+
+        let mut bounded = Sha512StreamHasher::with_max_bytes(3);
+        bounded.try_update(b"ab")?;
+        assert_eq!(bounded.try_update(b"cd"), Err(DigestError::InputTooLong));
+        assert_eq!(bounded.try_finalize(), Err(DigestError::InputTooLong));
+
+        // NIST FIPS 180-4 SHA-384 1,000,000 'a' long-message vector.
+        let one_million_a = alloc::vec![b'a'; 1_000_000];
+        assert_eq!(
+            try_sha384(&one_million_a)?.to_hex(),
+            "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985"
+        );
+
+        // NIST SHAVS §6.4 iterated-hash regression checkpoints for SHA-384 (2 x 1000 rounds),
+        // cross-checked against OpenSSL / Python hashlib.
+        let mut seed = try_sha384(b"munio-fips-180-4-sha384-shavs-seed")?;
+        let expected_checkpoints = [
+            "6e31f15b80f1755d41bfebbd4a418cfd99b3f78be47e76da46fd4e6967e76cb2b305e938ccb7ecb11404ff07fe9fdd78",
+            "e0b7b93e7cbb6047f568122e3164c59017d4f225bd303035849c5417fb7bb8f5c5e1a07dbe4614ef6916ef8281982330",
+        ];
+        for expected in expected_checkpoints {
+            let mut md = [seed, seed, seed];
+            for _ in 0..1_000 {
+                let next =
+                    try_sha384_parts(&[md[0].as_bytes(), md[1].as_bytes(), md[2].as_bytes()])?;
+                md = [md[1], md[2], next];
+            }
+            seed = md[2];
+            assert_eq!(seed.to_hex(), expected);
+        }
         Ok(())
     }
 }

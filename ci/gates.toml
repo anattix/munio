@@ -123,9 +123,18 @@ paths = [
     "crates/munio-contracts/src/plan.rs",
     "crates/munio-contracts/src/protection.rs",
     "crates/munio-crypto/src/digest.rs",
+    "crates/munio-crypto/src/registry.rs",
+    "crates/munio-crypto/src/roles.rs",
     "crates/munio-crypto/src/sha256.rs",
     "crates/munio-crypto/src/sha512.rs",
     "crates/munio-crypto/src/sha3.rs",
+    "crates/munio-crypto/src/verify.rs",
+    "crates/munio-custody/src/kdf.rs",
+    "crates/munio-custody/src/keyset.rs",
+    "crates/munio-custody/src/mne.rs",
+    "crates/munio-custody/src/protection.rs",
+    "crates/munio-custody/src/secret.rs",
+    "crates/munio-custody/src/sign.rs",
     "crates/munio-evidence/src/base64.rs",
     "crates/munio-evidence/src/ocsf.rs",
     "crates/munio-evidence/src/verifier.rs",
@@ -207,7 +216,7 @@ provisioning_network = "declared-mirror"
 precondition = "locked-toolchain-and-offline-metadata-cache"
 required_at = ["every-change", "release"]
 expected_exit = 0
-allowed_crates = []
+allowed_crates = ["munio-custody"]
 
 [gates.rustdoc]
 commands = [
@@ -215,6 +224,14 @@ commands = [
     ["cargo", "doc", "--workspace", "--no-deps", "--all-features", "--locked"],
 ]
 rustdocflags = "-D warnings"
+network = "none"
+provisioning_network = "declared-mirror"
+required_at = ["every-change", "release"]
+expected_exit = 0
+
+[gates.crypto_differential_vectors]
+command = ["cargo", "nextest", "run", "--locked", "-p", "munio-crypto", "-p", "munio-custody"]
+owner = "security"
 network = "none"
 provisioning_network = "declared-mirror"
 required_at = ["every-change", "release"]
@@ -255,6 +272,12 @@ harnesses = [
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_confined",
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_full_length_bounds",
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_segment_reserved_names",
+    "munio_crypto::registry::kani_proofs::kani_negotiate_never_selects_reduced_suite_without_verified_exception",
+    "munio_crypto::registry::kani_proofs::kani_protected_class_never_accepts_non_mne3_or_exception",
+    "munio_crypto::registry::kani_proofs::kani_suite_parse_roundtrip_and_profile_binding",
+    "munio_custody::mne::kani_proofs::kani_sender_nonce_sequencer_strictly_monotonic_and_latches",
+    "munio_custody::protection::kani_proofs::kani_production_stop_gate_never_seals_protected_class",
+    "munio_custody::secret::kani_proofs::kani_ct_eq_matches_byte_equality",
     "munio_evidence::base64::kani_proofs::kani_base64_decode_no_panic_and_canonical",
     "munio_evidence::base64::kani_proofs::kani_base64_encode_decode_roundtrip",
     "munio_evidence::verifier::kani_proofs::kani_days_from_unix_epoch_matches_gregorian_reference",

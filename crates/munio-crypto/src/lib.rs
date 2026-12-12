@@ -1,9 +1,11 @@
-//! Pure-Rust cryptographic digest primitives and domain-separated hash helpers for Munio.
+//! Pure-Rust public cryptographic primitives, closed suite registry, role boundaries,
+//! and strict AND-signature verification for Munio.
 //!
-//! `munio-crypto` is `#![no_std]`, forbids `unsafe` code, and provides a provisional pure-Rust
-//! implementation of the SHA-256, SHA-512 (FIPS 180-4 algorithms), and SHA3-512 (FIPS 202
-//! algorithm) specifications without external C FFI dependencies. This provisional backend is
-//! **not CMVP-validated** and precedes formal cryptographic provider ratification under RFC-0002.
+//! `munio-crypto` is `#![no_std]` (with `alloc`), forbids `unsafe` code, and provides pure-Rust
+//! digest primitives (SHA-256, SHA-384, SHA-512, SHA3-512), the closed cryptographic profile and
+//! suite registry, the closed 19-role crypto boundary matrix, and strict AND-verification of
+//! composite co-signatures with zero external C FFI dependencies. This provisional digest backend
+//! is **not CMVP-validated**.
 //!
 //! # Example
 //!
@@ -25,10 +27,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod digest;
+pub mod registry;
+pub mod roles;
 mod sha256;
 mod sha3;
 mod sha512;
+pub mod verify;

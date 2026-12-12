@@ -26,6 +26,35 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Closed cryptographic profile, suite, domain, assurance-label, signed governance witness, and
+  stop-gate registry (`munio-crypto::registry`: `CryptoProfile`, `SuiteCategory`,
+  `StopGateLimitation`, `SuiteAvailability`, `SuiteId`, `EnvelopeSuite`, `SignatureSuite`,
+  `SignatureDomain`, `AssuranceLabel`, `ExceptionScope`, `VerifiedProfileSelection`,
+  `VerifiedProfileException`, `PolicyDecision`, `CryptoPolicyError`, `validate_envelope_policy`,
+  `validate_signature_policy`, `preferred_suites`, `negotiate_suite`), nineteen-role crate-boundary
+  register and public verifier trait (`munio-crypto::roles`: `CryptoRole`, `RoleOwner`,
+  `ArtifactCryptoProfile`, `SignatureVerifier`), policy-bound domain-separated AND-semantics
+  co-signature and governance witness verifier (`munio-crypto::verify`: `CoSignatureEnvelope`,
+  `ComponentSignature`, `TrustedComponentKey`, `PolicyVerifyError`, `GovernanceVerifyError`,
+  `encode_signature_preimage`, `encode_profile_selection_record`,
+  `encode_profile_exception_record`, `verify_profile_selection_envelope`,
+  `verify_profile_exception_envelope`, `verify_cosignature_envelope_with_policy`), and FIPS 180-4
+  `SHA-384` support (`munio-contracts::digest::Sha384Digest`,
+  `munio-crypto::digest::{sha384, try_sha384, try_sha384_parts, try_sha512_parts}`).
+- Dedicated secret-bearing custody crate (`munio-custody`, `#![no_std]`, `#![forbid(unsafe_code)]`,
+  sole workspace crate allowlisted for `munio-contracts/custody-seal-gate` and sole call site of
+  `AssertedCustodySeal::ASSERTED_SEAL` / `Sealed::seal_with_assertion`) providing redacted
+  scrub-on-drop secret buffers and constant-time equality (`munio-custody::secret`), pure-Rust
+  RFC 2104 `HMAC-SHA-512`/`HMAC-SHA-384` and RFC 5869 `HKDF-SHA-512`/`HKDF-SHA-384`
+  (`munio-custody::kdf`), full `MNE-01` hybrid KEM combiner, key schedule, monotonic latching sender
+  nonce sequencer, confirmation MAC, chunk AAD, and atomic `seal_envelope`/`open_envelope`
+  (`munio-custody::mne`), tenant- and suite-bound recipient custody key-sets with monotonic epoch
+  rotation (`munio-custody::keyset`), composite co-signature signing (`munio-custody::sign`), and
+  the fail-closed protected-payload sealing boundary with `ProductionHqcStopGate`
+  (`LIM-PROTECTED-CLASS-HQC`, exit code `8`, `munio-custody::protection`), backed by six new
+  bounded Kani proof harnesses in `ci/gates.toml`.
+- Operator CLI cryptographic inspection, policy validation, and suite negotiation commands
+  (`munio self crypto {profiles, inspect, validate, negotiate}` in `munio-cli`).
 - Embedded fail-closed authorization policy decision point (`munio-authz`) depending exclusively on
   `munio-contracts` with a caller-supplied SHA-256 hasher, ordered pre-evaluation admissibility
   gates (schema/hierarchy/cycle/nil-tenant/cross-tenant-parent-and-reference/caller-invented-context
