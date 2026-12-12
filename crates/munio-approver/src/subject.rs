@@ -229,6 +229,8 @@ impl fmt::Display for AttestationSubjectType {
 pub struct AuthorizationSubjectInput {
     /// Unique ceremony identifier.
     pub ceremony_id: String,
+    /// Canonical logical operation identifier bound cryptographically into the subject.
+    pub logical_operation: String,
     /// Fresh base64url/base64 ceremony nonce (non-empty printable ASCII without whitespace).
     pub nonce_b64: String,
     /// Owning tenant identifier.
@@ -329,6 +331,11 @@ impl AuthorizationSubject {
         if !is_canonical_identifier(&input.ceremony_id) {
             return Err(ApproverError::InvalidSubject(
                 "ceremony_id must be a canonical identifier",
+            ));
+        }
+        if !is_canonical_identifier(&input.logical_operation) {
+            return Err(ApproverError::InvalidSubject(
+                "logical_operation must be a canonical identifier",
             ));
         }
         if !is_valid_token(&input.nonce_b64) {
@@ -446,6 +453,10 @@ fn encode_subject_mcj1(input: &AuthorizationSubjectInput) -> Result<Vec<u8>, App
     map.insert(
         String::from("ceremony_id"),
         JsonValue::String(input.ceremony_id.clone()),
+    );
+    map.insert(
+        String::from("logical_operation"),
+        JsonValue::String(input.logical_operation.clone()),
     );
     map.insert(
         String::from("nonce_b64"),

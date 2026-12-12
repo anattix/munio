@@ -33,9 +33,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `ComponentCustody` enforcement rejecting management-plane software keys and classical-software
   hybrids, canonical `ApproverSetSnapshot` and `ApprovalPolicy` digests with monotonic epoch floors,
   explicit `CeremonySession` state transitions (`Prepared -> Reviewed -> Activated -> Signed ->
-  Verified -> Consumed`) with independent `CompiledPlan` digest re-verification and live hardware
-  activation proofs, custody-backed composite co-signing (`CustodySplitSigner`), and distinct-human
-  quorum verification (`verify_quorum`) with `ReplayGuard` single-use consumption tracking.
+  Verified -> Consumed`) with independent `CompiledPlan` digest re-verification and approver-local
+  hardware activation proof verification inside `CeremonySession::activate` (not carried in
+  `CoSignatureEnvelope`), split-custody hardware composite co-signing
+  (`HardwareSplitApproverSigner`), and distinct-human quorum verification (`verify_quorum`) with
+  executor-pinned roster/policy digests, independent epoch floors, expiry-enforced single-use
+  consumption, and label-independent `ReplayGuard` replay tracking.
 - Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
   implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
   bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and

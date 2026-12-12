@@ -93,9 +93,14 @@ impl HardwareActivationPolicy {
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::InvalidPolicy`] if `require_per_signature_presence` or
-    /// `require_certified_non_exportable` is disabled.
+    /// Returns [`ApproverError::InvalidPolicy`] if `require_pin`,
+    /// `require_per_signature_presence`, or `require_certified_non_exportable` is disabled.
     pub const fn validate(&self) -> Result<(), ApproverError> {
+        if !self.require_pin {
+            return Err(ApproverError::InvalidPolicy(
+                "PIN or equivalent user verification cannot be disabled",
+            ));
+        }
         if !self.require_per_signature_presence {
             return Err(ApproverError::InvalidPolicy(
                 "per-signature hardware presence cannot be disabled",
@@ -254,7 +259,7 @@ impl ApproverEnrollment {
         })?;
 
         let baseline_custody = HardwareActivationPolicy {
-            require_pin: false,
+            require_pin: true,
             require_per_signature_presence: true,
             require_certified_non_exportable: true,
             allow_local_sealed_pq_software: true,
@@ -473,14 +478,19 @@ pub struct ApproverSetSnapshot {
 impl ApproverSetSnapshot {
     /// Construct a canonical snapshot sorted stably by `(principal_id, key_id)`.
     ///
-    /// Enforces globally unique composite `key_id` values and computes `approver_set_digest` as
-    /// `sha512(MCJ-1(snapshot))`. Multiple keys bound to the same human principal are allowed and
-    /// collapse to a single distinct eligible human for quorum counting.
+    /// Enforces globally unique composite `key_id` values, globally unique component `key_id`
+    /// values, and globally unique component `(algorithm, public_key)` pairs across **all**
+    /// enrollments (both active and revoked, preventing hardware-identity aliasing and
+    /// revocation-alias bypasses), and computes `approver_set_digest` as
+    /// `sha512(MCJ-1(snapshot))`. Multiple distinct keys bound to the same human principal are
+    /// allowed and collapse to a single distinct eligible human for quorum counting.
     ///
     /// # Errors
     ///
     /// Returns [`ApproverError::InvalidEnrollment`] if `enrollments` is empty, contains duplicate
-    /// composite `key_id` values, or has zero active (non-revoked) eligible humans.
+    /// composite `key_id` values, reuses any component `key_id` or `(algorithm, public_key)`
+    /// across enrollments (including revoked entries), or has zero active (non-revoked) eligible
+    /// humans.
     pub fn new(mut enrollments: Vec<ApproverEnrollment>) -> Result<Self, ApproverError> {
         if enrollments.is_empty() {
             return Err(ApproverError::InvalidEnrollment(
@@ -494,12 +504,29 @@ impl ApproverSetSnapshot {
         });
 
         let mut seen_key_ids = BTreeSet::new();
+        let mut seen_component_key_ids = BTreeSet::new();
+        let mut seen_component_public_keys = BTreeSet::new();
         let mut eligible_humans = BTreeSet::new();
         for enrollment in &enrollments {
             if !seen_key_ids.insert(enrollment.key_id.as_str()) {
                 return Err(ApproverError::InvalidEnrollment(
                     "duplicate composite key_id in approver set snapshot",
                 ));
+            }
+            for component in &enrollment.components {
+                if !seen_component_key_ids.insert(component.key_id.as_str()) {
+                    return Err(ApproverError::InvalidEnrollment(
+                        "duplicate component key_id across enrollments in approver set snapshot",
+                    ));
+                }
+                if !seen_component_public_keys.insert((
+                    component.algorithm.as_str(),
+                    component.public_key.as_slice(),
+                )) {
+                    return Err(ApproverError::InvalidEnrollment(
+                        "duplicate component public key across enrollments in approver set snapshot",
+                    ));
+                }
             }
             if !enrollment.revoked {
                 eligible_humans.insert(enrollment.principal_id.as_str());
@@ -546,6 +573,8 @@ impl ApproverSetSnapshot {
 
         let distinct_eligible_humans = eligible_humans.len();
         drop(eligible_humans);
+        drop(seen_component_public_keys);
+        drop(seen_component_key_ids);
         drop(seen_key_ids);
 
         Ok(Self {

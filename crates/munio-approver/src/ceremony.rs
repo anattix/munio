@@ -15,7 +15,7 @@ use munio_contracts::digest::{Sha256Digest, Sha512Digest};
 use munio_contracts::envelope_frame::check_component_order;
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
-use munio_contracts::plan::{ActionKind, CompiledPlan};
+use munio_contracts::plan::{ActionKind, CompiledPlan, PlanAction};
 use munio_crypto::digest::{try_sha256, try_sha512};
 use munio_crypto::registry::{SignatureDomain, SignatureSuite};
 use munio_crypto::roles::SignatureVerifier;
@@ -316,43 +316,119 @@ fn parse_optional_impact_field(
     }
 }
 
-/// Independently derive the minimum [`ImpactClass`] required by `plan`'s actions and metadata.
+/// Trusted authoritative classifier mapping a [`PlanAction`] to its minimum required
+/// [`ImpactClass`].
 ///
-/// Any `converge` action elevates the minimum floor to at least [`ImpactClass::StandardChange`];
-/// explicit `impact_class` metadata on the plan or any action raises the floor monotonically.
+/// Untrusted plan metadata cannot lower a classifier-derived impact floor; callers without a
+/// domain-specific classifier should use [`ConservativeImpactClassifier`], which requires at
+/// least [`ImpactClass::DisruptiveChange`] (mandatory tenant hardware quorum) for every
+/// state-mutating `converge` action.
+pub trait ActionImpactClassifier {
+    /// Derive the authoritative minimum [`ImpactClass`] for `action`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidSubject`] if `action` lacks required semantics or declares
+    /// an invalid classification.
+    fn classify_action(&self, action: &PlanAction) -> Result<ImpactClass, ApproverError>;
+}
+
+/// Default fail-closed [`ActionImpactClassifier`] requiring mandatory tenant hardware quorum
+/// ([`ImpactClass::DisruptiveChange`]) for every state-mutating `converge` action regardless of
+/// omitted or understated plan metadata.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ConservativeImpactClassifier;
+
+impl ActionImpactClassifier for ConservativeImpactClassifier {
+    fn classify_action(&self, action: &PlanAction) -> Result<ImpactClass, ApproverError> {
+        match action.kind {
+            ActionKind::Observe | ActionKind::Verify => Ok(ImpactClass::Observe),
+            // `ActionKind::Converge` and any future `#[non_exhaustive]` variants fail closed as
+            // disruptive changes requiring mandatory hardware quorum.
+            _ => Ok(ImpactClass::DisruptiveChange),
+        }
+    }
+}
+
+/// Independently derive the minimum [`ImpactClass`] required by `plan`'s actions and metadata
+/// using a trusted [`ActionImpactClassifier`].
+///
+/// Enforces fail-closed rules:
+/// - Any `converge` action with missing `impact_class` metadata conservatively requires at least
+///   [`ImpactClass::DisruptiveChange`] (mandatory quorum), even if a custom classifier would
+///   otherwise permit `StandardChange`.
+/// - Any `converge` action declaring `impact_class = "observe"` or classified as `Observe` is
+///   rejected fail-closed with [`ApproverError::InvalidSubject`].
+/// - Explicit `impact_class` metadata on the plan or any action can only raise the floor
+///   monotonically above the classifier's authoritative result; it can never lower it.
 ///
 /// # Errors
 ///
 /// Returns [`ApproverError::InvalidSubject`] if an embedded `impact_class` metadata entry is
-/// non-string or unrecognized.
-pub fn derive_minimum_impact_class(plan: &CompiledPlan) -> Result<ImpactClass, ApproverError> {
+/// non-string, unrecognized, or attempts to classify a mutating `converge` action as `observe`,
+/// or if `classifier` rejects an action.
+pub fn derive_minimum_impact_class_with_classifier(
+    plan: &CompiledPlan,
+    classifier: &dyn ActionImpactClassifier,
+) -> Result<ImpactClass, ApproverError> {
     let mut floor = ImpactClass::Observe;
     if let Some(plan_impact) = parse_optional_impact_field(&plan.snapshot().extra_fields)? {
         floor = floor.max(plan_impact);
     }
     for action in &plan.snapshot().actions {
+        let classified = classifier.classify_action(action)?;
+        let action_impact = parse_optional_impact_field(&action.extra_fields)?;
         if action.kind == ActionKind::Converge {
-            floor = floor.max(ImpactClass::StandardChange);
+            if action_impact == Some(ImpactClass::Observe) {
+                return Err(ApproverError::InvalidSubject(
+                    "mutating converge action cannot declare observe impact_class",
+                ));
+            }
+            if classified == ImpactClass::Observe {
+                return Err(ApproverError::InvalidSubject(
+                    "mutating converge action cannot be classified as observe",
+                ));
+            }
+            if action_impact.is_none() {
+                floor = floor.max(ImpactClass::DisruptiveChange);
+            }
         }
-        if let Some(action_impact) = parse_optional_impact_field(&action.extra_fields)? {
-            floor = floor.max(action_impact);
+        floor = floor.max(classified);
+        if let Some(explicit) = action_impact {
+            floor = floor.max(explicit);
         }
     }
     Ok(floor)
 }
 
-/// Enforce that `subject_impact` does not understate `plan`'s derived minimum impact class and
-/// return whether independent tenant hardware quorum is mandatory.
+/// Independently derive the minimum [`ImpactClass`] required by `plan`'s actions and metadata
+/// under the fail-closed [`ConservativeImpactClassifier`].
+///
+/// Every `converge` action elevates the minimum floor to at least
+/// [`ImpactClass::DisruptiveChange`] (mandatory tenant hardware quorum); explicit `impact_class`
+/// metadata on the plan or any action can only raise the floor further.
+///
+/// # Errors
+///
+/// Returns [`ApproverError::InvalidSubject`] if an embedded `impact_class` metadata entry is
+/// non-string, unrecognized, or attempts to classify a mutating `converge` action as `observe`.
+pub fn derive_minimum_impact_class(plan: &CompiledPlan) -> Result<ImpactClass, ApproverError> {
+    derive_minimum_impact_class_with_classifier(plan, &ConservativeImpactClassifier)
+}
+
+/// Enforce that `subject_impact` does not understate `plan`'s minimum impact class derived via
+/// `classifier`, and return whether independent tenant hardware quorum is mandatory.
 ///
 /// # Errors
 ///
 /// Returns [`ApproverError::InvalidSubject`] if `subject_impact` understates the compiled plan's
-/// derived minimum impact class or if embedded plan impact metadata is invalid.
-pub fn evaluate_quorum_requirement(
+/// derived minimum impact class or if plan impact metadata or classification is invalid.
+pub fn evaluate_quorum_requirement_with_classifier(
     plan: &CompiledPlan,
     subject_impact: ImpactClass,
+    classifier: &dyn ActionImpactClassifier,
 ) -> Result<QuorumRequirement, ApproverError> {
-    let min_impact = derive_minimum_impact_class(plan)?;
+    let min_impact = derive_minimum_impact_class_with_classifier(plan, classifier)?;
     if subject_impact < min_impact {
         return Err(ApproverError::InvalidSubject(
             "subject impact_class understates compiled plan minimum impact",
@@ -365,9 +441,23 @@ pub fn evaluate_quorum_requirement(
     }
 }
 
+/// Enforce that `subject_impact` does not understate `plan`'s conservative minimum impact class
+/// and return whether independent tenant hardware quorum is mandatory.
+///
+/// # Errors
+///
+/// Returns [`ApproverError::InvalidSubject`] if `subject_impact` understates the compiled plan's
+/// derived minimum impact class or if embedded plan impact metadata is invalid.
+pub fn evaluate_quorum_requirement(
+    plan: &CompiledPlan,
+    subject_impact: ImpactClass,
+) -> Result<QuorumRequirement, ApproverError> {
+    evaluate_quorum_requirement_with_classifier(plan, subject_impact, &ConservativeImpactClassifier)
+}
+
 /// Independently verify that `plan` matches `subject`'s `tenant_id`, dual plan digests, dual
-/// target-scope digests, execution-window digest, content digests, and minimum derived impact
-/// class, returning a deterministic [`IndependentPlanView`].
+/// target-scope digests, execution-window digest, content digests, and minimum impact class
+/// derived via `classifier`, returning a deterministic [`IndependentPlanView`].
 ///
 /// # Errors
 ///
@@ -375,9 +465,10 @@ pub fn evaluate_quorum_requirement(
 /// window, or content digest diverges from `subject`, [`ApproverError::InvalidSubject`] if the
 /// subject understates the plan's minimum impact class, or [`ApproverError::CanonicalEncode`] if
 /// digest computation fails.
-pub fn verify_and_render_plan(
+pub fn verify_and_render_plan_with_classifier(
     subject: &AuthorizationSubject,
     plan: &CompiledPlan,
+    classifier: &dyn ActionImpactClassifier,
 ) -> Result<IndependentPlanView, ApproverError> {
     let fields = subject.fields();
     if plan.snapshot().tenant_id != fields.tenant_id {
@@ -408,8 +499,9 @@ pub fn verify_and_render_plan(
         return Err(ApproverError::PlanDigestMismatch);
     }
 
-    let derived_minimum_impact = derive_minimum_impact_class(plan)?;
-    let requirement = evaluate_quorum_requirement(plan, fields.impact_class)?;
+    let derived_minimum_impact = derive_minimum_impact_class_with_classifier(plan, classifier)?;
+    let requirement =
+        evaluate_quorum_requirement_with_classifier(plan, fields.impact_class, classifier)?;
 
     let mut targets = BTreeSet::new();
     let mut converge_action_count = 0usize;
@@ -434,6 +526,23 @@ pub fn verify_and_render_plan(
         recovery_generation: fields.recovery_generation,
         expires_at: fields.expires_at,
     })
+}
+
+/// Independently verify that `plan` matches `subject`'s `tenant_id`, dual plan digests, dual
+/// target-scope digests, execution-window digest, content digests, and minimum derived impact
+/// class under [`ConservativeImpactClassifier`], returning a deterministic [`IndependentPlanView`].
+///
+/// # Errors
+///
+/// Returns [`ApproverError::PlanDigestMismatch`] if the tenant ID or any plan, target-scope,
+/// window, or content digest diverges from `subject`, [`ApproverError::InvalidSubject`] if the
+/// subject understates the plan's minimum impact class, or [`ApproverError::CanonicalEncode`] if
+/// digest computation fails.
+pub fn verify_and_render_plan(
+    subject: &AuthorizationSubject,
+    plan: &CompiledPlan,
+) -> Result<IndependentPlanView, ApproverError> {
+    verify_and_render_plan_with_classifier(subject, plan, &ConservativeImpactClassifier)
 }
 
 /// Opaque device key handle referencing a non-exportable key inside a hardware token or tenant
@@ -925,6 +1034,7 @@ impl ActivatedCeremonyPermit {
         verifier: &dyn SignatureVerifier,
         nonce_guard: &mut ActivationNonceGuard,
     ) -> Result<Self, ApproverError> {
+        policy.validate()?;
         if assertion.subject_digest != challenge.subject_digest {
             return Err(ApproverError::SubjectDigestMismatch);
         }
@@ -952,7 +1062,7 @@ impl ActivatedCeremonyPermit {
                 "enrolled suite does not match activation challenge suite",
             ));
         }
-        if policy.require_pin && !assertion.pin_verified {
+        if !assertion.pin_verified {
             return Err(ApproverError::ActivationRequired(
                 "PIN user verification is required by policy",
             ));
@@ -1510,8 +1620,58 @@ impl<'a> CeremonySession<'a> {
         self.state
     }
 
-    /// Independently verify `plan` against `subject` and render the review facts
-    /// (`Prepared -> Reviewed`).
+    /// Transition this session into an appropriate terminal state (`Expired`, `Revoked`, or
+    /// `Failed`) after an irreversible ceremony error and clear any held activation permit.
+    fn record_terminal_failure(&mut self, err: &ApproverError) {
+        let target = match err {
+            ApproverError::Expired { .. } => CeremonyState::Expired,
+            ApproverError::KeyRevoked => CeremonyState::Revoked,
+            _ => CeremonyState::Failed,
+        };
+        if let Ok(terminal) = self.state.transition_to(target) {
+            self.state = terminal;
+        }
+        self.permit = None;
+    }
+
+    /// Independently verify `plan` against `subject` under `classifier` and render the review
+    /// facts (`Prepared -> Reviewed`).
+    ///
+    /// On plan-integrity or impact-classification failure, transitions the session to terminal
+    /// [`CeremonyState::Failed`] and returns the error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidTransition`], [`ApproverError::PlanDigestMismatch`], or
+    /// [`ApproverError::InvalidSubject`].
+    pub fn review_plan_with_classifier(
+        &mut self,
+        plan: &CompiledPlan,
+        classifier: &dyn ActionImpactClassifier,
+    ) -> Result<&IndependentPlanView, ApproverError> {
+        let next = self.state.transition_to(CeremonyState::Reviewed)?;
+        let view = match verify_and_render_plan_with_classifier(self.subject, plan, classifier) {
+            Ok(view) => view,
+            Err(err) => {
+                self.record_terminal_failure(&err);
+                return Err(err);
+            }
+        };
+        self.state = next;
+        self.review_view = Some(view);
+        self.review_view
+            .as_ref()
+            .ok_or(ApproverError::InvalidTransition {
+                from: CeremonyState::Prepared,
+                to: CeremonyState::Reviewed,
+            })
+    }
+
+    /// Independently verify `plan` against `subject` under [`ConservativeImpactClassifier`] and
+    /// render the review facts (`Prepared -> Reviewed`).
+    ///
+    /// On plan-integrity or impact-classification failure, transitions the session to terminal
+    /// [`CeremonyState::Failed`] and returns the error.
     ///
     /// # Errors
     ///
@@ -1521,16 +1681,7 @@ impl<'a> CeremonySession<'a> {
         &mut self,
         plan: &CompiledPlan,
     ) -> Result<&IndependentPlanView, ApproverError> {
-        let next = self.state.transition_to(CeremonyState::Reviewed)?;
-        let view = verify_and_render_plan(self.subject, plan)?;
-        self.state = next;
-        self.review_view = Some(view);
-        self.review_view
-            .as_ref()
-            .ok_or(ApproverError::InvalidTransition {
-                from: CeremonyState::Prepared,
-                to: CeremonyState::Reviewed,
-            })
+        self.review_plan_with_classifier(plan, &ConservativeImpactClassifier)
     }
 
     /// Explicitly deny the ceremony (moves to terminal [`CeremonyState::Denied`]).
@@ -1549,6 +1700,10 @@ impl<'a> CeremonySession<'a> {
     /// the enrolled hardware public key, and record `challenge_nonce` in `nonce_guard`
     /// (`Reviewed -> Activated`).
     ///
+    /// On custody, revocation, hardware, or activation verification failure, transitions the
+    /// session into a terminal state ([`CeremonyState::Revoked`] or [`CeremonyState::Failed`])
+    /// and clears any permit.
+    ///
     /// # Errors
     ///
     /// Returns [`ApproverError::InvalidTransition`], [`ApproverError::HardwareProfileUnavailable`],
@@ -1563,38 +1718,47 @@ impl<'a> CeremonySession<'a> {
     ) -> Result<&DeviceActivationAssertion, ApproverError> {
         let next = self.state.transition_to(CeremonyState::Activated)?;
         let suite = self.policy.fields().suite;
-        let custodies = signer.describe_custody(suite, &self.key_id)?;
-        let enrollment = self
-            .snapshot
-            .resolve_active(&self.key_id, &self.principal_id)?;
-        let enrolled_custodies: Vec<(String, ComponentCustody, bool)> = enrollment
-            .components()
-            .iter()
-            .map(|c| (c.algorithm.clone(), c.custody, c.certified_non_exportable))
-            .collect();
-        if custodies != enrolled_custodies {
-            return Err(ApproverError::CustodyViolation(
-                "live signer component custody does not match enrolled custody record",
-            ));
-        }
+        let result = (|| -> Result<ActivatedCeremonyPermit, ApproverError> {
+            let custodies = signer.describe_custody(suite, &self.key_id)?;
+            let enrollment = self
+                .snapshot
+                .resolve_active(&self.key_id, &self.principal_id)?;
+            let enrolled_custodies: Vec<(String, ComponentCustody, bool)> = enrollment
+                .components()
+                .iter()
+                .map(|c| (c.algorithm.clone(), c.custody, c.certified_non_exportable))
+                .collect();
+            if custodies != enrolled_custodies {
+                return Err(ApproverError::CustodyViolation(
+                    "live signer component custody does not match enrolled custody record",
+                ));
+            }
 
-        let challenge = HardwareActivationChallenge::new(
-            self.subject.subject_digest(),
-            challenge_nonce,
-            self.principal_id.clone(),
-            self.key_id.clone(),
-            self.domain,
-            suite,
-        )?;
-        let assertion = signer.activate_for_challenge(&challenge)?;
-        let permit = ActivatedCeremonyPermit::verify_and_mint(
-            &challenge,
-            enrollment,
-            &self.policy.fields().activation_policy,
-            assertion,
-            verifier,
-            nonce_guard,
-        )?;
+            let challenge = HardwareActivationChallenge::new(
+                self.subject.subject_digest(),
+                challenge_nonce,
+                self.principal_id.clone(),
+                self.key_id.clone(),
+                self.domain,
+                suite,
+            )?;
+            let assertion = signer.activate_for_challenge(&challenge)?;
+            ActivatedCeremonyPermit::verify_and_mint(
+                &challenge,
+                enrollment,
+                &self.policy.fields().activation_policy,
+                assertion,
+                verifier,
+                nonce_guard,
+            )
+        })();
+        let permit = match result {
+            Ok(permit) => permit,
+            Err(err) => {
+                self.record_terminal_failure(&err);
+                return Err(err);
+            }
+        };
 
         self.state = next;
         self.permit = Some(permit);
@@ -1609,6 +1773,11 @@ impl<'a> CeremonySession<'a> {
     /// Atomically consume the single-use [`ActivatedCeremonyPermit`] and emit the signed
     /// [`CoSignatureEnvelope`] over canonical `MCJ-1(ApproverAttestation)` (`Activated -> Signed`).
     ///
+    /// On expiry, revocation, encoding, or signing error, clears the permit and transitions the
+    /// session into the corresponding terminal state ([`CeremonyState::Expired`],
+    /// [`CeremonyState::Revoked`], or [`CeremonyState::Failed`]) so an activated session is never
+    /// left without its single-use permit.
+    ///
     /// # Errors
     ///
     /// Returns [`ApproverError::InvalidTransition`], [`ApproverError::ActivationRequired`],
@@ -1620,31 +1789,41 @@ impl<'a> CeremonySession<'a> {
         now: u64,
     ) -> Result<CoSignatureEnvelope, ApproverError> {
         let next = self.state.transition_to(CeremonyState::Signed)?;
-        validate_subject_window_and_epochs(self.subject.fields(), self.policy, now)?;
-        let Some(permit) = self.permit.take() else {
-            return Err(ApproverError::ActivationRequired(
-                "ceremony must hold a single-use hardware activation permit before signing",
-            ));
-        };
-        let enrollment = self
-            .snapshot
-            .resolve_active(&self.key_id, &self.principal_id)?;
-        let attestation = ApproverAttestation {
-            subject_type,
-            subject_digest: self.subject.subject_digest(),
-            key_id: self.key_id.clone(),
-            signer_principal_id: self.principal_id.clone(),
-            enrollment_binding_digest: enrollment.binding_digest(),
-        };
-        let canonical_attestation = attestation.to_canonical_bytes()?;
-        let envelope = signer.sign_attestation(
-            self.domain,
-            self.policy.fields().suite,
-            &canonical_attestation,
-            permit,
-        )?;
-        self.state = next;
-        Ok(envelope)
+        let result = (|| -> Result<CoSignatureEnvelope, ApproverError> {
+            validate_subject_window_and_epochs(self.subject.fields(), self.policy, now)?;
+            let enrollment = self
+                .snapshot
+                .resolve_active(&self.key_id, &self.principal_id)?;
+            let attestation = ApproverAttestation {
+                subject_type,
+                subject_digest: self.subject.subject_digest(),
+                key_id: self.key_id.clone(),
+                signer_principal_id: self.principal_id.clone(),
+                enrollment_binding_digest: enrollment.binding_digest(),
+            };
+            let canonical_attestation = attestation.to_canonical_bytes()?;
+            let Some(permit) = self.permit.take() else {
+                return Err(ApproverError::ActivationRequired(
+                    "ceremony must hold a single-use hardware activation permit before signing",
+                ));
+            };
+            signer.sign_attestation(
+                self.domain,
+                self.policy.fields().suite,
+                &canonical_attestation,
+                permit,
+            )
+        })();
+        match result {
+            Ok(envelope) => {
+                self.state = next;
+                Ok(envelope)
+            }
+            Err(err) => {
+                self.record_terminal_failure(&err);
+                Err(err)
+            }
+        }
     }
 }
 
