@@ -26,6 +26,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Provider-agnostic secrets custody, storage key wrapping, and short-lived transport PKI crate
+  (`munio-secrets`, `#![forbid(unsafe_code)]`) implementing metadata-only canonical `SecretRef`
+  identifiers with four-domain custody isolation (keeping seal administration and tenant-approval
+  keys outside management-plane delivery paths), redacted scrub-on-drop `SecretMaterial`, and
+  non-secret surface leak rejection (`munio-secrets::reference`), explicit six-state custody health
+  reporting, acyclic auto-unseal graph validation, and backup-restore verification gates
+  (`munio-secrets::health`), constrained AppRole bootstrap, runtime SPIFFE/OIDC workload auth,
+  latching single-use response-wrapped tokens, bounded leases with two-thirds renewal visibility,
+  and segment-boundary caller access enforcement (`munio-secrets::auth`), per-object DEK wrapping
+  over `AeadCipher`, KEK rotation, ciphertext-preserving DEK rewrap, revision-advancing
+  re-encryption, approved irreversible key destruction, convergent-encryption/export bans, and
+  `munio-custody` `mne3` escrow delegation (`munio-secrets::storage`), CSR-only short-lived
+  transport PKI policies, strict SPIFFE X.509-SVID validation, and bounded session revalidation
+  (`munio-secrets::pki`), and transport-agnostic `OpenBaoProvider`, separately qualified
+  `VaultCompatProvider`, and strictly offline `OfflineLocalProvider` adapters
+  (`munio-secrets::provider`).
 - Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
   implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
   bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and
