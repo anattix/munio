@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use munio_contracts::ids::TenantId;
 use munio_contracts::mcj1::{JsonValue, parse as parse_json};
@@ -39,6 +40,9 @@ pub const MAX_QUERY_RESULTS_CEILING: usize = 10_000;
 
 /// Absolute ceiling for `QueryGovernorLimits::max_predicate_depth`.
 pub const MAX_QUERY_PREDICATE_DEPTH_CEILING: usize = 16;
+
+/// Absolute ceiling for `QueryGovernorLimits::max_predicate_nodes`.
+pub const MAX_QUERY_PREDICATE_NODES_CEILING: usize = 256;
 
 /// Absolute ceiling for `QueryGovernorLimits::max_wall_clock_ms`.
 pub const MAX_QUERY_WALL_CLOCK_MS_CEILING: u64 = 30_000;
@@ -256,6 +260,13 @@ pub fn export_opengraph_json(doc: &OpenGraphDocument) -> Result<String, Inventor
         if edge.tenant_id != doc.tenant_id {
             return Err(InventoryError::TenantMismatch);
         }
+        if !nodes_by_id.contains_key(edge.source_id.as_str())
+            || !nodes_by_id.contains_key(edge.target_id.as_str())
+        {
+            return Err(InventoryError::GraphFormat(
+                "edge endpoint references undeclared node",
+            ));
+        }
         if edges_by_id.insert(edge.edge_id.as_str(), edge).is_some() {
             return Err(InventoryError::DuplicateEntity {
                 kind: "relationship",
@@ -356,6 +367,7 @@ pub fn import_opengraph_json(
     let JsonValue::Object(root) = parsed else {
         return Err(InventoryError::GraphFormat("root must be a JSON object"));
     };
+    require_allowed_keys(&root, &["schema_version", "tenant_id", "graph"])?;
     let schema = expect_str_field(&root, "schema_version")?;
     if schema != "opengraph/1.0" {
         return Err(InventoryError::GraphFormat(
@@ -372,6 +384,7 @@ pub fn import_opengraph_json(
     let Some(JsonValue::Object(graph)) = root.get("graph") else {
         return Err(InventoryError::GraphFormat("missing graph object"));
     };
+    require_allowed_keys(graph, &["nodes", "edges"])?;
     let Some(JsonValue::Array(raw_nodes)) = graph.get("nodes") else {
         return Err(InventoryError::GraphFormat("missing graph.nodes array"));
     };
@@ -399,6 +412,7 @@ pub fn import_opengraph_json(
         let JsonValue::Object(obj) = item else {
             return Err(InventoryError::GraphFormat("node entry must be an object"));
         };
+        require_allowed_keys(obj, &["id", "kinds", "properties"])?;
         let id = expect_str_field(obj, "id")?.to_owned();
         let Some(JsonValue::Array(raw_kinds)) = obj.get("kinds") else {
             return Err(InventoryError::GraphFormat("node.kinds must be an array"));
@@ -408,7 +422,9 @@ pub fn import_opengraph_json(
             let JsonValue::String(k) = kind_val else {
                 return Err(InventoryError::GraphFormat("node kind must be a string"));
             };
-            kinds.insert(k.clone());
+            if !kinds.insert(k.clone()) {
+                return Err(InventoryError::GraphFormat("duplicate entry in node.kinds"));
+            }
         }
         let Some(JsonValue::Object(raw_props)) = obj.get("properties") else {
             return Err(InventoryError::GraphFormat(
@@ -445,6 +461,17 @@ pub fn import_opengraph_json(
         let JsonValue::Object(obj) = item else {
             return Err(InventoryError::GraphFormat("edge entry must be an object"));
         };
+        require_allowed_keys(
+            obj,
+            &[
+                "id",
+                "kind",
+                "source",
+                "target",
+                "evidence_refs",
+                "observed_at_unix",
+            ],
+        )?;
         let edge_id = expect_str_field(obj, "id")?.to_owned();
         let kind_str = expect_str_field(obj, "kind")?;
         let kind = RelationshipKind::parse(kind_str)
@@ -463,7 +490,11 @@ pub fn import_opengraph_json(
                     "edge evidence reference must be a string",
                 ));
             };
-            evidence_refs.insert(s.clone());
+            if !evidence_refs.insert(s.clone()) {
+                return Err(InventoryError::GraphFormat(
+                    "duplicate entry in edge.evidence_refs",
+                ));
+            }
         }
         let Some(JsonValue::Int(obs_i64)) = obj.get("observed_at_unix") else {
             return Err(InventoryError::GraphFormat(
@@ -483,6 +514,11 @@ pub fn import_opengraph_json(
             observed_at_unix,
         };
         edge.validate()?;
+        if !seen_nodes.contains(&edge.source_id) || !seen_nodes.contains(&edge.target_id) {
+            return Err(InventoryError::GraphFormat(
+                "edge endpoint references undeclared node",
+            ));
+        }
         if !seen_edges.insert(edge.edge_id.clone()) {
             return Err(InventoryError::DuplicateEntity {
                 kind: "relationship",
@@ -497,6 +533,18 @@ pub fn import_opengraph_json(
         nodes,
         edges,
     })
+}
+
+fn require_allowed_keys(
+    obj: &BTreeMap<String, JsonValue>,
+    allowed: &[&str],
+) -> Result<(), InventoryError> {
+    if obj.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err(InventoryError::GraphFormat(
+            "unknown field in OpenGraph object",
+        ));
+    }
+    Ok(())
 }
 
 fn expect_str_field<'a>(
@@ -518,7 +566,9 @@ pub struct QueryGovernorLimits {
     pub max_results: usize,
     /// Maximum boolean predicate tree nesting depth.
     pub max_predicate_depth: usize,
-    /// Wall-clock query budget in milliseconds enforced by callers/executors.
+    /// Maximum total AST nodes permitted in a boolean predicate tree.
+    pub max_predicate_nodes: usize,
+    /// Wall-clock query budget in milliseconds enforced during evaluation.
     pub max_wall_clock_ms: u64,
 }
 
@@ -547,6 +597,14 @@ impl QueryGovernorLimits {
             return Err(InventoryError::InvalidField {
                 field: "query_limits.max_predicate_depth",
                 detail: "must be within 1..=16",
+            });
+        }
+        if self.max_predicate_nodes == 0
+            || self.max_predicate_nodes > MAX_QUERY_PREDICATE_NODES_CEILING
+        {
+            return Err(InventoryError::InvalidField {
+                field: "query_limits.max_predicate_nodes",
+                detail: "must be within 1..=256",
             });
         }
         if self.max_wall_clock_ms == 0 || self.max_wall_clock_ms > MAX_QUERY_WALL_CLOCK_MS_CEILING {
@@ -583,22 +641,100 @@ pub enum QueryPredicate {
 }
 
 impl QueryPredicate {
-    /// Compute the maximum nesting depth of this predicate tree (leaves have depth `1`).
+    /// Compute the maximum nesting depth of this predicate tree iteratively (leaves have depth `1`).
     #[must_use]
     pub fn depth(&self) -> usize {
-        match self {
-            Self::CriticalityEquals(_)
-            | Self::LifecycleEquals(_)
-            | Self::OsFamilyEquals(_)
-            | Self::SoftwareProductPresent(_)
-            | Self::HasRelationshipKind(_)
-            | Self::FreshnessEquals(_) => 1,
-            Self::And(children) | Self::Or(children) => {
-                let child_max = children.iter().map(Self::depth).max().unwrap_or(0);
-                child_max.saturating_add(1)
+        let mut max_depth = 0usize;
+        let mut stack: Vec<(&Self, usize)> = vec![(self, 1)];
+        while let Some((node, current_depth)) = stack.pop() {
+            max_depth = max_depth.max(current_depth);
+            let next_depth = current_depth.saturating_add(1);
+            match node {
+                Self::CriticalityEquals(_)
+                | Self::LifecycleEquals(_)
+                | Self::OsFamilyEquals(_)
+                | Self::SoftwareProductPresent(_)
+                | Self::HasRelationshipKind(_)
+                | Self::FreshnessEquals(_) => {}
+                Self::And(children) | Self::Or(children) => {
+                    for child in children {
+                        stack.push((child, next_depth));
+                    }
+                }
+                Self::Not(inner) => stack.push((inner, next_depth)),
             }
-            Self::Not(inner) => inner.depth().saturating_add(1),
         }
+        max_depth
+    }
+
+    /// Compute the total AST node count of this predicate tree iteratively.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        let mut total = 0usize;
+        let mut stack: Vec<&Self> = vec![self];
+        while let Some(node) = stack.pop() {
+            total = total.saturating_add(1);
+            match node {
+                Self::CriticalityEquals(_)
+                | Self::LifecycleEquals(_)
+                | Self::OsFamilyEquals(_)
+                | Self::SoftwareProductPresent(_)
+                | Self::HasRelationshipKind(_)
+                | Self::FreshnessEquals(_) => {}
+                Self::And(children) | Self::Or(children) => {
+                    for child in children {
+                        stack.push(child);
+                    }
+                }
+                Self::Not(inner) => stack.push(inner),
+            }
+        }
+        total
+    }
+
+    /// Iteratively validate that this predicate satisfies `limits.max_predicate_depth` and
+    /// `limits.max_predicate_nodes` with early exit (zero recursion).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::QueryGovernorExceeded`] if depth or total node count exceeds
+    /// the configured governor ceilings.
+    pub fn validate_bounds(&self, limits: &QueryGovernorLimits) -> Result<(), InventoryError> {
+        let mut node_count = 0usize;
+        let mut stack: Vec<(&Self, usize)> = vec![(self, 1)];
+        while let Some((node, current_depth)) = stack.pop() {
+            if current_depth > limits.max_predicate_depth {
+                return Err(InventoryError::QueryGovernorExceeded {
+                    metric: "predicate_depth",
+                    limit: limits.max_predicate_depth,
+                    observed: current_depth,
+                });
+            }
+            node_count = node_count.saturating_add(1);
+            if node_count > limits.max_predicate_nodes {
+                return Err(InventoryError::QueryGovernorExceeded {
+                    metric: "predicate_nodes",
+                    limit: limits.max_predicate_nodes,
+                    observed: node_count,
+                });
+            }
+            let next_depth = current_depth.saturating_add(1);
+            match node {
+                Self::CriticalityEquals(_)
+                | Self::LifecycleEquals(_)
+                | Self::OsFamilyEquals(_)
+                | Self::SoftwareProductPresent(_)
+                | Self::HasRelationshipKind(_)
+                | Self::FreshnessEquals(_) => {}
+                Self::And(children) | Self::Or(children) => {
+                    for child in children {
+                        stack.push((child, next_depth));
+                    }
+                }
+                Self::Not(inner) => stack.push((inner, next_depth)),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -618,11 +754,11 @@ pub struct SavedQuery {
 }
 
 impl SavedQuery {
-    /// Validate query metadata, limits, and predicate depth.
+    /// Validate query metadata, limits, and predicate depth/node bounds.
     ///
     /// # Errors
     ///
-    /// Returns [`InventoryError`] if tenant, identifiers, limits, or depth violate invariants.
+    /// Returns [`InventoryError`] if tenant, identifiers, limits, or predicate bounds fail.
     pub fn validate(&self) -> Result<(), InventoryError> {
         if self.tenant_id.is_nil() {
             return Err(InventoryError::NilTenant);
@@ -630,15 +766,7 @@ impl SavedQuery {
         validate_canonical_token(&self.query_id, "saved_query.query_id")?;
         validate_printable_bounded(&self.name, "saved_query.name")?;
         self.limits.validate()?;
-        let depth = self.predicate.depth();
-        if depth > self.limits.max_predicate_depth {
-            return Err(InventoryError::QueryGovernorExceeded {
-                metric: "predicate_depth",
-                limit: self.limits.max_predicate_depth,
-                observed: depth,
-            });
-        }
-        Ok(())
+        self.predicate.validate_bounds(&self.limits)
     }
 }
 
@@ -655,40 +783,136 @@ pub struct QueryResult {
     pub truncated: bool,
 }
 
-/// Read-only view of an asset evaluated against a [`QueryPredicate`].
+/// Validated read-only view of an asset evaluated against a [`QueryPredicate`].
+///
+/// Construction via [`AssetQueryView::new`] enforces that any supplied safety profile or latest
+/// snapshot belongs to the exact same `(tenant_id, asset_id)` as `asset`.
 #[derive(Debug, Clone, Copy)]
 pub struct AssetQueryView<'a> {
-    /// Asset aggregate.
-    pub asset: &'a Asset,
-    /// Optional device safety profile (absence treated as [`DeviceCriticality::Unknown`]).
-    pub safety_profile: Option<&'a DeviceSafetyProfile>,
-    /// Optional latest inventory snapshot.
-    pub latest_snapshot: Option<&'a InventorySnapshot>,
-    /// Relationship kinds incident to this asset within the same tenant.
-    pub relationship_kinds: &'a BTreeSet<RelationshipKind>,
+    asset: &'a Asset,
+    safety_profile: Option<&'a DeviceSafetyProfile>,
+    latest_snapshot: Option<&'a InventorySnapshot>,
+    relationship_kinds: &'a BTreeSet<RelationshipKind>,
+}
+
+impl<'a> AssetQueryView<'a> {
+    /// Construct a validated [`AssetQueryView`], verifying `(tenant_id, asset_id)` consistency
+    /// across `asset`, `safety_profile`, and `latest_snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::TenantMismatch`], or
+    /// [`InventoryError::InvalidField`] if bindings are inconsistent.
+    pub fn new(
+        asset: &'a Asset,
+        safety_profile: Option<&'a DeviceSafetyProfile>,
+        latest_snapshot: Option<&'a InventorySnapshot>,
+        relationship_kinds: &'a BTreeSet<RelationshipKind>,
+    ) -> Result<Self, InventoryError> {
+        if asset.tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        if let Some(profile) = safety_profile {
+            if profile.tenant_id != asset.tenant_id {
+                return Err(InventoryError::TenantMismatch);
+            }
+            if profile.asset_id != asset.asset_id {
+                return Err(InventoryError::InvalidField {
+                    field: "query_view.safety_profile",
+                    detail: "safety profile asset_id does not match asset",
+                });
+            }
+        }
+        if let Some(snap) = latest_snapshot {
+            if snap.tenant_id != asset.tenant_id {
+                return Err(InventoryError::TenantMismatch);
+            }
+            if snap.asset_id != asset.asset_id {
+                return Err(InventoryError::InvalidField {
+                    field: "query_view.latest_snapshot",
+                    detail: "latest snapshot asset_id does not match asset",
+                });
+            }
+        }
+        Ok(Self {
+            asset,
+            safety_profile,
+            latest_snapshot,
+            relationship_kinds,
+        })
+    }
+
+    /// Borrow the asset aggregate.
+    #[must_use]
+    pub const fn asset(&self) -> &'a Asset {
+        self.asset
+    }
+
+    /// Borrow the optional validated device safety profile.
+    #[must_use]
+    pub const fn safety_profile(&self) -> Option<&'a DeviceSafetyProfile> {
+        self.safety_profile
+    }
+
+    /// Borrow the optional validated latest inventory snapshot.
+    #[must_use]
+    pub const fn latest_snapshot(&self) -> Option<&'a InventorySnapshot> {
+        self.latest_snapshot
+    }
+
+    /// Borrow the set of incident relationship kinds for this asset.
+    #[must_use]
+    pub const fn relationship_kinds(&self) -> &'a BTreeSet<RelationshipKind> {
+        self.relationship_kinds
+    }
 }
 
 /// Evaluate a [`SavedQuery`] across tenant-scoped [`AssetQueryView`] records under safety governor
 /// bounds.
 ///
+/// Results are permutation-invariant: when more than `limits.max_results` assets match, the
+/// lexicographically smallest `max_results` [`AssetId`]s are retained and `truncated` is `true`.
+///
 /// # Errors
 ///
 /// Returns [`InventoryError::TenantMismatch`] if any supplied view belongs to a different tenant,
-/// or [`InventoryError::QueryGovernorExceeded`] if scanning exceeds `limits.max_nodes_scanned`.
+/// [`InventoryError::DuplicateEntity`] if duplicate asset views are supplied, or
+/// [`InventoryError::QueryGovernorExceeded`] if scan or wall-clock limits are exceeded.
 pub fn evaluate_saved_query(
     query: &SavedQuery,
     views: &[AssetQueryView<'_>],
     now_unix: u64,
     max_stale_secs: u64,
 ) -> Result<QueryResult, InventoryError> {
+    let started_at = Instant::now();
+    evaluate_saved_query_with_clock(query, views, now_unix, max_stale_secs, || {
+        started_at.elapsed()
+    })
+}
+
+pub(crate) fn evaluate_saved_query_with_clock(
+    query: &SavedQuery,
+    views: &[AssetQueryView<'_>],
+    now_unix: u64,
+    max_stale_secs: u64,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<QueryResult, InventoryError> {
     query.validate()?;
-    let mut matched = Vec::new();
+    let mut matched = BTreeSet::new();
+    let mut seen_assets = BTreeSet::new();
     let mut scanned = 0usize;
     let mut truncated = false;
 
     for view in views {
+        check_wall_clock_budget(elapsed(), query.limits.max_wall_clock_ms)?;
         if view.asset.tenant_id != query.tenant_id {
             return Err(InventoryError::TenantMismatch);
+        }
+        if !seen_assets.insert(&view.asset.asset_id) {
+            return Err(InventoryError::DuplicateEntity {
+                kind: "asset",
+                id: view.asset.asset_id.to_string(),
+            });
         }
         scanned += 1;
         if scanned > query.limits.max_nodes_scanned {
@@ -699,24 +923,47 @@ pub fn evaluate_saved_query(
             });
         }
         if eval_predicate(&query.predicate, view, now_unix, max_stale_secs) {
-            if matched.len() < query.limits.max_results {
-                matched.push(view.asset.asset_id.clone());
-            } else {
+            matched.insert(view.asset.asset_id.clone());
+            if matched.len() > query.limits.max_results {
+                let _ = matched.pop_last();
                 truncated = true;
             }
         }
     }
 
-    matched.sort();
     Ok(QueryResult {
         query_id: query.query_id.clone(),
-        asset_ids: matched,
+        asset_ids: matched.into_iter().collect(),
         scanned_count: scanned,
         truncated,
     })
 }
 
-/// Dynamic asset group backed by a bounded predicate with optional campaign safety exclusion.
+/// Operational purpose of a [`DynamicGroup`], defaulting fail-closed to [`Self::Campaign`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GroupPurpose {
+    /// Action or campaign targeting group: excludes non-targetable assets and passive-only
+    /// criticality classes (`Unknown`, `ClinicalLifeCritical`, `OtControl`, `VendorManaged`)
+    /// into `excluded_passive_only`.
+    #[default]
+    Campaign,
+    /// Passive observation or reporting group: includes matching passive-only assets without
+    /// authorizing intrusive actions.
+    PassiveObservation,
+}
+
+impl GroupPurpose {
+    /// Canonical lowercase wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Campaign => "campaign",
+            Self::PassiveObservation => "passive-observation",
+        }
+    }
+}
+
+/// Dynamic asset group backed by a bounded predicate with fail-closed campaign safety exclusion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicGroup {
     /// Owning tenant identifier.
@@ -729,10 +976,8 @@ pub struct DynamicGroup {
     pub predicate: QueryPredicate,
     /// Safety governor bounds.
     pub limits: QueryGovernorLimits,
-    /// When `true`, passive-only criticality classes (`Unknown`, `ClinicalLifeCritical`,
-    /// `OtControl`, `VendorManaged`) and non-targetable assets are excluded from `members` and
-    /// reported in `excluded_passive_only`.
-    pub exclude_passive_only_for_campaigns: bool,
+    /// Group purpose controlling passive-only exclusion (defaults to [`GroupPurpose::Campaign`]).
+    pub purpose: GroupPurpose,
 }
 
 /// Incremental membership diff returned by [`evaluate_dynamic_group`].
@@ -747,15 +992,19 @@ pub struct DynamicGroupDiff {
     /// Assets matching the raw predicate that were excluded because they default to passive-only
     /// observation or are non-targetable (e.g. quarantined/retired).
     pub excluded_passive_only: BTreeSet<AssetId>,
-    /// Whether raw predicate matches were truncated by `limits.max_results`.
+    /// Whether eligible members were truncated by `limits.max_results`.
     pub truncated: bool,
 }
 
 /// Evaluate incremental membership for a [`DynamicGroup`] against `previous_members`.
 ///
+/// Membership truncation is permutation-invariant: when more than `limits.max_results` eligible
+/// assets match, the lexicographically smallest `max_results` [`AssetId`]s are retained.
+///
 /// # Errors
 ///
-/// Returns [`InventoryError`] if tenant, group limits, predicate depth, or scan limits fail.
+/// Returns [`InventoryError`] if tenant, group limits, duplicate views, predicate bounds, scan
+/// limits, or wall-clock limits fail.
 pub fn evaluate_dynamic_group(
     group: &DynamicGroup,
     views: &[AssetQueryView<'_>],
@@ -763,29 +1012,49 @@ pub fn evaluate_dynamic_group(
     now_unix: u64,
     max_stale_secs: u64,
 ) -> Result<DynamicGroupDiff, InventoryError> {
+    let started_at = Instant::now();
+    evaluate_dynamic_group_with_clock(
+        group,
+        views,
+        previous_members,
+        now_unix,
+        max_stale_secs,
+        || started_at.elapsed(),
+    )
+}
+
+pub(crate) fn evaluate_dynamic_group_with_clock(
+    group: &DynamicGroup,
+    views: &[AssetQueryView<'_>],
+    previous_members: &BTreeSet<AssetId>,
+    now_unix: u64,
+    max_stale_secs: u64,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<DynamicGroupDiff, InventoryError> {
     if group.tenant_id.is_nil() {
         return Err(InventoryError::NilTenant);
     }
     validate_canonical_token(&group.group_id, "dynamic_group.group_id")?;
     validate_printable_bounded(&group.name, "dynamic_group.name")?;
     group.limits.validate()?;
-    let depth = group.predicate.depth();
-    if depth > group.limits.max_predicate_depth {
-        return Err(InventoryError::QueryGovernorExceeded {
-            metric: "predicate_depth",
-            limit: group.limits.max_predicate_depth,
-            observed: depth,
-        });
-    }
+    group.predicate.validate_bounds(&group.limits)?;
 
     let mut members = BTreeSet::new();
     let mut excluded_passive_only = BTreeSet::new();
+    let mut seen_assets = BTreeSet::new();
     let mut scanned = 0usize;
     let mut truncated = false;
 
     for view in views {
+        check_wall_clock_budget(elapsed(), group.limits.max_wall_clock_ms)?;
         if view.asset.tenant_id != group.tenant_id {
             return Err(InventoryError::TenantMismatch);
+        }
+        if !seen_assets.insert(&view.asset.asset_id) {
+            return Err(InventoryError::DuplicateEntity {
+                kind: "asset",
+                id: view.asset.asset_id.to_string(),
+            });
         }
         scanned += 1;
         if scanned > group.limits.max_nodes_scanned {
@@ -802,13 +1071,13 @@ pub fn evaluate_dynamic_group(
             && view
                 .safety_profile
                 .is_some_and(DeviceSafetyProfile::is_eligible_for_broad_campaign);
-        if group.exclude_passive_only_for_campaigns && !campaign_eligible {
+        if group.purpose == GroupPurpose::Campaign && !campaign_eligible {
             excluded_passive_only.insert(view.asset.asset_id.clone());
             continue;
         }
-        if members.len() < group.limits.max_results {
-            members.insert(view.asset.asset_id.clone());
-        } else {
+        members.insert(view.asset.asset_id.clone());
+        if members.len() > group.limits.max_results {
+            let _ = members.pop_last();
             truncated = true;
         }
     }
@@ -823,6 +1092,22 @@ pub fn evaluate_dynamic_group(
         excluded_passive_only,
         truncated,
     })
+}
+
+fn check_wall_clock_budget(
+    elapsed: Duration,
+    max_wall_clock_ms: u64,
+) -> Result<(), InventoryError> {
+    if elapsed > Duration::from_millis(max_wall_clock_ms) {
+        let observed = usize::try_from(elapsed.as_millis()).unwrap_or(usize::MAX);
+        let limit = usize::try_from(max_wall_clock_ms).unwrap_or(usize::MAX);
+        return Err(InventoryError::QueryGovernorExceeded {
+            metric: "wall_clock_ms",
+            limit,
+            observed,
+        });
+    }
+    Ok(())
 }
 
 fn eval_predicate(

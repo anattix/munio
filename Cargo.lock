@@ -79,6 +79,7 @@ name = "munio-inventory"
 version = "0.1.0"
 dependencies = [
  "munio-contracts",
+ "munio-crypto",
  "munio-evidence",
  "munio-kernel",
 ]

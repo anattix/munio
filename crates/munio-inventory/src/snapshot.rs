@@ -5,9 +5,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{DomainTag, Sha256Digest};
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::JsonValue;
+use munio_crypto::digest::Sha256DomainHasher;
 use munio_evidence::EVIDENCE_SCHEMA_VERSION;
 use munio_evidence::ocsf::{OcsfProjection, project_to_ocsf};
 use munio_evidence::verifier::{AuthoritySource, validate_evidence_schema_bytes};
@@ -16,6 +17,7 @@ use crate::error::InventoryError;
 use crate::identity::{
     Asset, AssetId, validate_canonical_token, validate_entity_id, validate_printable_bounded,
 };
+use crate::safety::ManagementPath;
 
 /// Maximum software items permitted in a single [`InventorySnapshot`].
 pub const MAX_SOFTWARE_ITEMS: usize = 4096;
@@ -25,6 +27,12 @@ pub const MAX_SNAPSHOT_HISTORY_PER_ASSET: usize = 64;
 
 /// Maximum Base64 signature payload bytes forwarded to Evidence 0.2 schema validation.
 pub const MAX_EVIDENCE_SIGNATURE_B64_BYTES: usize = 8192;
+
+/// Maximum tolerated forward clock skew for ingested snapshot timestamps (5 minutes).
+pub const MAX_SNAPSHOT_CLOCK_SKEW_SECS: u64 = 300;
+
+/// Domain-separation prefix for canonical MCJ-1 inventory snapshot SHA-256 digests.
+pub const DOMAIN_INVENTORY_SNAPSHOT_SHA256: &[u8] = b"munio:inventory:snapshot:mcj1:sha256:v1\0";
 
 /// UEFI, Secure Boot, CA trust state, SBAT, and TPM boot-chain facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,7 +302,10 @@ pub const fn evaluate_freshness(
     }
 }
 
-/// Authenticated, bounded point-in-time inventory snapshot for a tenant-scoped asset.
+/// Bounded point-in-time inventory snapshot for a tenant-scoped asset.
+///
+/// Snapshots must be wrapped in [`AuthenticatedSnapshot`] via
+/// [`AuthenticatedSnapshot::authenticate`] before ingestion or OCSF evidence projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventorySnapshot {
     /// Owning tenant identifier.
@@ -311,10 +322,10 @@ pub struct InventorySnapshot {
     pub collected_at_unix: u64,
     /// Authenticated collector principal (agent or agentless collector).
     pub collector: PrincipalId,
-    /// Cryptographic SHA-256 digest of the canonical snapshot payload.
+    /// Transport or observation path used to collect this snapshot.
+    pub collection_path: ManagementPath,
+    /// Cryptographic SHA-256 digest of the canonical domain-separated snapshot payload.
     pub snapshot_digest: Sha256Digest,
-    /// Whether the snapshot transport/signature was authenticated prior to ingest.
-    pub authenticated_ingest: bool,
     /// Hardware, OS, boot-chain, and virtualization facts.
     pub hardware_os: HardwareOsFacts,
     /// Bounded normalized software inventory items.
@@ -322,18 +333,247 @@ pub struct InventorySnapshot {
 }
 
 impl InventorySnapshot {
-    /// Validate authentication, tenant binding, RFC 3339 consistency, and bounded limits.
+    /// Compute the deterministic domain-separated SHA-256 digest over the canonical MCJ-1
+    /// representation of all snapshot payload fields (excluding `snapshot_digest`).
     ///
     /// # Errors
     ///
-    /// Returns [`InventoryError::NilTenant`], [`InventoryError::UnauthenticatedIngest`],
-    /// [`InventoryError::LimitExceeded`], or [`InventoryError::InvalidField`] on violation.
+    /// Returns [`InventoryError::InvalidField`] if an integer field exceeds the MCJ-1 safe
+    /// integer range or canonical serialization exceeds MCJ-1 bounds.
+    pub fn canonical_digest(&self) -> Result<Sha256Digest, InventoryError> {
+        const fn digest_err(detail: &'static str) -> InventoryError {
+            InventoryError::InvalidField {
+                field: "snapshot.snapshot_digest",
+                detail,
+            }
+        }
+        let collected_at_i64 =
+            i64::try_from(self.collected_at_unix).map_err(|_| InventoryError::InvalidField {
+                field: "snapshot.collected_at_unix",
+                detail: "timestamp exceeds canonical MCJ-1 integer range",
+            })?;
+        let memory_mib_i64 = i64::try_from(self.hardware_os.memory_mib).map_err(|_| {
+            InventoryError::InvalidField {
+                field: "hardware_os.memory_mib",
+                detail: "memory_mib exceeds canonical MCJ-1 integer range",
+            }
+        })?;
+
+        let mut boot_chain = BTreeMap::new();
+        boot_chain.insert(
+            "uefi_enabled".to_owned(),
+            JsonValue::Bool(self.hardware_os.boot_chain.uefi_enabled),
+        );
+        boot_chain.insert(
+            "secure_boot_enabled".to_owned(),
+            JsonValue::Bool(self.hardware_os.boot_chain.secure_boot_enabled),
+        );
+        boot_chain.insert(
+            "db_2011_ca_present".to_owned(),
+            JsonValue::Bool(self.hardware_os.boot_chain.db_2011_ca_present),
+        );
+        boot_chain.insert(
+            "db_2023_ca_present".to_owned(),
+            JsonValue::Bool(self.hardware_os.boot_chain.db_2023_ca_present),
+        );
+        boot_chain.insert(
+            "sbat_level".to_owned(),
+            self.hardware_os
+                .boot_chain
+                .sbat_level
+                .as_ref()
+                .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
+        );
+        boot_chain.insert(
+            "tpm_version".to_owned(),
+            self.hardware_os
+                .boot_chain
+                .tpm_version
+                .as_ref()
+                .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
+        );
+        boot_chain.insert(
+            "measured_boot_verified".to_owned(),
+            JsonValue::Bool(self.hardware_os.boot_chain.measured_boot_verified),
+        );
+
+        let mut virtualization = BTreeMap::new();
+        virtualization.insert(
+            "kind".to_owned(),
+            JsonValue::String(self.hardware_os.virtualization.kind.as_str().to_owned()),
+        );
+        virtualization.insert(
+            "hypervisor".to_owned(),
+            self.hardware_os
+                .virtualization
+                .hypervisor
+                .as_ref()
+                .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
+        );
+        virtualization.insert(
+            "pool_id".to_owned(),
+            self.hardware_os
+                .virtualization
+                .pool_id
+                .as_ref()
+                .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
+        );
+        virtualization.insert(
+            "template_id".to_owned(),
+            self.hardware_os
+                .virtualization
+                .template_id
+                .as_ref()
+                .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
+        );
+
+        let mut hardware_os = BTreeMap::new();
+        hardware_os.insert(
+            "os_family".to_owned(),
+            JsonValue::String(self.hardware_os.os_family.clone()),
+        );
+        hardware_os.insert(
+            "os_name".to_owned(),
+            JsonValue::String(self.hardware_os.os_name.clone()),
+        );
+        hardware_os.insert(
+            "os_version".to_owned(),
+            JsonValue::String(self.hardware_os.os_version.clone()),
+        );
+        hardware_os.insert(
+            "kernel_version".to_owned(),
+            JsonValue::String(self.hardware_os.kernel_version.clone()),
+        );
+        hardware_os.insert(
+            "architecture".to_owned(),
+            JsonValue::String(self.hardware_os.architecture.clone()),
+        );
+        hardware_os.insert(
+            "cpu_cores".to_owned(),
+            JsonValue::Int(i64::from(self.hardware_os.cpu_cores)),
+        );
+        hardware_os.insert("memory_mib".to_owned(), JsonValue::Int(memory_mib_i64));
+        hardware_os.insert("boot_chain".to_owned(), JsonValue::Object(boot_chain));
+        hardware_os.insert(
+            "virtualization".to_owned(),
+            JsonValue::Object(virtualization),
+        );
+
+        let mut payload = BTreeMap::new();
+        payload.insert(
+            "tenant_id".to_owned(),
+            JsonValue::String(self.tenant_id.as_str().to_owned()),
+        );
+        payload.insert(
+            "asset_id".to_owned(),
+            JsonValue::String(self.asset_id.as_str().to_owned()),
+        );
+        payload.insert(
+            "snapshot_id".to_owned(),
+            JsonValue::String(self.snapshot_id.clone()),
+        );
+        payload.insert(
+            "schema_version".to_owned(),
+            JsonValue::String(self.schema_version.clone()),
+        );
+        payload.insert(
+            "collected_at_rfc3339".to_owned(),
+            JsonValue::String(self.collected_at_rfc3339.clone()),
+        );
+        payload.insert(
+            "collected_at_unix".to_owned(),
+            JsonValue::Int(collected_at_i64),
+        );
+        payload.insert(
+            "collector".to_owned(),
+            JsonValue::String(self.collector.as_str().to_owned()),
+        );
+        payload.insert(
+            "collection_path".to_owned(),
+            JsonValue::String(self.collection_path.as_str().to_owned()),
+        );
+        payload.insert("hardware_os".to_owned(), JsonValue::Object(hardware_os));
+
+        let header_canonical = JsonValue::Object(payload)
+            .to_canonical_string()
+            .map_err(|_| digest_err("snapshot header exceeds canonical MCJ-1 limits"))?;
+        let domain = DomainTag::new(DOMAIN_INVENTORY_SNAPSHOT_SHA256)
+            .map_err(|_| digest_err("invalid snapshot digest domain tag"))?;
+        let mut hasher = Sha256DomainHasher::try_new(domain)
+            .map_err(|_| digest_err("snapshot digest initialization failed"))?;
+        let header_len = u64::try_from(header_canonical.len())
+            .map_err(|_| digest_err("snapshot header length exceeds u64"))?;
+        let sw_count = u64::try_from(self.software.len())
+            .map_err(|_| digest_err("snapshot software count exceeds u64"))?;
+        hasher
+            .try_update(&header_len.to_be_bytes())
+            .and_then(|()| hasher.try_update(header_canonical.as_bytes()))
+            .and_then(|()| hasher.try_update(&sw_count.to_be_bytes()))
+            .map_err(|_| digest_err("snapshot header exceeds SHA-256 input limit"))?;
+
+        for item in &self.software {
+            let mut obj = BTreeMap::new();
+            obj.insert(
+                "publisher".to_owned(),
+                JsonValue::String(item.publisher.clone()),
+            );
+            obj.insert(
+                "product".to_owned(),
+                JsonValue::String(item.product.clone()),
+            );
+            obj.insert(
+                "version".to_owned(),
+                JsonValue::String(item.version.clone()),
+            );
+            obj.insert(
+                "architecture".to_owned(),
+                JsonValue::String(item.architecture.clone()),
+            );
+            obj.insert(
+                "scope".to_owned(),
+                JsonValue::String(item.scope.as_str().to_owned()),
+            );
+            obj.insert(
+                "install_source".to_owned(),
+                JsonValue::String(item.install_source.clone()),
+            );
+            obj.insert(
+                "catalog_id".to_owned(),
+                item.catalog_id
+                    .as_ref()
+                    .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
+            );
+            obj.insert(
+                "package_digest".to_owned(),
+                item.package_digest.as_ref().map_or(JsonValue::Null, |d| {
+                    JsonValue::String(format!("sha256:{}", d.to_hex()))
+                }),
+            );
+            let item_canonical = JsonValue::Object(obj)
+                .to_canonical_string()
+                .map_err(|_| digest_err("software item exceeds canonical MCJ-1 limits"))?;
+            let item_len = u64::try_from(item_canonical.len())
+                .map_err(|_| digest_err("software item length exceeds u64"))?;
+            hasher
+                .try_update(&item_len.to_be_bytes())
+                .and_then(|()| hasher.try_update(item_canonical.as_bytes()))
+                .map_err(|_| digest_err("snapshot software payload exceeds SHA-256 input limit"))?;
+        }
+
+        hasher
+            .try_finalize()
+            .map_err(|_| digest_err("snapshot digest finalization failed"))
+    }
+
+    /// Validate tenant binding, RFC 3339 consistency, bounded limits, and canonical payload digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::LimitExceeded`], or
+    /// [`InventoryError::InvalidField`] on violation.
     pub fn validate(&self) -> Result<(), InventoryError> {
         if self.tenant_id.is_nil() {
             return Err(InventoryError::NilTenant);
-        }
-        if !self.authenticated_ingest {
-            return Err(InventoryError::UnauthenticatedIngest);
         }
         validate_canonical_token(&self.snapshot_id, "snapshot.snapshot_id")?;
         validate_canonical_token(&self.schema_version, "snapshot.schema_version")?;
@@ -360,7 +600,98 @@ impl InventorySnapshot {
         for item in &self.software {
             item.validate()?;
         }
+        let expected_digest = self.canonical_digest()?;
+        if self.snapshot_digest != expected_digest {
+            return Err(InventoryError::InvalidField {
+                field: "snapshot.snapshot_digest",
+                detail: "snapshot digest does not match canonical snapshot payload",
+            });
+        }
         Ok(())
+    }
+
+    /// Validate structural invariants, canonical digest, and forward clock-skew bound against
+    /// `now_unix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError`] if [`Self::validate`] fails or if `collected_at_unix` is more
+    /// than [`MAX_SNAPSHOT_CLOCK_SKEW_SECS`] in the future relative to `now_unix`.
+    pub fn validate_at(&self, now_unix: u64) -> Result<(), InventoryError> {
+        self.validate()?;
+        if self.collected_at_unix > now_unix.saturating_add(MAX_SNAPSHOT_CLOCK_SKEW_SECS) {
+            return Err(InventoryError::InvalidField {
+                field: "snapshot.collected_at_unix",
+                detail: "snapshot timestamp exceeds maximum forward clock skew (300s)",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Transport or signature authentication status asserted at the snapshot admission boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotAuthStatus {
+    /// Snapshot transport or cryptographic signature was verified with an audit reference.
+    Verified {
+        /// Canonical authentication evidence or mTLS session reference token.
+        auth_evidence_ref: String,
+    },
+    /// Snapshot arrived without authentication (always rejected fail-closed).
+    Unauthenticated,
+}
+
+/// Type-state wrapper proving an [`InventorySnapshot`] passed transport/signature authentication,
+/// structural validation, and canonical SHA-256 digest verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedSnapshot {
+    snapshot: InventorySnapshot,
+    auth_evidence_ref: String,
+}
+
+impl AuthenticatedSnapshot {
+    /// Authenticate and validate `snapshot`, returning an [`AuthenticatedSnapshot`] proof only
+    /// when `auth` is [`SnapshotAuthStatus::Verified`] and `snapshot.validate()` succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] if `auth` is
+    /// [`SnapshotAuthStatus::Unauthenticated`], or [`InventoryError`] if `auth_evidence_ref` or
+    /// `snapshot` fails validation.
+    pub fn authenticate(
+        snapshot: InventorySnapshot,
+        auth: SnapshotAuthStatus,
+    ) -> Result<Self, InventoryError> {
+        let auth_evidence_ref = match auth {
+            SnapshotAuthStatus::Verified { auth_evidence_ref } => auth_evidence_ref,
+            SnapshotAuthStatus::Unauthenticated => {
+                return Err(InventoryError::UnauthenticatedIngest);
+            }
+        };
+        validate_canonical_token(&auth_evidence_ref, "snapshot.auth_evidence_ref")?;
+        snapshot.validate()?;
+        Ok(Self {
+            snapshot,
+            auth_evidence_ref,
+        })
+    }
+
+    /// Borrow the authenticated [`InventorySnapshot`].
+    #[must_use]
+    pub const fn snapshot(&self) -> &InventorySnapshot {
+        &self.snapshot
+    }
+
+    /// Borrow the canonical authentication evidence reference token.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> &str {
+        &self.auth_evidence_ref
+    }
+
+    /// Consume this wrapper and return the validated [`InventorySnapshot`].
+    #[must_use]
+    pub fn into_snapshot(self) -> InventorySnapshot {
+        self.snapshot
     }
 }
 
@@ -401,20 +732,20 @@ impl InventoryEvidenceSignature {
 ///
 /// # Errors
 ///
-/// Returns [`InventoryError`] if tenant/asset bindings mismatch or snapshot/signature fields fail
+/// Returns [`InventoryError`] if tenant/asset bindings mismatch or signature fields fail
 /// validation.
 pub fn build_inventory_evidence_record(
     asset: &Asset,
-    snapshot: &InventorySnapshot,
+    snapshot: &AuthenticatedSnapshot,
     authority_source: AuthoritySource,
     signature: &InventoryEvidenceSignature,
 ) -> Result<JsonValue, InventoryError> {
-    snapshot.validate()?;
+    let snap = snapshot.snapshot();
     signature.validate()?;
-    if asset.tenant_id != snapshot.tenant_id {
+    if asset.tenant_id != snap.tenant_id {
         return Err(InventoryError::TenantMismatch);
     }
-    if asset.asset_id != snapshot.asset_id {
+    if asset.asset_id != snap.asset_id {
         return Err(InventoryError::InvalidField {
             field: "snapshot.asset_id",
             detail: "snapshot asset_id does not match asset",
@@ -453,14 +784,17 @@ pub fn build_inventory_evidence_record(
     authority.insert("import_ref".to_owned(), JsonValue::Null);
 
     let mut observation = BTreeMap::new();
-    observation.insert("method".to_owned(), JsonValue::String("agent".to_owned()));
+    observation.insert(
+        "method".to_owned(),
+        JsonValue::String(snap.collection_path.as_str().to_owned()),
+    );
     observation.insert(
         "collected_at".to_owned(),
-        JsonValue::String(snapshot.collected_at_rfc3339.clone()),
+        JsonValue::String(snap.collected_at_rfc3339.clone()),
     );
     observation.insert(
         "collector".to_owned(),
-        JsonValue::String(snapshot.collector.as_str().to_owned()),
+        JsonValue::String(snap.collector.as_str().to_owned()),
     );
 
     let mut result = BTreeMap::new();
@@ -498,11 +832,11 @@ pub fn build_inventory_evidence_record(
     );
     root.insert(
         "record_id".to_owned(),
-        JsonValue::String(snapshot.snapshot_id.clone()),
+        JsonValue::String(snap.snapshot_id.clone()),
     );
     root.insert(
         "tenant_id".to_owned(),
-        JsonValue::String(snapshot.tenant_id.as_str().to_owned()),
+        JsonValue::String(snap.tenant_id.as_str().to_owned()),
     );
     root.insert("authority".to_owned(), JsonValue::Object(authority));
     root.insert(
@@ -514,18 +848,18 @@ pub fn build_inventory_evidence_record(
     root.insert("result".to_owned(), JsonValue::Object(result));
     root.insert(
         "inventory_schema_version".to_owned(),
-        JsonValue::String(snapshot.schema_version.clone()),
+        JsonValue::String(snap.schema_version.clone()),
     );
     root.insert(
         "snapshot_digest".to_owned(),
-        JsonValue::String(format!("sha256:{}", snapshot.snapshot_digest.to_hex())),
+        JsonValue::String(format!("sha256:{}", snap.snapshot_digest.to_hex())),
     );
     root.insert("signature".to_owned(), JsonValue::Object(sig));
 
     Ok(JsonValue::Object(root))
 }
 
-/// Project an authenticated [`InventorySnapshot`] into a pinned OCSF 1.10.0 Device Inventory Info
+/// Project an [`AuthenticatedSnapshot`] into a pinned OCSF 1.10.0 Device Inventory Info
 /// (class `5001`) projection via `munio-evidence`.
 ///
 /// # Errors
@@ -534,7 +868,7 @@ pub fn build_inventory_evidence_record(
 /// resulting projection cannot be serialized canonically.
 pub fn project_snapshot_to_ocsf(
     asset: &Asset,
-    snapshot: &InventorySnapshot,
+    snapshot: &AuthenticatedSnapshot,
     authority_source: AuthoritySource,
     signature: &InventoryEvidenceSignature,
 ) -> Result<OcsfProjection, InventoryError> {

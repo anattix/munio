@@ -145,6 +145,64 @@ impl AliasUniquenessScope {
     }
 }
 
+/// Canonical typed uniqueness-scope key used for collision detection within a tenant.
+///
+/// Using a structured key eliminates delimiter-collision ambiguities when alias values contain
+/// punctuation such as colons.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AliasCollisionKey {
+    /// Tenant-wide collision scope: unique by `(namespace, value)`.
+    TenantWide {
+        /// Identifier namespace.
+        namespace: String,
+        /// Identifier value.
+        value: String,
+    },
+    /// Issuer-and-realm collision scope: unique by `(issuer, realm, namespace, value)`.
+    IssuerRealm {
+        /// Issuing authority.
+        issuer: String,
+        /// Administrative realm.
+        realm: String,
+        /// Identifier namespace.
+        namespace: String,
+        /// Identifier value.
+        value: String,
+    },
+}
+
+impl fmt::Display for AliasCollisionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TenantWide { namespace, value } => write!(
+                f,
+                "tenant:{}:{}:{}:{}",
+                namespace.len(),
+                namespace,
+                value.len(),
+                value
+            ),
+            Self::IssuerRealm {
+                issuer,
+                realm,
+                namespace,
+                value,
+            } => write!(
+                f,
+                "issuer:{}:{}:{}:{}:{}:{}:{}:{}",
+                issuer.len(),
+                issuer,
+                realm.len(),
+                realm,
+                namespace.len(),
+                namespace,
+                value.len(),
+                value
+            ),
+        }
+    }
+}
+
 /// Issuer-qualified identity assertion attached to an [`Asset`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExternalIdAlias {
@@ -221,15 +279,18 @@ impl ExternalIdAlias {
 
     /// Deterministic uniqueness-scope key used for collision detection within a tenant.
     #[must_use]
-    pub fn collision_key(&self) -> String {
+    pub fn collision_key(&self) -> AliasCollisionKey {
         match self.uniqueness_scope {
-            AliasUniquenessScope::TenantWide => {
-                format!("tenant:{}:{}", self.namespace, self.value)
-            }
-            AliasUniquenessScope::IssuerRealm => format!(
-                "issuer:{}:{}:{}:{}",
-                self.issuer, self.realm, self.namespace, self.value
-            ),
+            AliasUniquenessScope::TenantWide => AliasCollisionKey::TenantWide {
+                namespace: self.namespace.clone(),
+                value: self.value.clone(),
+            },
+            AliasUniquenessScope::IssuerRealm => AliasCollisionKey::IssuerRealm {
+                issuer: self.issuer.clone(),
+                realm: self.realm.clone(),
+                namespace: self.namespace.clone(),
+                value: self.value.clone(),
+            },
         }
     }
 }
@@ -328,7 +389,7 @@ pub enum CorrelationOutcome {
         /// All quarantined asset identifiers involved in the ambiguity.
         asset_ids: BTreeSet<AssetId>,
         /// Colliding uniqueness-scope alias key.
-        collision_key: String,
+        collision_key: AliasCollisionKey,
         /// Deterministic ambiguity classification.
         reason: AmbiguityReason,
     },

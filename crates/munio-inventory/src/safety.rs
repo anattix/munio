@@ -16,8 +16,14 @@ use crate::identity::{AssetId, validate_canonical_token, validate_printable_boun
 /// Maximum permitted assertion freshness window (24 hours in seconds).
 pub const MAX_ASSERTION_AGE_SECS: u64 = 86_400;
 
+/// Maximum permitted override validity window (24 hours in seconds).
+pub const MAX_OVERRIDE_TTL_SECS: u64 = 86_400;
+
 /// Maximum permitted additional assertion sources per device safety profile.
 pub const MAX_ADDITIONAL_SOURCES: usize = 32;
+
+/// Maximum permitted authorized override approvers per device safety profile.
+pub const MAX_AUTHORIZED_OVERRIDE_APPROVERS: usize = 32;
 
 /// Maximum permitted action identifiers in a profile allowlist or vendor-exclusion list.
 pub const MAX_PROFILE_ACTIONS: usize = 256;
@@ -86,6 +92,9 @@ pub struct DeviceSafetyProfile {
     /// Accountable clinical, OT, or service owner authorized to assert `active-use` and
     /// `patient-in-care` safety states.
     pub accountable_owner: PrincipalId,
+    /// Additional principals explicitly authorized to approve narrow [`SafetyOverride`] grants
+    /// alongside [`Self::accountable_owner`].
+    pub authorized_override_approvers: BTreeSet<PrincipalId>,
     /// Management paths explicitly supported for this asset.
     pub supported_paths: BTreeSet<ManagementPath>,
     /// Canonical action identifiers permitted for intrusive execution (when all safety gates pass).
@@ -143,6 +152,13 @@ impl DeviceSafetyProfile {
                 found: self.required_additional_sources.len(),
             });
         }
+        if self.authorized_override_approvers.len() > MAX_AUTHORIZED_OVERRIDE_APPROVERS {
+            return Err(InventoryError::LimitExceeded {
+                limit: "safety_profile.authorized_override_approvers",
+                max: MAX_AUTHORIZED_OVERRIDE_APPROVERS,
+                found: self.authorized_override_approvers.len(),
+            });
+        }
         for action in &self.permitted_intrusive_actions {
             validate_canonical_token(action, "safety_profile.permitted_intrusive_actions")?;
         }
@@ -153,6 +169,13 @@ impl DeviceSafetyProfile {
             validate_canonical_token(source, "safety_profile.required_additional_sources")?;
         }
         Ok(())
+    }
+
+    /// Return `true` only when `approver` is explicitly authorized to approve a narrow
+    /// [`SafetyOverride`] for this asset (either the accountable owner or a declared approver).
+    #[must_use]
+    pub fn is_authorized_override_approver(&self, approver: &PrincipalId) -> bool {
+        approver == &self.accountable_owner || self.authorized_override_approvers.contains(approver)
     }
 
     /// Return `true` only when this asset may participate in generic group, ward, or subnet
@@ -235,7 +258,9 @@ pub struct SafetyOverride {
     pub action_id: String,
     /// Exact vendor-supported management path authorized by this override.
     pub management_path: ManagementPath,
-    /// Approving principal.
+    /// Requesting principal bound to this override (must differ from `approver`).
+    pub requester: PrincipalId,
+    /// Approving principal (must be authorized by the device safety profile and distinct from `requester`).
     pub approver: PrincipalId,
     /// Inclusive issuance timestamp (Unix seconds).
     pub issued_at_unix: u64,
@@ -248,12 +273,14 @@ pub struct SafetyOverride {
 }
 
 impl SafetyOverride {
-    /// Return `true` iff this override is verified, unexpired, non-empty in reason, and bound
-    /// to `(profile.tenant_id, profile.asset_id, action_id, path)`.
+    /// Return `true` iff this override is verified, approved by an authorized principal distinct
+    /// from the requester, unexpired within [`MAX_OVERRIDE_TTL_SECS`], non-empty in reason, and
+    /// bound to `(profile.tenant_id, profile.asset_id, requester, action_id, path)`.
     #[must_use]
     pub fn is_valid_for(
         &self,
         profile: &DeviceSafetyProfile,
+        requester: &PrincipalId,
         action_id: &str,
         path: ManagementPath,
         now_unix: u64,
@@ -261,10 +288,14 @@ impl SafetyOverride {
         self.cryptographically_verified
             && self.tenant_id == profile.tenant_id
             && self.asset_id == profile.asset_id
+            && &self.requester == requester
+            && self.approver != self.requester
+            && profile.is_authorized_override_approver(&self.approver)
             && self.action_id == action_id
             && self.management_path == path
             && self.issued_at_unix <= now_unix
             && now_unix < self.expires_at_unix
+            && self.expires_at_unix - self.issued_at_unix <= MAX_OVERRIDE_TTL_SECS
             && validate_printable_bounded(&self.reason, "safety_override.reason").is_ok()
     }
 }
@@ -276,6 +307,8 @@ pub struct SafetyEvaluationRequest<'a> {
     pub tenant_id: &'a TenantId,
     /// Target asset identifier.
     pub asset_id: &'a AssetId,
+    /// Principal requesting execution of `action_id`.
+    pub requester: &'a PrincipalId,
     /// Canonical action identifier being requested.
     pub action_id: &'a str,
     /// Passive observation versus intrusive operation.
@@ -371,6 +404,7 @@ pub fn evaluate_profile_safety(
     let override_valid_and_in_scope = request.override_grant.is_some_and(|grant| {
         grant.is_valid_for(
             profile,
+            request.requester,
             request.action_id,
             request.management_path,
             request.now_unix,
