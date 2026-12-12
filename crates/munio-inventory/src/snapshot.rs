@@ -8,10 +8,13 @@ use std::fmt;
 use munio_contracts::digest::{DomainTag, Sha256Digest};
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::JsonValue;
-use munio_crypto::digest::Sha256DomainHasher;
+use munio_crypto::digest::{Sha256DomainHasher, sha256};
 use munio_evidence::EVIDENCE_SCHEMA_VERSION;
-use munio_evidence::ocsf::{OcsfProjection, project_to_ocsf};
-use munio_evidence::verifier::{AuthoritySource, validate_evidence_schema_bytes};
+use munio_evidence::base64::decode_standard;
+use munio_evidence::ocsf::{OcsfProjection, project_authenticated_to_ocsf};
+use munio_evidence::verifier::{
+    AuthoritySource, EvidenceSignatureVerifier, verify_evidence_authenticated,
+};
 
 use crate::error::InventoryError;
 use crate::identity::{
@@ -494,6 +497,7 @@ impl InventorySnapshot {
         );
         payload.insert("hardware_os".to_owned(), JsonValue::Object(hardware_os));
 
+        let canonical_software = canonical_software_entries(&self.software)?;
         let header_canonical = JsonValue::Object(payload)
             .to_canonical_string()
             .map_err(|_| digest_err("snapshot header exceeds canonical MCJ-1 limits"))?;
@@ -503,7 +507,7 @@ impl InventorySnapshot {
             .map_err(|_| digest_err("snapshot digest initialization failed"))?;
         let header_len = u64::try_from(header_canonical.len())
             .map_err(|_| digest_err("snapshot header length exceeds u64"))?;
-        let sw_count = u64::try_from(self.software.len())
+        let sw_count = u64::try_from(canonical_software.len())
             .map_err(|_| digest_err("snapshot software count exceeds u64"))?;
         hasher
             .try_update(&header_len.to_be_bytes())
@@ -511,47 +515,7 @@ impl InventorySnapshot {
             .and_then(|()| hasher.try_update(&sw_count.to_be_bytes()))
             .map_err(|_| digest_err("snapshot header exceeds SHA-256 input limit"))?;
 
-        for item in &self.software {
-            let mut obj = BTreeMap::new();
-            obj.insert(
-                "publisher".to_owned(),
-                JsonValue::String(item.publisher.clone()),
-            );
-            obj.insert(
-                "product".to_owned(),
-                JsonValue::String(item.product.clone()),
-            );
-            obj.insert(
-                "version".to_owned(),
-                JsonValue::String(item.version.clone()),
-            );
-            obj.insert(
-                "architecture".to_owned(),
-                JsonValue::String(item.architecture.clone()),
-            );
-            obj.insert(
-                "scope".to_owned(),
-                JsonValue::String(item.scope.as_str().to_owned()),
-            );
-            obj.insert(
-                "install_source".to_owned(),
-                JsonValue::String(item.install_source.clone()),
-            );
-            obj.insert(
-                "catalog_id".to_owned(),
-                item.catalog_id
-                    .as_ref()
-                    .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
-            );
-            obj.insert(
-                "package_digest".to_owned(),
-                item.package_digest.as_ref().map_or(JsonValue::Null, |d| {
-                    JsonValue::String(format!("sha256:{}", d.to_hex()))
-                }),
-            );
-            let item_canonical = JsonValue::Object(obj)
-                .to_canonical_string()
-                .map_err(|_| digest_err("software item exceeds canonical MCJ-1 limits"))?;
+        for item_canonical in &canonical_software {
             let item_len = u64::try_from(item_canonical.len())
                 .map_err(|_| digest_err("software item length exceeds u64"))?;
             hasher
@@ -629,10 +593,27 @@ impl InventorySnapshot {
     }
 }
 
+/// Cryptographic or mTLS transport authentication port enforced at snapshot admission.
+pub trait SnapshotAuthenticator {
+    /// Verify transport identity or cryptographic signature binding `snapshot` to
+    /// `auth_evidence_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if the snapshot cannot be authenticated.
+    fn authenticate_snapshot(
+        &self,
+        snapshot: &InventorySnapshot,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+}
+
 /// Transport or signature authentication status asserted at the snapshot admission boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotAuthStatus {
-    /// Snapshot transport or cryptographic signature was verified with an audit reference.
+    /// Snapshot transport or cryptographic signature claim carrying an audit reference to be
+    /// verified by [`SnapshotAuthenticator`].
     Verified {
         /// Canonical authentication evidence or mTLS session reference token.
         auth_evidence_ref: String,
@@ -641,8 +622,8 @@ pub enum SnapshotAuthStatus {
     Unauthenticated,
 }
 
-/// Type-state wrapper proving an [`InventorySnapshot`] passed transport/signature authentication,
-/// structural validation, and canonical SHA-256 digest verification.
+/// Type-state wrapper proving an [`InventorySnapshot`] passed [`SnapshotAuthenticator`]
+/// verification, structural validation, and canonical SHA-256 digest verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedSnapshot {
     snapshot: InventorySnapshot,
@@ -651,16 +632,18 @@ pub struct AuthenticatedSnapshot {
 
 impl AuthenticatedSnapshot {
     /// Authenticate and validate `snapshot`, returning an [`AuthenticatedSnapshot`] proof only
-    /// when `auth` is [`SnapshotAuthStatus::Verified`] and `snapshot.validate()` succeeds.
+    /// when `auth` is [`SnapshotAuthStatus::Verified`], `snapshot.validate()` succeeds, and
+    /// `authenticator.authenticate_snapshot(&snapshot, &auth_evidence_ref)` succeeds.
     ///
     /// # Errors
     ///
     /// Returns [`InventoryError::UnauthenticatedIngest`] if `auth` is
-    /// [`SnapshotAuthStatus::Unauthenticated`], or [`InventoryError`] if `auth_evidence_ref` or
-    /// `snapshot` fails validation.
+    /// [`SnapshotAuthStatus::Unauthenticated`] or `authenticator` rejects the snapshot, or
+    /// [`InventoryError`] if `auth_evidence_ref` or `snapshot` fails validation.
     pub fn authenticate(
         snapshot: InventorySnapshot,
         auth: SnapshotAuthStatus,
+        authenticator: &dyn SnapshotAuthenticator,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = match auth {
             SnapshotAuthStatus::Verified { auth_evidence_ref } => auth_evidence_ref,
@@ -670,6 +653,7 @@ impl AuthenticatedSnapshot {
         };
         validate_canonical_token(&auth_evidence_ref, "snapshot.auth_evidence_ref")?;
         snapshot.validate()?;
+        authenticator.authenticate_snapshot(&snapshot, &auth_evidence_ref)?;
         Ok(Self {
             snapshot,
             auth_evidence_ref,
@@ -710,11 +694,13 @@ pub struct InventoryEvidenceSignature {
 }
 
 impl InventoryEvidenceSignature {
-    /// Validate signature metadata fields prior to Evidence 0.2 construction.
+    /// Validate signature metadata fields, canonical Base64 encoding, and SHA-256 digest binding
+    /// prior to Evidence 0.2 construction.
     ///
     /// # Errors
     ///
-    /// Returns [`InventoryError::InvalidField`] if any field is invalid or out of bounds.
+    /// Returns [`InventoryError::InvalidField`] if any field is invalid, Base64 decoding fails,
+    /// decoded signature bytes are empty, or `digest` does not equal SHA-256 of decoded bytes.
     pub fn validate(&self) -> Result<(), InventoryError> {
         validate_entity_id(&self.signer, "evidence_signature.signer")?;
         validate_canonical_token(&self.algorithm, "evidence_signature.algorithm")?;
@@ -722,6 +708,23 @@ impl InventoryEvidenceSignature {
             return Err(InventoryError::InvalidField {
                 field: "evidence_signature.value_b64",
                 detail: "must be 1..=8192 Base64 bytes",
+            });
+        }
+        let decoded =
+            decode_standard(&self.value_b64).map_err(|_| InventoryError::InvalidField {
+                field: "evidence_signature.value_b64",
+                detail: "must be valid canonical standard Base64",
+            })?;
+        if decoded.is_empty() {
+            return Err(InventoryError::InvalidField {
+                field: "evidence_signature.value_b64",
+                detail: "decoded signature bytes must be non-empty",
+            });
+        }
+        if sha256(&decoded) != self.digest {
+            return Err(InventoryError::InvalidField {
+                field: "evidence_signature.digest",
+                detail: "signature digest does not match SHA-256 of decoded value_b64",
             });
         }
         Ok(())
@@ -860,25 +863,87 @@ pub fn build_inventory_evidence_record(
 }
 
 /// Project an [`AuthenticatedSnapshot`] into a pinned OCSF 1.10.0 Device Inventory Info
-/// (class `5001`) projection via `munio-evidence`.
+/// (class `5001`) projection via `munio-evidence` after authenticating the Evidence 0.2 record
+/// signature with `verifier`.
 ///
 /// # Errors
 ///
-/// Returns [`InventoryError::EvidenceProjection`] if Evidence 0.2 schema validation fails or the
-/// resulting projection cannot be serialized canonically.
+/// Returns [`InventoryError::EvidenceProjection`] if Evidence 0.2 schema validation,
+/// cryptographic signature verification, or canonical serialization fails.
 pub fn project_snapshot_to_ocsf(
     asset: &Asset,
     snapshot: &AuthenticatedSnapshot,
     authority_source: AuthoritySource,
     signature: &InventoryEvidenceSignature,
+    verifier: &dyn EvidenceSignatureVerifier,
 ) -> Result<OcsfProjection, InventoryError> {
     let record = build_inventory_evidence_record(asset, snapshot, authority_source, signature)?;
     let canonical = record
         .to_canonical_string()
         .map_err(|err| InventoryError::EvidenceProjection(err.to_string()))?;
-    let validated = validate_evidence_schema_bytes(canonical.as_bytes())
+    let authenticated = verify_evidence_authenticated(canonical.as_bytes(), verifier)
         .map_err(|err| InventoryError::EvidenceProjection(err.to_string()))?;
-    Ok(project_to_ocsf(&validated))
+    Ok(project_authenticated_to_ocsf(&authenticated))
+}
+
+fn canonical_software_entries(software: &[SoftwareItem]) -> Result<Vec<String>, InventoryError> {
+    let mut entries = Vec::with_capacity(software.len());
+    for item in software {
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            "publisher".to_owned(),
+            JsonValue::String(item.publisher.clone()),
+        );
+        obj.insert(
+            "product".to_owned(),
+            JsonValue::String(item.product.clone()),
+        );
+        obj.insert(
+            "version".to_owned(),
+            JsonValue::String(item.version.clone()),
+        );
+        obj.insert(
+            "architecture".to_owned(),
+            JsonValue::String(item.architecture.clone()),
+        );
+        obj.insert(
+            "scope".to_owned(),
+            JsonValue::String(item.scope.as_str().to_owned()),
+        );
+        obj.insert(
+            "install_source".to_owned(),
+            JsonValue::String(item.install_source.clone()),
+        );
+        obj.insert(
+            "catalog_id".to_owned(),
+            item.catalog_id
+                .as_ref()
+                .map_or(JsonValue::Null, |v| JsonValue::String(v.clone())),
+        );
+        obj.insert(
+            "package_digest".to_owned(),
+            item.package_digest.as_ref().map_or(JsonValue::Null, |d| {
+                JsonValue::String(format!("sha256:{}", d.to_hex()))
+            }),
+        );
+        let item_canonical = JsonValue::Object(obj).to_canonical_string().map_err(|_| {
+            InventoryError::InvalidField {
+                field: "snapshot.snapshot_digest",
+                detail: "software item exceeds canonical MCJ-1 limits",
+            }
+        })?;
+        entries.push(item_canonical);
+    }
+    entries.sort();
+    for pair in entries.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(InventoryError::DuplicateEntity {
+                kind: "software",
+                id: pair[0].clone(),
+            });
+        }
+    }
+    Ok(entries)
 }
 
 fn parse_rfc3339_utc_seconds(raw: &str) -> Option<u64> {

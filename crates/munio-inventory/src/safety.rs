@@ -1,7 +1,7 @@
 //! Device safety profiles, safety assertion reconciliation, narrow override validation, and
 //! delegation to the pure `munio-kernel::device_safety` positive-allow predicate.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use munio_contracts::ids::{PrincipalId, TenantId};
@@ -24,6 +24,9 @@ pub const MAX_ADDITIONAL_SOURCES: usize = 32;
 
 /// Maximum permitted authorized override approvers per device safety profile.
 pub const MAX_AUTHORIZED_OVERRIDE_APPROVERS: usize = 32;
+
+/// Maximum permitted authorized assertion issuers per property or additional source.
+pub const MAX_AUTHORIZED_ASSERTION_ISSUERS: usize = 32;
 
 /// Maximum permitted action identifiers in a profile allowlist or vendor-exclusion list.
 pub const MAX_PROFILE_ACTIONS: usize = 256;
@@ -95,6 +98,10 @@ pub struct DeviceSafetyProfile {
     /// Additional principals explicitly authorized to approve narrow [`SafetyOverride`] grants
     /// alongside [`Self::accountable_owner`].
     pub authorized_override_approvers: BTreeSet<PrincipalId>,
+    /// Principals explicitly authorized to assert `Safe` [`SafetyProperty::ServiceHealth`] states.
+    pub authorized_service_health_issuers: BTreeSet<PrincipalId>,
+    /// Principals explicitly authorized to assert `Safe` [`SafetyProperty::Redundancy`] states.
+    pub authorized_redundancy_issuers: BTreeSet<PrincipalId>,
     /// Management paths explicitly supported for this asset.
     pub supported_paths: BTreeSet<ManagementPath>,
     /// Canonical action identifiers permitted for intrusive execution (when all safety gates pass).
@@ -103,8 +110,9 @@ pub struct DeviceSafetyProfile {
     pub vendor_excluded_actions: BTreeSet<String>,
     /// Maximum tolerated assertion age in seconds (`1..=86_400`).
     pub max_assertion_age_secs: u64,
-    /// Additional external assertion source IDs that must report fresh verified `Safe` assertions.
-    pub required_additional_sources: BTreeSet<String>,
+    /// Additional external assertion source IDs mapped to the non-empty set of principals
+    /// authorized to report fresh verified `Safe` assertions for each source.
+    pub required_additional_sources: BTreeMap<String, BTreeSet<PrincipalId>>,
 }
 
 impl DeviceSafetyProfile {
@@ -159,14 +167,41 @@ impl DeviceSafetyProfile {
                 found: self.authorized_override_approvers.len(),
             });
         }
+        if self.authorized_service_health_issuers.len() > MAX_AUTHORIZED_ASSERTION_ISSUERS {
+            return Err(InventoryError::LimitExceeded {
+                limit: "safety_profile.authorized_service_health_issuers",
+                max: MAX_AUTHORIZED_ASSERTION_ISSUERS,
+                found: self.authorized_service_health_issuers.len(),
+            });
+        }
+        if self.authorized_redundancy_issuers.len() > MAX_AUTHORIZED_ASSERTION_ISSUERS {
+            return Err(InventoryError::LimitExceeded {
+                limit: "safety_profile.authorized_redundancy_issuers",
+                max: MAX_AUTHORIZED_ASSERTION_ISSUERS,
+                found: self.authorized_redundancy_issuers.len(),
+            });
+        }
         for action in &self.permitted_intrusive_actions {
             validate_canonical_token(action, "safety_profile.permitted_intrusive_actions")?;
         }
         for action in &self.vendor_excluded_actions {
             validate_canonical_token(action, "safety_profile.vendor_excluded_actions")?;
         }
-        for source in &self.required_additional_sources {
+        for (source, issuers) in &self.required_additional_sources {
             validate_canonical_token(source, "safety_profile.required_additional_sources")?;
+            if issuers.is_empty() {
+                return Err(InventoryError::InvalidField {
+                    field: "safety_profile.required_additional_sources",
+                    detail: "each required additional source must declare at least one authorized issuer",
+                });
+            }
+            if issuers.len() > MAX_AUTHORIZED_ASSERTION_ISSUERS {
+                return Err(InventoryError::LimitExceeded {
+                    limit: "safety_profile.required_additional_sources.issuers",
+                    max: MAX_AUTHORIZED_ASSERTION_ISSUERS,
+                    found: issuers.len(),
+                });
+            }
         }
         Ok(())
     }
@@ -176,6 +211,24 @@ impl DeviceSafetyProfile {
     #[must_use]
     pub fn is_authorized_override_approver(&self, approver: &PrincipalId) -> bool {
         approver == &self.accountable_owner || self.authorized_override_approvers.contains(approver)
+    }
+
+    /// Return `true` only when `issuer` is explicitly authorized to attest `Safe` for `property`.
+    #[must_use]
+    pub fn is_authorized_property_issuer(
+        &self,
+        property: SafetyProperty,
+        issuer: &PrincipalId,
+    ) -> bool {
+        match property {
+            SafetyProperty::ActiveUse | SafetyProperty::PatientInCare => {
+                issuer == &self.accountable_owner
+            }
+            SafetyProperty::ServiceHealth => {
+                self.authorized_service_health_issuers.contains(issuer)
+            }
+            SafetyProperty::Redundancy => self.authorized_redundancy_issuers.contains(issuer),
+        }
     }
 
     /// Return `true` only when this asset may participate in generic group, ward, or subnet
@@ -207,7 +260,7 @@ impl DeviceSafetyProfile {
     }
 }
 
-/// Time-bounded, cryptographically verified safety assertion for one [`SafetyProperty`].
+/// Time-bounded, boundary-attested safety assertion for one [`SafetyProperty`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetyAssertion {
     /// Owning tenant identifier.
@@ -226,21 +279,27 @@ pub struct SafetyAssertion {
     pub observed_at_unix: u64,
     /// Exclusive expiration timestamp (Unix seconds).
     pub expires_at_unix: u64,
-    /// Whether the assertion signature was cryptographically verified.
-    pub cryptographically_verified: bool,
+    /// Whether the trusted ingestion boundary attested cryptographic verification of this assertion.
+    ///
+    /// Callers must only set this flag to `true` after verifying the assertion signature at the
+    /// ingestion boundary.
+    pub caller_attested_verified: bool,
 }
 
 impl SafetyAssertion {
-    /// Return `true` iff this assertion is cryptographically verified, bound to `profile`,
+    /// Return `true` iff this assertion is boundary-attested as verified, bound to `profile`,
     /// unexpired, not future-dated, and within `profile.max_assertion_age_secs`.
     #[must_use]
     pub fn is_fresh_and_verified(&self, profile: &DeviceSafetyProfile, now_unix: u64) -> bool {
-        self.cryptographically_verified
-            && self.tenant_id == profile.tenant_id
-            && self.asset_id == profile.asset_id
-            && self.observed_at_unix <= now_unix
-            && now_unix < self.expires_at_unix
-            && now_unix - self.observed_at_unix <= profile.max_assertion_age_secs
+        assertion_is_fresh_core(
+            self.caller_attested_verified,
+            self.tenant_id == profile.tenant_id,
+            self.asset_id == profile.asset_id,
+            self.observed_at_unix,
+            self.expires_at_unix,
+            profile.max_assertion_age_secs,
+            now_unix,
+        )
     }
 }
 
@@ -268,14 +327,17 @@ pub struct SafetyOverride {
     pub expires_at_unix: u64,
     /// Non-empty justification recorded for audit.
     pub reason: String,
-    /// Whether the override signature was cryptographically verified.
-    pub cryptographically_verified: bool,
+    /// Whether the trusted ingestion boundary attested cryptographic verification of this override.
+    ///
+    /// Callers must only set this flag to `true` after verifying the override signature at the
+    /// approval boundary.
+    pub caller_attested_verified: bool,
 }
 
 impl SafetyOverride {
-    /// Return `true` iff this override is verified, approved by an authorized principal distinct
-    /// from the requester, unexpired within [`MAX_OVERRIDE_TTL_SECS`], non-empty in reason, and
-    /// bound to `(profile.tenant_id, profile.asset_id, requester, action_id, path)`.
+    /// Return `true` iff this override is boundary-attested, approved by an authorized principal
+    /// distinct from the requester, unexpired within [`MAX_OVERRIDE_TTL_SECS`], non-empty in
+    /// reason, and bound to `(profile.tenant_id, profile.asset_id, requester, action_id, path)`.
     #[must_use]
     pub fn is_valid_for(
         &self,
@@ -285,18 +347,21 @@ impl SafetyOverride {
         path: ManagementPath,
         now_unix: u64,
     ) -> bool {
-        self.cryptographically_verified
-            && self.tenant_id == profile.tenant_id
-            && self.asset_id == profile.asset_id
-            && &self.requester == requester
-            && self.approver != self.requester
-            && profile.is_authorized_override_approver(&self.approver)
-            && self.action_id == action_id
-            && self.management_path == path
-            && self.issued_at_unix <= now_unix
-            && now_unix < self.expires_at_unix
-            && self.expires_at_unix - self.issued_at_unix <= MAX_OVERRIDE_TTL_SECS
-            && validate_printable_bounded(&self.reason, "safety_override.reason").is_ok()
+        override_is_valid_core(OverrideValidationFacts {
+            caller_attested_verified: self.caller_attested_verified,
+            tenant_matches: self.tenant_id == profile.tenant_id,
+            asset_matches: self.asset_id == profile.asset_id,
+            requester_matches: &self.requester == requester,
+            approver_distinct_from_requester: self.approver != self.requester,
+            approver_authorized: profile.is_authorized_override_approver(&self.approver),
+            action_matches: self.action_id == action_id,
+            path_matches: self.management_path == path,
+            issued_at_unix: self.issued_at_unix,
+            expires_at_unix: self.expires_at_unix,
+            now_unix,
+            reason_valid: validate_printable_bounded(&self.reason, "safety_override.reason")
+                .is_ok(),
+        })
     }
 }
 
@@ -358,47 +423,51 @@ pub fn evaluate_profile_safety(
 
     let active_use = reconcile_property(
         profile,
+        request.requester,
         request.assertions,
         SafetyProperty::ActiveUse,
-        true,
         request.now_unix,
     );
     let patient_in_care = reconcile_property(
         profile,
+        request.requester,
         request.assertions,
         SafetyProperty::PatientInCare,
-        true,
         request.now_unix,
     );
     let service_health = reconcile_property(
         profile,
+        request.requester,
         request.assertions,
         SafetyProperty::ServiceHealth,
-        false,
         request.now_unix,
     );
     let redundancy = reconcile_property(
         profile,
+        request.requester,
         request.assertions,
         SafetyProperty::Redundancy,
-        false,
         request.now_unix,
     );
 
-    let additional_sources_verified = profile.required_additional_sources.iter().all(|source_id| {
-        let mut saw_safe = false;
-        for assertion in request.assertions {
-            if assertion.source_id == *source_id
-                && assertion.is_fresh_and_verified(profile, request.now_unix)
-            {
-                match assertion.value {
-                    SafetyValue::Safe => saw_safe = true,
-                    SafetyValue::Unsafe | SafetyValue::Unknown => return false,
+    let additional_sources_verified =
+        profile
+            .required_additional_sources
+            .iter()
+            .all(|(source_id, authorized_issuers)| {
+                let mut acc = AdditionalSourceReconcileAcc::new();
+                for assertion in request.assertions {
+                    acc = acc.observe(AdditionalSourceFact {
+                        source_matches: assertion.source_id == *source_id,
+                        fresh_and_verified: assertion
+                            .is_fresh_and_verified(profile, request.now_unix),
+                        issuer_authorized: authorized_issuers.contains(&assertion.issuer),
+                        issuer_distinct_from_requester: &assertion.issuer != request.requester,
+                        value: assertion.value,
+                    });
                 }
-            }
-        }
-        saw_safe
-    });
+                acc.is_verified()
+            });
 
     let override_present = request.override_grant.is_some();
     let override_valid_and_in_scope = request.override_grant.is_some_and(|grant| {
@@ -435,34 +504,445 @@ pub fn evaluate_profile_safety(
     Ok(evaluate_device_safety(&kernel_input))
 }
 
-fn reconcile_property(
-    profile: &DeviceSafetyProfile,
-    assertions: &[SafetyAssertion],
-    property: SafetyProperty,
-    require_owner_for_safe: bool,
-    now_unix: u64,
-) -> SafetyValue {
-    let mut saw_safe = false;
-    let mut saw_unknown = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OverrideValidationFacts {
+    pub(crate) caller_attested_verified: bool,
+    pub(crate) tenant_matches: bool,
+    pub(crate) asset_matches: bool,
+    pub(crate) requester_matches: bool,
+    pub(crate) approver_distinct_from_requester: bool,
+    pub(crate) approver_authorized: bool,
+    pub(crate) action_matches: bool,
+    pub(crate) path_matches: bool,
+    pub(crate) issued_at_unix: u64,
+    pub(crate) expires_at_unix: u64,
+    pub(crate) now_unix: u64,
+    pub(crate) reason_valid: bool,
+}
 
-    for assertion in assertions {
-        if assertion.property != property || !assertion.is_fresh_and_verified(profile, now_unix) {
-            continue;
-        }
-        match assertion.value {
-            SafetyValue::Unsafe => return SafetyValue::Unsafe,
-            SafetyValue::Unknown => saw_unknown = true,
-            SafetyValue::Safe => {
-                if !require_owner_for_safe || assertion.issuer == profile.accountable_owner {
-                    saw_safe = true;
-                }
-            }
+#[must_use]
+pub(crate) const fn assertion_is_fresh_core(
+    caller_attested_verified: bool,
+    tenant_matches: bool,
+    asset_matches: bool,
+    observed_at_unix: u64,
+    expires_at_unix: u64,
+    max_assertion_age_secs: u64,
+    now_unix: u64,
+) -> bool {
+    caller_attested_verified
+        && tenant_matches
+        && asset_matches
+        && observed_at_unix <= now_unix
+        && now_unix < expires_at_unix
+        && now_unix - observed_at_unix <= max_assertion_age_secs
+}
+
+#[must_use]
+pub(crate) const fn override_is_valid_core(facts: OverrideValidationFacts) -> bool {
+    facts.caller_attested_verified
+        && facts.tenant_matches
+        && facts.asset_matches
+        && facts.requester_matches
+        && facts.approver_distinct_from_requester
+        && facts.approver_authorized
+        && facts.action_matches
+        && facts.path_matches
+        && facts.issued_at_unix <= facts.now_unix
+        && facts.now_unix < facts.expires_at_unix
+        && facts.expires_at_unix - facts.issued_at_unix <= MAX_OVERRIDE_TTL_SECS
+        && facts.reason_valid
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PropertyAssertionFact {
+    pub(crate) property_matches: bool,
+    pub(crate) fresh_and_verified: bool,
+    pub(crate) issuer_authorized: bool,
+    pub(crate) issuer_distinct_from_requester: bool,
+    pub(crate) value: SafetyValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PropertyReconcileAcc {
+    saw_unsafe: bool,
+    saw_unknown: bool,
+    saw_authorized_safe: bool,
+}
+
+impl PropertyReconcileAcc {
+    const fn new() -> Self {
+        Self {
+            saw_unsafe: false,
+            saw_unknown: false,
+            saw_authorized_safe: false,
         }
     }
 
-    if saw_unknown || !saw_safe {
-        SafetyValue::Unknown
-    } else {
-        SafetyValue::Safe
+    const fn observe(mut self, fact: PropertyAssertionFact) -> Self {
+        if !fact.property_matches || !fact.fresh_and_verified {
+            return self;
+        }
+        match fact.value {
+            SafetyValue::Unsafe => self.saw_unsafe = true,
+            SafetyValue::Unknown => self.saw_unknown = true,
+            SafetyValue::Safe => {
+                if fact.issuer_authorized && fact.issuer_distinct_from_requester {
+                    self.saw_authorized_safe = true;
+                }
+            }
+        }
+        self
+    }
+
+    const fn finalize(self) -> SafetyValue {
+        if self.saw_unsafe {
+            SafetyValue::Unsafe
+        } else if self.saw_unknown || !self.saw_authorized_safe {
+            SafetyValue::Unknown
+        } else {
+            SafetyValue::Safe
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdditionalSourceFact {
+    pub(crate) source_matches: bool,
+    pub(crate) fresh_and_verified: bool,
+    pub(crate) issuer_authorized: bool,
+    pub(crate) issuer_distinct_from_requester: bool,
+    pub(crate) value: SafetyValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdditionalSourceReconcileAcc {
+    saw_veto: bool,
+    saw_authorized_safe: bool,
+}
+
+impl AdditionalSourceReconcileAcc {
+    const fn new() -> Self {
+        Self {
+            saw_veto: false,
+            saw_authorized_safe: false,
+        }
+    }
+
+    const fn observe(mut self, fact: AdditionalSourceFact) -> Self {
+        if !fact.source_matches || !fact.fresh_and_verified {
+            return self;
+        }
+        match fact.value {
+            SafetyValue::Safe => {
+                if fact.issuer_authorized && fact.issuer_distinct_from_requester {
+                    self.saw_authorized_safe = true;
+                }
+            }
+            SafetyValue::Unsafe | SafetyValue::Unknown => {
+                self.saw_veto = true;
+            }
+        }
+        self
+    }
+
+    const fn is_verified(self) -> bool {
+        !self.saw_veto && self.saw_authorized_safe
+    }
+}
+
+fn reconcile_property(
+    profile: &DeviceSafetyProfile,
+    requester: &PrincipalId,
+    assertions: &[SafetyAssertion],
+    property: SafetyProperty,
+    now_unix: u64,
+) -> SafetyValue {
+    let mut acc = PropertyReconcileAcc::new();
+    for assertion in assertions {
+        acc = acc.observe(PropertyAssertionFact {
+            property_matches: assertion.property == property,
+            fresh_and_verified: assertion.is_fresh_and_verified(profile, now_unix),
+            issuer_authorized: profile.is_authorized_property_issuer(property, &assertion.issuer),
+            issuer_distinct_from_requester: &assertion.issuer != requester,
+            value: assertion.value,
+        });
+    }
+    acc.finalize()
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[must_use]
+    fn reconcile_property_facts(facts: &[PropertyAssertionFact]) -> SafetyValue {
+        let mut acc = PropertyReconcileAcc::new();
+        let mut idx = 0;
+        while idx < facts.len() {
+            acc = acc.observe(facts[idx]);
+            idx += 1;
+        }
+        acc.finalize()
+    }
+
+    #[must_use]
+    fn reconcile_additional_source_facts(facts: &[AdditionalSourceFact]) -> bool {
+        let mut acc = AdditionalSourceReconcileAcc::new();
+        let mut idx = 0;
+        while idx < facts.len() {
+            acc = acc.observe(facts[idx]);
+            idx += 1;
+        }
+        acc.is_verified()
+    }
+
+    fn any_safety_value() -> SafetyValue {
+        match kani::any::<u8>() % 3 {
+            0 => SafetyValue::Safe,
+            1 => SafetyValue::Unsafe,
+            _ => SafetyValue::Unknown,
+        }
+    }
+
+    fn any_criticality() -> DeviceCriticality {
+        match kani::any::<u8>() % 5 {
+            0 => DeviceCriticality::Standard,
+            1 => DeviceCriticality::ClinicalLifeCritical,
+            2 => DeviceCriticality::OtControl,
+            3 => DeviceCriticality::VendorManaged,
+            _ => DeviceCriticality::Unknown,
+        }
+    }
+
+    fn any_property_fact() -> PropertyAssertionFact {
+        PropertyAssertionFact {
+            property_matches: kani::any(),
+            fresh_and_verified: kani::any(),
+            issuer_authorized: kani::any(),
+            issuer_distinct_from_requester: kani::any(),
+            value: any_safety_value(),
+        }
+    }
+
+    fn any_additional_source_fact() -> AdditionalSourceFact {
+        AdditionalSourceFact {
+            source_matches: kani::any(),
+            fresh_and_verified: kani::any(),
+            issuer_authorized: kani::any(),
+            issuer_distinct_from_requester: kani::any(),
+            value: any_safety_value(),
+        }
+    }
+
+    #[kani::proof]
+    fn kani_assertion_freshness_enforces_attestation_binding_window_and_age() {
+        let attested: bool = kani::any();
+        let tenant_ok: bool = kani::any();
+        let asset_ok: bool = kani::any();
+        let observed: u64 = kani::any();
+        let expires: u64 = kani::any();
+        let max_age: u64 = kani::any();
+        let now: u64 = kani::any();
+        kani::assume(max_age >= 1 && max_age <= MAX_ASSERTION_AGE_SECS);
+
+        let fresh = assertion_is_fresh_core(
+            attested, tenant_ok, asset_ok, observed, expires, max_age, now,
+        );
+
+        if fresh {
+            assert!(attested);
+            assert!(tenant_ok);
+            assert!(asset_ok);
+            assert!(observed <= now);
+            assert!(now < expires);
+            assert!(now - observed <= max_age);
+        } else {
+            assert!(
+                !attested
+                    || !tenant_ok
+                    || !asset_ok
+                    || observed > now
+                    || now >= expires
+                    || now - observed > max_age
+            );
+        }
+        kani::cover!(fresh);
+        kani::cover!(!fresh && !attested);
+        kani::cover!(!fresh && attested && tenant_ok && asset_ok && now >= expires);
+    }
+
+    #[kani::proof]
+    fn kani_reconcile_property_requires_authorized_non_requester_safe_and_preserves_veto() {
+        let facts = [
+            any_property_fact(),
+            any_property_fact(),
+            any_property_fact(),
+        ];
+        let result = reconcile_property_facts(&facts);
+
+        let any_unsafe = facts
+            .iter()
+            .any(|f| f.property_matches && f.fresh_and_verified && f.value == SafetyValue::Unsafe);
+        let any_unknown = facts
+            .iter()
+            .any(|f| f.property_matches && f.fresh_and_verified && f.value == SafetyValue::Unknown);
+        let any_authorized_safe = facts.iter().any(|f| {
+            f.property_matches
+                && f.fresh_and_verified
+                && f.issuer_authorized
+                && f.issuer_distinct_from_requester
+                && f.value == SafetyValue::Safe
+        });
+
+        if any_unsafe {
+            assert_eq!(result, SafetyValue::Unsafe);
+        } else if any_unknown || !any_authorized_safe {
+            assert_eq!(result, SafetyValue::Unknown);
+        } else {
+            assert_eq!(result, SafetyValue::Safe);
+        }
+
+        if result == SafetyValue::Safe {
+            assert!(!any_unsafe);
+            assert!(!any_unknown);
+            assert!(any_authorized_safe);
+        }
+
+        kani::cover!(result == SafetyValue::Safe);
+        kani::cover!(result == SafetyValue::Unsafe);
+        kani::cover!(result == SafetyValue::Unknown);
+    }
+
+    #[kani::proof]
+    fn kani_reconcile_additional_source_requires_authorized_non_requester_safe_and_preserves_veto()
+    {
+        let facts = [
+            any_additional_source_fact(),
+            any_additional_source_fact(),
+            any_additional_source_fact(),
+        ];
+        let verified = reconcile_additional_source_facts(&facts);
+
+        let any_veto = facts.iter().any(|f| {
+            f.source_matches
+                && f.fresh_and_verified
+                && matches!(f.value, SafetyValue::Unsafe | SafetyValue::Unknown)
+        });
+        let any_authorized_safe = facts.iter().any(|f| {
+            f.source_matches
+                && f.fresh_and_verified
+                && f.issuer_authorized
+                && f.issuer_distinct_from_requester
+                && f.value == SafetyValue::Safe
+        });
+
+        assert_eq!(verified, !any_veto && any_authorized_safe);
+        kani::cover!(verified);
+        kani::cover!(!verified && any_veto);
+        kani::cover!(!verified && !any_veto);
+    }
+
+    #[kani::proof]
+    fn kani_override_validation_enforces_attestation_separation_scope_and_ttl() {
+        let facts = OverrideValidationFacts {
+            caller_attested_verified: kani::any(),
+            tenant_matches: kani::any(),
+            asset_matches: kani::any(),
+            requester_matches: kani::any(),
+            approver_distinct_from_requester: kani::any(),
+            approver_authorized: kani::any(),
+            action_matches: kani::any(),
+            path_matches: kani::any(),
+            issued_at_unix: kani::any(),
+            expires_at_unix: kani::any(),
+            now_unix: kani::any(),
+            reason_valid: kani::any(),
+        };
+
+        let valid = override_is_valid_core(facts);
+        if valid {
+            assert!(facts.caller_attested_verified);
+            assert!(facts.tenant_matches);
+            assert!(facts.asset_matches);
+            assert!(facts.requester_matches);
+            assert!(facts.approver_distinct_from_requester);
+            assert!(facts.approver_authorized);
+            assert!(facts.action_matches);
+            assert!(facts.path_matches);
+            assert!(facts.issued_at_unix <= facts.now_unix);
+            assert!(facts.now_unix < facts.expires_at_unix);
+            assert!(facts.expires_at_unix - facts.issued_at_unix <= MAX_OVERRIDE_TTL_SECS);
+            assert!(facts.reason_valid);
+        }
+        kani::cover!(valid);
+        kani::cover!(!valid && !facts.approver_distinct_from_requester);
+        kani::cover!(!valid && !facts.approver_authorized);
+    }
+
+    #[kani::proof]
+    fn kani_reconcile_property_and_override_compose_with_kernel_safety_predicate() {
+        let active_facts = [any_property_fact(), any_property_fact()];
+        let patient_facts = [any_property_fact()];
+        let health_facts = [any_property_fact()];
+        let redundancy_facts = [any_property_fact()];
+        let extra_facts = [any_additional_source_fact()];
+
+        let active_use = reconcile_property_facts(&active_facts);
+        let patient_in_care = reconcile_property_facts(&patient_facts);
+        let service_health = reconcile_property_facts(&health_facts);
+        let redundancy = reconcile_property_facts(&redundancy_facts);
+        let additional_sources_verified = reconcile_additional_source_facts(&extra_facts);
+
+        let override_facts = OverrideValidationFacts {
+            caller_attested_verified: kani::any(),
+            tenant_matches: kani::any(),
+            asset_matches: kani::any(),
+            requester_matches: kani::any(),
+            approver_distinct_from_requester: kani::any(),
+            approver_authorized: kani::any(),
+            action_matches: kani::any(),
+            path_matches: kani::any(),
+            issued_at_unix: kani::any(),
+            expires_at_unix: kani::any(),
+            now_unix: kani::any(),
+            reason_valid: kani::any(),
+        };
+        let override_present: bool = kani::any();
+        let override_valid_and_in_scope =
+            override_present && override_is_valid_core(override_facts);
+
+        let input = SafetyEvaluationInput {
+            criticality: any_criticality(),
+            intrusion: ActionIntrusion::Intrusive,
+            target_selection: TargetSelection::NamedAsset,
+            vendor_action_supported: kani::any(),
+            override_present,
+            override_valid_and_in_scope,
+            active_use,
+            patient_in_care,
+            service_health,
+            redundancy,
+            redundancy_reservation_leaves_healthy_member: kani::any(),
+            additional_sources_verified,
+            execution_gates_satisfied: kani::any(),
+        };
+
+        let decision = evaluate_device_safety(&input);
+        if decision == SafetyDecision::Allow {
+            assert_eq!(active_use, SafetyValue::Safe);
+            assert_eq!(patient_in_care, SafetyValue::Safe);
+            assert_eq!(service_health, SafetyValue::Safe);
+            assert_eq!(redundancy, SafetyValue::Safe);
+            assert!(additional_sources_verified);
+            if input.criticality.is_passive_only_default() {
+                assert!(override_valid_and_in_scope);
+                assert!(override_facts.approver_distinct_from_requester);
+                assert!(override_facts.approver_authorized);
+            }
+        }
+
+        kani::cover!(decision == SafetyDecision::Allow);
+        kani::cover!(decision != SafetyDecision::Allow);
     }
 }

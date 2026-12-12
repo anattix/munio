@@ -224,17 +224,21 @@ pub struct ExternalIdAlias {
     pub valid_from_unix: u64,
     /// Optional exclusive validity end timestamp (Unix seconds).
     pub valid_until_unix: Option<u64>,
-    /// Whether the assertion was cryptographically authenticated at ingest.
-    pub cryptographically_verified: bool,
+    /// Whether the trusted ingestion boundary attested cryptographic verification of this alias.
+    ///
+    /// This flag does not perform signature verification itself; callers must only set it to
+    /// `true` after verifying the enrolment proof at the ingestion boundary.
+    pub caller_attested_verified: bool,
 }
 
 impl ExternalIdAlias {
-    /// Validate structural, temporal, and cryptographic invariants of this alias.
+    /// Validate structural, temporal, and attestation invariants of this alias.
     ///
     /// # Errors
     ///
     /// Returns [`InventoryError::InvalidField`] if any field is malformed, out of range, or if
-    /// an [`AliasAuthority::AuthoritativeEnrolled`] alias is not cryptographically verified.
+    /// an [`AliasAuthority::AuthoritativeEnrolled`] alias is not attested as verified by the
+    /// ingestion boundary.
     pub fn validate(&self) -> Result<(), InventoryError> {
         validate_canonical_token(&self.issuer, "alias.issuer")?;
         validate_canonical_token(&self.realm, "alias.realm")?;
@@ -254,12 +258,11 @@ impl ExternalIdAlias {
                 detail: "must be >= valid_from_unix",
             });
         }
-        if self.authority == AliasAuthority::AuthoritativeEnrolled
-            && !self.cryptographically_verified
+        if self.authority == AliasAuthority::AuthoritativeEnrolled && !self.caller_attested_verified
         {
             return Err(InventoryError::InvalidField {
-                field: "alias.cryptographically_verified",
-                detail: "authoritative enrolled alias must be cryptographically verified",
+                field: "alias.caller_attested_verified",
+                detail: "authoritative enrolled alias must carry boundary verification attestation",
             });
         }
         Ok(())
@@ -479,13 +482,13 @@ pub struct Asset {
 }
 
 impl Asset {
-    /// Return `true` when this asset holds at least one active cryptographically verified
+    /// Return `true` when this asset holds at least one active boundary-attested
     /// authoritative enrolled alias at `now_unix`.
     #[must_use]
     pub fn has_active_authoritative_alias(&self, now_unix: u64) -> bool {
         self.aliases.iter().any(|alias| {
             alias.authority == AliasAuthority::AuthoritativeEnrolled
-                && alias.cryptographically_verified
+                && alias.caller_attested_verified
                 && alias.is_active_at(now_unix)
         })
     }

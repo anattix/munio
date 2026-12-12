@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use munio_contracts::ids::TenantId;
+use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::{JsonValue, parse as parse_json};
 use munio_kernel::device_safety::DeviceCriticality;
 
@@ -99,6 +99,110 @@ impl fmt::Display for RelationshipKind {
     }
 }
 
+/// Typed endpoint of a directed inventory [`Relationship`].
+///
+/// Canonical OpenGraph wire representation uses a deterministic type prefix:
+/// - `asset:<uuid>`
+/// - `principal:<principal-id>`
+/// - `service:<canonical-token>`
+/// - `group:<canonical-token>`
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RelationshipEndpoint {
+    /// Tenant-scoped inventory asset identified by canonical non-nil [`AssetId`].
+    Asset(AssetId),
+    /// Identity principal (user, workload, or clinical owner).
+    Principal(PrincipalId),
+    /// Named service or workload entity.
+    Service(String),
+    /// Named logical group, domain, or collection entity.
+    Group(String),
+}
+
+impl RelationshipEndpoint {
+    /// Canonical lowercase OpenGraph node kind label corresponding to this endpoint variant.
+    #[must_use]
+    pub const fn node_kind(&self) -> &'static str {
+        match self {
+            Self::Asset(_) => "asset",
+            Self::Principal(_) => "principal",
+            Self::Service(_) => "service",
+            Self::Group(_) => "group",
+        }
+    }
+
+    /// Borrow the inner [`AssetId`] if this endpoint is [`Self::Asset`].
+    #[must_use]
+    pub const fn as_asset_id(&self) -> Option<&AssetId> {
+        match self {
+            Self::Asset(id) => Some(id),
+            Self::Principal(_) | Self::Service(_) | Self::Group(_) => None,
+        }
+    }
+
+    /// Canonical wire node identifier used in OpenGraph export and import.
+    #[must_use]
+    pub fn to_wire_id(&self) -> String {
+        match self {
+            Self::Asset(id) => format!("asset:{id}"),
+            Self::Principal(principal) => format!("principal:{principal}"),
+            Self::Service(service) => format!("service:{service}"),
+            Self::Group(group) => format!("group:{group}"),
+        }
+    }
+
+    /// Parse a canonical wire node identifier (`asset:`, `principal:`, `service:`, or `group:`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::GraphFormat`] or [`InventoryError::InvalidField`] if the prefix
+    /// is missing/unknown or the inner identifier is malformed.
+    pub fn parse(raw: &str) -> Result<Self, InventoryError> {
+        let endpoint =
+            if let Some(rest) = raw.strip_prefix("asset:") {
+                Self::Asset(AssetId::parse(rest).map_err(|_| {
+                    InventoryError::GraphFormat("invalid asset relationship endpoint")
+                })?)
+            } else if let Some(rest) = raw.strip_prefix("principal:") {
+                Self::Principal(PrincipalId::parse(rest).map_err(|_| {
+                    InventoryError::GraphFormat("invalid principal relationship endpoint")
+                })?)
+            } else if let Some(rest) = raw.strip_prefix("service:") {
+                Self::Service(rest.to_owned())
+            } else if let Some(rest) = raw.strip_prefix("group:") {
+                Self::Group(rest.to_owned())
+            } else {
+                return Err(InventoryError::GraphFormat(
+                    "relationship endpoint must use asset:, principal:, service:, or group: prefix",
+                ));
+            };
+        endpoint.validate("relationship.endpoint")?;
+        Ok(endpoint)
+    }
+
+    /// Validate endpoint token syntax and OpenGraph wire identifier length bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::InvalidField`] if the inner identifier is malformed or the
+    /// prefixed wire identifier exceeds [`crate::identity::MAX_IDENTITY_FIELD_BYTES`].
+    pub fn validate(&self, field: &'static str) -> Result<(), InventoryError> {
+        match self {
+            Self::Asset(_) | Self::Principal(_) => {}
+            Self::Service(name) | Self::Group(name) => {
+                validate_canonical_token(name, field)?;
+            }
+        }
+        let wire = self.to_wire_id();
+        validate_entity_id(&wire, field)
+    }
+}
+
+impl fmt::Display for RelationshipEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_wire_id())
+    }
+}
+
 /// Directed tenant-scoped relationship edge backed by evidence references.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Relationship {
@@ -108,10 +212,10 @@ pub struct Relationship {
     pub edge_id: String,
     /// Relationship semantic kind.
     pub kind: RelationshipKind,
-    /// Canonical source node identifier.
-    pub source_id: String,
-    /// Canonical target node identifier.
-    pub target_id: String,
+    /// Typed source endpoint.
+    pub source: RelationshipEndpoint,
+    /// Typed target endpoint.
+    pub target: RelationshipEndpoint,
     /// Non-empty bounded set of evidence record identifiers supporting this edge.
     pub evidence_refs: BTreeSet<String>,
     /// Observation timestamp (Unix seconds).
@@ -130,11 +234,11 @@ impl Relationship {
             return Err(InventoryError::NilTenant);
         }
         validate_canonical_token(&self.edge_id, "relationship.edge_id")?;
-        validate_entity_id(&self.source_id, "relationship.source_id")?;
-        validate_entity_id(&self.target_id, "relationship.target_id")?;
-        if self.source_id == self.target_id {
+        self.source.validate("relationship.source")?;
+        self.target.validate("relationship.target")?;
+        if self.source == self.target {
             return Err(InventoryError::InvalidField {
-                field: "relationship.target_id",
+                field: "relationship.target",
                 detail: "self-referential relationship edge is forbidden",
             });
         }
@@ -208,6 +312,85 @@ impl OpenGraphNode {
     }
 }
 
+/// Cursor position for deterministic paginated OpenGraph export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenGraphPageCursor {
+    /// Start exporting from the first lexicographical entry.
+    Start,
+    /// Resume strictly after the given canonical node or edge identifier.
+    After(String),
+    /// This stream (nodes or edges) has no remaining entries.
+    Exhausted,
+}
+
+/// Bounded pagination request for
+/// [`crate::repository::InventoryRepository::export_tenant_opengraph_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenGraphPageRequest {
+    /// Node stream cursor (`Start` for the first page; carried forward from `next_node_cursor`).
+    pub node_cursor: OpenGraphPageCursor,
+    /// Edge stream cursor (`Start` until nodes are exhausted; carried forward from `next_edge_cursor`).
+    pub edge_cursor: OpenGraphPageCursor,
+    /// Maximum OpenGraph nodes emitted on this page (`2..=MAX_GRAPH_NODES`).
+    pub max_nodes: usize,
+    /// Maximum OpenGraph edges emitted on this page (`1..=MAX_GRAPH_EDGES`).
+    pub max_edges: usize,
+}
+
+impl OpenGraphPageRequest {
+    /// Validate page bounds and cursor ordering invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::InvalidField`] if bounds or cursors are invalid.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        if self.max_nodes < 2 || self.max_nodes > MAX_GRAPH_NODES {
+            return Err(InventoryError::InvalidField {
+                field: "opengraph_page.max_nodes",
+                detail: "must be within 2..=2048 so every edge page can include both endpoints",
+            });
+        }
+        if self.max_edges == 0 || self.max_edges > MAX_GRAPH_EDGES {
+            return Err(InventoryError::InvalidField {
+                field: "opengraph_page.max_edges",
+                detail: "must be within 1..=4096",
+            });
+        }
+        if let OpenGraphPageCursor::After(ref node_id) = self.node_cursor {
+            validate_entity_id(node_id, "opengraph_page.node_cursor")?;
+        }
+        if let OpenGraphPageCursor::After(ref edge_id) = self.edge_cursor {
+            validate_canonical_token(edge_id, "opengraph_page.edge_cursor")?;
+        }
+        if self.node_cursor != OpenGraphPageCursor::Exhausted
+            && matches!(self.edge_cursor, OpenGraphPageCursor::After(_))
+        {
+            return Err(InventoryError::InvalidField {
+                field: "opengraph_page.edge_cursor",
+                detail: "edge cursor cannot advance before node cursor is exhausted",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One self-contained, valid `opengraph/1.0` page emitted by paginated tenant export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenGraphExportPage {
+    /// Canonical deterministic MCJ-1 `opengraph/1.0` JSON payload for this page.
+    pub json: String,
+    /// Number of OpenGraph nodes included in `json`.
+    pub node_count: usize,
+    /// Number of OpenGraph edges included in `json`.
+    pub edge_count: usize,
+    /// Next cursor for the node stream (`Exhausted` once all tenant nodes have been exported).
+    pub next_node_cursor: OpenGraphPageCursor,
+    /// Next cursor for the edge stream (`Exhausted` once all tenant edges have been exported).
+    pub next_edge_cursor: OpenGraphPageCursor,
+    /// `true` when additional pages remain to export.
+    pub has_more: bool,
+}
+
 /// Tenant-scoped OpenGraph document for deterministic import and export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenGraphDocument {
@@ -260,8 +443,10 @@ pub fn export_opengraph_json(doc: &OpenGraphDocument) -> Result<String, Inventor
         if edge.tenant_id != doc.tenant_id {
             return Err(InventoryError::TenantMismatch);
         }
-        if !nodes_by_id.contains_key(edge.source_id.as_str())
-            || !nodes_by_id.contains_key(edge.target_id.as_str())
+        let source_wire = edge.source.to_wire_id();
+        let target_wire = edge.target.to_wire_id();
+        if !nodes_by_id.contains_key(source_wire.as_str())
+            || !nodes_by_id.contains_key(target_wire.as_str())
         {
             return Err(InventoryError::GraphFormat(
                 "edge endpoint references undeclared node",
@@ -305,11 +490,11 @@ pub fn export_opengraph_json(doc: &OpenGraphDocument) -> Result<String, Inventor
             );
             obj.insert(
                 "source".to_owned(),
-                JsonValue::String(edge.source_id.clone()),
+                JsonValue::String(edge.source.to_wire_id()),
             );
             obj.insert(
                 "target".to_owned(),
-                JsonValue::String(edge.target_id.clone()),
+                JsonValue::String(edge.target.to_wire_id()),
             );
             obj.insert(
                 "evidence_refs".to_owned(),
@@ -476,8 +661,8 @@ pub fn import_opengraph_json(
         let kind_str = expect_str_field(obj, "kind")?;
         let kind = RelationshipKind::parse(kind_str)
             .ok_or(InventoryError::GraphFormat("unknown relationship kind"))?;
-        let source_id = expect_str_field(obj, "source")?.to_owned();
-        let target_id = expect_str_field(obj, "target")?.to_owned();
+        let source = RelationshipEndpoint::parse(expect_str_field(obj, "source")?)?;
+        let target = RelationshipEndpoint::parse(expect_str_field(obj, "target")?)?;
         let Some(JsonValue::Array(raw_refs)) = obj.get("evidence_refs") else {
             return Err(InventoryError::GraphFormat(
                 "edge.evidence_refs must be an array",
@@ -504,17 +689,19 @@ pub fn import_opengraph_json(
         let observed_at_unix = u64::try_from(*obs_i64).map_err(|_| {
             InventoryError::GraphFormat("edge.observed_at_unix must be non-negative")
         })?;
+        let source_wire = source.to_wire_id();
+        let target_wire = target.to_wire_id();
         let edge = Relationship {
             tenant_id: tenant_id.clone(),
             edge_id,
             kind,
-            source_id,
-            target_id,
+            source,
+            target,
             evidence_refs,
             observed_at_unix,
         };
         edge.validate()?;
-        if !seen_nodes.contains(&edge.source_id) || !seen_nodes.contains(&edge.target_id) {
+        if !seen_nodes.contains(&source_wire) || !seen_nodes.contains(&target_wire) {
             return Err(InventoryError::GraphFormat(
                 "edge endpoint references undeclared node",
             ));
@@ -781,6 +968,9 @@ pub struct QueryResult {
     pub scanned_count: usize,
     /// `true` when additional matching assets existed past `limits.max_results`.
     pub truncated: bool,
+    /// `true` when an outbox [`crate::repository::InventoryDomainEventKind::QueryResultAvailable`]
+    /// event was appended for an existing tenant with available outbox capacity.
+    pub outbox_event_emitted: bool,
 }
 
 /// Validated read-only view of an asset evaluated against a [`QueryPredicate`].
@@ -936,6 +1126,7 @@ pub(crate) fn evaluate_saved_query_with_clock(
         asset_ids: matched.into_iter().collect(),
         scanned_count: scanned,
         truncated,
+        outbox_event_emitted: false,
     })
 }
 

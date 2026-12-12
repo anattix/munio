@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound;
 
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_kernel::device_safety::{
@@ -13,9 +14,10 @@ use munio_kernel::device_safety::{
 
 use crate::error::InventoryError;
 use crate::graph::{
-    AssetQueryView, DynamicGroup, DynamicGroupDiff, OpenGraphDocument, OpenGraphNode, QueryResult,
-    Relationship, RelationshipKind, SavedQuery, evaluate_dynamic_group, evaluate_saved_query,
-    export_opengraph_json,
+    AssetQueryView, DynamicGroup, DynamicGroupDiff, OpenGraphDocument, OpenGraphExportPage,
+    OpenGraphNode, OpenGraphPageCursor, OpenGraphPageRequest, QueryResult, Relationship,
+    RelationshipEndpoint, RelationshipKind, SavedQuery, evaluate_dynamic_group,
+    evaluate_saved_query, export_opengraph_json,
 };
 use crate::identity::{
     AliasAuthority, AliasCollisionKey, AmbiguityReason, Asset, AssetId, AssetLifecycleState,
@@ -26,6 +28,8 @@ use crate::identity::{
 use crate::safety::{DeviceSafetyProfile, SafetyEvaluationRequest, evaluate_profile_safety};
 use crate::snapshot::{AuthenticatedSnapshot, InventorySnapshot, MAX_SNAPSHOT_HISTORY_PER_ASSET};
 
+/// Maximum number of distinct tenants permitted in the in-memory store.
+pub const MAX_TENANTS: usize = 1_024;
 /// Maximum number of asset records permitted per tenant in the in-memory store.
 pub const MAX_ASSETS_PER_TENANT: usize = 10_000;
 /// Maximum number of directed relationship edges permitted per tenant in the in-memory store.
@@ -338,14 +342,37 @@ pub trait InventoryRepository {
     fn list_relationships(&self, tenant_id: &TenantId)
     -> Result<Vec<Relationship>, InventoryError>;
 
-    /// Export the tenant's assets and relationship graph as canonical OpenGraph JSON.
+    /// Export the tenant's assets and relationship graph as a single canonical OpenGraph JSON
+    /// document (fails closed with [`InventoryError::LimitExceeded`] when the tenant exceeds
+    /// single-document [`crate::graph::MAX_GRAPH_NODES`] / [`crate::graph::MAX_GRAPH_EDGES`]
+    /// bounds; use [`Self::export_tenant_opengraph_page`] for larger tenants).
     ///
     /// # Errors
     ///
-    /// Returns [`InventoryError`] if tenant is nil or graph bounds are exceeded.
+    /// Returns [`InventoryError`] if tenant is nil or single-document graph bounds are exceeded.
     fn export_tenant_opengraph(&self, tenant_id: &TenantId) -> Result<String, InventoryError>;
 
-    /// Execute a governor-bounded read-only [`SavedQuery`] and emit [`InventoryDomainEventKind::QueryResultAvailable`].
+    /// Export one deterministic, self-contained `opengraph/1.0` page for `tenant_id`.
+    ///
+    /// Node pages stream tenant nodes in lexicographical wire-ID order (`edges = []`); once
+    /// `next_node_cursor == OpenGraphPageCursor::Exhausted`, edge pages stream edges in
+    /// lexicographical `edge_id` order along with their incident endpoint nodes so every page
+    /// parses independently via [`crate::graph::import_opengraph_json`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError`] if `tenant_id` is nil or pagination bounds/cursors are invalid.
+    fn export_tenant_opengraph_page(
+        &self,
+        tenant_id: &TenantId,
+        request: &OpenGraphPageRequest,
+    ) -> Result<OpenGraphExportPage, InventoryError>;
+
+    /// Execute a governor-bounded read-only [`SavedQuery`].
+    ///
+    /// Never allocates state for an unknown tenant and never fails due to a full outbox; sets
+    /// [`QueryResult::outbox_event_emitted`] to `true` only when a
+    /// [`InventoryDomainEventKind::QueryResultAvailable`] event was appended.
     ///
     /// # Errors
     ///
@@ -557,17 +584,120 @@ impl TenantInventoryState {
         })
     }
 
+    fn live_quarantine_peers(&self, asset_id: &AssetId) -> BTreeSet<AssetId> {
+        self.quarantine_peers
+            .get(asset_id)
+            .map(|peers| {
+                peers
+                    .iter()
+                    .filter(|peer_id| {
+                        self.assets.get(*peer_id).is_some_and(|peer| {
+                            matches!(
+                                peer.lifecycle_state,
+                                AssetLifecycleState::Active | AssetLifecycleState::Quarantined
+                            )
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn live_authoritative_alias_collisions(
+        &self,
+        keys: &BTreeSet<AliasCollisionKey>,
+        now_unix: u64,
+        excluded_assets: &BTreeSet<AssetId>,
+    ) -> BTreeSet<AssetId> {
+        if keys.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut hits = BTreeSet::new();
+        for existing in self.assets.values() {
+            if excluded_assets.contains(&existing.asset_id)
+                || !matches!(
+                    existing.lifecycle_state,
+                    AssetLifecycleState::Active | AssetLifecycleState::Quarantined
+                )
+            {
+                continue;
+            }
+            let collides = existing.aliases.iter().any(|alias| {
+                InMemoryInventoryStore::is_authoritative_verified(alias)
+                    && alias.is_active_at(now_unix)
+                    && keys.contains(&alias.collision_key())
+            });
+            if collides {
+                hits.insert(existing.asset_id.clone());
+            }
+        }
+        hits
+    }
+
     fn incident_relationship_kinds(&self) -> BTreeMap<AssetId, BTreeSet<RelationshipKind>> {
         let mut by_asset: BTreeMap<AssetId, BTreeSet<RelationshipKind>> = BTreeMap::new();
         for edge in self.relationships.values() {
-            if let Ok(src_id) = AssetId::parse(&edge.source_id) {
-                by_asset.entry(src_id).or_default().insert(edge.kind);
+            if let Some(src_id) = edge.source.as_asset_id() {
+                by_asset
+                    .entry(src_id.clone())
+                    .or_default()
+                    .insert(edge.kind);
             }
-            if let Ok(dst_id) = AssetId::parse(&edge.target_id) {
-                by_asset.entry(dst_id).or_default().insert(edge.kind);
+            if let Some(dst_id) = edge.target.as_asset_id() {
+                by_asset
+                    .entry(dst_id.clone())
+                    .or_default()
+                    .insert(edge.kind);
             }
         }
         by_asset
+    }
+
+    fn build_opengraph_nodes(&self) -> BTreeMap<String, OpenGraphNode> {
+        let mut nodes_by_id: BTreeMap<String, OpenGraphNode> = BTreeMap::new();
+        for asset in self.assets.values() {
+            let wire_id = RelationshipEndpoint::Asset(asset.asset_id.clone()).to_wire_id();
+            let mut kinds = BTreeSet::new();
+            kinds.insert("asset".to_owned());
+            let mut properties = BTreeMap::new();
+            properties.insert("display_name".to_owned(), asset.display_name.clone());
+            properties.insert(
+                "lifecycle_state".to_owned(),
+                asset.lifecycle_state.as_str().to_owned(),
+            );
+            let criticality = self
+                .safety_profiles
+                .get(&asset.asset_id)
+                .map_or(DeviceCriticality::Unknown, |p| p.criticality);
+            properties.insert("criticality".to_owned(), criticality.as_str().to_owned());
+            if let Some(hostname) = &asset.hostname {
+                properties.insert("hostname".to_owned(), hostname.clone());
+            }
+            nodes_by_id.insert(
+                wire_id.clone(),
+                OpenGraphNode {
+                    id: wire_id,
+                    kinds,
+                    properties,
+                },
+            );
+        }
+        for edge in self.relationships.values() {
+            for endpoint in [&edge.source, &edge.target] {
+                let wire_id = endpoint.to_wire_id();
+                nodes_by_id.entry(wire_id.clone()).or_insert_with(|| {
+                    let mut kinds = BTreeSet::new();
+                    kinds.insert(endpoint.node_kind().to_owned());
+                    OpenGraphNode {
+                        id: wire_id,
+                        kinds,
+                        properties: BTreeMap::new(),
+                    }
+                });
+            }
+        }
+        nodes_by_id
     }
 }
 
@@ -592,8 +722,22 @@ impl InMemoryInventoryStore {
         Ok(())
     }
 
+    fn get_or_create_tenant_mut(
+        &mut self,
+        tenant_id: &TenantId,
+    ) -> Result<&mut TenantInventoryState, InventoryError> {
+        if !self.tenants.contains_key(tenant_id) && self.tenants.len() >= MAX_TENANTS {
+            return Err(InventoryError::LimitExceeded {
+                limit: "store.tenants",
+                max: MAX_TENANTS,
+                found: self.tenants.len().saturating_add(1),
+            });
+        }
+        Ok(self.tenants.entry(tenant_id.clone()).or_default())
+    }
+
     fn is_authoritative_verified(alias: &ExternalIdAlias) -> bool {
-        alias.authority == AliasAuthority::AuthoritativeEnrolled && alias.cryptographically_verified
+        alias.authority == AliasAuthority::AuthoritativeEnrolled && alias.caller_attested_verified
     }
 
     fn merge_observed_alias(
@@ -672,7 +816,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         let (active_auth_keys, _active_weak_keys) =
             Self::validate_aliases(&request.aliases, request.observed_at_unix)?;
 
-        let state = self.tenants.entry(request.tenant_id.clone()).or_default();
+        let state = self.get_or_create_tenant_mut(&request.tenant_id)?;
 
         // Weak-identifier-only observations NEVER auto-merge into or displace any existing asset.
         if active_auth_keys.is_empty() {
@@ -924,9 +1068,14 @@ impl InventoryRepository for InMemoryInventoryStore {
                 "successor asset id must differ from predecessor asset id",
             ));
         }
-        Self::validate_aliases(&request.successor_aliases, request.occurred_at_unix)?;
+        let (active_auth_keys, _active_weak_keys) =
+            Self::validate_aliases(&request.successor_aliases, request.occurred_at_unix)?;
 
-        let state = self.tenants.entry(request.tenant_id.clone()).or_default();
+        let Some(state) = self.tenants.get_mut(&request.tenant_id) else {
+            return Err(InventoryError::AssetNotFound(
+                request.predecessor_asset_id.to_string(),
+            ));
+        };
         if state.assets.contains_key(&request.successor_asset_id) {
             return Err(InventoryError::DuplicateEntity {
                 kind: "asset",
@@ -952,6 +1101,19 @@ impl InventoryRepository for InMemoryInventoryStore {
                     request.predecessor_asset_id.to_string(),
                 ));
             }
+        }
+        let auth_key_set: BTreeSet<AliasCollisionKey> = active_auth_keys.into_iter().collect();
+        let mut excluded = BTreeSet::new();
+        if request.kind.predecessor_next_state() != AssetLifecycleState::Active {
+            excluded.insert(request.predecessor_asset_id.clone());
+        }
+        if !state
+            .live_authoritative_alias_collisions(&auth_key_set, request.occurred_at_unix, &excluded)
+            .is_empty()
+        {
+            return Err(InventoryError::AdjudicationConflict(
+                "successor authoritative alias collides with an existing active or quarantined asset",
+            ));
         }
         state.check_asset_capacity(1)?;
         state.check_history_capacity(&request.predecessor_asset_id, 1)?;
@@ -1100,54 +1262,73 @@ impl InventoryRepository for InMemoryInventoryStore {
             }
         }
 
-        let seq_needed =
-            u64::try_from(request.retired_asset_ids.len().saturating_add(2)).map_err(|_| {
-                InventoryError::LimitExceeded {
-                    limit: "tenant.event_seq",
-                    max: usize::MAX,
-                    found: usize::MAX,
-                }
-            })?;
-        state.check_seq_capacity(seq_needed)?;
-        state.check_outbox_capacity(1)?;
-        state.check_history_capacity(&request.survivor_asset_id, 1)?;
-        for retired_id in &request.retired_asset_ids {
-            state.check_history_capacity(retired_id, 1)?;
-        }
+        let final_survivor_aliases: Vec<ExternalIdAlias> = if request.carry_aliases {
+            carried_aliases.into_values().collect()
+        } else {
+            survivor_ref.aliases.clone()
+        };
 
         // Determine whether any unresolved quarantine peer or colliding active authoritative alias
         // remains after retiring `request.retired_asset_ids`.
-        let mut unresolved_collision = state.has_unresolved_quarantine_peers(
+        let has_unresolved_peers = state.has_unresolved_quarantine_peers(
             &request.survivor_asset_id,
             &request.retired_asset_ids,
         );
-        if !unresolved_collision {
-            let survivor_auth_keys: BTreeSet<AliasCollisionKey> = carried_aliases
-                .values()
-                .filter(|al| {
-                    Self::is_authoritative_verified(al) && al.is_active_at(request.occurred_at_unix)
-                })
-                .map(ExternalIdAlias::collision_key)
-                .collect();
-            for other in state.assets.values() {
-                if other.asset_id == request.survivor_asset_id
-                    || request.retired_asset_ids.contains(&other.asset_id)
-                    || !matches!(
-                        other.lifecycle_state,
-                        AssetLifecycleState::Active | AssetLifecycleState::Quarantined
-                    )
-                {
-                    continue;
-                }
-                if other.aliases.iter().any(|al| {
-                    Self::is_authoritative_verified(al)
-                        && al.is_active_at(request.occurred_at_unix)
-                        && survivor_auth_keys.contains(&al.collision_key())
-                }) {
-                    unresolved_collision = true;
-                    break;
-                }
-            }
+        let survivor_auth_keys: BTreeSet<AliasCollisionKey> = final_survivor_aliases
+            .iter()
+            .filter(|al| {
+                Self::is_authoritative_verified(al) && al.is_active_at(request.occurred_at_unix)
+            })
+            .map(ExternalIdAlias::collision_key)
+            .collect();
+        let mut excluded = request.retired_asset_ids.clone();
+        excluded.insert(request.survivor_asset_id.clone());
+        let conflicting_peers = state.live_authoritative_alias_collisions(
+            &survivor_auth_keys,
+            request.occurred_at_unix,
+            &excluded,
+        );
+
+        let should_quarantine_survivor =
+            (survivor_was_quarantined && has_unresolved_peers) || !conflicting_peers.is_empty();
+        let survivor_newly_quarantined = !survivor_was_quarantined && should_quarantine_survivor;
+        let newly_quarantined_peers: Vec<AssetId> = conflicting_peers
+            .iter()
+            .filter(|peer_id| {
+                state
+                    .assets
+                    .get(*peer_id)
+                    .is_some_and(|peer| peer.lifecycle_state == AssetLifecycleState::Active)
+            })
+            .cloned()
+            .collect();
+
+        let quarantine_events =
+            usize::from(survivor_newly_quarantined).saturating_add(newly_quarantined_peers.len());
+        let outbox_needed = 1usize.saturating_add(quarantine_events);
+        let seq_needed = u64::try_from(
+            request
+                .retired_asset_ids
+                .len()
+                .saturating_add(2)
+                .saturating_add(quarantine_events.saturating_mul(2)),
+        )
+        .map_err(|_| InventoryError::LimitExceeded {
+            limit: "tenant.event_seq",
+            max: usize::MAX,
+            found: usize::MAX,
+        })?;
+        state.check_seq_capacity(seq_needed)?;
+        state.check_outbox_capacity(outbox_needed)?;
+        state.check_history_capacity(
+            &request.survivor_asset_id,
+            1usize.saturating_add(usize::from(survivor_newly_quarantined)),
+        )?;
+        for retired_id in &request.retired_asset_ids {
+            state.check_history_capacity(retired_id, 1)?;
+        }
+        for peer_id in &newly_quarantined_peers {
+            state.check_history_capacity(peer_id, 1)?;
         }
 
         for retired_id in &request.retired_asset_ids {
@@ -1172,8 +1353,23 @@ impl InventoryRepository for InMemoryInventoryStore {
             )?;
         }
 
-        if !unresolved_collision {
+        let conflict_detail =
+            "quarantined after merge due to live authoritative alias collision".to_owned();
+        if !should_quarantine_survivor {
             state.remove_quarantine_peer(&request.survivor_asset_id);
+        } else {
+            for peer_id in &conflicting_peers {
+                state
+                    .quarantine_peers
+                    .entry(request.survivor_asset_id.clone())
+                    .or_default()
+                    .insert(peer_id.clone());
+                state
+                    .quarantine_peers
+                    .entry(peer_id.clone())
+                    .or_default()
+                    .insert(request.survivor_asset_id.clone());
+            }
         }
 
         let survivor_clone = {
@@ -1183,10 +1379,13 @@ impl InventoryRepository for InMemoryInventoryStore {
                 ));
             };
             if request.carry_aliases {
-                survivor.aliases = carried_aliases.into_values().collect();
+                survivor.aliases = final_survivor_aliases;
             }
-            if survivor_was_quarantined && unresolved_collision {
+            if should_quarantine_survivor {
                 survivor.lifecycle_state = AssetLifecycleState::Quarantined;
+                if !conflicting_peers.is_empty() || survivor.quarantine_reason.is_none() {
+                    survivor.quarantine_reason = Some(conflict_detail.clone());
+                }
             } else {
                 survivor.lifecycle_state = AssetLifecycleState::Active;
                 survivor.quarantine_reason = None;
@@ -1195,14 +1394,56 @@ impl InventoryRepository for InMemoryInventoryStore {
             survivor.clone()
         };
 
+        for peer_id in &newly_quarantined_peers {
+            if let Some(peer) = state.assets.get_mut(peer_id) {
+                peer.lifecycle_state = AssetLifecycleState::Quarantined;
+                peer.quarantine_reason = Some(conflict_detail.clone());
+                peer.updated_at_unix = request.occurred_at_unix;
+            }
+            let mut rel = BTreeSet::new();
+            rel.insert(request.survivor_asset_id.clone());
+            state.record_history(
+                peer_id,
+                IdentityHistoryAction::Quarantined,
+                request.actor.clone(),
+                request.occurred_at_unix,
+                conflict_detail.clone(),
+                rel,
+            )?;
+            state.emit_event(
+                &request.tenant_id,
+                InventoryDomainEventKind::AssetQuarantined,
+                Some(peer_id.clone()),
+                request.occurred_at_unix,
+                conflict_detail.clone(),
+            )?;
+        }
+
         state.record_history(
             &request.survivor_asset_id,
             IdentityHistoryAction::Merged,
-            request.actor,
+            request.actor.clone(),
             request.occurred_at_unix,
             request.reason.clone(),
             request.retired_asset_ids,
         )?;
+        if survivor_newly_quarantined {
+            state.record_history(
+                &request.survivor_asset_id,
+                IdentityHistoryAction::Quarantined,
+                request.actor,
+                request.occurred_at_unix,
+                conflict_detail.clone(),
+                conflicting_peers,
+            )?;
+            state.emit_event(
+                &request.tenant_id,
+                InventoryDomainEventKind::AssetQuarantined,
+                Some(request.survivor_asset_id.clone()),
+                request.occurred_at_unix,
+                conflict_detail,
+            )?;
+        }
         state.emit_event(
             &request.tenant_id,
             InventoryDomainEventKind::AssetIdentityMerged,
@@ -1259,6 +1500,9 @@ impl InventoryRepository for InMemoryInventoryStore {
             ));
         }
 
+        let source_is_quarantined = source.lifecycle_state == AssetLifecycleState::Quarantined;
+        let source_quarantine_reason = source.quarantine_reason.clone();
+
         let mut remaining = Vec::new();
         let mut moved = Vec::new();
         let mut matched_keys = BTreeSet::new();
@@ -1281,27 +1525,87 @@ impl InventoryRepository for InMemoryInventoryStore {
                 "split must leave at least one alias on source asset",
             ));
         }
+
+        let moved_auth_keys: BTreeSet<AliasCollisionKey> = moved
+            .iter()
+            .filter(|al| {
+                Self::is_authoritative_verified(al) && al.is_active_at(request.occurred_at_unix)
+            })
+            .map(ExternalIdAlias::collision_key)
+            .collect();
+        let excluded = BTreeSet::from([request.source_asset_id.clone()]);
+        let moved_conflicting_peers = state.live_authoritative_alias_collisions(
+            &moved_auth_keys,
+            request.occurred_at_unix,
+            &excluded,
+        );
+        let mut inherited_peers = if source_is_quarantined {
+            state.live_quarantine_peers(&request.source_asset_id)
+        } else {
+            BTreeSet::new()
+        };
+        inherited_peers.extend(moved_conflicting_peers.iter().cloned());
+
+        let new_asset_quarantined = source_is_quarantined || !moved_conflicting_peers.is_empty();
+        let newly_quarantined_peers: Vec<AssetId> = moved_conflicting_peers
+            .iter()
+            .filter(|peer_id| {
+                state
+                    .assets
+                    .get(*peer_id)
+                    .is_some_and(|peer| peer.lifecycle_state == AssetLifecycleState::Active)
+            })
+            .cloned()
+            .collect();
+
+        let quarantine_events =
+            usize::from(new_asset_quarantined).saturating_add(newly_quarantined_peers.len());
+        let outbox_needed = 1usize.saturating_add(quarantine_events);
+        let seq_needed = u64::try_from(3usize.saturating_add(quarantine_events.saturating_mul(2)))
+            .map_err(|_| InventoryError::LimitExceeded {
+                limit: "tenant.event_seq",
+                max: usize::MAX,
+                found: usize::MAX,
+            })?;
         state.check_asset_capacity(1)?;
         state.check_history_capacity(&request.source_asset_id, 1)?;
-        state.check_history_capacity(&request.new_asset_id, 1)?;
-        state.check_outbox_capacity(1)?;
-        state.check_seq_capacity(3)?;
+        state.check_history_capacity(
+            &request.new_asset_id,
+            1usize.saturating_add(usize::from(new_asset_quarantined)),
+        )?;
+        for peer_id in &newly_quarantined_peers {
+            state.check_history_capacity(peer_id, 1)?;
+        }
+        state.check_outbox_capacity(outbox_needed)?;
+        state.check_seq_capacity(seq_needed)?;
 
         if let Some(source_mut) = state.assets.get_mut(&request.source_asset_id) {
             source_mut.aliases = remaining;
             source_mut.updated_at_unix = request.occurred_at_unix;
         }
 
+        let new_quarantine_detail = if !moved_conflicting_peers.is_empty() {
+            "quarantined after split due to live authoritative alias collision".to_owned()
+        } else {
+            source_quarantine_reason.unwrap_or_else(|| {
+                "quarantined after split from quarantined source asset".to_owned()
+            })
+        };
+
         let new_asset = Asset {
             tenant_id: request.tenant_id.clone(),
             asset_id: request.new_asset_id.clone(),
             display_name: request.new_display_name,
             hostname: request.new_hostname,
-            lifecycle_state: AssetLifecycleState::Active,
+            lifecycle_state: if new_asset_quarantined {
+                AssetLifecycleState::Quarantined
+            } else {
+                AssetLifecycleState::Active
+            },
             aliases: moved,
             predecessor_asset_id: Some(request.source_asset_id.clone()),
             authority_inheritance: AuthorityInheritancePolicy::NeverInherit,
-            quarantine_reason: None,
+            quarantine_reason: new_asset_quarantined.then(|| new_quarantine_detail.clone()),
             created_at_unix: request.occurred_at_unix,
             updated_at_unix: request.occurred_at_unix,
             last_seen_unix: None,
@@ -1310,6 +1614,44 @@ impl InventoryRepository for InMemoryInventoryStore {
         state
             .assets
             .insert(new_asset.asset_id.clone(), new_asset.clone());
+
+        for peer_id in &inherited_peers {
+            state
+                .quarantine_peers
+                .entry(request.new_asset_id.clone())
+                .or_default()
+                .insert(peer_id.clone());
+            state
+                .quarantine_peers
+                .entry(peer_id.clone())
+                .or_default()
+                .insert(request.new_asset_id.clone());
+        }
+
+        for peer_id in &newly_quarantined_peers {
+            if let Some(peer) = state.assets.get_mut(peer_id) {
+                peer.lifecycle_state = AssetLifecycleState::Quarantined;
+                peer.quarantine_reason = Some(new_quarantine_detail.clone());
+                peer.updated_at_unix = request.occurred_at_unix;
+            }
+            let mut rel = BTreeSet::new();
+            rel.insert(request.new_asset_id.clone());
+            state.record_history(
+                peer_id,
+                IdentityHistoryAction::Quarantined,
+                request.actor.clone(),
+                request.occurred_at_unix,
+                new_quarantine_detail.clone(),
+                rel,
+            )?;
+            state.emit_event(
+                &request.tenant_id,
+                InventoryDomainEventKind::AssetQuarantined,
+                Some(peer_id.clone()),
+                request.occurred_at_unix,
+                new_quarantine_detail.clone(),
+            )?;
+        }
 
         let mut src_rel = BTreeSet::new();
         src_rel.insert(request.new_asset_id.clone());
@@ -1326,11 +1668,28 @@ impl InventoryRepository for InMemoryInventoryStore {
         state.record_history(
             &request.new_asset_id,
             IdentityHistoryAction::Split,
-            request.actor,
+            request.actor.clone(),
             request.occurred_at_unix,
             request.reason.clone(),
             new_rel,
         )?;
+        if new_asset_quarantined {
+            state.record_history(
+                &request.new_asset_id,
+                IdentityHistoryAction::Quarantined,
+                request.actor,
+                request.occurred_at_unix,
+                new_quarantine_detail.clone(),
+                inherited_peers,
+            )?;
+            state.emit_event(
+                &request.tenant_id,
+                InventoryDomainEventKind::AssetQuarantined,
+                Some(request.new_asset_id.clone()),
+                request.occurred_at_unix,
+                new_quarantine_detail,
+            )?;
+        }
         state.emit_event(
             &request.tenant_id,
             InventoryDomainEventKind::AssetIdentitySplit,
@@ -1360,6 +1719,21 @@ impl InventoryRepository for InMemoryInventoryStore {
         if asset.lifecycle_state != AssetLifecycleState::Quarantined {
             return Err(InventoryError::AdjudicationConflict(
                 "asset is not currently quarantined",
+            ));
+        }
+        let active_auth_keys: BTreeSet<AliasCollisionKey> = asset
+            .aliases
+            .iter()
+            .filter(|al| Self::is_authoritative_verified(al) && al.is_active_at(occurred_at_unix))
+            .map(ExternalIdAlias::collision_key)
+            .collect();
+        let excluded = BTreeSet::from([asset_id.clone()]);
+        if !state
+            .live_authoritative_alias_collisions(&active_auth_keys, occurred_at_unix, &excluded)
+            .is_empty()
+        {
+            return Err(InventoryError::AdjudicationConflict(
+                "cannot clear quarantine while an active authoritative alias collides with another live asset",
             ));
         }
         state.check_history_capacity(asset_id, 1)?;
@@ -1633,7 +2007,28 @@ impl InventoryRepository for InMemoryInventoryStore {
 
     fn add_relationship(&mut self, edge: Relationship) -> Result<(), InventoryError> {
         edge.validate()?;
-        let state = self.tenants.entry(edge.tenant_id.clone()).or_default();
+        let has_asset_endpoint =
+            edge.source.as_asset_id().is_some() || edge.target.as_asset_id().is_some();
+        let state = if has_asset_endpoint {
+            let Some(existing_state) = self.tenants.get_mut(&edge.tenant_id) else {
+                let missing = edge
+                    .source
+                    .as_asset_id()
+                    .or_else(|| edge.target.as_asset_id())
+                    .map_or_else(|| edge.edge_id.clone(), AssetId::to_string);
+                return Err(InventoryError::AssetNotFound(missing));
+            };
+            for endpoint in [&edge.source, &edge.target] {
+                if let Some(asset_id) = endpoint.as_asset_id()
+                    && !existing_state.assets.contains_key(asset_id)
+                {
+                    return Err(InventoryError::AssetNotFound(asset_id.to_string()));
+                }
+            }
+            existing_state
+        } else {
+            self.get_or_create_tenant_mut(&edge.tenant_id)?
+        };
         if state.relationships.contains_key(&edge.edge_id) {
             return Err(InventoryError::DuplicateEntity {
                 kind: "relationship",
@@ -1659,56 +2054,181 @@ impl InventoryRepository for InMemoryInventoryStore {
 
     fn export_tenant_opengraph(&self, tenant_id: &TenantId) -> Result<String, InventoryError> {
         Self::require_non_nil_tenant(tenant_id)?;
-        let mut nodes_by_id: BTreeMap<String, OpenGraphNode> = BTreeMap::new();
-        let mut edges = Vec::new();
-        if let Some(state) = self.tenants.get(tenant_id) {
-            for asset in state.assets.values() {
-                let mut kinds = BTreeSet::new();
-                kinds.insert("asset".to_owned());
-                let mut properties = BTreeMap::new();
-                properties.insert("display_name".to_owned(), asset.display_name.clone());
-                properties.insert(
-                    "lifecycle_state".to_owned(),
-                    asset.lifecycle_state.as_str().to_owned(),
-                );
-                let criticality = state
-                    .safety_profiles
-                    .get(&asset.asset_id)
-                    .map_or(DeviceCriticality::Unknown, |p| p.criticality);
-                properties.insert("criticality".to_owned(), criticality.as_str().to_owned());
-                if let Some(hostname) = &asset.hostname {
-                    properties.insert("hostname".to_owned(), hostname.clone());
-                }
-                nodes_by_id.insert(
-                    asset.asset_id.as_str().to_owned(),
-                    OpenGraphNode {
-                        id: asset.asset_id.as_str().to_owned(),
-                        kinds,
-                        properties,
-                    },
-                );
-            }
-            for edge in state.relationships.values() {
-                for endpoint in [&edge.source_id, &edge.target_id] {
-                    nodes_by_id.entry(endpoint.clone()).or_insert_with(|| {
-                        let mut kinds = BTreeSet::new();
-                        kinds.insert("entity".to_owned());
-                        OpenGraphNode {
-                            id: endpoint.clone(),
-                            kinds,
-                            properties: BTreeMap::new(),
-                        }
-                    });
-                }
-                edges.push(edge.clone());
-            }
-        }
+        let (nodes, edges) = if let Some(state) = self.tenants.get(tenant_id) {
+            (
+                state.build_opengraph_nodes().into_values().collect(),
+                state.relationships.values().cloned().collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let doc = OpenGraphDocument {
             tenant_id: tenant_id.clone(),
-            nodes: nodes_by_id.into_values().collect(),
+            nodes,
             edges,
         };
         export_opengraph_json(&doc)
+    }
+
+    fn export_tenant_opengraph_page(
+        &self,
+        tenant_id: &TenantId,
+        request: &OpenGraphPageRequest,
+    ) -> Result<OpenGraphExportPage, InventoryError> {
+        Self::require_non_nil_tenant(tenant_id)?;
+        request.validate()?;
+
+        let Some(state) = self.tenants.get(tenant_id) else {
+            let empty_doc = OpenGraphDocument {
+                tenant_id: tenant_id.clone(),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            };
+            let json = export_opengraph_json(&empty_doc)?;
+            return Ok(OpenGraphExportPage {
+                json,
+                node_count: 0,
+                edge_count: 0,
+                next_node_cursor: OpenGraphPageCursor::Exhausted,
+                next_edge_cursor: OpenGraphPageCursor::Exhausted,
+                has_more: false,
+            });
+        };
+
+        let all_nodes = state.build_opengraph_nodes();
+        let node_iter: Option<Box<dyn Iterator<Item = (&String, &OpenGraphNode)>>> = match &request
+            .node_cursor
+        {
+            OpenGraphPageCursor::Start => Some(Box::new(all_nodes.iter())),
+            OpenGraphPageCursor::After(after_id) => Some(Box::new(
+                all_nodes.range::<str, _>((Bound::Excluded(after_id.as_str()), Bound::Unbounded)),
+            )),
+            OpenGraphPageCursor::Exhausted => None,
+        };
+        if let Some(mut iter) = node_iter {
+            let mut page_nodes = Vec::new();
+            let mut last_node_id = None;
+            for (node_id, node) in iter.by_ref().take(request.max_nodes) {
+                page_nodes.push(node.clone());
+                last_node_id = Some(node_id.clone());
+            }
+            let has_more_nodes = iter.next().is_some();
+
+            let next_node_cursor = if has_more_nodes {
+                match last_node_id {
+                    Some(id) => OpenGraphPageCursor::After(id),
+                    None => OpenGraphPageCursor::Exhausted,
+                }
+            } else {
+                OpenGraphPageCursor::Exhausted
+            };
+            let next_edge_cursor = if has_more_nodes {
+                request.edge_cursor.clone()
+            } else if request.edge_cursor == OpenGraphPageCursor::Exhausted
+                || state.relationships.is_empty()
+            {
+                OpenGraphPageCursor::Exhausted
+            } else {
+                OpenGraphPageCursor::Start
+            };
+            let has_more = next_node_cursor != OpenGraphPageCursor::Exhausted
+                || next_edge_cursor != OpenGraphPageCursor::Exhausted;
+            let node_count = page_nodes.len();
+            let doc = OpenGraphDocument {
+                tenant_id: tenant_id.clone(),
+                nodes: page_nodes,
+                edges: Vec::new(),
+            };
+            let json = export_opengraph_json(&doc)?;
+            return Ok(OpenGraphExportPage {
+                json,
+                node_count,
+                edge_count: 0,
+                next_node_cursor,
+                next_edge_cursor,
+                has_more,
+            });
+        }
+
+        if request.edge_cursor == OpenGraphPageCursor::Exhausted {
+            let empty_doc = OpenGraphDocument {
+                tenant_id: tenant_id.clone(),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            };
+            let json = export_opengraph_json(&empty_doc)?;
+            return Ok(OpenGraphExportPage {
+                json,
+                node_count: 0,
+                edge_count: 0,
+                next_node_cursor: OpenGraphPageCursor::Exhausted,
+                next_edge_cursor: OpenGraphPageCursor::Exhausted,
+                has_more: false,
+            });
+        }
+
+        let iter: Box<dyn Iterator<Item = (&String, &Relationship)>> = match &request.edge_cursor {
+            OpenGraphPageCursor::Start => Box::new(state.relationships.iter()),
+            OpenGraphPageCursor::After(after_edge) => Box::new(
+                state
+                    .relationships
+                    .range::<str, _>((Bound::Excluded(after_edge.as_str()), Bound::Unbounded)),
+            ),
+            OpenGraphPageCursor::Exhausted => Box::new(std::iter::empty()),
+        };
+
+        let mut page_nodes: BTreeMap<String, OpenGraphNode> = BTreeMap::new();
+        let mut page_edges: Vec<Relationship> = Vec::new();
+        let mut last_edge_id: Option<String> = None;
+        let mut has_more_edges = false;
+
+        for (edge_id, edge) in iter {
+            if page_edges.len() >= request.max_edges {
+                has_more_edges = true;
+                break;
+            }
+            let src_wire = edge.source.to_wire_id();
+            let dst_wire = edge.target.to_wire_id();
+            let needed = usize::from(!page_nodes.contains_key(&src_wire))
+                + usize::from(!page_nodes.contains_key(&dst_wire));
+            if page_nodes.len().saturating_add(needed) > request.max_nodes {
+                has_more_edges = true;
+                break;
+            }
+            if let Some(node) = all_nodes.get(&src_wire) {
+                page_nodes.entry(src_wire).or_insert_with(|| node.clone());
+            }
+            if let Some(node) = all_nodes.get(&dst_wire) {
+                page_nodes.entry(dst_wire).or_insert_with(|| node.clone());
+            }
+            page_edges.push(edge.clone());
+            last_edge_id = Some(edge_id.clone());
+        }
+
+        let next_edge_cursor = if has_more_edges {
+            match last_edge_id {
+                Some(id) => OpenGraphPageCursor::After(id),
+                None => OpenGraphPageCursor::Exhausted,
+            }
+        } else {
+            OpenGraphPageCursor::Exhausted
+        };
+        let node_count = page_nodes.len();
+        let edge_count = page_edges.len();
+        let doc = OpenGraphDocument {
+            tenant_id: tenant_id.clone(),
+            nodes: page_nodes.into_values().collect(),
+            edges: page_edges,
+        };
+        let json = export_opengraph_json(&doc)?;
+        Ok(OpenGraphExportPage {
+            json,
+            node_count,
+            edge_count,
+            next_node_cursor: OpenGraphPageCursor::Exhausted,
+            next_edge_cursor,
+            has_more: has_more_edges,
+        })
     }
 
     fn run_saved_query(
@@ -1718,11 +2238,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         max_stale_secs: u64,
     ) -> Result<QueryResult, InventoryError> {
         query.validate()?;
-        if let Some(state) = self.tenants.get(&query.tenant_id) {
-            state.check_outbox_capacity(1)?;
-            state.check_seq_capacity(1)?;
-        }
-        let result = if let Some(state) = self.tenants.get(&query.tenant_id) {
+        let mut result = if let Some(state) = self.tenants.get(&query.tenant_id) {
             let rel_map = state.incident_relationship_kinds();
             let empty_rels = BTreeSet::new();
             let mut views = Vec::with_capacity(state.assets.len());
@@ -1741,18 +2257,23 @@ impl InventoryRepository for InMemoryInventoryStore {
         } else {
             evaluate_saved_query(query, &[], now_unix, max_stale_secs)?
         };
-        let state = self.tenants.entry(query.tenant_id.clone()).or_default();
-        state.emit_event(
-            &query.tenant_id,
-            InventoryDomainEventKind::QueryResultAvailable,
-            None,
-            now_unix,
-            format!(
-                "query {} matched {} assets",
-                query.query_id,
-                result.asset_ids.len()
-            ),
-        )?;
+        if let Some(state) = self.tenants.get_mut(&query.tenant_id)
+            && state.check_outbox_capacity(1).is_ok()
+            && state.check_seq_capacity(1).is_ok()
+        {
+            state.emit_event(
+                &query.tenant_id,
+                InventoryDomainEventKind::QueryResultAvailable,
+                None,
+                now_unix,
+                format!(
+                    "query {} matched {} assets",
+                    query.query_id,
+                    result.asset_ids.len()
+                ),
+            )?;
+            result.outbox_event_emitted = true;
+        }
         Ok(result)
     }
 
