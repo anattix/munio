@@ -2,6 +2,24 @@
 //!
 //! Concrete storage adapters (such as PostgreSQL with transaction-local RLS context binding)
 //! implement these traits outside the domain crate.
+//!
+//! # Authorization and RLS Context Contract
+//!
+//! Storage adapters MUST enforce strict separation between two execution boundaries:
+//!
+//! - **Pre-resolution discovery** ([`TenantRepository::get_tenant`],
+//!   [`TenantRepository::get_tenant_by_slug`], [`PrincipalBindingRepository::get_binding`],
+//!   [`DelegationRepository::get_delegation`]): invoked *before* transaction-local RLS GUCs
+//!   are bound in order to authenticate and resolve [`crate::identity::ResolvedTenantContext`].
+//!   Adapters MUST execute these lookups under a dedicated least-privilege read-only resolver
+//!   database role with explicit `tenant_id` / `grantor_tenant_id` predicates and MUST NEVER
+//!   expose raw records outside the tenant resolver boundary or trust unverified request headers.
+//! - **Post-resolution tenant-scoped operations** (all mutating operations and reads on
+//!   [`OrgHierarchyRepository`], [`SiteRepository`], and [`BreakGlassRepository`]): adapters MUST
+//!   execute inside a transaction where all six fixed [`munio_contracts::tenancy::ContextGucStatement`]
+//!   statements have been bound from a verified [`crate::identity::ResolvedTenantContext`] and
+//!   where PostgreSQL restrictive RLS (`munio_contracts::tenancy::RLS_RESTRICTIVE_TENANT_PREDICATE`)
+//!   matches the explicitly passed owning `tenant_id`.
 
 use munio_contracts::ids::PrincipalId;
 use munio_contracts::tenancy::TenantId;
@@ -13,6 +31,10 @@ use crate::identity::{Delegation, DelegationId, PrincipalBinding};
 use crate::tenant::{CanonicalSlug, Tenant};
 
 /// Repository port for tenant aggregate persistence.
+///
+/// Read methods may be called during pre-resolution discovery under a least-privilege resolver
+/// role; [`Self::create_tenant`] and [`Self::update_tenant`] require administrative authorization
+/// and optimistic-concurrency enforcement.
 pub trait TenantRepository {
     /// Load a tenant by its canonical identifier.
     ///
@@ -48,6 +70,10 @@ pub trait TenantRepository {
 }
 
 /// Repository port for tenant principal bindings.
+///
+/// [`Self::get_binding`] is queried during pre-resolution identity binding under a least-privilege
+/// resolver role scoped explicitly by `tenant_id`; [`Self::upsert_binding`] MUST execute within
+/// an RLS-bound transaction whose active `munio.tenant_id` equals `binding.tenant_id()`.
 pub trait PrincipalBindingRepository {
     /// Fetch the direct principal binding for `(tenant_id, principal_id)` if present.
     ///
@@ -69,18 +95,23 @@ pub trait PrincipalBindingRepository {
 }
 
 /// Repository port for cross-tenant MSP delegation grants.
+///
+/// Every lookup is explicitly scoped by the owning `grantor_tenant_id`. Adapters MUST enforce
+/// `grantor_tenant_id` matching in SQL (and under RLS for post-resolution mutations) so a global
+/// [`DelegationId`] can never disclose or mutate another grantor tenant's delegation record.
 pub trait DelegationRepository {
-    /// Load a delegation grant by identifier.
+    /// Load a delegation grant owned by `grantor_tenant_id` by its identifier.
     ///
     /// # Errors
     ///
     /// Returns [`TenancyError::Repository`] on adapter failure.
     fn get_delegation(
         &self,
+        grantor_tenant_id: &TenantId,
         delegation_id: &DelegationId,
     ) -> Result<Option<Delegation>, TenancyError>;
 
-    /// Persist a created or updated delegation grant.
+    /// Persist a created or updated delegation grant inside an RLS-bound grantor transaction.
     ///
     /// # Errors
     ///
@@ -89,6 +120,8 @@ pub trait DelegationRepository {
 }
 
 /// Repository port for tenant organisational hierarchies.
+///
+/// All methods MUST execute within an RLS-bound transaction matching `tenant_id` / `unit.tenant_id()`.
 pub trait OrgHierarchyRepository {
     /// Load and validate the full organisational hierarchy for `tenant_id`.
     ///
@@ -106,6 +139,8 @@ pub trait OrgHierarchyRepository {
 }
 
 /// Repository port for tenant network sites.
+///
+/// All methods MUST execute within an RLS-bound transaction matching `tenant_id` / `site.tenant_id()`.
 pub trait SiteRepository {
     /// List all sites owned by `tenant_id`.
     ///
@@ -123,14 +158,18 @@ pub trait SiteRepository {
 }
 
 /// Repository port for break-glass emergency access sessions.
+///
+/// Every lookup and mutation is explicitly scoped by owning `tenant_id` and MUST execute within
+/// an RLS-bound transaction whose active `munio.tenant_id` equals `tenant_id` / `session.tenant_id()`.
 pub trait BreakGlassRepository {
-    /// Load a break-glass session by identifier.
+    /// Load a break-glass session owned by `tenant_id` by its identifier.
     ///
     /// # Errors
     ///
     /// Returns [`TenancyError::Repository`] on adapter failure.
     fn get_session(
         &self,
+        tenant_id: &TenantId,
         session_id: &BreakGlassSessionId,
     ) -> Result<Option<BreakGlassSession>, TenancyError>;
 

@@ -21,7 +21,7 @@
 //! use munio_contracts::ids::PrincipalId;
 //! use munio_contracts::tenancy::{ContextGucStatement, TenantId};
 //! use munio_tenancy::identity::{
-//!     ActionScope, AuthAssurance, IssuerId, PrincipalBinding, PrincipalKind, RequestId,
+//!     ActionScope, AuthAssurance, IssuerId, OrgScope, PrincipalBinding, PrincipalKind, RequestId,
 //!     SubjectId, TenantResolutionRequest, VerifiedIdentity, resolve_tenant_context,
 //! };
 //! use munio_tenancy::tenant::{
@@ -42,14 +42,24 @@
 //! tenant.activate()?;
 //!
 //! let principal = PrincipalId::parse("alice@hospital.invalid")?;
+//! let issuer = IssuerId::parse("oidc.hospital.invalid")?;
+//! let subject = SubjectId::parse("alice")?;
 //! let identity = VerifiedIdentity::new(
 //!     principal.clone(),
 //!     PrincipalKind::Human,
-//!     IssuerId::parse("oidc.hospital.invalid")?,
-//!     SubjectId::parse("alice")?,
+//!     issuer.clone(),
+//!     subject.clone(),
 //!     AuthAssurance::PhishingResistantMfa,
 //! )?;
-//! let binding = PrincipalBinding::new(tenant_id, principal, PrincipalKind::Human, true, vec![])?;
+//! let binding = PrincipalBinding::new(
+//!     tenant_id,
+//!     principal,
+//!     PrincipalKind::Human,
+//!     issuer,
+//!     subject,
+//!     true,
+//!     OrgScope::whole_tenant(),
+//! )?;
 //! let req = TenantResolutionRequest {
 //!     identity,
 //!     action: ActionScope::parse("fleet.read")?,

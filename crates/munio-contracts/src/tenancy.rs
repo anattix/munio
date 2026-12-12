@@ -22,6 +22,11 @@ pub const RLS_RESTRICTIVE_TENANT_PREDICATE: &str =
 ///
 /// Every variant maps to a compile-time constant `SELECT set_config('<guc>', $1, true)` literal
 /// with exactly one bind parameter (`$1`) and transaction-local scope (`true`).
+///
+/// This enum is the authoritative PostgreSQL realization of the logical
+/// [`crate::ids::TenantContextBinding`] contract, extending tenant and principal binding with
+/// delegation, policy revision, request correlation, and recovery generation GUCs required by
+/// PostgreSQL row-level security and audit triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum ContextGucStatement {

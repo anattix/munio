@@ -111,6 +111,10 @@ pub enum TenancyError {
     RequesterCannotApproveSelf,
     /// Break-glass session was already reviewed.
     BreakGlassAlreadyReviewed,
+    /// Break-glass session has already ended (expired or revoked) and cannot be revoked again.
+    BreakGlassAlreadyTerminated,
+    /// Principal lacks active tenant-specific break-glass initiation or review entitlement.
+    BreakGlassEntitlementDenied,
     /// Break-glass TTL is invalid or exceeds the maximum permitted duration.
     InvalidBreakGlassTtl,
     /// Post-hoc break-glass review failed quorum verification.
@@ -175,6 +179,8 @@ impl TenancyError {
             Self::HumanPrincipalRequired => "tenancy.human_principal_required",
             Self::RequesterCannotApproveSelf => "tenancy.requester_cannot_approve_self",
             Self::BreakGlassAlreadyReviewed => "tenancy.break_glass_already_reviewed",
+            Self::BreakGlassAlreadyTerminated => "tenancy.break_glass_already_terminated",
+            Self::BreakGlassEntitlementDenied => "tenancy.break_glass_entitlement_denied",
             Self::InvalidBreakGlassTtl => "tenancy.invalid_break_glass_ttl",
             Self::BreakGlassQuorumNotMet { .. } => "tenancy.break_glass_quorum_not_met",
             Self::HierarchyCycleDetected => "tenancy.hierarchy_cycle_detected",
@@ -248,6 +254,12 @@ impl fmt::Display for TenancyError {
             Self::BreakGlassAlreadyReviewed => {
                 f.write_str("tenancy: break-glass session has already been reviewed")
             }
+            Self::BreakGlassAlreadyTerminated => {
+                f.write_str("tenancy: break-glass session has already terminated")
+            }
+            Self::BreakGlassEntitlementDenied => f.write_str(
+                "tenancy: principal lacks active tenant-specific break-glass entitlement",
+            ),
             Self::InvalidBreakGlassTtl => {
                 f.write_str("tenancy: break-glass TTL is invalid or exceeds maximum bound")
             }
@@ -331,6 +343,8 @@ mod tests {
             TenancyError::HumanPrincipalRequired,
             TenancyError::RequesterCannotApproveSelf,
             TenancyError::BreakGlassAlreadyReviewed,
+            TenancyError::BreakGlassAlreadyTerminated,
+            TenancyError::BreakGlassEntitlementDenied,
             TenancyError::InvalidBreakGlassTtl,
             TenancyError::BreakGlassQuorumNotMet {
                 required: 2,

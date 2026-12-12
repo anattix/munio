@@ -276,12 +276,20 @@ pub fn format_escaped_bounded(raw: &str, max_chars: usize) -> String {
 }
 
 /// Logical transaction-scoped context binding operations (storage adapters supply backend statements).
+///
+/// This is the minimal two-operation logical abstraction used by storage-neutral ports. Concrete
+/// PostgreSQL adapters implementing row-level security MUST bind all six transaction-local
+/// `munio.*` GUCs defined by [`crate::tenancy::ContextGucStatement`] (and enforce
+/// [`crate::tenancy::RLS_RESTRICTIVE_TENANT_PREDICATE`]) rather than binding only tenant and
+/// principal identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TenantContextBinding {
-    /// Bind the active tenant identifier for the current transaction.
+    /// Bind the active tenant identifier for the current transaction
+    /// (maps to [`crate::tenancy::ContextGucStatement::TenantId`] on PostgreSQL).
     SetTenantId,
-    /// Bind the active principal identifier for the current transaction.
+    /// Bind the active principal identifier for the current transaction
+    /// (maps to [`crate::tenancy::ContextGucStatement::PrincipalId`] on PostgreSQL).
     SetPrincipalId,
 }
 

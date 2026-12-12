@@ -387,24 +387,23 @@ impl fmt::Display for SiteId {
     }
 }
 
-/// Canonical IPv4 or IPv6 CIDR prefix (host bits must be zero).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum IpPrefix {
-    /// Canonical IPv4 network prefix (`0..=32`).
-    V4 {
-        /// Masked network address in host byte order.
-        network: u32,
-        /// Prefix length (`0..=32`).
-        prefix_len: u8,
-    },
-    /// Canonical IPv6 network prefix (`0..=128`).
-    V6 {
-        /// Masked network address in host byte order.
-        network: u128,
-        /// Prefix length (`0..=128`).
-        prefix_len: u8,
-    },
+enum IpPrefixRepr {
+    V4 { network: u32, prefix_len: u8 },
+    V6 { network: u128, prefix_len: u8 },
 }
+
+/// Canonical IPv4 or IPv6 CIDR prefix.
+///
+/// The internal representation is private so callers cannot construct prefixes with out-of-range
+/// lengths or non-zero host bits.
+///
+/// ```compile_fail
+/// use munio_tenancy::hierarchy::IpPrefix;
+/// let _ = IpPrefix::V4 { network: 0, prefix_len: 40 };
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IpPrefix(IpPrefixRepr);
 
 const fn ipv4_mask(prefix_len: u8) -> u32 {
     if prefix_len == 0 {
@@ -440,6 +439,46 @@ fn parse_prefix_len_strict(raw: &str, max_len: u8) -> Result<u8, TenancyError> {
 }
 
 impl IpPrefix {
+    /// Construct a validated canonical IPv4 CIDR prefix (`prefix_len <= 32`, zero host bits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidNetworkPrefix`] if `prefix_len > 32` or host bits are set.
+    pub fn new_v4(network: Ipv4Addr, prefix_len: u8) -> Result<Self, TenancyError> {
+        if prefix_len > 32 {
+            return Err(TenancyError::InvalidNetworkPrefix);
+        }
+        let raw = u32::from(network);
+        let mask = ipv4_mask(prefix_len);
+        if raw & !mask != 0 {
+            return Err(TenancyError::InvalidNetworkPrefix);
+        }
+        Ok(Self(IpPrefixRepr::V4 {
+            network: raw,
+            prefix_len,
+        }))
+    }
+
+    /// Construct a validated canonical IPv6 CIDR prefix (`prefix_len <= 128`, zero host bits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidNetworkPrefix`] if `prefix_len > 128` or host bits are set.
+    pub fn new_v6(network: Ipv6Addr, prefix_len: u8) -> Result<Self, TenancyError> {
+        if prefix_len > 128 {
+            return Err(TenancyError::InvalidNetworkPrefix);
+        }
+        let raw = u128::from(network);
+        let mask = ipv6_mask(prefix_len);
+        if raw & !mask != 0 {
+            return Err(TenancyError::InvalidNetworkPrefix);
+        }
+        Ok(Self(IpPrefixRepr::V6 {
+            network: raw,
+            prefix_len,
+        }))
+    }
+
     /// Parse a strict canonical CIDR notation string (e.g. `10.20.0.0/16` or `2001:db8::/32`).
     ///
     /// Rejects whitespace, leading zeros in prefix length, out-of-range prefix lengths, and
@@ -461,75 +500,154 @@ impl IpPrefix {
         match addr {
             IpAddr::V4(v4) => {
                 let prefix_len = parse_prefix_len_strict(len_str, 32)?;
-                let raw = u32::from(v4);
-                let mask = ipv4_mask(prefix_len);
-                if raw & !mask != 0 {
-                    return Err(TenancyError::InvalidNetworkPrefix);
-                }
-                Ok(Self::V4 {
-                    network: raw,
-                    prefix_len,
-                })
+                Self::new_v4(v4, prefix_len)
             }
             IpAddr::V6(v6) => {
                 let prefix_len = parse_prefix_len_strict(len_str, 128)?;
-                let raw = u128::from(v6);
-                let mask = ipv6_mask(prefix_len);
-                if raw & !mask != 0 {
-                    return Err(TenancyError::InvalidNetworkPrefix);
-                }
-                Ok(Self::V6 {
-                    network: raw,
-                    prefix_len,
-                })
+                Self::new_v6(v6, prefix_len)
             }
+        }
+    }
+
+    /// Return the canonical network address with host bits zeroed.
+    #[must_use]
+    pub const fn network(&self) -> IpAddr {
+        match self.0 {
+            IpPrefixRepr::V4 { network, .. } => IpAddr::V4(Ipv4Addr::from_bits(network)),
+            IpPrefixRepr::V6 { network, .. } => IpAddr::V6(Ipv6Addr::from_bits(network)),
         }
     }
 
     /// Return the CIDR prefix length.
     #[must_use]
     pub const fn prefix_len(&self) -> u8 {
-        match self {
-            Self::V4 { prefix_len, .. } | Self::V6 { prefix_len, .. } => *prefix_len,
+        match self.0 {
+            IpPrefixRepr::V4 { prefix_len, .. } | IpPrefixRepr::V6 { prefix_len, .. } => prefix_len,
         }
     }
 
+    /// Return `true` iff this is an IPv4 CIDR prefix.
+    #[must_use]
+    pub const fn is_v4(&self) -> bool {
+        matches!(self.0, IpPrefixRepr::V4 { .. })
+    }
+
+    /// Return `true` iff this is an IPv6 CIDR prefix.
+    #[must_use]
+    pub const fn is_v6(&self) -> bool {
+        matches!(self.0, IpPrefixRepr::V6 { .. })
+    }
+
     /// Return `true` iff `ip` falls within this CIDR prefix.
+    ///
+    /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are normalized to IPv4 when matched against
+    /// an IPv4 prefix, while still matching explicit IPv6 prefixes such as `::ffff:0:0/96`.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (*self, ip) {
+        match (self.0, ip) {
             (
-                Self::V4 {
+                IpPrefixRepr::V4 {
                     network,
                     prefix_len,
                 },
                 IpAddr::V4(v4),
             ) => (u32::from(v4) & ipv4_mask(prefix_len)) == network,
             (
-                Self::V6 {
+                IpPrefixRepr::V4 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V6(v6),
+            ) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| (u32::from(v4) & ipv4_mask(prefix_len)) == network),
+            (
+                IpPrefixRepr::V6 {
                     network,
                     prefix_len,
                 },
                 IpAddr::V6(v6),
             ) => (u128::from(v6) & ipv6_mask(prefix_len)) == network,
-            _ => false,
+            (IpPrefixRepr::V6 { .. }, IpAddr::V4(_)) => false,
         }
     }
 }
 
 impl fmt::Display for IpPrefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::V4 {
+        match self.0 {
+            IpPrefixRepr::V4 {
                 network,
                 prefix_len,
             } => write!(f, "{}/{prefix_len}", Ipv4Addr::from(network)),
-            Self::V6 {
+            IpPrefixRepr::V6 {
                 network,
                 prefix_len,
             } => write!(f, "{}/{prefix_len}", Ipv6Addr::from(network)),
         }
     }
+}
+
+fn validate_relay_uri(raw: &str) -> Result<String, TenancyError> {
+    let text = validate_display_text(raw, MAX_RELAY_URI_LEN, "relay_uri")?;
+    if text.chars().any(char::is_whitespace) {
+        return Err(TenancyError::InvalidIdentifier { field: "relay_uri" });
+    }
+    let rest = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("tls://"))
+        .ok_or(TenancyError::InvalidIdentifier { field: "relay_uri" })?;
+    let authority = match rest.find(['/', '?', '#']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    // Empty authority and embedded userinfo (`@`) are rejected below by the strict IPv6/DNS-host
+    // and numeric-port parsers.
+    let port_opt = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6_host, suffix)) = after_open.split_once(']') else {
+            return Err(TenancyError::InvalidIdentifier { field: "relay_uri" });
+        };
+        if v6_host.parse::<Ipv6Addr>().is_err() {
+            return Err(TenancyError::InvalidIdentifier { field: "relay_uri" });
+        }
+        if suffix.is_empty() {
+            None
+        } else if let Some(port_str) = suffix.strip_prefix(':') {
+            Some(port_str)
+        } else {
+            return Err(TenancyError::InvalidIdentifier { field: "relay_uri" });
+        }
+    } else {
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let bytes = host.as_bytes();
+        let valid_labels = !bytes.is_empty()
+            && host.split('.').all(|label| {
+                let lb = label.as_bytes();
+                !lb.is_empty()
+                    && lb[0] != b'-'
+                    && lb[lb.len() - 1] != b'-'
+                    && lb.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !valid_labels {
+            return Err(TenancyError::InvalidIdentifier { field: "relay_uri" });
+        }
+        port_opt
+    };
+    if let Some(port_str) = port_opt {
+        if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(TenancyError::InvalidIdentifier { field: "relay_uri" });
+        }
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| TenancyError::InvalidIdentifier { field: "relay_uri" })?;
+        if port == 0 {
+            return Err(TenancyError::InvalidIdentifier { field: "relay_uri" });
+        }
+    }
+    Ok(text)
 }
 
 /// Fallback behavior when no tenant site CIDR matches an endpoint's observed IP address.
@@ -574,7 +692,7 @@ impl Site {
         let name = validate_display_text(name, MAX_DISPLAY_NAME_LEN, "site_name")?;
         let mut validated_relays = Vec::with_capacity(relay_uris.len());
         for uri in relay_uris {
-            validated_relays.push(validate_display_text(&uri, MAX_RELAY_URI_LEN, "relay_uri")?);
+            validated_relays.push(validate_relay_uri(&uri)?);
         }
         Ok(Self {
             id,
@@ -992,8 +1110,50 @@ mod tests {
         let v6_host = IpPrefix::parse("2001:db8::1/128")?;
         assert_eq!(v4_host.prefix_len(), 32);
         assert_eq!(v6_host.prefix_len(), 128);
+        assert_eq!(v4_host.network(), IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5)));
+        assert_eq!(
+            v6_host.network(),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1))
+        );
+        assert!(v4_host.is_v4());
+        assert!(!v4_host.is_v6());
+        assert!(v6_host.is_v6());
+        assert!(!v6_host.is_v4());
         assert!(v4_host.contains(IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5))));
         assert!(v6_host.contains(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1))));
+        assert!(!v6_host.contains(IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5))));
+
+        // Checked constructors enforce 0/32/33, 0/128/129, and zero host bits.
+        assert_eq!(IpPrefix::new_v4(Ipv4Addr::UNSPECIFIED, 0)?, v4_zero);
+        assert_eq!(IpPrefix::new_v4(Ipv4Addr::new(10, 20, 30, 5), 32)?, v4_host);
+        assert_eq!(
+            IpPrefix::new_v4(Ipv4Addr::new(10, 20, 30, 0), 33),
+            Err(TenancyError::InvalidNetworkPrefix)
+        );
+        assert_eq!(
+            IpPrefix::new_v4(Ipv4Addr::new(10, 20, 30, 1), 24),
+            Err(TenancyError::InvalidNetworkPrefix)
+        );
+        assert_eq!(IpPrefix::new_v6(Ipv6Addr::UNSPECIFIED, 0)?, v6_zero);
+        assert_eq!(
+            IpPrefix::new_v6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 128)?,
+            v6_host
+        );
+        assert_eq!(
+            IpPrefix::new_v6(Ipv6Addr::UNSPECIFIED, 129),
+            Err(TenancyError::InvalidNetworkPrefix)
+        );
+        assert_eq!(
+            IpPrefix::new_v6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 64),
+            Err(TenancyError::InvalidNetworkPrefix)
+        );
+
+        // IPv4-mapped IPv6 addresses match IPv4 prefixes transparently.
+        let mapped_v4 = IpAddr::V6(Ipv4Addr::new(10, 20, 30, 5).to_ipv6_mapped());
+        assert!(v4_narrow.contains(mapped_v4));
+        assert!(v4_host.contains(mapped_v4));
+        assert!(!v4_host.contains(IpAddr::V6(Ipv4Addr::new(10, 20, 30, 6).to_ipv6_mapped())));
+        assert!(!v4_narrow.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
 
         for invalid in [
             "10.0.0.0",
@@ -1035,17 +1195,92 @@ mod tests {
             ),
             Err(TenancyError::NilTenantForbidden)
         );
+        // Display-text bidi / zero-width spoofing rejected for OrgUnit and Site names.
+        let Some(rlo) = char::from_u32(0x202E) else {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "display_name",
+            });
+        };
+        let spoofed_ward = format!("Ward {rlo}A");
+        assert_eq!(
+            OrgUnit::new(
+                OrgUnitId::parse("ou-spoof")?,
+                tenant_a(),
+                None,
+                OrgUnitKind::Unit,
+                &spoofed_ward,
+                InheritanceMode::Inherit,
+            ),
+            Err(TenancyError::InvalidIdentifier {
+                field: "display_name"
+            })
+        );
         assert_eq!(
             Site::new(
                 site_broad_id.clone(),
                 tenant_a(),
                 None,
-                "Broad",
+                "Site \u{200B}Spoof",
                 vec![v4_broad],
-                vec!["bad\nuri".to_owned()]
+                vec![]
             ),
-            Err(TenancyError::InvalidIdentifier { field: "relay_uri" })
+            Err(TenancyError::InvalidIdentifier { field: "site_name" })
         );
+
+        // Strict relay URI policy: allow https:// and tls:// with valid hosts/ports; reject
+        // non-network schemes, userinfo, whitespace, invalid IPv6 literals, and bad ports.
+        let spoofed_relay = format!("https://relay{rlo}.example.invalid");
+        for bad_relay in [
+            "bad\nuri",
+            "https://relay.example.invalid/path with space",
+            "http://relay.example.invalid",
+            "javascript:alert(1)",
+            "file:///etc/hosts",
+            "https://user:pass@relay.example.invalid",
+            "https://",
+            "https:///only-path",
+            "https://-bad.example.invalid",
+            "https://bad-.example.invalid",
+            "https://.bad.example.invalid",
+            "https://bad..example.invalid/",
+            "https://bad.example.invalid.",
+            "https://bad_host.example.invalid",
+            "https://relay.example.invalid:0",
+            "https://relay.example.invalid:99999",
+            "https://relay.example.invalid:+443",
+            "https://relay.example.invalid:",
+            "https://[2001:db8::1",
+            "https://[not-v6]",
+            "https://[2001:db8::1]extra",
+            spoofed_relay.as_str(),
+        ] {
+            assert_eq!(
+                Site::new(
+                    site_broad_id.clone(),
+                    tenant_a(),
+                    None,
+                    "Broad",
+                    vec![v4_broad],
+                    vec![bad_relay.to_owned()]
+                ),
+                Err(TenancyError::InvalidIdentifier { field: "relay_uri" }),
+                "expected relay URI `{bad_relay}` to be rejected"
+            );
+        }
+        let valid_relays_site = Site::new(
+            site_broad_id.clone(),
+            tenant_a(),
+            None,
+            "Multi Relay",
+            vec![v4_broad],
+            vec![
+                "https://relay-1.example.invalid:8443/v1".to_owned(),
+                "tls://relay-2.example.invalid".to_owned(),
+                "https://[2001:db8::1]".to_owned(),
+                "tls://[2001:db8::1]:8443?mode=strict".to_owned(),
+            ],
+        )?;
+        assert_eq!(valid_relays_site.relay_uris().len(), 4);
 
         let site_b = Site::new(
             site_broad_id.clone(),
@@ -1073,7 +1308,7 @@ mod tests {
         assert_eq!(site_b.prefixes(), &[v4_broad]);
         assert_eq!(site_b.relay_uris(), &["https://relay-b.example.invalid"]);
 
-        // Longest prefix wins regardless of slice order.
+        // Longest prefix wins regardless of slice order (including IPv4-mapped IPv6).
         let hint = select_location_hint(
             &tenant_a(),
             IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5)),
@@ -1087,6 +1322,13 @@ mod tests {
                 matched_prefix_len: 24,
             }
         );
+        let mapped_hint = select_location_hint(
+            &tenant_a(),
+            IpAddr::V6(Ipv4Addr::new(10, 20, 30, 5).to_ipv6_mapped()),
+            &[site_b.clone(), site_a.clone()],
+            &BoundaryFallback::Unassigned,
+        )?;
+        assert_eq!(mapped_hint, hint);
 
         // Equal prefix length breaks ties deterministically by lexical SiteId in both slice orders.
         let site_tie = Site::new(

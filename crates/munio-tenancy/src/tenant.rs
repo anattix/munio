@@ -40,6 +40,23 @@ fn validate_dns_label(raw: &str, max_len: usize, field: &'static str) -> Result<
     Ok(())
 }
 
+/// Return `true` when `ch` is a control, line/paragraph separator, bidi override/isolate,
+/// or zero-width/invisible format character forbidden in human-visible display text.
+pub(crate) fn is_forbidden_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            u32::from(ch),
+            0x00AD
+                | 0x061C
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+        )
+}
+
 pub(crate) fn validate_display_text(
     raw: &str,
     max_chars: usize,
@@ -50,7 +67,7 @@ pub(crate) fn validate_display_text(
     }
     let mut count = 0usize;
     for ch in raw.chars() {
-        if ch.is_control() {
+        if is_forbidden_display_char(ch) {
             return Err(TenancyError::InvalidIdentifier { field });
         }
         count += 1;
@@ -1216,6 +1233,45 @@ mod tests {
             ),
             Err(TenancyError::ResidencyViolation)
         );
+
+        let Some(rlo) = char::from_u32(0x202E) else {
+            return Err(TenancyError::InvalidIdentifier { field: "purpose" });
+        };
+        let spoofed_purpose = format!("Audit{rlo}attribution");
+        assert_eq!(
+            ProcessingRecord::new(
+                sample_tenant_id(),
+                PersonalDataCategory::OperatorIdentity,
+                &spoofed_purpose,
+                365,
+                fr.clone(),
+                &residency
+            ),
+            Err(TenancyError::InvalidIdentifier { field: "purpose" })
+        );
+        for cp in [
+            0x202E_u32, 0x2066, 0x200B, 0xFEFF, 0x00AD, 0x061C, 0x180E, 0x2028, 0xFFF9,
+        ] {
+            let Some(ch) = char::from_u32(cp) else {
+                return Err(TenancyError::InvalidIdentifier {
+                    field: "display_name",
+                });
+            };
+            let spoofed = format!("Hospital{ch}CH");
+            assert_eq!(
+                Tenant::new_provisioning(
+                    sample_tenant_id(),
+                    CanonicalSlug::parse("hospital-spoof")?,
+                    &spoofed,
+                    None,
+                    residency.clone(),
+                    TenantQuotas::new(100, 100, 10, 10)?,
+                ),
+                Err(TenancyError::InvalidIdentifier {
+                    field: "display_name"
+                })
+            );
+        }
 
         let rec = ProcessingRecord::new(
             sample_tenant_id(),
