@@ -85,6 +85,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-secrets"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+ "munio-custody",
+]
+
+[[package]]
 name = "munio-store-local"
 version = "0.1.0"
 dependencies = [
