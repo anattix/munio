@@ -2316,6 +2316,8 @@ mod tests {
                 std::fs::read(flag_dir_path.join("retry.dat")).map_err(io_err)?,
                 b"ok"
             );
+            // Countdown decremented to zero: a subsequent atomic write MUST succeed.
+            flag_dir.atomic_write_child("retry.dat", b"ok")?;
             assert_eq!(flag_dir.sweep_abandoned_temp_files()?, 1); // only `colliding` remained
 
             // Post-create directory sync failure cleans up the brand-new empty child file.
@@ -2337,6 +2339,13 @@ mod tests {
                 Err(TrustAnchorError::CorruptLog(_))
             ));
         }
+
+        // Dropping `FaultGuard` MUST clear armed thread-local fault counters.
+        {
+            let _guard = fault_injection::arm();
+            fault_injection::fail_next_temp_syncs(1);
+        }
+        assert!(fault_injection::maybe_fail_temp_sync().is_ok());
 
         let committed = ChildStat {
             mode: 0o600,

@@ -4855,6 +4855,52 @@ mod tests {
             ));
         }
 
+        // `parse_key_list` rejects empty algorithm or empty key_id independently.
+        let expected_empty_key_err = Err(ApproverError::CorruptPrincipalBinding(
+            "trust config key algorithm and key_id must not be empty",
+        ));
+        let JsonValue::Array(empty_alg_entries) =
+            parse_mcj1(r#"[{"algorithm":"","key_id":"k1","public_key_hex":"aa"}]"#)
+                .map_err(|_| ApproverError::CorruptPrincipalBinding("test json"))?
+        else {
+            return Err(ApproverError::CorruptPrincipalBinding("expected array").into());
+        };
+        assert_eq!(
+            parse_key_list(&empty_alg_entries, true),
+            expected_empty_key_err
+        );
+        let JsonValue::Array(empty_kid_entries) =
+            parse_mcj1(r#"[{"algorithm":"ed25519","key_id":"","public_key_hex":"aa"}]"#)
+                .map_err(|_| ApproverError::CorruptPrincipalBinding("test json"))?
+        else {
+            return Err(ApproverError::CorruptPrincipalBinding("expected array").into());
+        };
+        assert_eq!(
+            parse_key_list(&empty_kid_entries, true),
+            expected_empty_key_err
+        );
+
+        // `load_trust_config` rejects CRLF (only `\r`) and multi-line LF (only `\n`) independently
+        // with the exact single-line diagnostic before JSON parsing.
+        let expected_single_line_err = Some(ApproverError::CorruptPrincipalBinding(
+            "trust config must be a single LF-terminated line",
+        ));
+        let crlf_path = dir.path().join("trust-crlf.json");
+        std::fs::write(&crlf_path, b"{\"a\":1}\r\n")
+            .map_err(|err| ApproverError::Io(err.to_string()))?;
+        assert_eq!(
+            load_trust_config(&crlf_path).err(),
+            expected_single_line_err
+        );
+
+        let multi_lf_path = dir.path().join("trust-multi-lf.json");
+        std::fs::write(&multi_lf_path, b"{\"a\":1}\n{}\n")
+            .map_err(|err| ApproverError::Io(err.to_string()))?;
+        assert_eq!(
+            load_trust_config(&multi_lf_path).err(),
+            expected_single_line_err
+        );
+
         Ok(())
     }
 }

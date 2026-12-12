@@ -3848,8 +3848,8 @@ fn verify_mutants_plan_and_ci_diff_scoping_fail_closed() -> Result<(), String> {
                 && full_json.contains(r#""mode":"full""#)
                 && full_json.contains(r#""reason":"full-workspace-requested""#)
                 && full_json.contains(r#""plan_digest":""#)
-                && full_json.contains(r#""0/24""#)
-                && full_json.contains(r#""23/24""#),
+                && full_json.contains(r#""0/36""#)
+                && full_json.contains(r#""35/36""#),
             "unexpected full plan JSON: {full_json}"
         );
     }
@@ -4018,8 +4018,8 @@ exit 2
             && hermetic_full_json.contains(r#""reason":"full-workspace-requested""#)
             && hermetic_full_json.contains(&format!(r#""head_oid":"{head_oid}""#))
             && hermetic_full_json.contains(r#""plan_digest":""#)
-            && hermetic_full_json.contains(r#""0/24""#)
-            && hermetic_full_json.contains(r#""23/24""#),
+            && hermetic_full_json.contains(r#""0/36""#)
+            && hermetic_full_json.contains(r#""35/36""#),
         "unexpected hermetic full plan JSON: {hermetic_full_json}"
     );
 

@@ -4777,4 +4777,78 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_rejects_each_invalid_signing_key_condition_independently()
+    -> Result<(), TrustAnchorError> {
+        let dir = TempDir::new("open-signing-keys-validation")?;
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let gov = distinct_gov_keys(suite, "open-val-gov");
+        let expected_err = Some(TrustAnchorError::InvalidInput(
+            "signing_keys must match suite component algorithms in exact order",
+        ));
+
+        // 1. Truncated signing_keys where the prefix still matches expected_algs[0]
+        //    (and matching tail_authenticator so the later check cannot mask line 1324).
+        let (mut short_sk, mut short_pk) =
+            DeterministicAnchorCrypto::keypair_for_suite(suite, "open-val-short");
+        short_sk.truncate(1);
+        short_pk.truncate(1);
+        assert_eq!(
+            FileAnchorAuthority::open(
+                dir.path().join("short"),
+                base_cfg(suite, short_sk, short_pk, &gov),
+                DeterministicAnchorCrypto,
+            )
+            .err(),
+            expected_err
+        );
+
+        // 2. Right length, non-empty key_id and secret_key, but wrong algorithm on component 0.
+        let (mut bad_alg_sk, mut bad_alg_pk) =
+            DeterministicAnchorCrypto::keypair_for_suite(suite, "open-val-alg");
+        bad_alg_sk[0].algorithm = String::from("wrong-alg");
+        bad_alg_pk[0].algorithm = String::from("wrong-alg");
+        assert_eq!(
+            FileAnchorAuthority::open(
+                dir.path().join("bad-alg"),
+                base_cfg(suite, bad_alg_sk, bad_alg_pk, &gov),
+                DeterministicAnchorCrypto,
+            )
+            .err(),
+            expected_err
+        );
+
+        // 3. Right length and algorithm, non-empty secret_key, but empty key_id on component 0.
+        let (mut empty_kid_sk, mut empty_kid_pk) =
+            DeterministicAnchorCrypto::keypair_for_suite(suite, "open-val-kid");
+        empty_kid_sk[0].key_id.clear();
+        empty_kid_pk[0].key_id.clear();
+        assert_eq!(
+            FileAnchorAuthority::open(
+                dir.path().join("empty-kid"),
+                base_cfg(suite, empty_kid_sk, empty_kid_pk, &gov),
+                DeterministicAnchorCrypto,
+            )
+            .err(),
+            expected_err
+        );
+
+        // 4. Right length, algorithm, and non-empty key_id, but empty secret_key on component 0.
+        let (mut empty_sk, empty_sk_pk) =
+            DeterministicAnchorCrypto::keypair_for_suite(suite, "open-val-sk");
+        empty_sk[0].secret_key = munio_custody::secret::SecretVec::new(Vec::new());
+        assert_eq!(
+            FileAnchorAuthority::open(
+                dir.path().join("empty-sk"),
+                base_cfg(suite, empty_sk, empty_sk_pk, &gov),
+                DeterministicAnchorCrypto,
+            )
+            .err(),
+            expected_err
+        );
+
+        Ok(())
+    }
 }
