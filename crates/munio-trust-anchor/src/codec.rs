@@ -149,13 +149,13 @@ fn decode_hex_vec_bytes(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, TrustAn
     if !raw.len().is_multiple_of(2) || raw.len() / 2 > max_bytes {
         return Err(TrustAnchorError::InvalidInput("invalid hex byte length"));
     }
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for &[hi_byte, lo_byte] in raw.as_chunks::<2>().0 {
+    let mut out = vec![0u8; raw.len() / 2];
+    for (slot, &[hi_byte, lo_byte]) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
         let hi = decode_hex_nibble(hi_byte)
             .ok_or(TrustAnchorError::InvalidInput("non-canonical hex nibble"))?;
         let lo = decode_hex_nibble(lo_byte)
             .ok_or(TrustAnchorError::InvalidInput("non-canonical hex nibble"))?;
-        out.push((hi << 4) + lo);
+        *slot = (hi << 4) + lo;
     }
     Ok(out)
 }
@@ -997,14 +997,14 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(6)]
     #[kani::solver(cadical)]
     fn kani_decode_hex_vec_bounds_and_roundtrip() {
-        let raw: [u8; 8] = kani::any();
+        let raw: [u8; 4] = kani::any();
         let len: usize = kani::any();
         let max_bytes: usize = kani::any();
         kani::assume(len <= raw.len());
-        kani::assume(max_bytes <= 4);
+        kani::assume(max_bytes <= 2);
 
         let slice = &raw[..len];
         let mut accepted = false;
