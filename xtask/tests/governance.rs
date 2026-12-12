@@ -766,6 +766,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-contracts/src/mnb1_header.rs",
         "crates/munio-contracts/src/plan.rs",
         "crates/munio-contracts/src/protection.rs",
+        "crates/munio-contracts/src/tenancy.rs",
         "crates/munio-crypto/src/digest.rs",
         "crates/munio-crypto/src/registry.rs",
         "crates/munio-crypto/src/roles.rs",
@@ -801,6 +802,11 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-store-local/src/staging.rs",
         "crates/munio-support-profiles/src/register.rs",
         "crates/munio-support-profiles/src/resolver.rs",
+        "crates/munio-tenancy/src/break_glass.rs",
+        "crates/munio-tenancy/src/error.rs",
+        "crates/munio-tenancy/src/hierarchy.rs",
+        "crates/munio-tenancy/src/identity.rs",
+        "crates/munio-tenancy/src/tenant.rs",
     ];
     let make_segments = |count: u64, covered: u64| -> String {
         let mut segs = Vec::with_capacity((count as usize) * 2);
@@ -1015,6 +1021,9 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
             "kani -p munio-contracts --exact --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
+            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_rls_statement_fixed --solver cadical",
+            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_rls_uuid_canonical --solver cadical",
+            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_tenant_id_parse_display_roundtrip --solver cadical",
             "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
             "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_one --solver cadical",
             "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_two --solver cadical",

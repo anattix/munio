@@ -1,0 +1,1212 @@
+//! Tenant organisation hierarchy (OU tree) and site network-boundary location hints.
+//!
+//! Network boundaries (`Site` and [`IpPrefix`]) select non-authoritative location hints (such as
+//! closest relay or site grouping) within an already-resolved tenant. Network origin never grants
+//! or alters tenant authority.
+
+use core::cmp::Ordering;
+use core::fmt;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::collections::{BTreeMap, BTreeSet};
+
+use munio_contracts::ids::is_canonical_identifier;
+use munio_contracts::tenancy::TenantId;
+
+use crate::error::TenancyError;
+use crate::tenant::{MAX_DISPLAY_NAME_LEN, validate_display_text};
+
+/// Maximum permitted depth of a tenant organisational unit hierarchy.
+pub const MAX_ORG_HIERARCHY_DEPTH: usize = 32;
+
+/// Maximum length for a relay URI entry attached to a site.
+pub const MAX_RELAY_URI_LEN: usize = 256;
+
+/// Canonical organisational unit identifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OrgUnitId(String);
+
+impl OrgUnitId {
+    /// Parse a canonical organisational unit identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidIdentifier`] if `raw` is not a canonical lowercase ASCII
+    /// identifier.
+    pub fn parse(raw: &str) -> Result<Self, TenancyError> {
+        if !is_canonical_identifier(raw) {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "org_unit_id",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Return the canonical string representation.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for OrgUnitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Structural kind of an organisational unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum OrgUnitKind {
+    /// Top-level legal or operational organisation.
+    Organisation,
+    /// Physical or logical site.
+    Site,
+    /// Building or wing within a site.
+    Building,
+    /// Department or clinical division.
+    Department,
+    /// Operational unit or team.
+    Unit,
+}
+
+/// Policy inheritance behavior for an organisational unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum InheritanceMode {
+    /// Inherit policies from ancestors normally.
+    Inherit,
+    /// Block non-enforced policies inherited from ancestors above this unit.
+    BlockInheritance,
+    /// Mark policies attached to this unit as enforced across all descendants, even past blocks.
+    Enforced,
+}
+
+/// Single node in a tenant's organisational hierarchy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgUnit {
+    id: OrgUnitId,
+    tenant_id: TenantId,
+    parent_id: Option<OrgUnitId>,
+    kind: OrgUnitKind,
+    display_name: String,
+    inheritance_mode: InheritanceMode,
+}
+
+impl OrgUnit {
+    /// Construct a validated organisational unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::NilTenantForbidden`] if `tenant_id` is nil,
+    /// [`TenancyError::HierarchyCycleDetected`] if `parent_id == Some(id)`, or
+    /// [`TenancyError::InvalidIdentifier`] if `display_name` is invalid.
+    pub fn new(
+        id: OrgUnitId,
+        tenant_id: TenantId,
+        parent_id: Option<OrgUnitId>,
+        kind: OrgUnitKind,
+        display_name: &str,
+        inheritance_mode: InheritanceMode,
+    ) -> Result<Self, TenancyError> {
+        if tenant_id.is_nil() {
+            return Err(TenancyError::NilTenantForbidden);
+        }
+        if parent_id.as_ref() == Some(&id) {
+            return Err(TenancyError::HierarchyCycleDetected);
+        }
+        let display_name =
+            validate_display_text(display_name, MAX_DISPLAY_NAME_LEN, "display_name")?;
+        Ok(Self {
+            id,
+            tenant_id,
+            parent_id,
+            kind,
+            display_name,
+            inheritance_mode,
+        })
+    }
+
+    /// Return the organisational unit identifier.
+    #[must_use]
+    pub const fn id(&self) -> &OrgUnitId {
+        &self.id
+    }
+
+    /// Return the owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Return the optional parent organisational unit identifier.
+    #[must_use]
+    pub const fn parent_id(&self) -> Option<&OrgUnitId> {
+        self.parent_id.as_ref()
+    }
+
+    /// Return the structural kind.
+    #[must_use]
+    pub const fn kind(&self) -> OrgUnitKind {
+        self.kind
+    }
+
+    /// Return the display name.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    /// Return the inheritance mode.
+    #[must_use]
+    pub const fn inheritance_mode(&self) -> InheritanceMode {
+        self.inheritance_mode
+    }
+}
+
+/// Validated, acyclic, depth-bounded organisational hierarchy owned by a single tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgHierarchy {
+    tenant_id: TenantId,
+    units: BTreeMap<OrgUnitId, OrgUnit>,
+}
+
+impl OrgHierarchy {
+    /// Construct an empty hierarchy for `tenant_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::NilTenantForbidden`] if `tenant_id` is nil.
+    pub fn new(tenant_id: TenantId) -> Result<Self, TenancyError> {
+        if tenant_id.is_nil() {
+            return Err(TenancyError::NilTenantForbidden);
+        }
+        Ok(Self {
+            tenant_id,
+            units: BTreeMap::new(),
+        })
+    }
+
+    /// Construct a validated hierarchy from an arbitrary-order list of organisational units.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::NilTenantForbidden`] if `tenant_id` is nil,
+    /// [`TenancyError::CrossTenantAccessDenied`] if any unit belongs to a different tenant,
+    /// [`TenancyError::DuplicateOrgUnit`] on duplicate identifiers,
+    /// [`TenancyError::InvalidHierarchyParent`] if a referenced parent does not exist,
+    /// [`TenancyError::HierarchyCycleDetected`] if any cycle exists, or
+    /// [`TenancyError::HierarchyDepthExceeded`] if any chain exceeds [`MAX_ORG_HIERARCHY_DEPTH`].
+    pub fn from_units(tenant_id: TenantId, units: Vec<OrgUnit>) -> Result<Self, TenancyError> {
+        let mut hierarchy = Self::new(tenant_id)?;
+        for unit in units {
+            if unit.tenant_id != hierarchy.tenant_id {
+                return Err(TenancyError::CrossTenantAccessDenied);
+            }
+            if hierarchy.units.contains_key(&unit.id) {
+                return Err(TenancyError::DuplicateOrgUnit);
+            }
+            hierarchy.units.insert(unit.id.clone(), unit);
+        }
+        for unit in hierarchy.units.values() {
+            if let Some(parent_id) = &unit.parent_id
+                && !hierarchy.units.contains_key(parent_id)
+            {
+                return Err(TenancyError::InvalidHierarchyParent);
+            }
+        }
+        for id in hierarchy.units.keys() {
+            let _ = hierarchy.walk_to_root(id)?;
+        }
+        Ok(hierarchy)
+    }
+
+    /// Return the owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Return the number of organisational units in the hierarchy.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.units.len()
+    }
+
+    /// Return `true` when the hierarchy contains no units.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.units.is_empty()
+    }
+
+    /// Look up an organisational unit by identifier.
+    #[must_use]
+    pub fn get(&self, id: &OrgUnitId) -> Option<&OrgUnit> {
+        self.units.get(id)
+    }
+
+    /// Insert a new organisational unit whose parent (if any) is already present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::CrossTenantAccessDenied`], [`TenancyError::DuplicateOrgUnit`],
+    /// [`TenancyError::InvalidHierarchyParent`], or [`TenancyError::HierarchyDepthExceeded`].
+    pub fn insert(&mut self, unit: OrgUnit) -> Result<(), TenancyError> {
+        if unit.tenant_id != self.tenant_id {
+            return Err(TenancyError::CrossTenantAccessDenied);
+        }
+        if self.units.contains_key(&unit.id) {
+            return Err(TenancyError::DuplicateOrgUnit);
+        }
+        if let Some(parent_id) = &unit.parent_id {
+            let parent_chain = self.walk_to_root(parent_id).map_err(|err| match err {
+                TenancyError::OrgUnitNotFound => TenancyError::InvalidHierarchyParent,
+                other => other,
+            })?;
+            if parent_chain.len() >= MAX_ORG_HIERARCHY_DEPTH {
+                return Err(TenancyError::HierarchyDepthExceeded);
+            }
+        }
+        self.units.insert(unit.id.clone(), unit);
+        Ok(())
+    }
+
+    fn walk_to_root<'a>(&'a self, start: &OrgUnitId) -> Result<Vec<&'a OrgUnit>, TenancyError> {
+        let mut chain = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut cursor = Some(start);
+        while let Some(id) = cursor {
+            if !visited.insert(id) {
+                return Err(TenancyError::HierarchyCycleDetected);
+            }
+            let unit = self.units.get(id).ok_or(TenancyError::OrgUnitNotFound)?;
+            chain.push(unit);
+            if chain.len() > MAX_ORG_HIERARCHY_DEPTH {
+                return Err(TenancyError::HierarchyDepthExceeded);
+            }
+            cursor = unit.parent_id.as_ref();
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// Return the full ancestry chain from root to `unit_id` (inclusive).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::OrgUnitNotFound`] if `unit_id` is absent.
+    pub fn ancestry_chain<'a>(
+        &'a self,
+        unit_id: &OrgUnitId,
+    ) -> Result<Vec<&'a OrgUnit>, TenancyError> {
+        self.walk_to_root(unit_id)
+    }
+
+    /// Compute the effective policy inheritance chain from root to `unit_id`.
+    ///
+    /// When a descendant unit specifies [`InheritanceMode::BlockInheritance`], non-enforced
+    /// ancestors above it are excluded while [`InheritanceMode::Enforced`] ancestors remain active
+    /// in root-to-target order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::OrgUnitNotFound`] if `unit_id` is absent.
+    pub fn effective_policy_chain<'a>(
+        &'a self,
+        unit_id: &OrgUnitId,
+    ) -> Result<Vec<&'a OrgUnit>, TenancyError> {
+        let chain = self.walk_to_root(unit_id)?;
+        let last_block_idx = chain
+            .iter()
+            .rposition(|unit| unit.inheritance_mode == InheritanceMode::BlockInheritance);
+
+        match last_block_idx {
+            None => Ok(chain),
+            Some(block_idx) => {
+                let mut effective = Vec::with_capacity(chain.len());
+                for (idx, unit) in chain.into_iter().enumerate() {
+                    if idx < block_idx {
+                        if unit.inheritance_mode == InheritanceMode::Enforced {
+                            effective.push(unit);
+                        }
+                    } else {
+                        effective.push(unit);
+                    }
+                }
+                Ok(effective)
+            }
+        }
+    }
+
+    /// Return `true` iff `candidate_id` is equal to `ancestor_id` or descends from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::OrgUnitNotFound`] if either unit is absent from this hierarchy.
+    pub fn is_descendant_or_self(
+        &self,
+        candidate_id: &OrgUnitId,
+        ancestor_id: &OrgUnitId,
+    ) -> Result<bool, TenancyError> {
+        if !self.units.contains_key(ancestor_id) {
+            return Err(TenancyError::OrgUnitNotFound);
+        }
+        let chain = self.walk_to_root(candidate_id)?;
+        Ok(chain.iter().any(|unit| &unit.id == ancestor_id))
+    }
+}
+
+/// Canonical site identifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SiteId(String);
+
+impl SiteId {
+    /// Parse a canonical site identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidIdentifier`] if `raw` is not a canonical lowercase ASCII
+    /// identifier.
+    pub fn parse(raw: &str) -> Result<Self, TenancyError> {
+        if !is_canonical_identifier(raw) {
+            return Err(TenancyError::InvalidIdentifier { field: "site_id" });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Return the canonical string representation.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SiteId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Canonical IPv4 or IPv6 CIDR prefix (host bits must be zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IpPrefix {
+    /// Canonical IPv4 network prefix (`0..=32`).
+    V4 {
+        /// Masked network address in host byte order.
+        network: u32,
+        /// Prefix length (`0..=32`).
+        prefix_len: u8,
+    },
+    /// Canonical IPv6 network prefix (`0..=128`).
+    V6 {
+        /// Masked network address in host byte order.
+        network: u128,
+        /// Prefix length (`0..=128`).
+        prefix_len: u8,
+    },
+}
+
+const fn ipv4_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        !0u32 << (32 - prefix_len)
+    }
+}
+
+const fn ipv6_mask(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        !0u128 << (128 - prefix_len)
+    }
+}
+
+fn parse_prefix_len_strict(raw: &str, max_len: u8) -> Result<u8, TenancyError> {
+    let bytes = raw.as_bytes();
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(TenancyError::InvalidNetworkPrefix);
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return Err(TenancyError::InvalidNetworkPrefix);
+    }
+    let val = raw
+        .parse::<u8>()
+        .map_err(|_| TenancyError::InvalidNetworkPrefix)?;
+    if val > max_len {
+        return Err(TenancyError::InvalidNetworkPrefix);
+    }
+    Ok(val)
+}
+
+impl IpPrefix {
+    /// Parse a strict canonical CIDR notation string (e.g. `10.20.0.0/16` or `2001:db8::/32`).
+    ///
+    /// Rejects whitespace, leading zeros in prefix length, out-of-range prefix lengths, and
+    /// non-zero host bits outside the prefix mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::InvalidNetworkPrefix`] if `cidr` is malformed or non-canonical.
+    pub fn parse(cidr: &str) -> Result<Self, TenancyError> {
+        let Some((addr_str, len_str)) = cidr.split_once('/') else {
+            return Err(TenancyError::InvalidNetworkPrefix);
+        };
+        if len_str.contains('/') {
+            return Err(TenancyError::InvalidNetworkPrefix);
+        }
+        let addr = addr_str
+            .parse::<IpAddr>()
+            .map_err(|_| TenancyError::InvalidNetworkPrefix)?;
+        match addr {
+            IpAddr::V4(v4) => {
+                let prefix_len = parse_prefix_len_strict(len_str, 32)?;
+                let raw = u32::from(v4);
+                let mask = ipv4_mask(prefix_len);
+                if raw & !mask != 0 {
+                    return Err(TenancyError::InvalidNetworkPrefix);
+                }
+                Ok(Self::V4 {
+                    network: raw,
+                    prefix_len,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix_len = parse_prefix_len_strict(len_str, 128)?;
+                let raw = u128::from(v6);
+                let mask = ipv6_mask(prefix_len);
+                if raw & !mask != 0 {
+                    return Err(TenancyError::InvalidNetworkPrefix);
+                }
+                Ok(Self::V6 {
+                    network: raw,
+                    prefix_len,
+                })
+            }
+        }
+    }
+
+    /// Return the CIDR prefix length.
+    #[must_use]
+    pub const fn prefix_len(&self) -> u8 {
+        match self {
+            Self::V4 { prefix_len, .. } | Self::V6 { prefix_len, .. } => *prefix_len,
+        }
+    }
+
+    /// Return `true` iff `ip` falls within this CIDR prefix.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V4(v4),
+            ) => (u32::from(v4) & ipv4_mask(prefix_len)) == network,
+            (
+                Self::V6 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V6(v6),
+            ) => (u128::from(v6) & ipv6_mask(prefix_len)) == network,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for IpPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::V4 {
+                network,
+                prefix_len,
+            } => write!(f, "{}/{prefix_len}", Ipv4Addr::from(network)),
+            Self::V6 {
+                network,
+                prefix_len,
+            } => write!(f, "{}/{prefix_len}", Ipv6Addr::from(network)),
+        }
+    }
+}
+
+/// Fallback behavior when no tenant site CIDR matches an endpoint's observed IP address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BoundaryFallback {
+    /// Assign the endpoint to a specific default site owned by the same tenant.
+    DefaultSite(SiteId),
+    /// Leave site location hint unassigned.
+    Unassigned,
+}
+
+/// Physical or logical site within a tenant used for non-authoritative location hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    id: SiteId,
+    tenant_id: TenantId,
+    org_unit_id: Option<OrgUnitId>,
+    name: String,
+    prefixes: Vec<IpPrefix>,
+    relay_uris: Vec<String>,
+}
+
+impl Site {
+    /// Construct a validated tenant site.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::NilTenantForbidden`] if `tenant_id` is nil, or
+    /// [`TenancyError::InvalidIdentifier`] if `name` or any `relay_uris` entry is invalid.
+    pub fn new(
+        id: SiteId,
+        tenant_id: TenantId,
+        org_unit_id: Option<OrgUnitId>,
+        name: &str,
+        prefixes: Vec<IpPrefix>,
+        relay_uris: Vec<String>,
+    ) -> Result<Self, TenancyError> {
+        if tenant_id.is_nil() {
+            return Err(TenancyError::NilTenantForbidden);
+        }
+        let name = validate_display_text(name, MAX_DISPLAY_NAME_LEN, "site_name")?;
+        let mut validated_relays = Vec::with_capacity(relay_uris.len());
+        for uri in relay_uris {
+            validated_relays.push(validate_display_text(&uri, MAX_RELAY_URI_LEN, "relay_uri")?);
+        }
+        Ok(Self {
+            id,
+            tenant_id,
+            org_unit_id,
+            name,
+            prefixes,
+            relay_uris: validated_relays,
+        })
+    }
+
+    /// Return the site identifier.
+    #[must_use]
+    pub const fn id(&self) -> &SiteId {
+        &self.id
+    }
+
+    /// Return the owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Return the optional associated organisational unit identifier.
+    #[must_use]
+    pub const fn org_unit_id(&self) -> Option<&OrgUnitId> {
+        self.org_unit_id.as_ref()
+    }
+
+    /// Return the site name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Return the site network prefixes.
+    #[must_use]
+    pub fn prefixes(&self) -> &[IpPrefix] {
+        &self.prefixes
+    }
+
+    /// Return the configured relay URIs.
+    #[must_use]
+    pub fn relay_uris(&self) -> &[String] {
+        &self.relay_uris
+    }
+}
+
+/// Non-authoritative location hint derived from site network boundaries.
+///
+/// This hint may inform relay selection or operational grouping inside an already-authenticated
+/// tenant context; it must never be used to assign or override tenant authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SiteLocationHint {
+    /// Matched a configured site prefix via longest-prefix match.
+    Matched {
+        /// Matched site identifier.
+        site_id: SiteId,
+        /// Longest matching CIDR prefix length.
+        matched_prefix_len: u8,
+    },
+    /// Fell back to the tenant's configured default site.
+    FallbackDefault {
+        /// Default site identifier.
+        site_id: SiteId,
+    },
+    /// No site matched and no fallback site was configured.
+    Unassigned,
+}
+
+/// Select a deterministic, non-authoritative [`SiteLocationHint`] for `client_ip` within `tenant_id`.
+///
+/// Longest-prefix match wins; equal prefix lengths break ties deterministically by lexical
+/// [`SiteId`] order. Any site belonging to a different tenant causes immediate fail-closed denial.
+///
+/// # Errors
+///
+/// Returns [`TenancyError::NilTenantForbidden`] if `tenant_id` is nil,
+/// [`TenancyError::CrossTenantAccessDenied`] if any site in `sites` belongs to another tenant, or
+/// [`TenancyError::InvalidIdentifier`] if a `DefaultSite` fallback references a site not present
+/// in `sites`.
+pub fn select_location_hint(
+    tenant_id: &TenantId,
+    client_ip: IpAddr,
+    sites: &[Site],
+    fallback: &BoundaryFallback,
+) -> Result<SiteLocationHint, TenancyError> {
+    if tenant_id.is_nil() {
+        return Err(TenancyError::NilTenantForbidden);
+    }
+    let mut best: Option<(&SiteId, u8)> = None;
+    for site in sites {
+        if &site.tenant_id != tenant_id {
+            return Err(TenancyError::CrossTenantAccessDenied);
+        }
+        for prefix in &site.prefixes {
+            if prefix.contains(client_ip) {
+                let len = prefix.prefix_len();
+                let should_replace = match best {
+                    None => true,
+                    Some((best_id, best_len)) => matches!(
+                        len.cmp(&best_len).then_with(|| best_id.cmp(&site.id)),
+                        Ordering::Greater
+                    ),
+                };
+                if should_replace {
+                    best = Some((&site.id, len));
+                }
+            }
+        }
+    }
+    if let Some((site_id, matched_prefix_len)) = best {
+        return Ok(SiteLocationHint::Matched {
+            site_id: site_id.clone(),
+            matched_prefix_len,
+        });
+    }
+    match fallback {
+        BoundaryFallback::Unassigned => Ok(SiteLocationHint::Unassigned),
+        BoundaryFallback::DefaultSite(default_id) => {
+            if sites.iter().any(|site| &site.id == default_id) {
+                Ok(SiteLocationHint::FallbackDefault {
+                    site_id: default_id.clone(),
+                })
+            } else {
+                Err(TenancyError::InvalidIdentifier {
+                    field: "default_site_id",
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tenant_a() -> TenantId {
+        TenantId::from_bytes([0x11; 16])
+    }
+
+    fn tenant_b() -> TenantId {
+        TenantId::from_bytes([0x22; 16])
+    }
+
+    #[test]
+    fn org_hierarchy_validates_cycles_depth_inheritance_and_ancestry() -> Result<(), TenancyError> {
+        assert_eq!(
+            OrgHierarchy::new(TenantId::nil()),
+            Err(TenancyError::NilTenantForbidden)
+        );
+        assert_eq!(
+            OrgUnitId::parse("Bad Upper"),
+            Err(TenancyError::InvalidIdentifier {
+                field: "org_unit_id"
+            })
+        );
+
+        let root_id = OrgUnitId::parse("org-root")?;
+        let site_id = OrgUnitId::parse("site-lyon")?;
+        let dept_id = OrgUnitId::parse("dept-icu")?;
+        let team_id = OrgUnitId::parse("unit-beds")?;
+
+        assert_eq!(format!("{root_id}"), "org-root");
+        assert_eq!(root_id.as_str(), "org-root");
+
+        // Self-parent is rejected immediately.
+        assert_eq!(
+            OrgUnit::new(
+                root_id.clone(),
+                tenant_a(),
+                Some(root_id.clone()),
+                OrgUnitKind::Organisation,
+                "Root",
+                InheritanceMode::Inherit
+            ),
+            Err(TenancyError::HierarchyCycleDetected)
+        );
+        assert_eq!(
+            OrgUnit::new(
+                root_id.clone(),
+                TenantId::nil(),
+                None,
+                OrgUnitKind::Organisation,
+                "Root",
+                InheritanceMode::Inherit
+            ),
+            Err(TenancyError::NilTenantForbidden)
+        );
+
+        let root = OrgUnit::new(
+            root_id.clone(),
+            tenant_a(),
+            None,
+            OrgUnitKind::Organisation,
+            "Hospital Group",
+            InheritanceMode::Enforced,
+        )?;
+        let site = OrgUnit::new(
+            site_id.clone(),
+            tenant_a(),
+            Some(root_id.clone()),
+            OrgUnitKind::Site,
+            "Lyon Campus",
+            InheritanceMode::Inherit,
+        )?;
+        let dept = OrgUnit::new(
+            dept_id.clone(),
+            tenant_a(),
+            Some(site_id.clone()),
+            OrgUnitKind::Department,
+            "Intensive Care",
+            InheritanceMode::BlockInheritance,
+        )?;
+        let team = OrgUnit::new(
+            team_id.clone(),
+            tenant_a(),
+            Some(dept_id.clone()),
+            OrgUnitKind::Unit,
+            "Bedside Monitors",
+            InheritanceMode::Inherit,
+        )?;
+        assert_eq!(root.id(), &root_id);
+        assert_eq!(root.tenant_id(), &tenant_a());
+        assert_eq!(root.parent_id(), None);
+        assert_eq!(site.parent_id(), Some(&root_id));
+        assert_eq!(root.kind(), OrgUnitKind::Organisation);
+        assert_eq!(root.display_name(), "Hospital Group");
+        assert_eq!(root.inheritance_mode(), InheritanceMode::Enforced);
+
+        // Out-of-order construction works via from_units.
+        let hierarchy = OrgHierarchy::from_units(
+            tenant_a(),
+            vec![team.clone(), dept.clone(), site.clone(), root.clone()],
+        )?;
+        assert_eq!(hierarchy.tenant_id(), &tenant_a());
+        assert_eq!(hierarchy.len(), 4);
+        assert!(!hierarchy.is_empty());
+        assert_eq!(hierarchy.get(&site_id), Some(&site));
+
+        let full_ids: Vec<&str> = hierarchy
+            .ancestry_chain(&team_id)?
+            .into_iter()
+            .map(|u| u.id().as_str())
+            .collect();
+        assert_eq!(
+            full_ids,
+            vec!["org-root", "site-lyon", "dept-icu", "unit-beds"]
+        );
+
+        // BlockInheritance at dept-icu prunes non-enforced site-lyon, preserves enforced org-root.
+        let eff_ids: Vec<&str> = hierarchy
+            .effective_policy_chain(&team_id)?
+            .into_iter()
+            .map(|u| u.id().as_str())
+            .collect();
+        assert_eq!(eff_ids, vec!["org-root", "dept-icu", "unit-beds"]);
+
+        // Above block, normal chain applies.
+        let site_eff: Vec<&str> = hierarchy
+            .effective_policy_chain(&site_id)?
+            .into_iter()
+            .map(|u| u.id().as_str())
+            .collect();
+        assert_eq!(site_eff, vec!["org-root", "site-lyon"]);
+
+        assert!(hierarchy.is_descendant_or_self(&team_id, &root_id)?);
+        assert!(hierarchy.is_descendant_or_self(&team_id, &team_id)?);
+        assert!(!hierarchy.is_descendant_or_self(&site_id, &team_id)?);
+
+        let missing = OrgUnitId::parse("missing")?;
+        assert_eq!(
+            hierarchy.is_descendant_or_self(&team_id, &missing),
+            Err(TenancyError::OrgUnitNotFound)
+        );
+        assert_eq!(
+            hierarchy.ancestry_chain(&missing),
+            Err(TenancyError::OrgUnitNotFound)
+        );
+
+        // Two-node cycle rejected.
+        let a_id = OrgUnitId::parse("a")?;
+        let b_id = OrgUnitId::parse("b")?;
+        let cyc_a = OrgUnit::new(
+            a_id.clone(),
+            tenant_a(),
+            Some(b_id.clone()),
+            OrgUnitKind::Unit,
+            "A",
+            InheritanceMode::Inherit,
+        )?;
+        let cyc_b = OrgUnit::new(
+            b_id,
+            tenant_a(),
+            Some(a_id),
+            OrgUnitKind::Unit,
+            "B",
+            InheritanceMode::Inherit,
+        )?;
+        assert_eq!(
+            OrgHierarchy::from_units(tenant_a(), vec![cyc_a, cyc_b]),
+            Err(TenancyError::HierarchyCycleDetected)
+        );
+
+        // Cross-tenant, duplicate, and missing parent checks.
+        let foreign = OrgUnit::new(
+            OrgUnitId::parse("foreign")?,
+            tenant_b(),
+            None,
+            OrgUnitKind::Unit,
+            "Foreign",
+            InheritanceMode::Inherit,
+        )?;
+        assert_eq!(
+            OrgHierarchy::from_units(tenant_a(), vec![foreign.clone()]),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+        assert_eq!(
+            OrgHierarchy::from_units(tenant_a(), vec![root.clone(), root.clone()]),
+            Err(TenancyError::DuplicateOrgUnit)
+        );
+        assert_eq!(
+            OrgHierarchy::from_units(tenant_a(), vec![site.clone()]),
+            Err(TenancyError::InvalidHierarchyParent)
+        );
+
+        // Incremental insert checks including depth limit.
+        let mut h = OrgHierarchy::new(tenant_a())?;
+        assert!(h.is_empty());
+        assert_eq!(
+            h.insert(foreign),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+        assert_eq!(h.insert(site), Err(TenancyError::InvalidHierarchyParent));
+        let mut prev: Option<OrgUnitId> = None;
+        let mut depth_units = Vec::with_capacity(MAX_ORG_HIERARCHY_DEPTH + 1);
+        for depth in 0..MAX_ORG_HIERARCHY_DEPTH {
+            let id = OrgUnitId::parse(&format!("node-{depth}"))?;
+            let u = OrgUnit::new(
+                id.clone(),
+                tenant_a(),
+                prev.clone(),
+                OrgUnitKind::Building,
+                "Node",
+                InheritanceMode::Inherit,
+            )?;
+            depth_units.push(u.clone());
+            h.insert(u)?;
+            prev = Some(id);
+        }
+        let deepest_id = OrgUnitId::parse(&format!("node-{}", MAX_ORG_HIERARCHY_DEPTH - 1))?;
+        assert_eq!(
+            h.ancestry_chain(&deepest_id)?.len(),
+            MAX_ORG_HIERARCHY_DEPTH
+        );
+        let exact_depth = OrgHierarchy::from_units(tenant_a(), depth_units.clone())?;
+        assert_eq!(
+            exact_depth.ancestry_chain(&deepest_id)?.len(),
+            MAX_ORG_HIERARCHY_DEPTH
+        );
+        assert_eq!(
+            h.insert(OrgUnit::new(
+                OrgUnitId::parse("node-0")?,
+                tenant_a(),
+                None,
+                OrgUnitKind::Building,
+                "Dup",
+                InheritanceMode::Inherit,
+            )?),
+            Err(TenancyError::DuplicateOrgUnit)
+        );
+        let too_deep = OrgUnit::new(
+            OrgUnitId::parse("node-too-deep")?,
+            tenant_a(),
+            prev,
+            OrgUnitKind::Building,
+            "Too Deep",
+            InheritanceMode::Inherit,
+        )?;
+        depth_units.push(too_deep.clone());
+        assert_eq!(
+            OrgHierarchy::from_units(tenant_a(), depth_units),
+            Err(TenancyError::HierarchyDepthExceeded)
+        );
+        assert_eq!(
+            h.insert(too_deep),
+            Err(TenancyError::HierarchyDepthExceeded)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ip_prefix_and_location_hints_are_canonical_and_tenant_isolated() -> Result<(), TenancyError>
+    {
+        let v4_broad = IpPrefix::parse("10.0.0.0/8")?;
+        let v4_narrow = IpPrefix::parse("10.20.30.0/24")?;
+        let v4_zero = IpPrefix::parse("0.0.0.0/0")?;
+        let v6 = IpPrefix::parse("2001:db8:abcd::/48")?;
+        let v6_zero = IpPrefix::parse("::/0")?;
+
+        assert_eq!(format!("{v4_narrow}"), "10.20.30.0/24");
+        assert_eq!(format!("{v6}"), "2001:db8:abcd::/48");
+        assert!(v4_zero.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(!v4_zero.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(v6_zero.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(v6.contains(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0xabcd, 1, 0, 0, 0, 1
+        ))));
+        assert!(!v6.contains(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0xabce, 0, 0, 0, 0, 1
+        ))));
+
+        let v4_host = IpPrefix::parse("10.20.30.5/32")?;
+        let v6_host = IpPrefix::parse("2001:db8::1/128")?;
+        assert_eq!(v4_host.prefix_len(), 32);
+        assert_eq!(v6_host.prefix_len(), 128);
+        assert!(v4_host.contains(IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5))));
+        assert!(v6_host.contains(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1))));
+
+        for invalid in [
+            "10.0.0.0",
+            "10.0.0.0/8/8",
+            "10.0.0.1/24",
+            "10.0.0.0/33",
+            "10.0.0.0/08",
+            "10.0.0.0/+16",
+            "10.0.0.0/1000",
+            "10.0.0.0/",
+            "10.0.0.0/abc",
+            "2001:db8::1/64",
+            "2001:db8::/129",
+            "not-an-ip/16",
+        ] {
+            assert_eq!(
+                IpPrefix::parse(invalid),
+                Err(TenancyError::InvalidNetworkPrefix)
+            );
+        }
+
+        assert_eq!(
+            SiteId::parse("BAD"),
+            Err(TenancyError::InvalidIdentifier { field: "site_id" })
+        );
+        let site_broad_id = SiteId::parse("site-b")?;
+        let site_narrow_id = SiteId::parse("site-a")?;
+        assert_eq!(format!("{site_broad_id}"), "site-b");
+        assert_eq!(site_broad_id.as_str(), "site-b");
+
+        assert_eq!(
+            Site::new(
+                site_broad_id.clone(),
+                TenantId::nil(),
+                None,
+                "Broad",
+                vec![v4_broad],
+                vec![]
+            ),
+            Err(TenancyError::NilTenantForbidden)
+        );
+        assert_eq!(
+            Site::new(
+                site_broad_id.clone(),
+                tenant_a(),
+                None,
+                "Broad",
+                vec![v4_broad],
+                vec!["bad\nuri".to_owned()]
+            ),
+            Err(TenancyError::InvalidIdentifier { field: "relay_uri" })
+        );
+
+        let site_b = Site::new(
+            site_broad_id.clone(),
+            tenant_a(),
+            Some(OrgUnitId::parse("site-lyon")?),
+            "Broad Site",
+            vec![v4_broad],
+            vec!["https://relay-b.example.invalid".to_owned()],
+        )?;
+        let site_a = Site::new(
+            site_narrow_id.clone(),
+            tenant_a(),
+            None,
+            "Narrow Site",
+            vec![v4_narrow, v6],
+            vec!["https://relay-a.example.invalid".to_owned()],
+        )?;
+        assert_eq!(site_b.id(), &site_broad_id);
+        assert_eq!(site_b.tenant_id(), &tenant_a());
+        assert_eq!(
+            site_b.org_unit_id().map(OrgUnitId::as_str),
+            Some("site-lyon")
+        );
+        assert_eq!(site_b.name(), "Broad Site");
+        assert_eq!(site_b.prefixes(), &[v4_broad]);
+        assert_eq!(site_b.relay_uris(), &["https://relay-b.example.invalid"]);
+
+        // Longest prefix wins regardless of slice order.
+        let hint = select_location_hint(
+            &tenant_a(),
+            IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5)),
+            &[site_b.clone(), site_a.clone()],
+            &BoundaryFallback::Unassigned,
+        )?;
+        assert_eq!(
+            hint,
+            SiteLocationHint::Matched {
+                site_id: site_narrow_id.clone(),
+                matched_prefix_len: 24,
+            }
+        );
+
+        // Equal prefix length breaks ties deterministically by lexical SiteId in both slice orders.
+        let site_tie = Site::new(
+            SiteId::parse("site-0")?,
+            tenant_a(),
+            None,
+            "Tie Winner",
+            vec![v4_narrow],
+            vec![],
+        )?;
+        let tie_hint = select_location_hint(
+            &tenant_a(),
+            IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5)),
+            &[site_a.clone(), site_tie.clone()],
+            &BoundaryFallback::Unassigned,
+        )?;
+        assert_eq!(
+            tie_hint,
+            SiteLocationHint::Matched {
+                site_id: SiteId::parse("site-0")?,
+                matched_prefix_len: 24,
+            }
+        );
+        let tie_hint_rev = select_location_hint(
+            &tenant_a(),
+            IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5)),
+            &[site_tie, site_a.clone()],
+            &BoundaryFallback::Unassigned,
+        )?;
+        assert_eq!(
+            tie_hint_rev,
+            SiteLocationHint::Matched {
+                site_id: SiteId::parse("site-0")?,
+                matched_prefix_len: 24,
+            }
+        );
+        // Shorter prefix with lexicographically smaller SiteId must not beat longer prefix.
+        let site_0_broad = Site::new(
+            SiteId::parse("site-0")?,
+            tenant_a(),
+            None,
+            "Broad Small ID",
+            vec![v4_broad],
+            vec![],
+        )?;
+        let narrow_wins = select_location_hint(
+            &tenant_a(),
+            IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5)),
+            &[site_a.clone(), site_0_broad],
+            &BoundaryFallback::Unassigned,
+        )?;
+        assert_eq!(
+            narrow_wins,
+            SiteLocationHint::Matched {
+                site_id: site_narrow_id,
+                matched_prefix_len: 24,
+            }
+        );
+
+        // Unmatched IP uses fallback or Unassigned.
+        let unmatched_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        assert_eq!(
+            select_location_hint(
+                &tenant_a(),
+                unmatched_ip,
+                &[site_a.clone(), site_b.clone()],
+                &BoundaryFallback::Unassigned
+            )?,
+            SiteLocationHint::Unassigned
+        );
+        assert_eq!(
+            select_location_hint(
+                &tenant_a(),
+                unmatched_ip,
+                &[site_a.clone(), site_b.clone()],
+                &BoundaryFallback::DefaultSite(site_broad_id.clone())
+            )?,
+            SiteLocationHint::FallbackDefault {
+                site_id: site_broad_id
+            }
+        );
+        assert_eq!(
+            select_location_hint(
+                &tenant_a(),
+                unmatched_ip,
+                core::slice::from_ref(&site_a),
+                &BoundaryFallback::DefaultSite(SiteId::parse("missing-site")?)
+            ),
+            Err(TenancyError::InvalidIdentifier {
+                field: "default_site_id"
+            })
+        );
+
+        // Nil tenant and cross-tenant site fail closed.
+        assert_eq!(
+            select_location_hint(
+                &TenantId::nil(),
+                unmatched_ip,
+                &[],
+                &BoundaryFallback::Unassigned
+            ),
+            Err(TenancyError::NilTenantForbidden)
+        );
+        let foreign_site = Site::new(
+            SiteId::parse("site-foreign")?,
+            tenant_b(),
+            None,
+            "Foreign",
+            vec![v4_narrow],
+            vec![],
+        )?;
+        assert_eq!(
+            select_location_hint(
+                &tenant_a(),
+                IpAddr::V4(Ipv4Addr::new(10, 20, 30, 5)),
+                &[site_a, foreign_site],
+                &BoundaryFallback::Unassigned
+            ),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+        Ok(())
+    }
+}

@@ -128,6 +128,7 @@ paths = [
     "crates/munio-contracts/src/mnb1_header.rs",
     "crates/munio-contracts/src/plan.rs",
     "crates/munio-contracts/src/protection.rs",
+    "crates/munio-contracts/src/tenancy.rs",
     "crates/munio-crypto/src/digest.rs",
     "crates/munio-crypto/src/registry.rs",
     "crates/munio-crypto/src/roles.rs",
@@ -163,6 +164,11 @@ paths = [
     "crates/munio-store-local/src/staging.rs",
     "crates/munio-support-profiles/src/register.rs",
     "crates/munio-support-profiles/src/resolver.rs",
+    "crates/munio-tenancy/src/break_glass.rs",
+    "crates/munio-tenancy/src/error.rs",
+    "crates/munio-tenancy/src/hierarchy.rs",
+    "crates/munio-tenancy/src/identity.rs",
+    "crates/munio-tenancy/src/tenant.rs",
 ]
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0
@@ -281,6 +287,9 @@ harnesses = [
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_confined",
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_full_length_bounds",
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_segment_reserved_names",
+    "munio_contracts::tenancy::kani_proofs::kani_rls_statement_fixed",
+    "munio_contracts::tenancy::kani_proofs::kani_rls_uuid_canonical",
+    "munio_contracts::tenancy::kani_proofs::kani_tenant_id_parse_display_roundtrip",
     "munio_crypto::registry::kani_proofs::kani_negotiate_never_selects_reduced_suite_without_verified_exception",
     "munio_crypto::registry::kani_proofs::kani_protected_class_never_accepts_non_mne3_or_exception",
     "munio_crypto::registry::kani_proofs::kani_suite_parse_roundtrip_and_profile_binding",

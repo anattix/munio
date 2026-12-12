@@ -26,6 +26,20 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Multi-tenant domain contracts (`munio-contracts::tenancy`) and core tenancy management crate
+  (`munio-tenancy`, `#![forbid(unsafe_code)]`, depending exclusively on `munio-contracts`) providing
+  canonical RFC 4122 lowercase hyphenated identifiers (`TenantId`, `OrgId`, `SiteId`, `IdentityId`),
+  typed tenant scoping (`TenantScope`, `TenantContext`) with fixed parameterized PostgreSQL
+  `SET LOCAL app.tenant_id` row-level security binding (`RlsSessionBinding`, `RlsStatement`) backed
+  by three bounded Kani proof harnesses in `ci/gates.toml`, tenant lifecycle and isolation-tier
+  state transitions (`TenantDirectory`, `TenantRecord`, `TenantStatus`, `TenantIsolationTier`),
+  loop-free bounded organizational and site hierarchy management with deterministic longest-prefix
+  CIDR location selection (`TenantHierarchy`, `OrgNode`, `SiteNode`, `CidrBlock`), federated
+  identity and delegated cross-tenant MSP session scoping (`IdentityBinding`, `TenantRoleBinding`,
+  `MspDelegationGrant`, `MspSessionGuard`), and fail-closed dual-approval emergency break-glass
+  governance (`BreakGlassRegistry`, `BreakGlassSession`, `BreakGlassMandatoryControls`) enforcing
+  separation of duties, bounded session duration, mandatory justification, non-waivable device
+  safety exclusions, and immediate revocation.
 - Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
   implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
   bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and

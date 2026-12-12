@@ -102,6 +102,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-tenancy"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-kernel",
+]
+
+[[package]]
 name = "munio-test-support"
 version = "0.1.0"
 
