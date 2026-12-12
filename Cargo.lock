@@ -10,6 +10,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-approver"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+ "munio-custody",
+ "munio-kernel",
+]
+
+[[package]]
 name = "munio-authz"
 version = "0.1.0"
 dependencies = [
