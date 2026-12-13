@@ -1,6 +1,7 @@
 //! Independent tenant approver ceremony: plan/scope/window/impact verification, deterministic
-//! review rendering, challenge-response hardware activation with single-use capability permits,
-//! and split-custody `CoSignatureEnvelope` emission.
+//! review rendering, challenge-response hardware activation with internally generated CSPRNG
+//! nonces, timestamp-bound assertions, durable nonce replay tracking, single-use capability
+//! permits, and split-custody `CoSignatureEnvelope` emission.
 //!
 //! Hardware approval components are modeled exclusively as opaque [`HardwareKeyHandle`] references
 //! executed behind [`HardwareDeviceBackend`]; raw private key bytes for hardware components never
@@ -12,41 +13,42 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
 
-use munio_contracts::digest::{Sha256Digest, Sha512Digest};
+use munio_approver_verify::enrollment::{
+    APPROVER_OBJECT_SCHEMA_VERSION, ApprovalPolicy, ApproverEnrollment, ApproverSetSnapshot,
+    ComponentCustody, HardwareActivationPolicy,
+};
+use munio_approver_verify::error::ApproverError;
+pub use munio_approver_verify::plan::{
+    ActionImpactClassifier, CeremonyState, ConservativeImpactClassifier, EXECUTION_WINDOW_DOMAIN,
+    IndependentPlanView, QuorumRequirement, TARGET_SCOPE_DOMAIN, compute_target_scope_digests,
+    compute_window_digest, derive_minimum_impact_class,
+    derive_minimum_impact_class_with_classifier, evaluate_quorum_requirement,
+    evaluate_quorum_requirement_with_classifier, extract_plan_content_digests,
+    parse_plan_execution_window, verify_and_render_plan, verify_and_render_plan_with_classifier,
+};
+use munio_approver_verify::subject::{
+    ApproverAttestation, AttestationSubjectType, AuthorityScope, AuthorizationSubject,
+};
+use munio_approver_verify::verifier::{
+    SubjectPolicyExpectations, TrustedEpochFloors, validate_subject_policy_compatibility,
+    validate_subject_window_and_epochs,
+};
+use munio_contracts::digest::Sha512Digest;
 use munio_contracts::envelope_frame::{check_component_order, write_lp};
-use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
-use munio_contracts::mcj1::JsonValue;
-use munio_contracts::plan::{ActionKind, CompiledPlan, PlanAction};
+use munio_contracts::ids::{PrincipalId, is_canonical_identifier};
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
+use munio_contracts::plan::CompiledPlan;
 use munio_crypto::digest::{try_sha256, try_sha512};
 use munio_crypto::registry::{
-    SignatureDomain, SignatureSuite, VerifiedProfileException, VerifiedProfileSelection,
+    GovernanceTrustRootBinding, SignatureDomain, SignatureSuite, VerifiedProfileException,
+    VerifiedProfileSelection,
 };
 use munio_crypto::roles::SignatureVerifier;
 use munio_crypto::verify::{
     CoSignatureEnvelope, ComponentSignature, encode_signature_preimage, signature_context,
 };
-use munio_custody::sign::{SignatureSigner, SigningComponentKey};
-
-use crate::enrollment::{
-    APPROVER_OBJECT_SCHEMA_VERSION, ApprovalPolicy, ApproverEnrollment, ApproverSetSnapshot,
-    ComponentCustody, HardwareActivationPolicy,
-};
-use crate::error::ApproverError;
-use crate::subject::{
-    ApproverAttestation, AttestationSubjectType, AuthorityScope, AuthorizationSubject, ImpactClass,
-    QuorumSpec,
-};
-use crate::verifier::{
-    SubjectPolicyExpectations, TrustedEpochFloors, validate_subject_policy_compatibility,
-};
-
-/// Normative domain-separation string for canonical plan target-scope digests.
-pub const TARGET_SCOPE_DOMAIN: &str = "munio/auth01/target-scope/01";
-
-/// Normative domain-separation string for canonical plan execution-window digests.
-pub const EXECUTION_WINDOW_DOMAIN: &str = "munio/auth01/window/01";
+use munio_custody::sign::{CustodySignError, SignatureSigner, SigningComponentKey};
 
 /// Normative domain-separation string for challenge-response hardware activation assertions.
 pub const HARDWARE_ACTIVATION_DOMAIN: &str = "munio/auth01/hw-activation/01";
@@ -56,506 +58,12 @@ pub const HARDWARE_ACTIVATION_DOMAIN: &str = "munio/auth01/hw-activation/01";
 /// signing contexts).
 pub const HARDWARE_ACTIVATION_CONTEXT_PREFIX: &str = "munio/01/hw-activation/";
 
-/// Monotonic lifecycle state of an approval ceremony.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CeremonyState {
-    /// Subject, policy, and approver snapshot were prepared and validated.
-    Prepared,
-    /// Original plan and subject digests were independently verified and rendered to the human.
-    Reviewed,
-    /// Per-signature hardware activation (PIN and fresh presence) succeeded for this subject.
-    Activated,
-    /// Complete composite `CoSignatureEnvelope` was produced for this approver.
-    Signed,
-    /// Executor independently verified the complete human quorum and cryptographic proofs.
-    Verified,
-    /// Execution consumed the authorization under replay protection.
-    Consumed,
-    /// Approver explicitly denied the authorization request (terminal).
-    Denied,
-    /// Subject validity window elapsed before completion (terminal).
-    Expired,
-    /// Enrolled key or ceremony was revoked (terminal).
-    Revoked,
-    /// Ceremony terminated due to hardware or integrity failure (terminal).
-    Failed,
-}
-
-impl CeremonyState {
-    /// Canonical lowercase wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Prepared => "prepared",
-            Self::Reviewed => "reviewed",
-            Self::Activated => "activated",
-            Self::Signed => "signed",
-            Self::Verified => "verified",
-            Self::Consumed => "consumed",
-            Self::Denied => "denied",
-            Self::Expired => "expired",
-            Self::Revoked => "revoked",
-            Self::Failed => "failed",
+const fn map_custody_sign_error(err: &CustodySignError) -> ApproverError {
+    match err {
+        CustodySignError::Integrity => {
+            ApproverError::SigningFailed("local-sealed PQ signing failed")
         }
     }
-
-    /// Return `true` iff this state is terminal and admits no further transitions.
-    #[must_use]
-    pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Consumed | Self::Denied | Self::Expired | Self::Revoked | Self::Failed
-        )
-    }
-
-    /// Validate whether transitioning from `self` to `next` is permitted by the monotonic ceremony
-    /// state machine.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApproverError::InvalidTransition`] if `self` is terminal or `next` is not a valid
-    /// successor state.
-    pub const fn transition_to(self, next: Self) -> Result<Self, ApproverError> {
-        let allowed = match self {
-            Self::Prepared => matches!(
-                next,
-                Self::Reviewed | Self::Denied | Self::Expired | Self::Revoked | Self::Failed
-            ),
-            Self::Reviewed => matches!(
-                next,
-                Self::Activated | Self::Denied | Self::Expired | Self::Revoked | Self::Failed
-            ),
-            Self::Activated => matches!(
-                next,
-                Self::Signed | Self::Denied | Self::Expired | Self::Revoked | Self::Failed
-            ),
-            Self::Signed => matches!(
-                next,
-                Self::Verified | Self::Expired | Self::Revoked | Self::Failed
-            ),
-            Self::Verified => matches!(
-                next,
-                Self::Consumed | Self::Expired | Self::Revoked | Self::Failed
-            ),
-            Self::Consumed | Self::Denied | Self::Expired | Self::Revoked | Self::Failed => false,
-        };
-        if allowed {
-            Ok(next)
-        } else {
-            Err(ApproverError::InvalidTransition {
-                from: self,
-                to: next,
-            })
-        }
-    }
-}
-
-impl fmt::Display for CeremonyState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Quorum enforcement classification derived from the compiled plan and declared subject impact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum QuorumRequirement {
-    /// Subject impact does not mandate tenant hardware quorum (opt-in ceremonies remain valid).
-    Optional,
-    /// Subject impact mandates independent tenant hardware quorum approval.
-    MandatoryHardwareQuorum,
-}
-
-/// Independently verified plan review summary rendered directly by the tenant approver artifact
-/// without trusting any management-plane page or UI summary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndependentPlanView {
-    /// Owning tenant identifier.
-    pub tenant_id: TenantId,
-    /// Canonical plan identifier.
-    pub plan_id: String,
-    /// Common SHA-512 subject digest (`H`) that the human approves.
-    pub subject_digest: Sha512Digest,
-    /// Minimum impact class independently derived from the compiled plan actions and metadata.
-    pub derived_minimum_impact: ImpactClass,
-    /// Verified impact class of the authorization subject (always `>= derived_minimum_impact`).
-    pub impact_class: ImpactClass,
-    /// Whether `impact_class` mandates independent tenant hardware quorum approval.
-    pub requires_tenant_quorum: bool,
-    /// Required M-of-N distinct human quorum.
-    pub quorum: QuorumSpec,
-    /// Total action count inside the compiled plan.
-    pub action_count: usize,
-    /// Count of state-mutating `converge` actions.
-    pub converge_action_count: usize,
-    /// Sorted unique targets affected by the compiled plan.
-    pub targets: Vec<String>,
-    /// Monotonic recovery generation bound into the subject.
-    pub recovery_generation: u64,
-    /// Subject expiry timestamp (seconds since Unix epoch).
-    pub expires_at: u64,
-}
-
-/// Compute canonical `(SHA-256, SHA-512)` target-scope digests from `plan`'s owning tenant and
-/// deduplicated sorted target set.
-///
-/// # Errors
-///
-/// Returns [`ApproverError::CanonicalEncode`] if MCJ-1 canonicalization or hashing fails.
-pub fn compute_target_scope_digests(
-    plan: &CompiledPlan,
-) -> Result<(Sha256Digest, Sha512Digest), ApproverError> {
-    let mut targets = BTreeSet::new();
-    for action in &plan.snapshot().actions {
-        targets.insert(action.target.clone());
-    }
-    let mut map = BTreeMap::new();
-    map.insert(
-        String::from("schema_version"),
-        JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
-    );
-    map.insert(
-        String::from("domain"),
-        JsonValue::String(String::from(TARGET_SCOPE_DOMAIN)),
-    );
-    map.insert(
-        String::from("tenant_id"),
-        JsonValue::String(String::from(plan.snapshot().tenant_id.as_str())),
-    );
-    map.insert(
-        String::from("targets"),
-        JsonValue::Array(targets.into_iter().map(JsonValue::String).collect()),
-    );
-    let canonical = JsonValue::Object(map)
-        .to_canonical_string()
-        .map_err(|_| ApproverError::CanonicalEncode("failed to serialize target scope"))?;
-    let sha256 = try_sha256(canonical.as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to hash target scope SHA-256"))?;
-    let sha512 = try_sha512(canonical.as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to hash target scope SHA-512"))?;
-    Ok((sha256, sha512))
-}
-
-/// Compute the canonical SHA-256 execution-window digest from `plan`'s optional top-level
-/// `execution_window` extra field (`null` when absent).
-///
-/// # Errors
-///
-/// Returns [`ApproverError::CanonicalEncode`] if MCJ-1 canonicalization or hashing fails.
-pub fn compute_window_digest(plan: &CompiledPlan) -> Result<Sha256Digest, ApproverError> {
-    let window_val = plan
-        .snapshot()
-        .extra_fields
-        .get("execution_window")
-        .cloned()
-        .unwrap_or(JsonValue::Null);
-    let mut map = BTreeMap::new();
-    map.insert(
-        String::from("schema_version"),
-        JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
-    );
-    map.insert(
-        String::from("domain"),
-        JsonValue::String(String::from(EXECUTION_WINDOW_DOMAIN)),
-    );
-    map.insert(String::from("window"), window_val);
-    let canonical = JsonValue::Object(map)
-        .to_canonical_string()
-        .map_err(|_| ApproverError::CanonicalEncode("failed to serialize execution window"))?;
-    try_sha256(canonical.as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to hash execution window SHA-256"))
-}
-
-fn parse_prefixed_sha256_value(val: &JsonValue) -> Result<Sha256Digest, ApproverError> {
-    let JsonValue::String(raw) = val else {
-        return Err(ApproverError::PlanDigestMismatch);
-    };
-    let hex = raw
-        .strip_prefix("sha256:")
-        .ok_or(ApproverError::PlanDigestMismatch)?;
-    Sha256Digest::from_hex(hex).map_err(|_| ApproverError::PlanDigestMismatch)
-}
-
-fn collect_content_digests_from_map(
-    extra: &BTreeMap<String, JsonValue>,
-    out: &mut BTreeSet<[u8; 32]>,
-) -> Result<(), ApproverError> {
-    if let Some(single) = extra.get("content_digest") {
-        let digest = parse_prefixed_sha256_value(single)?;
-        out.insert(*digest.as_bytes());
-    }
-    if let Some(list) = extra.get("content_digests") {
-        let JsonValue::Array(items) = list else {
-            return Err(ApproverError::PlanDigestMismatch);
-        };
-        for item in items {
-            let digest = parse_prefixed_sha256_value(item)?;
-            out.insert(*digest.as_bytes());
-        }
-    }
-    Ok(())
-}
-
-/// Extract canonical deduplicated, byte-sorted SHA-256 content digests declared in `plan` and its
-/// actions (`content_digest` / `content_digests` extra fields).
-///
-/// # Errors
-///
-/// Returns [`ApproverError::PlanDigestMismatch`] if any declared content digest entry is malformed.
-pub fn extract_plan_content_digests(
-    plan: &CompiledPlan,
-) -> Result<Vec<Sha256Digest>, ApproverError> {
-    let mut digests = BTreeSet::new();
-    collect_content_digests_from_map(&plan.snapshot().extra_fields, &mut digests)?;
-    for action in &plan.snapshot().actions {
-        collect_content_digests_from_map(&action.extra_fields, &mut digests)?;
-    }
-    Ok(digests.into_iter().map(Sha256Digest::from_bytes).collect())
-}
-
-fn parse_optional_impact_field(
-    extra: &BTreeMap<String, JsonValue>,
-) -> Result<Option<ImpactClass>, ApproverError> {
-    match extra.get("impact_class") {
-        None => Ok(None),
-        Some(JsonValue::String(raw)) => {
-            ImpactClass::parse(raw)
-                .map(Some)
-                .ok_or(ApproverError::InvalidSubject(
-                    "unrecognized impact_class inside compiled plan",
-                ))
-        }
-        Some(_) => Err(ApproverError::InvalidSubject(
-            "non-string impact_class inside compiled plan",
-        )),
-    }
-}
-
-/// Trusted authoritative classifier mapping a [`PlanAction`] to its minimum required
-/// [`ImpactClass`].
-///
-/// Untrusted plan metadata cannot lower a classifier-derived impact floor; callers without a
-/// domain-specific classifier should use [`ConservativeImpactClassifier`], which requires at
-/// least [`ImpactClass::DisruptiveChange`] (mandatory tenant hardware quorum) for every
-/// state-mutating `converge` action.
-pub trait ActionImpactClassifier {
-    /// Derive the authoritative minimum [`ImpactClass`] for `action`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApproverError::InvalidSubject`] if `action` lacks required semantics or declares
-    /// an invalid classification.
-    fn classify_action(&self, action: &PlanAction) -> Result<ImpactClass, ApproverError>;
-}
-
-/// Default fail-closed [`ActionImpactClassifier`] requiring mandatory tenant hardware quorum
-/// ([`ImpactClass::DisruptiveChange`]) for every state-mutating `converge` action regardless of
-/// omitted or understated plan metadata.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ConservativeImpactClassifier;
-
-impl ActionImpactClassifier for ConservativeImpactClassifier {
-    fn classify_action(&self, action: &PlanAction) -> Result<ImpactClass, ApproverError> {
-        match action.kind {
-            ActionKind::Observe | ActionKind::Verify => Ok(ImpactClass::Observe),
-            // `ActionKind::Converge` and any future `#[non_exhaustive]` variants fail closed as
-            // disruptive changes requiring mandatory hardware quorum.
-            _ => Ok(ImpactClass::DisruptiveChange),
-        }
-    }
-}
-
-/// Independently derive the minimum [`ImpactClass`] required by `plan`'s actions and metadata
-/// using a trusted [`ActionImpactClassifier`].
-///
-/// Enforces fail-closed rules:
-/// - Every `converge` action unconditionally requires at least [`ImpactClass::DisruptiveChange`]
-///   (mandatory tenant hardware quorum), regardless of explicit `impact_class` metadata or custom
-///   classifier results.
-/// - Any `converge` action declaring `impact_class = "observe"` or classified as `Observe` is
-///   rejected fail-closed with [`ApproverError::InvalidSubject`].
-/// - Explicit `impact_class` metadata on the plan or any action can only raise the floor
-///   monotonically above both the unconditional `converge` floor and the classifier's
-///   authoritative result; it can never lower it.
-///
-/// # Errors
-///
-/// Returns [`ApproverError::InvalidSubject`] if an embedded `impact_class` metadata entry is
-/// non-string, unrecognized, or attempts to classify a mutating `converge` action as `observe`,
-/// or if `classifier` rejects an action.
-pub fn derive_minimum_impact_class_with_classifier(
-    plan: &CompiledPlan,
-    classifier: &dyn ActionImpactClassifier,
-) -> Result<ImpactClass, ApproverError> {
-    let mut floor = ImpactClass::Observe;
-    if let Some(plan_impact) = parse_optional_impact_field(&plan.snapshot().extra_fields)? {
-        floor = floor.max(plan_impact);
-    }
-    for action in &plan.snapshot().actions {
-        let classified = classifier.classify_action(action)?;
-        let action_impact = parse_optional_impact_field(&action.extra_fields)?;
-        if action.kind == ActionKind::Converge {
-            if action_impact == Some(ImpactClass::Observe) {
-                return Err(ApproverError::InvalidSubject(
-                    "mutating converge action cannot declare observe impact_class",
-                ));
-            }
-            if classified == ImpactClass::Observe {
-                return Err(ApproverError::InvalidSubject(
-                    "mutating converge action cannot be classified as observe",
-                ));
-            }
-            floor = floor.max(ImpactClass::DisruptiveChange);
-        }
-        floor = floor.max(classified);
-        if let Some(explicit) = action_impact {
-            floor = floor.max(explicit);
-        }
-    }
-    Ok(floor)
-}
-
-/// Independently derive the minimum [`ImpactClass`] required by `plan`'s actions and metadata
-/// under the fail-closed [`ConservativeImpactClassifier`].
-///
-/// Every `converge` action elevates the minimum floor to at least
-/// [`ImpactClass::DisruptiveChange`] (mandatory tenant hardware quorum); explicit `impact_class`
-/// metadata on the plan or any action can only raise the floor further.
-///
-/// # Errors
-///
-/// Returns [`ApproverError::InvalidSubject`] if an embedded `impact_class` metadata entry is
-/// non-string, unrecognized, or attempts to classify a mutating `converge` action as `observe`.
-pub fn derive_minimum_impact_class(plan: &CompiledPlan) -> Result<ImpactClass, ApproverError> {
-    derive_minimum_impact_class_with_classifier(plan, &ConservativeImpactClassifier)
-}
-
-/// Enforce that `subject_impact` does not understate `plan`'s minimum impact class derived via
-/// `classifier`, and return whether independent tenant hardware quorum is mandatory.
-///
-/// # Errors
-///
-/// Returns [`ApproverError::InvalidSubject`] if `subject_impact` understates the compiled plan's
-/// derived minimum impact class or if plan impact metadata or classification is invalid.
-pub fn evaluate_quorum_requirement_with_classifier(
-    plan: &CompiledPlan,
-    subject_impact: ImpactClass,
-    classifier: &dyn ActionImpactClassifier,
-) -> Result<QuorumRequirement, ApproverError> {
-    let min_impact = derive_minimum_impact_class_with_classifier(plan, classifier)?;
-    if subject_impact < min_impact {
-        return Err(ApproverError::InvalidSubject(
-            "subject impact_class understates compiled plan minimum impact",
-        ));
-    }
-    if subject_impact.requires_tenant_quorum() {
-        Ok(QuorumRequirement::MandatoryHardwareQuorum)
-    } else {
-        Ok(QuorumRequirement::Optional)
-    }
-}
-
-/// Enforce that `subject_impact` does not understate `plan`'s conservative minimum impact class
-/// and return whether independent tenant hardware quorum is mandatory.
-///
-/// # Errors
-///
-/// Returns [`ApproverError::InvalidSubject`] if `subject_impact` understates the compiled plan's
-/// derived minimum impact class or if embedded plan impact metadata is invalid.
-pub fn evaluate_quorum_requirement(
-    plan: &CompiledPlan,
-    subject_impact: ImpactClass,
-) -> Result<QuorumRequirement, ApproverError> {
-    evaluate_quorum_requirement_with_classifier(plan, subject_impact, &ConservativeImpactClassifier)
-}
-
-/// Independently verify that `plan` matches `subject`'s `tenant_id`, dual plan digests, dual
-/// target-scope digests, execution-window digest, content digests, and minimum impact class
-/// derived via `classifier`, returning a deterministic [`IndependentPlanView`].
-///
-/// # Errors
-///
-/// Returns [`ApproverError::PlanDigestMismatch`] if the tenant ID or any plan, target-scope,
-/// window, or content digest diverges from `subject`, [`ApproverError::InvalidSubject`] if the
-/// subject understates the plan's minimum impact class, or [`ApproverError::CanonicalEncode`] if
-/// digest computation fails.
-pub fn verify_and_render_plan_with_classifier(
-    subject: &AuthorizationSubject,
-    plan: &CompiledPlan,
-    classifier: &dyn ActionImpactClassifier,
-) -> Result<IndependentPlanView, ApproverError> {
-    let fields = subject.fields();
-    if plan.snapshot().tenant_id != fields.tenant_id {
-        return Err(ApproverError::PlanDigestMismatch);
-    }
-    let observed_sha256 = try_sha256(plan.canonical_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to hash plan SHA-256"))?;
-    let observed_sha512 = try_sha512(plan.canonical_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to hash plan SHA-512"))?;
-    if observed_sha256 != fields.plan_digest || observed_sha512 != fields.secure_plan_digest {
-        return Err(ApproverError::PlanDigestMismatch);
-    }
-
-    let (observed_scope_256, observed_scope_512) = compute_target_scope_digests(plan)?;
-    if observed_scope_256 != fields.target_scope_digest
-        || observed_scope_512 != fields.secure_scope_digest
-    {
-        return Err(ApproverError::PlanDigestMismatch);
-    }
-
-    let observed_window = compute_window_digest(plan)?;
-    if observed_window != fields.window_digest {
-        return Err(ApproverError::PlanDigestMismatch);
-    }
-
-    let observed_contents = extract_plan_content_digests(plan)?;
-    if observed_contents != fields.content_digests {
-        return Err(ApproverError::PlanDigestMismatch);
-    }
-
-    let derived_minimum_impact = derive_minimum_impact_class_with_classifier(plan, classifier)?;
-    let requirement =
-        evaluate_quorum_requirement_with_classifier(plan, fields.impact_class, classifier)?;
-
-    let mut targets = BTreeSet::new();
-    let mut converge_action_count = 0usize;
-    for action in &plan.snapshot().actions {
-        targets.insert(action.target.clone());
-        if action.kind == ActionKind::Converge {
-            converge_action_count = converge_action_count.saturating_add(1);
-        }
-    }
-
-    Ok(IndependentPlanView {
-        tenant_id: fields.tenant_id.clone(),
-        plan_id: plan.snapshot().plan_id.clone(),
-        subject_digest: subject.subject_digest(),
-        derived_minimum_impact,
-        impact_class: fields.impact_class,
-        requires_tenant_quorum: requirement == QuorumRequirement::MandatoryHardwareQuorum,
-        quorum: fields.quorum,
-        action_count: plan.snapshot().actions.len(),
-        converge_action_count,
-        targets: targets.into_iter().collect(),
-        recovery_generation: fields.recovery_generation,
-        expires_at: fields.expires_at,
-    })
-}
-
-/// Independently verify that `plan` matches `subject`'s `tenant_id`, dual plan digests, dual
-/// target-scope digests, execution-window digest, content digests, and minimum derived impact
-/// class under [`ConservativeImpactClassifier`], returning a deterministic [`IndependentPlanView`].
-///
-/// # Errors
-///
-/// Returns [`ApproverError::PlanDigestMismatch`] if the tenant ID or any plan, target-scope,
-/// window, or content digest diverges from `subject`, [`ApproverError::InvalidSubject`] if the
-/// subject understates the plan's minimum impact class, or [`ApproverError::CanonicalEncode`] if
-/// digest computation fails.
-pub fn verify_and_render_plan(
-    subject: &AuthorizationSubject,
-    plan: &CompiledPlan,
-) -> Result<IndependentPlanView, ApproverError> {
-    verify_and_render_plan_with_classifier(subject, plan, &ConservativeImpactClassifier)
 }
 
 /// Opaque device key handle referencing a non-exportable key inside a hardware token or tenant
@@ -756,11 +264,24 @@ impl ApproverKeySlot {
     }
 }
 
-/// Fresh per-activation challenge issued by [`CeremonySession`] and signed by the hardware device.
+/// Cryptographically secure random challenge-nonce generator invoked internally by
+/// [`CeremonySession::activate`] so callers cannot supply static or predictable nonces.
+pub trait ChallengeNonceGenerator {
+    /// Generate a fresh 32-byte cryptographically random challenge nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::ActivationRequired`] if the underlying CSPRNG fails.
+    fn next_challenge_nonce(&mut self) -> Result<[u8; 32], ApproverError>;
+}
+
+/// Fresh per-activation challenge issued by [`CeremonySession`] and signed by the hardware device,
+/// binding both the CSPRNG challenge nonce and the activation issuance timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareActivationChallenge {
     subject_digest: Sha512Digest,
     challenge_nonce: [u8; 32],
+    issued_at_unix_secs: u64,
     principal_id: PrincipalId,
     key_id: String,
     domain: SignatureDomain,
@@ -768,15 +289,18 @@ pub struct HardwareActivationChallenge {
 }
 
 impl HardwareActivationChallenge {
-    /// Construct a fresh hardware activation challenge with a non-zero 32-byte nonce.
+    /// Construct a fresh hardware activation challenge with a non-zero 32-byte nonce and
+    /// bounded positive issuance timestamp.
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::ActivationRequired`] if `challenge_nonce` is all zeros or
-    /// `key_id` is not a canonical identifier.
+    /// Returns [`ApproverError::ActivationRequired`] if `challenge_nonce` is all zeros,
+    /// `issued_at_unix_secs` is zero or exceeds `MCJ1_MAX_SAFE_INT`, or `key_id` is not a
+    /// canonical identifier.
     pub fn new(
         subject_digest: Sha512Digest,
         challenge_nonce: [u8; 32],
+        issued_at_unix_secs: u64,
         principal_id: PrincipalId,
         key_id: String,
         domain: SignatureDomain,
@@ -787,6 +311,13 @@ impl HardwareActivationChallenge {
                 "activation challenge nonce cannot be all zeros",
             ));
         }
+        if issued_at_unix_secs == 0
+            || i128::from(issued_at_unix_secs) > i128::from(MCJ1_MAX_SAFE_INT)
+        {
+            return Err(ApproverError::ActivationRequired(
+                "activation challenge issued_at_unix_secs must be a positive safe integer",
+            ));
+        }
         if !is_canonical_identifier(&key_id) {
             return Err(ApproverError::ActivationRequired(
                 "activation challenge key_id must be a canonical identifier",
@@ -795,6 +326,7 @@ impl HardwareActivationChallenge {
         Ok(Self {
             subject_digest,
             challenge_nonce,
+            issued_at_unix_secs,
             principal_id,
             key_id,
             domain,
@@ -812,6 +344,12 @@ impl HardwareActivationChallenge {
     #[must_use]
     pub const fn challenge_nonce(&self) -> [u8; 32] {
         self.challenge_nonce
+    }
+
+    /// Trusted activation issuance timestamp (seconds since Unix epoch).
+    #[must_use]
+    pub const fn issued_at_unix_secs(&self) -> u64 {
+        self.issued_at_unix_secs
     }
 
     /// Human principal performing the hardware activation.
@@ -839,27 +377,53 @@ impl HardwareActivationChallenge {
     }
 }
 
-/// Monotonic tracker of consumed hardware activation challenge nonces preventing cross-session or
-/// repeat activation replay.
+/// Replay store tracking consumed hardware-activation challenge nonces.
+///
+/// Production approver artifacts (`munio-approve`) **must** back this trait with a durable,
+/// crash-safe store so consumed activation nonces survive process restarts; [`ActivationNonceGuard`]
+/// is an in-memory reference implementation intended only for single-process tests and ephemeral
+/// harnesses.
+pub trait ActivationNonceStore {
+    /// Check whether `nonce` has already been consumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::ActivationRequired`] if the backing store cannot be queried.
+    fn is_consumed(&self, nonce: &[u8; 32]) -> Result<bool, ApproverError>;
+
+    /// Atomically record `nonce` as consumed, failing closed if `nonce` is all zeros or already
+    /// consumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::ActivationRequired`] if `nonce` is all zeros, already consumed, or
+    /// durable persistence fails.
+    fn record_fresh(&mut self, nonce: [u8; 32]) -> Result<(), ApproverError>;
+}
+
+/// In-memory monotonic [`ActivationNonceStore`] preventing cross-session or repeat activation
+/// replay within a single process.
+///
+/// Production approver binaries must provide a durable [`ActivationNonceStore`] implementation.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ActivationNonceGuard {
     consumed: BTreeSet<[u8; 32]>,
 }
 
 impl ActivationNonceGuard {
-    /// Create an empty activation nonce guard.
+    /// Create an empty in-memory activation nonce guard.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Return `true` iff `nonce` has already been consumed.
+    /// Return `true` iff `nonce` has already been consumed in memory.
     #[must_use]
     pub fn is_consumed(&self, nonce: &[u8; 32]) -> bool {
         self.consumed.contains(nonce)
     }
 
-    /// Record `nonce` as consumed, failing closed on all-zero or previously seen nonces.
+    /// Record `nonce` as consumed in memory, failing closed on all-zero or previously seen nonces.
     ///
     /// # Errors
     ///
@@ -879,6 +443,16 @@ impl ActivationNonceGuard {
     }
 }
 
+impl ActivationNonceStore for ActivationNonceGuard {
+    fn is_consumed(&self, nonce: &[u8; 32]) -> Result<bool, ApproverError> {
+        Ok(Self::is_consumed(self, nonce))
+    }
+
+    fn record_fresh(&mut self, nonce: [u8; 32]) -> Result<(), ApproverError> {
+        Self::record_fresh(self, nonce)
+    }
+}
+
 /// Device-signed assertion returned by a hardware token or HSM in response to a fresh
 /// [`HardwareActivationChallenge`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -887,6 +461,8 @@ pub struct DeviceActivationAssertion {
     pub subject_digest: Sha512Digest,
     /// Fresh 32-byte challenge nonce echoed from [`HardwareActivationChallenge`].
     pub challenge_nonce: [u8; 32],
+    /// Trusted activation issuance timestamp echoed from [`HardwareActivationChallenge`].
+    pub issued_at_unix_secs: u64,
     /// Human principal bound to this activation.
     pub principal_id: PrincipalId,
     /// Enrolled composite key-set identifier.
@@ -912,7 +488,7 @@ pub struct DeviceActivationAssertion {
 
 fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::new();
     for &b in bytes {
         out.push(char::from(HEX[usize::from(b >> 4)]));
         out.push(char::from(HEX[usize::from(b & 0x0f)]));
@@ -956,11 +532,20 @@ pub fn activation_signature_context(
 ///
 /// # Errors
 ///
-/// Returns [`ApproverError::CanonicalEncode`] if MCJ-1 canonicalization or length-prefixed
-/// framing fails.
+/// Returns [`ApproverError::CanonicalEncode`] if `issued_at_unix_secs` is not a positive safe
+/// integer or if MCJ-1 canonicalization or length-prefixed framing fails.
 pub fn encode_activation_assertion_preimage(
     assertion: &DeviceActivationAssertion,
 ) -> Result<Vec<u8>, ApproverError> {
+    if assertion.issued_at_unix_secs == 0
+        || i128::from(assertion.issued_at_unix_secs) > i128::from(MCJ1_MAX_SAFE_INT)
+    {
+        return Err(ApproverError::CanonicalEncode(
+            "activation assertion issued_at_unix_secs must be a positive safe integer",
+        ));
+    }
+    let issued_i64 = i64::try_from(assertion.issued_at_unix_secs)
+        .map_err(|_| ApproverError::CanonicalEncode("activation timestamp out of safe range"))?;
     let mut map = BTreeMap::new();
     map.insert(
         String::from("schema_version"),
@@ -977,6 +562,10 @@ pub fn encode_activation_assertion_preimage(
     map.insert(
         String::from("challenge_nonce_hex"),
         JsonValue::String(hex_lower(&assertion.challenge_nonce)),
+    );
+    map.insert(
+        String::from("issued_at_unix_secs"),
+        JsonValue::Int(issued_i64),
     );
     map.insert(
         String::from("principal_id"),
@@ -1052,8 +641,8 @@ pub fn encode_activation_assertion_preimage(
 }
 
 /// Opaque, non-cloneable single-use capability proving that a hardware device cryptographically
-/// signed a fresh [`HardwareActivationChallenge`] for an exact `(subject_digest, principal_id,
-/// key_id, domain, suite)` tuple.
+/// signed a fresh [`HardwareActivationChallenge`] for an exact `(subject_digest, challenge_nonce,
+/// issued_at_unix_secs, principal_id, key_id, domain, suite)` tuple.
 ///
 /// Consumed atomically by value by [`HardwareApproverSigner::sign_attestation`].
 ///
@@ -1068,6 +657,7 @@ pub fn encode_activation_assertion_preimage(
 pub struct ActivatedCeremonyPermit {
     subject_digest: Sha512Digest,
     challenge_nonce: [u8; 32],
+    issued_at_unix_secs: u64,
     principal_id: PrincipalId,
     key_id: String,
     domain: SignatureDomain,
@@ -1077,21 +667,21 @@ pub struct ActivatedCeremonyPermit {
 
 impl ActivatedCeremonyPermit {
     /// Cryptographically verify `assertion` against `challenge`, `enrollment`, `policy`,
-    /// `verifier`, and `nonce_guard`, returning a single-use [`ActivatedCeremonyPermit`].
+    /// `verifier`, and `nonce_store`, returning a single-use [`ActivatedCeremonyPermit`].
     ///
     /// # Errors
     ///
     /// Returns [`ApproverError::SubjectDigestMismatch`], [`ApproverError::ActivationRequired`],
     /// [`ApproverError::CustodyViolation`], [`ApproverError::HardwareProfileUnavailable`], or
-    /// [`ApproverError::SignatureVerify`] if any binding, freshness, custody, or device-signature
-    /// check fails.
+    /// [`ApproverError::SignatureVerify`] if any binding, freshness, timestamp, custody, or
+    /// device-signature check fails.
     pub fn verify_and_mint(
         challenge: &HardwareActivationChallenge,
         enrollment: &ApproverEnrollment,
         policy: &HardwareActivationPolicy,
         assertion: DeviceActivationAssertion,
         verifier: &dyn SignatureVerifier,
-        nonce_guard: &mut ActivationNonceGuard,
+        nonce_store: &mut dyn ActivationNonceStore,
     ) -> Result<Self, ApproverError> {
         policy.validate()?;
         if assertion.subject_digest != challenge.subject_digest {
@@ -1100,6 +690,11 @@ impl ActivatedCeremonyPermit {
         if assertion.challenge_nonce != challenge.challenge_nonce {
             return Err(ApproverError::ActivationRequired(
                 "activation assertion challenge nonce does not match session challenge",
+            ));
+        }
+        if assertion.issued_at_unix_secs != challenge.issued_at_unix_secs {
+            return Err(ApproverError::ActivationRequired(
+                "activation assertion timestamp does not match session challenge",
             ));
         }
         if assertion.principal_id != challenge.principal_id
@@ -1131,7 +726,7 @@ impl ActivatedCeremonyPermit {
                 "fresh per-signature hardware presence is required (cached touch is disallowed)",
             ));
         }
-        if nonce_guard.is_consumed(&assertion.challenge_nonce) {
+        if nonce_store.is_consumed(&assertion.challenge_nonce)? {
             return Err(ApproverError::ActivationRequired(
                 "activation challenge nonce was already consumed",
             ));
@@ -1167,11 +762,6 @@ impl ActivatedCeremonyPermit {
                 "activation assertion must be signed by a hardware-backed component",
             ));
         }
-        if policy.require_certified_non_exportable && !hw_comp.certified_non_exportable {
-            return Err(ApproverError::CustodyViolation(
-                "hardware activation signer lacks certified non-exportability",
-            ));
-        }
         if assertion.device_signature.is_empty() {
             return Err(ApproverError::ActivationRequired(
                 "hardware activation assertion signature cannot be empty",
@@ -1192,11 +782,12 @@ impl ActivatedCeremonyPermit {
             ));
         }
 
-        nonce_guard.record_fresh(assertion.challenge_nonce)?;
+        nonce_store.record_fresh(assertion.challenge_nonce)?;
 
         Ok(Self {
             subject_digest: challenge.subject_digest,
             challenge_nonce: challenge.challenge_nonce,
+            issued_at_unix_secs: challenge.issued_at_unix_secs,
             principal_id: challenge.principal_id.clone(),
             key_id: challenge.key_id.clone(),
             domain: challenge.domain,
@@ -1215,6 +806,12 @@ impl ActivatedCeremonyPermit {
     #[must_use]
     pub const fn challenge_nonce(&self) -> [u8; 32] {
         self.challenge_nonce
+    }
+
+    /// Trusted timestamp bound into the hardware activation challenge and assertion.
+    #[must_use]
+    pub const fn issued_at_unix_secs(&self) -> u64 {
+        self.issued_at_unix_secs
     }
 
     /// Verified approver principal.
@@ -1282,7 +879,7 @@ pub trait HardwareDeviceBackend {
     /// # Errors
     ///
     /// Returns [`ApproverError::HardwareProfileUnavailable`], [`ApproverError::ActivationRequired`],
-    /// or [`ApproverError::CustodySign`] on failure.
+    /// or [`ApproverError::SigningFailed`] on failure.
     fn sign_with_handle(
         &self,
         handle: &HardwareKeyHandle,
@@ -1330,7 +927,7 @@ pub trait HardwareApproverSigner {
     /// # Errors
     ///
     /// Returns [`ApproverError::HardwareProfileUnavailable`], [`ApproverError::ActivationRequired`],
-    /// [`ApproverError::AttestationMalformed`], or [`ApproverError::CustodySign`] on failure.
+    /// [`ApproverError::AttestationMalformed`], or [`ApproverError::SigningFailed`] on failure.
     fn sign_attestation(
         &self,
         domain: SignatureDomain,
@@ -1457,7 +1054,7 @@ impl HardwareApproverSigner for HardwareSplitApproverSigner<'_> {
                 "requested suite or composite key_id is not loaded in hardware signer",
             ));
         }
-        let mut out = Vec::with_capacity(self.slots.len());
+        let mut out = Vec::new();
         for slot in &self.slots {
             match slot {
                 ApproverKeySlot::Hardware(handle) => {
@@ -1538,7 +1135,7 @@ impl HardwareApproverSigner for HardwareSplitApproverSigner<'_> {
         let subject_sha512 = try_sha512(canonical_attestation)
             .map_err(|_| ApproverError::CanonicalEncode("failed to hash attestation SHA-512"))?;
 
-        let mut components = Vec::with_capacity(self.slots.len());
+        let mut components = Vec::new();
         for slot in &self.slots {
             let algorithm = slot.algorithm();
             let key_id = slot.key_id();
@@ -1569,12 +1166,12 @@ impl HardwareApproverSigner for HardwareSplitApproverSigner<'_> {
                             &preimage,
                             context,
                         )
-                        .map_err(ApproverError::CustodySign)?
+                        .map_err(|err| map_custody_sign_error(&err))?
                 }
             };
             if signature.is_empty() {
-                return Err(ApproverError::CustodySign(
-                    munio_custody::sign::CustodySignError::Integrity,
+                return Err(ApproverError::SigningFailed(
+                    "signing backend produced an empty signature",
                 ));
             }
             components.push(ComponentSignature {
@@ -1620,6 +1217,8 @@ pub struct CeremonyPrepareContext<'a> {
     pub profile_selection: Option<&'a VerifiedProfileSelection>,
     /// Optional verified profile exception witness (must match `subject.profile_exception_ref`).
     pub profile_exception: Option<&'a VerifiedProfileException>,
+    /// Optional expected governance trust-root binding enforced against `snapshot`.
+    pub expected_trust_root: Option<&'a GovernanceTrustRootBinding>,
 }
 
 /// Stateful per-human approver ceremony driving `Prepared -> Reviewed -> Activated -> Signed`.
@@ -1638,9 +1237,10 @@ pub struct CeremonySession<'a> {
 
 impl<'a> CeremonySession<'a> {
     /// Prepare an independent approver ceremony after validating full subject-to-policy
-    /// compatibility (operation, authority, tenant binding, policy digest and revision, snapshot
-    /// digest, quorum, assurance label, required components, profile witnesses, epoch floors,
-    /// clock validity), enrollment, custody, and requester separation.
+    /// compatibility (operation, authority, signature domain, tenant binding, governance trust
+    /// root, policy digest and revision, snapshot digest, quorum, assurance label, required
+    /// components, profile witnesses, epoch floors, clock validity), enrollment, custody, and
+    /// requester separation.
     ///
     /// # Errors
     ///
@@ -1669,6 +1269,7 @@ impl<'a> CeremonySession<'a> {
                 now: ctx.now,
                 profile_selection: ctx.profile_selection,
                 profile_exception: ctx.profile_exception,
+                expected_trust_root: ctx.expected_trust_root,
             },
         )?;
 
@@ -1777,30 +1378,33 @@ impl<'a> CeremonySession<'a> {
         Ok(())
     }
 
-    /// Issue a fresh challenge bound to `(H, challenge_nonce, principal, key_id, domain, suite)`,
+    /// Validate subject window/epochs at `now`, generate a fresh 32-byte challenge nonce
+    /// internally via `nonce_generator`, issue a timestamp-bound [`HardwareActivationChallenge`],
     /// obtain the device-signed [`DeviceActivationAssertion`], cryptographically verify it against
-    /// the enrolled hardware public key, and record `challenge_nonce` in `nonce_guard`
+    /// the enrolled hardware public key, and durably record the nonce in `nonce_store`
     /// (`Reviewed -> Activated`).
     ///
-    /// On custody, revocation, hardware, or activation verification failure, transitions the
-    /// session into a terminal state ([`CeremonyState::Revoked`] or [`CeremonyState::Failed`])
-    /// and clears any permit.
+    /// On expiry, custody, revocation, hardware, or activation verification failure, transitions
+    /// the session into a terminal state ([`CeremonyState::Expired`], [`CeremonyState::Revoked`],
+    /// or [`CeremonyState::Failed`]) and clears any permit.
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::InvalidTransition`], [`ApproverError::HardwareProfileUnavailable`],
-    /// [`ApproverError::ActivationRequired`], [`ApproverError::SubjectDigestMismatch`], or
-    /// [`ApproverError::CustodyViolation`].
+    /// Returns [`ApproverError::InvalidTransition`], [`ApproverError::Expired`],
+    /// [`ApproverError::HardwareProfileUnavailable`], [`ApproverError::ActivationRequired`],
+    /// [`ApproverError::SubjectDigestMismatch`], or [`ApproverError::CustodyViolation`].
     pub fn activate(
         &mut self,
         signer: &dyn HardwareApproverSigner,
-        challenge_nonce: [u8; 32],
+        nonce_generator: &mut dyn ChallengeNonceGenerator,
+        now: u64,
         verifier: &dyn SignatureVerifier,
-        nonce_guard: &mut ActivationNonceGuard,
+        nonce_store: &mut dyn ActivationNonceStore,
     ) -> Result<&DeviceActivationAssertion, ApproverError> {
         let next = self.state.transition_to(CeremonyState::Activated)?;
         let suite = self.policy.fields().suite;
         let result = (|| -> Result<ActivatedCeremonyPermit, ApproverError> {
+            validate_subject_window_and_epochs(self.subject.fields(), self.policy, now)?;
             let custodies = signer.describe_custody(suite, &self.key_id)?;
             let enrollment = self
                 .snapshot
@@ -1816,9 +1420,11 @@ impl<'a> CeremonySession<'a> {
                 ));
             }
 
+            let challenge_nonce = nonce_generator.next_challenge_nonce()?;
             let challenge = HardwareActivationChallenge::new(
                 self.subject.subject_digest(),
                 challenge_nonce,
+                now,
                 self.principal_id.clone(),
                 self.key_id.clone(),
                 self.domain,
@@ -1831,7 +1437,7 @@ impl<'a> CeremonySession<'a> {
                 &self.policy.fields().activation_policy,
                 assertion,
                 verifier,
-                nonce_guard,
+                nonce_store,
             )
         })();
         let permit = match result {
@@ -1857,10 +1463,10 @@ impl<'a> CeremonySession<'a> {
     /// [`AttestationSubjectType::AuthorizationSubject`] unconditionally pinned
     /// (`Activated -> Signed`).
     ///
-    /// On expiry, revocation, encoding, or signing error, clears the permit and transitions the
-    /// session into the corresponding terminal state ([`CeremonyState::Expired`],
-    /// [`CeremonyState::Revoked`], or [`CeremonyState::Failed`]) so an activated session is never
-    /// left without its single-use permit.
+    /// On expiry, clock regression before activation issuance, revocation, encoding, or signing
+    /// error, clears the permit and transitions the session into the corresponding terminal state
+    /// ([`CeremonyState::Expired`], [`CeremonyState::Revoked`], or [`CeremonyState::Failed`]) so
+    /// an activated session is never left without its single-use permit.
     ///
     /// # Errors
     ///
@@ -1890,6 +1496,11 @@ impl<'a> CeremonySession<'a> {
                     "ceremony must hold a single-use hardware activation permit before signing",
                 ));
             };
+            if now < permit.issued_at_unix_secs() {
+                return Err(ApproverError::ActivationRequired(
+                    "signing clock regressed before hardware activation timestamp",
+                ));
+            }
             signer.sign_attestation(
                 self.domain,
                 self.policy.fields().suite,
@@ -1908,63 +1519,4 @@ impl<'a> CeremonySession<'a> {
             }
         }
     }
-}
-
-pub(crate) fn validate_subject_window_and_epochs(
-    fields: &crate::subject::AuthorizationSubjectInput,
-    policy: &ApprovalPolicy,
-    now: u64,
-) -> Result<(), ApproverError> {
-    let p = policy.fields();
-    let duration = fields.expires_at.saturating_sub(fields.issued_at);
-    if duration > p.max_validity_secs {
-        return Err(ApproverError::Expired {
-            issued_at: fields.issued_at,
-            expires_at: fields.expires_at,
-            now,
-        });
-    }
-    if now < fields.issued_at || now >= fields.expires_at {
-        return Err(ApproverError::Expired {
-            issued_at: fields.issued_at,
-            expires_at: fields.expires_at,
-            now,
-        });
-    }
-    if fields.recovery_generation < p.min_recovery_generation {
-        return Err(ApproverError::EpochRegression {
-            field: "recovery_generation",
-            required_min: p.min_recovery_generation,
-            found: fields.recovery_generation,
-        });
-    }
-    if fields.trust_epoch < p.min_trust_epoch {
-        return Err(ApproverError::EpochRegression {
-            field: "trust_epoch",
-            required_min: p.min_trust_epoch,
-            found: fields.trust_epoch,
-        });
-    }
-    if fields.revocation_epoch < p.min_revocation_epoch {
-        return Err(ApproverError::EpochRegression {
-            field: "revocation_epoch",
-            required_min: p.min_revocation_epoch,
-            found: fields.revocation_epoch,
-        });
-    }
-    if fields.profile_epoch < p.min_profile_epoch {
-        return Err(ApproverError::EpochRegression {
-            field: "profile_epoch",
-            required_min: p.min_profile_epoch,
-            found: fields.profile_epoch,
-        });
-    }
-    if fields.key_set_epoch < p.min_key_set_epoch {
-        return Err(ApproverError::EpochRegression {
-            field: "key_set_epoch",
-            required_min: p.min_key_set_epoch,
-            found: fields.key_set_epoch,
-        });
-    }
-    Ok(())
 }

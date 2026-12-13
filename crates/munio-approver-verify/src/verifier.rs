@@ -2,11 +2,13 @@
 //!
 //! Executors never trust a server boolean. They recompute `H = sha512(MCJ-1(AuthorizationSubject))`,
 //! `approver_set_digest`, and `approval_policy_digest`, independently verify the [`CompiledPlan`]
-//! (plan, target scope, execution window, content digests, and minimum impact class), compare
-//! signed governance references against verified witnesses, validate every [`CoSignatureEnvelope`]
-//! under `munio-crypto` policy-bound strict AND-verification, resolve each enrolled
-//! `(key_id, signer_principal_id)` against the current snapshot, reject requester self-approval,
-//! revoked keys, and mixed subjects, delegate distinct-human counting to
+//! (plan, target scope, typed execution window, content digests, and minimum impact class),
+//! enforce both subject timestamp validity (`issued_at <= now < expires_at`) and any scheduled
+//! execution window (`start_unix_secs <= now < end_unix_secs`), compare signed governance
+//! references and trust-root bindings against verified witnesses, validate every
+//! [`CoSignatureEnvelope`] under `munio-crypto` policy-bound strict AND-verification, resolve each
+//! enrolled `(key_id, signer_principal_id)` against the authenticated snapshot, reject requester
+//! self-approval, revoked keys, and mixed subjects or domains, delegate distinct-human counting to
 //! `munio-kernel::quorum::evaluate_quorum`, and consume replay keys by
 //! `(tenant_id, ceremony_id, logical_operation, subject_digest)` through a [`ReplayStore`].
 
@@ -28,14 +30,15 @@ use munio_crypto::verify::{
 use munio_kernel::KernelError;
 use munio_kernel::quorum::{MAX_QUORUM_APPROVERS, QuorumDecision, evaluate_quorum};
 
-use crate::ceremony::{
-    ActionImpactClassifier, CeremonyState, IndependentPlanView, validate_subject_window_and_epochs,
-    verify_and_render_plan_with_classifier,
-};
 use crate::enrollment::{ApprovalPolicy, ApproverSetSnapshot};
 use crate::error::ApproverError;
+use crate::plan::{
+    ActionImpactClassifier, CeremonyState, IndependentPlanView,
+    verify_and_render_plan_with_classifier,
+};
 use crate::subject::{
-    ApproverAttestation, AttestationSubjectType, AuthorityScope, AuthorizationSubject, ImpactClass,
+    ApproverAttestation, AttestationSubjectType, AuthorityScope, AuthorizationSubject,
+    AuthorizationSubjectInput, ImpactClass,
 };
 
 /// Replay-protection key bound to logical authorization semantics rather than randomized signature
@@ -213,6 +216,72 @@ impl TrustedEpochFloors {
     }
 }
 
+/// Validate subject validity window and all five monotonic epoch floors against `policy` at `now`.
+///
+/// # Errors
+///
+/// Returns [`ApproverError::Expired`] if validity duration exceeds `policy.max_validity_secs` or
+/// `now` falls outside `[issued_at, expires_at)`, or [`ApproverError::EpochRegression`] if any
+/// monotonic epoch falls below the policy floor.
+pub fn validate_subject_window_and_epochs(
+    fields: &AuthorizationSubjectInput,
+    policy: &ApprovalPolicy,
+    now: u64,
+) -> Result<(), ApproverError> {
+    let p = policy.fields();
+    let duration = fields.expires_at.saturating_sub(fields.issued_at);
+    if duration > p.max_validity_secs {
+        return Err(ApproverError::Expired {
+            issued_at: fields.issued_at,
+            expires_at: fields.expires_at,
+            now,
+        });
+    }
+    if now < fields.issued_at || now >= fields.expires_at {
+        return Err(ApproverError::Expired {
+            issued_at: fields.issued_at,
+            expires_at: fields.expires_at,
+            now,
+        });
+    }
+    if fields.recovery_generation < p.min_recovery_generation {
+        return Err(ApproverError::EpochRegression {
+            field: "recovery_generation",
+            required_min: p.min_recovery_generation,
+            found: fields.recovery_generation,
+        });
+    }
+    if fields.trust_epoch < p.min_trust_epoch {
+        return Err(ApproverError::EpochRegression {
+            field: "trust_epoch",
+            required_min: p.min_trust_epoch,
+            found: fields.trust_epoch,
+        });
+    }
+    if fields.revocation_epoch < p.min_revocation_epoch {
+        return Err(ApproverError::EpochRegression {
+            field: "revocation_epoch",
+            required_min: p.min_revocation_epoch,
+            found: fields.revocation_epoch,
+        });
+    }
+    if fields.profile_epoch < p.min_profile_epoch {
+        return Err(ApproverError::EpochRegression {
+            field: "profile_epoch",
+            required_min: p.min_profile_epoch,
+            found: fields.profile_epoch,
+        });
+    }
+    if fields.key_set_epoch < p.min_key_set_epoch {
+        return Err(ApproverError::EpochRegression {
+            field: "key_set_epoch",
+            required_min: p.min_key_set_epoch,
+            found: fields.key_set_epoch,
+        });
+    }
+    Ok(())
+}
+
 /// Cryptographic governance and verification context supplied by the executor.
 pub struct VerificationContext<'a> {
     /// Expected logical operation identifier (must equal the signed `subject.logical_operation`).
@@ -229,14 +298,16 @@ pub struct VerificationContext<'a> {
     pub min_epochs: TrustedEpochFloors,
     /// Current trusted clock timestamp (seconds since Unix epoch).
     pub now: u64,
-    /// Trusted authoritative action impact classifier (use [`crate::ceremony::ConservativeImpactClassifier`]
-    /// when no domain-specific classifier is configured).
+    /// Trusted authoritative action impact classifier (use
+    /// [`crate::plan::ConservativeImpactClassifier`] when no domain-specific classifier is
+    /// configured).
     pub impact_classifier: &'a dyn ActionImpactClassifier,
     /// Optional verified profile selection witness (must match `subject.profile_selection_ref`).
     pub profile_selection: Option<&'a VerifiedProfileSelection>,
     /// Optional verified profile exception witness (must match `subject.profile_exception_ref`).
     pub profile_exception: Option<&'a VerifiedProfileException>,
-    /// Optional expected governance trust-root binding for witnesses.
+    /// Optional expected governance trust-root binding enforced against both `snapshot` and
+    /// profile witnesses.
     pub expected_trust_root: Option<&'a GovernanceTrustRootBinding>,
     /// Pure-Rust signature verification provider.
     pub verifier: &'a dyn SignatureVerifier,
@@ -250,7 +321,7 @@ pub struct VerificationContext<'a> {
 /// consumption:
 ///
 /// ```compile_fail
-/// use munio_approver::verifier::VerifiedQuorum;
+/// use munio_approver_verify::verifier::VerifiedQuorum;
 ///
 /// fn cannot_forge(v: VerifiedQuorum) {
 ///     let _ = VerifiedQuorum { ..v };
@@ -258,8 +329,8 @@ pub struct VerificationContext<'a> {
 /// ```
 ///
 /// ```compile_fail
-/// use munio_approver::ceremony::CeremonyState;
-/// use munio_approver::verifier::VerifiedQuorum;
+/// use munio_approver_verify::plan::CeremonyState;
+/// use munio_approver_verify::verifier::VerifiedQuorum;
 ///
 /// fn cannot_reset_state(mut v: VerifiedQuorum) {
 ///     v.state = CeremonyState::Verified;
@@ -267,7 +338,7 @@ pub struct VerificationContext<'a> {
 /// ```
 ///
 /// ```compile_fail
-/// use munio_approver::verifier::VerifiedQuorum;
+/// use munio_approver_verify::verifier::VerifiedQuorum;
 ///
 /// fn cannot_clone(v: VerifiedQuorum) {
 ///     let _ = v.clone();
@@ -325,7 +396,7 @@ impl VerifiedQuorum {
         self.expires_at
     }
 
-    /// Independently verified plan review summary.
+    /// Independently verified plan review summary (including optional typed execution window).
     #[must_use]
     pub const fn plan_view(&self) -> &IndependentPlanView {
         &self.plan_view
@@ -366,24 +437,7 @@ impl VerifiedQuorum {
         }
     }
 
-    /// Transition this verified quorum into [`CeremonyState::Consumed`] while validating the
-    /// trusted consumption timestamp `now` (`issued_at <= now < expires_at`) and recording its
-    /// internally derived [`ReplayKey`] in `replay_store`.
-    ///
-    /// Rejects expired or not-yet-valid witnesses **before** accessing `replay_store` or mutating
-    /// witness state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApproverError::InvalidTransition`] if already consumed,
-    /// [`ApproverError::Expired`] if `now < issued_at` or `now >= expires_at`, or
-    /// [`ApproverError::ReplayDetected`] if the bound replay key was already consumed.
-    pub fn consume(
-        &mut self,
-        replay_store: &mut dyn ReplayStore,
-        now: u64,
-    ) -> Result<ReplayKey, ApproverError> {
-        let next = self.state.transition_to(CeremonyState::Consumed)?;
+    fn check_consumption_time(&self, now: u64) -> Result<(), ApproverError> {
         if now < self.issued_at || now >= self.expires_at {
             return Err(ApproverError::Expired {
                 issued_at: self.issued_at,
@@ -391,6 +445,40 @@ impl VerifiedQuorum {
                 now,
             });
         }
+        if let Some(window) = &self.plan_view.execution_window
+            && !window.contains(now)
+        {
+            return Err(ApproverError::OutsideExecutionWindow {
+                start_unix_secs: window.start_unix_secs(),
+                end_unix_secs: window.end_unix_secs(),
+                now,
+            });
+        }
+        Ok(())
+    }
+
+    /// Transition this verified quorum into [`CeremonyState::Consumed`] while validating both the
+    /// subject validity window (`issued_at <= now < expires_at`) and any scheduled plan execution
+    /// window (`start_unix_secs <= now < end_unix_secs`), then recording its internally derived
+    /// [`ReplayKey`] in `replay_store`.
+    ///
+    /// Rejects expired or out-of-window witnesses **before** accessing `replay_store` or mutating
+    /// witness state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidTransition`] if already consumed,
+    /// [`ApproverError::Expired`] if `now < issued_at` or `now >= expires_at`,
+    /// [`ApproverError::OutsideExecutionWindow`] if the plan carries a typed execution window that
+    /// does not contain `now`, or [`ApproverError::ReplayDetected`] if the bound replay key was
+    /// already consumed.
+    pub fn consume(
+        &mut self,
+        replay_store: &mut dyn ReplayStore,
+        now: u64,
+    ) -> Result<ReplayKey, ApproverError> {
+        let next = self.state.transition_to(CeremonyState::Consumed)?;
+        self.check_consumption_time(now)?;
         let key = self.replay_key();
         replay_store.consume(key.clone())?;
         self.state = next;
@@ -399,17 +487,19 @@ impl VerifiedQuorum {
 
     /// Transition this verified quorum into [`CeremonyState::Consumed`] after proving that
     /// `expected_key` matches every verified field `(tenant_id, ceremony_id, logical_operation,
-    /// subject_digest)` of this witness and that `issued_at <= now < expires_at`.
+    /// subject_digest)` of this witness and that `now` lies within both the subject validity
+    /// window and any scheduled plan execution window.
     ///
-    /// Rejects key mismatches and expired witnesses **before** accessing `replay_store` or
-    /// mutating witness state.
+    /// Rejects key mismatches and expired/out-of-window witnesses **before** accessing
+    /// `replay_store` or mutating witness state.
     ///
     /// # Errors
     ///
     /// Returns [`ApproverError::MixedSubject`] if `expected_key` diverges on any bound field,
     /// [`ApproverError::InvalidTransition`] if already consumed, [`ApproverError::Expired`] if
-    /// `now < issued_at` or `now >= expires_at`, or [`ApproverError::ReplayDetected`] if already
-    /// recorded in `replay_store`.
+    /// `now < issued_at` or `now >= expires_at`, [`ApproverError::OutsideExecutionWindow`] if
+    /// `now` falls outside the plan's execution window, or [`ApproverError::ReplayDetected`] if
+    /// already recorded in `replay_store`.
     pub fn consume_expected(
         &mut self,
         replay_store: &mut dyn ReplayStore,
@@ -421,13 +511,7 @@ impl VerifiedQuorum {
             return Err(ApproverError::MixedSubject);
         }
         let next = self.state.transition_to(CeremonyState::Consumed)?;
-        if now < self.issued_at || now >= self.expires_at {
-            return Err(ApproverError::Expired {
-                issued_at: self.issued_at,
-                expires_at: self.expires_at,
-                now,
-            });
-        }
+        self.check_consumption_time(now)?;
         replay_store.consume(bound_key)?;
         self.state = next;
         Ok(())
@@ -435,7 +519,7 @@ impl VerifiedQuorum {
 }
 
 fn validate_executor_epoch_floors(
-    fields: &crate::subject::AuthorizationSubjectInput,
+    fields: &AuthorizationSubjectInput,
     policy: &ApprovalPolicy,
     floors: &TrustedEpochFloors,
 ) -> Result<(), ApproverError> {
@@ -491,19 +575,38 @@ fn validate_executor_epoch_floors(
     Ok(())
 }
 
-pub(crate) struct SubjectPolicyExpectations<'a> {
-    pub(crate) logical_operation: &'a str,
-    pub(crate) expected_authority: AuthorityScope,
-    pub(crate) expected_domain: SignatureDomain,
-    pub(crate) expected_approver_set_digest: Sha512Digest,
-    pub(crate) expected_approval_policy_digest: Sha512Digest,
-    pub(crate) min_epochs: TrustedEpochFloors,
-    pub(crate) now: u64,
-    pub(crate) profile_selection: Option<&'a VerifiedProfileSelection>,
-    pub(crate) profile_exception: Option<&'a VerifiedProfileException>,
+/// Shared subject-to-policy compatibility expectations enforced identically by both
+/// [`verify_quorum`] and independent approver ceremony preparation.
+pub struct SubjectPolicyExpectations<'a> {
+    /// Expected logical operation identifier.
+    pub logical_operation: &'a str,
+    /// Expected authority scope.
+    pub expected_authority: AuthorityScope,
+    /// Expected signature domain (`TenantAuthorization` or `TrustRootUpdate`).
+    pub expected_domain: SignatureDomain,
+    /// Pinned SHA-512 digest of the authoritative [`ApproverSetSnapshot`].
+    pub expected_approver_set_digest: Sha512Digest,
+    /// Pinned SHA-512 digest of the authoritative [`ApprovalPolicy`].
+    pub expected_approval_policy_digest: Sha512Digest,
+    /// Independently trusted monotonic epoch floors.
+    pub min_epochs: TrustedEpochFloors,
+    /// Current trusted clock timestamp (seconds since Unix epoch).
+    pub now: u64,
+    /// Optional verified profile selection witness.
+    pub profile_selection: Option<&'a VerifiedProfileSelection>,
+    /// Optional verified profile exception witness.
+    pub profile_exception: Option<&'a VerifiedProfileException>,
+    /// Optional expected governance trust-root binding for `snapshot`.
+    pub expected_trust_root: Option<&'a GovernanceTrustRootBinding>,
 }
 
-pub(crate) fn validate_subject_policy_compatibility(
+/// Enforce complete compatibility between `subject`, `snapshot`, `policy`, and `expected`.
+///
+/// # Errors
+///
+/// Returns [`ApproverError`] if any identity, domain, tenant, digest, trust-root, quorum,
+/// component-order, witness, epoch, or validity check fails.
+pub fn validate_subject_policy_compatibility(
     subject: &AuthorizationSubject,
     snapshot: &ApproverSetSnapshot,
     policy: &ApprovalPolicy,
@@ -523,6 +626,9 @@ pub(crate) fn validate_subject_policy_compatibility(
     if fields.authority != expected.expected_authority {
         return Err(ApproverError::MixedSubject);
     }
+    if fields.signature_domain != expected.expected_domain {
+        return Err(ApproverError::MixedSubject);
+    }
     if p.tenant_id != fields.tenant_id {
         return Err(ApproverError::InvalidPolicy(
             "approval policy tenant_id does not match subject tenant_id",
@@ -531,6 +637,13 @@ pub(crate) fn validate_subject_policy_compatibility(
     if *snapshot.tenant_id() != fields.tenant_id {
         return Err(ApproverError::InvalidEnrollment(
             "approver set snapshot tenant_id does not match subject tenant_id",
+        ));
+    }
+    if let Some(expected_root) = expected.expected_trust_root
+        && snapshot.governance_root_binding() != expected_root
+    {
+        return Err(ApproverError::EnrollmentAuthenticationFailed(
+            "approver set snapshot trust root does not match expected governance trust root",
         ));
     }
     if policy.policy_digest() != expected.expected_approval_policy_digest {
@@ -610,9 +723,11 @@ pub(crate) fn validate_subject_policy_compatibility(
 ///
 /// Enforces every invariant fail-closed:
 /// - `ctx.logical_operation` is a canonical identifier and matches `subject.logical_operation`,
-/// - `subject.authority == ctx.expected_authority`,
+/// - `subject.authority == ctx.expected_authority` and
+///   `subject.signature_domain == ctx.expected_domain`,
 /// - `policy.fields().tenant_id == subject.tenant_id` and
 ///   `snapshot.tenant_id() == &subject.tenant_id`,
+/// - `snapshot.governance_root_binding()` matches `ctx.expected_trust_root` when supplied,
 /// - `subject.approval_policy_digest == policy.policy_digest()` and
 ///   `subject.approval_policy_revision == policy.policy_revision()`,
 /// - `subject.approver_set_digest == snapshot.snapshot_digest()`,
@@ -622,9 +737,11 @@ pub(crate) fn validate_subject_policy_compatibility(
 ///   with identical SHA-512 witness digests,
 /// - `subject.profile_exception_ref` and `ctx.profile_exception` are both absent or both present
 ///   with identical SHA-512 witness digests,
-/// - `plan` matches `subject.tenant_id`, dual plan digests, dual target-scope digests, execution
-///   window digest, content digests, and minimum derived impact class,
-/// - `subject` validity window and all five monotonic epoch floors hold at `ctx.now`,
+/// - `plan` matches `subject.tenant_id`, dual plan digests, dual target-scope digests, typed
+///   execution-window digest, content digests, and minimum derived impact class,
+/// - `ctx.now` satisfies both the subject validity window (`issued_at <= now < expires_at`) and
+///   any scheduled plan execution window (`start_unix_secs <= now < end_unix_secs`),
+/// - all five monotonic epoch floors hold against both `policy` and `ctx.min_epochs`,
 /// - every submitted envelope passes policy-bound strict AND-verification under its enrolled
 ///   active composite key-set,
 /// - every attestation carries `subject_digest == H` and
@@ -634,20 +751,10 @@ pub(crate) fn validate_subject_policy_compatibility(
 /// - multiple envelopes or multiple enrolled keys for the same human count as **one** human vote
 ///   via [`munio_kernel::quorum::evaluate_quorum`].
 ///
-/// # Hardware Trust Boundary
-///
-/// Executor-side verification validates the enrolled custody/non-exportability metadata committed
-/// into [`ApproverSetSnapshot`] and verifies every composite component signature over
-/// [`ApproverAttestation`]. Because [`ApproverAttestation`] does not embed an executor-verifiable
-/// hardware activation assertion or device certificate chain, per-signature PIN/presence
-/// enforcement and hardware non-exportability at signing time rely on trusted enrollment vetting
-/// and a trustworthy hardware device/backend (enforced locally during
-/// [`crate::ceremony::CeremonySession::activate`]).
-///
 /// # Errors
 ///
-/// Returns [`ApproverError`] on any integrity, policy, enrollment, custody, mixed-subject,
-/// self-approval, cryptographic, or quorum defect.
+/// Returns [`ApproverError`] on any integrity, policy, enrollment, trust-root, custody,
+/// execution-window, mixed-subject, self-approval, cryptographic, or quorum defect.
 pub fn verify_quorum(
     subject: &AuthorizationSubject,
     plan: &CompiledPlan,
@@ -673,6 +780,7 @@ pub fn verify_quorum(
             now: ctx.now,
             profile_selection: ctx.profile_selection,
             profile_exception: ctx.profile_exception,
+            expected_trust_root: ctx.expected_trust_root,
         },
     )?;
     if envelopes.len() > MAX_QUORUM_APPROVERS {
@@ -683,9 +791,18 @@ pub fn verify_quorum(
     }
 
     let plan_view = verify_and_render_plan_with_classifier(subject, plan, ctx.impact_classifier)?;
+    if let Some(window) = &plan_view.execution_window
+        && !window.contains(ctx.now)
+    {
+        return Err(ApproverError::OutsideExecutionWindow {
+            start_unix_secs: window.start_unix_secs(),
+            end_unix_secs: window.end_unix_secs(),
+            now: ctx.now,
+        });
+    }
 
     let expected_subject_digest = subject.subject_digest();
-    let mut verified_principals = Vec::with_capacity(envelopes.len());
+    let mut verified_principals = Vec::new();
     let mut verified_unique = BTreeSet::new();
     let mut last_decision: Option<PolicyDecision> = None;
 
@@ -768,4 +885,54 @@ pub fn verify_quorum(
         policy_decision,
         state: CeremonyState::Verified,
     })
+}
+
+#[cfg(test)]
+mod replay_guard_tests {
+    use alloc::string::String;
+
+    use munio_contracts::digest::Sha512Digest;
+    use munio_contracts::ids::TenantId;
+
+    use super::{ReplayGuard, ReplayKey};
+    use crate::error::ApproverError;
+
+    #[test]
+    fn replay_guard_enforces_ceremony_id_and_subject_digest_independently()
+    -> Result<(), ApproverError> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| ApproverError::InvalidSubject("invalid tenant"))?;
+        let mut guard = ReplayGuard::new();
+        let base = ReplayKey {
+            tenant_id: tenant.clone(),
+            ceremony_id: String::from("cer:indep-1"),
+            logical_operation: String::from("op:indep"),
+            subject_digest: Sha512Digest::from_bytes([0x41; 64]),
+        };
+        let same_ceremony_diff_digest = ReplayKey {
+            tenant_id: tenant.clone(),
+            ceremony_id: String::from("cer:indep-1"),
+            logical_operation: String::from("op:indep"),
+            subject_digest: Sha512Digest::from_bytes([0x42; 64]),
+        };
+        let diff_ceremony_same_digest = ReplayKey {
+            tenant_id: tenant,
+            ceremony_id: String::from("cer:indep-2"),
+            logical_operation: String::from("op:indep"),
+            subject_digest: Sha512Digest::from_bytes([0x41; 64]),
+        };
+        assert!(!guard.is_consumed(&base));
+        assert!(guard.consume(base).is_ok());
+        assert!(guard.is_consumed(&same_ceremony_diff_digest));
+        assert!(guard.is_consumed(&diff_ceremony_same_digest));
+        assert!(matches!(
+            guard.consume(same_ceremony_diff_digest),
+            Err(ApproverError::ReplayDetected)
+        ));
+        assert!(matches!(
+            guard.consume(diff_ceremony_same_digest),
+            Err(ApproverError::ReplayDetected)
+        ));
+        Ok(())
+    }
 }

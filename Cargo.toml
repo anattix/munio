@@ -2,6 +2,7 @@
 members = [
     "crates/munio",
     "crates/munio-approver",
+    "crates/munio-approver-verify",
     "crates/munio-authz",
     "crates/munio-authz-ref",
     "crates/munio-bundle",

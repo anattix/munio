@@ -1,7 +1,10 @@
-//! Signer-independent canonical `AuthorizationSubject` and per-human `ApproverAttestation`.
+//! Signer-independent canonical `AuthorizationSubject`, typed `ExecutionWindow`, and per-human
+//! `ApproverAttestation`.
 //!
 //! Every approver commits to the exact same SHA-512 digest `H = sha512(MCJ-1(AuthorizationSubject))`.
-//! Signer identity is never a member of [`AuthorizationSubject`]; instead each human signs an
+//! The subject cryptographically binds the concrete [`SignatureDomain`] (`TenantAuthorization` or
+//! `TrustRootUpdate`) so distinct authorization domains never share a subject digest. Signer
+//! identity is never a member of [`AuthorizationSubject`]; instead each human signs an
 //! [`ApproverAttestation`] carrying `subject_digest = H`, their enrolled composite `key_id`,
 //! `signer_principal_id`, and `enrollment_binding_digest`.
 
@@ -15,7 +18,7 @@ use munio_contracts::digest::{Sha256Digest, Sha512Digest};
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, parse as parse_mcj1};
 use munio_crypto::digest::try_sha512;
-use munio_crypto::registry::AssuranceLabel;
+use munio_crypto::registry::{AssuranceLabel, SignatureDomain};
 use munio_kernel::quorum::MAX_QUORUM_APPROVERS;
 
 use crate::error::ApproverError;
@@ -23,7 +26,7 @@ use crate::error::ApproverError;
 /// Normative schema version for [`AuthorizationSubject`].
 pub const AUTHORIZATION_SUBJECT_SCHEMA_VERSION: &str = "0.1";
 
-/// Normative signature domain bound inside [`AuthorizationSubject`].
+/// Normative default signature domain wire string for standard tenant authorizations.
 pub const AUTHORIZATION_SUBJECT_DOMAIN: &str = "tenant-authorization";
 
 /// Normative attestation domain bound inside every [`ApproverAttestation`].
@@ -179,6 +182,160 @@ impl QuorumSpec {
     }
 }
 
+/// Typed half-open scheduled execution window `[start_unix_secs, end_unix_secs)` parsed from a
+/// compiled plan's `execution_window` field and enforced by executors during quorum verification
+/// and consumption (distinct from the subject's `issued_at`/`expires_at` approval validity).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExecutionWindow {
+    start_unix_secs: u64,
+    end_unix_secs: u64,
+    window_id: Option<String>,
+}
+
+impl ExecutionWindow {
+    /// Construct a validated half-open execution window `[start_unix_secs, end_unix_secs)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidSubject`] if `start_unix_secs >= end_unix_secs`, if either
+    /// bound exceeds the MCJ-1 safe integer range, or if `window_id` is `Some` and not a canonical
+    /// identifier.
+    pub fn new(
+        start_unix_secs: u64,
+        end_unix_secs: u64,
+        window_id: Option<String>,
+    ) -> Result<Self, ApproverError> {
+        if start_unix_secs >= end_unix_secs {
+            return Err(ApproverError::InvalidSubject(
+                "execution_window end_unix_secs must be strictly greater than start_unix_secs",
+            ));
+        }
+        let _ = checked_mcj1_u64(start_unix_secs)?;
+        let _ = checked_mcj1_u64(end_unix_secs)?;
+        if let Some(ref id) = window_id
+            && !is_canonical_identifier(id)
+        {
+            return Err(ApproverError::InvalidSubject(
+                "execution_window window_id must be a canonical identifier",
+            ));
+        }
+        Ok(Self {
+            start_unix_secs,
+            end_unix_secs,
+            window_id,
+        })
+    }
+
+    /// Inclusive start timestamp (seconds since Unix epoch).
+    #[must_use]
+    pub const fn start_unix_secs(&self) -> u64 {
+        self.start_unix_secs
+    }
+
+    /// Exclusive end timestamp (seconds since Unix epoch).
+    #[must_use]
+    pub const fn end_unix_secs(&self) -> u64 {
+        self.end_unix_secs
+    }
+
+    /// Optional canonical window identifier.
+    #[must_use]
+    pub fn window_id(&self) -> Option<&str> {
+        self.window_id.as_deref()
+    }
+
+    /// Return `true` iff `now` falls inside the half-open window
+    /// `[start_unix_secs, end_unix_secs)`.
+    #[must_use]
+    pub const fn contains(&self, now: u64) -> bool {
+        self.start_unix_secs <= now && now < self.end_unix_secs
+    }
+
+    /// Parse a closed-schema [`ExecutionWindow`] from a plan's `execution_window` JSON value.
+    ///
+    /// Accepts `JsonValue::Null` (meaning no scheduled window restriction) or an object containing
+    /// `start_unix_secs` (non-negative safe integer), `end_unix_secs` (non-negative safe integer),
+    /// and optional `window_id` (canonical identifier string). Rejects unknown fields and invalid
+    /// bounds fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidSubject`] on any malformed type, unknown field, negative
+    /// bound, or non-increasing interval.
+    pub fn parse_from_json(value: &JsonValue) -> Result<Option<Self>, ApproverError> {
+        match value {
+            JsonValue::Null => Ok(None),
+            JsonValue::Object(map) => {
+                for key in map.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "start_unix_secs" | "end_unix_secs" | "window_id"
+                    ) {
+                        return Err(ApproverError::InvalidSubject(
+                            "execution_window contains an unrecognized field",
+                        ));
+                    }
+                }
+                let start_unix_secs = required_non_negative_u64(
+                    map,
+                    "start_unix_secs",
+                    "execution_window missing valid non-negative start_unix_secs",
+                )?;
+                let end_unix_secs = required_non_negative_u64(
+                    map,
+                    "end_unix_secs",
+                    "execution_window missing valid non-negative end_unix_secs",
+                )?;
+                let window_id = match map.get("window_id") {
+                    None => None,
+                    Some(JsonValue::String(raw)) => Some(raw.clone()),
+                    Some(_) => {
+                        return Err(ApproverError::InvalidSubject(
+                            "execution_window window_id must be a string",
+                        ));
+                    }
+                };
+                Ok(Some(Self::new(start_unix_secs, end_unix_secs, window_id)?))
+            }
+            _ => Err(ApproverError::InvalidSubject(
+                "execution_window must be a typed window object or null",
+            )),
+        }
+    }
+
+    /// Encode this execution window into its canonical [`JsonValue`] object representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::CanonicalEncode`] if bounds exceed MCJ-1 safe integer range.
+    pub fn to_json_value(&self) -> Result<JsonValue, ApproverError> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            String::from("start_unix_secs"),
+            JsonValue::Int(checked_mcj1_u64(self.start_unix_secs)?),
+        );
+        map.insert(
+            String::from("end_unix_secs"),
+            JsonValue::Int(checked_mcj1_u64(self.end_unix_secs)?),
+        );
+        if let Some(ref id) = self.window_id {
+            map.insert(String::from("window_id"), JsonValue::String(id.clone()));
+        }
+        Ok(JsonValue::Object(map))
+    }
+}
+
+fn required_non_negative_u64(
+    map: &BTreeMap<String, JsonValue>,
+    key: &'static str,
+    err: &'static str,
+) -> Result<u64, ApproverError> {
+    let Some(JsonValue::Int(raw)) = map.get(key) else {
+        return Err(ApproverError::InvalidSubject(err));
+    };
+    u64::try_from(*raw).map_err(|_| ApproverError::InvalidSubject(err))
+}
+
 /// Closed set of subject types that may be attested by an [`ApproverAttestation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttestationSubjectType {
@@ -230,6 +387,9 @@ impl fmt::Display for AttestationSubjectType {
 /// Raw construction parameters for [`AuthorizationSubject`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationSubjectInput {
+    /// Concrete signature domain bound inside the canonical subject (`TenantAuthorization` or
+    /// `TrustRootUpdate`).
+    pub signature_domain: SignatureDomain,
     /// Unique ceremony identifier.
     pub ceremony_id: String,
     /// Canonical logical operation identifier bound cryptographically into the subject.
@@ -292,8 +452,8 @@ pub struct AuthorizationSubjectInput {
 
 /// Validated, immutable, signer-independent authorization subject.
 ///
-/// Any change to any field produces a distinct canonical MCJ-1 encoding and SHA-512 digest,
-/// forcing a fresh hardware approval ceremony.
+/// Any change to any field (including `signature_domain`) produces a distinct canonical MCJ-1
+/// encoding and SHA-512 digest, forcing a fresh hardware approval ceremony.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationSubject {
     input: AuthorizationSubjectInput,
@@ -301,7 +461,12 @@ pub struct AuthorizationSubject {
     subject_digest: Sha512Digest,
 }
 
-pub(crate) fn checked_mcj1_u64(value: u64) -> Result<i64, ApproverError> {
+/// Convert `value` into a validated MCJ-1 safe integer (`0..=MCJ1_MAX_SAFE_INT`).
+///
+/// # Errors
+///
+/// Returns [`ApproverError::CanonicalEncode`] if `value` exceeds `MCJ1_MAX_SAFE_INT`.
+pub fn checked_mcj1_u64(value: u64) -> Result<i64, ApproverError> {
     let as_i64 = i64::try_from(value)
         .map_err(|_| ApproverError::CanonicalEncode("counter exceeds MCJ-1 safe integer range"))?;
     if as_i64 > MCJ1_MAX_SAFE_INT {
@@ -326,11 +491,28 @@ impl AuthorizationSubject {
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::InvalidSubject`] if any field is empty, non-canonical, exceeds
-    /// bounds, has `expires_at <= issued_at`, has duplicate or empty required components, or
-    /// violates assurance-label / exception-ref / profile-selection-ref coupling rules, or
+    /// Returns [`ApproverError::InvalidSubject`] if `signature_domain` is not an authorization
+    /// domain (`TenantAuthorization` or `TrustRootUpdate`), if `TrustRootUpdate` is paired with a
+    /// non-`TrustChange` impact class, if any field is empty, non-canonical, exceeds bounds, has
+    /// `expires_at <= issued_at`, has duplicate or empty required components, or violates
+    /// assurance-label / exception-ref / profile-selection-ref coupling rules, or
     /// [`ApproverError::CanonicalEncode`] if counters exceed the MCJ-1 safe integer range.
     pub fn new(input: AuthorizationSubjectInput) -> Result<Self, ApproverError> {
+        match input.signature_domain {
+            SignatureDomain::TenantAuthorization => {}
+            SignatureDomain::TrustRootUpdate => {
+                if input.impact_class != ImpactClass::TrustChange {
+                    return Err(ApproverError::InvalidSubject(
+                        "trust-root-update domain requires trust-change impact_class",
+                    ));
+                }
+            }
+            _ => {
+                return Err(ApproverError::InvalidSubject(
+                    "signature_domain must be tenant-authorization or trust-root-update",
+                ));
+            }
+        }
         if !is_canonical_identifier(&input.ceremony_id) {
             return Err(ApproverError::InvalidSubject(
                 "ceremony_id must be a canonical identifier",
@@ -451,7 +633,7 @@ fn encode_subject_mcj1(input: &AuthorizationSubjectInput) -> Result<Vec<u8>, App
     );
     map.insert(
         String::from("domain"),
-        JsonValue::String(String::from(AUTHORIZATION_SUBJECT_DOMAIN)),
+        JsonValue::String(String::from(input.signature_domain.as_str())),
     );
     map.insert(
         String::from("ceremony_id"),

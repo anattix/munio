@@ -1,21 +1,21 @@
-//! Typed fail-closed error surface for independent tenant hardware quorum approval ceremonies.
+//! Typed fail-closed error surface for tenant hardware quorum verification and approval
+//! ceremonies.
 
 use core::fmt;
 
 use munio_contracts::ids::MunioExitCode;
 use munio_crypto::registry::CryptoPolicyError;
 use munio_crypto::verify::VerifyError;
-use munio_custody::sign::CustodySignError;
 use munio_kernel::KernelError;
 
-use crate::ceremony::CeremonyState;
+use crate::plan::CeremonyState;
 
 /// Canonical machine error code returned when required approval hardware or a tenant-controlled
 /// post-quantum component is absent (never a silent software fallback).
 pub const HARDWARE_PROFILE_UNAVAILABLE_CODE: &str = "hardware_profile_unavailable";
 
-/// Fail-closed error returned by `munio-approver` subject, enrollment, ceremony, and verification
-/// operations.
+/// Fail-closed error returned by tenant quorum subject, enrollment, plan, ceremony, and
+/// verification operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApproverError {
@@ -23,8 +23,11 @@ pub enum ApproverError {
     InvalidSubject(&'static str),
     /// Approval policy failed validation (for example invalid quorum or disabled separation).
     InvalidPolicy(&'static str),
-    /// Approver enrollment or snapshot failed validation.
+    /// Approver enrollment or snapshot failed structural validation.
     InvalidEnrollment(&'static str),
+    /// Governance signature or hardware device-attestation verification failed for an enrollment
+    /// or approver-set snapshot.
+    EnrollmentAuthenticationFailed(&'static str),
     /// Requested ceremony lifecycle transition is not permitted from the current state.
     InvalidTransition {
         /// Current ceremony state.
@@ -42,12 +45,21 @@ pub enum ApproverError {
     PolicyDigestMismatch,
     /// Recomputed `approver_set_digest` did not match `AuthorizationSubject`.
     ApproverSetDigestMismatch,
-    /// Subject timestamp window is not active at `now` or exceeded policy validity bounds.
+    /// Subject timestamp validity window is not active at `now` or exceeded policy validity bounds.
     Expired {
         /// Subject issuance timestamp (seconds since Unix epoch).
         issued_at: u64,
         /// Subject expiry timestamp (seconds since Unix epoch).
         expires_at: u64,
+        /// Observed trusted clock timestamp (seconds since Unix epoch).
+        now: u64,
+    },
+    /// Current trusted execution time falls outside the plan's typed maintenance/execution window.
+    OutsideExecutionWindow {
+        /// Inclusive execution window start timestamp (seconds since Unix epoch).
+        start_unix_secs: u64,
+        /// Exclusive execution window end timestamp (seconds since Unix epoch).
+        end_unix_secs: u64,
         /// Observed trusted clock timestamp (seconds since Unix epoch).
         now: u64,
     },
@@ -88,8 +100,8 @@ pub enum ApproverError {
     CryptoPolicy(CryptoPolicyError),
     /// Strict composite AND-signature verification failed.
     SignatureVerify(VerifyError),
-    /// Custody-side co-signature signing failed.
-    CustodySign(CustodySignError),
+    /// Signing backend failed while producing a component signature.
+    SigningFailed(&'static str),
     /// Pure planning kernel quorum evaluation returned an error.
     Kernel(KernelError),
     /// Canonical MCJ-1 serialization or digest computation failed.
@@ -106,11 +118,13 @@ impl ApproverError {
             | Self::InvalidEnrollment(_)
             | Self::CanonicalEncode(_) => MunioExitCode::ValidationError,
             Self::InvalidTransition { .. } | Self::ReplayDetected => MunioExitCode::Conflict,
-            Self::Expired { .. }
+            Self::EnrollmentAuthenticationFailed(_)
+            | Self::Expired { .. }
             | Self::ApproverNotEnrolled
             | Self::KeyRevoked
             | Self::ActivationRequired(_) => MunioExitCode::AuthDenied,
-            Self::RequesterSelfApproval
+            Self::OutsideExecutionWindow { .. }
+            | Self::RequesterSelfApproval
             | Self::CustodyViolation(_)
             | Self::QuorumNotMet { .. }
             | Self::Kernel(_) => MunioExitCode::PolicyRefused,
@@ -124,7 +138,7 @@ impl ApproverError {
             | Self::AttestationMalformed(_)
             | Self::CryptoPolicy(_)
             | Self::SignatureVerify(_)
-            | Self::CustodySign(_) => MunioExitCode::CryptoProfileUnavailable,
+            | Self::SigningFailed(_) => MunioExitCode::CryptoProfileUnavailable,
         }
     }
 
@@ -144,6 +158,9 @@ impl fmt::Display for ApproverError {
             Self::InvalidSubject(reason) => write!(f, "invalid authorization subject: {reason}"),
             Self::InvalidPolicy(reason) => write!(f, "invalid approval policy: {reason}"),
             Self::InvalidEnrollment(reason) => write!(f, "invalid approver enrollment: {reason}"),
+            Self::EnrollmentAuthenticationFailed(reason) => {
+                write!(f, "approver enrollment authentication failed: {reason}")
+            }
             Self::InvalidTransition { from, to } => write!(
                 f,
                 "invalid approval ceremony state transition from `{from}` to `{to}`"
@@ -170,6 +187,14 @@ impl fmt::Display for ApproverError {
             } => write!(
                 f,
                 "authorization subject not active at timestamp {now} (valid window [{issued_at}, {expires_at}))"
+            ),
+            Self::OutsideExecutionWindow {
+                start_unix_secs,
+                end_unix_secs,
+                now,
+            } => write!(
+                f,
+                "execution timestamp {now} is outside scheduled execution window [{start_unix_secs}, {end_unix_secs})"
             ),
             Self::EpochRegression {
                 field,
@@ -205,7 +230,7 @@ impl fmt::Display for ApproverError {
             ),
             Self::CryptoPolicy(err) => write!(f, "cryptographic policy refusal: {err}"),
             Self::SignatureVerify(err) => write!(f, "signature verification failed: {err}"),
-            Self::CustodySign(err) => write!(f, "custody signing failed: {err}"),
+            Self::SigningFailed(reason) => write!(f, "signing backend failed: {reason}"),
             Self::Kernel(err) => write!(f, "kernel quorum evaluation failed: {err}"),
             Self::CanonicalEncode(reason) => write!(f, "canonical encoding failed: {reason}"),
         }
@@ -217,11 +242,11 @@ impl core::error::Error for ApproverError {
         match self {
             Self::CryptoPolicy(err) => Some(err),
             Self::SignatureVerify(err) => Some(err),
-            Self::CustodySign(err) => Some(err),
             Self::Kernel(err) => Some(err),
             Self::InvalidSubject(_)
             | Self::InvalidPolicy(_)
             | Self::InvalidEnrollment(_)
+            | Self::EnrollmentAuthenticationFailed(_)
             | Self::InvalidTransition { .. }
             | Self::HardwareProfileUnavailable(_)
             | Self::PlanDigestMismatch
@@ -229,6 +254,7 @@ impl core::error::Error for ApproverError {
             | Self::PolicyDigestMismatch
             | Self::ApproverSetDigestMismatch
             | Self::Expired { .. }
+            | Self::OutsideExecutionWindow { .. }
             | Self::EpochRegression { .. }
             | Self::RequesterSelfApproval
             | Self::ApproverNotEnrolled
@@ -239,6 +265,7 @@ impl core::error::Error for ApproverError {
             | Self::MixedSubject
             | Self::AttestationMalformed(_)
             | Self::QuorumNotMet { .. }
+            | Self::SigningFailed(_)
             | Self::CanonicalEncode(_) => None,
         }
     }

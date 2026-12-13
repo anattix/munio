@@ -13,9 +13,18 @@ dependencies = [
 name = "munio-approver"
 version = "0.1.0"
 dependencies = [
+ "munio-approver-verify",
  "munio-contracts",
  "munio-crypto",
  "munio-custody",
+]
+
+[[package]]
+name = "munio-approver-verify"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
  "munio-kernel",
 ]
 

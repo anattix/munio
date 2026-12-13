@@ -1,12 +1,17 @@
-//! Approver key custody, immutable principal-sorted enrollment snapshots, and pinned approval
-//! policies.
+//! Approver key custody, authenticated hardware-attested enrollment records, immutable
+//! principal-sorted enrollment snapshots, and pinned approval policies.
 //!
 //! Classical approval keys remain non-exportable hardware keys (`HardwareToken` or `TenantHsm`).
 //! Post-quantum components may reside in a tenant-controlled HSM or an explicitly labeled
 //! tenant-local sealed signing service (`TenantLocalSealedSoftware`). Management-plane software
 //! custody is unconditionally refused.
+//!
+//! Every [`ApproverSetSnapshot`] must be constructed via [`ApproverSetSnapshot::verify_signed`]
+//! from [`VerifiedApproverEnrollment`] records whose hardware device-attestation chains and
+//! governance co-signatures verified cleanly under an authoritative [`GovernanceTrustRoot`].
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -16,8 +21,15 @@ use munio_contracts::envelope_frame::check_component_order;
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::{try_sha256, try_sha512};
-use munio_crypto::registry::{AssuranceLabel, CryptoProfile, SignatureSuite};
-use munio_crypto::verify::TrustedComponentKey;
+use munio_crypto::registry::{
+    AssuranceLabel, CryptoProfile, GovernanceTrustRootBinding, SignatureDomain, SignatureSuite,
+    VerifiedProfileSelection,
+};
+use munio_crypto::roles::SignatureVerifier;
+use munio_crypto::verify::{
+    CoSignatureEnvelope, GovernanceTrustRoot, PolicyVerifyError, TrustedComponentKey,
+    verify_cosignature_envelope_with_policy,
+};
 
 use crate::error::ApproverError;
 use crate::subject::{QuorumSpec, checked_mcj1_u64};
@@ -31,11 +43,22 @@ pub const APPROVER_OBJECT_SCHEMA_VERSION: &str = "0.1";
 /// Normative domain-separation string for [`ApproverEnrollment`] binding digests.
 pub const ENROLLMENT_BINDING_DOMAIN: &str = "munio/auth01/enrollment/01";
 
+/// Normative domain-separation string for governance-authenticated [`SignedApproverEnrollment`]
+/// records.
+pub const ENROLLMENT_AUTH_DOMAIN: &str = "munio/auth01/enrollment-auth/01";
+
 /// Normative domain-separation string for [`ApproverSetSnapshot`] digests.
 pub const APPROVER_SET_DOMAIN: &str = "munio/auth01/approver-set/01";
 
+/// Normative domain-separation string for governance-authenticated [`ApproverSetSnapshot`]
+/// envelopes.
+pub const APPROVER_SET_AUTH_DOMAIN: &str = "munio/auth01/approver-set-auth/01";
+
 /// Normative domain-separation string for [`ApprovalPolicy`] digests.
 pub const APPROVAL_POLICY_DOMAIN: &str = "munio/auth01/approval-policy/01";
+
+/// Normative domain-separation string for [`HardwareDeviceAttestationEvidence`] digests.
+pub const DEVICE_ATTESTATION_DOMAIN: &str = "munio/auth01/device-attestation/01";
 
 /// Recorded real custody origin of a single signature component key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -203,15 +226,6 @@ impl HardwareActivationPolicy {
 }
 
 /// Enrolled public key material and real custody metadata for a single signature component.
-///
-/// # Trust Boundary
-///
-/// `custody` and `certified_non_exportable` record hardware-custody assertions validated at
-/// enrollment time and committed into [`ApproverEnrollment::binding_digest`] and
-/// [`ApproverSetSnapshot::snapshot_digest`]. Because [`crate::subject::ApproverAttestation`]
-/// does not carry an executor-verifiable hardware activation assertion or device attestation
-/// certificate chain, execution-time hardware provenance and per-signature PIN/presence
-/// enforcement rely on trusted enrollment vetting and a trustworthy hardware device/backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrolledComponentKey {
     /// Canonical algorithm identifier matching the suite's component slot.
@@ -226,7 +240,163 @@ pub struct EnrolledComponentKey {
     pub certified_non_exportable: bool,
 }
 
+/// Device-attestation certificate chain and statement proving that an enrolled hardware component
+/// key was generated and remains non-exportable inside a certified hardware token or tenant HSM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareDeviceAttestationEvidence {
+    /// Component algorithm matching the enrolled hardware component.
+    pub component_algorithm: String,
+    /// Component key identifier matching the enrolled hardware component.
+    pub component_key_id: String,
+    /// Canonical attestation format identifier (for example `"piv-x509"`, `"fido2-packed"`, or
+    /// `"hsm-key-attestation"`).
+    pub attestation_format: String,
+    /// Ordered DER-encoded certificate chain from leaf device attestation cert to trust anchor.
+    pub certificate_chain_der: Vec<Vec<u8>>,
+    /// Raw hardware attestation statement binding the enrolled public key and non-exportability.
+    pub attestation_statement: Vec<u8>,
+}
+
+impl HardwareDeviceAttestationEvidence {
+    /// Validate structural invariants of this device attestation evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::EnrollmentAuthenticationFailed`] if any identifier is non-canonical,
+    /// the certificate chain is empty or contains an empty certificate, or the attestation
+    /// statement is empty.
+    pub fn validate_structure(&self) -> Result<(), ApproverError> {
+        if !is_canonical_identifier(&self.component_algorithm) {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "device attestation component_algorithm must be a canonical identifier",
+            ));
+        }
+        if !is_canonical_identifier(&self.component_key_id) {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "device attestation component_key_id must be a canonical identifier",
+            ));
+        }
+        if !is_canonical_identifier(&self.attestation_format) {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "device attestation format must be a canonical identifier",
+            ));
+        }
+        if self.certificate_chain_der.is_empty()
+            || self.certificate_chain_der.iter().any(Vec::is_empty)
+        {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "device attestation certificate chain cannot be empty or contain empty certificates",
+            ));
+        }
+        if self.attestation_statement.is_empty() {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "device attestation statement cannot be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Compute the deterministic SHA-512 digest committing the attestation format, ordered
+    /// certificate chain digests, and attestation statement digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::EnrollmentAuthenticationFailed`] if structure validation fails, or
+    /// [`ApproverError::CanonicalEncode`] if canonical serialization or hashing fails.
+    pub fn evidence_digest(&self) -> Result<Sha512Digest, ApproverError> {
+        self.validate_structure()?;
+        let mut cert_digests = Vec::new();
+        for cert in &self.certificate_chain_der {
+            let digest = try_sha512(cert).map_err(|_| {
+                ApproverError::CanonicalEncode("failed to hash device attestation certificate")
+            })?;
+            cert_digests.push(JsonValue::String(format!("sha512:{}", digest.to_hex())));
+        }
+        let stmt_digest = try_sha512(&self.attestation_statement).map_err(|_| {
+            ApproverError::CanonicalEncode("failed to hash device attestation statement")
+        })?;
+        let mut map = BTreeMap::new();
+        map.insert(
+            String::from("schema_version"),
+            JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
+        );
+        map.insert(
+            String::from("domain"),
+            JsonValue::String(String::from(DEVICE_ATTESTATION_DOMAIN)),
+        );
+        map.insert(
+            String::from("component_algorithm"),
+            JsonValue::String(self.component_algorithm.clone()),
+        );
+        map.insert(
+            String::from("component_key_id"),
+            JsonValue::String(self.component_key_id.clone()),
+        );
+        map.insert(
+            String::from("attestation_format"),
+            JsonValue::String(self.attestation_format.clone()),
+        );
+        map.insert(
+            String::from("certificate_chain_sha512"),
+            JsonValue::Array(cert_digests),
+        );
+        map.insert(
+            String::from("attestation_statement_sha512"),
+            JsonValue::String(format!("sha512:{}", stmt_digest.to_hex())),
+        );
+        let canonical = JsonValue::Object(map).to_canonical_string().map_err(|_| {
+            ApproverError::CanonicalEncode("failed to serialize device attestation evidence")
+        })?;
+        try_sha512(canonical.as_bytes()).map_err(|_| {
+            ApproverError::CanonicalEncode("failed to hash device attestation evidence")
+        })
+    }
+}
+
+/// Cryptographic verifier validating hardware device-attestation certificate chains and
+/// non-exportability statements during approver enrollment authentication.
+pub trait DeviceAttestationVerifier {
+    /// Verify that `evidence` proves `component.public_key` resides non-exportably in a trusted
+    /// hardware device matching `component.custody` for `(tenant_id, principal_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::EnrollmentAuthenticationFailed`] if certificate chain validation,
+    /// root trust, public-key binding, or non-exportability verification fails.
+    fn verify_device_attestation(
+        &self,
+        tenant_id: &TenantId,
+        principal_id: &PrincipalId,
+        component: &EnrolledComponentKey,
+        evidence: &HardwareDeviceAttestationEvidence,
+    ) -> Result<(), ApproverError>;
+}
+
+/// Default fail-closed [`DeviceAttestationVerifier`] that refuses all enrollments until an
+/// authentic hardware attestation verifier is supplied.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FailClosedDeviceAttestationVerifier;
+
+impl DeviceAttestationVerifier for FailClosedDeviceAttestationVerifier {
+    fn verify_device_attestation(
+        &self,
+        _tenant_id: &TenantId,
+        _principal_id: &PrincipalId,
+        _component: &EnrolledComponentKey,
+        _evidence: &HardwareDeviceAttestationEvidence,
+    ) -> Result<(), ApproverError> {
+        Err(ApproverError::EnrollmentAuthenticationFailed(
+            "no hardware device-attestation verifier configured",
+        ))
+    }
+}
+
 /// Single enrolled composite key-set bound to one canonical human principal.
+///
+/// Constructing an [`ApproverEnrollment`] validates structure and baseline custody invariants, but
+/// does **not** authenticate governance authority or hardware device-attestation chains. To admit
+/// an enrollment into an [`ApproverSetSnapshot`], wrap it in [`SignedApproverEnrollment`] and
+/// authenticate it through [`VerifiedApproverEnrollment::verify`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApproverEnrollment {
     principal_id: PrincipalId,
@@ -387,9 +557,229 @@ impl ApproverEnrollment {
     }
 }
 
+/// Encode the canonical MCJ-1 governance-authentication subject signed under
+/// [`SignatureDomain::TrustRootUpdate`] for a [`SignedApproverEnrollment`].
+///
+/// Commits `tenant_id`, `governance_root_epoch`, `enrollment.binding_digest()`,
+/// `enrollment.is_revoked()`, and the ordered [`HardwareDeviceAttestationEvidence`] digests for
+/// every hardware-backed component.
+///
+/// # Errors
+///
+/// Returns [`ApproverError::InvalidEnrollment`] if `tenant_id` is nil,
+/// [`ApproverError::EnrollmentAuthenticationFailed`] if device attestations do not match the
+/// enrolled hardware-backed components in exact order, or [`ApproverError::CanonicalEncode`] if
+/// canonical encoding fails.
+pub fn encode_enrollment_auth_subject(
+    tenant_id: &TenantId,
+    governance_root_epoch: u64,
+    enrollment: &ApproverEnrollment,
+    device_attestations: &[HardwareDeviceAttestationEvidence],
+) -> Result<Vec<u8>, ApproverError> {
+    if tenant_id.is_nil() {
+        return Err(ApproverError::InvalidEnrollment(
+            "enrollment authentication tenant_id cannot be the nil UUID",
+        ));
+    }
+    let hw_components: Vec<&EnrolledComponentKey> = enrollment
+        .components()
+        .iter()
+        .filter(|c| c.custody.is_hardware_backed())
+        .collect();
+    if device_attestations.len() != hw_components.len() {
+        return Err(ApproverError::EnrollmentAuthenticationFailed(
+            "device attestation count must match enrolled hardware-backed components",
+        ));
+    }
+    let mut attestation_entries = Vec::new();
+    for (comp, evidence) in hw_components.iter().zip(device_attestations.iter()) {
+        evidence.validate_structure()?;
+        if evidence.component_algorithm != comp.algorithm
+            || evidence.component_key_id != comp.key_id
+        {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "device attestation component identity does not match enrolled hardware component",
+            ));
+        }
+        let digest = evidence.evidence_digest()?;
+        let mut entry = BTreeMap::new();
+        entry.insert(
+            String::from("component_algorithm"),
+            JsonValue::String(comp.algorithm.clone()),
+        );
+        entry.insert(
+            String::from("component_key_id"),
+            JsonValue::String(comp.key_id.clone()),
+        );
+        entry.insert(
+            String::from("evidence_sha512"),
+            JsonValue::String(format!("sha512:{}", digest.to_hex())),
+        );
+        attestation_entries.push(JsonValue::Object(entry));
+    }
+
+    let mut map = BTreeMap::new();
+    map.insert(
+        String::from("schema_version"),
+        JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
+    );
+    map.insert(
+        String::from("domain"),
+        JsonValue::String(String::from(ENROLLMENT_AUTH_DOMAIN)),
+    );
+    map.insert(
+        String::from("tenant_id"),
+        JsonValue::String(String::from(tenant_id.as_str())),
+    );
+    map.insert(
+        String::from("governance_root_epoch"),
+        JsonValue::Int(checked_mcj1_u64(governance_root_epoch)?),
+    );
+    map.insert(
+        String::from("enrollment_binding_digest"),
+        JsonValue::String(format!("sha512:{}", enrollment.binding_digest().to_hex())),
+    );
+    map.insert(
+        String::from("revoked"),
+        JsonValue::Bool(enrollment.is_revoked()),
+    );
+    map.insert(
+        String::from("device_attestations"),
+        JsonValue::Array(attestation_entries),
+    );
+    let canonical = JsonValue::Object(map).to_canonical_string().map_err(|_| {
+        ApproverError::CanonicalEncode("failed to serialize enrollment auth subject")
+    })?;
+    Ok(canonical.into_bytes())
+}
+
+/// Governance-signed enrollment bundle carrying the enrolled key-set, hardware device-attestation
+/// chains for every hardware-backed component, and the governance [`CoSignatureEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedApproverEnrollment {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Structurally validated enrolled composite key-set.
+    pub enrollment: ApproverEnrollment,
+    /// Hardware device-attestation chains in exact order of hardware-backed components.
+    pub device_attestations: Vec<HardwareDeviceAttestationEvidence>,
+    /// Governance co-signature over [`encode_enrollment_auth_subject`] under
+    /// [`SignatureDomain::TrustRootUpdate`].
+    pub governance_envelope: CoSignatureEnvelope,
+}
+
+/// Opaque, non-forgeable enrollment witness constructible exclusively by
+/// [`VerifiedApproverEnrollment::verify`] after verifying both hardware device-attestation chains
+/// and the governance trust-root co-signature.
+///
+/// ```compile_fail
+/// use munio_approver_verify::enrollment::VerifiedApproverEnrollment;
+///
+/// fn cannot_forge(v: VerifiedApproverEnrollment) {
+///     let _ = VerifiedApproverEnrollment { ..v };
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedApproverEnrollment {
+    tenant_id: TenantId,
+    governance_root_binding: GovernanceTrustRootBinding,
+    enrollment: ApproverEnrollment,
+}
+
+impl VerifiedApproverEnrollment {
+    /// Authenticate a [`SignedApproverEnrollment`] against `trust_root`, verifying every
+    /// hardware-backed component's device-attestation chain through `device_verifier` and the
+    /// governance [`CoSignatureEnvelope`] through policy-bound strict AND-verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidEnrollment`] if `tenant_id` is nil,
+    /// [`ApproverError::CryptoPolicy`] if `munio-crypto` policy validation refuses the governance
+    /// suite/epoch/selection combination, or [`ApproverError::EnrollmentAuthenticationFailed`] if
+    /// device attestation verification, canonical subject binding, or governance co-signature
+    /// verification fails.
+    pub fn verify(
+        signed: SignedApproverEnrollment,
+        trust_root: &GovernanceTrustRoot,
+        profile_epoch: u64,
+        profile_selection: Option<&VerifiedProfileSelection>,
+        device_verifier: &dyn DeviceAttestationVerifier,
+        signature_verifier: &dyn SignatureVerifier,
+    ) -> Result<Self, ApproverError> {
+        let expected_subject = encode_enrollment_auth_subject(
+            &signed.tenant_id,
+            trust_root.root_epoch(),
+            &signed.enrollment,
+            &signed.device_attestations,
+        )?;
+        let hw_components: Vec<&EnrolledComponentKey> = signed
+            .enrollment
+            .components()
+            .iter()
+            .filter(|c| c.custody.is_hardware_backed())
+            .collect();
+        for (comp, evidence) in hw_components.iter().zip(signed.device_attestations.iter()) {
+            device_verifier.verify_device_attestation(
+                &signed.tenant_id,
+                signed.enrollment.principal_id(),
+                comp,
+                evidence,
+            )?;
+        }
+        if signed.governance_envelope.canonical_subject != expected_subject {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "enrollment governance envelope subject does not match authenticated enrollment",
+            ));
+        }
+        let governance_binding = trust_root.binding();
+        let _ = verify_cosignature_envelope_with_policy(
+            &signed.governance_envelope,
+            trust_root.governance_suite().profile(),
+            SignatureDomain::TrustRootUpdate,
+            trust_root.governance_suite(),
+            profile_epoch,
+            profile_selection,
+            None,
+            Some(&governance_binding),
+            None,
+            trust_root.trusted_keys(),
+            signature_verifier,
+        )
+        .map_err(|err| match err {
+            PolicyVerifyError::Policy(policy_err) => ApproverError::CryptoPolicy(policy_err),
+            _ => ApproverError::EnrollmentAuthenticationFailed(
+                "enrollment governance signature verification failed",
+            ),
+        })?;
+        Ok(Self {
+            tenant_id: signed.tenant_id,
+            governance_root_binding: governance_binding,
+            enrollment: signed.enrollment,
+        })
+    }
+
+    /// Owning tenant identifier authenticated by the governance signer.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Governance trust-root binding that authenticated this enrollment.
+    #[must_use]
+    pub const fn governance_root_binding(&self) -> &GovernanceTrustRootBinding {
+        &self.governance_root_binding
+    }
+
+    /// Verified [`ApproverEnrollment`] record.
+    #[must_use]
+    pub const fn enrollment(&self) -> &ApproverEnrollment {
+        &self.enrollment
+    }
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::new();
     for &b in bytes {
         out.push(char::from(HEX[usize::from(b >> 4)]));
         out.push(char::from(HEX[usize::from(b & 0x0f)]));
@@ -477,10 +867,174 @@ fn compute_enrollment_binding(
     Ok((bytes, digest))
 }
 
-/// Immutable, tenant-bound, stable-principal-sorted snapshot of enrolled approver key-sets.
+fn canonicalize_snapshot_enrollments(
+    tenant_id: &TenantId,
+    mut enrollments: Vec<ApproverEnrollment>,
+) -> Result<(Vec<ApproverEnrollment>, usize, Vec<u8>, Sha512Digest), ApproverError> {
+    if tenant_id.is_nil() {
+        return Err(ApproverError::InvalidEnrollment(
+            "approver set snapshot tenant_id cannot be the nil UUID",
+        ));
+    }
+    if enrollments.is_empty() {
+        return Err(ApproverError::InvalidEnrollment(
+            "approver set snapshot cannot be empty",
+        ));
+    }
+    enrollments.sort_by(|a, b| {
+        a.principal_id
+            .cmp(&b.principal_id)
+            .then_with(|| a.key_id.cmp(&b.key_id))
+    });
+
+    let mut seen_key_ids = BTreeSet::new();
+    let mut seen_component_key_ids = BTreeSet::new();
+    let mut seen_component_public_keys = BTreeSet::new();
+    let mut eligible_humans = BTreeSet::new();
+    for enrollment in &enrollments {
+        if !seen_key_ids.insert(enrollment.key_id.as_str()) {
+            return Err(ApproverError::InvalidEnrollment(
+                "duplicate composite key_id in approver set snapshot",
+            ));
+        }
+        for component in &enrollment.components {
+            if !seen_component_key_ids.insert(component.key_id.as_str()) {
+                return Err(ApproverError::InvalidEnrollment(
+                    "duplicate component key_id across enrollments in approver set snapshot",
+                ));
+            }
+            if !seen_component_public_keys.insert((
+                component.algorithm.as_str(),
+                component.public_key.as_slice(),
+            )) {
+                return Err(ApproverError::InvalidEnrollment(
+                    "duplicate component public key across enrollments in approver set snapshot",
+                ));
+            }
+        }
+        if !enrollment.revoked {
+            eligible_humans.insert(enrollment.principal_id.as_str());
+        }
+    }
+    if eligible_humans.is_empty() {
+        return Err(ApproverError::InvalidEnrollment(
+            "approver set snapshot must contain at least one non-revoked human",
+        ));
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        String::from("schema_version"),
+        JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
+    );
+    root.insert(
+        String::from("domain"),
+        JsonValue::String(String::from(APPROVER_SET_DOMAIN)),
+    );
+    root.insert(
+        String::from("tenant_id"),
+        JsonValue::String(String::from(tenant_id.as_str())),
+    );
+    root.insert(
+        String::from("enrollments"),
+        JsonValue::Array(
+            enrollments
+                .iter()
+                .map(|e| {
+                    enrollment_json(
+                        &e.principal_id,
+                        &e.key_id,
+                        e.suite,
+                        &e.components,
+                        Some(e.revoked),
+                    )
+                })
+                .collect(),
+        ),
+    );
+    let canonical = JsonValue::Object(root)
+        .to_canonical_string()
+        .map_err(|_| ApproverError::CanonicalEncode("failed to serialize approver snapshot"))?;
+    let canonical_bytes = canonical.into_bytes();
+    let snapshot_digest = try_sha512(&canonical_bytes)
+        .map_err(|_| ApproverError::CanonicalEncode("failed to hash approver snapshot"))?;
+
+    let distinct_eligible_humans = eligible_humans.len();
+    drop(eligible_humans);
+    drop(seen_component_public_keys);
+    drop(seen_component_key_ids);
+    drop(seen_key_ids);
+
+    Ok((
+        enrollments,
+        distinct_eligible_humans,
+        canonical_bytes,
+        snapshot_digest,
+    ))
+}
+
+/// Encode the canonical MCJ-1 governance-authentication subject signed under
+/// [`SignatureDomain::TrustRootUpdate`] to authenticate an [`ApproverSetSnapshot`].
+///
+/// # Errors
+///
+/// Returns [`ApproverError::InvalidEnrollment`] if `tenant_id` is nil, or
+/// [`ApproverError::CanonicalEncode`] if canonical serialization fails.
+pub fn encode_approver_set_auth_subject(
+    tenant_id: &TenantId,
+    governance_root_epoch: u64,
+    snapshot_digest: Sha512Digest,
+) -> Result<Vec<u8>, ApproverError> {
+    if tenant_id.is_nil() {
+        return Err(ApproverError::InvalidEnrollment(
+            "approver set authentication tenant_id cannot be the nil UUID",
+        ));
+    }
+    let mut map = BTreeMap::new();
+    map.insert(
+        String::from("schema_version"),
+        JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
+    );
+    map.insert(
+        String::from("domain"),
+        JsonValue::String(String::from(APPROVER_SET_AUTH_DOMAIN)),
+    );
+    map.insert(
+        String::from("tenant_id"),
+        JsonValue::String(String::from(tenant_id.as_str())),
+    );
+    map.insert(
+        String::from("governance_root_epoch"),
+        JsonValue::Int(checked_mcj1_u64(governance_root_epoch)?),
+    );
+    map.insert(
+        String::from("approver_set_digest"),
+        JsonValue::String(format!("sha512:{}", snapshot_digest.to_hex())),
+    );
+    let canonical = JsonValue::Object(map).to_canonical_string().map_err(|_| {
+        ApproverError::CanonicalEncode("failed to serialize approver set auth subject")
+    })?;
+    Ok(canonical.into_bytes())
+}
+
+/// Immutable, governance-authenticated, tenant-bound, stable-principal-sorted snapshot of
+/// hardware-attested approver key-sets.
+///
+/// Constructible exclusively via [`ApproverSetSnapshot::verify_signed`], preventing callers from
+/// injecting unauthenticated enrollments or unsigned approver sets into verification or ceremony
+/// flows:
+///
+/// ```compile_fail
+/// use munio_approver_verify::enrollment::ApproverSetSnapshot;
+///
+/// fn cannot_forge(s: ApproverSetSnapshot) {
+///     let _ = ApproverSetSnapshot { ..s };
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApproverSetSnapshot {
     tenant_id: TenantId,
+    governance_root_binding: GovernanceTrustRootBinding,
     enrollments: Vec<ApproverEnrollment>,
     distinct_eligible_humans: usize,
     canonical_bytes: Vec<u8>,
@@ -488,122 +1042,103 @@ pub struct ApproverSetSnapshot {
 }
 
 impl ApproverSetSnapshot {
-    /// Construct a canonical tenant-bound snapshot sorted stably by `(principal_id, key_id)`.
+    /// Compute the deterministic canonical MCJ-1 bytes and SHA-512 `approver_set_digest` for
+    /// `(tenant_id, enrollments)` prior to governance signing.
     ///
-    /// Enforces a non-nil `tenant_id`, globally unique composite `key_id` values, globally unique
-    /// component `key_id` values, and globally unique component `(algorithm, public_key)` pairs
-    /// across **all** enrollments (both active and revoked, preventing hardware-identity aliasing
-    /// and revocation-alias bypasses), and computes `approver_set_digest` as
-    /// `sha512(MCJ-1(snapshot))` with `tenant_id` cryptographically committed inside the digest.
-    /// Multiple distinct keys bound to the same human principal are allowed and collapse to a
-    /// single distinct eligible human for quorum counting.
+    /// This helper validates uniqueness and active-human invariants without minting an
+    /// authenticated [`ApproverSetSnapshot`].
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::InvalidEnrollment`] if `tenant_id` is nil, `enrollments` is empty,
-    /// contains duplicate composite `key_id` values, reuses any component `key_id` or
-    /// `(algorithm, public_key)` across enrollments (including revoked entries), or has zero
-    /// active (non-revoked) eligible humans.
-    pub fn new(
-        tenant_id: TenantId,
-        mut enrollments: Vec<ApproverEnrollment>,
-    ) -> Result<Self, ApproverError> {
-        if tenant_id.is_nil() {
-            return Err(ApproverError::InvalidEnrollment(
-                "approver set snapshot tenant_id cannot be the nil UUID",
-            ));
-        }
-        if enrollments.is_empty() {
-            return Err(ApproverError::InvalidEnrollment(
-                "approver set snapshot cannot be empty",
-            ));
-        }
-        enrollments.sort_by(|a, b| {
-            a.principal_id
-                .cmp(&b.principal_id)
-                .then_with(|| a.key_id.cmp(&b.key_id))
-        });
+    /// Returns [`ApproverError::InvalidEnrollment`] or [`ApproverError::CanonicalEncode`] on any
+    /// structural or encoding defect.
+    pub fn canonical_snapshot_bytes(
+        tenant_id: &TenantId,
+        enrollments: Vec<ApproverEnrollment>,
+    ) -> Result<(Vec<u8>, Sha512Digest), ApproverError> {
+        let (_, _, canonical_bytes, snapshot_digest) =
+            canonicalize_snapshot_enrollments(tenant_id, enrollments)?;
+        Ok((canonical_bytes, snapshot_digest))
+    }
 
-        let mut seen_key_ids = BTreeSet::new();
-        let mut seen_component_key_ids = BTreeSet::new();
-        let mut seen_component_public_keys = BTreeSet::new();
-        let mut eligible_humans = BTreeSet::new();
-        for enrollment in &enrollments {
-            if !seen_key_ids.insert(enrollment.key_id.as_str()) {
-                return Err(ApproverError::InvalidEnrollment(
-                    "duplicate composite key_id in approver set snapshot",
+    /// Construct a governance-authenticated, tenant-bound snapshot sorted stably by
+    /// `(principal_id, key_id)` from individually verified [`VerifiedApproverEnrollment`] records.
+    ///
+    /// Enforces:
+    /// - non-nil `tenant_id`,
+    /// - every [`VerifiedApproverEnrollment`] matches `tenant_id` and `trust_root.binding()`,
+    /// - globally unique composite `key_id`, component `key_id`, and component
+    ///   `(algorithm, public_key)` across all enrollments (active and revoked),
+    /// - at least one non-revoked human principal, and
+    /// - valid governance co-signature (`snapshot_governance_envelope`) over
+    ///   [`encode_approver_set_auth_subject`] under `trust_root` and
+    ///   [`SignatureDomain::TrustRootUpdate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApproverError::InvalidEnrollment`] on structural defects,
+    /// [`ApproverError::CryptoPolicy`] if `munio-crypto` policy validation refuses the governance
+    /// suite/epoch/selection combination, or [`ApproverError::EnrollmentAuthenticationFailed`] if
+    /// any enrollment tenant/trust-root binding or the snapshot governance signature fails
+    /// verification.
+    pub fn verify_signed(
+        tenant_id: TenantId,
+        verified_enrollments: Vec<VerifiedApproverEnrollment>,
+        snapshot_governance_envelope: &CoSignatureEnvelope,
+        trust_root: &GovernanceTrustRoot,
+        profile_epoch: u64,
+        profile_selection: Option<&VerifiedProfileSelection>,
+        signature_verifier: &dyn SignatureVerifier,
+    ) -> Result<Self, ApproverError> {
+        let expected_binding = trust_root.binding();
+        let mut enrollments = Vec::new();
+        for verified in verified_enrollments {
+            if verified.tenant_id != tenant_id {
+                return Err(ApproverError::EnrollmentAuthenticationFailed(
+                    "verified enrollment tenant_id does not match snapshot tenant_id",
                 ));
             }
-            for component in &enrollment.components {
-                if !seen_component_key_ids.insert(component.key_id.as_str()) {
-                    return Err(ApproverError::InvalidEnrollment(
-                        "duplicate component key_id across enrollments in approver set snapshot",
-                    ));
-                }
-                if !seen_component_public_keys.insert((
-                    component.algorithm.as_str(),
-                    component.public_key.as_slice(),
-                )) {
-                    return Err(ApproverError::InvalidEnrollment(
-                        "duplicate component public key across enrollments in approver set snapshot",
-                    ));
-                }
+            if verified.governance_root_binding != expected_binding {
+                return Err(ApproverError::EnrollmentAuthenticationFailed(
+                    "verified enrollment trust root does not match snapshot governance trust root",
+                ));
             }
-            if !enrollment.revoked {
-                eligible_humans.insert(enrollment.principal_id.as_str());
-            }
+            enrollments.push(verified.enrollment);
         }
-        if eligible_humans.is_empty() {
-            return Err(ApproverError::InvalidEnrollment(
-                "approver set snapshot must contain at least one non-revoked human",
+
+        let (enrollments, distinct_eligible_humans, canonical_bytes, snapshot_digest) =
+            canonicalize_snapshot_enrollments(&tenant_id, enrollments)?;
+
+        let expected_auth_subject =
+            encode_approver_set_auth_subject(&tenant_id, trust_root.root_epoch(), snapshot_digest)?;
+        if snapshot_governance_envelope.canonical_subject != expected_auth_subject {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "approver set governance envelope subject does not match canonical snapshot",
             ));
         }
-
-        let mut root = BTreeMap::new();
-        root.insert(
-            String::from("schema_version"),
-            JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
-        );
-        root.insert(
-            String::from("domain"),
-            JsonValue::String(String::from(APPROVER_SET_DOMAIN)),
-        );
-        root.insert(
-            String::from("tenant_id"),
-            JsonValue::String(String::from(tenant_id.as_str())),
-        );
-        root.insert(
-            String::from("enrollments"),
-            JsonValue::Array(
-                enrollments
-                    .iter()
-                    .map(|e| {
-                        enrollment_json(
-                            &e.principal_id,
-                            &e.key_id,
-                            e.suite,
-                            &e.components,
-                            Some(e.revoked),
-                        )
-                    })
-                    .collect(),
+        let _ = verify_cosignature_envelope_with_policy(
+            snapshot_governance_envelope,
+            trust_root.governance_suite().profile(),
+            SignatureDomain::TrustRootUpdate,
+            trust_root.governance_suite(),
+            profile_epoch,
+            profile_selection,
+            None,
+            Some(&expected_binding),
+            None,
+            trust_root.trusted_keys(),
+            signature_verifier,
+        )
+        .map_err(|err| match err {
+            PolicyVerifyError::Policy(policy_err) => ApproverError::CryptoPolicy(policy_err),
+            _ => ApproverError::EnrollmentAuthenticationFailed(
+                "approver set governance signature verification failed",
             ),
-        );
-        let canonical = JsonValue::Object(root)
-            .to_canonical_string()
-            .map_err(|_| ApproverError::CanonicalEncode("failed to serialize approver snapshot"))?;
-        let canonical_bytes = canonical.into_bytes();
-        let snapshot_digest = try_sha512(&canonical_bytes)
-            .map_err(|_| ApproverError::CanonicalEncode("failed to hash approver snapshot"))?;
-
-        let distinct_eligible_humans = eligible_humans.len();
-        drop(eligible_humans);
-        drop(seen_component_public_keys);
-        drop(seen_component_key_ids);
-        drop(seen_key_ids);
+        })?;
 
         Ok(Self {
             tenant_id,
+            governance_root_binding: expected_binding,
             enrollments,
             distinct_eligible_humans,
             canonical_bytes,
@@ -615,6 +1150,12 @@ impl ApproverSetSnapshot {
     #[must_use]
     pub const fn tenant_id(&self) -> &TenantId {
         &self.tenant_id
+    }
+
+    /// Governance trust-root binding that authenticated this snapshot and every enrollment in it.
+    #[must_use]
+    pub const fn governance_root_binding(&self) -> &GovernanceTrustRootBinding {
+        &self.governance_root_binding
     }
 
     /// Canonical MCJ-1 UTF-8 bytes hashed to produce [`Self::snapshot_digest`].

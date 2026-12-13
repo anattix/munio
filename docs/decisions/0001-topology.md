@@ -30,11 +30,22 @@ passes `cargo xtask hygiene`.
 
 ## Amendments
 
-### Independent Tenant Hardware Quorum Approver (`munio-approver`)
+### Independent Tenant Hardware Quorum Approver (`munio-approver-verify` and `munio-approver`)
 
-`munio-approver` is an `L2` `#![no_std]` (with `alloc`) security-boundary library implementing
-tenant-controlled hardware quorum authorization ceremonies, split-custody signing coordination,
-and independent executor-side quorum verification.
+Tenant hardware quorum authorization is split into two `L2` `#![no_std]` (with `alloc`) library
+crates to separate executor-side verification from human approver ceremony signing:
+
+- `munio-approver-verify` is a pure, signing-free verification library carrying zero `munio-custody`
+  or signing-key dependencies. It implements canonical `AuthorizationSubject` (binding concrete
+  `SignatureDomain`), typed `ExecutionWindow`, `ApproverAttestation`, governance-authenticated and
+  device-attested `VerifiedApproverEnrollment` / `ApproverSetSnapshot`, pinned `ApprovalPolicy`,
+  independent `CompiledPlan` verification, and executor-side `verify_quorum` / `VerifiedQuorum` /
+  `ReplayStore`. Workspace executors and control-plane verification services may depend on
+  `munio-approver-verify` directly without linking any signing ceremony logic.
+- `munio-approver` builds on `munio-approver-verify` and `munio-custody` to implement human
+  approval ceremonies (`CeremonySession`), challenge-response hardware activation over opaque
+  `HardwareKeyHandle` handles (`HardwareDeviceBackend`), single-use `ActivatedCeremonyPermit`
+  permits, and split-custody `HardwareSplitApproverSigner` co-signing.
 
 To preserve strict custody separation between the management plane and tenant human approvers:
 - `munio-approver` is designated to be linked exclusively into the separately installed tenant
@@ -42,5 +53,5 @@ To preserve strict custody separation between the management plane and tenant hu
   and never into management-plane, server, CLI, or endpoint agent binaries.
 - `cargo xtask policy-check` mechanically enforces this dependency boundary across both default
   and `--all-features` Cargo metadata graphs via `[gates.approver_boundary]` in `ci/gates.toml`,
-  failing closed if any non-allowlisted workspace crate depends on `munio-approver` directly or
-  transitively.
+  failing closed if any non-allowlisted workspace crate (including `munio-approver-verify`) depends
+  on `munio-approver` directly or transitively.
