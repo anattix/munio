@@ -37,6 +37,10 @@ use crate::subject::{QuorumSpec, checked_mcj1_u64};
 /// Maximum permitted validity window for a single authorization subject (24 hours).
 pub const MAX_SUBJECT_VALIDITY_SECS: u64 = 86_400;
 
+/// Maximum permitted elapsed time (seconds) between fresh human hardware activation and ceremony
+/// signing (5 minutes).
+pub const MAX_ACTIVATION_AGE_SECS: u64 = 300;
+
 /// Normative schema version for hashed enrollment, approver-set, and policy objects.
 pub const APPROVER_OBJECT_SCHEMA_VERSION: &str = "0.1";
 
@@ -100,6 +104,90 @@ impl fmt::Display for ComponentCustody {
     }
 }
 
+/// Device-enforced PIN / user-verification policy attested on a hardware key slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HardwarePinPolicy {
+    /// Device enforces PIN or equivalent user verification before every signature (for example
+    /// PIV PIN policy `ALWAYS`, PKCS#11 `CKA_ALWAYS_AUTHENTICATE`, or FIDO2 `uv=1`).
+    Always,
+    /// Device caches PIN verification for the session after one entry — insufficient for
+    /// per-signature tenant quorum authorization.
+    Once,
+    /// Device does not enforce PIN / user verification — insufficient for tenant authorization.
+    Never,
+    /// Non-hardware component (`TenantLocalSealedSoftware`) gated via hardware activation of the
+    /// companion hardware component rather than a hardware PIN slot.
+    NotApplicable,
+}
+
+impl HardwarePinPolicy {
+    /// Canonical wire string for hardware PIN policy attribution.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Once => "once",
+            Self::Never => "never",
+            Self::NotApplicable => "not-applicable",
+        }
+    }
+}
+
+impl fmt::Display for HardwarePinPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Device-enforced physical presence policy attested on a hardware key slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HardwarePresencePolicy {
+    /// Device enforces fresh physical touch/presence on every signature with zero caching (for
+    /// example PIV touch policy `ALWAYS` or uncached FIDO2 `up=1`).
+    AlwaysPerSignature,
+    /// Device caches touch across signatures — insufficient for per-signature human consent.
+    Cached,
+    /// Device does not require physical presence — insufficient for tenant authorization.
+    Never,
+    /// Non-hardware component (`TenantLocalSealedSoftware`) gated via hardware activation of the
+    /// companion hardware component rather than a hardware presence sensor.
+    NotApplicable,
+}
+
+impl HardwarePresencePolicy {
+    /// Canonical wire string for hardware physical-presence policy attribution.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysPerSignature => "always-per-signature",
+            Self::Cached => "cached",
+            Self::Never => "never",
+            Self::NotApplicable => "not-applicable",
+        }
+    }
+}
+
+impl fmt::Display for HardwarePresencePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Real attested custody and device-enforced activation policy status for a single component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentCustodyRecord {
+    /// Canonical algorithm identifier matching the suite's component slot.
+    pub algorithm: String,
+    /// Recorded real custody tier for this component.
+    pub custody: ComponentCustody,
+    /// Whether the hardware token/HSM certified this key as non-exportable.
+    pub certified_non_exportable: bool,
+    /// Device-enforced PIN / user-verification policy attested for this key.
+    pub enforced_pin_policy: HardwarePinPolicy,
+    /// Device-enforced per-signature physical presence policy attested for this key.
+    pub enforced_presence_policy: HardwarePresencePolicy,
+}
+
 /// Hardware activation and custody policy enforced on every approver signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HardwareActivationPolicy {
@@ -111,6 +199,9 @@ pub struct HardwareActivationPolicy {
     pub require_certified_non_exportable: bool,
     /// Whether explicitly labeled `TenantLocalSealedSoftware` is admitted for PQ components.
     pub allow_local_sealed_pq_software: bool,
+    /// Maximum permitted elapsed seconds between fresh hardware activation and ceremony signing
+    /// (`1..=MAX_ACTIVATION_AGE_SECS`).
+    pub max_activation_age_secs: u64,
 }
 
 impl HardwareActivationPolicy {
@@ -119,7 +210,8 @@ impl HardwareActivationPolicy {
     /// # Errors
     ///
     /// Returns [`ApproverError::InvalidPolicy`] if `require_pin`,
-    /// `require_per_signature_presence`, or `require_certified_non_exportable` is disabled.
+    /// `require_per_signature_presence`, or `require_certified_non_exportable` is disabled, or if
+    /// `max_activation_age_secs` is zero or exceeds [`MAX_ACTIVATION_AGE_SECS`].
     pub const fn validate(&self) -> Result<(), ApproverError> {
         if !self.require_pin {
             return Err(ApproverError::InvalidPolicy(
@@ -136,36 +228,46 @@ impl HardwareActivationPolicy {
                 "certified non-exportability cannot be disabled",
             ));
         }
+        if self.max_activation_age_secs == 0
+            || self.max_activation_age_secs > MAX_ACTIVATION_AGE_SECS
+        {
+            return Err(ApproverError::InvalidPolicy(
+                "max_activation_age_secs must be within 1..=300 seconds",
+            ));
+        }
         Ok(())
     }
 
-    /// Verify that a component's `(suite, algorithm, custody, certified_non_exportable)` satisfies
-    /// this policy and non-negotiable separation invariants.
+    /// Verify that a component's custody, non-exportability, and device-enforced PIN/presence
+    /// policies satisfy this policy and non-negotiable separation invariants.
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::CustodyViolation`] if `algorithm` does not belong to `suite`, if
-    /// management-plane custody is attempted, if a classical component (as classified by
-    /// [`SignatureSuite::is_classical_component`]) is not hardware-backed, if a hardware key lacks
-    /// non-exportable certification, or if local-sealed PQ software is disallowed by policy.
+    /// Returns [`ApproverError::CustodyViolation`] if `record.algorithm` does not belong to
+    /// `suite`, if management-plane custody is attempted, if a classical component (as classified
+    /// by [`SignatureSuite::is_classical_component`]) is not hardware-backed, if a software slot
+    /// claims hardware certification or hardware PIN/presence policies, if a hardware key lacks
+    /// non-exportable certification or device-enforced per-signature PIN/presence policy, or if
+    /// local-sealed PQ software is disallowed by policy.
     pub fn check_component_custody(
         &self,
         suite: SignatureSuite,
-        algorithm: &str,
-        custody: ComponentCustody,
-        certified_non_exportable: bool,
+        record: &ComponentCustodyRecord,
     ) -> Result<(), ApproverError> {
-        if !suite.component_algorithms().contains(&algorithm) {
+        if !suite
+            .component_algorithms()
+            .contains(&record.algorithm.as_str())
+        {
             return Err(ApproverError::CustodyViolation(
                 "component algorithm does not belong to declared signature suite",
             ));
         }
-        match custody {
+        match record.custody {
             ComponentCustody::ManagementPlaneSoftware => Err(ApproverError::CustodyViolation(
                 "management-plane software keys cannot perform tenant authorization",
             )),
             ComponentCustody::TenantLocalSealedSoftware => {
-                if suite.is_classical_component(algorithm) {
+                if suite.is_classical_component(&record.algorithm) {
                     return Err(ApproverError::CustodyViolation(
                         "classical approval keys must remain hardware-backed",
                     ));
@@ -175,12 +277,32 @@ impl HardwareActivationPolicy {
                         "policy disallows local-sealed software custody for PQ components",
                     ));
                 }
+                if record.certified_non_exportable
+                    || record.enforced_pin_policy != HardwarePinPolicy::NotApplicable
+                    || record.enforced_presence_policy != HardwarePresencePolicy::NotApplicable
+                {
+                    return Err(ApproverError::CustodyViolation(
+                        "local-sealed software component cannot claim hardware certification or hardware PIN/presence policy",
+                    ));
+                }
                 Ok(())
             }
             ComponentCustody::HardwareToken | ComponentCustody::TenantHsm => {
-                if self.require_certified_non_exportable && !certified_non_exportable {
+                if self.require_certified_non_exportable && !record.certified_non_exportable {
                     return Err(ApproverError::CustodyViolation(
                         "hardware approval key lacks certified non-exportability",
+                    ));
+                }
+                if self.require_pin && record.enforced_pin_policy != HardwarePinPolicy::Always {
+                    return Err(ApproverError::CustodyViolation(
+                        "hardware approval key lacks device-enforced per-signature PIN policy",
+                    ));
+                }
+                if self.require_per_signature_presence
+                    && record.enforced_presence_policy != HardwarePresencePolicy::AlwaysPerSignature
+                {
+                    return Err(ApproverError::CustodyViolation(
+                        "hardware approval key lacks device-enforced per-signature presence policy",
                     ));
                 }
                 Ok(())
@@ -199,20 +321,20 @@ impl HardwareActivationPolicy {
     /// # Errors
     ///
     /// Returns [`ApproverError::CustodyViolation`] if component ordering, per-component custody,
-    /// or the minimum-one-hardware-component invariant fails.
+    /// device-enforced PIN/presence policy, or the minimum-one-hardware-component invariant fails.
     pub fn check_suite_custodies(
         &self,
         suite: SignatureSuite,
-        components: &[(&str, ComponentCustody, bool)],
+        components: &[ComponentCustodyRecord],
     ) -> Result<(), ApproverError> {
-        let observed_algs: Vec<&str> = components.iter().map(|(alg, _, _)| *alg).collect();
+        let observed_algs: Vec<&str> = components.iter().map(|c| c.algorithm.as_str()).collect();
         check_component_order(suite.component_algorithms(), &observed_algs).map_err(|_| {
             ApproverError::CustodyViolation("component algorithms do not match suite order")
         })?;
         let mut has_hardware_component = false;
-        for &(algorithm, custody, certified_non_exportable) in components {
-            self.check_component_custody(suite, algorithm, custody, certified_non_exportable)?;
-            if custody.is_hardware_backed() {
+        for record in components {
+            self.check_component_custody(suite, record)?;
+            if record.custody.is_hardware_backed() {
                 has_hardware_component = true;
             }
         }
@@ -225,7 +347,8 @@ impl HardwareActivationPolicy {
     }
 }
 
-/// Enrolled public key material and real custody metadata for a single signature component.
+/// Enrolled public key material and real attested custody/policy metadata for a single signature
+/// component.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrolledComponentKey {
     /// Canonical algorithm identifier matching the suite's component slot.
@@ -238,10 +361,29 @@ pub struct EnrolledComponentKey {
     pub custody: ComponentCustody,
     /// Whether the hardware token/HSM certified this key as non-exportable.
     pub certified_non_exportable: bool,
+    /// Device-enforced PIN / user-verification policy attested for this key.
+    pub enforced_pin_policy: HardwarePinPolicy,
+    /// Device-enforced per-signature physical presence policy attested for this key.
+    pub enforced_presence_policy: HardwarePresencePolicy,
+}
+
+impl EnrolledComponentKey {
+    /// Project this enrolled component's custody and device-enforced hardware policy metadata.
+    #[must_use]
+    pub fn custody_record(&self) -> ComponentCustodyRecord {
+        ComponentCustodyRecord {
+            algorithm: self.algorithm.clone(),
+            custody: self.custody,
+            certified_non_exportable: self.certified_non_exportable,
+            enforced_pin_policy: self.enforced_pin_policy,
+            enforced_presence_policy: self.enforced_presence_policy,
+        }
+    }
 }
 
 /// Device-attestation certificate chain and statement proving that an enrolled hardware component
-/// key was generated and remains non-exportable inside a certified hardware token or tenant HSM.
+/// key was generated non-exportably inside a certified hardware token or tenant HSM with
+/// device-enforced PIN and per-signature physical presence policies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareDeviceAttestationEvidence {
     /// Component algorithm matching the enrolled hardware component.
@@ -253,8 +395,14 @@ pub struct HardwareDeviceAttestationEvidence {
     pub attestation_format: String,
     /// Ordered DER-encoded certificate chain from leaf device attestation cert to trust anchor.
     pub certificate_chain_der: Vec<Vec<u8>>,
-    /// Raw hardware attestation statement binding the enrolled public key and non-exportability.
+    /// Raw hardware attestation statement binding the enrolled public key, non-exportability, and
+    /// hardware PIN/presence enforcement attributes.
     pub attestation_statement: Vec<u8>,
+    /// Device-enforced PIN policy proven by the hardware attestation certificate/statement.
+    pub attested_pin_policy: HardwarePinPolicy,
+    /// Device-enforced physical presence policy proven by the hardware attestation
+    /// certificate/statement.
+    pub attested_presence_policy: HardwarePresencePolicy,
 }
 
 impl HardwareDeviceAttestationEvidence {
@@ -263,8 +411,9 @@ impl HardwareDeviceAttestationEvidence {
     /// # Errors
     ///
     /// Returns [`ApproverError::EnrollmentAuthenticationFailed`] if any identifier is non-canonical,
-    /// the certificate chain is empty or contains an empty certificate, or the attestation
-    /// statement is empty.
+    /// the certificate chain is empty or contains an empty certificate, the attestation statement
+    /// is empty, or the attested PIN/presence policy is [`HardwarePinPolicy::NotApplicable`] /
+    /// [`HardwarePresencePolicy::NotApplicable`].
     pub fn validate_structure(&self) -> Result<(), ApproverError> {
         if !is_canonical_identifier(&self.component_algorithm) {
             return Err(ApproverError::EnrollmentAuthenticationFailed(
@@ -293,11 +442,19 @@ impl HardwareDeviceAttestationEvidence {
                 "device attestation statement cannot be empty",
             ));
         }
+        if self.attested_pin_policy == HardwarePinPolicy::NotApplicable
+            || self.attested_presence_policy == HardwarePresencePolicy::NotApplicable
+        {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "hardware device attestation must declare concrete PIN and presence policies",
+            ));
+        }
         Ok(())
     }
 
     /// Compute the deterministic SHA-512 digest committing the attestation format, ordered
-    /// certificate chain digests, and attestation statement digest.
+    /// certificate chain digests, attestation statement digest, and attested PIN/presence
+    /// policies.
     ///
     /// # Errors
     ///
@@ -344,6 +501,14 @@ impl HardwareDeviceAttestationEvidence {
             String::from("attestation_statement_sha512"),
             JsonValue::String(format!("sha512:{}", stmt_digest.to_hex())),
         );
+        map.insert(
+            String::from("attested_pin_policy"),
+            JsonValue::String(String::from(self.attested_pin_policy.as_str())),
+        );
+        map.insert(
+            String::from("attested_presence_policy"),
+            JsonValue::String(String::from(self.attested_presence_policy.as_str())),
+        );
         let canonical = JsonValue::Object(map).to_canonical_string().map_err(|_| {
             ApproverError::CanonicalEncode("failed to serialize device attestation evidence")
         })?;
@@ -353,16 +518,22 @@ impl HardwareDeviceAttestationEvidence {
     }
 }
 
-/// Cryptographic verifier validating hardware device-attestation certificate chains and
-/// non-exportability statements during approver enrollment authentication.
+/// Cryptographic verifier validating hardware device-attestation certificate chains,
+/// non-exportability, and hardware-enforced PIN/presence policy extensions during approver
+/// enrollment authentication.
 pub trait DeviceAttestationVerifier {
-    /// Verify that `evidence` proves `component.public_key` resides non-exportably in a trusted
-    /// hardware device matching `component.custody` for `(tenant_id, principal_id)`.
+    /// Verify that `evidence` cryptographically proves from trusted hardware attestation
+    /// certificates/statements that `component.public_key` resides non-exportably in a trusted
+    /// hardware device matching `component.custody` for `(tenant_id, principal_id)` **and** that
+    /// the device hardware itself enforces `evidence.attested_pin_policy`
+    /// (`== component.enforced_pin_policy`) and `evidence.attested_presence_policy`
+    /// (`== component.enforced_presence_policy`) on every signature.
     ///
     /// # Errors
     ///
     /// Returns [`ApproverError::EnrollmentAuthenticationFailed`] if certificate chain validation,
-    /// root trust, public-key binding, or non-exportability verification fails.
+    /// root trust, public-key binding, non-exportability, or hardware PIN/presence policy
+    /// verification fails.
     fn verify_device_attestation(
         &self,
         tenant_id: &TenantId,
@@ -444,6 +615,7 @@ impl ApproverEnrollment {
             require_per_signature_presence: true,
             require_certified_non_exportable: true,
             allow_local_sealed_pq_software: true,
+            max_activation_age_secs: MAX_ACTIVATION_AGE_SECS,
         };
         let mut seen_comp_ids = BTreeSet::new();
         for comp in &components {
@@ -463,11 +635,11 @@ impl ApproverEnrollment {
                 ));
             }
         }
-        let custody_tuples: Vec<(&str, ComponentCustody, bool)> = components
+        let custody_records: Vec<ComponentCustodyRecord> = components
             .iter()
-            .map(|c| (c.algorithm.as_str(), c.custody, c.certified_non_exportable))
+            .map(EnrolledComponentKey::custody_record)
             .collect();
-        baseline_custody.check_suite_custodies(suite, &custody_tuples)?;
+        baseline_custody.check_suite_custodies(suite, &custody_records)?;
 
         let (binding_canonical_bytes, binding_digest) =
             compute_enrollment_binding(&principal_id, &key_id, suite, &components)?;
@@ -548,12 +720,12 @@ impl ApproverEnrollment {
         &self,
         policy: &HardwareActivationPolicy,
     ) -> Result<(), ApproverError> {
-        let custody_tuples: Vec<(&str, ComponentCustody, bool)> = self
+        let custody_records: Vec<ComponentCustodyRecord> = self
             .components
             .iter()
-            .map(|c| (c.algorithm.as_str(), c.custody, c.certified_non_exportable))
+            .map(EnrolledComponentKey::custody_record)
             .collect();
-        policy.check_suite_custodies(self.suite, &custody_tuples)
+        policy.check_suite_custodies(self.suite, &custody_records)
     }
 }
 
@@ -599,6 +771,13 @@ pub fn encode_enrollment_auth_subject(
         {
             return Err(ApproverError::EnrollmentAuthenticationFailed(
                 "device attestation component identity does not match enrolled hardware component",
+            ));
+        }
+        if evidence.attested_pin_policy != comp.enforced_pin_policy
+            || evidence.attested_presence_policy != comp.enforced_presence_policy
+        {
+            return Err(ApproverError::EnrollmentAuthenticationFailed(
+                "device attestation PIN or presence policy does not match enrolled hardware component",
             ));
         }
         let digest = evidence.evidence_digest()?;
@@ -827,6 +1006,14 @@ fn enrollment_json(
             cm.insert(
                 String::from("certified_non_exportable"),
                 JsonValue::Bool(c.certified_non_exportable),
+            );
+            cm.insert(
+                String::from("enforced_pin_policy"),
+                JsonValue::String(String::from(c.enforced_pin_policy.as_str())),
+            );
+            cm.insert(
+                String::from("enforced_presence_policy"),
+                JsonValue::String(String::from(c.enforced_presence_policy.as_str())),
             );
             JsonValue::Object(cm)
         })
@@ -1272,6 +1459,11 @@ impl ApprovalPolicy {
                 "max_validity_secs must be within 1..=86400 seconds",
             ));
         }
+        if input.activation_policy.max_activation_age_secs > input.max_validity_secs {
+            return Err(ApproverError::InvalidPolicy(
+                "max_activation_age_secs cannot exceed max_validity_secs",
+            ));
+        }
         if input.suite.as_suite_id().profile() != input.profile {
             return Err(ApproverError::InvalidPolicy(
                 "signature suite does not belong to the declared cryptographic profile",
@@ -1333,6 +1525,12 @@ impl ApprovalPolicy {
         act.insert(
             String::from("allow_local_sealed_pq_software"),
             JsonValue::Bool(input.activation_policy.allow_local_sealed_pq_software),
+        );
+        act.insert(
+            String::from("max_activation_age_secs"),
+            JsonValue::Int(checked_mcj1_u64(
+                input.activation_policy.max_activation_age_secs,
+            )?),
         );
         map.insert(String::from("activation_policy"), JsonValue::Object(act));
         map.insert(

@@ -33,10 +33,18 @@ pub(crate) use workflow::{
 
 const DEV_ONLY_REFERENCE_CRATES: [&str; 1] = ["munio-authz-ref"];
 const APPROVER_BOUNDARY_CRATE: &str = "munio-approver";
+const APPROVER_VERIFY_CRATE: &str = "munio-approver-verify";
+const REQUIRED_VERIFIER_FORBIDDEN_CRATES: [&str; 2] = ["munio-approver", "munio-custody"];
 
-fn parse_approver_boundary_allowlist(gates_toml: &str) -> Result<BTreeSet<String>, String> {
-    let array_body = extract_toml_array(gates_toml, "gates.approver_boundary", "allowed_crates")
-        .ok_or_else(|| "missing-approver-boundary-policy".to_owned())?;
+fn parse_crate_name_array(
+    gates_toml: &str,
+    section: &str,
+    key: &str,
+    missing_err: &str,
+    invalid_err: &str,
+) -> Result<BTreeSet<String>, String> {
+    let array_body =
+        extract_toml_array(gates_toml, section, key).ok_or_else(|| missing_err.to_owned())?;
     let trimmed = array_body.trim();
     if trimmed.is_empty() {
         return Ok(BTreeSet::new());
@@ -45,33 +53,65 @@ fn parse_approver_boundary_allowlist(gates_toml: &str) -> Result<BTreeSet<String
     if raw_items.last().is_some_and(|tail| tail.trim().is_empty()) {
         raw_items.pop();
     }
-    let mut allowed = BTreeSet::new();
+    let mut names = BTreeSet::new();
     for item in raw_items {
-        let name = unquote_toml_string(item.trim())
-            .ok_or_else(|| "invalid-approver-boundary-allowlist".to_owned())?;
+        let name = unquote_toml_string(item.trim()).ok_or_else(|| invalid_err.to_owned())?;
         if name.is_empty()
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || name == APPROVER_BOUNDARY_CRATE
-            || !allowed.insert(name.to_owned())
+            || !names.insert(name.to_owned())
         {
-            return Err("invalid-approver-boundary-allowlist".to_owned());
+            return Err(invalid_err.to_owned());
         }
     }
-    Ok(allowed)
+    Ok(names)
 }
 
-/// Enforce `[gates.approver_boundary]` across a `cargo metadata` graph: no crate outside
-/// `allowed_crates` (and `munio-approver` itself) may depend on `munio-approver` directly (normal,
-/// dev, build, optional, or renamed) or transitively through resolved dependency edges.
+fn parse_approver_boundary_policy(
+    gates_toml: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let allowed = parse_crate_name_array(
+        gates_toml,
+        "gates.approver_boundary",
+        "allowed_crates",
+        "missing-approver-boundary-policy",
+        "invalid-approver-boundary-allowlist",
+    )?;
+    if allowed.contains(APPROVER_BOUNDARY_CRATE) || allowed.contains(APPROVER_VERIFY_CRATE) {
+        return Err("invalid-approver-boundary-allowlist".to_owned());
+    }
+    let verifier_forbidden = parse_crate_name_array(
+        gates_toml,
+        "gates.approver_boundary",
+        "verifier_forbidden_crates",
+        "missing-approver-verifier-forbidden-policy",
+        "invalid-approver-verifier-forbidden-list",
+    )?;
+    if verifier_forbidden.contains(APPROVER_VERIFY_CRATE)
+        || !REQUIRED_VERIFIER_FORBIDDEN_CRATES
+            .iter()
+            .all(|required| verifier_forbidden.contains(*required))
+    {
+        return Err("invalid-approver-verifier-forbidden-list".to_owned());
+    }
+    Ok((allowed, verifier_forbidden))
+}
+
+/// Enforce `[gates.approver_boundary]` across a `cargo metadata` graph:
+/// - no crate outside `allowed_crates` (and `munio-approver` itself) may depend on
+///   `munio-approver` directly (normal, dev, build, optional, or renamed) or transitively through
+///   resolved dependency edges;
+/// - `munio-approver-verify` may never depend on any crate in `verifier_forbidden_crates`
+///   (including `munio-approver` and `munio-custody`) directly or transitively through resolved
+///   dependency edges.
 pub(crate) fn validate_approver_boundary(
     gates_toml: &str,
     cargo_metadata_json: &str,
 ) -> Result<(), String> {
     use crate::evidence::JsonValue;
 
-    let allowed = parse_approver_boundary_allowlist(gates_toml)?;
+    let (allowed, verifier_forbidden) = parse_approver_boundary_policy(gates_toml)?;
     let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
         .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
     let JsonValue::Object(root) = parsed else {
@@ -83,6 +123,8 @@ pub(crate) fn validate_approver_boundary(
 
     let mut pkg_id_to_name: BTreeMap<&str, &str> = BTreeMap::new();
     let mut approver_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut verifier_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut verifier_forbidden_ids: BTreeSet<&str> = BTreeSet::new();
     for raw_pkg in packages {
         let JsonValue::Object(pkg) = raw_pkg else {
             return Err("invalid-cargo-metadata-json".to_owned());
@@ -104,11 +146,18 @@ pub(crate) fn validate_approver_boundary(
         if pkg_name == APPROVER_BOUNDARY_CRATE {
             approver_ids.insert(pkg_id.as_str());
         }
+        if pkg_name == APPROVER_VERIFY_CRATE {
+            verifier_ids.insert(pkg_id.as_str());
+        }
+        if verifier_forbidden.contains(pkg_name.as_str()) {
+            verifier_forbidden_ids.insert(pkg_id.as_str());
+        }
         let Some(JsonValue::Array(deps)) = pkg.get("dependencies") else {
             return Err("invalid-cargo-metadata-json".to_owned());
         };
         let pkg_is_allowed =
             pkg_name == APPROVER_BOUNDARY_CRATE || allowed.contains(pkg_name.as_str());
+        let pkg_is_verifier = pkg_name == APPROVER_VERIFY_CRATE;
         for raw_dep in deps {
             let JsonValue::Object(dep) = raw_dep else {
                 return Err("invalid-cargo-metadata-json".to_owned());
@@ -118,6 +167,9 @@ pub(crate) fn validate_approver_boundary(
             };
             if dep_name == APPROVER_BOUNDARY_CRATE && !pkg_is_allowed {
                 return Err("approver-boundary-violation".to_owned());
+            }
+            if pkg_is_verifier && verifier_forbidden.contains(dep_name.as_str()) {
+                return Err("approver-verifier-custody-boundary-violation".to_owned());
             }
         }
     }
@@ -177,6 +229,25 @@ pub(crate) fn validate_approver_boundary(
                 if let Some(children) = adjacency.get(next_id) {
                     stack.extend(children.iter().copied());
                 }
+            }
+        }
+    }
+
+    for &verifier_id in &verifier_ids {
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut stack: Vec<&str> = Vec::new();
+        if let Some(direct) = adjacency.get(verifier_id) {
+            stack.extend(direct.iter().copied());
+        }
+        while let Some(next_id) = stack.pop() {
+            if !visited.insert(next_id) {
+                continue;
+            }
+            if verifier_forbidden_ids.contains(next_id) {
+                return Err("approver-verifier-custody-boundary-violation".to_owned());
+            }
+            if let Some(children) = adjacency.get(next_id) {
+                stack.extend(children.iter().copied());
             }
         }
     }
@@ -2701,27 +2772,37 @@ cover_exempt_harnesses = []
 
     #[test]
     fn approver_boundary_enforces_direct_and_transitive_isolation() {
-        let gates_allow = "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\n";
-        let gates_trailing = "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\",]\n";
-        let gates_empty = "[gates.approver_boundary]\nallowed_crates = []\n";
+        let gates_allow = "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n";
+        let gates_trailing = "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\",]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\",]\n";
+        let gates_empty = "[gates.approver_boundary]\nallowed_crates = []\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n";
 
         let valid_graph = r#"{
             "packages": [
-                {"id": "pkg-approver", "name": "munio-approver", "dependencies": []},
+                {"id": "pkg-custody", "name": "munio-custody", "dependencies": []},
+                {"id": "pkg-verify", "name": "munio-approver-verify", "dependencies": [
+                    {"name": "munio-helper", "kind": null}
+                ]},
+                {"id": "pkg-approver", "name": "munio-approver", "dependencies": [
+                    {"name": "munio-approver-verify", "kind": null},
+                    {"name": "munio-custody", "kind": null}
+                ]},
                 {"id": "pkg-approve", "name": "munio-approve", "dependencies": [
                     {"name": "munio-approver", "kind": null}
                 ]},
                 {"id": "pkg-helper", "name": "munio-helper", "dependencies": []},
                 {"id": "pkg-cli", "name": "munio-cli", "dependencies": [
+                    {"name": "munio-approver-verify", "kind": null},
                     {"name": "munio-helper", "kind": null}
                 ]}
             ],
             "resolve": {
                 "nodes": [
-                    {"id": "pkg-approver", "dependencies": []},
+                    {"id": "pkg-custody", "dependencies": []},
+                    {"id": "pkg-verify", "dependencies": ["pkg-helper"]},
+                    {"id": "pkg-approver", "dependencies": ["pkg-verify", "pkg-custody"]},
                     {"id": "pkg-approve", "dependencies": ["pkg-approver"]},
                     {"id": "pkg-helper", "dependencies": []},
-                    {"id": "pkg-cli", "dependencies": ["pkg-helper"]}
+                    {"id": "pkg-cli", "dependencies": ["pkg-verify", "pkg-helper"]}
                 ]
             }
         }"#;
@@ -2839,21 +2920,133 @@ cover_exempt_harnesses = []
             Err("approver-boundary-violation".to_owned())
         );
 
+        // Verifier custody-free closure: direct (normal, dev, build, manifest-only) and transitive
+        // edges from `munio-approver-verify` to `munio-custody` (or `munio-approver`) fail closed.
+        for kind in ["null", "\"dev\"", "\"build\""] {
+            let direct_custody_bad = format!(
+                r#"{{
+                    "packages": [
+                        {{"id": "pkg-custody", "name": "munio-custody", "dependencies": []}},
+                        {{"id": "pkg-verify", "name": "munio-approver-verify", "dependencies": [
+                            {{"name": "munio-custody", "kind": {kind}}}
+                        ]}}
+                    ],
+                    "resolve": {{
+                        "nodes": [
+                            {{"id": "pkg-custody", "dependencies": []}},
+                            {{"id": "pkg-verify", "dependencies": ["pkg-custody"]}}
+                        ]
+                    }}
+                }}"#
+            );
+            assert_eq!(
+                validate_approver_boundary(gates_allow, &direct_custody_bad),
+                Err("approver-verifier-custody-boundary-violation".to_owned())
+            );
+        }
+
+        let manifest_only_custody_bad = r#"{
+            "packages": [
+                {"id": "pkg-custody", "name": "munio-custody", "dependencies": []},
+                {"id": "pkg-verify", "name": "munio-approver-verify", "dependencies": [
+                    {"name": "munio-custody", "kind": "dev"}
+                ]}
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "pkg-custody", "dependencies": []},
+                    {"id": "pkg-verify", "dependencies": []}
+                ]
+            }
+        }"#;
+        assert_eq!(
+            validate_approver_boundary(gates_allow, manifest_only_custody_bad),
+            Err("approver-verifier-custody-boundary-violation".to_owned())
+        );
+
+        let transitive_custody_bad = r#"{
+            "packages": [
+                {"id": "pkg-custody", "name": "munio-custody", "dependencies": []},
+                {"id": "pkg-helper", "name": "munio-helper", "dependencies": [
+                    {"name": "munio-custody", "kind": null}
+                ]},
+                {"id": "pkg-verify", "name": "munio-approver-verify", "dependencies": [
+                    {"name": "munio-helper", "kind": null}
+                ]}
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "pkg-custody", "dependencies": []},
+                    {"id": "pkg-helper", "dependencies": ["pkg-custody", "pkg-helper"]},
+                    {"id": "pkg-verify", "dependencies": ["pkg-helper"]}
+                ]
+            }
+        }"#;
+        assert_eq!(
+            validate_approver_boundary(gates_allow, transitive_custody_bad),
+            Err("approver-verifier-custody-boundary-violation".to_owned())
+        );
+
+        // Transitive verifier -> munio-approver edge also fails closed even without a direct edge.
+        let transitive_verifier_approver_bad = r#"{
+            "packages": [
+                {"id": "pkg-approver", "name": "munio-approver", "dependencies": []},
+                {"id": "pkg-approve", "name": "munio-approve", "dependencies": [
+                    {"name": "munio-approver", "kind": null}
+                ]},
+                {"id": "pkg-verify", "name": "munio-approver-verify", "dependencies": [
+                    {"name": "munio-approve", "kind": null}
+                ]}
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "pkg-approver", "dependencies": []},
+                    {"id": "pkg-approve", "dependencies": ["pkg-approver"]},
+                    {"id": "pkg-verify", "dependencies": ["pkg-approve"]}
+                ]
+            }
+        }"#;
+        assert_eq!(
+            validate_approver_boundary(gates_allow, transitive_verifier_approver_bad),
+            Err("approver-boundary-violation".to_owned())
+        );
+
         // Policy config validation failures.
         assert_eq!(
             validate_approver_boundary("[gates.other]\nallowed_crates = []\n", valid_graph),
             Err("missing-approver-boundary-policy".to_owned())
         );
+        assert_eq!(
+            validate_approver_boundary(
+                "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\n",
+                valid_graph
+            ),
+            Err("missing-approver-verifier-forbidden-policy".to_owned())
+        );
         for bad_policy in [
-            "[gates.approver_boundary]\nallowed_crates = [\"\"]\n",
-            "[gates.approver_boundary]\nallowed_crates = [\"bad crate\"]\n",
-            "[gates.approver_boundary]\nallowed_crates = [\"munio-approver\"]\n",
-            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\", \"munio-approve\"]\n",
-            "[gates.approver_boundary]\nallowed_crates = [unquoted]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"bad crate\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approver\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approver-verify\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\", \"munio-approve\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [unquoted]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n",
         ] {
             assert_eq!(
                 validate_approver_boundary(bad_policy, valid_graph),
                 Err("invalid-approver-boundary-allowlist".to_owned())
+            );
+        }
+        for bad_forbidden in [
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = []\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [\"munio-approver\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [\"munio-custody\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\", \"munio-approver-verify\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\", \"munio-custody\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [unquoted]\n",
+        ] {
+            assert_eq!(
+                validate_approver_boundary(bad_forbidden, valid_graph),
+                Err("invalid-approver-verifier-forbidden-list".to_owned())
             );
         }
 

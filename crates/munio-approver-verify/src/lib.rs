@@ -47,6 +47,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod activation;
 pub mod enrollment;
 pub mod error;
 pub mod plan;
@@ -85,13 +86,19 @@ mod tests {
     use munio_kernel::KernelError;
     use munio_kernel::quorum::MAX_QUORUM_APPROVERS;
 
+    use crate::activation::{
+        DeviceActivationAssertion, HARDWARE_ACTIVATION_DIGEST_DOMAIN, HARDWARE_ACTIVATION_DOMAIN,
+        activation_signature_context, encode_activation_assertion_preimage,
+        verify_device_activation_assertion,
+    };
     use crate::enrollment::{
         APPROVAL_POLICY_DOMAIN, APPROVER_OBJECT_SCHEMA_VERSION, APPROVER_SET_AUTH_DOMAIN,
         APPROVER_SET_DOMAIN, ApprovalPolicy, ApprovalPolicyInput, ApproverEnrollment,
-        ApproverSetSnapshot, ComponentCustody, DEVICE_ATTESTATION_DOMAIN,
+        ApproverSetSnapshot, ComponentCustody, ComponentCustodyRecord, DEVICE_ATTESTATION_DOMAIN,
         DeviceAttestationVerifier, ENROLLMENT_AUTH_DOMAIN, ENROLLMENT_BINDING_DOMAIN,
         EnrolledComponentKey, FailClosedDeviceAttestationVerifier, HardwareActivationPolicy,
-        HardwareDeviceAttestationEvidence, MAX_SUBJECT_VALIDITY_SECS, SignedApproverEnrollment,
+        HardwareDeviceAttestationEvidence, HardwarePinPolicy, HardwarePresencePolicy,
+        MAX_ACTIVATION_AGE_SECS, MAX_SUBJECT_VALIDITY_SECS, SignedApproverEnrollment,
         VerifiedApproverEnrollment, encode_approver_set_auth_subject,
         encode_enrollment_auth_subject,
     };
@@ -112,8 +119,8 @@ mod tests {
         ImpactClass, MAX_CEREMONY_TOKEN_LEN, MAX_SUBJECT_LIST_ITEMS, QuorumSpec,
     };
     use crate::verifier::{
-        ReplayGuard, ReplayKey, ReplayStore, SubjectPolicyExpectations, TrustedEpochFloors,
-        VerificationContext, validate_subject_policy_compatibility,
+        ReplayGuard, ReplayKey, ReplayStore, SignedApproval, SubjectPolicyExpectations,
+        TrustedEpochFloors, VerificationContext, validate_subject_policy_compatibility,
         validate_subject_window_and_epochs, verify_quorum,
     };
 
@@ -217,6 +224,8 @@ mod tests {
                 &component.public_key,
                 component.custody.as_str().as_bytes(),
                 &[u8::from(component.certified_non_exportable)],
+                component.enforced_pin_policy.as_str().as_bytes(),
+                component.enforced_presence_policy.as_str().as_bytes(),
             ])?;
             Ok(d.as_bytes().to_vec())
         }
@@ -231,6 +240,8 @@ mod tests {
                 component_algorithm: component.algorithm.clone(),
                 component_key_id: component.key_id.clone(),
                 attestation_format: String::from("hsm-key-attestation"),
+                attested_pin_policy: component.enforced_pin_policy,
+                attested_presence_policy: component.enforced_presence_policy,
                 certificate_chain_der: vec![
                     b"LEAF-DEVICE-CERT-DER".to_vec(),
                     self.expected_root_der.clone(),
@@ -339,6 +350,16 @@ mod tests {
                 public_key: pk,
                 custody,
                 certified_non_exportable: custody.is_hardware_backed(),
+                enforced_pin_policy: if custody.is_hardware_backed() {
+                    HardwarePinPolicy::Always
+                } else {
+                    HardwarePinPolicy::NotApplicable
+                },
+                enforced_presence_policy: if custody.is_hardware_backed() {
+                    HardwarePresencePolicy::AlwaysPerSignature
+                } else {
+                    HardwarePresencePolicy::NotApplicable
+                },
             };
             if custody.is_hardware_backed() {
                 device_attestations.push(device_verifier.make_evidence(
@@ -469,6 +490,7 @@ mod tests {
             require_per_signature_presence: true,
             require_certified_non_exportable: true,
             allow_local_sealed_pq_software: true,
+            max_activation_age_secs: 60,
         }
     }
 
@@ -557,26 +579,106 @@ mod tests {
         })?)
     }
 
-    fn sign_attestation_for(
+    fn sign_activation_for(
         subject: &AuthorizationSubject,
         member: &VerifiedMemberFixture,
         domain: SignatureDomain,
         suite: SignatureSuite,
-    ) -> Result<CoSignatureEnvelope, Box<dyn std::error::Error>> {
+        issued_at_unix_secs: u64,
+        nonce_seed: u32,
+    ) -> Result<DeviceActivationAssertion, Box<dyn std::error::Error>> {
         let e = member.verified.enrollment();
+        let hw_comp = e
+            .components()
+            .iter()
+            .find(|c| c.custody.is_hardware_backed())
+            .ok_or("no hardware component in member fixture")?;
+        let mut nonce = [0u8; 32];
+        let nonce_hash = try_sha512_parts(&[
+            b"test-activation-nonce",
+            e.principal_id().as_str().as_bytes(),
+            e.key_id().as_bytes(),
+            &issued_at_unix_secs.to_le_bytes(),
+            &nonce_seed.to_le_bytes(),
+        ])?;
+        nonce.copy_from_slice(&nonce_hash.as_bytes()[..32]);
+        let mut assertion = DeviceActivationAssertion {
+            subject_digest: subject.subject_digest(),
+            challenge_nonce: nonce,
+            issued_at_unix_secs,
+            principal_id: e.principal_id().clone(),
+            key_id: String::from(e.key_id()),
+            domain,
+            suite,
+            pin_verified: true,
+            per_signature_presence_verified: true,
+            hardware_component_algorithm: hw_comp.algorithm.clone(),
+            hardware_component_key_id: hw_comp.key_id.clone(),
+            component_custodies: e
+                .components()
+                .iter()
+                .map(EnrolledComponentKey::custody_record)
+                .collect(),
+            device_signature: Vec::new(),
+        };
+        let preimage = encode_activation_assertion_preimage(&assertion)?;
+        let ctx = activation_signature_context(domain, &hw_comp.algorithm)?;
+        assertion.device_signature = TestVerifier::compute_sig(
+            &hw_comp.algorithm,
+            &hw_comp.public_key,
+            &preimage,
+            ctx.as_deref(),
+        );
+        Ok(assertion)
+    }
+
+    fn sign_attestation_at(
+        subject: &AuthorizationSubject,
+        member: &VerifiedMemberFixture,
+        domain: SignatureDomain,
+        suite: SignatureSuite,
+        issued_at_unix_secs: u64,
+        signed_at_unix_secs: u64,
+        nonce_seed: u32,
+    ) -> Result<SignedApproval, Box<dyn std::error::Error>> {
+        let e = member.verified.enrollment();
+        let activation_assertion = sign_activation_for(
+            subject,
+            member,
+            domain,
+            suite,
+            issued_at_unix_secs,
+            nonce_seed,
+        )?;
         let att = ApproverAttestation {
             subject_type: AttestationSubjectType::AuthorizationSubject,
             subject_digest: subject.subject_digest(),
             key_id: String::from(e.key_id()),
             signer_principal_id: e.principal_id().clone(),
             enrollment_binding_digest: e.binding_digest(),
+            activation_assertion_digest: activation_assertion.evidence_digest()?,
+            signed_at_unix_secs,
         };
-        TestVerifier::sign_envelope(
+        let envelope = TestVerifier::sign_envelope(
             domain,
             suite,
             att.to_canonical_bytes()?,
             &member.signing_keys,
-        )
+        )?;
+        Ok(SignedApproval {
+            envelope,
+            activation_assertion,
+        })
+    }
+
+    fn sign_attestation_for(
+        subject: &AuthorizationSubject,
+        member: &VerifiedMemberFixture,
+        domain: SignatureDomain,
+        suite: SignatureSuite,
+    ) -> Result<SignedApproval, Box<dyn std::error::Error>> {
+        let ts = subject.fields().issued_at;
+        sign_attestation_at(subject, member, domain, suite, ts, ts, 1)
     }
 
     #[test]
@@ -881,6 +983,16 @@ mod tests {
                 public_key: pk,
                 custody,
                 certified_non_exportable: custody.is_hardware_backed(),
+                enforced_pin_policy: if custody.is_hardware_backed() {
+                    HardwarePinPolicy::Always
+                } else {
+                    HardwarePinPolicy::NotApplicable
+                },
+                enforced_presence_policy: if custody.is_hardware_backed() {
+                    HardwarePresencePolicy::AlwaysPerSignature
+                } else {
+                    HardwarePresencePolicy::NotApplicable
+                },
             };
             if custody.is_hardware_backed() {
                 evidences.push(dev.make_evidence(&tenant, &principal, &comp)?);
@@ -1015,6 +1127,12 @@ mod tests {
             |e: &mut HardwareDeviceAttestationEvidence| e.certificate_chain_der.clear(),
             |e: &mut HardwareDeviceAttestationEvidence| e.certificate_chain_der.push(Vec::new()),
             |e: &mut HardwareDeviceAttestationEvidence| e.attestation_statement.clear(),
+            |e: &mut HardwareDeviceAttestationEvidence| {
+                e.attested_pin_policy = HardwarePinPolicy::NotApplicable
+            },
+            |e: &mut HardwareDeviceAttestationEvidence| {
+                e.attested_presence_policy = HardwarePresencePolicy::NotApplicable
+            },
         ] {
             let mut bad = evidences[0].clone();
             mutate(&mut bad);
@@ -1023,6 +1141,20 @@ mod tests {
                 Err(ApproverError::EnrollmentAuthenticationFailed(_))
             ));
         }
+
+        // 5b. Device attestation PIN/presence policy mismatch against enrolled component rejected.
+        let mut wrong_pin_ev = evidences[0].clone();
+        wrong_pin_ev.attested_pin_policy = HardwarePinPolicy::Once;
+        assert!(matches!(
+            encode_enrollment_auth_subject(&tenant, 1, &enrollment, &[wrong_pin_ev]),
+            Err(ApproverError::EnrollmentAuthenticationFailed(_))
+        ));
+        let mut wrong_pres_ev = evidences[0].clone();
+        wrong_pres_ev.attested_presence_policy = HardwarePresencePolicy::Cached;
+        assert!(matches!(
+            encode_enrollment_auth_subject(&tenant, 1, &enrollment, &[wrong_pres_ev]),
+            Err(ApproverError::EnrollmentAuthenticationFailed(_))
+        ));
 
         // 6. Untrusted device root cert or tampered attestation statement rejected.
         let mut untrusted_ev = evidences[0].clone();
@@ -1890,6 +2022,7 @@ mod tests {
                 require_per_signature_presence: false,
                 require_certified_non_exportable: true,
                 allow_local_sealed_pq_software: false,
+                max_activation_age_secs: 60,
             }
             .validate(),
             Err(ApproverError::InvalidPolicy(_))
@@ -1900,6 +2033,29 @@ mod tests {
                 require_per_signature_presence: true,
                 require_certified_non_exportable: false,
                 allow_local_sealed_pq_software: false,
+                max_activation_age_secs: 60,
+            }
+            .validate(),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+        assert!(matches!(
+            HardwareActivationPolicy {
+                require_pin: true,
+                require_per_signature_presence: true,
+                require_certified_non_exportable: true,
+                allow_local_sealed_pq_software: false,
+                max_activation_age_secs: 0,
+            }
+            .validate(),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+        assert!(matches!(
+            HardwareActivationPolicy {
+                require_pin: true,
+                require_per_signature_presence: true,
+                require_certified_non_exportable: true,
+                allow_local_sealed_pq_software: false,
+                max_activation_age_secs: MAX_ACTIVATION_AGE_SECS + 1,
             }
             .validate(),
             Err(ApproverError::InvalidPolicy(_))
@@ -1909,49 +2065,129 @@ mod tests {
             require_per_signature_presence: true,
             require_certified_non_exportable: true,
             allow_local_sealed_pq_software: false,
+            max_activation_age_secs: MAX_ACTIVATION_AGE_SECS,
+        };
+        strict_act.validate()?;
+        let hw_rec = |alg: &str,
+                      custody: ComponentCustody,
+                      non_exp: bool,
+                      pin: HardwarePinPolicy,
+                      pres: HardwarePresencePolicy| ComponentCustodyRecord {
+            algorithm: String::from(alg),
+            custody,
+            certified_non_exportable: non_exp,
+            enforced_pin_policy: pin,
+            enforced_presence_policy: pres,
         };
         assert!(matches!(
             strict_act.check_component_custody(
                 suite,
-                "not-in-suite",
-                ComponentCustody::TenantHsm,
-                true
+                &hw_rec(
+                    "not-in-suite",
+                    ComponentCustody::TenantHsm,
+                    true,
+                    HardwarePinPolicy::Always,
+                    HardwarePresencePolicy::AlwaysPerSignature,
+                ),
             ),
             Err(ApproverError::CustodyViolation(_))
         ));
         assert!(matches!(
             strict_act.check_component_custody(
                 suite,
-                "ed25519",
-                ComponentCustody::ManagementPlaneSoftware,
-                true
+                &hw_rec(
+                    "ed25519",
+                    ComponentCustody::ManagementPlaneSoftware,
+                    true,
+                    HardwarePinPolicy::Always,
+                    HardwarePresencePolicy::AlwaysPerSignature,
+                ),
             ),
             Err(ApproverError::CustodyViolation(_))
         ));
         assert!(matches!(
             strict_act.check_component_custody(
                 suite,
-                "ed25519",
-                ComponentCustody::TenantLocalSealedSoftware,
-                true
+                &hw_rec(
+                    "ed25519",
+                    ComponentCustody::TenantLocalSealedSoftware,
+                    true,
+                    HardwarePinPolicy::NotApplicable,
+                    HardwarePresencePolicy::NotApplicable,
+                ),
             ),
             Err(ApproverError::CustodyViolation(_))
         ));
         assert!(matches!(
             strict_act.check_component_custody(
                 suite,
-                "ml-dsa-65",
-                ComponentCustody::TenantLocalSealedSoftware,
-                true
+                &hw_rec(
+                    "ml-dsa-65",
+                    ComponentCustody::TenantLocalSealedSoftware,
+                    true,
+                    HardwarePinPolicy::NotApplicable,
+                    HardwarePresencePolicy::NotApplicable,
+                ),
             ),
             Err(ApproverError::CustodyViolation(_))
         ));
+        // Hardware components must enforce PIN=Always and Presence=AlwaysPerSignature.
+        for weak_pin in [
+            HardwarePinPolicy::Once,
+            HardwarePinPolicy::Never,
+            HardwarePinPolicy::NotApplicable,
+        ] {
+            assert!(matches!(
+                strict_act.check_component_custody(
+                    suite,
+                    &hw_rec(
+                        "ed25519",
+                        ComponentCustody::HardwareToken,
+                        true,
+                        weak_pin,
+                        HardwarePresencePolicy::AlwaysPerSignature,
+                    ),
+                ),
+                Err(ApproverError::CustodyViolation(_))
+            ));
+        }
+        for weak_pres in [
+            HardwarePresencePolicy::Cached,
+            HardwarePresencePolicy::Never,
+            HardwarePresencePolicy::NotApplicable,
+        ] {
+            assert!(matches!(
+                strict_act.check_component_custody(
+                    suite,
+                    &hw_rec(
+                        "ed25519",
+                        ComponentCustody::HardwareToken,
+                        true,
+                        HardwarePinPolicy::Always,
+                        weak_pres,
+                    ),
+                ),
+                Err(ApproverError::CustodyViolation(_))
+            ));
+        }
         assert!(matches!(
             strict_act.check_suite_custodies(
                 suite,
                 &[
-                    ("ml-dsa-65", ComponentCustody::TenantHsm, true),
-                    ("ed25519", ComponentCustody::TenantHsm, true),
+                    hw_rec(
+                        "ml-dsa-65",
+                        ComponentCustody::TenantHsm,
+                        true,
+                        HardwarePinPolicy::Always,
+                        HardwarePresencePolicy::AlwaysPerSignature,
+                    ),
+                    hw_rec(
+                        "ed25519",
+                        ComponentCustody::TenantHsm,
+                        true,
+                        HardwarePinPolicy::Always,
+                        HardwarePresencePolicy::AlwaysPerSignature,
+                    ),
                 ]
             ),
             Err(ApproverError::CustodyViolation(_))
@@ -1963,11 +2199,40 @@ mod tests {
         assert!(matches!(
             allow_pq_sw.check_suite_custodies(
                 SignatureSuite::Cnsa2MlDsa87,
-                &[(
+                &[hw_rec(
                     "ml-dsa-87",
                     ComponentCustody::TenantLocalSealedSoftware,
-                    false
+                    false,
+                    HardwarePinPolicy::NotApplicable,
+                    HardwarePresencePolicy::NotApplicable,
                 )]
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        // Software PQ slot with non-NotApplicable hardware policy is rejected.
+        assert!(matches!(
+            allow_pq_sw.check_component_custody(
+                suite,
+                &hw_rec(
+                    "ml-dsa-65",
+                    ComponentCustody::TenantLocalSealedSoftware,
+                    false,
+                    HardwarePinPolicy::Always,
+                    HardwarePresencePolicy::NotApplicable,
+                ),
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        assert!(matches!(
+            allow_pq_sw.check_component_custody(
+                suite,
+                &hw_rec(
+                    "ml-dsa-65",
+                    ComponentCustody::TenantLocalSealedSoftware,
+                    false,
+                    HardwarePinPolicy::NotApplicable,
+                    HardwarePresencePolicy::AlwaysPerSignature,
+                ),
             ),
             Err(ApproverError::CustodyViolation(_))
         ));
@@ -1980,6 +2245,8 @@ mod tests {
             public_key: pk,
             custody: ComponentCustody::TenantHsm,
             certified_non_exportable: true,
+            enforced_pin_policy: HardwarePinPolicy::Always,
+            enforced_presence_policy: HardwarePresencePolicy::AlwaysPerSignature,
         };
         let valid_comps = |prefix: &str, seed: u8| {
             vec![
@@ -2502,10 +2769,20 @@ mod tests {
             key_id: String::from("key:cov-a"),
             signer_principal_id: alice_p.clone(),
             enrollment_binding_digest: a_ok.verified.enrollment().binding_digest(),
+            activation_assertion_digest: Sha512Digest::from_bytes([0x42; 64]),
+            signed_at_unix_secs: 1_700_000_010,
         };
         assert!(matches!(
             ApproverAttestation {
                 key_id: String::from("bad id"),
+                ..good_att.clone()
+            }
+            .to_canonical_bytes(),
+            Err(ApproverError::AttestationMalformed(_))
+        ));
+        assert!(matches!(
+            ApproverAttestation {
+                signed_at_unix_secs: 0,
                 ..good_att.clone()
             }
             .to_canonical_bytes(),
@@ -2523,32 +2800,47 @@ mod tests {
             b"[]".to_vec(),
             b"{}".to_vec(),
             format!(
-                "{{\"attestation_domain\":\"wrong\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
+                "{{\"activation_assertion_digest\":\"sha512:{d}\",\"attestation_domain\":\"wrong\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signed_at_unix_secs\":10,\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
                 d = "00".repeat(64)
             )
             .into_bytes(),
             format!(
-                "{{\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"Bogus\"}}",
+                "{{\"activation_assertion_digest\":\"sha512:{d}\",\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signed_at_unix_secs\":10,\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"Bogus\"}}",
                 d = "00".repeat(64)
             )
             .into_bytes(),
             format!(
-                "{{\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"bad id\",\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
+                "{{\"activation_assertion_digest\":\"sha512:{d}\",\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"bad id\",\"signed_at_unix_secs\":10,\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
                 d = "00".repeat(64)
             )
             .into_bytes(),
             format!(
-                "{{\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signer_principal_id\":\"not a principal\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
+                "{{\"activation_assertion_digest\":\"sha512:{d}\",\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signed_at_unix_secs\":10,\"signer_principal_id\":\"not a principal\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
                 d = "00".repeat(64)
             )
             .into_bytes(),
             format!(
-                "{{\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"bad\",\"key_id\":\"key:a\",\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
+                "{{\"activation_assertion_digest\":\"sha512:{d}\",\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"bad\",\"key_id\":\"key:a\",\"signed_at_unix_secs\":10,\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
                 d = "00".repeat(64)
             )
             .into_bytes(),
             format!(
-                "{{\"attestation_domain\":123,\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
+                "{{\"activation_assertion_digest\":\"bad\",\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signed_at_unix_secs\":10,\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
+                d = "00".repeat(64)
+            )
+            .into_bytes(),
+            format!(
+                "{{\"activation_assertion_digest\":\"sha512:{d}\",\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signed_at_unix_secs\":0,\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
+                d = "00".repeat(64)
+            )
+            .into_bytes(),
+            format!(
+                "{{\"activation_assertion_digest\":\"sha512:{d}\",\"attestation_domain\":\"{APPROVER_ATTESTATION_DOMAIN}\",\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signed_at_unix_secs\":\"10\",\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
+                d = "00".repeat(64)
+            )
+            .into_bytes(),
+            format!(
+                "{{\"activation_assertion_digest\":\"sha512:{d}\",\"attestation_domain\":123,\"enrollment_binding_digest\":\"sha512:{d}\",\"key_id\":\"key:a\",\"signed_at_unix_secs\":10,\"signer_principal_id\":\"alice@hospital.example\",\"subject_digest\":\"sha512:{d}\",\"subject_type\":\"AuthorizationSubject\"}}",
                 d = "00".repeat(64)
             )
             .into_bytes(),
@@ -2922,10 +3214,12 @@ mod tests {
             key_id: String::from("key:cov-a"),
             signer_principal_id: alice_p.clone(),
             enrollment_binding_digest: a_ok.verified.enrollment().binding_digest(),
+            activation_assertion_digest: valid_env.activation_assertion.evidence_digest()?,
+            signed_at_unix_secs: low_subj.fields().issued_at,
         }
         .to_canonical_bytes()?;
         let mut wrong_type_env = valid_env.clone();
-        wrong_type_env.canonical_subject = wrong_att_bytes;
+        wrong_type_env.envelope.canonical_subject = wrong_att_bytes;
         assert!(matches!(
             verify_quorum(
                 &low_subj,
@@ -2943,10 +3237,12 @@ mod tests {
             key_id: String::from("key:cov-a"),
             signer_principal_id: alice_p.clone(),
             enrollment_binding_digest: Sha512Digest::from_bytes([5; 64]),
+            activation_assertion_digest: valid_env.activation_assertion.evidence_digest()?,
+            signed_at_unix_secs: low_subj.fields().issued_at,
         }
         .to_canonical_bytes()?;
         let mut wrong_bind_env = valid_env.clone();
-        wrong_bind_env.canonical_subject = wrong_bind_bytes;
+        wrong_bind_env.envelope.canonical_subject = wrong_bind_bytes;
         assert!(matches!(
             verify_quorum(
                 &low_subj,
@@ -3097,7 +3393,7 @@ mod tests {
 
         // Tampered envelope signature maps to SignatureVerify error
         let mut tampered_env = valid_env;
-        if let Some(first_sig) = tampered_env.components.first_mut() {
+        if let Some(first_sig) = tampered_env.envelope.components.first_mut() {
             first_sig.signature = vec![0xAA; 32];
         }
         assert!(matches!(
@@ -3349,9 +3645,21 @@ mod tests {
         )?;
         assert_eq!(vq_trust.distinct_approvers(), 1);
 
-        // Envelopes length exact ceiling (MAX_QUORUM_APPROVERS) passes length check, while
-        // MAX_QUORUM_APPROVERS + 1 and MAX_QUORUM_APPROVERS + 2 return TooManyQuorumApprovers
-        let max_envs = vec![exact_env.clone(); munio_kernel::quorum::MAX_QUORUM_APPROVERS];
+        // Envelopes length exact ceiling (MAX_QUORUM_APPROVERS) with distinct activation nonces
+        // passes length check, while MAX_QUORUM_APPROVERS + 1 and MAX_QUORUM_APPROVERS + 2 return
+        // TooManyQuorumApprovers
+        let mut max_envs = Vec::with_capacity(munio_kernel::quorum::MAX_QUORUM_APPROVERS);
+        for idx in 0..munio_kernel::quorum::MAX_QUORUM_APPROVERS {
+            max_envs.push(sign_attestation_at(
+                &low_subj,
+                &a_ok,
+                SignatureDomain::TenantAuthorization,
+                suite,
+                issued_at_exact,
+                issued_at_exact,
+                u32::try_from(idx + 1)?,
+            )?);
+        }
         let vq_max = verify_quorum(
             &low_subj,
             &plan,
@@ -3378,6 +3686,477 @@ mod tests {
                 ))
             ));
         }
+
+        // Executor-side DeviceActivationAssertion, max_activation_age_secs, duplicate nonce, and
+        // HardwarePinPolicy/HardwarePresencePolicy wire-string coverage.
+        assert_eq!(HardwarePinPolicy::Always.as_str(), "always");
+        assert_eq!(HardwarePinPolicy::Once.as_str(), "once");
+        assert_eq!(HardwarePinPolicy::Never.as_str(), "never");
+        assert_eq!(HardwarePinPolicy::NotApplicable.as_str(), "not-applicable");
+        assert_eq!(
+            HardwarePresencePolicy::AlwaysPerSignature.as_str(),
+            "always-per-signature"
+        );
+        assert_eq!(HardwarePresencePolicy::Cached.as_str(), "cached");
+        assert_eq!(HardwarePresencePolicy::Never.as_str(), "never");
+        assert_eq!(
+            HardwarePresencePolicy::NotApplicable.as_str(),
+            "not-applicable"
+        );
+        assert!(HARDWARE_ACTIVATION_DOMAIN.starts_with("munio/"));
+        assert!(HARDWARE_ACTIVATION_DIGEST_DOMAIN.starts_with("munio/"));
+
+        // Duplicate activation challenge_nonce within a quorum is rejected fail-closed.
+        assert!(matches!(
+            verify_quorum(
+                &low_subj,
+                &plan,
+                &snap,
+                &low_pol,
+                &[exact_env.clone(), exact_env.clone()],
+                &make_vctx(&low_pol),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // Tampered activation assertion device signature rejected at executor.
+        let mut bad_act_sig = exact_env.clone();
+        bad_act_sig.activation_assertion.device_signature = vec![0xEE; 32];
+        assert!(matches!(
+            verify_quorum(
+                &low_subj,
+                &plan,
+                &snap,
+                &low_pol,
+                &[bad_act_sig],
+                &make_vctx(&low_pol),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // Valid activation assertion with mismatched digest against signed attestation rejected.
+        let other_act = sign_activation_for(
+            &low_subj,
+            &a_ok,
+            SignatureDomain::TenantAuthorization,
+            suite,
+            issued_at_exact,
+            99,
+        )?;
+        let mut mismatched_act = exact_env;
+        mismatched_act.activation_assertion = other_act;
+        assert!(matches!(
+            verify_quorum(
+                &low_subj,
+                &plan,
+                &snap,
+                &low_pol,
+                &[mismatched_act],
+                &make_vctx(&low_pol),
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+
+        // Exact max_activation_age_secs boundary succeeds, +1 second fails, clock regression fails,
+        // and future signed_at_unix_secs (> ctx.now) fails.
+        let max_age = low_pol.fields().activation_policy.max_activation_age_secs;
+        let at_age_boundary = sign_attestation_at(
+            &low_subj,
+            &a_ok,
+            SignatureDomain::TenantAuthorization,
+            suite,
+            issued_at_exact,
+            issued_at_exact + max_age,
+            51,
+        )?;
+        verify_quorum(
+            &low_subj,
+            &plan,
+            &snap,
+            &low_pol,
+            &[at_age_boundary],
+            &VerificationContext {
+                now: issued_at_exact + max_age,
+                ..make_vctx(&low_pol)
+            },
+        )?;
+        // Future signed_at (> ctx.now) rejected.
+        let future_signed = sign_attestation_at(
+            &low_subj,
+            &a_ok,
+            SignatureDomain::TenantAuthorization,
+            suite,
+            issued_at_exact,
+            issued_at_exact + 20,
+            52,
+        )?;
+        assert!(matches!(
+            verify_quorum(
+                &low_subj,
+                &plan,
+                &snap,
+                &low_pol,
+                &[future_signed],
+                &VerificationContext {
+                    now: issued_at_exact + 19,
+                    ..make_vctx(&low_pol)
+                },
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+        // Stale activation (signed_at - issued_at == max_age + 1) rejected.
+        let stale_signed = sign_attestation_at(
+            &low_subj,
+            &a_ok,
+            SignatureDomain::TenantAuthorization,
+            suite,
+            issued_at_exact,
+            issued_at_exact + max_age + 1,
+            53,
+        )?;
+        assert!(matches!(
+            verify_quorum(
+                &low_subj,
+                &plan,
+                &snap,
+                &low_pol,
+                &[stale_signed],
+                &VerificationContext {
+                    now: issued_at_exact + max_age + 1,
+                    ..make_vctx(&low_pol)
+                },
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+        // Clock regression (signed_at < activation issued_at) rejected.
+        let regressed_signed = sign_attestation_at(
+            &low_subj,
+            &a_ok,
+            SignatureDomain::TenantAuthorization,
+            suite,
+            issued_at_exact + 10,
+            issued_at_exact + 9,
+            54,
+        )?;
+        assert!(matches!(
+            verify_quorum(
+                &low_subj,
+                &plan,
+                &snap,
+                &low_pol,
+                &[regressed_signed],
+                &VerificationContext {
+                    now: issued_at_exact + 20,
+                    ..make_vctx(&low_pol)
+                },
+            ),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+        // Activation issued before subject.issued_at or at/after subject.expires_at rejected.
+        for bad_act_ts in [issued_at_exact - 1, low_subj.fields().expires_at] {
+            let bad_ts_approval = sign_attestation_at(
+                &low_subj,
+                &a_ok,
+                SignatureDomain::TenantAuthorization,
+                suite,
+                bad_act_ts,
+                issued_at_exact,
+                55,
+            )?;
+            assert!(matches!(
+                verify_quorum(
+                    &low_subj,
+                    &plan,
+                    &snap,
+                    &low_pol,
+                    &[bad_ts_approval],
+                    &VerificationContext {
+                        now: issued_at_exact + 10,
+                        ..make_vctx(&low_pol)
+                    },
+                ),
+                Err(ApproverError::ActivationRequired(
+                    "hardware activation timestamp falls outside authorization subject window"
+                ))
+            ));
+        }
+        // Attestation signed before subject.issued_at or at/after subject.expires_at rejected.
+        for bad_sign_ts in [issued_at_exact - 1, low_subj.fields().expires_at] {
+            let bad_sign_approval = sign_attestation_at(
+                &low_subj,
+                &a_ok,
+                SignatureDomain::TenantAuthorization,
+                suite,
+                issued_at_exact,
+                bad_sign_ts,
+                56,
+            )?;
+            assert!(matches!(
+                verify_quorum(
+                    &low_subj,
+                    &plan,
+                    &snap,
+                    &low_pol,
+                    &[bad_sign_approval],
+                    &VerificationContext {
+                        now: issued_at_exact + 10,
+                        ..make_vctx(&low_pol)
+                    },
+                ),
+                Err(ApproverError::ActivationRequired(
+                    "attestation signing timestamp falls outside authorization subject window"
+                ))
+            ));
+        }
+
+        // Direct verify_device_activation_assertion rejects software-signed component, zero nonce,
+        // false PIN/presence flags, and tampered component custody policy.
+        let sw_pq_member = make_verified_enrollment(
+            &tenant,
+            "swpq@hospital.example",
+            "key:cov-swpq",
+            suite,
+            ComponentCustody::TenantLocalSealedSoftware,
+            false,
+            &gov,
+            &dev,
+        )?;
+        let sw_pq_enrollment = sw_pq_member.verified.enrollment();
+        let mut sw_act = sign_activation_for(
+            &low_subj,
+            &sw_pq_member,
+            SignatureDomain::TenantAuthorization,
+            suite,
+            issued_at_exact,
+            60,
+        )?;
+        let base_act_pol = default_activation_policy();
+        verify_device_activation_assertion(
+            &sw_act,
+            low_subj.subject_digest(),
+            SignatureDomain::TenantAuthorization,
+            suite,
+            sw_pq_enrollment,
+            &base_act_pol,
+            &TestVerifier,
+        )?;
+        let pq_comp = &sw_pq_enrollment.components()[1];
+        sw_act.hardware_component_algorithm = pq_comp.algorithm.clone();
+        sw_act.hardware_component_key_id = pq_comp.key_id.clone();
+        assert!(matches!(
+            verify_device_activation_assertion(
+                &sw_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        // Exact boundary and single-field mismatch checks for activation encoding & verification.
+        let valid_act = sign_activation_for(
+            &low_subj,
+            &sw_pq_member,
+            SignatureDomain::TenantAuthorization,
+            suite,
+            issued_at_exact,
+            61,
+        )?;
+        let max_safe = u64::try_from(munio_contracts::mcj1::MCJ1_MAX_SAFE_INT)?;
+        let max_safe_act = sign_activation_for(
+            &low_subj,
+            &sw_pq_member,
+            SignatureDomain::TenantAuthorization,
+            suite,
+            max_safe,
+            62,
+        )?;
+        assert!(!encode_activation_assertion_preimage(&max_safe_act)?.is_empty());
+        verify_device_activation_assertion(
+            &max_safe_act,
+            low_subj.subject_digest(),
+            SignatureDomain::TenantAuthorization,
+            suite,
+            sw_pq_enrollment,
+            &base_act_pol,
+            &TestVerifier,
+        )?;
+        for bad_ts in [0u64, max_safe + 1] {
+            let mut ts_act = valid_act.clone();
+            ts_act.issued_at_unix_secs = bad_ts;
+            assert_eq!(
+                encode_activation_assertion_preimage(&ts_act),
+                Err(ApproverError::CanonicalEncode(
+                    "activation assertion issued_at_unix_secs must be a positive safe integer"
+                ))
+            );
+            assert_eq!(
+                verify_device_activation_assertion(
+                    &ts_act,
+                    low_subj.subject_digest(),
+                    SignatureDomain::TenantAuthorization,
+                    suite,
+                    sw_pq_enrollment,
+                    &base_act_pol,
+                    &TestVerifier,
+                ),
+                Err(ApproverError::ActivationRequired(
+                    "activation assertion issued_at_unix_secs must be a positive safe integer"
+                ))
+            );
+        }
+        // Single-field principal mismatch and single-field key_id mismatch (re-signed with the
+        // enrolled hardware key so only the explicit enrollment match check rejects them).
+        let hw_alg = valid_act.hardware_component_algorithm.clone();
+        let hw_ctx = activation_signature_context(SignatureDomain::TenantAuthorization, &hw_alg)?;
+        let hw_pk = &sw_pq_enrollment.components()[0].public_key;
+
+        let mut wrong_principal_act = valid_act.clone();
+        wrong_principal_act.principal_id = PrincipalId::parse("other@hospital.example")?;
+        let wp_preimage = encode_activation_assertion_preimage(&wrong_principal_act)?;
+        wrong_principal_act.device_signature =
+            TestVerifier::compute_sig(&hw_alg, hw_pk, &wp_preimage, hw_ctx.as_deref());
+        assert_eq!(
+            verify_device_activation_assertion(
+                &wrong_principal_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "activation assertion principal or key_id does not match enrollment"
+            ))
+        );
+        let mut wrong_kid_act = valid_act.clone();
+        wrong_kid_act.key_id = String::from("key:other-composite");
+        let wk_preimage = encode_activation_assertion_preimage(&wrong_kid_act)?;
+        wrong_kid_act.device_signature =
+            TestVerifier::compute_sig(&hw_alg, hw_pk, &wk_preimage, hw_ctx.as_deref());
+        assert_eq!(
+            verify_device_activation_assertion(
+                &wrong_kid_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "activation assertion principal or key_id does not match enrollment"
+            ))
+        );
+        // Single-field domain mismatch and single-field suite mismatch (re-signed with the
+        // enrolled hardware key).
+        let mut wrong_domain_act = valid_act.clone();
+        wrong_domain_act.domain = SignatureDomain::TrustRootUpdate;
+        let wd_preimage = encode_activation_assertion_preimage(&wrong_domain_act)?;
+        wrong_domain_act.device_signature =
+            TestVerifier::compute_sig(&hw_alg, hw_pk, &wd_preimage, hw_ctx.as_deref());
+        assert_eq!(
+            verify_device_activation_assertion(
+                &wrong_domain_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "activation assertion domain or suite does not match authorization context"
+            ))
+        );
+        let mut wrong_suite_act = valid_act.clone();
+        wrong_suite_act.suite = SignatureSuite::Mns2Ed25519MlDsa65;
+        let ws_preimage = encode_activation_assertion_preimage(&wrong_suite_act)?;
+        wrong_suite_act.device_signature =
+            TestVerifier::compute_sig(&hw_alg, hw_pk, &ws_preimage, hw_ctx.as_deref());
+        assert_eq!(
+            verify_device_activation_assertion(
+                &wrong_suite_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "activation assertion domain or suite does not match authorization context"
+            ))
+        );
+        // Reported custody mismatch against enrollment even when policy-valid (TenantHsm vs HardwareToken).
+        let mut wrong_custody_act = valid_act.clone();
+        wrong_custody_act.component_custodies[0].custody = ComponentCustody::TenantHsm;
+        assert!(matches!(
+            verify_device_activation_assertion(
+                &wrong_custody_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        // Hardware component algorithm matches enrollment while hardware_component_key_id is forged
+        // (and device_signature is legitimately signed by the enrolled hardware component key).
+        let mut forged_hw_kid_act = valid_act;
+        forged_hw_kid_act.hardware_component_key_id = String::from("key:forged-hw-slot");
+        let forged_preimage = encode_activation_assertion_preimage(&forged_hw_kid_act)?;
+        forged_hw_kid_act.device_signature =
+            TestVerifier::compute_sig(&hw_alg, hw_pk, &forged_preimage, hw_ctx.as_deref());
+        assert_eq!(
+            verify_device_activation_assertion(
+                &forged_hw_kid_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "activation assertion signing component is not enrolled"
+            ))
+        );
+
+        // ApproverAttestation::to_canonical_bytes / from_canonical_bytes exact MCJ1_MAX_SAFE_INT boundary.
+        let mut boundary_att = ApproverAttestation {
+            subject_type: AttestationSubjectType::AuthorizationSubject,
+            subject_digest: low_subj.subject_digest(),
+            key_id: String::from(sw_pq_enrollment.key_id()),
+            signer_principal_id: sw_pq_enrollment.principal_id().clone(),
+            enrollment_binding_digest: sw_pq_enrollment.binding_digest(),
+            activation_assertion_digest: max_safe_act.evidence_digest()?,
+            signed_at_unix_secs: max_safe,
+        };
+        let encoded_max_att = boundary_att.to_canonical_bytes()?;
+        assert_eq!(
+            ApproverAttestation::from_canonical_bytes(&encoded_max_att)?,
+            boundary_att
+        );
+        boundary_att.signed_at_unix_secs = max_safe + 1;
+        assert_eq!(
+            boundary_att.to_canonical_bytes(),
+            Err(ApproverError::AttestationMalformed(
+                "signed_at_unix_secs must be a positive safe integer"
+            ))
+        );
+        let over_max_json = core::str::from_utf8(&encoded_max_att)?
+            .replace(&format!("{max_safe}"), &format!("{}", max_safe + 1));
+        assert!(matches!(
+            ApproverAttestation::from_canonical_bytes(over_max_json.as_bytes()),
+            Err(ApproverError::AttestationMalformed(_))
+        ));
 
         Ok(())
     }

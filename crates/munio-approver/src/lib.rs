@@ -28,7 +28,8 @@
 //! implementation (`munio-approve` talking to a hardware token, smartcard, FIDO2/PIV module, or
 //! tenant HSM). Executor-side [`verifier::verify_quorum`] operates strictly on the
 //! governance-authenticated, device-attested [`enrollment::ApproverSetSnapshot`],
-//! [`enrollment::ApprovalPolicy`], and composite `CoSignatureEnvelope`s.
+//! [`enrollment::ApprovalPolicy`], and [`verifier::SignedApproval`] records pairing each
+//! composite `CoSignatureEnvelope` with its device-signed [`activation::DeviceActivationAssertion`].
 //!
 //! # Example
 //!
@@ -60,7 +61,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod ceremony;
-pub use munio_approver_verify::{enrollment, error, plan, subject, verifier};
+pub use munio_approver_verify::{activation, enrollment, error, plan, subject, verifier};
 
 #[cfg(test)]
 mod tests {
@@ -100,10 +101,10 @@ mod tests {
     };
     use crate::enrollment::{
         ApprovalPolicy, ApprovalPolicyInput, ApproverEnrollment, ApproverSetSnapshot,
-        ComponentCustody, DeviceAttestationVerifier, EnrolledComponentKey,
-        HardwareActivationPolicy, HardwareDeviceAttestationEvidence, SignedApproverEnrollment,
-        VerifiedApproverEnrollment, encode_approver_set_auth_subject,
-        encode_enrollment_auth_subject,
+        ComponentCustody, ComponentCustodyRecord, DeviceAttestationVerifier, EnrolledComponentKey,
+        HardwareActivationPolicy, HardwareDeviceAttestationEvidence, HardwarePinPolicy,
+        HardwarePresencePolicy, SignedApproverEnrollment, VerifiedApproverEnrollment,
+        encode_approver_set_auth_subject, encode_enrollment_auth_subject,
     };
     use crate::error::ApproverError;
     use crate::subject::{
@@ -226,6 +227,8 @@ mod tests {
         public_key: Vec<u8>,
         custody: ComponentCustody,
         certified_non_exportable: bool,
+        enforced_pin_policy: HardwarePinPolicy,
+        enforced_presence_policy: HardwarePresencePolicy,
     }
 
     struct MockHardwareDevice {
@@ -266,6 +269,16 @@ mod tests {
             certified_non_exportable: bool,
         ) -> Vec<u8> {
             let public_key = TestCrypto::derive_pk(algorithm, &secret);
+            let enforced_pin_policy = if custody.is_hardware_backed() {
+                HardwarePinPolicy::Always
+            } else {
+                HardwarePinPolicy::NotApplicable
+            };
+            let enforced_presence_policy = if custody.is_hardware_backed() {
+                HardwarePresencePolicy::AlwaysPerSignature
+            } else {
+                HardwarePresencePolicy::NotApplicable
+            };
             self.slots.borrow_mut().insert(
                 String::from(slot_id),
                 StoredHwSlot {
@@ -273,6 +286,8 @@ mod tests {
                     public_key: public_key.clone(),
                     custody,
                     certified_non_exportable,
+                    enforced_pin_policy,
+                    enforced_presence_policy,
                 },
             );
             public_key
@@ -293,6 +308,8 @@ mod tests {
             Ok(HardwareKeyAttestation {
                 custody: slot.custody,
                 certified_non_exportable: slot.certified_non_exportable,
+                enforced_pin_policy: slot.enforced_pin_policy,
+                enforced_presence_policy: slot.enforced_presence_policy,
                 public_key: slot.public_key.clone(),
             })
         }
@@ -301,7 +318,7 @@ mod tests {
             &self,
             handle: &HardwareKeyHandle,
             challenge: &HardwareActivationChallenge,
-            component_custodies: Vec<(String, ComponentCustody, bool)>,
+            component_custodies: Vec<ComponentCustodyRecord>,
         ) -> Result<DeviceActivationAssertion, ApproverError> {
             if *self.fail_activate_with_revoked.borrow() {
                 return Err(ApproverError::KeyRevoked);
@@ -358,7 +375,7 @@ mod tests {
             _suite: SignatureSuite,
             preimage: &[u8],
             context: Option<&[u8]>,
-            _assertion: &DeviceActivationAssertion,
+            _permit: &ActivatedCeremonyPermit,
         ) -> Result<Vec<u8>, ApproverError> {
             *self.sign_calls.borrow_mut() += 1;
             if *self.fail_sign_with_revoked.borrow() {
@@ -480,6 +497,8 @@ mod tests {
                 &component.public_key,
                 component.custody.as_str().as_bytes(),
                 &[u8::from(component.certified_non_exportable)],
+                component.enforced_pin_policy.as_str().as_bytes(),
+                component.enforced_presence_policy.as_str().as_bytes(),
             ])?;
             Ok(d.as_bytes().to_vec())
         }
@@ -499,6 +518,8 @@ mod tests {
                     self.expected_root_der.clone(),
                 ],
                 attestation_statement: Self::make_statement(tenant_id, principal_id, component)?,
+                attested_pin_policy: component.enforced_pin_policy,
+                attested_presence_policy: component.enforced_presence_policy,
             })
         }
     }
@@ -672,12 +693,24 @@ mod tests {
                 slots.push(ApproverKeySlot::LocalSealedPq(pq_slot));
                 pk
             };
+            let enforced_pin_policy = if custody.is_hardware_backed() {
+                HardwarePinPolicy::Always
+            } else {
+                HardwarePinPolicy::NotApplicable
+            };
+            let enforced_presence_policy = if custody.is_hardware_backed() {
+                HardwarePresencePolicy::AlwaysPerSignature
+            } else {
+                HardwarePresencePolicy::NotApplicable
+            };
             let comp = EnrolledComponentKey {
                 algorithm: String::from(*alg),
                 key_id: comp_kid,
                 public_key: pk,
                 custody,
                 certified_non_exportable: certified,
+                enforced_pin_policy,
+                enforced_presence_policy,
             };
             if custody.is_hardware_backed() {
                 device_attestations.push(device_verifier.make_evidence(
@@ -823,6 +856,7 @@ mod tests {
                 require_per_signature_presence: true,
                 require_certified_non_exportable: true,
                 allow_local_sealed_pq_software,
+                max_activation_age_secs: 60,
             },
             max_validity_secs: 3_600,
             min_recovery_generation: 2,
@@ -1173,11 +1207,13 @@ mod tests {
             per_signature_presence_verified: true,
             hardware_component_algorithm: String::from("ed25519"),
             hardware_component_key_id: String::from("key-1:ed25519:0"),
-            component_custodies: vec![(
-                String::from("ed25519"),
-                ComponentCustody::HardwareToken,
-                true,
-            )],
+            component_custodies: vec![ComponentCustodyRecord {
+                algorithm: String::from("ed25519"),
+                custody: ComponentCustody::HardwareToken,
+                certified_non_exportable: true,
+                enforced_pin_policy: HardwarePinPolicy::Always,
+                enforced_presence_policy: HardwarePresencePolicy::AlwaysPerSignature,
+            }],
             device_signature: vec![0x01],
         };
         let p1 = encode_activation_assertion_preimage(&assertion)?;
@@ -1236,6 +1272,7 @@ mod tests {
             require_per_signature_presence: true,
             require_certified_non_exportable: true,
             allow_local_sealed_pq_software: true,
+            max_activation_age_secs: 60,
         };
         let valid_assertion = signer.activate_for_challenge(&challenge)?;
 
@@ -1530,7 +1567,7 @@ mod tests {
                 &mut guard,
             ),
             Err(ApproverError::ActivationRequired(
-                "activation assertion principal or key_id does not match enrollment"
+                "activation assertion principal or key_id does not match session challenge"
             ))
         ));
         // 2) assertion.key_id != challenge.key_id (matches enrollment)
@@ -1547,7 +1584,7 @@ mod tests {
                 &mut guard,
             ),
             Err(ApproverError::ActivationRequired(
-                "activation assertion principal or key_id does not match enrollment"
+                "activation assertion principal or key_id does not match session challenge"
             ))
         ));
         // 3) assertion.principal_id != enrollment.principal_id (matches challenge)
@@ -1591,7 +1628,7 @@ mod tests {
                 &mut guard,
             ),
             Err(ApproverError::ActivationRequired(
-                "activation assertion domain or suite does not match session challenge"
+                "activation assertion domain or suite does not match authorization context"
             ))
         ));
 
@@ -1607,7 +1644,7 @@ mod tests {
                 &mut guard,
             ),
             Err(ApproverError::ActivationRequired(
-                "activation assertion domain or suite does not match session challenge"
+                "activation assertion domain or suite does not match authorization context"
             ))
         ));
 
@@ -1623,7 +1660,7 @@ mod tests {
                 &mut guard,
             ),
             Err(ApproverError::ActivationRequired(
-                "activation assertion references an unenrolled hardware component"
+                "activation assertion signing component is not enrolled"
             ))
         ));
 
@@ -1639,7 +1676,7 @@ mod tests {
                 &mut guard,
             ),
             Err(ApproverError::ActivationRequired(
-                "activation assertion references an unenrolled hardware component"
+                "activation assertion signing component is not enrolled"
             ))
         ));
 
@@ -1657,7 +1694,7 @@ mod tests {
             Err(ApproverError::CustodyViolation(_))
         ));
         let mut bad = valid_assertion.clone();
-        bad.component_custodies[0].2 = false;
+        bad.component_custodies[0].certified_non_exportable = false;
         assert!(matches!(
             ActivatedCeremonyPermit::verify_and_mint(
                 &challenge,
@@ -1742,6 +1779,10 @@ mod tests {
         assert_eq!(permit.key_id(), enrollment.key_id());
         assert_eq!(permit.domain(), SignatureDomain::TenantAuthorization);
         assert_eq!(permit.suite(), suite);
+        assert_eq!(
+            permit.activation_assertion_digest(),
+            valid_assertion.evidence_digest()?
+        );
         assert_eq!(permit.assertion(), &valid_assertion);
 
         assert!(matches!(
@@ -1937,7 +1978,100 @@ mod tests {
             Err(ApproverError::CustodyViolation(_))
         ));
 
-        // describe_custody: suite/key_id mismatch, live custody drift, live pk drift
+        // Hardware backend reports NotApplicable PIN or presence policy during construction
+        let bad_pol_dev = MockHardwareDevice::new();
+        let bad_pol_pk = bad_pol_dev.insert_slot(
+            "slot:badpol:0",
+            "ed25519",
+            b"badpol-sk".to_vec(),
+            ComponentCustody::HardwareToken,
+            true,
+        );
+        if let Some(slot) = bad_pol_dev.slots.borrow_mut().get_mut("slot:badpol:0") {
+            slot.enforced_pin_policy = HardwarePinPolicy::NotApplicable;
+        }
+        let bad_pol_h = HardwareKeyHandle::new(
+            String::from("ed25519"),
+            String::from("k:0"),
+            String::from("slot:badpol:0"),
+            bad_pol_pk.clone(),
+        )?;
+        let bpq1 = LocalSealedPqSlot::new(
+            suite,
+            SigningComponentKey {
+                algorithm: String::from("ml-dsa-65"),
+                key_id: String::from("k:1"),
+                secret_key: SecretVec::new(b"s1".to_vec()),
+            },
+            vec![1],
+        )?;
+        let bpq2 = LocalSealedPqSlot::new(
+            suite,
+            SigningComponentKey {
+                algorithm: String::from("slh-dsa-sha2-192s"),
+                key_id: String::from("k:2"),
+                secret_key: SecretVec::new(b"s2".to_vec()),
+            },
+            vec![2],
+        )?;
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("key:badpol"),
+                suite,
+                vec![
+                    ApproverKeySlot::Hardware(bad_pol_h),
+                    ApproverKeySlot::LocalSealedPq(bpq1),
+                    ApproverKeySlot::LocalSealedPq(bpq2),
+                ],
+                &bad_pol_dev,
+                Some(&pq_ok),
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        if let Some(slot) = bad_pol_dev.slots.borrow_mut().get_mut("slot:badpol:0") {
+            slot.enforced_pin_policy = HardwarePinPolicy::Always;
+            slot.enforced_presence_policy = HardwarePresencePolicy::NotApplicable;
+        }
+        let bad_pol_h2 = HardwareKeyHandle::new(
+            String::from("ed25519"),
+            String::from("k:0"),
+            String::from("slot:badpol:0"),
+            bad_pol_pk,
+        )?;
+        let bpq3 = LocalSealedPqSlot::new(
+            suite,
+            SigningComponentKey {
+                algorithm: String::from("ml-dsa-65"),
+                key_id: String::from("k:1"),
+                secret_key: SecretVec::new(b"s1".to_vec()),
+            },
+            vec![1],
+        )?;
+        let bpq4 = LocalSealedPqSlot::new(
+            suite,
+            SigningComponentKey {
+                algorithm: String::from("slh-dsa-sha2-192s"),
+                key_id: String::from("k:2"),
+                secret_key: SecretVec::new(b"s2".to_vec()),
+            },
+            vec![2],
+        )?;
+        assert!(matches!(
+            HardwareSplitApproverSigner::new(
+                String::from("key:badpol"),
+                suite,
+                vec![
+                    ApproverKeySlot::Hardware(bad_pol_h2),
+                    ApproverKeySlot::LocalSealedPq(bpq3),
+                    ApproverKeySlot::LocalSealedPq(bpq4),
+                ],
+                &bad_pol_dev,
+                Some(&pq_ok),
+            ),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        // describe_custody: suite/key_id mismatch, live custody drift, live policy drift, live pk drift
         let signer = alice.make_signer(Some(&pq_ok))?;
         assert!(matches!(
             signer.describe_custody(SignatureSuite::Cnsa2MlDsa87Slh256s, "key:alice"),
@@ -1949,9 +2083,25 @@ mod tests {
         ));
         let custodies = signer.describe_custody(suite, "key:alice")?;
         assert_eq!(custodies.len(), 3);
-        assert_eq!(custodies[0].1, ComponentCustody::HardwareToken);
-        assert_eq!(custodies[1].1, ComponentCustody::TenantLocalSealedSoftware);
-        assert!(!custodies[1].2);
+        assert_eq!(custodies[0].custody, ComponentCustody::HardwareToken);
+        assert_eq!(custodies[0].enforced_pin_policy, HardwarePinPolicy::Always);
+        assert_eq!(
+            custodies[0].enforced_presence_policy,
+            HardwarePresencePolicy::AlwaysPerSignature
+        );
+        assert_eq!(
+            custodies[1].custody,
+            ComponentCustody::TenantLocalSealedSoftware
+        );
+        assert!(!custodies[1].certified_non_exportable);
+        assert_eq!(
+            custodies[1].enforced_pin_policy,
+            HardwarePinPolicy::NotApplicable
+        );
+        assert_eq!(
+            custodies[1].enforced_presence_policy,
+            HardwarePresencePolicy::NotApplicable
+        );
 
         // Live custody drift on hardware slot
         if let Some(slot) = alice.device.slots.borrow_mut().get_mut("slot:key:alice:0") {
@@ -1961,9 +2111,26 @@ mod tests {
             signer.describe_custody(suite, "key:alice"),
             Err(ApproverError::CustodyViolation(_))
         ));
-        // Restore custody, mutate public key
+        // Live PIN / presence policy drift on hardware slot
         if let Some(slot) = alice.device.slots.borrow_mut().get_mut("slot:key:alice:0") {
             slot.custody = ComponentCustody::HardwareToken;
+            slot.enforced_pin_policy = HardwarePinPolicy::NotApplicable;
+        }
+        assert!(matches!(
+            signer.describe_custody(suite, "key:alice"),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        if let Some(slot) = alice.device.slots.borrow_mut().get_mut("slot:key:alice:0") {
+            slot.enforced_pin_policy = HardwarePinPolicy::Always;
+            slot.enforced_presence_policy = HardwarePresencePolicy::NotApplicable;
+        }
+        assert!(matches!(
+            signer.describe_custody(suite, "key:alice"),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        // Restore policies, mutate public key
+        if let Some(slot) = alice.device.slots.borrow_mut().get_mut("slot:key:alice:0") {
+            slot.enforced_presence_policy = HardwarePresencePolicy::AlwaysPerSignature;
             slot.public_key[0] ^= 0xff;
         }
         assert!(matches!(
@@ -1983,6 +2150,7 @@ mod tests {
             require_per_signature_presence: true,
             require_certified_non_exportable: true,
             allow_local_sealed_pq_software: true,
+            max_activation_age_secs: 60,
         };
         let mut guard = ActivationNonceGuard::new();
         let mut mint_permit = |nonce_byte: u8| -> Result<ActivatedCeremonyPermit, ApproverError> {
@@ -2006,33 +2174,36 @@ mod tests {
             )
         };
 
-        let valid_att = ApproverAttestation {
-            subject_type: AttestationSubjectType::AuthorizationSubject,
-            subject_digest: digest,
-            key_id: String::from(enrollment.key_id()),
-            signer_principal_id: enrollment.principal_id().clone(),
-            enrollment_binding_digest: enrollment.binding_digest(),
-        }
-        .to_canonical_bytes()?;
+        let make_att_for = |permit: &ActivatedCeremonyPermit| -> Result<Vec<u8>, ApproverError> {
+            ApproverAttestation {
+                subject_type: AttestationSubjectType::AuthorizationSubject,
+                subject_digest: digest,
+                key_id: String::from(enrollment.key_id()),
+                signer_principal_id: enrollment.principal_id().clone(),
+                enrollment_binding_digest: enrollment.binding_digest(),
+                activation_assertion_digest: permit.activation_assertion_digest(),
+                signed_at_unix_secs: permit.issued_at_unix_secs(),
+            }
+            .to_canonical_bytes()
+        };
 
         // Wrong suite to sign_attestation
+        let p1 = mint_permit(1)?;
+        let att1 = make_att_for(&p1)?;
         assert!(matches!(
             signer.sign_attestation(
                 SignatureDomain::TenantAuthorization,
                 SignatureSuite::Cnsa2MlDsa87Slh256s,
-                &valid_att,
-                mint_permit(1)?,
+                &att1,
+                p1,
             ),
             Err(ApproverError::HardwareProfileUnavailable(_))
         ));
         // Wrong domain vs permit
+        let p2 = mint_permit(2)?;
+        let att2 = make_att_for(&p2)?;
         assert!(matches!(
-            signer.sign_attestation(
-                SignatureDomain::TrustRootUpdate,
-                suite,
-                &valid_att,
-                mint_permit(2)?,
-            ),
+            signer.sign_attestation(SignatureDomain::TrustRootUpdate, suite, &att2, p2),
             Err(ApproverError::ActivationRequired(_))
         ));
         // Malformed attestation bytes
@@ -2046,12 +2217,15 @@ mod tests {
             Err(ApproverError::AttestationMalformed(_))
         ));
         // Mismatched subject_digest in attestation
+        let p4 = mint_permit(4)?;
         let wrong_digest_att = ApproverAttestation {
             subject_type: AttestationSubjectType::AuthorizationSubject,
             subject_digest: try_sha512(b"wrong-subject")?,
             key_id: String::from(enrollment.key_id()),
             signer_principal_id: enrollment.principal_id().clone(),
             enrollment_binding_digest: enrollment.binding_digest(),
+            activation_assertion_digest: p4.activation_assertion_digest(),
+            signed_at_unix_secs: p4.issued_at_unix_secs(),
         }
         .to_canonical_bytes()?;
         assert!(matches!(
@@ -2059,17 +2233,20 @@ mod tests {
                 SignatureDomain::TenantAuthorization,
                 suite,
                 &wrong_digest_att,
-                mint_permit(4)?,
+                p4,
             ),
             Err(ApproverError::SubjectDigestMismatch)
         ));
         // Mismatched signer_principal_id / key_id in attestation
+        let p5 = mint_permit(5)?;
         let wrong_principal_att = ApproverAttestation {
             subject_type: AttestationSubjectType::AuthorizationSubject,
             subject_digest: digest,
             key_id: String::from(enrollment.key_id()),
             signer_principal_id: PrincipalId::parse("user:bob@tenant.example")?,
             enrollment_binding_digest: enrollment.binding_digest(),
+            activation_assertion_digest: p5.activation_assertion_digest(),
+            signed_at_unix_secs: p5.issued_at_unix_secs(),
         }
         .to_canonical_bytes()?;
         assert!(matches!(
@@ -2077,16 +2254,19 @@ mod tests {
                 SignatureDomain::TenantAuthorization,
                 suite,
                 &wrong_principal_att,
-                mint_permit(5)?,
+                p5,
             ),
             Err(ApproverError::ActivationRequired(_))
         ));
+        let p6 = mint_permit(6)?;
         let wrong_key_att = ApproverAttestation {
             subject_type: AttestationSubjectType::AuthorizationSubject,
             subject_digest: digest,
             key_id: String::from("key:bob"),
             signer_principal_id: enrollment.principal_id().clone(),
             enrollment_binding_digest: enrollment.binding_digest(),
+            activation_assertion_digest: p6.activation_assertion_digest(),
+            signed_at_unix_secs: p6.issued_at_unix_secs(),
         }
         .to_canonical_bytes()?;
         assert!(matches!(
@@ -2094,20 +2274,63 @@ mod tests {
                 SignatureDomain::TenantAuthorization,
                 suite,
                 &wrong_key_att,
-                mint_permit(6)?,
+                p6,
             ),
             Err(ApproverError::ActivationRequired(_))
         ));
-
-        // Empty hardware component signature -> SigningFailed
-        *alice.device.empty_component_sig.borrow_mut() = true;
+        // Mismatched activation_assertion_digest in attestation
+        let p10 = mint_permit(10)?;
+        let wrong_activation_digest_att = ApproverAttestation {
+            subject_type: AttestationSubjectType::AuthorizationSubject,
+            subject_digest: digest,
+            key_id: String::from(enrollment.key_id()),
+            signer_principal_id: enrollment.principal_id().clone(),
+            enrollment_binding_digest: enrollment.binding_digest(),
+            activation_assertion_digest: try_sha512(b"wrong-activation-digest")?,
+            signed_at_unix_secs: p10.issued_at_unix_secs(),
+        }
+        .to_canonical_bytes()?;
         assert!(matches!(
             signer.sign_attestation(
                 SignatureDomain::TenantAuthorization,
                 suite,
-                &valid_att,
-                mint_permit(7)?,
+                &wrong_activation_digest_att,
+                p10,
             ),
+            Err(ApproverError::ActivationRequired(
+                "attestation activation_assertion_digest does not match activation permit"
+            ))
+        ));
+        // Regressed signed_at_unix_secs before permit issuance
+        let p11 = mint_permit(11)?;
+        let regressed_signed_at_att = ApproverAttestation {
+            subject_type: AttestationSubjectType::AuthorizationSubject,
+            subject_digest: digest,
+            key_id: String::from(enrollment.key_id()),
+            signer_principal_id: enrollment.principal_id().clone(),
+            enrollment_binding_digest: enrollment.binding_digest(),
+            activation_assertion_digest: p11.activation_assertion_digest(),
+            signed_at_unix_secs: p11.issued_at_unix_secs() - 1,
+        }
+        .to_canonical_bytes()?;
+        assert!(matches!(
+            signer.sign_attestation(
+                SignatureDomain::TenantAuthorization,
+                suite,
+                &regressed_signed_at_att,
+                p11,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "attestation signed_at_unix_secs regressed before activation permit issuance"
+            ))
+        ));
+
+        // Empty hardware component signature -> SigningFailed
+        let p7 = mint_permit(7)?;
+        let att7 = make_att_for(&p7)?;
+        *alice.device.empty_component_sig.borrow_mut() = true;
+        assert!(matches!(
+            signer.sign_attestation(SignatureDomain::TenantAuthorization, suite, &att7, p7),
             Err(ApproverError::SigningFailed(_))
         ));
         *alice.device.empty_component_sig.borrow_mut() = false;
@@ -2118,13 +2341,11 @@ mod tests {
             return_empty: false,
         };
         let signer_fail_pq = alice.make_signer(Some(&pq_fail))?;
+        let p8 = mint_permit(8)?;
+        let att8 = make_att_for(&p8)?;
         assert!(matches!(
-            signer_fail_pq.sign_attestation(
-                SignatureDomain::TenantAuthorization,
-                suite,
-                &valid_att,
-                mint_permit(8)?,
-            ),
+            signer_fail_pq
+                .sign_attestation(SignatureDomain::TenantAuthorization, suite, &att8, p8,),
             Err(ApproverError::SigningFailed(_))
         ));
 
@@ -2134,12 +2355,14 @@ mod tests {
             return_empty: true,
         };
         let signer_empty_pq = alice.make_signer(Some(&pq_empty))?;
+        let p9 = mint_permit(9)?;
+        let att9 = make_att_for(&p9)?;
         assert!(matches!(
             signer_empty_pq.sign_attestation(
                 SignatureDomain::TenantAuthorization,
                 suite,
-                &valid_att,
-                mint_permit(9)?,
+                &att9,
+                p9,
             ),
             Err(ApproverError::SigningFailed(_))
         ));
@@ -2538,6 +2761,29 @@ mod tests {
         ));
         assert_eq!(sess.state(), CeremonyState::Failed);
 
+        // Sign failure: stale activation exceeding max_activation_age_secs (60) -> Failed
+        let mut sess = CeremonySession::prepare(
+            &subject,
+            &snapshot,
+            &policy,
+            PrincipalId::parse("user:alice@tenant.example")?,
+            String::from("key:alice"),
+            &ctx,
+        )?;
+        sess.review_plan(&plan)?;
+        sess.activate(
+            &alice_signer,
+            &mut rng,
+            1_700_001_055,
+            &TestCrypto,
+            &mut nonce_guard,
+        )?;
+        assert!(matches!(
+            sess.sign(&alice_signer, 1_700_001_116),
+            Err(ApproverError::ActivationRequired(_))
+        ));
+        assert_eq!(sess.state(), CeremonyState::Failed);
+
         // Sign failure: expired at sign -> Expired
         let mut sess = CeremonySession::prepare(
             &subject,
@@ -2628,7 +2874,8 @@ mod tests {
             &TestCrypto,
             &mut nonce_guard,
         )?;
-        let bob_env = bob_sess.sign(&bob_signer, 1_700_001_115)?;
+        // Exact max_activation_age_secs (60) boundary succeeds.
+        let bob_env = bob_sess.sign(&bob_signer, 1_700_001_170)?;
         assert_eq!(bob_sess.state(), CeremonyState::Signed);
 
         // Executor-side independent verification using munio-approver-verify

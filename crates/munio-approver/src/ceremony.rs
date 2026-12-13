@@ -9,14 +9,19 @@
 //! inside [`LocalSealedPqSlot`] for non-classical post-quantum components when explicitly permitted
 //! by [`HardwareActivationPolicy::allow_local_sealed_pq_software`].
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::format;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub use munio_approver_verify::activation::{
+    DeviceActivationAssertion, HARDWARE_ACTIVATION_CONTEXT_PREFIX,
+    HARDWARE_ACTIVATION_DIGEST_DOMAIN, HARDWARE_ACTIVATION_DOMAIN, activation_signature_context,
+    encode_activation_assertion_preimage, verify_device_activation_assertion,
+};
 use munio_approver_verify::enrollment::{
-    APPROVER_OBJECT_SCHEMA_VERSION, ApprovalPolicy, ApproverEnrollment, ApproverSetSnapshot,
-    ComponentCustody, HardwareActivationPolicy,
+    ApprovalPolicy, ApproverEnrollment, ApproverSetSnapshot, ComponentCustody,
+    ComponentCustodyRecord, EnrolledComponentKey, HardwareActivationPolicy, HardwarePinPolicy,
+    HardwarePresencePolicy,
 };
 use munio_approver_verify::error::ApproverError;
 pub use munio_approver_verify::plan::{
@@ -31,13 +36,13 @@ use munio_approver_verify::subject::{
     ApproverAttestation, AttestationSubjectType, AuthorityScope, AuthorizationSubject,
 };
 use munio_approver_verify::verifier::{
-    SubjectPolicyExpectations, TrustedEpochFloors, validate_subject_policy_compatibility,
-    validate_subject_window_and_epochs,
+    SignedApproval, SubjectPolicyExpectations, TrustedEpochFloors,
+    validate_subject_policy_compatibility, validate_subject_window_and_epochs,
 };
 use munio_contracts::digest::Sha512Digest;
-use munio_contracts::envelope_frame::{check_component_order, write_lp};
+use munio_contracts::envelope_frame::check_component_order;
 use munio_contracts::ids::{PrincipalId, is_canonical_identifier};
-use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
+use munio_contracts::mcj1::MCJ1_MAX_SAFE_INT;
 use munio_contracts::plan::CompiledPlan;
 use munio_crypto::digest::{try_sha256, try_sha512};
 use munio_crypto::registry::{
@@ -49,14 +54,6 @@ use munio_crypto::verify::{
     CoSignatureEnvelope, ComponentSignature, encode_signature_preimage, signature_context,
 };
 use munio_custody::sign::{CustodySignError, SignatureSigner, SigningComponentKey};
-
-/// Normative domain-separation string for challenge-response hardware activation assertions.
-pub const HARDWARE_ACTIVATION_DOMAIN: &str = "munio/auth01/hw-activation/01";
-
-/// Dedicated UTF-8 signature context prefix for context-bearing PQ algorithms signing
-/// [`DeviceActivationAssertion`] preimages (strictly disjoint from `"munio/01/"` attestation
-/// signing contexts).
-pub const HARDWARE_ACTIVATION_CONTEXT_PREFIX: &str = "munio/01/hw-activation/";
 
 const fn map_custody_sign_error(err: &CustodySignError) -> ApproverError {
     match err {
@@ -150,6 +147,10 @@ pub struct HardwareKeyAttestation {
     pub custody: ComponentCustody,
     /// Real non-exportable certification state reported by the device.
     pub certified_non_exportable: bool,
+    /// Device-enforced PIN / user verification policy for this key slot.
+    pub enforced_pin_policy: HardwarePinPolicy,
+    /// Device-enforced physical presence policy for this key slot.
+    pub enforced_presence_policy: HardwarePresencePolicy,
     /// Public key bytes read from the hardware slot.
     pub public_key: Vec<u8>,
 }
@@ -275,8 +276,28 @@ pub trait ChallengeNonceGenerator {
     fn next_challenge_nonce(&mut self) -> Result<[u8; 32], ApproverError>;
 }
 
-/// Fresh per-activation challenge issued by [`CeremonySession`] and signed by the hardware device,
-/// binding both the CSPRNG challenge nonce and the activation issuance timestamp.
+/// Fresh per-activation challenge issued exclusively by [`CeremonySession::activate`] and signed
+/// by the hardware device, binding both the CSPRNG challenge nonce and the activation issuance
+/// timestamp.
+///
+/// External callers cannot construct a challenge directly outside `munio-approver`:
+///
+/// ```compile_fail
+/// use munio_approver::ceremony::HardwareActivationChallenge;
+/// use munio_contracts::digest::Sha512Digest;
+/// use munio_contracts::ids::PrincipalId;
+/// use munio_crypto::registry::{SignatureDomain, SignatureSuite};
+///
+/// let _ = HardwareActivationChallenge::new(
+///     Sha512Digest::from_bytes([1u8; 64]),
+///     [7u8; 32],
+///     1_700_000_000,
+///     PrincipalId::parse("human@tenant.example").unwrap(),
+///     String::from("k1"),
+///     SignatureDomain::TenantAuthorization,
+///     SignatureSuite::Ed25519MlDsa65,
+/// );
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareActivationChallenge {
     subject_digest: Sha512Digest,
@@ -292,12 +313,8 @@ impl HardwareActivationChallenge {
     /// Construct a fresh hardware activation challenge with a non-zero 32-byte nonce and
     /// bounded positive issuance timestamp.
     ///
-    /// # Errors
-    ///
-    /// Returns [`ApproverError::ActivationRequired`] if `challenge_nonce` is all zeros,
-    /// `issued_at_unix_secs` is zero or exceeds `MCJ1_MAX_SAFE_INT`, or `key_id` is not a
-    /// canonical identifier.
-    pub fn new(
+    /// Restricted to `pub(crate)` so challenges can only originate inside [`CeremonySession`].
+    pub(crate) fn new(
         subject_digest: Sha512Digest,
         challenge_nonce: [u8; 32],
         issued_at_unix_secs: u64,
@@ -453,204 +470,29 @@ impl ActivationNonceStore for ActivationNonceGuard {
     }
 }
 
-/// Device-signed assertion returned by a hardware token or HSM in response to a fresh
-/// [`HardwareActivationChallenge`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceActivationAssertion {
-    /// Exact SHA-512 subject digest (`H`) displayed to and confirmed by the human approver.
-    pub subject_digest: Sha512Digest,
-    /// Fresh 32-byte challenge nonce echoed from [`HardwareActivationChallenge`].
-    pub challenge_nonce: [u8; 32],
-    /// Trusted activation issuance timestamp echoed from [`HardwareActivationChallenge`].
-    pub issued_at_unix_secs: u64,
-    /// Human principal bound to this activation.
-    pub principal_id: PrincipalId,
-    /// Enrolled composite key-set identifier.
-    pub key_id: String,
-    /// Signature domain bound into the activation assertion.
-    pub domain: SignatureDomain,
-    /// Co-signature suite bound into the activation assertion.
-    pub suite: SignatureSuite,
-    /// Whether PIN / user verification succeeded for this ceremony.
-    pub pin_verified: bool,
-    /// Whether fresh per-signature physical presence occurred (cached touch must be `false`).
-    pub per_signature_presence_verified: bool,
-    /// Algorithm of the enrolled hardware component that signed this assertion.
-    pub hardware_component_algorithm: String,
-    /// Key ID of the enrolled hardware component that signed this assertion.
-    pub hardware_component_key_id: String,
-    /// Real `(algorithm, custody, certified_non_exportable)` reported per component in suite order.
-    pub component_custodies: Vec<(String, ComponentCustody, bool)>,
-    /// Signature produced by the hardware component key over
-    /// [`encode_activation_assertion_preimage`].
-    pub device_signature: Vec<u8>,
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::new();
-    for &b in bytes {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
-    }
-    out
-}
-
-/// Derive the dedicated hardware-activation signature context for `(domain, algorithm)`.
+/// Opaque, non-cloneable single-use capability proving that [`CeremonySession::activate`]
+/// cryptographically verified a device-signed [`DeviceActivationAssertion`] for an exact
+/// `(subject_digest, challenge_nonce, issued_at_unix_secs, principal_id, key_id, domain, suite)`
+/// tuple.
 ///
-/// Algorithms that do not take an explicit signature context (such as `ed25519`) receive `None`
-/// (relying on the disjoint length-prefixed [`encode_activation_assertion_preimage`] framing),
-/// while context-bearing post-quantum algorithms (`ml-dsa-*`, `slh-dsa-*`) receive the dedicated
-/// context `"munio/01/hw-activation/" + domain`, which is strictly disjoint from the
-/// `"munio/01/" + domain` attestation signing context.
-///
-/// # Errors
-///
-/// Returns [`ApproverError::SignatureVerify`] if `algorithm` is unrecognized by `munio-crypto`.
-pub fn activation_signature_context(
-    domain: SignatureDomain,
-    algorithm: &str,
-) -> Result<Option<Vec<u8>>, ApproverError> {
-    let base = signature_context(domain, algorithm).map_err(ApproverError::SignatureVerify)?;
-    if base.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(
-        format!("{HARDWARE_ACTIVATION_CONTEXT_PREFIX}{}", domain.as_str()).into_bytes(),
-    ))
-}
-
-/// Encode the canonical length-prefixed, domain-separated preimage signed by the hardware device
-/// for a [`DeviceActivationAssertion`]:
-///
-/// `LP("munio/auth01/hw-activation/01") || LP(domain) || LP(suite_id) ||
-///  LP(hardware_component_algorithm) || LP(MCJ-1(assertion))`
-///
-/// Because every composite attestation preimage begins with `LP("munio/sign/01")`, activation
-/// assertion signatures are cryptographically domain-separated from attestation signatures even
-/// when sharing the same hardware component key.
-///
-/// # Errors
-///
-/// Returns [`ApproverError::CanonicalEncode`] if `issued_at_unix_secs` is not a positive safe
-/// integer or if MCJ-1 canonicalization or length-prefixed framing fails.
-pub fn encode_activation_assertion_preimage(
-    assertion: &DeviceActivationAssertion,
-) -> Result<Vec<u8>, ApproverError> {
-    if assertion.issued_at_unix_secs == 0
-        || i128::from(assertion.issued_at_unix_secs) > i128::from(MCJ1_MAX_SAFE_INT)
-    {
-        return Err(ApproverError::CanonicalEncode(
-            "activation assertion issued_at_unix_secs must be a positive safe integer",
-        ));
-    }
-    let issued_i64 = i64::try_from(assertion.issued_at_unix_secs)
-        .map_err(|_| ApproverError::CanonicalEncode("activation timestamp out of safe range"))?;
-    let mut map = BTreeMap::new();
-    map.insert(
-        String::from("schema_version"),
-        JsonValue::String(String::from(APPROVER_OBJECT_SCHEMA_VERSION)),
-    );
-    map.insert(
-        String::from("domain"),
-        JsonValue::String(String::from(HARDWARE_ACTIVATION_DOMAIN)),
-    );
-    map.insert(
-        String::from("subject_digest"),
-        JsonValue::String(format!("sha512:{}", assertion.subject_digest.to_hex())),
-    );
-    map.insert(
-        String::from("challenge_nonce_hex"),
-        JsonValue::String(hex_lower(&assertion.challenge_nonce)),
-    );
-    map.insert(
-        String::from("issued_at_unix_secs"),
-        JsonValue::Int(issued_i64),
-    );
-    map.insert(
-        String::from("principal_id"),
-        JsonValue::String(String::from(assertion.principal_id.as_str())),
-    );
-    map.insert(
-        String::from("key_id"),
-        JsonValue::String(assertion.key_id.clone()),
-    );
-    map.insert(
-        String::from("signature_domain"),
-        JsonValue::String(String::from(assertion.domain.as_str())),
-    );
-    map.insert(
-        String::from("suite_id"),
-        JsonValue::String(String::from(assertion.suite.as_str())),
-    );
-    map.insert(
-        String::from("pin_verified"),
-        JsonValue::Bool(assertion.pin_verified),
-    );
-    map.insert(
-        String::from("per_signature_presence_verified"),
-        JsonValue::Bool(assertion.per_signature_presence_verified),
-    );
-    map.insert(
-        String::from("hardware_component_algorithm"),
-        JsonValue::String(assertion.hardware_component_algorithm.clone()),
-    );
-    map.insert(
-        String::from("hardware_component_key_id"),
-        JsonValue::String(assertion.hardware_component_key_id.clone()),
-    );
-    let custodies = assertion
-        .component_custodies
-        .iter()
-        .map(|(alg, custody, non_exportable)| {
-            let mut cm = BTreeMap::new();
-            cm.insert(String::from("algorithm"), JsonValue::String(alg.clone()));
-            cm.insert(
-                String::from("custody"),
-                JsonValue::String(String::from(custody.as_str())),
-            );
-            cm.insert(
-                String::from("certified_non_exportable"),
-                JsonValue::Bool(*non_exportable),
-            );
-            JsonValue::Object(cm)
-        })
-        .collect();
-    map.insert(
-        String::from("component_custodies"),
-        JsonValue::Array(custodies),
-    );
-    let canonical = JsonValue::Object(map)
-        .to_canonical_string()
-        .map_err(|_| ApproverError::CanonicalEncode("failed to serialize activation assertion"))?;
-    let mut preimage = Vec::new();
-    write_lp(&mut preimage, HARDWARE_ACTIVATION_DOMAIN.as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation domain"))?;
-    write_lp(&mut preimage, assertion.domain.as_str().as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation sig domain"))?;
-    write_lp(&mut preimage, assertion.suite.as_str().as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation suite"))?;
-    write_lp(
-        &mut preimage,
-        assertion.hardware_component_algorithm.as_bytes(),
-    )
-    .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation algorithm"))?;
-    write_lp(&mut preimage, canonical.as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation payload"))?;
-    Ok(preimage)
-}
-
-/// Opaque, non-cloneable single-use capability proving that a hardware device cryptographically
-/// signed a fresh [`HardwareActivationChallenge`] for an exact `(subject_digest, challenge_nonce,
-/// issued_at_unix_secs, principal_id, key_id, domain, suite)` tuple.
-///
-/// Consumed atomically by value by [`HardwareApproverSigner::sign_attestation`].
+/// Consumed atomically by value by [`HardwareApproverSigner::sign_attestation`]. Because
+/// `ActivatedCeremonyPermit::verify_and_mint` is `pub(crate)`, external callers cannot mint a
+/// permit or invoke signing directly without progressing a [`CeremonySession`] through
+/// `Prepared -> Reviewed -> Activated -> Signed`:
 ///
 /// ```compile_fail
 /// use munio_approver::ceremony::ActivatedCeremonyPermit;
 ///
 /// fn cannot_clone(p: ActivatedCeremonyPermit) -> (ActivatedCeremonyPermit, ActivatedCeremonyPermit) {
 ///     (p.clone(), p)
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use munio_approver::ceremony::ActivatedCeremonyPermit;
+///
+/// fn cannot_mint_outside_session() {
+///     let _ = ActivatedCeremonyPermit::verify_and_mint;
 /// }
 /// ```
 #[derive(Debug)]
@@ -662,6 +504,7 @@ pub struct ActivatedCeremonyPermit {
     key_id: String,
     domain: SignatureDomain,
     suite: SignatureSuite,
+    activation_assertion_digest: Sha512Digest,
     assertion: DeviceActivationAssertion,
 }
 
@@ -669,13 +512,8 @@ impl ActivatedCeremonyPermit {
     /// Cryptographically verify `assertion` against `challenge`, `enrollment`, `policy`,
     /// `verifier`, and `nonce_store`, returning a single-use [`ActivatedCeremonyPermit`].
     ///
-    /// # Errors
-    ///
-    /// Returns [`ApproverError::SubjectDigestMismatch`], [`ApproverError::ActivationRequired`],
-    /// [`ApproverError::CustodyViolation`], [`ApproverError::HardwareProfileUnavailable`], or
-    /// [`ApproverError::SignatureVerify`] if any binding, freshness, timestamp, custody, or
-    /// device-signature check fails.
-    pub fn verify_and_mint(
+    /// Restricted to `pub(crate)` so permits can only be minted by [`CeremonySession::activate`].
+    pub(crate) fn verify_and_mint(
         challenge: &HardwareActivationChallenge,
         enrollment: &ApproverEnrollment,
         policy: &HardwareActivationPolicy,
@@ -683,10 +521,6 @@ impl ActivatedCeremonyPermit {
         verifier: &dyn SignatureVerifier,
         nonce_store: &mut dyn ActivationNonceStore,
     ) -> Result<Self, ApproverError> {
-        policy.validate()?;
-        if assertion.subject_digest != challenge.subject_digest {
-            return Err(ApproverError::SubjectDigestMismatch);
-        }
         if assertion.challenge_nonce != challenge.challenge_nonce {
             return Err(ApproverError::ActivationRequired(
                 "activation assertion challenge nonce does not match session challenge",
@@ -697,33 +531,10 @@ impl ActivatedCeremonyPermit {
                 "activation assertion timestamp does not match session challenge",
             ));
         }
-        if assertion.principal_id != challenge.principal_id
-            || assertion.key_id != challenge.key_id
-            || assertion.principal_id != *enrollment.principal_id()
-            || assertion.key_id != enrollment.key_id()
+        if assertion.principal_id != challenge.principal_id || assertion.key_id != challenge.key_id
         {
             return Err(ApproverError::ActivationRequired(
-                "activation assertion principal or key_id does not match enrollment",
-            ));
-        }
-        if assertion.domain != challenge.domain || assertion.suite != challenge.suite {
-            return Err(ApproverError::ActivationRequired(
-                "activation assertion domain or suite does not match session challenge",
-            ));
-        }
-        if enrollment.suite() != challenge.suite {
-            return Err(ApproverError::HardwareProfileUnavailable(
-                "enrolled suite does not match activation challenge suite",
-            ));
-        }
-        if !assertion.pin_verified {
-            return Err(ApproverError::ActivationRequired(
-                "PIN user verification is required by policy",
-            ));
-        }
-        if !assertion.per_signature_presence_verified {
-            return Err(ApproverError::ActivationRequired(
-                "fresh per-signature hardware presence is required (cached touch is disallowed)",
+                "activation assertion principal or key_id does not match session challenge",
             ));
         }
         if nonce_store.is_consumed(&assertion.challenge_nonce)? {
@@ -732,55 +543,15 @@ impl ActivatedCeremonyPermit {
             ));
         }
 
-        let enrolled_custodies: Vec<(String, ComponentCustody, bool)> = enrollment
-            .components()
-            .iter()
-            .map(|c| (c.algorithm.clone(), c.custody, c.certified_non_exportable))
-            .collect();
-        if assertion.component_custodies != enrolled_custodies {
-            return Err(ApproverError::CustodyViolation(
-                "activation assertion component custody does not match enrolled custody",
-            ));
-        }
-        let custody_refs: Vec<(&str, ComponentCustody, bool)> = assertion
-            .component_custodies
-            .iter()
-            .map(|(alg, c, cert)| (alg.as_str(), *c, *cert))
-            .collect();
-        policy.check_suite_custodies(challenge.suite, &custody_refs)?;
-
-        let Some(hw_comp) = enrollment.components().iter().find(|c| {
-            c.algorithm == assertion.hardware_component_algorithm
-                && c.key_id == assertion.hardware_component_key_id
-        }) else {
-            return Err(ApproverError::ActivationRequired(
-                "activation assertion references an unenrolled hardware component",
-            ));
-        };
-        if !hw_comp.custody.is_hardware_backed() {
-            return Err(ApproverError::CustodyViolation(
-                "activation assertion must be signed by a hardware-backed component",
-            ));
-        }
-        if assertion.device_signature.is_empty() {
-            return Err(ApproverError::ActivationRequired(
-                "hardware activation assertion signature cannot be empty",
-            ));
-        }
-
-        let preimage = encode_activation_assertion_preimage(&assertion)?;
-        let context = activation_signature_context(assertion.domain, &hw_comp.algorithm)?;
-        if !verifier.verify_component(
-            &hw_comp.algorithm,
-            &hw_comp.public_key,
-            &preimage,
-            context.as_deref(),
-            &assertion.device_signature,
-        ) {
-            return Err(ApproverError::ActivationRequired(
-                "hardware activation assertion signature verification failed",
-            ));
-        }
+        let activation_assertion_digest = verify_device_activation_assertion(
+            &assertion,
+            challenge.subject_digest,
+            challenge.domain,
+            challenge.suite,
+            enrollment,
+            policy,
+            verifier,
+        )?;
 
         nonce_store.record_fresh(assertion.challenge_nonce)?;
 
@@ -792,8 +563,15 @@ impl ActivatedCeremonyPermit {
             key_id: challenge.key_id.clone(),
             domain: challenge.domain,
             suite: challenge.suite,
+            activation_assertion_digest,
             assertion,
         })
+    }
+
+    /// Verified SHA-512 evidence digest of the bound [`DeviceActivationAssertion`].
+    #[must_use]
+    pub const fn activation_assertion_digest(&self) -> Sha512Digest {
+        self.activation_assertion_digest
     }
 
     /// Verified subject SHA-512 digest.
@@ -847,9 +625,34 @@ impl ActivatedCeremonyPermit {
 
 /// Hardware token or tenant HSM backend executing key inspection, challenge-response activation,
 /// and component signing inside the hardware boundary using opaque [`HardwareKeyHandle`] handles.
+///
+/// External callers cannot bypass [`CeremonySession`] to invoke [`Self::sign_with_handle`] with a
+/// raw [`DeviceActivationAssertion`]:
+///
+/// ```compile_fail
+/// use munio_approver::ceremony::{
+///     DeviceActivationAssertion, HardwareDeviceBackend, HardwareKeyHandle,
+/// };
+/// use munio_crypto::registry::{SignatureDomain, SignatureSuite};
+///
+/// fn cannot_pass_raw_assertion(
+///     backend: &dyn HardwareDeviceBackend,
+///     handle: &HardwareKeyHandle,
+///     assertion: &DeviceActivationAssertion,
+/// ) {
+///     let _ = backend.sign_with_handle(
+///         handle,
+///         SignatureDomain::TenantAuthorization,
+///         SignatureSuite::Ed25519MlDsa65,
+///         b"preimage",
+///         None,
+///         assertion,
+///     );
+/// }
+/// ```
 pub trait HardwareDeviceBackend {
     /// Inspect an opaque hardware key slot and report its live custody, non-exportable
-    /// certification status, and public key.
+    /// certification status, device-enforced PIN/presence policies, and public key.
     ///
     /// # Errors
     ///
@@ -870,11 +673,11 @@ pub trait HardwareDeviceBackend {
         &self,
         handle: &HardwareKeyHandle,
         challenge: &HardwareActivationChallenge,
-        component_custodies: Vec<(String, ComponentCustody, bool)>,
+        component_custodies: Vec<ComponentCustodyRecord>,
     ) -> Result<DeviceActivationAssertion, ApproverError>;
 
     /// Sign a single composite signature component `preimage` inside the hardware boundary using
-    /// `handle` authorized by the verified `assertion`.
+    /// `handle`, gated by a session-minted [`ActivatedCeremonyPermit`].
     ///
     /// # Errors
     ///
@@ -887,15 +690,15 @@ pub trait HardwareDeviceBackend {
         suite: SignatureSuite,
         preimage: &[u8],
         context: Option<&[u8]>,
-        assertion: &DeviceActivationAssertion,
+        permit: &ActivatedCeremonyPermit,
     ) -> Result<Vec<u8>, ApproverError>;
 }
 
 /// Provider-agnostic signing adapter for hardware tokens, tenant HSMs, or split classical-hardware
 /// plus tenant-local-sealed PQ signing services.
 pub trait HardwareApproverSigner {
-    /// Report the live `(algorithm, custody, certified_non_exportable)` for each component of
-    /// `suite` under `key_id`.
+    /// Report the live [`ComponentCustodyRecord`] (algorithm, custody, non-exportable status, and
+    /// device-enforced PIN/presence policies) for each component of `suite` under `key_id`.
     ///
     /// Missing hardware or unavailable PQ signing components must return
     /// [`ApproverError::HardwareProfileUnavailable`], never fall back to software.
@@ -907,7 +710,7 @@ pub trait HardwareApproverSigner {
         &self,
         suite: SignatureSuite,
         key_id: &str,
-    ) -> Result<Vec<(String, ComponentCustody, bool)>, ApproverError>;
+    ) -> Result<Vec<ComponentCustodyRecord>, ApproverError>;
 
     /// Perform per-signature hardware activation for `challenge`, returning a device-signed
     /// [`DeviceActivationAssertion`].
@@ -994,6 +797,14 @@ impl<'a> HardwareSplitApproverSigner<'a> {
                             "hardware backend reported non-hardware custody for hardware handle",
                         ));
                     }
+                    if attested.enforced_pin_policy == HardwarePinPolicy::NotApplicable
+                        || attested.enforced_presence_policy
+                            == HardwarePresencePolicy::NotApplicable
+                    {
+                        return Err(ApproverError::CustodyViolation(
+                            "hardware backend must report concrete device PIN and presence policies",
+                        ));
+                    }
                     if attested.public_key != handle.public_key() {
                         return Err(ApproverError::CustodyViolation(
                             "hardware handle public key does not match live hardware key",
@@ -1048,7 +859,7 @@ impl HardwareApproverSigner for HardwareSplitApproverSigner<'_> {
         &self,
         suite: SignatureSuite,
         key_id: &str,
-    ) -> Result<Vec<(String, ComponentCustody, bool)>, ApproverError> {
+    ) -> Result<Vec<ComponentCustodyRecord>, ApproverError> {
         if suite != self.suite || key_id != self.key_id {
             return Err(ApproverError::HardwareProfileUnavailable(
                 "requested suite or composite key_id is not loaded in hardware signer",
@@ -1064,23 +875,35 @@ impl HardwareApproverSigner for HardwareSplitApproverSigner<'_> {
                             "hardware backend reported non-hardware custody",
                         ));
                     }
+                    if attested.enforced_pin_policy == HardwarePinPolicy::NotApplicable
+                        || attested.enforced_presence_policy
+                            == HardwarePresencePolicy::NotApplicable
+                    {
+                        return Err(ApproverError::CustodyViolation(
+                            "hardware backend must report concrete device PIN and presence policies",
+                        ));
+                    }
                     if attested.public_key != handle.public_key() {
                         return Err(ApproverError::CustodyViolation(
                             "hardware key public key changed from enrolled handle",
                         ));
                     }
-                    out.push((
-                        String::from(handle.algorithm()),
-                        attested.custody,
-                        attested.certified_non_exportable,
-                    ));
+                    out.push(ComponentCustodyRecord {
+                        algorithm: String::from(handle.algorithm()),
+                        custody: attested.custody,
+                        certified_non_exportable: attested.certified_non_exportable,
+                        enforced_pin_policy: attested.enforced_pin_policy,
+                        enforced_presence_policy: attested.enforced_presence_policy,
+                    });
                 }
                 ApproverKeySlot::LocalSealedPq(pq_slot) => {
-                    out.push((
-                        String::from(pq_slot.algorithm()),
-                        ComponentCustody::TenantLocalSealedSoftware,
-                        false,
-                    ));
+                    out.push(ComponentCustodyRecord {
+                        algorithm: String::from(pq_slot.algorithm()),
+                        custody: ComponentCustody::TenantLocalSealedSoftware,
+                        certified_non_exportable: false,
+                        enforced_pin_policy: HardwarePinPolicy::NotApplicable,
+                        enforced_presence_policy: HardwarePresencePolicy::NotApplicable,
+                    });
                 }
             }
         }
@@ -1129,6 +952,16 @@ impl HardwareApproverSigner for HardwareSplitApproverSigner<'_> {
                 "attestation signer or key_id does not match activation permit",
             ));
         }
+        if attestation.activation_assertion_digest != permit.activation_assertion_digest() {
+            return Err(ApproverError::ActivationRequired(
+                "attestation activation_assertion_digest does not match activation permit",
+            ));
+        }
+        if attestation.signed_at_unix_secs < permit.issued_at_unix_secs() {
+            return Err(ApproverError::ActivationRequired(
+                "attestation signed_at_unix_secs regressed before activation permit issuance",
+            ));
+        }
 
         let subject_sha256 = try_sha256(canonical_attestation)
             .map_err(|_| ApproverError::CanonicalEncode("failed to hash attestation SHA-256"))?;
@@ -1145,14 +978,9 @@ impl HardwareApproverSigner for HardwareSplitApproverSigner<'_> {
                 encode_signature_preimage(domain, suite, algorithm, canonical_attestation)
                     .map_err(ApproverError::SignatureVerify)?;
             let signature = match slot {
-                ApproverKeySlot::Hardware(handle) => self.hardware_backend.sign_with_handle(
-                    handle,
-                    domain,
-                    suite,
-                    &preimage,
-                    context,
-                    permit.assertion(),
-                )?,
+                ApproverKeySlot::Hardware(handle) => self
+                    .hardware_backend
+                    .sign_with_handle(handle, domain, suite, &preimage, context, &permit)?,
                 ApproverKeySlot::LocalSealedPq(pq_slot) => {
                     let pq_signer = self.pq_software_signer.ok_or(
                         ApproverError::HardwareProfileUnavailable(
@@ -1409,10 +1237,10 @@ impl<'a> CeremonySession<'a> {
             let enrollment = self
                 .snapshot
                 .resolve_active(&self.key_id, &self.principal_id)?;
-            let enrolled_custodies: Vec<(String, ComponentCustody, bool)> = enrollment
+            let enrolled_custodies: Vec<ComponentCustodyRecord> = enrollment
                 .components()
                 .iter()
-                .map(|c| (c.algorithm.clone(), c.custody, c.certified_non_exportable))
+                .map(EnrolledComponentKey::custody_record)
                 .collect();
             if custodies != enrolled_custodies {
                 return Err(ApproverError::CustodyViolation(
@@ -1458,15 +1286,18 @@ impl<'a> CeremonySession<'a> {
             ))
     }
 
-    /// Atomically consume the single-use [`ActivatedCeremonyPermit`] and emit the signed
-    /// [`CoSignatureEnvelope`] over canonical `MCJ-1(ApproverAttestation)` with
-    /// [`AttestationSubjectType::AuthorizationSubject`] unconditionally pinned
-    /// (`Activated -> Signed`).
+    /// Atomically consume the single-use [`ActivatedCeremonyPermit`] and emit a [`SignedApproval`]
+    /// bundling the signed [`CoSignatureEnvelope`] over canonical `MCJ-1(ApproverAttestation)`
+    /// (with [`AttestationSubjectType::AuthorizationSubject`] unconditionally pinned) together
+    /// with the verified per-approval [`DeviceActivationAssertion`] (`Activated -> Signed`).
     ///
-    /// On expiry, clock regression before activation issuance, revocation, encoding, or signing
-    /// error, clears the permit and transitions the session into the corresponding terminal state
-    /// ([`CeremonyState::Expired`], [`CeremonyState::Revoked`], or [`CeremonyState::Failed`]) so
-    /// an activated session is never left without its single-use permit.
+    /// Enforces `permit.issued_at_unix_secs() <= now` and
+    /// `now - permit.issued_at_unix_secs() <= policy.activation_policy.max_activation_age_secs`
+    /// before invoking the signing backend. On expiry, activation staleness, clock regression,
+    /// revocation, encoding, or signing error, clears the permit and transitions the session into
+    /// the corresponding terminal state ([`CeremonyState::Expired`], [`CeremonyState::Revoked`],
+    /// or [`CeremonyState::Failed`]) so an activated session is never left without its single-use
+    /// permit.
     ///
     /// # Errors
     ///
@@ -1476,10 +1307,31 @@ impl<'a> CeremonySession<'a> {
         &mut self,
         signer: &dyn HardwareApproverSigner,
         now: u64,
-    ) -> Result<CoSignatureEnvelope, ApproverError> {
+    ) -> Result<SignedApproval, ApproverError> {
         let next = self.state.transition_to(CeremonyState::Signed)?;
-        let result = (|| -> Result<CoSignatureEnvelope, ApproverError> {
+        let result = (|| -> Result<SignedApproval, ApproverError> {
+            let Some(permit) = self.permit.take() else {
+                return Err(ApproverError::ActivationRequired(
+                    "ceremony must hold a single-use hardware activation permit before signing",
+                ));
+            };
             validate_subject_window_and_epochs(self.subject.fields(), self.policy, now)?;
+            if now < permit.issued_at_unix_secs() {
+                return Err(ApproverError::ActivationRequired(
+                    "signing clock regressed before hardware activation timestamp",
+                ));
+            }
+            if now - permit.issued_at_unix_secs()
+                > self
+                    .policy
+                    .fields()
+                    .activation_policy
+                    .max_activation_age_secs
+            {
+                return Err(ApproverError::ActivationRequired(
+                    "hardware activation permit expired before signing",
+                ));
+            }
             let enrollment = self
                 .snapshot
                 .resolve_active(&self.key_id, &self.principal_id)?;
@@ -1489,29 +1341,26 @@ impl<'a> CeremonySession<'a> {
                 key_id: self.key_id.clone(),
                 signer_principal_id: self.principal_id.clone(),
                 enrollment_binding_digest: enrollment.binding_digest(),
+                activation_assertion_digest: permit.activation_assertion_digest(),
+                signed_at_unix_secs: now,
             };
             let canonical_attestation = attestation.to_canonical_bytes()?;
-            let Some(permit) = self.permit.take() else {
-                return Err(ApproverError::ActivationRequired(
-                    "ceremony must hold a single-use hardware activation permit before signing",
-                ));
-            };
-            if now < permit.issued_at_unix_secs() {
-                return Err(ApproverError::ActivationRequired(
-                    "signing clock regressed before hardware activation timestamp",
-                ));
-            }
-            signer.sign_attestation(
+            let activation_assertion = permit.assertion().clone();
+            let envelope = signer.sign_attestation(
                 self.domain,
                 self.policy.fields().suite,
                 &canonical_attestation,
                 permit,
-            )
+            )?;
+            Ok(SignedApproval {
+                envelope,
+                activation_assertion,
+            })
         })();
         match result {
-            Ok(envelope) => {
+            Ok(approval) => {
                 self.state = next;
-                Ok(envelope)
+                Ok(approval)
             }
             Err(err) => {
                 self.record_terminal_failure(&err);

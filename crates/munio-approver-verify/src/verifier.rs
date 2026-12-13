@@ -30,6 +30,7 @@ use munio_crypto::verify::{
 use munio_kernel::KernelError;
 use munio_kernel::quorum::{MAX_QUORUM_APPROVERS, QuorumDecision, evaluate_quorum};
 
+use crate::activation::{DeviceActivationAssertion, verify_device_activation_assertion};
 use crate::enrollment::{ApprovalPolicy, ApproverSetSnapshot};
 use crate::error::ApproverError;
 use crate::plan::{
@@ -280,6 +281,18 @@ pub fn validate_subject_window_and_epochs(
         });
     }
     Ok(())
+}
+
+/// Single human approver submission pairing the composite [`CoSignatureEnvelope`] over
+/// `MCJ-1(ApproverAttestation)` with the device-signed [`DeviceActivationAssertion`] committed by
+/// [`ApproverAttestation::activation_assertion_digest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedApproval {
+    /// Policy-bound composite co-signature envelope over canonical `MCJ-1(ApproverAttestation)`.
+    pub envelope: CoSignatureEnvelope,
+    /// Device-signed per-approval hardware activation assertion verified independently by the
+    /// executor against the enrolled hardware key and pinned [`crate::enrollment::HardwareActivationPolicy`].
+    pub activation_assertion: DeviceActivationAssertion,
 }
 
 /// Cryptographic governance and verification context supplied by the executor.
@@ -760,7 +773,7 @@ pub fn verify_quorum(
     plan: &CompiledPlan,
     snapshot: &ApproverSetSnapshot,
     policy: &ApprovalPolicy,
-    envelopes: &[CoSignatureEnvelope],
+    approvals: &[SignedApproval],
     ctx: &VerificationContext<'_>,
 ) -> Result<VerifiedQuorum, ApproverError> {
     let fields = subject.fields();
@@ -783,10 +796,10 @@ pub fn verify_quorum(
             expected_trust_root: ctx.expected_trust_root,
         },
     )?;
-    if envelopes.len() > MAX_QUORUM_APPROVERS {
+    if approvals.len() > MAX_QUORUM_APPROVERS {
         return Err(ApproverError::Kernel(KernelError::TooManyQuorumApprovers {
             max: MAX_QUORUM_APPROVERS,
-            found: envelopes.len(),
+            found: approvals.len(),
         }));
     }
 
@@ -804,9 +817,12 @@ pub fn verify_quorum(
     let expected_subject_digest = subject.subject_digest();
     let mut verified_principals = Vec::new();
     let mut verified_unique = BTreeSet::new();
+    let mut seen_activation_nonces = BTreeSet::new();
     let mut last_decision: Option<PolicyDecision> = None;
 
-    for envelope in envelopes {
+    for approval in approvals {
+        let envelope = &approval.envelope;
+        let activation = &approval.activation_assertion;
         let attestation = ApproverAttestation::from_canonical_bytes(&envelope.canonical_subject)?;
         if attestation.subject_type != AttestationSubjectType::AuthorizationSubject
             || attestation.subject_digest != expected_subject_digest
@@ -829,7 +845,57 @@ pub fn verify_quorum(
                 "enrolled key suite does not match pinned approval policy suite",
             ));
         }
-        enrollment.validate_against_activation_policy(&p.activation_policy)?;
+
+        let verified_activation_digest = verify_device_activation_assertion(
+            activation,
+            expected_subject_digest,
+            ctx.expected_domain,
+            p.suite,
+            enrollment,
+            &p.activation_policy,
+            ctx.verifier,
+        )?;
+        if verified_activation_digest != attestation.activation_assertion_digest {
+            return Err(ApproverError::ActivationRequired(
+                "attestation activation_assertion_digest does not match device activation assertion",
+            ));
+        }
+        if !seen_activation_nonces.insert(activation.challenge_nonce) {
+            return Err(ApproverError::ActivationRequired(
+                "duplicate hardware activation challenge nonce within quorum submission",
+            ));
+        }
+        if activation.issued_at_unix_secs < fields.issued_at
+            || activation.issued_at_unix_secs >= fields.expires_at
+        {
+            return Err(ApproverError::ActivationRequired(
+                "hardware activation timestamp falls outside authorization subject window",
+            ));
+        }
+        if attestation.signed_at_unix_secs < fields.issued_at
+            || attestation.signed_at_unix_secs >= fields.expires_at
+        {
+            return Err(ApproverError::ActivationRequired(
+                "attestation signing timestamp falls outside authorization subject window",
+            ));
+        }
+        if attestation.signed_at_unix_secs < activation.issued_at_unix_secs {
+            return Err(ApproverError::ActivationRequired(
+                "attestation signing timestamp regressed before hardware activation timestamp",
+            ));
+        }
+        if attestation.signed_at_unix_secs - activation.issued_at_unix_secs
+            > p.activation_policy.max_activation_age_secs
+        {
+            return Err(ApproverError::ActivationRequired(
+                "hardware activation permit exceeded policy max_activation_age_secs before signing",
+            ));
+        }
+        if attestation.signed_at_unix_secs > ctx.now {
+            return Err(ApproverError::ActivationRequired(
+                "attestation signing timestamp is in the future relative to executor clock",
+            ));
+        }
 
         let trusted_keys = enrollment.trusted_component_keys();
         let decision = verify_cosignature_envelope_with_policy(

@@ -804,6 +804,11 @@ pub struct ApproverAttestation {
     pub signer_principal_id: PrincipalId,
     /// SHA-512 digest binding the enrolled composite key-set to `signer_principal_id`.
     pub enrollment_binding_digest: Sha512Digest,
+    /// SHA-512 commitment digest of the device-signed [`crate::activation::DeviceActivationAssertion`]
+    /// verified alongside this attestation.
+    pub activation_assertion_digest: Sha512Digest,
+    /// Ceremony signing timestamp (seconds since Unix epoch, `1..=MCJ1_MAX_SAFE_INT`).
+    pub signed_at_unix_secs: u64,
 }
 
 impl ApproverAttestation {
@@ -811,14 +816,23 @@ impl ApproverAttestation {
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::AttestationMalformed`] if `key_id` is not a canonical identifier,
-    /// or [`ApproverError::CanonicalEncode`] if serialization fails.
+    /// Returns [`ApproverError::AttestationMalformed`] if `key_id` is not a canonical identifier
+    /// or `signed_at_unix_secs` is not a positive safe integer, or [`ApproverError::CanonicalEncode`]
+    /// if serialization fails.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ApproverError> {
         if !is_canonical_identifier(&self.key_id) {
             return Err(ApproverError::AttestationMalformed(
                 "key_id must be a canonical identifier",
             ));
         }
+        if self.signed_at_unix_secs == 0
+            || i128::from(self.signed_at_unix_secs) > i128::from(MCJ1_MAX_SAFE_INT)
+        {
+            return Err(ApproverError::AttestationMalformed(
+                "signed_at_unix_secs must be a positive safe integer",
+            ));
+        }
+        let signed_at_i64 = checked_mcj1_u64(self.signed_at_unix_secs)?;
         let mut map = BTreeMap::new();
         map.insert(
             String::from("attestation_domain"),
@@ -847,6 +861,17 @@ impl ApproverAttestation {
                 self.enrollment_binding_digest.to_hex()
             )),
         );
+        map.insert(
+            String::from("activation_assertion_digest"),
+            JsonValue::String(format!(
+                "sha512:{}",
+                self.activation_assertion_digest.to_hex()
+            )),
+        );
+        map.insert(
+            String::from("signed_at_unix_secs"),
+            JsonValue::Int(signed_at_i64),
+        );
         let canonical = JsonValue::Object(map)
             .to_canonical_string()
             .map_err(|_| ApproverError::CanonicalEncode("failed to serialize attestation"))?;
@@ -856,8 +881,8 @@ impl ApproverAttestation {
     /// Decode and strictly validate an [`ApproverAttestation`] from exact canonical MCJ-1 bytes.
     ///
     /// Rejects non-UTF-8 bytes, non-canonical JSON formatting, unknown or missing keys, wrong
-    /// `attestation_domain`, unknown `subject_type`, non-canonical `key_id` or principal ID, and
-    /// malformed SHA-512 digests.
+    /// `attestation_domain`, unknown `subject_type`, non-canonical `key_id` or principal ID,
+    /// malformed SHA-512 digests, and non-positive or out-of-range `signed_at_unix_secs`.
     ///
     /// # Errors
     ///
@@ -880,9 +905,9 @@ impl ApproverAttestation {
                 "attestation must be a JSON object",
             ));
         };
-        if map.len() != 6 {
+        if map.len() != 8 {
             return Err(ApproverError::AttestationMalformed(
-                "attestation must contain exactly six closed fields",
+                "attestation must contain exactly eight closed fields",
             ));
         }
         let domain = required_str(&map, "attestation_domain")?;
@@ -910,6 +935,25 @@ impl ApproverAttestation {
             required_str(&map, "enrollment_binding_digest")?,
             "invalid enrollment_binding_digest",
         )?;
+        let activation_assertion_digest = parse_prefixed_sha512(
+            required_str(&map, "activation_assertion_digest")?,
+            "invalid activation_assertion_digest",
+        )?;
+        let signed_at_raw = match map.get("signed_at_unix_secs") {
+            Some(JsonValue::Int(value)) => *value,
+            _ => {
+                return Err(ApproverError::AttestationMalformed(
+                    "missing or non-integer signed_at_unix_secs",
+                ));
+            }
+        };
+        if signed_at_raw <= 0 {
+            return Err(ApproverError::AttestationMalformed(
+                "signed_at_unix_secs must be a positive safe integer",
+            ));
+        }
+        let signed_at_unix_secs = u64::try_from(signed_at_raw)
+            .map_err(|_| ApproverError::AttestationMalformed("signed_at_unix_secs out of range"))?;
 
         Ok(Self {
             subject_type,
@@ -917,6 +961,8 @@ impl ApproverAttestation {
             key_id: String::from(key_id),
             signer_principal_id,
             enrollment_binding_digest,
+            activation_assertion_digest,
+            signed_at_unix_secs,
         })
     }
 }

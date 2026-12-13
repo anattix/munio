@@ -37,21 +37,43 @@ crates to separate executor-side verification from human approver ceremony signi
 
 - `munio-approver-verify` is a pure, signing-free verification library carrying zero `munio-custody`
   or signing-key dependencies. It implements canonical `AuthorizationSubject` (binding concrete
-  `SignatureDomain`), typed `ExecutionWindow`, `ApproverAttestation`, governance-authenticated and
-  device-attested `VerifiedApproverEnrollment` / `ApproverSetSnapshot`, pinned `ApprovalPolicy`,
-  independent `CompiledPlan` verification, and executor-side `verify_quorum` / `VerifiedQuorum` /
-  `ReplayStore`. Workspace executors and control-plane verification services may depend on
-  `munio-approver-verify` directly without linking any signing ceremony logic.
+  `SignatureDomain`), typed `ExecutionWindow`, `ApproverAttestation` (committing to both the
+  enrolled custody binding and the per-approval `DeviceActivationAssertion` evidence digest plus
+  `signed_at_unix_secs`), governance-authenticated and device-attested `VerifiedApproverEnrollment`
+  / `ApproverSetSnapshot`, pinned `ApprovalPolicy` (including bounded `max_activation_age_secs` and
+  device-enforced PIN/per-signature-presence policy), independent `CompiledPlan` verification,
+  device-signed `DeviceActivationAssertion` verification (`activation`), and executor-side
+  `verify_quorum` / `SignedApproval` / `VerifiedQuorum` / `ReplayStore`. Workspace executors and
+  control-plane verification services may depend on `munio-approver-verify` directly without
+  linking any signing ceremony or custody logic.
 - `munio-approver` builds on `munio-approver-verify` and `munio-custody` to implement human
   approval ceremonies (`CeremonySession`), challenge-response hardware activation over opaque
-  `HardwareKeyHandle` handles (`HardwareDeviceBackend`), single-use `ActivatedCeremonyPermit`
-  permits, and split-custody `HardwareSplitApproverSigner` co-signing.
+  `HardwareKeyHandle` handles (`HardwareDeviceBackend`), crate-scoped session-mediated
+  `HardwareActivationChallenge` and single-use `ActivatedCeremonyPermit` capabilities (enforcing at
+  compile time that external callers cannot invoke `sign_attestation` or `sign_with_handle` outside
+  `CeremonySession`), and split-custody `HardwareSplitApproverSigner` co-signing.
 
 To preserve strict custody separation between the management plane and tenant human approvers:
 - `munio-approver` is designated to be linked exclusively into the separately installed tenant
   approver artifact (`munio-approve`, an `L6` binary crate not yet implemented in this workspace)
   and never into management-plane, server, CLI, or endpoint agent binaries.
-- `cargo xtask policy-check` mechanically enforces this dependency boundary across both default
-  and `--all-features` Cargo metadata graphs via `[gates.approver_boundary]` in `ci/gates.toml`,
-  failing closed if any non-allowlisted workspace crate (including `munio-approver-verify`) depends
-  on `munio-approver` directly or transitively.
+- `cargo xtask policy-check` mechanically enforces both sides of this dependency boundary across
+  default and `--all-features` Cargo metadata graphs via `[gates.approver_boundary]` in
+  `ci/gates.toml`:
+  - failing closed if any non-allowlisted workspace crate depends on `munio-approver` directly or
+    transitively; and
+  - failing closed if `munio-approver-verify` depends directly or transitively (across normal,
+    dev, or build dependencies) on `verifier_forbidden_crates` (`munio-approver`, `munio-custody`).
+
+#### Trust Assumptions for Hardware-Enforced Activation
+
+Executor-side verification cryptographically verifies (a) the manufacturer/HSM device attestation
+certificate chain at enrollment time (`DeviceAttestationVerifier`) confirming non-exportable key
+generation and device-enforced PIN (`HardwarePinPolicy::Always`) and per-signature physical
+presence (`HardwarePresencePolicy::AlwaysPerSignature`) policies, and (b) the per-approval
+hardware-signed `DeviceActivationAssertion` bound into `ApproverAttestation` within
+`max_activation_age_secs` and unique across the quorum. Enforcement that private key material
+cannot be extracted and that PIN/touch cannot be bypassed without physical human presence rests on
+the attested hardware token/HSM firmware and manufacturer/HSM attestation PKI; software-only host
+compromise outside the hardware boundary cannot forge hardware activation assertions or
+co-signatures without violating the hardware device boundary.
