@@ -4,7 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use munio_contracts::digest::{DomainTag, Sha256Digest};
 use munio_contracts::ids::{PrincipalId, TenantId};
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
+use munio_crypto::digest::Sha256DomainHasher;
 use munio_kernel::device_safety::{
     ActionIntrusion, DeviceCriticality, SafetyDecision, SafetyEvaluationInput, SafetyProperty,
     SafetyValue, TargetSelection, evaluate_device_safety,
@@ -12,6 +15,9 @@ use munio_kernel::device_safety::{
 
 use crate::error::InventoryError;
 use crate::identity::{AssetId, validate_canonical_token, validate_printable_bounded};
+
+/// Domain-separation prefix for canonical MCJ-1 [`DeviceSafetyProfile`] SHA-256 digests.
+pub const DOMAIN_SAFETY_PROFILE_SHA256: &[u8] = b"munio:inventory:safety-profile:mcj1:sha256:v1\0";
 
 /// Maximum permitted assertion freshness window (24 hours in seconds).
 pub const MAX_ASSERTION_AGE_SECS: u64 = 86_400;
@@ -262,6 +268,317 @@ impl DeviceSafetyProfile {
             ActionIntrusion::PassiveObserve => true,
             ActionIntrusion::Intrusive => self.permitted_intrusive_actions.contains(action_id),
         }
+    }
+
+    /// Compute the deterministic domain-separated SHA-256 digest over the canonical MCJ-1
+    /// representation of all safety-relevant fields of this profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::InvalidField`] if an integer field exceeds the MCJ-1 safe
+    /// integer range or canonical serialization exceeds MCJ-1 limits.
+    pub fn canonical_digest(&self) -> Result<Sha256Digest, InventoryError> {
+        const fn digest_err(detail: &'static str) -> InventoryError {
+            InventoryError::InvalidField {
+                field: "safety_profile.canonical_digest",
+                detail,
+            }
+        }
+        let max_age_i64 = i64::try_from(self.max_assertion_age_secs)
+            .ok()
+            .filter(|&v| v <= MCJ1_MAX_SAFE_INT)
+            .ok_or(InventoryError::InvalidField {
+                field: "safety_profile.max_assertion_age_secs",
+                detail: "max_assertion_age_secs exceeds canonical MCJ-1 safe integer range (<= 2^53 - 1)",
+            })?;
+
+        let encode_principals = |set: &BTreeSet<PrincipalId>| -> JsonValue {
+            let mut items: Vec<String> = set.iter().map(|p| p.as_str().to_owned()).collect();
+            items.sort();
+            JsonValue::Array(items.into_iter().map(JsonValue::String).collect())
+        };
+
+        let mut additional_sources = BTreeMap::new();
+        for (source_id, issuers) in &self.required_additional_sources {
+            additional_sources.insert(source_id.clone(), encode_principals(issuers));
+        }
+
+        let mut paths: Vec<String> = self
+            .supported_paths
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect();
+        paths.sort();
+
+        let mut payload = BTreeMap::new();
+        payload.insert(
+            "tenant_id".to_owned(),
+            JsonValue::String(self.tenant_id.as_str().to_owned()),
+        );
+        payload.insert(
+            "asset_id".to_owned(),
+            JsonValue::String(self.asset_id.as_str().to_owned()),
+        );
+        payload.insert(
+            "criticality".to_owned(),
+            JsonValue::String(self.criticality.as_str().to_owned()),
+        );
+        payload.insert(
+            "accountable_owner".to_owned(),
+            JsonValue::String(self.accountable_owner.as_str().to_owned()),
+        );
+        payload.insert(
+            "authorized_override_approvers".to_owned(),
+            encode_principals(&self.authorized_override_approvers),
+        );
+        payload.insert(
+            "authorized_service_health_issuers".to_owned(),
+            encode_principals(&self.authorized_service_health_issuers),
+        );
+        payload.insert(
+            "authorized_redundancy_issuers".to_owned(),
+            encode_principals(&self.authorized_redundancy_issuers),
+        );
+        payload.insert(
+            "supported_paths".to_owned(),
+            JsonValue::Array(paths.into_iter().map(JsonValue::String).collect()),
+        );
+        payload.insert(
+            "permitted_intrusive_actions".to_owned(),
+            JsonValue::Array(
+                self.permitted_intrusive_actions
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        payload.insert(
+            "vendor_excluded_actions".to_owned(),
+            JsonValue::Array(
+                self.vendor_excluded_actions
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        payload.insert(
+            "max_assertion_age_secs".to_owned(),
+            JsonValue::Int(max_age_i64),
+        );
+        payload.insert(
+            "required_additional_sources".to_owned(),
+            JsonValue::Object(additional_sources),
+        );
+
+        let canonical = JsonValue::Object(payload)
+            .to_canonical_string()
+            .map_err(|_| digest_err("safety profile exceeds canonical MCJ-1 limits"))?;
+        let domain = DomainTag::new(DOMAIN_SAFETY_PROFILE_SHA256)
+            .map_err(|_| digest_err("invalid safety profile digest domain tag"))?;
+        let mut hasher = Sha256DomainHasher::try_new(domain)
+            .map_err(|_| digest_err("safety profile digest initialization failed"))?;
+        let len = u64::try_from(canonical.len())
+            .map_err(|_| digest_err("safety profile canonical length exceeds u64"))?;
+        hasher
+            .try_update(&len.to_be_bytes())
+            .and_then(|()| hasher.try_update(canonical.as_bytes()))
+            .map_err(|_| digest_err("safety profile exceeds SHA-256 input limit"))?;
+        hasher
+            .try_finalize()
+            .map_err(|_| digest_err("safety profile digest finalization failed"))
+    }
+}
+
+/// Return `true` when changing criticality from `previous` to `proposed` is NOT a strictly
+/// monotonic tightening transition and therefore requires verified independent adjudication.
+///
+/// Tightening transitions that require no adjudication are:
+/// - leaving criticality unchanged,
+/// - escalating any class to fail-closed [`DeviceCriticality::Unknown`], and
+/// - escalating from a non-passive-only class to any passive-only class.
+///
+/// Leaving `Unknown`, leaving a passive-only class, or switching between distinct named classes
+/// always requires verified adjudication.
+#[must_use]
+pub const fn criticality_change_requires_adjudication(
+    previous: DeviceCriticality,
+    proposed: DeviceCriticality,
+) -> bool {
+    if previous as u8 == proposed as u8 {
+        return false;
+    }
+    if matches!(proposed, DeviceCriticality::Unknown) {
+        return false;
+    }
+    if !previous.is_passive_only_default() && proposed.is_passive_only_default() {
+        return false;
+    }
+    true
+}
+
+/// Return `true` when applying `proposed` over `existing` initializes a new device safety profile
+/// or relaxes any safety-governing field (criticality, governance principals, vendor exclusions,
+/// permitted intrusive actions, supported paths, authorized assertion issuers, freshness window,
+/// or required additional assertion sources).
+///
+/// Only strictly monotonic tightening mutations over an already-adjudicated profile (for example
+/// escalating criticality into passive-only or `Unknown`, adding vendor exclusions, narrowing
+/// permitted intrusive actions or paths, tightening `max_assertion_age_secs`, removing authorized
+/// assertion issuers, or adding required additional sources) may proceed without fresh
+/// adjudication.
+#[must_use]
+pub fn safety_profile_update_requires_adjudication(
+    existing: Option<&DeviceSafetyProfile>,
+    proposed: &DeviceSafetyProfile,
+) -> bool {
+    let Some(prev) = existing else {
+        // Initial profile creation establishes accountable_owner and authorized_override_approvers
+        // and must always be verified by a tenant safety authority to prevent unreviewed bootstrap.
+        return true;
+    };
+    if criticality_change_requires_adjudication(prev.criticality, proposed.criticality) {
+        return true;
+    }
+    if prev.accountable_owner != proposed.accountable_owner
+        || prev.authorized_override_approvers != proposed.authorized_override_approvers
+    {
+        return true;
+    }
+    if !prev
+        .vendor_excluded_actions
+        .is_subset(&proposed.vendor_excluded_actions)
+    {
+        return true;
+    }
+    if !proposed
+        .permitted_intrusive_actions
+        .is_subset(&prev.permitted_intrusive_actions)
+    {
+        return true;
+    }
+    if !proposed.supported_paths.is_subset(&prev.supported_paths) {
+        return true;
+    }
+    if !proposed
+        .authorized_service_health_issuers
+        .is_subset(&prev.authorized_service_health_issuers)
+    {
+        return true;
+    }
+    if !proposed
+        .authorized_redundancy_issuers
+        .is_subset(&prev.authorized_redundancy_issuers)
+    {
+        return true;
+    }
+    if proposed.max_assertion_age_secs > prev.max_assertion_age_secs {
+        return true;
+    }
+    prev.required_additional_sources
+        .iter()
+        .any(|(source, prev_issuers)| {
+            proposed
+                .required_additional_sources
+                .get(source)
+                .is_none_or(|prop_issuers| !prop_issuers.is_subset(prev_issuers))
+        })
+}
+
+/// Cryptographic verification port enforced when admitting [`SafetyProfileAdjudication`] records
+/// across the safety-profile governance boundary.
+pub trait SafetyProfileAdjudicationVerifier {
+    /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
+    /// referenced by `auth_evidence_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if the adjudication cannot be cryptographically authenticated.
+    fn verify_safety_profile_adjudication(
+        &self,
+        adjudication: &SafetyProfileAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+}
+
+/// Bound operator adjudication payload required for initial creation or any safety-relaxing
+/// [`DeviceSafetyProfile`] transition.
+///
+/// Adjudications must be verified into [`VerifiedSafetyProfileAdjudication`] via
+/// [`VerifiedSafetyProfileAdjudication::verify`] before repository admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyProfileAdjudication {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Target asset identifier whose safety posture is being adjudicated.
+    pub asset_id: AssetId,
+    /// Asset criticality before the transition (`DeviceCriticality::Unknown` if unprofiled).
+    pub previous_criticality: DeviceCriticality,
+    /// Proposed criticality after the transition.
+    pub proposed_criticality: DeviceCriticality,
+    /// Canonical MCJ-1 SHA-256 digest of the exact proposed [`DeviceSafetyProfile`].
+    pub proposed_profile_digest: Sha256Digest,
+    /// Adjudicating principal approving the transition (must be authorized and differ from actor).
+    pub approver: PrincipalId,
+    /// Bounded justification recorded alongside the audit entry and domain event.
+    pub justification: String,
+}
+
+/// Type-state wrapper proving a [`SafetyProfileAdjudication`] passed
+/// [`SafetyProfileAdjudicationVerifier`] cryptographic verification and structural validation at
+/// the governance boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSafetyProfileAdjudication {
+    adjudication: SafetyProfileAdjudication,
+    auth_evidence_ref: String,
+}
+
+impl VerifiedSafetyProfileAdjudication {
+    /// Verify `adjudication` via `verifier`, returning a [`VerifiedSafetyProfileAdjudication`]
+    /// proof only when `auth_evidence_ref` is a canonical token, structural invariants hold, and
+    /// `verifier.verify_safety_profile_adjudication(&adjudication, &auth_evidence_ref)` succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`], or
+    /// [`InventoryError::UnauthenticatedIngest`] (or another verifier error) when structural
+    /// validation or cryptographic verification fails.
+    pub fn verify(
+        adjudication: SafetyProfileAdjudication,
+        auth_evidence_ref: impl Into<String>,
+        verifier: &dyn SafetyProfileAdjudicationVerifier,
+    ) -> Result<Self, InventoryError> {
+        let auth_evidence_ref = auth_evidence_ref.into();
+        validate_canonical_token(
+            &auth_evidence_ref,
+            "safety_profile_adjudication.auth_evidence_ref",
+        )?;
+        if adjudication.tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        validate_printable_bounded(
+            &adjudication.justification,
+            "safety_profile_adjudication.justification",
+        )?;
+        verifier.verify_safety_profile_adjudication(&adjudication, &auth_evidence_ref)?;
+        Ok(Self {
+            adjudication,
+            auth_evidence_ref,
+        })
+    }
+
+    /// Borrow the verified [`SafetyProfileAdjudication`].
+    #[must_use]
+    pub const fn adjudication(&self) -> &SafetyProfileAdjudication {
+        &self.adjudication
+    }
+
+    /// Borrow the canonical authentication evidence reference token.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> &str {
+        &self.auth_evidence_ref
     }
 }
 

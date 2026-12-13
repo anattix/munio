@@ -102,15 +102,18 @@ pub use repository::{
     AssetObservationRequest, InMemoryInventoryStore, InventoryDomainEvent,
     InventoryDomainEventKind, InventoryRepository, LifecycleReconciliationRequest,
     MAX_ASSETS_PER_TENANT, MAX_HISTORY_PER_ASSET, MAX_OUTBOX_EVENTS_PER_TENANT,
-    MAX_RELATIONSHIPS_PER_TENANT, MAX_TENANTS, MergeAdjudicationRequest, SafetyProfileAdjudication,
+    MAX_RELATIONSHIPS_PER_TENANT, MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS,
+    MergeAdjudicationRequest, MergeSafetyReconciliation, SafetyProfileAdjudication,
     SafetyProfileUpdateRequest, SplitAdjudicationRequest,
 };
 pub use safety::{
-    DeviceSafetyProfile, MAX_ADDITIONAL_SOURCES, MAX_ASSERTION_AGE_SECS,
-    MAX_AUTHORIZED_ASSERTION_ISSUERS, MAX_AUTHORIZED_OVERRIDE_APPROVERS, MAX_OVERRIDE_TTL_SECS,
-    MAX_PROFILE_ACTIONS, ManagementPath, SafetyAssertion, SafetyAttestationVerifier,
-    SafetyEvaluationRequest, SafetyOverride, VerifiedSafetyAssertion, VerifiedSafetyOverride,
-    evaluate_profile_safety,
+    DOMAIN_SAFETY_PROFILE_SHA256, DeviceSafetyProfile, MAX_ADDITIONAL_SOURCES,
+    MAX_ASSERTION_AGE_SECS, MAX_AUTHORIZED_ASSERTION_ISSUERS, MAX_AUTHORIZED_OVERRIDE_APPROVERS,
+    MAX_OVERRIDE_TTL_SECS, MAX_PROFILE_ACTIONS, ManagementPath, SafetyAssertion,
+    SafetyAttestationVerifier, SafetyEvaluationRequest, SafetyOverride,
+    SafetyProfileAdjudicationVerifier, VerifiedSafetyAssertion, VerifiedSafetyOverride,
+    VerifiedSafetyProfileAdjudication, criticality_change_requires_adjudication,
+    evaluate_profile_safety, safety_profile_update_requires_adjudication,
 };
 pub use snapshot::{
     AuthenticatedSnapshot, BootChainFacts, DOMAIN_INVENTORY_SNAPSHOT_SHA256, FreshnessState,
@@ -139,10 +142,10 @@ mod tests {
         ActionIntrusion, AliasAttestationVerifier, AliasAuthority, AliasCollisionKey,
         AliasUniquenessScope, AmbiguityReason, AssetId, AssetLifecycleState,
         AssetObservationRequest, AssetQueryView, AuthenticatedSnapshot, AuthorityInheritancePolicy,
-        BootChainFacts, CorrelationOutcome, DeviceCriticality, DeviceSafetyProfile, DynamicGroup,
-        ExternalIdAlias, FreshnessState, GroupPurpose, HardwareOsFacts, IdentityHistoryAction,
-        InMemoryInventoryStore, InventoryDomainEventKind, InventoryError,
-        InventoryEvidenceSignature, InventoryRepository, InventorySnapshot,
+        BootChainFacts, CorrelationOutcome, DOMAIN_SAFETY_PROFILE_SHA256, DeviceCriticality,
+        DeviceSafetyProfile, DynamicGroup, ExternalIdAlias, FreshnessState, GroupPurpose,
+        HardwareOsFacts, IdentityHistoryAction, InMemoryInventoryStore, InventoryDomainEventKind,
+        InventoryError, InventoryEvidenceSignature, InventoryRepository, InventorySnapshot,
         LifecycleReconciliationKind, LifecycleReconciliationRequest, MAX_ADDITIONAL_SOURCES,
         MAX_ALIASES_PER_ASSET, MAX_ASSERTION_AGE_SECS, MAX_AUTHORIZED_ASSERTION_ISSUERS,
         MAX_AUTHORIZED_OVERRIDE_APPROVERS, MAX_EVIDENCE_REFS_PER_EDGE, MAX_GRAPH_EDGES,
@@ -150,19 +153,22 @@ mod tests {
         MAX_OVERRIDE_TTL_SECS, MAX_PROFILE_ACTIONS, MAX_QUERY_PREDICATE_DEPTH_CEILING,
         MAX_QUERY_PREDICATE_NODES_CEILING, MAX_QUERY_RESULTS_CEILING, MAX_QUERY_SCAN_CEILING,
         MAX_QUERY_WALL_CLOCK_MS_CEILING, MAX_SNAPSHOT_CLOCK_SKEW_SECS,
-        MAX_SNAPSHOT_HISTORY_PER_ASSET, MAX_SOFTWARE_ITEMS, MAX_TENANTS, ManagementPath,
-        MergeAdjudicationRequest, OpenGraphDocument, OpenGraphNode, OpenGraphPageCursor,
-        OpenGraphPageRequest, QueryGovernorLimits, QueryPredicate, Relationship,
-        RelationshipEndpoint, RelationshipKind, SafetyAssertion, SafetyAttestationVerifier,
-        SafetyDecision, SafetyEvaluationRequest, SafetyGateBlockReason, SafetyOverride,
-        SafetyProfileAdjudication, SafetyProfileUpdateRequest, SafetyProperty, SafetyValue,
+        MAX_SNAPSHOT_HISTORY_PER_ASSET, MAX_SOFTWARE_ITEMS, MAX_TENANT_SAFETY_AUTHORITIES,
+        MAX_TENANTS, ManagementPath, MergeAdjudicationRequest, MergeSafetyReconciliation,
+        OpenGraphDocument, OpenGraphNode, OpenGraphPageCursor, OpenGraphPageRequest,
+        QueryGovernorLimits, QueryPredicate, Relationship, RelationshipEndpoint, RelationshipKind,
+        SafetyAssertion, SafetyAttestationVerifier, SafetyDecision, SafetyEvaluationRequest,
+        SafetyGateBlockReason, SafetyOverride, SafetyProfileAdjudication,
+        SafetyProfileAdjudicationVerifier, SafetyProfileUpdateRequest, SafetyProperty, SafetyValue,
         SavedQuery, SnapshotAuthStatus, SnapshotAuthenticator, SoftwareItem, SoftwareScope,
         SplitAdjudicationRequest, TargetSelection, VerifiedExternalIdAlias,
-        VerifiedSafetyAssertion, VerifiedSafetyOverride, VirtualizationKind, VirtualizationLineage,
-        build_inventory_evidence_record, evaluate_dynamic_group, evaluate_dynamic_group_with_clock,
-        evaluate_freshness, evaluate_profile_safety, evaluate_saved_query,
-        evaluate_saved_query_with_clock, export_opengraph_json, import_opengraph_json,
-        project_snapshot_to_ocsf,
+        VerifiedSafetyAssertion, VerifiedSafetyOverride, VerifiedSafetyProfileAdjudication,
+        VirtualizationKind, VirtualizationLineage, build_inventory_evidence_record,
+        criticality_change_requires_adjudication, evaluate_dynamic_group,
+        evaluate_dynamic_group_with_clock, evaluate_freshness, evaluate_profile_safety,
+        evaluate_saved_query, evaluate_saved_query_with_clock, export_opengraph_json,
+        import_opengraph_json, project_snapshot_to_ocsf,
+        safety_profile_update_requires_adjudication,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -195,6 +201,77 @@ mod tests {
         ) -> Result<(), InventoryError> {
             Err(InventoryError::UnauthenticatedIngest)
         }
+    }
+
+    struct AcceptingSafetyProfileAdjudicationVerifier {
+        expected_ref: &'static str,
+    }
+
+    impl SafetyProfileAdjudicationVerifier for AcceptingSafetyProfileAdjudicationVerifier {
+        fn verify_safety_profile_adjudication(
+            &self,
+            _adjudication: &SafetyProfileAdjudication,
+            auth_evidence_ref: &str,
+        ) -> Result<(), InventoryError> {
+            if auth_evidence_ref == self.expected_ref {
+                Ok(())
+            } else {
+                Err(InventoryError::UnauthenticatedIngest)
+            }
+        }
+    }
+
+    struct RejectingSafetyProfileAdjudicationVerifier;
+
+    impl SafetyProfileAdjudicationVerifier for RejectingSafetyProfileAdjudicationVerifier {
+        fn verify_safety_profile_adjudication(
+            &self,
+            _adjudication: &SafetyProfileAdjudication,
+            _auth_evidence_ref: &str,
+        ) -> Result<(), InventoryError> {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+
+    fn verify_profile_adjudication(
+        profile: &DeviceSafetyProfile,
+        previous_criticality: Option<DeviceCriticality>,
+        approver: PrincipalId,
+        justification: &str,
+    ) -> Result<VerifiedSafetyProfileAdjudication, Box<dyn std::error::Error>> {
+        verify_profile_adjudication_for_asset(
+            profile,
+            profile.asset_id.clone(),
+            previous_criticality,
+            approver,
+            justification,
+        )
+    }
+
+    fn verify_profile_adjudication_for_asset(
+        reconciled_profile: &DeviceSafetyProfile,
+        target_asset_id: AssetId,
+        previous_criticality: Option<DeviceCriticality>,
+        approver: PrincipalId,
+        justification: &str,
+    ) -> Result<VerifiedSafetyProfileAdjudication, Box<dyn std::error::Error>> {
+        let verifier = AcceptingSafetyProfileAdjudicationVerifier {
+            expected_ref: "safety-adjudication-sig-test",
+        };
+        let adjudication = SafetyProfileAdjudication {
+            tenant_id: reconciled_profile.tenant_id.clone(),
+            asset_id: target_asset_id,
+            previous_criticality: previous_criticality.unwrap_or(DeviceCriticality::Unknown),
+            proposed_criticality: reconciled_profile.criticality,
+            proposed_profile_digest: reconciled_profile.canonical_digest()?,
+            approver,
+            justification: justification.to_owned(),
+        };
+        Ok(VerifiedSafetyProfileAdjudication::verify(
+            adjudication,
+            "safety-adjudication-sig-test",
+            &verifier,
+        )?)
     }
 
     struct AcceptingSafetyAttestationVerifier {
@@ -445,18 +522,25 @@ mod tests {
         profile: DeviceSafetyProfile,
         actor: PrincipalId,
         occurred_at_unix: u64,
+        previous_criticality: Option<DeviceCriticality>,
         adjudicator: Option<PrincipalId>,
-    ) -> SafetyProfileUpdateRequest {
-        SafetyProfileUpdateRequest {
+    ) -> Result<SafetyProfileUpdateRequest, Box<dyn std::error::Error>> {
+        let adjudication = match adjudicator {
+            Some(approver) => Some(verify_profile_adjudication(
+                &profile,
+                previous_criticality,
+                approver,
+                "independent safety review approval",
+            )?),
+            None => None,
+        };
+        Ok(SafetyProfileUpdateRequest {
             profile,
             actor,
             occurred_at_unix,
             reason: "configured device safety profile".to_owned(),
-            adjudication: adjudicator.map(|approver| SafetyProfileAdjudication {
-                approver,
-                justification: "independent safety review approval".to_owned(),
-            }),
-        }
+            adjudication,
+        })
     }
 
     fn sample_hardware_os(os_family: &str) -> HardwareOsFacts {
@@ -528,15 +612,17 @@ mod tests {
     fn auth_snapshot(
         snapshot: InventorySnapshot,
     ) -> Result<AuthenticatedSnapshot, Box<dyn std::error::Error>> {
+        let now_unix = snapshot.collected_at_unix;
         let authenticator = AcceptingSnapshotAuthenticator {
             expected_ref: "mtls-test-session",
         };
-        Ok(AuthenticatedSnapshot::authenticate(
+        Ok(AuthenticatedSnapshot::authenticate_at(
             snapshot,
             SnapshotAuthStatus::Verified {
                 auth_evidence_ref: "mtls-test-session".to_owned(),
             },
             &authenticator,
+            now_unix,
         )?)
     }
 
@@ -1330,6 +1416,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: 230,
             reason: "confirmed same hardware via CMDB".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(merged.aliases.len(), 3);
         let a3_after = store.get_asset(&t, &a3)?.ok_or("missing a3")?;
@@ -1345,6 +1432,7 @@ mod tests {
                 actor: actor.clone(),
                 occurred_at_unix: 231,
                 reason: "empty".to_owned(),
+                safety_reconciliation: None,
             }),
             Err(InventoryError::AdjudicationConflict(_))
         ));
@@ -1359,6 +1447,7 @@ mod tests {
                 actor: actor.clone(),
                 occurred_at_unix: 231,
                 reason: "self".to_owned(),
+                safety_reconciliation: None,
             }),
             Err(InventoryError::AdjudicationConflict(_))
         ));
@@ -1537,12 +1626,14 @@ mod tests {
             BTreeSet::from([monitor.clone()]),
         );
         assert!(!profile.is_eligible_for_broad_campaign());
+        store.set_tenant_safety_authorities(&t, BTreeSet::from([override_approver.clone()]))?;
         store.upsert_safety_profile(profile_update_request(
             profile.clone(),
             owner.clone(),
             now,
             None,
-        ))?;
+            Some(override_approver.clone()),
+        )?)?;
         assert_eq!(store.get_safety_profile(&t, &a1)?, Some(profile.clone()));
 
         // ManagementPath round-trip
@@ -1965,20 +2056,22 @@ mod tests {
             vec![sample_software("openssl")],
         )?;
         assert_eq!(
-            AuthenticatedSnapshot::authenticate(
+            AuthenticatedSnapshot::authenticate_at(
                 unauth.clone(),
                 SnapshotAuthStatus::Unauthenticated,
                 &snap_auth,
+                1_797_069_600,
             ),
             Err(InventoryError::UnauthenticatedIngest)
         );
         assert_eq!(
-            AuthenticatedSnapshot::authenticate(
+            AuthenticatedSnapshot::authenticate_at(
                 unauth,
                 SnapshotAuthStatus::Verified {
                     auth_evidence_ref: "mtls-test-session".to_owned(),
                 },
                 &RejectingSnapshotAuthenticator,
+                1_797_069_600,
             ),
             Err(InventoryError::UnauthenticatedIngest)
         );
@@ -1994,12 +2087,13 @@ mod tests {
             vec![],
         )?;
         assert!(matches!(
-            AuthenticatedSnapshot::authenticate(
+            AuthenticatedSnapshot::authenticate_at(
                 bad_ts,
                 SnapshotAuthStatus::Verified {
                     auth_evidence_ref: "mtls-test-session".to_owned(),
                 },
                 &snap_auth,
+                1_797_069_601,
             ),
             Err(InventoryError::InvalidField {
                 field: "snapshot.collected_at_unix",
@@ -2258,6 +2352,8 @@ mod tests {
             store.ingest_snapshot(auth_snapshot(snap)?, now)?;
         }
 
+        let safety_approver = principal("safety-approver@hospital.example")?;
+        store.set_tenant_safety_authorities(&t, BTreeSet::from([safety_approver.clone()]))?;
         store.upsert_safety_profile(profile_update_request(
             sample_profile(
                 t.clone(),
@@ -2267,8 +2363,9 @@ mod tests {
             ),
             owner.clone(),
             now,
-            Some(principal("safety-reviewer@hospital.example")?),
-        ))?;
+            None,
+            Some(safety_approver.clone()),
+        )?)?;
         store.upsert_safety_profile(profile_update_request(
             sample_profile(
                 t.clone(),
@@ -2279,7 +2376,8 @@ mod tests {
             owner.clone(),
             now,
             None,
-        ))?;
+            Some(safety_approver),
+        )?)?;
         // a_unk intentionally left without a profile (defaults to Unknown)
 
         // Add relationships across all RelationshipKind variants
@@ -3021,6 +3119,7 @@ mod tests {
                 actor: actor.clone(),
                 occurred_at_unix: now + 2,
                 reason: "missing tenant".to_owned(),
+                safety_reconciliation: None,
             }),
             Err(InventoryError::AssetNotFound(_))
         ));
@@ -3033,6 +3132,7 @@ mod tests {
                 actor: actor.clone(),
                 occurred_at_unix: now + 2,
                 reason: "missing survivor".to_owned(),
+                safety_reconciliation: None,
             }),
             Err(InventoryError::AssetNotFound(_))
         ));
@@ -3045,6 +3145,7 @@ mod tests {
                 actor: actor.clone(),
                 occurred_at_unix: now + 2,
                 reason: "missing retired".to_owned(),
+                safety_reconciliation: None,
             }),
             Err(InventoryError::AssetNotFound(_))
         ));
@@ -3083,6 +3184,7 @@ mod tests {
                 actor: actor.clone(),
                 occurred_at_unix: now + 3,
                 reason: "overflow aliases".to_owned(),
+                safety_reconciliation: None,
             }),
             Err(InventoryError::LimitExceeded {
                 limit: "asset.aliases",
@@ -3098,6 +3200,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 4,
             reason: "carry aliases".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(merged.aliases.len(), 2);
 
@@ -3311,8 +3414,9 @@ mod tests {
                 ),
                 actor.clone(),
                 now + 9,
+                None,
                 Some(principal("safety-approver@hospital.example")?),
-            )),
+            )?),
             Err(InventoryError::AssetNotFound(_))
         ));
         assert!(matches!(
@@ -3325,8 +3429,9 @@ mod tests {
                 ),
                 actor.clone(),
                 now + 9,
+                None,
                 Some(principal("safety-approver@hospital.example")?),
-            )),
+            )?),
             Err(InventoryError::AssetNotFound(_))
         ));
         let mt_req = SafetyEvaluationRequest {
@@ -3840,6 +3945,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: 340,
             reason: "Exact alias capacity merge".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(merged.aliases.len(), MAX_ALIASES_PER_ASSET);
 
@@ -4140,6 +4246,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 30,
             reason: "Promote verified alias onto survivor".to_owned(),
+            safety_reconciliation: None,
         })?;
         let promoted = merged
             .aliases
@@ -4192,6 +4299,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 40,
             reason: "Authoritative survivor must not downgrade to retired weak alias".to_owned(),
+            safety_reconciliation: None,
         })?;
         let kept_auth = merged_rev
             .aliases
@@ -4303,6 +4411,7 @@ mod tests {
             actor,
             occurred_at_unix: now + 49,
             reason: "Survivor weak alias must not be overwritten by retired weak alias".to_owned(),
+            safety_reconciliation: None,
         })?;
         let preserved_weak = weak_merged
             .aliases
@@ -4352,7 +4461,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            AuthenticatedSnapshot::authenticate(
+            AuthenticatedSnapshot::authenticate_at(
                 tampered,
                 SnapshotAuthStatus::Verified {
                     auth_evidence_ref: "mtls-1".to_owned(),
@@ -4360,6 +4469,7 @@ mod tests {
                 &AcceptingSnapshotAuthenticator {
                     expected_ref: "mtls-1",
                 },
+                base,
             ),
             Err(InventoryError::InvalidField {
                 field: "snapshot.snapshot_digest",
@@ -4672,8 +4782,9 @@ mod tests {
                 ),
                 actor.clone(),
                 now + 5,
+                None,
                 Some(principal("safety-approver@hospital.example")?),
-            )),
+            )?),
             Err(InventoryError::AssetQuarantined(_))
         ));
 
@@ -4686,6 +4797,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 10,
             reason: "Merge a2 into a1 while a3 still unresolved".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(partial.lifecycle_state, AssetLifecycleState::Quarantined);
 
@@ -4699,6 +4811,7 @@ mod tests {
                 actor: actor.clone(),
                 occurred_at_unix: now + 14,
                 reason: "Retry retired survivor".to_owned(),
+                safety_reconciliation: None,
             }),
             Err(InventoryError::AdjudicationConflict(_))
         ));
@@ -4713,6 +4826,7 @@ mod tests {
                 actor: actor.clone(),
                 occurred_at_unix: now + 15,
                 reason: "Retry retired asset".to_owned(),
+                safety_reconciliation: None,
             }),
             Err(InventoryError::AdjudicationConflict(_))
         ));
@@ -4747,8 +4861,9 @@ mod tests {
                 ),
                 actor.clone(),
                 now + 17,
+                None,
                 Some(principal("safety-approver@hospital.example")?),
-            )),
+            )?),
             Err(InventoryError::AssetInactive(_))
         ));
 
@@ -4778,6 +4893,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 20,
             reason: "Merge final peer a3 into a1".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(resolved.lifecycle_state, AssetLifecycleState::Active);
 
@@ -4827,6 +4943,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: q_now + 1,
             reason: "Merge first of four".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(
             first_merge.lifecycle_state,
@@ -4841,6 +4958,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: q_now + 2,
             reason: "Merge second of four".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(
             second_merge.lifecycle_state,
@@ -4872,6 +4990,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: q_now + 10,
             reason: "Resolve final peer when external alias is expired".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(third_merge.lifecycle_state, AssetLifecycleState::Active);
 
@@ -4938,6 +5057,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: r_now + 5,
             reason: "Carry alias colliding with non-peer r3".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(r_merged.lifecycle_state, AssetLifecycleState::Quarantined);
 
@@ -4985,6 +5105,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: r_now + 10,
             reason: "Survivor expired alias does not block unquarantine".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(s_merged.lifecycle_state, AssetLifecycleState::Active);
 
@@ -5636,6 +5757,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 30,
             reason: "Carry delayed clash onto initially active survivor".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(
             merged_clash.lifecycle_state,
@@ -5960,12 +6082,13 @@ mod tests {
 
         // 2. SnapshotAuthenticator rejection prevents forging AuthenticatedSnapshot
         assert_eq!(
-            AuthenticatedSnapshot::authenticate(
+            AuthenticatedSnapshot::authenticate_at(
                 sw_ab,
                 SnapshotAuthStatus::Verified {
                     auth_evidence_ref: "forged-ref".to_owned(),
                 },
                 &RejectingSnapshotAuthenticator,
+                1_797_069_600,
             ),
             Err(InventoryError::UnauthenticatedIngest)
         );
@@ -6561,6 +6684,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 30,
             reason: "merge clean retired into quarantined survivor".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(
             merged_same.lifecycle_state,
@@ -6588,6 +6712,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 35,
             reason: "retire peer2 leaving peer1 live".to_owned(),
+            safety_reconciliation: None,
         })?;
         let a_split_q = asset_id(0x89)?;
         let split_q = store.adjudicate_split(SplitAdjudicationRequest {
@@ -6649,6 +6774,7 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 120,
             reason: "merge carrying newly active collision".to_owned(),
+            safety_reconciliation: None,
         })?;
         assert_eq!(merged_hit.lifecycle_state, AssetLifecycleState::Quarantined);
         assert_eq!(
@@ -6845,12 +6971,13 @@ mod tests {
             "linux",
             vec![sample_software("openssl")],
         )?;
-        let auth_snap = AuthenticatedSnapshot::authenticate(
+        let auth_snap = AuthenticatedSnapshot::authenticate_at(
             raw_snap,
             SnapshotAuthStatus::Verified {
                 auth_evidence_ref: "mtls-session-01".to_owned(),
             },
             &snap_auth,
+            1_797_069_600,
         )?;
 
         // Active asset succeeds for both public entry points
@@ -7002,7 +7129,7 @@ mod tests {
 
         // Recent full snapshot at 2026-12-12T10:00:00Z (1_797_069_600) followed by older identity
         // observation at 1_797_069_000 retains full snapshot freshness and newer name/hostname
-        let ooo_snap = AuthenticatedSnapshot::authenticate(
+        let ooo_snap = AuthenticatedSnapshot::authenticate_at(
             sample_snapshot(
                 t.clone(),
                 a_ooo.clone(),
@@ -7016,6 +7143,7 @@ mod tests {
                 auth_evidence_ref: "mtls-session-01".to_owned(),
             },
             &snap_auth,
+            1_797_069_650,
         )?;
         store.ingest_snapshot(ooo_snap, 1_797_069_650)?;
         store.correlate_or_register_asset(AssetObservationRequest {
@@ -7755,6 +7883,7 @@ mod tests {
             })?;
         }
 
+        store.set_tenant_safety_authorities(&t, BTreeSet::from([approver.clone()]))?;
         let std_profile = sample_profile(
             t.clone(),
             a1.clone(),
@@ -7769,10 +7898,12 @@ mod tests {
                 actor: actor.clone(),
                 occurred_at_unix: now,
                 reason: "   ".to_owned(),
-                adjudication: Some(SafetyProfileAdjudication {
-                    approver: approver.clone(),
-                    justification: "approved".to_owned(),
-                }),
+                adjudication: Some(verify_profile_adjudication(
+                    &std_profile,
+                    None,
+                    approver.clone(),
+                    "approved",
+                )?),
             }),
             Err(InventoryError::InvalidField {
                 field: "safety_profile_update.reason",
@@ -7791,34 +7922,45 @@ mod tests {
             }),
             Err(InventoryError::AdjudicationConflict(_))
         ));
-        // Self-adjudication rejected
+        // Self-adjudication rejected even if actor were a tenant safety authority
+        store
+            .set_tenant_safety_authorities(&t, BTreeSet::from([approver.clone(), actor.clone()]))?;
         assert!(matches!(
             store.upsert_safety_profile(SafetyProfileUpdateRequest {
                 profile: std_profile.clone(),
                 actor: actor.clone(),
                 occurred_at_unix: now,
                 reason: "self approved".to_owned(),
-                adjudication: Some(SafetyProfileAdjudication {
-                    approver: actor.clone(),
-                    justification: "self ok".to_owned(),
-                }),
+                adjudication: Some(verify_profile_adjudication(
+                    &std_profile,
+                    None,
+                    actor.clone(),
+                    "self ok",
+                )?),
             }),
             Err(InventoryError::AdjudicationConflict(_))
         ));
-        // Blank adjudication justification rejected
+        store.set_tenant_safety_authorities(&t, BTreeSet::from([approver.clone()]))?;
+
+        // Blank adjudication justification rejected during cryptographic adjudication verification
         assert!(matches!(
-            store.upsert_safety_profile(SafetyProfileUpdateRequest {
-                profile: std_profile.clone(),
-                actor: actor.clone(),
-                occurred_at_unix: now,
-                reason: "blank justification".to_owned(),
-                adjudication: Some(SafetyProfileAdjudication {
+            VerifiedSafetyProfileAdjudication::verify(
+                SafetyProfileAdjudication {
+                    tenant_id: t.clone(),
+                    asset_id: a1.clone(),
+                    previous_criticality: DeviceCriticality::Unknown,
+                    proposed_criticality: DeviceCriticality::Standard,
+                    proposed_profile_digest: std_profile.canonical_digest()?,
                     approver: approver.clone(),
                     justification: "   ".to_owned(),
-                }),
-            }),
+                },
+                "safety-adjudication-sig-test",
+                &AcceptingSafetyProfileAdjudicationVerifier {
+                    expected_ref: "safety-adjudication-sig-test",
+                },
+            ),
             Err(InventoryError::InvalidField {
-                field: "safety_profile_update.adjudication.justification",
+                field: "safety_profile_adjudication.justification",
                 ..
             })
         ));
@@ -7829,10 +7971,12 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now,
             reason: "verified standard workstation".to_owned(),
-            adjudication: Some(SafetyProfileAdjudication {
-                approver: approver.clone(),
-                justification: "verified non-clinical workstation".to_owned(),
-            }),
+            adjudication: Some(verify_profile_adjudication(
+                &std_profile,
+                None,
+                approver.clone(),
+                "verified non-clinical workstation",
+            )?),
         })?;
         let hist = store.identity_history(&t, &a1)?;
         assert_eq!(hist.len(), 2);
@@ -7850,19 +7994,45 @@ mod tests {
                 .any(|e| e.kind == InventoryDomainEventKind::SafetyProfileChanged)
         );
 
-        // Non-sensitive tweak on Standard (adding management path, same owner/approvers/criticality) succeeds without adjudication
+        // Expanding supported management paths (adding Ssh) expands intrusive surface -> requires adjudication
         let mut tweaked = std_profile.clone();
         tweaked.supported_paths.insert(ManagementPath::Ssh);
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: tweaked.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now + 5,
+                reason: "enable ssh management path without approval".to_owned(),
+                adjudication: None,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
         store.upsert_safety_profile(SafetyProfileUpdateRequest {
             profile: tweaked.clone(),
             actor: actor.clone(),
             occurred_at_unix: now + 5,
             reason: "enable ssh management path".to_owned(),
+            adjudication: Some(verify_profile_adjudication(
+                &tweaked,
+                Some(DeviceCriticality::Standard),
+                approver.clone(),
+                "approved ssh management path",
+            )?),
+        })?;
+
+        // Strictly tightening (removing Ssh management path) succeeds without adjudication
+        let mut narrowed = tweaked.clone();
+        narrowed.supported_paths.remove(&ManagementPath::Ssh);
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: narrowed.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now + 7,
+            reason: "disable ssh management path".to_owned(),
             adjudication: None,
         })?;
 
         // Changing accountable_owner requires independent adjudication
-        let mut changed_owner = tweaked.clone();
+        let mut changed_owner = narrowed;
         changed_owner.accountable_owner = owner_2;
         assert!(matches!(
             store.upsert_safety_profile(SafetyProfileUpdateRequest {
@@ -7879,10 +8049,12 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 10,
             reason: "transfer ownership".to_owned(),
-            adjudication: Some(SafetyProfileAdjudication {
-                approver: approver.clone(),
-                justification: "department handover".to_owned(),
-            }),
+            adjudication: Some(verify_profile_adjudication(
+                &changed_owner,
+                Some(DeviceCriticality::Standard),
+                approver.clone(),
+                "department handover",
+            )?),
         })?;
 
         // Changing authorized_override_approvers requires independent adjudication
@@ -7905,10 +8077,12 @@ mod tests {
             actor: actor.clone(),
             occurred_at_unix: now + 15,
             reason: "add override approver".to_owned(),
-            adjudication: Some(SafetyProfileAdjudication {
-                approver: approver.clone(),
-                justification: "approved delegate".to_owned(),
-            }),
+            adjudication: Some(verify_profile_adjudication(
+                &changed_approvers,
+                Some(DeviceCriticality::Standard),
+                approver.clone(),
+                "approved delegate",
+            )?),
         })?;
 
         // Tightening (Standard -> ClinicalLifeCritical) succeeds without adjudication
@@ -7936,29 +8110,47 @@ mod tests {
             Err(InventoryError::AdjudicationConflict(_))
         ));
         store.upsert_safety_profile(SafetyProfileUpdateRequest {
-            profile: downgraded,
+            profile: downgraded.clone(),
             actor: actor.clone(),
             occurred_at_unix: now + 25,
             reason: "downgrade criticality".to_owned(),
-            adjudication: Some(SafetyProfileAdjudication {
-                approver: approver.clone(),
-                justification: "clinical unit decommissioned".to_owned(),
-            }),
+            adjudication: Some(verify_profile_adjudication(
+                &downgraded,
+                Some(DeviceCriticality::ClinicalLifeCritical),
+                approver.clone(),
+                "clinical unit decommissioned",
+            )?),
         })?;
 
-        // Initial passive-only classification (None -> ClinicalLifeCritical) requires no adjudication
+        // Initial classification (None -> ClinicalLifeCritical) also requires tenant safety authority
+        // adjudication so no actor can unilaterally appoint owner/approvers/permitted actions.
         let clin_a2 = sample_profile(
             t.clone(),
             a2.clone(),
             DeviceCriticality::ClinicalLifeCritical,
             owner_1,
         );
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: clin_a2.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now + 30,
+                reason: "unadjudicated initial clinical classification".to_owned(),
+                adjudication: None,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
         store.upsert_safety_profile(SafetyProfileUpdateRequest {
             profile: clin_a2.clone(),
             actor: actor.clone(),
             occurred_at_unix: now + 30,
             reason: "initial clinical classification".to_owned(),
-            adjudication: None,
+            adjudication: Some(verify_profile_adjudication(
+                &clin_a2,
+                None,
+                approver.clone(),
+                "initial clinical onboarding",
+            )?),
         })?;
 
         // History capacity exhaustion fails closed BEFORE mutating the stored profile
@@ -7966,17 +8158,29 @@ mod tests {
         let mut path_toggle = clin_a2;
         for i in 2..MAX_HISTORY_PER_ASSET {
             let step = u64::try_from(i)?;
-            if i % 2 == 0 {
+            let needs_adj = if i % 2 == 0 {
                 path_toggle.supported_paths.insert(ManagementPath::Ssh);
+                true
             } else {
                 path_toggle.supported_paths.remove(&ManagementPath::Ssh);
-            }
+                false
+            };
+            let adjudication = if needs_adj {
+                Some(verify_profile_adjudication(
+                    &path_toggle,
+                    Some(DeviceCriticality::ClinicalLifeCritical),
+                    approver.clone(),
+                    "temporary ssh maintenance path",
+                )?)
+            } else {
+                None
+            };
             store.upsert_safety_profile(SafetyProfileUpdateRequest {
                 profile: path_toggle.clone(),
                 actor: actor.clone(),
                 occurred_at_unix: now + 30 + step,
                 reason: "path maintenance".to_owned(),
-                adjudication: None,
+                adjudication,
             })?;
         }
         assert_eq!(
@@ -7987,14 +8191,16 @@ mod tests {
         overflow_profile.criticality = DeviceCriticality::Standard;
         assert!(matches!(
             store.upsert_safety_profile(SafetyProfileUpdateRequest {
-                profile: overflow_profile,
+                profile: overflow_profile.clone(),
                 actor,
                 occurred_at_unix: now + 1_000,
                 reason: "history full overflow".to_owned(),
-                adjudication: Some(SafetyProfileAdjudication {
+                adjudication: Some(verify_profile_adjudication(
+                    &overflow_profile,
+                    Some(DeviceCriticality::ClinicalLifeCritical),
                     approver,
-                    justification: "approved but history full".to_owned(),
-                }),
+                    "approved but history full",
+                )?),
             }),
             Err(InventoryError::LimitExceeded {
                 limit: "asset.history",
@@ -8332,6 +8538,1000 @@ mod tests {
             export_opengraph_json(&invalid_doc),
             Err(InventoryError::InvalidField {
                 field: "relationship.observed_at_unix",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_safety_profile_adjudication_and_tenant_authorities_enforced() -> TestResult {
+        assert!(!DOMAIN_SAFETY_PROFILE_SHA256.is_empty());
+        let mut store = InMemoryInventoryStore::new();
+        let t = tenant_a()?;
+        let t_b = tenant_b()?;
+        let nil_t = TenantId::parse("00000000-0000-0000-0000-000000000000")?;
+        let a1 = asset_id(0xF1)?;
+        let a2 = asset_id(0xF2)?;
+        let actor = principal("ops-admin@hospital.example")?;
+        let board_member = principal("safety-board@hospital.example")?;
+        let owner = principal("clinical-owner@hospital.example")?;
+        let delegate = principal("clinical-delegate@hospital.example")?;
+        let outsider = principal("outsider@hospital.example")?;
+        let monitor_a = principal("monitor-a@hospital.example")?;
+        let monitor_b = principal("monitor-b@hospital.example")?;
+        let now = 1_700_030_000u64;
+
+        // Tenant safety authorities validation & bounds
+        assert_eq!(store.tenant_safety_authorities(&t)?, BTreeSet::new());
+        assert!(matches!(
+            store.set_tenant_safety_authorities(&nil_t, BTreeSet::new()),
+            Err(InventoryError::NilTenant)
+        ));
+        assert!(matches!(
+            store.tenant_safety_authorities(&nil_t),
+            Err(InventoryError::NilTenant)
+        ));
+        // Clearing on a non-existent tenant succeeds cleanly without creating stray tenant state
+        store.set_tenant_safety_authorities(&t, BTreeSet::new())?;
+        assert_eq!(store.tenant_safety_authorities(&t)?, BTreeSet::new());
+
+        let mut max_authorities = BTreeSet::new();
+        for i in 0..MAX_TENANT_SAFETY_AUTHORITIES {
+            max_authorities.insert(principal(&format!("authority-{i:03}@hospital.example"))?);
+        }
+        // Exact ceiling succeeds cleanly
+        store.set_tenant_safety_authorities(&t, max_authorities.clone())?;
+        assert_eq!(
+            store.tenant_safety_authorities(&t)?.len(),
+            MAX_TENANT_SAFETY_AUTHORITIES
+        );
+        // Exceeding ceiling by 1 fails closed
+        let mut too_many_authorities = max_authorities;
+        too_many_authorities.insert(principal("authority-overflow@hospital.example")?);
+        assert!(matches!(
+            store.set_tenant_safety_authorities(&t, too_many_authorities),
+            Err(InventoryError::LimitExceeded {
+                limit: "tenant.safety_authorities",
+                ..
+            })
+        ));
+        // Clearing on a tenant resets authorities cleanly
+        store.set_tenant_safety_authorities(&t, BTreeSet::new())?;
+        assert_eq!(store.tenant_safety_authorities(&t)?, BTreeSet::new());
+
+        for (id, cert) in [(&a1, "cert-adj-1"), (&a2, "cert-adj-2")] {
+            store.correlate_or_register_asset(AssetObservationRequest {
+                tenant_id: t.clone(),
+                proposed_asset_id: id.clone(),
+                display_name: "Adjudication Target".to_owned(),
+                hostname: None,
+                aliases: vec![auth_alias(cert, now - 100, None)?],
+                actor: actor.clone(),
+                observed_at_unix: now - 50,
+            })?;
+        }
+
+        let mut base_profile = sample_profile(
+            t.clone(),
+            a1.clone(),
+            DeviceCriticality::Standard,
+            owner.clone(),
+        );
+        base_profile
+            .authorized_override_approvers
+            .insert(delegate.clone());
+        base_profile
+            .authorized_service_health_issuers
+            .insert(monitor_a.clone());
+        base_profile
+            .authorized_redundancy_issuers
+            .insert(monitor_a.clone());
+        base_profile.required_additional_sources.insert(
+            "biomed-interlock".to_owned(),
+            BTreeSet::from([monitor_a.clone()]),
+        );
+
+        // Canonical digest is deterministic and changes whenever ANY security-relevant field changes
+        let base_digest = base_profile.canonical_digest()?;
+        assert_eq!(base_digest, base_profile.canonical_digest()?);
+        let mutations: Vec<DeviceSafetyProfile> = vec![
+            {
+                let mut p = base_profile.clone();
+                p.criticality = DeviceCriticality::ClinicalLifeCritical;
+                p
+            },
+            {
+                let mut p = base_profile.clone();
+                p.accountable_owner = outsider.clone();
+                p
+            },
+            {
+                let mut p = base_profile.clone();
+                p.authorized_override_approvers.insert(outsider.clone());
+                p
+            },
+            {
+                let mut p = base_profile.clone();
+                p.supported_paths.insert(ManagementPath::Ssh);
+                p
+            },
+            {
+                let mut p = base_profile.clone();
+                p.permitted_intrusive_actions
+                    .insert("service.restart".to_owned());
+                p
+            },
+            {
+                let mut p = base_profile.clone();
+                p.vendor_excluded_actions
+                    .insert("kernel.upgrade".to_owned());
+                p
+            },
+            {
+                let mut p = base_profile.clone();
+                p.authorized_service_health_issuers
+                    .insert(monitor_b.clone());
+                p
+            },
+            {
+                let mut p = base_profile.clone();
+                p.authorized_redundancy_issuers.insert(monitor_b.clone());
+                p
+            },
+            {
+                let mut p = base_profile.clone();
+                p.max_assertion_age_secs = 60;
+                p
+            },
+            {
+                let mut p = base_profile.clone();
+                p.required_additional_sources
+                    .insert("nurse-station".to_owned(), BTreeSet::from([monitor_b]));
+                p
+            },
+        ];
+        for mutated in &mutations {
+            assert_ne!(mutated.canonical_digest()?, base_digest);
+        }
+
+        // VerifiedSafetyProfileAdjudication::verify enforces fields & cryptographic verifier
+        let verifier = AcceptingSafetyProfileAdjudicationVerifier {
+            expected_ref: "safety-adjudication-sig-test",
+        };
+        let valid_raw = SafetyProfileAdjudication {
+            tenant_id: t.clone(),
+            asset_id: a1.clone(),
+            previous_criticality: DeviceCriticality::Unknown,
+            proposed_criticality: DeviceCriticality::Standard,
+            proposed_profile_digest: base_digest,
+            approver: board_member.clone(),
+            justification: "board approved initial profile".to_owned(),
+        };
+        assert!(matches!(
+            VerifiedSafetyProfileAdjudication::verify(
+                SafetyProfileAdjudication {
+                    tenant_id: nil_t,
+                    ..valid_raw.clone()
+                },
+                "safety-adjudication-sig-test",
+                &verifier,
+            ),
+            Err(InventoryError::NilTenant)
+        ));
+        assert!(matches!(
+            VerifiedSafetyProfileAdjudication::verify(valid_raw.clone(), "   ", &verifier,),
+            Err(InventoryError::InvalidField {
+                field: "safety_profile_adjudication.auth_evidence_ref",
+                ..
+            })
+        ));
+        assert!(matches!(
+            VerifiedSafetyProfileAdjudication::verify(
+                valid_raw.clone(),
+                "safety-adjudication-sig-test",
+                &RejectingSafetyProfileAdjudicationVerifier,
+            ),
+            Err(InventoryError::UnauthenticatedIngest)
+        ));
+        let verified = VerifiedSafetyProfileAdjudication::verify(
+            valid_raw.clone(),
+            "safety-adjudication-sig-test",
+            &verifier,
+        )?;
+        assert_eq!(verified.adjudication(), &valid_raw);
+        assert_eq!(verified.auth_evidence_ref(), "safety-adjudication-sig-test");
+
+        // Initial profile creation rejected while tenant_safety_authorities is empty
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: base_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "no board configured".to_owned(),
+                adjudication: Some(verified.clone()),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // Configure tenant safety authority -> board_member succeeds; outsider still rejected
+        store.set_tenant_safety_authorities(&t, BTreeSet::from([board_member.clone()]))?;
+        assert_eq!(
+            store.tenant_safety_authorities(&t)?,
+            BTreeSet::from([board_member.clone()])
+        );
+        let outsider_adj = verify_profile_adjudication(
+            &base_profile,
+            None,
+            outsider.clone(),
+            "unauthorized approval",
+        )?;
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: base_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "outsider initial approval".to_owned(),
+                adjudication: Some(outsider_adj),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // Mismatched tenant_id, asset_id, previous_criticality, proposed_criticality, digest rejected
+        let wrong_tenant_adj = VerifiedSafetyProfileAdjudication::verify(
+            SafetyProfileAdjudication {
+                tenant_id: t_b,
+                ..valid_raw.clone()
+            },
+            "safety-adjudication-sig-test",
+            &verifier,
+        )?;
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: base_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "wrong tenant adj".to_owned(),
+                adjudication: Some(wrong_tenant_adj),
+            }),
+            Err(InventoryError::TenantMismatch)
+        ));
+        let wrong_asset_adj = VerifiedSafetyProfileAdjudication::verify(
+            SafetyProfileAdjudication {
+                asset_id: a2,
+                ..valid_raw.clone()
+            },
+            "safety-adjudication-sig-test",
+            &verifier,
+        )?;
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: base_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "wrong asset adj".to_owned(),
+                adjudication: Some(wrong_asset_adj),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        let wrong_prev_adj = VerifiedSafetyProfileAdjudication::verify(
+            SafetyProfileAdjudication {
+                previous_criticality: DeviceCriticality::Standard,
+                ..valid_raw.clone()
+            },
+            "safety-adjudication-sig-test",
+            &verifier,
+        )?;
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: base_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "wrong prev crit adj".to_owned(),
+                adjudication: Some(wrong_prev_adj),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        let wrong_prop_adj = VerifiedSafetyProfileAdjudication::verify(
+            SafetyProfileAdjudication {
+                proposed_criticality: DeviceCriticality::BusinessCritical,
+                ..valid_raw.clone()
+            },
+            "safety-adjudication-sig-test",
+            &verifier,
+        )?;
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: base_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "wrong proposed crit adj".to_owned(),
+                adjudication: Some(wrong_prop_adj),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        let mut tampered_profile = base_profile.clone();
+        tampered_profile
+            .permitted_intrusive_actions
+            .insert("tampered.action".to_owned());
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: tampered_profile,
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "digest mismatch after signing".to_owned(),
+                adjudication: Some(verified.clone()),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // Authorized board_member initial approval succeeds
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: base_profile.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now,
+            reason: "authorized initial profile".to_owned(),
+            adjudication: Some(verified),
+        })?;
+
+        // On an existing profile, accountable_owner and authorized_override_approvers are authorized,
+        // while an unauthorized outsider is still rejected even when tenant_safety_authorities is cleared
+        store.set_tenant_safety_authorities(&t, BTreeSet::new())?;
+        let mut expanded = base_profile.clone();
+        expanded.supported_paths.insert(ManagementPath::Ssh);
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: expanded.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now + 5,
+                reason: "outsider tries to weaken".to_owned(),
+                adjudication: Some(verify_profile_adjudication(
+                    &expanded,
+                    Some(DeviceCriticality::Standard),
+                    outsider,
+                    "outsider approval",
+                )?),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: expanded.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now + 5,
+            reason: "delegate authorizes ssh path".to_owned(),
+            adjudication: Some(verify_profile_adjudication(
+                &expanded,
+                Some(DeviceCriticality::Standard),
+                delegate,
+                "delegate signed ssh expansion",
+            )?),
+        })?;
+        let mut expanded2 = expanded;
+        expanded2.supported_paths.insert(ManagementPath::WinRm);
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: expanded2,
+            actor,
+            occurred_at_unix: now + 10,
+            reason: "owner authorizes winrm path".to_owned(),
+            adjudication: Some(verify_profile_adjudication(
+                &{
+                    let mut p = base_profile;
+                    p.supported_paths.insert(ManagementPath::Ssh);
+                    p.supported_paths.insert(ManagementPath::WinRm);
+                    p
+                },
+                Some(DeviceCriticality::Standard),
+                owner,
+                "owner signed winrm expansion",
+            )?),
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn safety_profile_adjudication_lattice_and_weakening_guards_are_exhaustive() -> TestResult {
+        // Exhaustive 7x7 criticality lattice check
+        let all = [
+            DeviceCriticality::Unknown,
+            DeviceCriticality::Standard,
+            DeviceCriticality::BusinessCritical,
+            DeviceCriticality::ClinicalSupport,
+            DeviceCriticality::ClinicalLifeCritical,
+            DeviceCriticality::OtControl,
+            DeviceCriticality::VendorManaged,
+        ];
+        for prev in all {
+            for next in all {
+                let expected_no_adjudication = prev == next
+                    || matches!(next, DeviceCriticality::Unknown)
+                    || (!prev.is_passive_only_default() && next.is_passive_only_default());
+                assert_eq!(
+                    criticality_change_requires_adjudication(prev, next),
+                    !expected_no_adjudication,
+                    "mismatch for transition {prev:?} -> {next:?}"
+                );
+            }
+        }
+
+        let t = tenant_a()?;
+        let a1 = asset_id(0xF3)?;
+        let owner = principal("owner@hospital.example")?;
+        let owner2 = principal("owner-2@hospital.example")?;
+        let delegate = principal("delegate@hospital.example")?;
+        let monitor_a = principal("monitor-a@hospital.example")?;
+        let monitor_b = principal("monitor-b@hospital.example")?;
+
+        let mut base = sample_profile(
+            t.clone(),
+            a1.clone(),
+            DeviceCriticality::Standard,
+            owner.clone(),
+        );
+        base.authorized_override_approvers.insert(delegate.clone());
+        base.authorized_service_health_issuers
+            .insert(monitor_a.clone());
+        base.authorized_redundancy_issuers.insert(monitor_a.clone());
+        base.required_additional_sources.insert(
+            "biomed-interlock".to_owned(),
+            BTreeSet::from([monitor_a.clone(), monitor_b.clone()]),
+        );
+
+        // Initial creation (even to Unknown) ALWAYS requires adjudication (blocks 2-step escalation)
+        let mut init_unknown = base.clone();
+        init_unknown.criticality = DeviceCriticality::Unknown;
+        assert!(safety_profile_update_requires_adjudication(
+            None,
+            &init_unknown
+        ));
+
+        // No-op does not require adjudication
+        assert!(!safety_profile_update_requires_adjudication(
+            Some(&base),
+            &base
+        ));
+
+        // Every single weakening category MUST require adjudication
+        let weakenings: Vec<(&str, DeviceSafetyProfile)> = vec![
+            ("remove vendor exclusion", {
+                let mut p = base.clone();
+                p.vendor_excluded_actions.clear();
+                p
+            }),
+            ("add permitted intrusive action", {
+                let mut p = base.clone();
+                p.permitted_intrusive_actions
+                    .insert("reboot.graceful".to_owned());
+                p
+            }),
+            ("add supported management path", {
+                let mut p = base.clone();
+                p.supported_paths.insert(ManagementPath::Ssh);
+                p
+            }),
+            ("add service health issuer", {
+                let mut p = base.clone();
+                p.authorized_service_health_issuers
+                    .insert(monitor_b.clone());
+                p
+            }),
+            ("add redundancy issuer", {
+                let mut p = base.clone();
+                p.authorized_redundancy_issuers.insert(monitor_b.clone());
+                p
+            }),
+            ("increase max_assertion_age_secs", {
+                let mut p = base.clone();
+                p.max_assertion_age_secs += 1;
+                p
+            }),
+            ("remove required additional source", {
+                let mut p = base.clone();
+                p.required_additional_sources.clear();
+                p
+            }),
+            ("add issuer to required additional source", {
+                let mut p = base.clone();
+                p.required_additional_sources.insert(
+                    "biomed-interlock".to_owned(),
+                    BTreeSet::from([monitor_a.clone(), monitor_b.clone(), owner2.clone()]),
+                );
+                p
+            }),
+            ("change accountable_owner", {
+                let mut p = base.clone();
+                p.accountable_owner = owner2;
+                p
+            }),
+            ("add override approver", {
+                let mut p = base.clone();
+                p.authorized_override_approvers.insert(monitor_b.clone());
+                p
+            }),
+            ("remove override approver", {
+                let mut p = base.clone();
+                p.authorized_override_approvers.remove(&delegate);
+                p
+            }),
+        ];
+        for (label, candidate) in &weakenings {
+            assert!(
+                safety_profile_update_requires_adjudication(Some(&base), candidate),
+                "weakening '{label}' MUST require adjudication"
+            );
+        }
+
+        // Every strictly tightening category MUST succeed without adjudication
+        let tightenings: Vec<(&str, DeviceSafetyProfile)> = vec![
+            ("add vendor exclusion", {
+                let mut p = base.clone();
+                p.vendor_excluded_actions.insert("bios.flash".to_owned());
+                p
+            }),
+            ("remove permitted intrusive action", {
+                let mut p = base.clone();
+                p.permitted_intrusive_actions.remove("firmware.update");
+                p
+            }),
+            ("remove supported path", {
+                let mut p = base.clone();
+                p.supported_paths.remove(&ManagementPath::VendorApi);
+                p
+            }),
+            ("remove service health issuer", {
+                let mut p = base.clone();
+                p.authorized_service_health_issuers.clear();
+                p
+            }),
+            ("remove redundancy issuer", {
+                let mut p = base.clone();
+                p.authorized_redundancy_issuers.clear();
+                p
+            }),
+            ("decrease max_assertion_age_secs", {
+                let mut p = base.clone();
+                p.max_assertion_age_secs -= 1;
+                p
+            }),
+            ("add new required additional source", {
+                let mut p = base.clone();
+                p.required_additional_sources.insert(
+                    "pharmacy-gate".to_owned(),
+                    BTreeSet::from([monitor_a.clone()]),
+                );
+                p
+            }),
+            ("narrow issuers on retained required additional source", {
+                let mut p = base.clone();
+                p.required_additional_sources
+                    .insert("biomed-interlock".to_owned(), BTreeSet::from([monitor_a]));
+                p
+            }),
+        ];
+        for (label, candidate) in &tightenings {
+            assert!(
+                !safety_profile_update_requires_adjudication(Some(&base), candidate),
+                "strict tightening '{label}' should not require adjudication"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merge_adjudication_enforces_safety_profile_reconciliation_and_atomicity() -> TestResult {
+        let mut store = InMemoryInventoryStore::new();
+        let t = tenant_a()?;
+        let t_b = tenant_b()?;
+        let a_std = asset_id(0xF4)?;
+        let a_clin = asset_id(0xF5)?;
+        let a_unprof = asset_id(0xF6)?;
+        let a_stricter = asset_id(0xF7)?;
+        let a_weaker = asset_id(0xF8)?;
+        let actor = principal("ops-merge@hospital.example")?;
+        let board = principal("safety-board@hospital.example")?;
+        let owner = principal("owner@hospital.example")?;
+        let outsider = principal("outsider@hospital.example")?;
+        let now = 1_700_040_000u64;
+
+        store.set_tenant_safety_authorities(&t, BTreeSet::from([board.clone()]))?;
+        for (id, cert) in [
+            (&a_std, "cert-m-std"),
+            (&a_clin, "cert-m-clin"),
+            (&a_unprof, "cert-m-unprof"),
+            (&a_stricter, "cert-m-stricter"),
+            (&a_weaker, "cert-m-weaker"),
+        ] {
+            store.correlate_or_register_asset(AssetObservationRequest {
+                tenant_id: t.clone(),
+                proposed_asset_id: id.clone(),
+                display_name: "Merge Safety Host".to_owned(),
+                hostname: None,
+                aliases: vec![auth_alias(cert, now - 100, None)?],
+                actor: actor.clone(),
+                observed_at_unix: now - 50,
+            })?;
+        }
+
+        let std_prof = sample_profile(
+            t.clone(),
+            a_std.clone(),
+            DeviceCriticality::Standard,
+            owner.clone(),
+        );
+        let clin_prof = sample_profile(
+            t.clone(),
+            a_clin.clone(),
+            DeviceCriticality::ClinicalLifeCritical,
+            owner.clone(),
+        );
+        let mut stricter_prof = sample_profile(
+            t.clone(),
+            a_stricter.clone(),
+            DeviceCriticality::ClinicalLifeCritical,
+            owner.clone(),
+        );
+        stricter_prof
+            .vendor_excluded_actions
+            .insert("kernel.reboot".to_owned());
+        stricter_prof.max_assertion_age_secs = 120;
+        let weaker_prof = sample_profile(
+            t.clone(),
+            a_weaker.clone(),
+            DeviceCriticality::Standard,
+            owner.clone(),
+        );
+
+        for p in [&std_prof, &clin_prof, &stricter_prof, &weaker_prof] {
+            store.upsert_safety_profile(profile_update_request(
+                p.clone(),
+                actor.clone(),
+                now,
+                None,
+                Some(board.clone()),
+            )?)?;
+        }
+
+        // 1. Retiring ClinicalLifeCritical (a_clin) into Standard (a_std) WITHOUT reconciliation fails closed
+        assert!(matches!(
+            store.adjudicate_merge(MergeAdjudicationRequest {
+                tenant_id: t.clone(),
+                survivor_asset_id: a_std.clone(),
+                retired_asset_ids: BTreeSet::from([a_clin.clone()]),
+                carry_aliases: true,
+                actor: actor.clone(),
+                occurred_at_unix: now + 10,
+                reason: "unsafe clinical into standard merge".to_owned(),
+                safety_reconciliation: None,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        // Both assets remain untouched
+        assert_eq!(
+            store
+                .get_asset(&t, &a_clin)?
+                .ok_or("missing a_clin")?
+                .lifecycle_state,
+            AssetLifecycleState::Active
+        );
+
+        // 2. Retiring unprofiled (a_unprof) into Standard (a_std) WITHOUT reconciliation fails closed
+        assert!(matches!(
+            store.adjudicate_merge(MergeAdjudicationRequest {
+                tenant_id: t.clone(),
+                survivor_asset_id: a_std.clone(),
+                retired_asset_ids: BTreeSet::from([a_unprof.clone()]),
+                carry_aliases: true,
+                actor: actor.clone(),
+                occurred_at_unix: now + 10,
+                reason: "unprofiled into standard without reconciliation".to_owned(),
+                safety_reconciliation: None,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // 3. Merging weaker retired (a_weaker) into strictly tighter survivor (a_stricter) SUCCEEDS without reconciliation
+        let merged_strict = store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t.clone(),
+            survivor_asset_id: a_stricter.clone(),
+            retired_asset_ids: BTreeSet::from([a_weaker.clone()]),
+            carry_aliases: true,
+            actor: actor.clone(),
+            occurred_at_unix: now + 12,
+            reason: "stricter survivor dominates weaker retired asset".to_owned(),
+            safety_reconciliation: None,
+        })?;
+        assert_eq!(merged_strict.asset_id, a_stricter);
+        assert_eq!(
+            store
+                .get_asset(&t, &a_weaker)?
+                .ok_or("missing a_weaker")?
+                .lifecycle_state,
+            AssetLifecycleState::Retired
+        );
+
+        // 4. Invalid MergeSafetyReconciliation cases fail closed
+        let mut wrong_tenant_prof = std_prof.clone();
+        wrong_tenant_prof.tenant_id = t_b;
+        assert!(matches!(
+            store.adjudicate_merge(MergeAdjudicationRequest {
+                tenant_id: t.clone(),
+                survivor_asset_id: a_std.clone(),
+                retired_asset_ids: BTreeSet::from([a_clin.clone()]),
+                carry_aliases: true,
+                actor: actor.clone(),
+                occurred_at_unix: now + 15,
+                reason: "wrong tenant in reconciliation".to_owned(),
+                safety_reconciliation: Some(MergeSafetyReconciliation {
+                    reconciled_profile: wrong_tenant_prof,
+                    adjudications: Vec::new(),
+                }),
+            }),
+            Err(InventoryError::TenantMismatch)
+        ));
+
+        let mut wrong_asset_prof = std_prof.clone();
+        wrong_asset_prof.asset_id = a_clin.clone();
+        assert!(matches!(
+            store.adjudicate_merge(MergeAdjudicationRequest {
+                tenant_id: t.clone(),
+                survivor_asset_id: a_std.clone(),
+                retired_asset_ids: BTreeSet::from([a_clin.clone()]),
+                carry_aliases: true,
+                actor: actor.clone(),
+                occurred_at_unix: now + 15,
+                reason: "wrong survivor asset id in reconciliation".to_owned(),
+                safety_reconciliation: Some(MergeSafetyReconciliation {
+                    reconciled_profile: wrong_asset_prof,
+                    adjudications: Vec::new(),
+                }),
+            }),
+            Err(InventoryError::InvalidField {
+                field: "merge.safety_reconciliation.reconciled_profile.asset_id",
+                ..
+            })
+        ));
+
+        // Build adjudication for a_clin bound to the exact survivor reconciled_profile digest
+        let clin_adj = verify_profile_adjudication_for_asset(
+            &std_prof,
+            a_clin.clone(),
+            Some(DeviceCriticality::ClinicalLifeCritical),
+            board.clone(),
+            "board approved clinical->standard merge reconciliation",
+        )?;
+
+        // Extraneous asset_id adjudication rejected
+        let extra_adj = verify_profile_adjudication_for_asset(
+            &std_prof,
+            a_unprof.clone(),
+            None,
+            board.clone(),
+            "uninvolved asset",
+        )?;
+        assert!(matches!(
+            store.adjudicate_merge(MergeAdjudicationRequest {
+                tenant_id: t.clone(),
+                survivor_asset_id: a_std.clone(),
+                retired_asset_ids: BTreeSet::from([a_clin.clone()]),
+                carry_aliases: true,
+                actor: actor.clone(),
+                occurred_at_unix: now + 15,
+                reason: "extraneous adjudication".to_owned(),
+                safety_reconciliation: Some(MergeSafetyReconciliation {
+                    reconciled_profile: std_prof.clone(),
+                    adjudications: vec![clin_adj.clone(), extra_adj],
+                }),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // Duplicate asset_id adjudication rejected
+        assert!(matches!(
+            store.adjudicate_merge(MergeAdjudicationRequest {
+                tenant_id: t.clone(),
+                survivor_asset_id: a_std.clone(),
+                retired_asset_ids: BTreeSet::from([a_clin.clone()]),
+                carry_aliases: true,
+                actor: actor.clone(),
+                occurred_at_unix: now + 15,
+                reason: "duplicate adjudication".to_owned(),
+                safety_reconciliation: Some(MergeSafetyReconciliation {
+                    reconciled_profile: std_prof.clone(),
+                    adjudications: vec![clin_adj.clone(), clin_adj.clone()],
+                }),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // Unauthorized approver rejected
+        let unauth_clin_adj = verify_profile_adjudication_for_asset(
+            &std_prof,
+            a_clin.clone(),
+            Some(DeviceCriticality::ClinicalLifeCritical),
+            outsider,
+            "outsider merge approval",
+        )?;
+        assert!(matches!(
+            store.adjudicate_merge(MergeAdjudicationRequest {
+                tenant_id: t.clone(),
+                survivor_asset_id: a_std.clone(),
+                retired_asset_ids: BTreeSet::from([a_clin.clone()]),
+                carry_aliases: true,
+                actor: actor.clone(),
+                occurred_at_unix: now + 15,
+                reason: "unauthorized merge adjudication".to_owned(),
+                safety_reconciliation: Some(MergeSafetyReconciliation {
+                    reconciled_profile: std_prof.clone(),
+                    adjudications: vec![unauth_clin_adj],
+                }),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // Missing adjudication for a_clin when reconciled_profile is Standard fails closed
+        assert!(matches!(
+            store.adjudicate_merge(MergeAdjudicationRequest {
+                tenant_id: t.clone(),
+                survivor_asset_id: a_std.clone(),
+                retired_asset_ids: BTreeSet::from([a_clin.clone()]),
+                carry_aliases: true,
+                actor: actor.clone(),
+                occurred_at_unix: now + 15,
+                reason: "missing clinical adjudication".to_owned(),
+                safety_reconciliation: Some(MergeSafetyReconciliation {
+                    reconciled_profile: std_prof.clone(),
+                    adjudications: Vec::new(),
+                }),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // 5. Valid MergeSafetyReconciliation with board adjudication succeeds and emits SafetyProfileChanged + AssetIdentityMerged
+        let _ = store.drain_outbox(&t)?;
+        let merged = store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t.clone(),
+            survivor_asset_id: a_std.clone(),
+            retired_asset_ids: BTreeSet::from([a_clin.clone()]),
+            carry_aliases: true,
+            actor: actor.clone(),
+            occurred_at_unix: now + 20,
+            reason: "verified clinical decommission merge".to_owned(),
+            safety_reconciliation: Some(MergeSafetyReconciliation {
+                reconciled_profile: std_prof.clone(),
+                adjudications: vec![clin_adj],
+            }),
+        })?;
+        assert_eq!(merged.asset_id, a_std);
+        assert_eq!(
+            store.get_safety_profile(&t, &a_std)?,
+            Some(std_prof.clone())
+        );
+        let events = store.drain_outbox(&t)?;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == InventoryDomainEventKind::SafetyProfileChanged)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == InventoryDomainEventKind::AssetIdentityMerged)
+        );
+
+        // 6. History capacity pre-check prevents partial mutation when survivor needs 2 history slots (SafetyProfileUpdated + Merged)
+        let mut p_fill = std_prof.clone();
+        while store.identity_history(&t, &a_std)?.len() < MAX_HISTORY_PER_ASSET - 1 {
+            let step = u64::try_from(store.identity_history(&t, &a_std)?.len())?;
+            let adj = if p_fill.supported_paths.contains(&ManagementPath::Ssh) {
+                p_fill.supported_paths.remove(&ManagementPath::Ssh);
+                None
+            } else {
+                p_fill.supported_paths.insert(ManagementPath::Ssh);
+                Some(verify_profile_adjudication(
+                    &p_fill,
+                    Some(DeviceCriticality::Standard),
+                    board.clone(),
+                    "fill history",
+                )?)
+            };
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: p_fill.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now + 30 + step,
+                reason: "fill history".to_owned(),
+                adjudication: adj,
+            })?;
+        }
+        assert_eq!(
+            store.identity_history(&t, &a_std)?.len(),
+            MAX_HISTORY_PER_ASSET - 1
+        );
+        let unprof_adj = verify_profile_adjudication_for_asset(
+            &p_fill,
+            a_unprof.clone(),
+            None,
+            board,
+            "approve unprofiled merge",
+        )?;
+        assert!(matches!(
+            store.adjudicate_merge(MergeAdjudicationRequest {
+                tenant_id: t.clone(),
+                survivor_asset_id: a_std.clone(),
+                retired_asset_ids: BTreeSet::from([a_unprof.clone()]),
+                carry_aliases: false,
+                actor,
+                occurred_at_unix: now + 500,
+                reason: "history overflow merge".to_owned(),
+                safety_reconciliation: Some(MergeSafetyReconciliation {
+                    reconciled_profile: p_fill,
+                    adjudications: vec![unprof_adj],
+                }),
+            }),
+            Err(InventoryError::LimitExceeded {
+                limit: "asset.history",
+                ..
+            })
+        ));
+        // a_unprof was NOT mutated to Retired
+        assert_eq!(
+            store
+                .get_asset(&t, &a_unprof)?
+                .ok_or("missing a_unprof")?
+                .lifecycle_state,
+            AssetLifecycleState::Active
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn authenticated_snapshot_rejects_future_skew_at_authentication_boundary() -> TestResult {
+        let t = tenant_a()?;
+        let a1 = asset_id(0xF9)?;
+        let base = 1_797_070_000u64;
+        let auth = AcceptingSnapshotAuthenticator {
+            expected_ref: "mtls-skew-test",
+        };
+
+        // Exact skew boundary (+300s) is accepted and records authenticated_at_unix
+        let boundary_snap = sample_snapshot(
+            t.clone(),
+            a1.clone(),
+            "snap-skew-boundary",
+            "2026-12-12T10:11:40Z",
+            base + MAX_SNAPSHOT_CLOCK_SKEW_SECS,
+            "linux",
+            Vec::new(),
+        )?;
+        let verified = AuthenticatedSnapshot::authenticate_at(
+            boundary_snap,
+            SnapshotAuthStatus::Verified {
+                auth_evidence_ref: "mtls-skew-test".to_owned(),
+            },
+            &auth,
+            base,
+        )?;
+        assert_eq!(verified.authenticated_at_unix(), base);
+
+        // Future timestamp (+301s) is rejected directly at authentication time before any downstream use
+        let future_snap = sample_snapshot(
+            t,
+            a1,
+            "snap-skew-future",
+            "2026-12-12T10:11:41Z",
+            base + MAX_SNAPSHOT_CLOCK_SKEW_SECS + 1,
+            "linux",
+            Vec::new(),
+        )?;
+        assert!(matches!(
+            AuthenticatedSnapshot::authenticate_at(
+                future_snap,
+                SnapshotAuthStatus::Verified {
+                    auth_evidence_ref: "mtls-skew-test".to_owned(),
+                },
+                &auth,
+                base,
+            ),
+            Err(InventoryError::InvalidField {
+                field: "snapshot.collected_at_unix",
                 ..
             })
         ));

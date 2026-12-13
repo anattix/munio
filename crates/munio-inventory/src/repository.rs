@@ -7,6 +7,7 @@ use std::fmt;
 use std::ops::Bound;
 use std::time::Duration;
 
+use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_kernel::device_safety::{
     ActionIntrusion, DeviceCriticality, SafetyDecision, SafetyEvaluationInput, SafetyValue,
@@ -27,7 +28,11 @@ use crate::identity::{
     LifecycleReconciliationKind, MAX_ALIASES_PER_ASSET, VerifiedExternalIdAlias,
     validate_canonical_token, validate_printable_bounded,
 };
-use crate::safety::{DeviceSafetyProfile, SafetyEvaluationRequest, evaluate_profile_safety};
+pub use crate::safety::SafetyProfileAdjudication;
+use crate::safety::{
+    DeviceSafetyProfile, SafetyEvaluationRequest, VerifiedSafetyProfileAdjudication,
+    evaluate_profile_safety, safety_profile_update_requires_adjudication,
+};
 use crate::snapshot::{AuthenticatedSnapshot, InventorySnapshot, MAX_SNAPSHOT_HISTORY_PER_ASSET};
 
 /// Maximum number of distinct tenants permitted in the in-memory store.
@@ -40,6 +45,9 @@ pub const MAX_RELATIONSHIPS_PER_TENANT: usize = 50_000;
 pub const MAX_HISTORY_PER_ASSET: usize = 1_024;
 /// Maximum number of undrained outbox domain events permitted per tenant in the in-memory store.
 pub const MAX_OUTBOX_EVENTS_PER_TENANT: usize = 10_000;
+/// Maximum number of tenant-level safety authorities authorized to adjudicate device safety
+/// profile creation and governance transitions.
+pub const MAX_TENANT_SAFETY_AUTHORITIES: usize = 64;
 
 /// Domain event categories emitted by the inventory bounded context outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -147,6 +155,18 @@ pub struct LifecycleReconciliationRequest {
     pub reason: String,
 }
 
+/// Explicit safety-profile reconciliation supplied when merging assets with differing,
+/// unprofiled, or stricter safety postures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeSafetyReconciliation {
+    /// Target [`DeviceSafetyProfile`] applied to the surviving asset (`asset_id` must match
+    /// `survivor_asset_id`).
+    pub reconciled_profile: DeviceSafetyProfile,
+    /// Verified safety-profile adjudications covering every involved asset (survivor and retired)
+    /// whose safety posture is initialized or relaxed by `reconciled_profile`.
+    pub adjudications: Vec<VerifiedSafetyProfileAdjudication>,
+}
+
 /// Request payload for explicit operator merge adjudication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeAdjudicationRequest {
@@ -164,6 +184,9 @@ pub struct MergeAdjudicationRequest {
     pub occurred_at_unix: u64,
     /// Bounded operator justification.
     pub reason: String,
+    /// Optional explicit safety-profile reconciliation required whenever merging assets would
+    /// otherwise drop, weaken, or silently reclassify any involved asset's safety posture.
+    pub safety_reconciliation: Option<MergeSafetyReconciliation>,
 }
 
 /// Request payload for explicit operator split adjudication.
@@ -189,17 +212,6 @@ pub struct SplitAdjudicationRequest {
     pub reason: String,
 }
 
-/// Independent operator adjudication required for safety-sensitive device profile transitions
-/// (downgrading out of a passive-only criticality class or changing `accountable_owner` /
-/// `authorized_override_approvers`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SafetyProfileAdjudication {
-    /// Adjudicating principal approving the transition (must differ from the initiating `actor`).
-    pub approver: PrincipalId,
-    /// Bounded justification recorded alongside the audit entry and domain event.
-    pub justification: String,
-}
-
 /// Attributed request payload for creating or updating an asset's [`DeviceSafetyProfile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetyProfileUpdateRequest {
@@ -211,10 +223,11 @@ pub struct SafetyProfileUpdateRequest {
     pub occurred_at_unix: u64,
     /// Bounded operator justification recorded in history and domain outbox.
     pub reason: String,
-    /// Independent adjudication required when downgrading out of a passive-only criticality class
-    /// (including initial transition from implicit `Unknown`) or modifying `accountable_owner` or
-    /// `authorized_override_approvers`.
-    pub adjudication: Option<SafetyProfileAdjudication>,
+    /// Cryptographically verified independent adjudication required for initial profile creation
+    /// and any safety-relaxing transition (criticality relaxation, governance principal changes,
+    /// removing vendor exclusions, expanding intrusive actions or paths, adding assertion issuers,
+    /// relaxing freshness windows, or relaxing required additional sources).
+    pub adjudication: Option<VerifiedSafetyProfileAdjudication>,
 }
 
 /// Storage and query port for the tenant-scoped inventory bounded context.
@@ -327,6 +340,30 @@ pub trait InventoryRepository {
         tenant_id: &TenantId,
         asset_id: &AssetId,
     ) -> Result<Vec<InventorySnapshot>, InventoryError>;
+
+    /// Configure the tenant-level safety authorities authorized to adjudicate initial
+    /// [`DeviceSafetyProfile`] creation and safety-profile governance transitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`] or [`InventoryError::LimitExceeded`] if `tenant_id`
+    /// is nil or `authorities.len()` exceeds [`MAX_TENANT_SAFETY_AUTHORITIES`].
+    fn set_tenant_safety_authorities(
+        &mut self,
+        tenant_id: &TenantId,
+        authorities: BTreeSet<PrincipalId>,
+    ) -> Result<(), InventoryError>;
+
+    /// Return the configured tenant-level safety authorities for `tenant_id` without allocating
+    /// tenant state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`] if `tenant_id` is nil.
+    fn tenant_safety_authorities(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<BTreeSet<PrincipalId>, InventoryError>;
 
     /// Insert or replace the [`DeviceSafetyProfile`] for an existing tenant-scoped asset with
     /// full actor attribution, audit history, outbox emission, and separation-of-duties
@@ -466,6 +503,7 @@ struct TenantInventoryState {
     snapshots: BTreeMap<AssetId, Vec<InventorySnapshot>>,
     snapshot_evicted_floor: BTreeMap<AssetId, (u64, String)>,
     quarantine_peers: BTreeMap<AssetId, BTreeSet<AssetId>>,
+    tenant_safety_authorities: BTreeSet<PrincipalId>,
     safety_profiles: BTreeMap<AssetId, DeviceSafetyProfile>,
     relationships: BTreeMap<String, Relationship>,
     history: BTreeMap<AssetId, Vec<IdentityHistoryEntry>>,
@@ -533,6 +571,66 @@ impl TenantInventoryState {
                 max: MAX_OUTBOX_EVENTS_PER_TENANT,
                 found,
             });
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adjudication validation binds tenant, asset, prior profile, criticality, digest, actor, and verified proof"
+    )]
+    fn validate_verified_profile_adjudication(
+        &self,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+        existing_profile: Option<&DeviceSafetyProfile>,
+        proposed_criticality: DeviceCriticality,
+        proposed_digest: Sha256Digest,
+        actor: &PrincipalId,
+        verified: &VerifiedSafetyProfileAdjudication,
+    ) -> Result<(), InventoryError> {
+        let adj = verified.adjudication();
+        if &adj.tenant_id != tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        if &adj.asset_id != asset_id {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety profile adjudication asset_id does not match target asset",
+            ));
+        }
+        let old_criticality =
+            existing_profile.map_or(DeviceCriticality::Unknown, |p| p.criticality);
+        if adj.previous_criticality != old_criticality {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety profile adjudication previous_criticality does not match current asset criticality",
+            ));
+        }
+        if adj.proposed_criticality != proposed_criticality {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety profile adjudication proposed_criticality does not match proposed profile",
+            ));
+        }
+        if adj.proposed_profile_digest != proposed_digest {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety profile adjudication digest does not match proposed safety profile",
+            ));
+        }
+        if &adj.approver == actor {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety profile adjudication approver must differ from actor",
+            ));
+        }
+        let authorized = match existing_profile {
+            Some(prev) => {
+                prev.is_authorized_override_approver(&adj.approver)
+                    || self.tenant_safety_authorities.contains(&adj.approver)
+            }
+            None => self.tenant_safety_authorities.contains(&adj.approver),
+        };
+        if !authorized {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety profile adjudication approver is not authorized for this asset or tenant",
+            ));
         }
         Ok(())
     }
@@ -1584,15 +1682,123 @@ impl InventoryRepository for InMemoryInventoryStore {
             .cloned()
             .collect();
 
+        // Enforce fail-closed safety-profile reconciliation before committing merge mutations.
+        let reconciled_profile_update: Option<(DeviceSafetyProfile, String)> = if let Some(
+            reconciliation,
+        ) =
+            request.safety_reconciliation
+        {
+            reconciliation.reconciled_profile.validate()?;
+            if reconciliation.reconciled_profile.tenant_id != request.tenant_id {
+                return Err(InventoryError::TenantMismatch);
+            }
+            if reconciliation.reconciled_profile.asset_id != request.survivor_asset_id {
+                return Err(InventoryError::InvalidField {
+                    field: "merge.safety_reconciliation.reconciled_profile.asset_id",
+                    detail: "reconciled profile asset_id must match survivor_asset_id",
+                });
+            }
+            let reconciled_digest = reconciliation.reconciled_profile.canonical_digest()?;
+            let mut involved_assets = request.retired_asset_ids.clone();
+            involved_assets.insert(request.survivor_asset_id.clone());
+
+            let mut adjudicated_assets = BTreeSet::new();
+            let mut approver_summary = Vec::new();
+            for verified in &reconciliation.adjudications {
+                let adj = verified.adjudication();
+                if !involved_assets.contains(&adj.asset_id) {
+                    return Err(InventoryError::AdjudicationConflict(
+                        "merge safety adjudication references an asset not involved in the merge",
+                    ));
+                }
+                if !adjudicated_assets.insert(adj.asset_id.clone()) {
+                    return Err(InventoryError::AdjudicationConflict(
+                        "duplicate safety profile adjudication for the same asset in merge reconciliation",
+                    ));
+                }
+                let existing = state.safety_profiles.get(&adj.asset_id);
+                state.validate_verified_profile_adjudication(
+                    &request.tenant_id,
+                    &adj.asset_id,
+                    existing,
+                    reconciliation.reconciled_profile.criticality,
+                    reconciled_digest,
+                    &request.actor,
+                    verified,
+                )?;
+                approver_summary.push(format!("{}={}", adj.asset_id, adj.approver));
+            }
+            for asset_id in &involved_assets {
+                let existing = state.safety_profiles.get(asset_id);
+                if safety_profile_update_requires_adjudication(
+                    existing,
+                    &reconciliation.reconciled_profile,
+                ) && !adjudicated_assets.contains(asset_id)
+                {
+                    return Err(InventoryError::AdjudicationConflict(
+                        "merge safety reconciliation requires verified adjudication for every involved asset whose safety posture is initialized or relaxed",
+                    ));
+                }
+            }
+            let old_survivor_crit = state
+                .safety_profiles
+                .get(&request.survivor_asset_id)
+                .map_or(DeviceCriticality::Unknown, |p| p.criticality);
+            let detail = if approver_summary.is_empty() {
+                format!(
+                    "merge safety profile reconciled {} -> {} by {}: {}",
+                    old_survivor_crit.as_str(),
+                    reconciliation.reconciled_profile.criticality.as_str(),
+                    request.actor,
+                    request.reason
+                )
+            } else {
+                format!(
+                    "merge safety profile reconciled {} -> {} by {} (adjudications: {}): {}",
+                    old_survivor_crit.as_str(),
+                    reconciliation.reconciled_profile.criticality.as_str(),
+                    request.actor,
+                    approver_summary.join(", "),
+                    request.reason
+                )
+            };
+            Some((reconciliation.reconciled_profile, detail))
+        } else {
+            let survivor_profile = state.safety_profiles.get(&request.survivor_asset_id);
+            for retired_id in &request.retired_asset_ids {
+                let retired_profile = state.safety_profiles.get(retired_id);
+                match (survivor_profile, retired_profile) {
+                    (None, None) => {}
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(InventoryError::AdjudicationConflict(
+                            "merging profiled and unprofiled assets requires explicit safety_reconciliation",
+                        ));
+                    }
+                    (Some(surv), Some(ret)) => {
+                        if safety_profile_update_requires_adjudication(Some(ret), surv) {
+                            return Err(InventoryError::AdjudicationConflict(
+                                "merge survivor safety profile does not strictly dominate retired asset safety profile; explicit safety_reconciliation required",
+                            ));
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let has_safety_reconciliation = reconciled_profile_update.is_some();
         let quarantine_events =
             usize::from(survivor_newly_quarantined).saturating_add(newly_quarantined_peers.len());
-        let outbox_needed = 1usize.saturating_add(quarantine_events);
+        let outbox_needed = 1usize
+            .saturating_add(quarantine_events)
+            .saturating_add(usize::from(has_safety_reconciliation));
         let seq_needed = u64::try_from(
             request
                 .retired_asset_ids
                 .len()
                 .saturating_add(2)
-                .saturating_add(quarantine_events.saturating_mul(2)),
+                .saturating_add(quarantine_events.saturating_mul(2))
+                .saturating_add(usize::from(has_safety_reconciliation).saturating_mul(2)),
         )
         .map_err(|_| InventoryError::LimitExceeded {
             limit: "tenant.event_seq",
@@ -1603,7 +1809,9 @@ impl InventoryRepository for InMemoryInventoryStore {
         state.check_outbox_capacity(outbox_needed)?;
         state.check_history_capacity(
             &request.survivor_asset_id,
-            1usize.saturating_add(usize::from(survivor_newly_quarantined)),
+            1usize
+                .saturating_add(usize::from(survivor_newly_quarantined))
+                .saturating_add(usize::from(has_safety_reconciliation)),
         )?;
         for retired_id in &request.retired_asset_ids {
             state.check_history_capacity(retired_id, 1)?;
@@ -1713,6 +1921,26 @@ impl InventoryRepository for InMemoryInventoryStore {
             request.reason.clone(),
             request.retired_asset_ids,
         )?;
+        if let Some((reconciled_profile, safety_detail)) = reconciled_profile_update {
+            state
+                .safety_profiles
+                .insert(request.survivor_asset_id.clone(), reconciled_profile);
+            state.record_history(
+                &request.survivor_asset_id,
+                IdentityHistoryAction::SafetyProfileUpdated,
+                request.actor.clone(),
+                request.occurred_at_unix,
+                safety_detail.clone(),
+                BTreeSet::new(),
+            )?;
+            state.emit_event(
+                &request.tenant_id,
+                InventoryDomainEventKind::SafetyProfileChanged,
+                Some(request.survivor_asset_id.clone()),
+                request.occurred_at_unix,
+                safety_detail,
+            )?;
+        }
         if survivor_newly_quarantined {
             state.record_history(
                 &request.survivor_asset_id,
@@ -2232,23 +2460,49 @@ impl InventoryRepository for InMemoryInventoryStore {
             .unwrap_or_default())
     }
 
+    fn set_tenant_safety_authorities(
+        &mut self,
+        tenant_id: &TenantId,
+        authorities: BTreeSet<PrincipalId>,
+    ) -> Result<(), InventoryError> {
+        Self::require_non_nil_tenant(tenant_id)?;
+        if authorities.len() > MAX_TENANT_SAFETY_AUTHORITIES {
+            return Err(InventoryError::LimitExceeded {
+                limit: "tenant.safety_authorities",
+                max: MAX_TENANT_SAFETY_AUTHORITIES,
+                found: authorities.len(),
+            });
+        }
+        if authorities.is_empty() {
+            if let Some(state) = self.tenants.get_mut(tenant_id) {
+                state.tenant_safety_authorities.clear();
+            }
+            return Ok(());
+        }
+        let state = self.get_or_create_tenant_mut(tenant_id)?;
+        state.tenant_safety_authorities = authorities;
+        Ok(())
+    }
+
+    fn tenant_safety_authorities(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<BTreeSet<PrincipalId>, InventoryError> {
+        Self::require_non_nil_tenant(tenant_id)?;
+        Ok(self
+            .tenants
+            .get(tenant_id)
+            .map(|state| state.tenant_safety_authorities.clone())
+            .unwrap_or_default())
+    }
+
     fn upsert_safety_profile(
         &mut self,
         request: SafetyProfileUpdateRequest,
     ) -> Result<(), InventoryError> {
         request.profile.validate()?;
         validate_printable_bounded(&request.reason, "safety_profile_update.reason")?;
-        if let Some(adj) = &request.adjudication {
-            validate_printable_bounded(
-                &adj.justification,
-                "safety_profile_update.adjudication.justification",
-            )?;
-            if adj.approver == request.actor {
-                return Err(InventoryError::AdjudicationConflict(
-                    "safety profile adjudication approver must differ from actor",
-                ));
-            }
-        }
+        let proposed_digest = request.profile.canonical_digest()?;
         let Some(state) = self.tenants.get_mut(&request.profile.tenant_id) else {
             return Err(InventoryError::AssetNotFound(
                 request.profile.asset_id.to_string(),
@@ -2279,18 +2533,24 @@ impl InventoryRepository for InMemoryInventoryStore {
         let old_criticality =
             existing_profile.map_or(DeviceCriticality::Unknown, |p| p.criticality);
         let new_criticality = request.profile.criticality;
-        let downgraded_out_of_passive_only =
-            old_criticality.is_passive_only_default() && !new_criticality.is_passive_only_default();
-        let governance_principals_changed = existing_profile.is_some_and(|prev| {
-            prev.accountable_owner != request.profile.accountable_owner
-                || prev.authorized_override_approvers
-                    != request.profile.authorized_override_approvers
-        });
-        if (downgraded_out_of_passive_only || governance_principals_changed)
-            && request.adjudication.is_none()
-        {
+
+        if let Some(verified) = &request.adjudication {
+            state.validate_verified_profile_adjudication(
+                &request.profile.tenant_id,
+                &request.profile.asset_id,
+                existing_profile,
+                new_criticality,
+                proposed_digest,
+                &request.actor,
+                verified,
+            )?;
+        }
+
+        let requires_adjudication =
+            safety_profile_update_requires_adjudication(existing_profile, &request.profile);
+        if requires_adjudication && request.adjudication.is_none() {
             return Err(InventoryError::AdjudicationConflict(
-                "safety profile downgrade out of passive-only class or owner/approver change requires independent adjudication",
+                "safety profile initialization or safety-relaxing transition requires verified independent adjudication",
             ));
         }
 
@@ -2300,13 +2560,15 @@ impl InventoryRepository for InMemoryInventoryStore {
 
         let asset_id = request.profile.asset_id.clone();
         let tenant_id = request.profile.tenant_id.clone();
-        let detail = if let Some(adj) = &request.adjudication {
+        let detail = if let Some(verified) = &request.adjudication {
+            let adj = verified.adjudication();
             format!(
-                "safety profile criticality {} -> {} by {} (adjudicated by {}: {}): {}",
+                "safety profile criticality {} -> {} by {} (adjudicated by {} [{}]: {}): {}",
                 old_criticality.as_str(),
                 new_criticality.as_str(),
                 request.actor,
                 adj.approver,
+                verified.auth_evidence_ref(),
                 adj.justification,
                 request.reason
             )

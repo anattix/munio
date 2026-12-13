@@ -315,7 +315,7 @@ pub const fn evaluate_freshness(
 /// Bounded point-in-time inventory snapshot for a tenant-scoped asset.
 ///
 /// Snapshots must be wrapped in [`AuthenticatedSnapshot`] via
-/// [`AuthenticatedSnapshot::authenticate`] before ingestion or OCSF evidence projection.
+/// [`AuthenticatedSnapshot::authenticate_at`] before ingestion or OCSF evidence projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventorySnapshot {
     /// Owning tenant identifier.
@@ -633,27 +633,32 @@ pub enum SnapshotAuthStatus {
 }
 
 /// Type-state wrapper proving an [`InventorySnapshot`] passed [`SnapshotAuthenticator`]
-/// verification, structural validation, and canonical SHA-256 digest verification.
+/// verification, structural validation, forward clock-skew enforcement against
+/// `authenticated_at_unix`, and canonical SHA-256 digest verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedSnapshot {
     snapshot: InventorySnapshot,
     auth_evidence_ref: String,
+    authenticated_at_unix: u64,
 }
 
 impl AuthenticatedSnapshot {
-    /// Authenticate and validate `snapshot`, returning an [`AuthenticatedSnapshot`] proof only
-    /// when `auth` is [`SnapshotAuthStatus::Verified`], `snapshot.validate()` succeeds, and
+    /// Authenticate and validate `snapshot` against `now_unix`, returning an
+    /// [`AuthenticatedSnapshot`] proof only when `auth` is [`SnapshotAuthStatus::Verified`],
+    /// `snapshot.validate_at(now_unix)` succeeds (including forward clock-skew checks), and
     /// `authenticator.authenticate_snapshot(&snapshot, &auth_evidence_ref)` succeeds.
     ///
     /// # Errors
     ///
     /// Returns [`InventoryError::UnauthenticatedIngest`] if `auth` is
     /// [`SnapshotAuthStatus::Unauthenticated`] or `authenticator` rejects the snapshot, or
-    /// [`InventoryError`] if `auth_evidence_ref` or `snapshot` fails validation.
-    pub fn authenticate(
+    /// [`InventoryError`] if `auth_evidence_ref` or `snapshot` fails validation or clock-skew
+    /// checks.
+    pub fn authenticate_at(
         snapshot: InventorySnapshot,
         auth: SnapshotAuthStatus,
         authenticator: &dyn SnapshotAuthenticator,
+        now_unix: u64,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = match auth {
             SnapshotAuthStatus::Verified { auth_evidence_ref } => auth_evidence_ref,
@@ -662,11 +667,12 @@ impl AuthenticatedSnapshot {
             }
         };
         validate_canonical_token(&auth_evidence_ref, "snapshot.auth_evidence_ref")?;
-        snapshot.validate()?;
+        snapshot.validate_at(now_unix)?;
         authenticator.authenticate_snapshot(&snapshot, &auth_evidence_ref)?;
         Ok(Self {
             snapshot,
             auth_evidence_ref,
+            authenticated_at_unix: now_unix,
         })
     }
 
@@ -680,6 +686,12 @@ impl AuthenticatedSnapshot {
     #[must_use]
     pub fn auth_evidence_ref(&self) -> &str {
         &self.auth_evidence_ref
+    }
+
+    /// Unix timestamp (seconds) against which forward clock skew was validated at authentication.
+    #[must_use]
+    pub const fn authenticated_at_unix(&self) -> u64 {
+        self.authenticated_at_unix
     }
 
     /// Consume this wrapper and return the validated [`InventorySnapshot`].
