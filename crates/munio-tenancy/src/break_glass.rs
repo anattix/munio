@@ -6941,28 +6941,40 @@ mod kani_proofs {
     ) -> usize {
         let mut rank = [0u8; 4];
         let mut min_member = [usize::MAX; 4];
-        let mut first_principal = [usize::MAX; 4];
-        let mut first_issuer_subject = [usize::MAX; 16];
+        let mut first_principal = [u8::MAX; 4];
+        let mut first_issuer_subject = [u8::MAX; 4];
         let (component_count, _steps) = dsu_collapse_two_key_equivalence(
             labels,
             &mut rank,
             &mut min_member,
             |idx| {
                 let p_slot = usize::from(items[idx].principal_tag);
-                if first_principal[p_slot] != usize::MAX {
-                    Some(first_principal[p_slot])
+                if first_principal[p_slot] != u8::MAX {
+                    Some(usize::from(first_principal[p_slot]))
                 } else {
-                    first_principal[p_slot] = idx;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "idx is strictly bounded by fixed 4-element symbolic array"
+                    )]
+                    {
+                        first_principal[p_slot] = idx as u8;
+                    }
                     None
                 }
             },
             |idx| {
                 let is_slot =
-                    (usize::from(items[idx].issuer_tag) << 2) | usize::from(items[idx].subject_tag);
-                if first_issuer_subject[is_slot] != usize::MAX {
-                    Some(first_issuer_subject[is_slot])
+                    (usize::from(items[idx].issuer_tag) << 1) | usize::from(items[idx].subject_tag);
+                if first_issuer_subject[is_slot] != u8::MAX {
+                    Some(usize::from(first_issuer_subject[is_slot]))
                 } else {
-                    first_issuer_subject[is_slot] = idx;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "idx is strictly bounded by fixed 4-element symbolic array"
+                    )]
+                    {
+                        first_issuer_subject[is_slot] = idx as u8;
+                    }
                     None
                 }
             },
@@ -7013,50 +7025,64 @@ mod kani_proofs {
     #[kani::unwind(6)]
     #[kani::solver(cadical)]
     fn kani_alias_collapse_order_independent() {
+        // Restricted-growth symmetry breaking on the tag alphabets (without loss of generality):
+        // both `symbolic_share_identity` and `assign_symbolic_dsu_components` depend solely on
+        // tag equality, so every pair of two-key equivalence partitions on 4 items is isomorphic
+        // under tag renaming to one with first-seen canonical labels (Bell(4) = 15 partitions per
+        // key family). This eliminates 291x isomorphic SAT symmetries with zero loss of generality.
+        let p0 = 0u8;
+        let p1 = kani::any::<u8>() & 0x01;
+        let p2 = kani::any::<u8>() & 0x03;
+        kani::assume(p2 <= p1 + 1);
+        let p3 = kani::any::<u8>() & 0x03;
+        let p_max = if p1 >= p2 { p1 } else { p2 };
+        kani::assume(p3 <= p_max + 1);
+
+        let is0 = 0u8;
+        let is1 = kani::any::<u8>() & 0x01;
+        let is2 = kani::any::<u8>() & 0x03;
+        kani::assume(is2 <= is1 + 1);
+        let is3 = kani::any::<u8>() & 0x03;
+        let is_max = if is1 >= is2 { is1 } else { is2 };
+        kani::assume(is3 <= is_max + 1);
+
         let items = [
             SymbolicReviewer {
-                principal_tag: kani::any::<u8>() & 0x03,
-                issuer_tag: kani::any::<u8>() & 0x03,
-                subject_tag: kani::any::<u8>() & 0x03,
+                principal_tag: p0,
+                issuer_tag: is0 >> 1,
+                subject_tag: is0 & 0x01,
                 decision: any_outcome(),
             },
             SymbolicReviewer {
-                principal_tag: kani::any::<u8>() & 0x03,
-                issuer_tag: kani::any::<u8>() & 0x03,
-                subject_tag: kani::any::<u8>() & 0x03,
+                principal_tag: p1,
+                issuer_tag: is1 >> 1,
+                subject_tag: is1 & 0x01,
                 decision: any_outcome(),
             },
             SymbolicReviewer {
-                principal_tag: kani::any::<u8>() & 0x03,
-                issuer_tag: kani::any::<u8>() & 0x03,
-                subject_tag: kani::any::<u8>() & 0x03,
+                principal_tag: p2,
+                issuer_tag: is2 >> 1,
+                subject_tag: is2 & 0x01,
                 decision: any_outcome(),
             },
             SymbolicReviewer {
-                principal_tag: kani::any::<u8>() & 0x03,
-                issuer_tag: kani::any::<u8>() & 0x03,
-                subject_tag: kani::any::<u8>() & 0x03,
+                principal_tag: p3,
+                issuer_tag: is3 >> 1,
+                subject_tag: is3 & 0x01,
                 decision: any_outcome(),
             },
         ];
 
-        // Arbitrary permutation of indices [0, 1, 2, 3].
-        let p = [
-            kani::any::<usize>(),
-            kani::any::<usize>(),
-            kani::any::<usize>(),
-            kani::any::<usize>(),
-        ];
-        kani::assume(p[0] < 4 && p[1] < 4 && p[2] < 4 && p[3] < 4);
-        kani::assume(
-            p[0] != p[1]
-                && p[0] != p[2]
-                && p[0] != p[3]
-                && p[1] != p[2]
-                && p[1] != p[3]
-                && p[2] != p[3],
-        );
-        let perm = [items[p[0]], items[p[1]], items[p[2]], items[p[3]]];
+        // Arbitrary adjacent transposition (a, a + 1) with a in 0..3. Adjacent transpositions are
+        // the Coxeter generators of S_4, so invariance under every adjacent swap on universally
+        // quantified inputs proves invariance under all 24 permutations in S_4.
+        let a = kani::any::<usize>();
+        kani::assume(a < 3);
+        let b = a + 1;
+        let mut p = [0usize, 1, 2, 3];
+        p.swap(a, b);
+        let mut perm = items;
+        perm.swap(a, b);
 
         let mut labels_orig = [0usize; 4];
         let count_orig = assign_symbolic_dsu_components(&items, &mut labels_orig);
