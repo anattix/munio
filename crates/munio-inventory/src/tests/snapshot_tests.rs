@@ -994,3 +994,169 @@ fn snapshot_retention_rollover_reused_label_produces_distinct_evidence_record_an
     assert_ne!(o1.get("metadata"), o2.get("metadata"));
     Ok(())
 }
+
+#[test]
+fn live_evidence_and_ocsf_projection_reject_post_query_lifecycle_drift_and_clock_skew() -> TestResult
+{
+    let base = 1_797_080_000u64;
+    let (clock, mut store) = clocked_store(base);
+    let t = tenant_a()?;
+    let nil_t = TenantId::parse("00000000-0000-0000-0000-000000000000")?;
+    let a1 = asset_id(0xF5)?;
+    let a2 = asset_id(0xF6)?;
+    let a3 = asset_id(0xF7)?;
+    let missing = asset_id(0xF8)?;
+    let actor = principal("collector@hospital.example")?;
+    let sig = test_evidence_signature()?;
+    let verifier = accepting_evidence_verifier();
+
+    assert_eq!(
+        store.build_live_inventory_evidence_record(&nil_t, &a1, AuthoritySource::Server, &sig),
+        Err(InventoryError::NilTenant)
+    );
+    assert_eq!(
+        store.project_live_snapshot_to_ocsf(&nil_t, &a1, AuthoritySource::Server, &sig, &verifier),
+        Err(InventoryError::NilTenant)
+    );
+    assert!(matches!(
+        store.build_live_inventory_evidence_record(&t, &missing, AuthoritySource::Server, &sig),
+        Err(InventoryError::AssetNotFound(_))
+    ));
+    assert!(matches!(
+        store
+            .project_live_snapshot_to_ocsf(&t, &missing, AuthoritySource::Server, &sig, &verifier,),
+        Err(InventoryError::AssetNotFound(_))
+    ));
+
+    for (aid, ek) in [(&a1, "ek-live-1"), (&a2, "ek-live-2"), (&a3, "ek-live-3")] {
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: aid.clone(),
+            display_name: ek.to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias_for(&t, ek, base - 60, None)?],
+            actor: actor.clone(),
+            observed_at_unix: base,
+        })?;
+    }
+
+    // Active asset without snapshot fails closed
+    assert!(matches!(
+        store.build_live_inventory_evidence_record(&t, &a1, AuthoritySource::Server, &sig),
+        Err(InventoryError::InvalidField {
+            field: "snapshot",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.project_live_snapshot_to_ocsf(&t, &a1, AuthoritySource::Server, &sig, &verifier),
+        Err(InventoryError::InvalidField {
+            field: "snapshot",
+            ..
+        })
+    ));
+
+    // Ingest authenticated snapshots for a1 and a2
+    for (aid, sid) in [(&a1, "snap-live-1"), (&a2, "snap-live-2")] {
+        let snap = sample_snapshot(
+            t.clone(),
+            aid.clone(),
+            sid,
+            "2026-12-12T12:53:20Z",
+            base,
+            "linux",
+            Vec::new(),
+        )?;
+        store.ingest_snapshot(auth_snapshot(snap)?)?;
+    }
+
+    // Active asset with valid snapshot succeeds on both live paths
+    let live_ev =
+        store.build_live_inventory_evidence_record(&t, &a1, AuthoritySource::Server, &sig)?;
+    assert!(matches!(live_ev, JsonValue::Object(_)));
+    let live_ocsf =
+        store.project_live_snapshot_to_ocsf(&t, &a1, AuthoritySource::Server, &sig, &verifier)?;
+    assert_eq!(live_ocsf.manifest.class_uid, Some(5001));
+
+    // Clock rollback making latest snapshot future-skewed past MAX_SNAPSHOT_CLOCK_SKEW_SECS fails closed
+    clock.set(base - MAX_SNAPSHOT_CLOCK_SKEW_SECS - 10);
+    assert!(matches!(
+        store.build_live_inventory_evidence_record(&t, &a1, AuthoritySource::Server, &sig),
+        Err(InventoryError::InvalidField {
+            field: "snapshot.collected_at_unix",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.project_live_snapshot_to_ocsf(&t, &a1, AuthoritySource::Server, &sig, &verifier),
+        Err(InventoryError::InvalidField {
+            field: "snapshot.collected_at_unix",
+            ..
+        })
+    ));
+    clock.set(base);
+
+    // Quarantine a1 and a2 via collision -> live helpers fail closed with AssetQuarantined
+    let _ = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: asset_id(0xF9)?,
+        display_name: "collision".to_owned(),
+        hostname: None,
+        aliases: vec![
+            auth_alias_for(&t, "ek-live-1", base, None)?,
+            auth_alias_for(&t, "ek-live-2", base, None)?,
+        ],
+        actor: actor.clone(),
+        observed_at_unix: base,
+    })?;
+    assert!(matches!(
+        store.build_live_inventory_evidence_record(&t, &a1, AuthoritySource::Server, &sig),
+        Err(InventoryError::AssetQuarantined(_))
+    ));
+    assert!(matches!(
+        store.project_live_snapshot_to_ocsf(&t, &a1, AuthoritySource::Server, &sig, &verifier),
+        Err(InventoryError::AssetQuarantined(_))
+    ));
+
+    // Retire a3 via merge into a4 -> live helpers fail closed with AssetInactive
+    let a4 = asset_id(0xFA)?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a4.clone(),
+        display_name: "ek-live-4".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t, "ek-live-4", base - 60, None)?],
+        actor: actor.clone(),
+        observed_at_unix: base,
+    })?;
+    let snap3 = sample_snapshot(
+        t.clone(),
+        a3.clone(),
+        "snap-live-3",
+        "2026-12-12T12:53:20Z",
+        base,
+        "linux",
+        Vec::new(),
+    )?;
+    store.ingest_snapshot(auth_snapshot(snap3)?)?;
+    store.adjudicate_merge(MergeAdjudicationRequest {
+        tenant_id: t.clone(),
+        survivor_asset_id: a4,
+        retired_asset_ids: BTreeSet::from([a3.clone()]),
+        carry_aliases: false,
+        actor: auth_requester_principal(&t, actor)?,
+        occurred_at_unix: base,
+        reason: "retire duplicate asset".to_owned(),
+        merge_adjudication: None,
+        safety_reconciliation: None,
+    })?;
+    assert!(matches!(
+        store.build_live_inventory_evidence_record(&t, &a3, AuthoritySource::Server, &sig),
+        Err(InventoryError::AssetInactive(_))
+    ));
+    assert!(matches!(
+        store.project_live_snapshot_to_ocsf(&t, &a3, AuthoritySource::Server, &sig, &verifier),
+        Err(InventoryError::AssetInactive(_))
+    ));
+    Ok(())
+}

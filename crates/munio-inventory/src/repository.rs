@@ -11,6 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, TenantId};
+use munio_contracts::mcj1::JsonValue;
+use munio_evidence::ocsf::OcsfProjection;
+use munio_evidence::verifier::{AuthoritySource, EvidenceSignatureVerifier};
 use munio_kernel::device_safety::{
     ActionIntrusion, DeviceCriticality, SafetyDecision, SafetyEvaluationInput, SafetyProperty,
     SafetyValue, evaluate_device_safety,
@@ -32,18 +35,21 @@ use crate::identity::{
     validate_canonical_token, validate_printable_bounded,
 };
 use crate::safety::{
-    DeviceSafetyProfile, SafetyEvaluationRequest, VerifiedQuarantineClearanceAdjudication,
-    VerifiedSafetyAssertion, VerifiedSafetyProfileAdjudication,
-    VerifiedTenantSafetyAuthorityAdjudication, adjudication_window_valid,
-    canonical_safety_authorities_digest, evaluate_profile_safety_with_assertions,
-    safety_profile_update_requires_adjudication, safety_profile_update_requires_tenant_authority,
+    AuthenticatedRequester, DeviceSafetyProfile, SafetyEvaluationRequest,
+    VerifiedMergeAdjudication, VerifiedQuarantineClearanceAdjudication, VerifiedSafetyAssertion,
+    VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
+    adjudication_window_valid, canonical_safety_authorities_digest,
+    evaluate_profile_safety_with_assertions, safety_profile_update_requires_adjudication,
+    safety_profile_update_requires_tenant_authority,
 };
 pub use crate::safety::{
-    QuarantineClearanceAdjudication, SafetyProfileAdjudication, TenantSafetyAuthorityAdjudication,
+    MergeAdjudication, QuarantineClearanceAdjudication, SafetyProfileAdjudication,
+    TenantSafetyAuthorityAdjudication,
 };
 use crate::snapshot::{
-    AuthenticatedSnapshot, InventorySnapshot, MAX_SNAPSHOT_CLOCK_SKEW_SECS,
-    MAX_SNAPSHOT_HISTORY_PER_ASSET,
+    AuthenticatedSnapshot, InventoryEvidenceSignature, InventorySnapshot,
+    MAX_SNAPSHOT_CLOCK_SKEW_SECS, MAX_SNAPSHOT_HISTORY_PER_ASSET, build_inventory_evidence_record,
+    project_snapshot_to_ocsf,
 };
 
 /// Maximum number of distinct tenants permitted in the in-memory store.
@@ -71,6 +77,9 @@ pub const MAX_SAFETY_AUTHORITY_HISTORY_PER_TENANT: usize = 1_024;
 pub const MAX_CONSUMED_ADJUDICATIONS_PER_TENANT: usize = 65_536;
 /// Maximum number of retained verified safety assertions per asset in memory.
 pub const MAX_SAFETY_ASSERTIONS_PER_ASSET: usize = 256;
+/// Maximum number of distinct `(property, issuer, source_id)` safety assertion keys retained per
+/// authorized issuer on a single asset so no single issuer can monopolize asset capacity.
+pub const MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET: usize = 32;
 /// Maximum number of consumed one-shot safety override identifiers retained per tenant for replay
 /// prevention.
 pub const MAX_CONSUMED_OVERRIDES_PER_TENANT: usize = 65_536;
@@ -275,12 +284,15 @@ pub struct MergeAdjudicationRequest {
     pub retired_asset_ids: BTreeSet<AssetId>,
     /// Whether non-duplicate aliases from retired assets are carried onto the survivor.
     pub carry_aliases: bool,
-    /// Adjudicating principal.
-    pub actor: PrincipalId,
+    /// Cryptographically authenticated adjudicating requester (tenant must match `tenant_id`).
+    pub actor: AuthenticatedRequester,
     /// Event timestamp (Unix seconds).
     pub occurred_at_unix: u64,
     /// Bounded operator justification.
     pub reason: String,
+    /// Cryptographically verified one-shot merge adjudication required whenever the survivor or
+    /// any retired asset is currently [`AssetLifecycleState::Quarantined`].
+    pub merge_adjudication: Option<VerifiedMergeAdjudication>,
     /// Optional explicit safety-profile reconciliation required whenever merging assets would
     /// otherwise drop, weaken, or silently reclassify any involved asset's safety posture.
     pub safety_reconciliation: Option<MergeSafetyReconciliation>,
@@ -319,8 +331,9 @@ pub struct ClearQuarantineRequest {
     pub tenant_id: TenantId,
     /// Quarantined asset identifier to restore to [`AssetLifecycleState::Active`].
     pub asset_id: AssetId,
-    /// Principal initiating quarantine clearance.
-    pub actor: PrincipalId,
+    /// Cryptographically authenticated requester initiating quarantine clearance (tenant must
+    /// match `tenant_id` and principal must match `adjudication.requested_by`).
+    pub actor: AuthenticatedRequester,
     /// Clearance timestamp (Unix seconds).
     pub occurred_at_unix: u64,
     /// Bounded operator justification recorded in history and outbox.
@@ -368,8 +381,9 @@ pub struct TenantSafetyAuthoritiesUpdateRequest {
     pub tenant_id: TenantId,
     /// Target set of tenant safety authorities.
     pub authorities: BTreeSet<PrincipalId>,
-    /// Principal initiating the change.
-    pub actor: PrincipalId,
+    /// Cryptographically authenticated requester initiating the change (tenant must match
+    /// `tenant_id` and principal must match `adjudication.requested_by`).
+    pub actor: AuthenticatedRequester,
     /// Event timestamp (Unix seconds).
     pub occurred_at_unix: u64,
     /// Bounded operator justification recorded in audit history and outbox.
@@ -386,8 +400,10 @@ pub struct TenantSafetyAuthoritiesUpdateRequest {
 pub struct SafetyProfileUpdateRequest {
     /// Validated device safety profile to persist.
     pub profile: DeviceSafetyProfile,
-    /// Principal initiating the profile creation or update.
-    pub actor: PrincipalId,
+    /// Cryptographically authenticated requester initiating the profile creation or update
+    /// (tenant must match `profile.tenant_id`, and principal must match `adjudication.requested_by`
+    /// when an adjudication is supplied).
+    pub actor: AuthenticatedRequester,
     /// Update timestamp (Unix seconds).
     pub occurred_at_unix: u64,
     /// Bounded operator justification recorded in history and domain outbox.
@@ -402,6 +418,12 @@ pub trait InventoryRepository {
     /// Explicitly provision a tenant partition before governance or non-asset graph operations.
     ///
     /// Idempotent for an already-provisioned tenant.
+    ///
+    /// # Tenant Admission Contract
+    ///
+    /// Application boundaries MUST authenticate callers and authorize tenant admission before
+    /// routing requests into [`Self::provision_tenant`] or [`Self::correlate_or_register_asset`]
+    /// so untrusted callers cannot exhaust [`MAX_TENANTS`].
     ///
     /// # Errors
     ///
@@ -560,6 +582,48 @@ pub trait InventoryRepository {
         asset_id: &AssetId,
     ) -> Result<Vec<InventorySnapshot>, InventoryError>;
 
+    /// Build an Evidence 0.2 `inventory-observation` JSON object for the asset's **current live**
+    /// repository state and latest admitted [`AuthenticatedSnapshot`], revalidating the snapshot
+    /// against the repository's trusted clock.
+    ///
+    /// Unlike the standalone historical helper [`crate::snapshot::build_inventory_evidence_record`],
+    /// this method always reads the live repository lifecycle state (rejecting assets quarantined
+    /// or retired after an earlier [`StoredAssetView`] was fetched) and enforces repository clock
+    /// skew bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::AssetNotFound`],
+    /// [`InventoryError::AssetQuarantined`], [`InventoryError::AssetInactive`],
+    /// [`InventoryError::InvalidField`] (when no snapshot exists or clock skew fails), or
+    /// [`InventoryError::EvidenceProjection`].
+    fn build_live_inventory_evidence_record(
+        &self,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+        authority_source: AuthoritySource,
+        signature: &InventoryEvidenceSignature,
+    ) -> Result<JsonValue, InventoryError>;
+
+    /// Project an asset's **current live** repository state and latest admitted
+    /// [`AuthenticatedSnapshot`] into a pinned OCSF 1.10.0 Device Inventory Info (class `5001`)
+    /// projection after revalidating against the repository's trusted clock and verifying the
+    /// Evidence 0.2 signature via `verifier`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::AssetNotFound`],
+    /// [`InventoryError::AssetQuarantined`], [`InventoryError::AssetInactive`],
+    /// [`InventoryError::InvalidField`], or [`InventoryError::EvidenceProjection`].
+    fn project_live_snapshot_to_ocsf(
+        &self,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+        authority_source: AuthoritySource,
+        signature: &InventoryEvidenceSignature,
+        verifier: &dyn EvidenceSignatureVerifier,
+    ) -> Result<OcsfProjection, InventoryError>;
+
     /// Bootstrap or update the tenant-level safety authorities authorized to adjudicate initial
     /// [`DeviceSafetyProfile`] creation, criticality changes, quarantine clearance, and governance
     /// principal changes.
@@ -651,20 +715,24 @@ pub trait InventoryRepository {
 
     /// Persist a cryptographically verified [`VerifiedSafetyAssertion`] for an active asset.
     ///
-    /// Assertions are keyed per asset by `(property, issuer, source_id)` within
-    /// [`MAX_SAFETY_ASSERTIONS_PER_ASSET`]. A strictly newer verified assertion from the exact
-    /// same `(property, issuer, source_id)` supersedes the prior reading from that source; a
-    /// different issuer or source can never supersede or evict an effective fresh veto (`Unsafe`
-    /// or `Unknown`). During [`Self::evaluate_asset_safety`], all retained assertions for the
-    /// asset are automatically reconciled alongside any additive assertions supplied on the
-    /// request so callers cannot bypass active vetoes by omitting them.
+    /// The issuer must be authorized for the target asset/property (via the asset's
+    /// [`DeviceSafetyProfile`] property/additional-source issuers or the tenant's safety
+    /// authorities). Assertions are keyed per asset by `(property, issuer, source_id)` within
+    /// [`MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET`] per issuer and
+    /// [`MAX_SAFETY_ASSERTIONS_PER_ASSET`] overall. A strictly newer verified assertion from the
+    /// exact same `(property, issuer, source_id)` supersedes the prior reading from that source;
+    /// neither age pruning nor capacity pressure ever evicts an unexpired veto (`Unsafe` or
+    /// `Unknown`). During [`Self::evaluate_asset_safety`], all retained assertions for the asset
+    /// are automatically reconciled alongside any additive assertions supplied on the request so
+    /// callers cannot bypass active vetoes by omitting them.
     ///
     /// # Errors
     ///
     /// Returns [`InventoryError`] if the asset is missing, quarantined, or inactive, if the
-    /// assertion is expired, future-skewed, older than the latest reading for the same
-    /// `(property, issuer, source_id)`, attempts to weaken a same-timestamp veto, or if all
-    /// [`MAX_SAFETY_ASSERTIONS_PER_ASSET`] slots hold active non-evictable vetoes.
+    /// issuer is unauthorized for the asset/property, if the assertion is expired, future-skewed,
+    /// older than the latest reading for the same `(property, issuer, source_id)`, attempts to
+    /// weaken a same-timestamp veto, or if per-issuer or asset-wide assertion capacity is
+    /// saturated with non-evictable vetoes.
     fn ingest_safety_assertion(
         &mut self,
         assertion: VerifiedSafetyAssertion,
@@ -689,7 +757,8 @@ pub trait InventoryRepository {
     /// merged automatically with `request.assertions` so omitted vetoes cannot be bypassed.
     /// Any presented one-shot [`crate::safety::VerifiedSafetyOverride`] is checked against
     /// per-tenant replay sets and atomically consumed (both `override_id` and
-    /// `auth_evidence_ref`) when authorization succeeds ([`SafetyDecision::Allow`]).
+    /// `auth_evidence_ref`) only when the override is actually required and used to authorize
+    /// [`SafetyDecision::Allow`] (intrusive action on a passive-only-default criticality).
     ///
     /// # Errors
     ///
@@ -702,6 +771,11 @@ pub trait InventoryRepository {
     ) -> Result<SafetyDecision, InventoryError>;
 
     /// Insert a validated directed relationship edge into the tenant's inventory graph.
+    ///
+    /// Relationship identity is keyed by `edge.edge_id`; duplicate `edge_id` values are rejected
+    /// with [`InventoryError::DuplicateEntity`]. Multiple distinct `edge_id` records MAY share the
+    /// same `(kind, source, target)` semantic triple (for example, independent observation batches
+    /// or when combined evidence references would exceed [`MAX_EVIDENCE_REFS_PER_EDGE`]).
     ///
     /// # Errors
     ///
@@ -820,6 +894,7 @@ struct TenantInventoryState {
     explicitly_provisioned: bool,
     next_seq: u64,
     assets: BTreeMap<AssetId, StoredAssetView>,
+    authoritative_alias_index: BTreeMap<AliasCollisionKey, BTreeSet<AssetId>>,
     alias_observed_at: BTreeMap<AssetId, BTreeMap<AliasCollisionKey, u64>>,
     snapshots: BTreeMap<AssetId, Vec<AuthenticatedSnapshot>>,
     snapshot_evicted_floor: BTreeMap<AssetId, (u64, String)>,
@@ -1080,6 +1155,11 @@ impl TenantInventoryState {
                 "safety profile adjudication auth_evidence_ref was already consumed",
             ));
         }
+        if &adj.requested_by != actor {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety profile adjudication requested_by does not match authenticated actor",
+            ));
+        }
         if &adj.approver == actor {
             return Err(InventoryError::AdjudicationConflict(
                 "safety profile adjudication approver must differ from actor",
@@ -1277,38 +1357,100 @@ impl TenantInventoryState {
             .unwrap_or_default()
     }
 
+    fn index_asset_authoritative_aliases(&mut self, asset: &Asset) {
+        if !matches!(
+            asset.lifecycle_state,
+            AssetLifecycleState::Active | AssetLifecycleState::Quarantined
+        ) {
+            return;
+        }
+        for alias in &asset.aliases {
+            if InMemoryInventoryStore::is_authoritative_verified(alias) {
+                self.authoritative_alias_index
+                    .entry(alias.collision_key())
+                    .or_default()
+                    .insert(asset.asset_id.clone());
+            }
+        }
+    }
+
+    fn deindex_asset_authoritative_aliases(
+        &mut self,
+        asset_id: &AssetId,
+        aliases: &[VerifiedExternalIdAlias],
+    ) {
+        for alias in aliases {
+            if InMemoryInventoryStore::is_authoritative_verified(alias) {
+                let key = alias.collision_key();
+                if let Some(holders) = self.authoritative_alias_index.get_mut(&key) {
+                    holders.remove(asset_id);
+                    if holders.is_empty() {
+                        self.authoritative_alias_index.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn rebuild_authoritative_alias_index(&mut self) {
+        self.authoritative_alias_index.clear();
+        let live_assets: Vec<Asset> = self
+            .assets
+            .values()
+            .filter(|v| {
+                matches!(
+                    v.lifecycle_state(),
+                    AssetLifecycleState::Active | AssetLifecycleState::Quarantined
+                )
+            })
+            .map(|v| v.asset().clone())
+            .collect();
+        for asset in &live_assets {
+            self.index_asset_authoritative_aliases(asset);
+        }
+    }
+
     fn overlapping_authoritative_alias_collisions(
         &self,
         candidates: &[VerifiedExternalIdAlias],
         excluded_assets: &BTreeSet<AssetId>,
     ) -> BTreeSet<AssetId> {
-        let auth_candidates: Vec<&VerifiedExternalIdAlias> = candidates
+        let auth_candidates: Vec<(AliasCollisionKey, &VerifiedExternalIdAlias)> = candidates
             .iter()
             .filter(|alias| InMemoryInventoryStore::is_authoritative_verified(alias))
+            .map(|alias| (alias.collision_key(), alias))
             .collect();
         if auth_candidates.is_empty() {
             return BTreeSet::new();
         }
         let mut hits = BTreeSet::new();
-        for existing_view in self.assets.values() {
-            let existing = existing_view.asset();
-            if excluded_assets.contains(&existing.asset_id)
-                || !matches!(
+        for (cand_key, cand) in &auth_candidates {
+            let Some(indexed_assets) = self.authoritative_alias_index.get(cand_key) else {
+                continue;
+            };
+            for existing_id in indexed_assets {
+                if excluded_assets.contains(existing_id) || hits.contains(existing_id) {
+                    continue;
+                }
+                let Some(existing_view) = self.assets.get(existing_id) else {
+                    continue;
+                };
+                let existing = existing_view.asset();
+                if !matches!(
                     existing.lifecycle_state,
                     AssetLifecycleState::Active | AssetLifecycleState::Quarantined
-                )
-            {
-                continue;
-            }
-            let collides = existing.aliases.iter().any(|ex_alias| {
-                InMemoryInventoryStore::is_authoritative_verified(ex_alias)
-                    && auth_candidates.iter().any(|cand| {
-                        cand.collision_key() == ex_alias.collision_key()
-                            && cand.intervals_overlap(ex_alias)
-                    })
-            });
-            if collides {
-                hits.insert(existing.asset_id.clone());
+                ) {
+                    continue;
+                }
+                let collides = existing.aliases.iter().any(|ex_alias| {
+                    InMemoryInventoryStore::is_authoritative_verified(ex_alias)
+                        && ex_alias.collision_key() == *cand_key
+                        && cand.intervals_overlap(ex_alias)
+                });
+                if collides {
+                    hits.insert(existing.asset_id.clone());
+                }
             }
         }
         hits
@@ -1710,6 +1852,10 @@ impl InventoryRepository for InMemoryInventoryStore {
         request: TenantSafetyAuthoritiesUpdateRequest,
     ) -> Result<(), InventoryError> {
         Self::require_non_nil_tenant(&request.tenant_id)?;
+        if request.actor.tenant_id() != &request.tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        let actor_principal = request.actor.principal();
         validate_printable_bounded(&request.reason, "tenant_safety_authorities.reason")?;
         self.validate_not_future_skewed(
             request.occurred_at_unix,
@@ -1759,7 +1905,12 @@ impl InventoryRepository for InMemoryInventoryStore {
                 "tenant safety authority adjudication is outside its valid time window",
             ));
         }
-        if adj.approver == request.actor {
+        if &adj.requested_by != actor_principal {
+            return Err(InventoryError::AdjudicationConflict(
+                "tenant safety authority adjudication requested_by does not match authenticated actor",
+            ));
+        }
+        if &adj.approver == actor_principal {
             return Err(InventoryError::AdjudicationConflict(
                 "tenant safety authority adjudication approver must differ from actor",
             ));
@@ -1822,7 +1973,7 @@ impl InventoryRepository for InMemoryInventoryStore {
                 event_seq: history_seq,
                 tenant_id: request.tenant_id.clone(),
                 revision: 1,
-                actor: request.actor.clone(),
+                actor: request.actor.principal().clone(),
                 approver: approver.clone(),
                 auth_evidence_ref: auth_evidence_ref.clone(),
                 occurred_at_unix: request.occurred_at_unix,
@@ -1832,7 +1983,8 @@ impl InventoryRepository for InMemoryInventoryStore {
 
         let detail = format!(
             "tenant safety authorities provisioned at rev 1 by {} (adjudicated by {approver} [{auth_evidence_ref}]): {}",
-            request.actor, request.reason
+            request.actor.principal(),
+            request.reason
         );
         state.emit_event_safety_bounded(
             &request.tenant_id,
@@ -1902,6 +2054,7 @@ impl InventoryRepository for InMemoryInventoryStore {
                 last_seen_unix: Some(request.observed_at_unix),
                 last_full_inventory_unix: None,
             };
+            state.index_asset_authoritative_aliases(&asset);
             state
                 .alias_observed_at
                 .insert(asset.asset_id.clone(), alias_timestamps);
@@ -1929,28 +2082,33 @@ impl InventoryRepository for InMemoryInventoryStore {
         }
 
         // Authoritative observation: match against existing active or quarantined assets with
-        // active authoritative aliases.
+        // active authoritative aliases via the tenant-scoped collision index.
         let mut matched_assets = BTreeSet::new();
         let mut multi_match_key: Option<AliasCollisionKey> = None;
         let mut first_key: Option<AliasCollisionKey> = None;
 
         for auth_key in &active_auth_keys {
             let mut key_hits = BTreeSet::new();
-            for existing_view in state.assets.values() {
-                let existing = existing_view.asset();
-                if !matches!(
-                    existing.lifecycle_state,
-                    AssetLifecycleState::Active | AssetLifecycleState::Quarantined
-                ) {
-                    continue;
-                }
-                let has_match = existing.aliases.iter().any(|alias| {
-                    Self::is_authoritative_verified(alias)
-                        && alias.is_active_at(request.observed_at_unix)
-                        && alias.collision_key() == *auth_key
-                });
-                if has_match {
-                    key_hits.insert(existing.asset_id.clone());
+            if let Some(indexed_assets) = state.authoritative_alias_index.get(auth_key) {
+                for existing_id in indexed_assets {
+                    let Some(existing_view) = state.assets.get(existing_id) else {
+                        continue;
+                    };
+                    let existing = existing_view.asset();
+                    if !matches!(
+                        existing.lifecycle_state,
+                        AssetLifecycleState::Active | AssetLifecycleState::Quarantined
+                    ) {
+                        continue;
+                    }
+                    let has_match = existing.aliases.iter().any(|alias| {
+                        Self::is_authoritative_verified(alias)
+                            && alias.is_active_at(request.observed_at_unix)
+                            && alias.collision_key() == *auth_key
+                    });
+                    if has_match {
+                        key_hits.insert(existing.asset_id.clone());
+                    }
                 }
             }
             if !key_hits.is_empty() && first_key.is_none() {
@@ -2086,6 +2244,12 @@ impl InventoryRepository for InMemoryInventoryStore {
                 state.check_seq_capacity(1)?;
             }
 
+            let old_aliases = state
+                .assets
+                .get(&existing_id)
+                .map(|view| view.asset().aliases.clone())
+                .unwrap_or_default();
+            state.deindex_asset_authoritative_aliases(&existing_id, &old_aliases);
             if let Some(existing_view) = state.assets.get_mut(&existing_id) {
                 let existing = existing_view.asset_mut();
                 existing.aliases = merged_aliases;
@@ -2103,6 +2267,13 @@ impl InventoryRepository for InMemoryInventoryStore {
                             prev.max(request.observed_at_unix)
                         }),
                 );
+            }
+            if let Some(updated_asset) = state
+                .assets
+                .get(&existing_id)
+                .map(|view| view.asset().clone())
+            {
+                state.index_asset_authoritative_aliases(&updated_asset);
             }
             state
                 .alias_observed_at
@@ -2174,6 +2345,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             last_seen_unix: Some(request.observed_at_unix),
             last_full_inventory_unix: None,
         };
+        state.index_asset_authoritative_aliases(&asset);
         state
             .alias_observed_at
             .insert(asset.asset_id.clone(), alias_timestamps);
@@ -2272,12 +2444,24 @@ impl InventoryRepository for InMemoryInventoryStore {
         state.check_outbox_capacity(1)?;
         state.check_seq_capacity(3)?;
 
+        let predecessor_old_aliases =
+            if request.kind.predecessor_next_state() != AssetLifecycleState::Active {
+                state
+                    .assets
+                    .get(&request.predecessor_asset_id)
+                    .map(|view| view.asset().aliases.clone())
+            } else {
+                None
+            };
         if let Some(predecessor_view) = state.assets.get_mut(&request.predecessor_asset_id) {
             let predecessor_mut = predecessor_view.asset_mut();
             predecessor_mut.lifecycle_state = request.kind.predecessor_next_state();
             predecessor_mut.updated_at_unix = predecessor_mut
                 .updated_at_unix
                 .max(request.occurred_at_unix);
+        }
+        if let Some(old_aliases) = predecessor_old_aliases {
+            state.deindex_asset_authoritative_aliases(&request.predecessor_asset_id, &old_aliases);
         }
 
         let successor_alias_ts: BTreeMap<AliasCollisionKey, u64> = request
@@ -2300,6 +2484,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             last_seen_unix: Some(request.occurred_at_unix),
             last_full_inventory_unix: None,
         };
+        state.index_asset_authoritative_aliases(&successor);
         state
             .alias_observed_at
             .insert(successor.asset_id.clone(), successor_alias_ts);
@@ -2348,6 +2533,10 @@ impl InventoryRepository for InMemoryInventoryStore {
         request: MergeAdjudicationRequest,
     ) -> Result<Asset, InventoryError> {
         Self::require_non_nil_tenant(&request.tenant_id)?;
+        if request.actor.tenant_id() != &request.tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        let actor_principal = request.actor.principal().clone();
         validate_printable_bounded(&request.reason, "merge.reason")?;
         self.validate_not_future_skewed(request.occurred_at_unix, "merge.occurred_at_unix")?;
         if request.retired_asset_ids.is_empty() {
@@ -2386,16 +2575,38 @@ impl InventoryRepository for InMemoryInventoryStore {
         }
         let survivor_was_quarantined =
             survivor_ref.lifecycle_state == AssetLifecycleState::Quarantined;
+        let mut involved_quarantined_assets = BTreeSet::new();
+        if survivor_was_quarantined {
+            involved_quarantined_assets.insert(request.survivor_asset_id.clone());
+        }
         for retired_id in &request.retired_asset_ids {
             let Some(retired) = state.assets.get(retired_id) else {
                 return Err(InventoryError::AssetNotFound(retired_id.to_string()));
             };
-            if !matches!(
-                retired.lifecycle_state(),
-                AssetLifecycleState::Active | AssetLifecycleState::Quarantined
-            ) {
+            match retired.lifecycle_state() {
+                AssetLifecycleState::Active => {}
+                AssetLifecycleState::Quarantined => {
+                    involved_quarantined_assets.insert(retired_id.clone());
+                }
+                AssetLifecycleState::Retired
+                | AssetLifecycleState::Cloned
+                | AssetLifecycleState::Reimaged => {
+                    return Err(InventoryError::AdjudicationConflict(
+                        "merge retired asset must be active or quarantined",
+                    ));
+                }
+            }
+            // Refuse to retire an identity while it carries any unexpired non-safe safety veto
+            // so retiring the asset can never drop active clinical/OT protection.
+            let has_live_veto = state.safety_assertions.get(retired_id).is_some_and(|map| {
+                map.values().any(|stored| {
+                    let assertion = stored.assertion();
+                    assertion.expires_at_unix > trusted_now && assertion.value != SafetyValue::Safe
+                })
+            });
+            if has_live_veto {
                 return Err(InventoryError::AdjudicationConflict(
-                    "merge retired asset must be active or quarantined",
+                    "cannot merge retired asset while it holds an unexpired non-safe safety veto",
                 ));
             }
         }
@@ -2458,13 +2669,28 @@ impl InventoryRepository for InMemoryInventoryStore {
             survivor_ref.aliases.clone()
         };
 
-        // Pre-compute rewritten relationship graph (re-pointing retired assets onto survivor,
-        // dropping self-loops, deduplicating semantic triples and merging evidence_refs).
-        let mut dedup_edges: BTreeMap<
-            (RelationshipKind, RelationshipEndpoint, RelationshipEndpoint),
-            Relationship,
-        > = BTreeMap::new();
-        for edge in state.relationships.values() {
+        // Pre-compute rewritten relationship graph: leave edges unrelated to retired assets
+        // untouched; rewrite only edges incident to retired assets onto the survivor, dropping
+        // self-loops and coalescing into an existing same-triple edge only when the combined
+        // evidence_refs fit within MAX_EVIDENCE_REFS_PER_EDGE.
+        let mut rewritten_relationships: BTreeMap<String, Relationship> = BTreeMap::new();
+        let mut affected_edges: Vec<&Relationship> = Vec::new();
+        for (edge_id, edge) in &state.relationships {
+            let touches_retired = edge
+                .source
+                .as_asset_id()
+                .is_some_and(|id| request.retired_asset_ids.contains(id))
+                || edge
+                    .target
+                    .as_asset_id()
+                    .is_some_and(|id| request.retired_asset_ids.contains(id));
+            if touches_retired {
+                affected_edges.push(edge);
+            } else {
+                rewritten_relationships.insert(edge_id.clone(), edge.clone());
+            }
+        }
+        for edge in affected_edges {
             let rewritten_source = match edge.source.as_asset_id() {
                 Some(asset_id) if request.retired_asset_ids.contains(asset_id) => {
                     RelationshipEndpoint::Asset(request.survivor_asset_id.clone())
@@ -2480,42 +2706,46 @@ impl InventoryRepository for InMemoryInventoryStore {
             if rewritten_source == rewritten_target {
                 continue;
             }
-            let semantic_key = (
-                edge.kind,
-                rewritten_source.clone(),
-                rewritten_target.clone(),
-            );
-            if let Some(existing) = dedup_edges.get_mut(&semantic_key) {
-                let mut merged_evidence = existing.evidence_refs.clone();
-                merged_evidence.extend(edge.evidence_refs.iter().cloned());
-                if merged_evidence.len() > MAX_EVIDENCE_REFS_PER_EDGE {
-                    return Err(InventoryError::LimitExceeded {
-                        limit: "relationship.evidence_refs",
-                        max: MAX_EVIDENCE_REFS_PER_EDGE,
-                        found: merged_evidence.len(),
+            let coalesce_target =
+                rewritten_relationships
+                    .iter()
+                    .find_map(|(existing_id, existing)| {
+                        if existing.kind == edge.kind
+                            && existing.source == rewritten_source
+                            && existing.target == rewritten_target
+                        {
+                            let mut merged_evidence = existing.evidence_refs.clone();
+                            merged_evidence.extend(edge.evidence_refs.iter().cloned());
+                            if merged_evidence.len() <= MAX_EVIDENCE_REFS_PER_EDGE {
+                                return Some((existing_id.clone(), merged_evidence));
+                            }
+                        }
+                        None
                     });
+            match coalesce_target {
+                Some((target_edge_id, merged_evidence)) => {
+                    if let Some(existing) = rewritten_relationships.get_mut(&target_edge_id) {
+                        existing.evidence_refs = merged_evidence;
+                        existing.observed_at_unix =
+                            existing.observed_at_unix.max(edge.observed_at_unix);
+                    }
                 }
-                existing.evidence_refs = merged_evidence;
-                existing.observed_at_unix = existing.observed_at_unix.max(edge.observed_at_unix);
-            } else {
-                dedup_edges.insert(
-                    semantic_key,
-                    Relationship {
-                        tenant_id: edge.tenant_id.clone(),
-                        edge_id: edge.edge_id.clone(),
-                        kind: edge.kind,
-                        source: rewritten_source,
-                        target: rewritten_target,
-                        evidence_refs: edge.evidence_refs.clone(),
-                        observed_at_unix: edge.observed_at_unix,
-                    },
-                );
+                None => {
+                    rewritten_relationships.insert(
+                        edge.edge_id.clone(),
+                        Relationship {
+                            tenant_id: edge.tenant_id.clone(),
+                            edge_id: edge.edge_id.clone(),
+                            kind: edge.kind,
+                            source: rewritten_source,
+                            target: rewritten_target,
+                            evidence_refs: edge.evidence_refs.clone(),
+                            observed_at_unix: edge.observed_at_unix,
+                        },
+                    );
+                }
             }
         }
-        let rewritten_relationships: BTreeMap<String, Relationship> = dedup_edges
-            .into_values()
-            .map(|edge| (edge.edge_id.clone(), edge))
-            .collect();
 
         // Determine whether any unresolved quarantine peer or overlapping authoritative alias
         // remains after retiring `request.retired_asset_ids`.
@@ -2542,8 +2772,92 @@ impl InventoryRepository for InMemoryInventoryStore {
             .cloned()
             .collect();
 
-        // Enforce fail-closed safety-profile reconciliation before committing merge mutations.
+        // Enforce verified merge adjudication whenever any involved asset is quarantined, and
+        // validate any supplied merge adjudication against replay and tenant safety authority.
+        state.prune_expired_adjudications(trusted_now);
         let mut adjudications_to_consume: Vec<(String, String, u64)> = Vec::new();
+        let mut batch_seen_ids = BTreeSet::new();
+        let mut batch_seen_refs = BTreeSet::new();
+        let mut involved_quarantine_peers = BTreeSet::new();
+        for q_asset_id in &involved_quarantined_assets {
+            involved_quarantine_peers.extend(state.live_quarantine_peers(q_asset_id));
+        }
+        if !involved_quarantined_assets.is_empty() && request.merge_adjudication.is_none() {
+            return Err(InventoryError::AdjudicationConflict(
+                "merging quarantined assets requires a verified merge adjudication",
+            ));
+        }
+        if let Some(verified_merge) = &request.merge_adjudication {
+            let adj = verified_merge.adjudication();
+            if adj.tenant_id != request.tenant_id {
+                return Err(InventoryError::TenantMismatch);
+            }
+            if adj.survivor_asset_id != request.survivor_asset_id {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication survivor_asset_id does not match request",
+                ));
+            }
+            if adj.retired_asset_ids != request.retired_asset_ids {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication retired_asset_ids does not match request",
+                ));
+            }
+            if adj.acknowledged_quarantined_assets != involved_quarantined_assets {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication acknowledged_quarantined_assets does not match involved quarantined assets",
+                ));
+            }
+            if adj.acknowledged_quarantine_peers != involved_quarantine_peers {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication acknowledged_quarantine_peers does not match live quarantine peers",
+                ));
+            }
+            if !adjudication_window_valid(adj.issued_at_unix, adj.expires_at_unix, trusted_now) {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication is outside its valid time window",
+                ));
+            }
+            if state
+                .consumed_adjudication_ids
+                .contains_key(&adj.approval_id)
+            {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication approval_id was already consumed",
+                ));
+            }
+            if state
+                .consumed_adjudication_auth_refs
+                .contains_key(verified_merge.auth_evidence_ref())
+            {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication auth_evidence_ref was already consumed",
+                ));
+            }
+            if adj.requested_by != actor_principal {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication requested_by does not match authenticated actor",
+                ));
+            }
+            if adj.approver == actor_principal {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication approver must differ from actor",
+                ));
+            }
+            if !state.tenant_safety_authorities.contains(&adj.approver) {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication approver is not a current tenant safety authority",
+                ));
+            }
+            batch_seen_ids.insert(adj.approval_id.clone());
+            batch_seen_refs.insert(verified_merge.auth_evidence_ref().to_owned());
+            adjudications_to_consume.push((
+                adj.approval_id.clone(),
+                verified_merge.auth_evidence_ref().to_owned(),
+                adj.expires_at_unix,
+            ));
+        }
+
+        // Enforce fail-closed safety-profile reconciliation before committing merge mutations.
         let mut next_survivor_profile_revision: Option<u64> = None;
         let reconciled_profile_update: Option<(DeviceSafetyProfile, String)> = if let Some(
             reconciliation,
@@ -2560,14 +2874,11 @@ impl InventoryRepository for InMemoryInventoryStore {
                     detail: "reconciled profile asset_id must match survivor_asset_id",
                 });
             }
-            state.prune_expired_adjudications(trusted_now);
             let reconciled_digest = reconciliation.reconciled_profile.canonical_digest()?;
             let mut involved_assets = request.retired_asset_ids.clone();
             involved_assets.insert(request.survivor_asset_id.clone());
 
             let mut adjudicated_assets = BTreeSet::new();
-            let mut batch_seen_ids = BTreeSet::new();
-            let mut batch_seen_refs = BTreeSet::new();
             let mut approver_summary = Vec::new();
             for verified in &reconciliation.adjudications {
                 let adj = verified.adjudication();
@@ -2594,7 +2905,7 @@ impl InventoryRepository for InMemoryInventoryStore {
                     existing_rev,
                     &reconciliation.reconciled_profile,
                     reconciled_digest,
-                    &request.actor,
+                    &actor_principal,
                     trusted_now,
                     &batch_seen_ids,
                     &batch_seen_refs,
@@ -2621,7 +2932,6 @@ impl InventoryRepository for InMemoryInventoryStore {
                     ));
                 }
             }
-            state.check_consumed_adjudications_capacity(adjudications_to_consume.len())?;
             let current_survivor_rev = state
                 .safety_profile_revisions
                 .get(&request.survivor_asset_id)
@@ -2643,18 +2953,16 @@ impl InventoryRepository for InMemoryInventoryStore {
                 .map_or(DeviceCriticality::Unknown, |p| p.criticality);
             let detail = if approver_summary.is_empty() {
                 format!(
-                    "merge safety profile reconciled {} -> {} by {}: {}",
+                    "merge safety profile reconciled {} -> {} by {actor_principal}: {}",
                     old_survivor_crit.as_str(),
                     reconciliation.reconciled_profile.criticality.as_str(),
-                    request.actor,
                     request.reason
                 )
             } else {
                 format!(
-                    "merge safety profile reconciled {} -> {} by {} (adjudications: {}): {}",
+                    "merge safety profile reconciled {} -> {} by {actor_principal} (adjudications: {}): {}",
                     old_survivor_crit.as_str(),
                     reconciliation.reconciled_profile.criticality.as_str(),
-                    request.actor,
                     approver_summary.join(", "),
                     request.reason
                 )
@@ -2683,6 +2991,8 @@ impl InventoryRepository for InMemoryInventoryStore {
             None
         };
 
+        state.check_consumed_adjudications_capacity(adjudications_to_consume.len())?;
+
         let has_safety_reconciliation = reconciled_profile_update.is_some();
         let quarantine_events =
             usize::from(survivor_newly_quarantined).saturating_add(newly_quarantined_peers.len());
@@ -2710,6 +3020,12 @@ impl InventoryRepository for InMemoryInventoryStore {
         }
 
         for retired_id in &request.retired_asset_ids {
+            let retired_aliases = state
+                .assets
+                .get(retired_id)
+                .map(|view| view.asset().aliases.clone())
+                .unwrap_or_default();
+            state.deindex_asset_authoritative_aliases(retired_id, &retired_aliases);
             if let Some(retired_view) = state.assets.get_mut(retired_id) {
                 let retired = retired_view.asset_mut();
                 retired.lifecycle_state = AssetLifecycleState::Retired;
@@ -2722,7 +3038,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             state.record_history(
                 retired_id,
                 IdentityHistoryAction::Merged,
-                request.actor.clone(),
+                actor_principal.clone(),
                 request.occurred_at_unix,
                 format!(
                     "merged into {}: {}",
@@ -2751,6 +3067,14 @@ impl InventoryRepository for InMemoryInventoryStore {
             }
         }
 
+        let survivor_old_aliases = if request.carry_aliases {
+            state
+                .assets
+                .get(&request.survivor_asset_id)
+                .map(|view| view.asset().aliases.clone())
+        } else {
+            None
+        };
         let survivor_clone = {
             let Some(survivor_view) = state.assets.get_mut(&request.survivor_asset_id) else {
                 return Err(InventoryError::AssetNotFound(
@@ -2773,6 +3097,10 @@ impl InventoryRepository for InMemoryInventoryStore {
             survivor.updated_at_unix = survivor.updated_at_unix.max(request.occurred_at_unix);
             survivor.clone()
         };
+        if let Some(old_aliases) = survivor_old_aliases {
+            state.deindex_asset_authoritative_aliases(&request.survivor_asset_id, &old_aliases);
+            state.index_asset_authoritative_aliases(&survivor_clone);
+        }
         if request.carry_aliases {
             state
                 .alias_observed_at
@@ -2791,7 +3119,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             state.record_history(
                 peer_id,
                 IdentityHistoryAction::Quarantined,
-                request.actor.clone(),
+                actor_principal.clone(),
                 request.occurred_at_unix,
                 conflict_detail.clone(),
                 rel,
@@ -2808,7 +3136,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         state.record_history(
             &request.survivor_asset_id,
             IdentityHistoryAction::Merged,
-            request.actor.clone(),
+            actor_principal.clone(),
             request.occurred_at_unix,
             request.reason.clone(),
             request.retired_asset_ids,
@@ -2825,7 +3153,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             state.record_history(
                 &request.survivor_asset_id,
                 IdentityHistoryAction::SafetyProfileUpdated,
-                request.actor.clone(),
+                actor_principal.clone(),
                 request.occurred_at_unix,
                 safety_detail.clone(),
                 BTreeSet::new(),
@@ -2842,7 +3170,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             state.record_history(
                 &request.survivor_asset_id,
                 IdentityHistoryAction::Quarantined,
-                request.actor,
+                actor_principal,
                 request.occurred_at_unix,
                 conflict_detail.clone(),
                 conflicting_peers,
@@ -2998,10 +3326,23 @@ impl InventoryRepository for InMemoryInventoryStore {
             moved_ts.insert(key, ts);
         }
 
+        let source_old_aliases = state
+            .assets
+            .get(&request.source_asset_id)
+            .map(|view| view.asset().aliases.clone())
+            .unwrap_or_default();
+        state.deindex_asset_authoritative_aliases(&request.source_asset_id, &source_old_aliases);
         if let Some(source_view_mut) = state.assets.get_mut(&request.source_asset_id) {
             let source_mut = source_view_mut.asset_mut();
             source_mut.aliases = remaining;
             source_mut.updated_at_unix = source_mut.updated_at_unix.max(request.occurred_at_unix);
+        }
+        if let Some(updated_source) = state
+            .assets
+            .get(&request.source_asset_id)
+            .map(|view| view.asset().clone())
+        {
+            state.index_asset_authoritative_aliases(&updated_source);
         }
         state
             .alias_observed_at
@@ -3034,6 +3375,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             last_seen_unix: None,
             last_full_inventory_unix: None,
         };
+        state.index_asset_authoritative_aliases(&new_asset);
         state
             .alias_observed_at
             .insert(new_asset.asset_id.clone(), moved_ts);
@@ -3133,6 +3475,10 @@ impl InventoryRepository for InMemoryInventoryStore {
         request: ClearQuarantineRequest,
     ) -> Result<Asset, InventoryError> {
         Self::require_non_nil_tenant(&request.tenant_id)?;
+        if request.actor.tenant_id() != &request.tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        let actor_principal = request.actor.principal().clone();
         validate_printable_bounded(&request.reason, "clear_quarantine.reason")?;
         self.validate_not_future_skewed(
             request.occurred_at_unix,
@@ -3192,7 +3538,12 @@ impl InventoryRepository for InMemoryInventoryStore {
                 "quarantine clearance adjudication auth_evidence_ref was already consumed",
             ));
         }
-        if adj.approver == request.actor {
+        if adj.requested_by != actor_principal {
+            return Err(InventoryError::AdjudicationConflict(
+                "quarantine clearance adjudication requested_by does not match authenticated actor",
+            ));
+        }
+        if adj.approver == actor_principal {
             return Err(InventoryError::AdjudicationConflict(
                 "quarantine clearance adjudication approver must differ from actor",
             ));
@@ -3213,8 +3564,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         state.check_seq_capacity(2)?;
 
         let detail = format!(
-            "quarantine cleared by {} (adjudicated by {} [{}]: {}): {}",
-            request.actor,
+            "quarantine cleared by {actor_principal} (adjudicated by {} [{}]: {}): {}",
             adj.approver,
             verified.auth_evidence_ref(),
             adj.justification,
@@ -3240,7 +3590,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         state.record_history(
             &request.asset_id,
             IdentityHistoryAction::QuarantineCleared,
-            request.actor,
+            actor_principal,
             request.occurred_at_unix,
             detail.clone(),
             live_peers,
@@ -3430,11 +3780,86 @@ impl InventoryRepository for InMemoryInventoryStore {
             .unwrap_or_default())
     }
 
+    fn build_live_inventory_evidence_record(
+        &self,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+        authority_source: AuthoritySource,
+        signature: &InventoryEvidenceSignature,
+    ) -> Result<JsonValue, InventoryError> {
+        Self::require_non_nil_tenant(tenant_id)?;
+        let Some(state) = self.tenants.get(tenant_id) else {
+            return Err(InventoryError::AssetNotFound(asset_id.to_string()));
+        };
+        let Some(asset_view) = state.assets.get(asset_id) else {
+            return Err(InventoryError::AssetNotFound(asset_id.to_string()));
+        };
+        match asset_view.lifecycle_state() {
+            AssetLifecycleState::Active => {}
+            AssetLifecycleState::Quarantined => {
+                return Err(InventoryError::AssetQuarantined(asset_id.to_string()));
+            }
+            AssetLifecycleState::Retired
+            | AssetLifecycleState::Cloned
+            | AssetLifecycleState::Reimaged => {
+                return Err(InventoryError::AssetInactive(asset_id.to_string()));
+            }
+        }
+        let Some(snapshot) = state.snapshots.get(asset_id).and_then(|h| h.last()) else {
+            return Err(InventoryError::InvalidField {
+                field: "snapshot",
+                detail: "no admitted authenticated snapshot exists for asset",
+            });
+        };
+        snapshot.snapshot().validate_at(self.clock.now_unix())?;
+        build_inventory_evidence_record(asset_view, snapshot, authority_source, signature)
+    }
+
+    fn project_live_snapshot_to_ocsf(
+        &self,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+        authority_source: AuthoritySource,
+        signature: &InventoryEvidenceSignature,
+        verifier: &dyn EvidenceSignatureVerifier,
+    ) -> Result<OcsfProjection, InventoryError> {
+        Self::require_non_nil_tenant(tenant_id)?;
+        let Some(state) = self.tenants.get(tenant_id) else {
+            return Err(InventoryError::AssetNotFound(asset_id.to_string()));
+        };
+        let Some(asset_view) = state.assets.get(asset_id) else {
+            return Err(InventoryError::AssetNotFound(asset_id.to_string()));
+        };
+        match asset_view.lifecycle_state() {
+            AssetLifecycleState::Active => {}
+            AssetLifecycleState::Quarantined => {
+                return Err(InventoryError::AssetQuarantined(asset_id.to_string()));
+            }
+            AssetLifecycleState::Retired
+            | AssetLifecycleState::Cloned
+            | AssetLifecycleState::Reimaged => {
+                return Err(InventoryError::AssetInactive(asset_id.to_string()));
+            }
+        }
+        let Some(snapshot) = state.snapshots.get(asset_id).and_then(|h| h.last()) else {
+            return Err(InventoryError::InvalidField {
+                field: "snapshot",
+                detail: "no admitted authenticated snapshot exists for asset",
+            });
+        };
+        snapshot.snapshot().validate_at(self.clock.now_unix())?;
+        project_snapshot_to_ocsf(asset_view, snapshot, authority_source, signature, verifier)
+    }
+
     fn set_tenant_safety_authorities(
         &mut self,
         request: TenantSafetyAuthoritiesUpdateRequest,
     ) -> Result<(), InventoryError> {
         Self::require_non_nil_tenant(&request.tenant_id)?;
+        if request.actor.tenant_id() != &request.tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        let actor_principal = request.actor.principal().clone();
         validate_printable_bounded(&request.reason, "tenant_safety_authorities.reason")?;
         self.validate_not_future_skewed(
             request.occurred_at_unix,
@@ -3527,7 +3952,12 @@ impl InventoryRepository for InMemoryInventoryStore {
                 "tenant safety authority adjudication auth_evidence_ref was already consumed",
             ));
         }
-        if adj.approver == request.actor {
+        if adj.requested_by != actor_principal {
+            return Err(InventoryError::AdjudicationConflict(
+                "tenant safety authority adjudication requested_by does not match authenticated actor",
+            ));
+        }
+        if adj.approver == actor_principal {
             return Err(InventoryError::AdjudicationConflict(
                 "tenant safety authority adjudication approver must differ from actor",
             ));
@@ -3560,7 +3990,7 @@ impl InventoryRepository for InMemoryInventoryStore {
                 event_seq: history_seq,
                 tenant_id: request.tenant_id.clone(),
                 revision: next_rev,
-                actor: request.actor.clone(),
+                actor: actor_principal.clone(),
                 approver: approver.clone(),
                 auth_evidence_ref: auth_evidence_ref.clone(),
                 occurred_at_unix: request.occurred_at_unix,
@@ -3570,13 +4000,13 @@ impl InventoryRepository for InMemoryInventoryStore {
 
         let detail = if current_rev == 0 {
             format!(
-                "tenant safety authorities bootstrapped at rev {next_rev} by {} (adjudicated by {approver} [{auth_evidence_ref}]): {}",
-                request.actor, request.reason
+                "tenant safety authorities bootstrapped at rev {next_rev} by {actor_principal} (adjudicated by {approver} [{auth_evidence_ref}]): {}",
+                request.reason
             )
         } else {
             format!(
-                "tenant safety authorities updated to rev {next_rev} by {} (adjudicated by {approver} [{auth_evidence_ref}]): {}",
-                request.actor, request.reason
+                "tenant safety authorities updated to rev {next_rev} by {actor_principal} (adjudicated by {approver} [{auth_evidence_ref}]): {}",
+                request.reason
             )
         };
         state.emit_event_safety_bounded(
@@ -3629,6 +4059,10 @@ impl InventoryRepository for InMemoryInventoryStore {
         request: SafetyProfileUpdateRequest,
     ) -> Result<(), InventoryError> {
         request.profile.validate()?;
+        if request.actor.tenant_id() != &request.profile.tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        let actor_principal = request.actor.principal().clone();
         validate_printable_bounded(&request.reason, "safety_profile_update.reason")?;
         self.validate_not_future_skewed(
             request.occurred_at_unix,
@@ -3705,7 +4139,7 @@ impl InventoryRepository for InMemoryInventoryStore {
                 existing_revision,
                 &request.profile,
                 proposed_digest,
-                &request.actor,
+                &actor_principal,
                 trusted_now,
                 &empty_batch,
                 &empty_batch,
@@ -3734,10 +4168,9 @@ impl InventoryRepository for InMemoryInventoryStore {
                 adj.expires_at_unix,
             );
             format!(
-                "safety profile criticality {} -> {} by {} (adjudicated by {} [{}]: {}): {}",
+                "safety profile criticality {} -> {} by {actor_principal} (adjudicated by {} [{}]: {}): {}",
                 old_criticality.as_str(),
                 new_criticality.as_str(),
-                request.actor,
                 adj.approver,
                 verified.auth_evidence_ref(),
                 adj.justification,
@@ -3745,10 +4178,9 @@ impl InventoryRepository for InMemoryInventoryStore {
             )
         } else {
             format!(
-                "safety profile criticality {} -> {} by {}: {}",
+                "safety profile criticality {} -> {} by {actor_principal}: {}",
                 old_criticality.as_str(),
                 new_criticality.as_str(),
-                request.actor,
                 request.reason
             )
         };
@@ -3766,7 +4198,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         state.record_history(
             &asset_id,
             IdentityHistoryAction::SafetyProfileUpdated,
-            request.actor,
+            actor_principal,
             request.occurred_at_unix,
             detail.clone(),
             BTreeSet::new(),
@@ -3848,12 +4280,25 @@ impl InventoryRepository for InMemoryInventoryStore {
             }
         }
 
+        let issuer_authorized = if let Some(profile) = state.safety_profiles.get(&inner.asset_id) {
+            profile.is_authorized_property_issuer(inner.property, &inner.issuer)
+                || profile
+                    .required_additional_sources
+                    .get(&inner.source_id)
+                    .is_some_and(|issuers| issuers.contains(&inner.issuer))
+                || state.tenant_safety_authorities.contains(&inner.issuer)
+        } else {
+            state.tenant_safety_authorities.contains(&inner.issuer)
+        };
+        if !issuer_authorized {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety assertion issuer is not authorized for this asset or property",
+            ));
+        }
+
         let asset_id = inner.asset_id.clone();
-        let key: SafetyAssertionKey = (
-            inner.property,
-            inner.issuer.clone(),
-            inner.source_id.clone(),
-        );
+        let issuer = inner.issuer.clone();
+        let key: SafetyAssertionKey = (inner.property, issuer.clone(), inner.source_id.clone());
         let max_age_secs = state
             .safety_profiles
             .get(&asset_id)
@@ -3886,10 +4331,48 @@ impl InventoryRepository for InMemoryInventoryStore {
             return Ok(());
         }
 
+        let issuer_count = entries
+            .keys()
+            .filter(|(_, existing_issuer, _)| existing_issuer == &issuer)
+            .count();
+        if issuer_count >= MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET {
+            if let Some(max_age) = max_age_secs {
+                entries.retain(|(_, existing_issuer, _), stored| {
+                    existing_issuer != &issuer
+                        || stored.assertion().value != SafetyValue::Safe
+                        || trusted_now.saturating_sub(stored.assertion().observed_at_unix)
+                            <= max_age
+                });
+            }
+            let remaining_issuer_count = entries
+                .keys()
+                .filter(|(_, existing_issuer, _)| existing_issuer == &issuer)
+                .count();
+            if remaining_issuer_count >= MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET {
+                let oldest_issuer_safe_key = entries
+                    .iter()
+                    .filter(|((_, existing_issuer, _), stored)| {
+                        existing_issuer == &issuer && stored.assertion().value == SafetyValue::Safe
+                    })
+                    .min_by_key(|(k, stored)| (stored.assertion().observed_at_unix, *k))
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest_issuer_safe_key else {
+                    return Err(InventoryError::LimitExceeded {
+                        limit: "asset.safety_assertions_per_issuer",
+                        max: MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET,
+                        found: remaining_issuer_count.saturating_add(1),
+                    });
+                };
+                entries.remove(&evict_key);
+            }
+        }
+
         if entries.len() >= MAX_SAFETY_ASSERTIONS_PER_ASSET {
             if let Some(max_age) = max_age_secs {
                 entries.retain(|_, stored| {
-                    trusted_now.saturating_sub(stored.assertion().observed_at_unix) <= max_age
+                    stored.assertion().value != SafetyValue::Safe
+                        || trusted_now.saturating_sub(stored.assertion().observed_at_unix)
+                            <= max_age
                 });
             }
             if entries.len() >= MAX_SAFETY_ASSERTIONS_PER_ASSET {
@@ -3967,6 +4450,11 @@ impl InventoryRepository for InMemoryInventoryStore {
         }
 
         state.prune_expired_overrides(trusted_now);
+        let override_may_be_used = request.intrusion == ActionIntrusion::Intrusive
+            && state
+                .safety_profiles
+                .get(request.asset_id)
+                .is_some_and(|profile| profile.criticality.is_passive_only_default());
         if let Some(grant) = request.override_grant.as_ref() {
             if state
                 .consumed_override_ids
@@ -3984,7 +4472,9 @@ impl InventoryRepository for InMemoryInventoryStore {
                     "safety override authentication evidence reference has already been consumed",
                 ));
             }
-            state.check_consumed_overrides_capacity(1)?;
+            if override_may_be_used {
+                state.check_consumed_overrides_capacity(1)?;
+            }
         }
 
         let decision = if let Some(profile) = state.safety_profiles.get(request.asset_id) {
@@ -4039,6 +4529,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         };
 
         if decision == SafetyDecision::Allow
+            && override_may_be_used
             && let Some(grant) = request.override_grant
         {
             state.consume_override(
@@ -4405,7 +4896,7 @@ impl InventoryRepository for InMemoryInventoryStore {
 #[cfg(test)]
 mod capacity_unit_tests {
     use super::*;
-    use crate::safety::QuarantineClearanceAdjudicationVerifier;
+    use crate::safety::{QuarantineClearanceAdjudicationVerifier, SafetyRequesterAuthenticator};
 
     #[test]
     fn tenant_state_capacity_guards_enforce_hard_bounds() -> Result<(), InventoryError> {
@@ -4691,6 +5182,19 @@ mod capacity_unit_tests {
                 Ok(())
             }
         }
+        impl SafetyRequesterAuthenticator for AcceptAll {
+            fn authenticate_safety_requester(
+                &self,
+                _tenant_id: &TenantId,
+                _principal: &PrincipalId,
+                _auth_evidence_ref: &str,
+            ) -> Result<(), InventoryError> {
+                Ok(())
+            }
+        }
+        let auth_actor = |proof: &str| {
+            AuthenticatedRequester::authenticate(tenant.clone(), actor.clone(), proof, &AcceptAll)
+        };
 
         let make_alias = |value: &str, from: u64, until: Option<u64>| {
             VerifiedExternalIdAlias::verify_authoritative(
@@ -4740,12 +5244,11 @@ mod capacity_unit_tests {
 
         // Directly seed overlapping authoritative alias into a2 to exercise defense-in-depth
         // quarantine paths even if storage ever loaded pre-existing colliding records.
-        if let Some(asset_a2) = store
-            .tenants
-            .get_mut(&tenant)
-            .and_then(|st| st.assets.get_mut(&a2))
-        {
-            asset_a2.asset_mut().aliases.push(shared_corr.clone());
+        if let Some(st) = store.tenants.get_mut(&tenant) {
+            if let Some(asset_a2) = st.assets.get_mut(&a2) {
+                asset_a2.asset_mut().aliases.push(shared_corr.clone());
+            }
+            st.rebuild_authoritative_alias_index();
         }
 
         let corr_outcome = store.correlate_or_register_asset(AssetObservationRequest {
@@ -4771,6 +5274,7 @@ mod capacity_unit_tests {
                 tenant_id: tenant.clone(),
                 asset_id: a1.clone(),
                 acknowledged_quarantine_peers: BTreeSet::from([a2]),
+                requested_by: actor.clone(),
                 approver,
                 issued_at_unix: now,
                 expires_at_unix: now + 3_600,
@@ -4783,7 +5287,7 @@ mod capacity_unit_tests {
             store.clear_quarantine(ClearQuarantineRequest {
                 tenant_id: tenant.clone(),
                 asset_id: a1,
-                actor: actor.clone(),
+                actor: auth_actor("clear-actor-proof-1")?,
                 occurred_at_unix: now + 10,
                 reason: "still colliding".to_owned(),
                 adjudication: clear_adj,
@@ -4823,14 +5327,13 @@ mod capacity_unit_tests {
             actor: actor.clone(),
             observed_at_unix: now,
         })?;
-        if let Some(peer) = store
-            .tenants
-            .get_mut(&tenant)
-            .and_then(|st| st.assets.get_mut(&m_peer))
-        {
-            peer.asset_mut()
-                .aliases
-                .push(make_alias("cert-seeded-merge", now - 10, None)?);
+        if let Some(st) = store.tenants.get_mut(&tenant) {
+            if let Some(peer) = st.assets.get_mut(&m_peer) {
+                peer.asset_mut()
+                    .aliases
+                    .push(make_alias("cert-seeded-merge", now - 10, None)?);
+            }
+            st.rebuild_authoritative_alias_index();
         }
         clock.set(now + 30);
         let merged = store.adjudicate_merge(MergeAdjudicationRequest {
@@ -4838,9 +5341,10 @@ mod capacity_unit_tests {
             survivor_asset_id: m_surv,
             retired_asset_ids: BTreeSet::from([m_ret]),
             carry_aliases: true,
-            actor: actor.clone(),
+            actor: auth_actor("merge-actor-proof-1")?,
             occurred_at_unix: now + 30,
             reason: "merge seeded collision".to_owned(),
+            merge_adjudication: None,
             safety_reconciliation: None,
         })?;
         assert_eq!(merged.lifecycle_state, AssetLifecycleState::Quarantined);
@@ -4877,16 +5381,15 @@ mod capacity_unit_tests {
             actor: actor.clone(),
             observed_at_unix: now + 30,
         })?;
-        if let Some(peer) = store
-            .tenants
-            .get_mut(&tenant)
-            .and_then(|st| st.assets.get_mut(&s_peer))
-        {
-            peer.asset_mut().aliases.push(make_alias(
-                "cert-seeded-split",
-                now - 10,
-                Some(now + 500),
-            )?);
+        if let Some(st) = store.tenants.get_mut(&tenant) {
+            if let Some(peer) = st.assets.get_mut(&s_peer) {
+                peer.asset_mut().aliases.push(make_alias(
+                    "cert-seeded-split",
+                    now - 10,
+                    Some(now + 500),
+                )?);
+            }
+            st.rebuild_authoritative_alias_index();
         }
         clock.set(now + 200);
         let split_new = store.adjudicate_split(SplitAdjudicationRequest {

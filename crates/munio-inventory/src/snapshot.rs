@@ -609,6 +609,11 @@ impl InventorySnapshot {
 }
 
 /// Cryptographic or mTLS transport authentication port enforced at snapshot admission.
+///
+/// # Composition Contract
+///
+/// Implementations are trusted composition-root ports selected once during application
+/// construction and MUST NOT be caller-selectable across untrusted boundaries.
 pub trait SnapshotAuthenticator {
     /// Verify transport identity or cryptographic signature binding `snapshot` to
     /// `auth_evidence_ref`.
@@ -648,10 +653,17 @@ pub struct AuthenticatedSnapshot {
 }
 
 impl AuthenticatedSnapshot {
-    /// Authenticate and validate `snapshot` against `now_unix`, returning an
-    /// [`AuthenticatedSnapshot`] proof only when `auth` is [`SnapshotAuthStatus::Verified`],
+    /// Authenticate and validate `snapshot` against a trusted `now_unix` clock reading, returning
+    /// an [`AuthenticatedSnapshot`] proof only when `auth` is [`SnapshotAuthStatus::Verified`],
     /// `snapshot.validate_at(now_unix)` succeeds (including forward clock-skew checks), and
     /// `authenticator.authenticate_snapshot(&snapshot, &auth_evidence_ref)` succeeds.
+    ///
+    /// # Clock Trust Contract
+    ///
+    /// `now_unix` MUST be read from a trusted server clock, never from untrusted caller input.
+    /// Repository admission (`InventoryRepository::ingest_snapshot`) and live projection
+    /// (`InventoryRepository::project_live_snapshot_to_ocsf`) independently revalidate
+    /// `collected_at_unix` against the repository's configured `InventoryClock`.
     ///
     /// # Errors
     ///
@@ -769,6 +781,16 @@ impl InventoryEvidenceSignature {
 ///   produces a distinct `record_id` and distinct OCSF `metadata.uid`, and
 /// - re-projecting identical authenticated snapshot content is deterministic.
 ///
+/// # Downstream Envelope Deduplication Contract
+///
+/// `record_id` identifies the logical inventory **observation** `(tenant_id, asset_id,
+/// snapshot_id, snapshot_digest)` rather than a specific signing envelope. Downstream sinks
+/// ingesting multiple authenticated envelopes for the same observation (for example both a
+/// server-signed and a self-mode-signed envelope, or re-signing under key rotation) MUST NOT
+/// overwrite an existing envelope solely by `record_id`; instead they MUST retain multiple
+/// verified envelopes per observation or key stored envelope rows by
+/// `(record_id, authority.source, signature.signer, signature.digest)`.
+///
 /// # Errors
 ///
 /// Returns [`InventoryError::NilTenant`] if `tenant_id` is nil, [`InventoryError::InvalidField`]
@@ -805,7 +827,16 @@ pub fn derive_inventory_evidence_record_id(
     Ok(format!("h2:{asset_id}:{}", digest.to_hex()))
 }
 
-/// Build an Evidence 0.2 `inventory-observation` JSON object for `asset` and `snapshot`.
+/// Build a historical point-in-time Evidence 0.2 `inventory-observation` JSON object for `asset`
+/// and `snapshot`.
+///
+/// # Historical Snapshot & Clock Semantics
+///
+/// This helper checks the lifecycle state recorded in `asset` at the moment `StoredAssetView` was
+/// queried and does not re-read live repository state or recheck `snapshot.collected_at_unix`
+/// against a repository clock. Callers enforcing **current live** quarantine/retirement
+/// eligibility and trusted repository clock skew MUST use
+/// `InventoryRepository::build_live_inventory_evidence_record`.
 ///
 /// # Errors
 ///
@@ -954,6 +985,13 @@ pub fn build_inventory_evidence_record(
 /// Project an [`AuthenticatedSnapshot`] into a pinned OCSF 1.10.0 Device Inventory Info
 /// (class `5001`) projection via `munio-evidence` after authenticating the Evidence 0.2 record
 /// signature with `verifier`.
+///
+/// # Historical Snapshot & Clock Semantics
+///
+/// This helper evaluates the point-in-time `StoredAssetView` lifecycle state and assumes the
+/// caller supplied a trusted clock when constructing `snapshot`. Callers enforcing **current
+/// live** quarantine/retirement eligibility and repository clock validation MUST use
+/// `InventoryRepository::project_live_snapshot_to_ocsf`.
 ///
 /// # Errors
 ///

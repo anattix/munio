@@ -31,6 +31,10 @@ pub const MAX_GRAPH_NODES: usize = 2048;
 /// properties or edge evidence references never fail canonical serialization.
 pub const MAX_GRAPH_EDGES: usize = 4096;
 
+/// Maximum raw UTF-8 byte length permitted for an imported OpenGraph JSON payload prior to
+/// MCJ-1 parsing (guards against linear scanning of oversized or whitespace-padded inputs).
+pub const MAX_OPENGRAPH_JSON_BYTES: usize = 4 * 1024 * 1024;
+
 /// Maximum evidence references attached to a single relationship edge.
 pub const MAX_EVIDENCE_REFS_PER_EDGE: usize = 32;
 
@@ -644,6 +648,13 @@ pub fn import_opengraph_json(
 ) -> Result<OpenGraphDocument, InventoryError> {
     if expected_tenant.is_nil() {
         return Err(InventoryError::NilTenant);
+    }
+    if raw_json.len() > MAX_OPENGRAPH_JSON_BYTES {
+        return Err(InventoryError::LimitExceeded {
+            limit: "opengraph.raw_json_bytes",
+            max: MAX_OPENGRAPH_JSON_BYTES,
+            found: raw_json.len(),
+        });
     }
     let parsed = parse_json(raw_json)
         .map_err(|_| InventoryError::GraphFormat("invalid JSON syntax or MCJ-1 limits exceeded"))?;

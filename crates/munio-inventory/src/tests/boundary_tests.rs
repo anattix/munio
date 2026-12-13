@@ -451,9 +451,10 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             survivor_asset_id: a1.clone(),
             retired_asset_ids: BTreeSet::from([a2.clone()]),
             carry_aliases: false,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&missing_tenant, actor.clone())?,
             occurred_at_unix: now + 2,
             reason: "missing tenant".to_owned(),
+            merge_adjudication: None,
             safety_reconciliation: None,
         }),
         Err(InventoryError::AssetNotFound(_))
@@ -464,9 +465,10 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             survivor_asset_id: missing_asset.clone(),
             retired_asset_ids: BTreeSet::from([a2.clone()]),
             carry_aliases: false,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 2,
             reason: "missing survivor".to_owned(),
+            merge_adjudication: None,
             safety_reconciliation: None,
         }),
         Err(InventoryError::AssetNotFound(_))
@@ -477,9 +479,10 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             survivor_asset_id: a1.clone(),
             retired_asset_ids: BTreeSet::from([missing_asset.clone()]),
             carry_aliases: false,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 2,
             reason: "missing retired".to_owned(),
+            merge_adjudication: None,
             safety_reconciliation: None,
         }),
         Err(InventoryError::AssetNotFound(_))
@@ -516,9 +519,10 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             survivor_asset_id: a_full_1,
             retired_asset_ids: BTreeSet::from([a_full_2]),
             carry_aliases: true,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 3,
             reason: "overflow aliases".to_owned(),
+            merge_adjudication: None,
             safety_reconciliation: None,
         }),
         Err(InventoryError::LimitExceeded {
@@ -532,9 +536,10 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
         survivor_asset_id: a1.clone(),
         retired_asset_ids: BTreeSet::from([a2.clone()]),
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         occurred_at_unix: now + 4,
         reason: "carry aliases".to_owned(),
+        merge_adjudication: None,
         safety_reconciliation: None,
     })?;
     assert_eq!(merged.aliases.len(), 2);
@@ -1295,9 +1300,10 @@ fn exact_boundary_and_mutation_guards() -> TestResult {
         survivor_asset_id: m_surv,
         retired_asset_ids: BTreeSet::from([m_ret]),
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&tenant, actor.clone())?,
         occurred_at_unix: 340,
         reason: "Exact alias capacity merge".to_owned(),
+        merge_adjudication: None,
         safety_reconciliation: None,
     })?;
     assert_eq!(merged.aliases.len(), MAX_ALIASES_PER_ASSET);
@@ -1736,15 +1742,35 @@ fn mutation_boundary_and_quarantine_edge_invariants() -> TestResult {
         actor: actor.clone(),
         observed_at_unix: now + 20,
     })?;
+    let board = principal("quarantine-board@hospital.example")?;
+    bootstrap_authorities(
+        &mut store,
+        &t,
+        BTreeSet::from([board.clone()]),
+        actor.clone(),
+        now + 20,
+    )?;
     let _ = store.drain_outbox(&t)?;
+    let merged_same_adj = verify_merge_adjudication(
+        &t,
+        &a_surv,
+        BTreeSet::from([a_ret1.clone()]),
+        BTreeSet::from([a_surv.clone()]),
+        BTreeSet::from([a_peer1.clone(), a_peer2.clone()]),
+        actor.clone(),
+        board.clone(),
+        "approved merge of clean retired into quarantined survivor",
+        store.trusted_now_unix(),
+    )?;
     let merged_same = store.adjudicate_merge(MergeAdjudicationRequest {
         tenant_id: t.clone(),
         survivor_asset_id: a_surv.clone(),
         retired_asset_ids: BTreeSet::from([a_ret1]),
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 30,
         reason: "merge clean retired into quarantined survivor".to_owned(),
+        merge_adjudication: Some(merged_same_adj),
         safety_reconciliation: None,
     })?;
     assert_eq!(
@@ -1765,14 +1791,26 @@ fn mutation_boundary_and_quarantine_edge_invariants() -> TestResult {
 
     // Now retire a_peer2 via merge into a_surv while leaving a_peer1 live, then split a_surv:
     // live_quarantine_peers must include ONLY live a_peer1 and exclude retired a_peer2!
+    let retire_peer2_adj = verify_merge_adjudication(
+        &t,
+        &a_surv,
+        BTreeSet::from([a_peer2.clone()]),
+        BTreeSet::from([a_surv.clone(), a_peer2.clone()]),
+        BTreeSet::from([a_surv.clone(), a_peer1.clone(), a_peer2.clone()]),
+        actor.clone(),
+        board,
+        "approved merge retiring peer2 into quarantined survivor",
+        store.trusted_now_unix(),
+    )?;
     let _ = store.adjudicate_merge(MergeAdjudicationRequest {
         tenant_id: t.clone(),
         survivor_asset_id: a_surv.clone(),
         retired_asset_ids: BTreeSet::from([a_peer2.clone()]),
         carry_aliases: false,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 35,
         reason: "retire peer2 leaving peer1 live".to_owned(),
+        merge_adjudication: Some(retire_peer2_adj),
         safety_reconciliation: None,
     })?;
     let a_split_q = asset_id(0x89)?;
@@ -2025,6 +2063,7 @@ fn trusted_clock_enforces_future_skew_across_mutations_and_ingests() -> TestResu
         &store,
         &t,
         &skew_board,
+        actor.clone(),
         platform_root_authority()?,
         "future skewed authority bootstrap",
         now,
@@ -2033,7 +2072,7 @@ fn trusted_clock_enforces_future_skew_across_mutations_and_ingests() -> TestResu
         store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
             tenant_id: t.clone(),
             authorities: skew_board,
-            actor,
+            actor: auth_requester_principal(&t, actor)?,
             occurred_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS + 1,
             reason: "future skewed authority bootstrap".to_owned(),
             adjudication: skew_adj,
@@ -2200,18 +2239,25 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
     assert_eq!(page.edge_count, 2);
     assert_eq!(page.next_edge_cursor, OpenGraphPageCursor::Exhausted);
 
-    // 5. Merge edge evidence dedup allows exact MAX_EVIDENCE_REFS_PER_EDGE
-    //    and fails closed when merged refs strictly exceed MAX_EVIDENCE_REFS_PER_EDGE
+    // 5. Merge edge evidence coalesces up to exact MAX_EVIDENCE_REFS_PER_EDGE and preserves
+    //    rewritten edges separately (no merge DoS, no evidence loss) when combined refs exceed cap
     store.adjudicate_merge(MergeAdjudicationRequest {
         tenant_id: t.clone(),
         survivor_asset_id: a1.clone(),
         retired_asset_ids: BTreeSet::from([a2]),
         carry_aliases: false,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now,
         reason: "exact max evidence refs merge".to_owned(),
+        merge_adjudication: None,
         safety_reconciliation: None,
     })?;
+    let rels_after_exact = store.list_relationships(&t)?;
+    assert_eq!(rels_after_exact.len(), 1);
+    assert_eq!(
+        rels_after_exact[0].evidence_refs.len(),
+        MAX_EVIDENCE_REFS_PER_EDGE
+    );
     store.add_relationship(Relationship {
         tenant_id: t.clone(),
         edge_id: "edge-shared-3".to_owned(),
@@ -2221,23 +2267,24 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
         evidence_refs: make_refs("ev-a3", 2),
         observed_at_unix: now,
     })?;
-    assert!(matches!(
-        store.adjudicate_merge(MergeAdjudicationRequest {
-            tenant_id: t.clone(),
-            survivor_asset_id: a1.clone(),
-            retired_asset_ids: BTreeSet::from([a3]),
-            carry_aliases: false,
-            actor,
-            occurred_at_unix: now,
-            reason: "overflow evidence refs merge".to_owned(),
-            safety_reconciliation: None,
-        }),
-        Err(InventoryError::LimitExceeded {
-            limit: "relationship.evidence_refs",
-            max: MAX_EVIDENCE_REFS_PER_EDGE,
-            found,
-        }) if found == MAX_EVIDENCE_REFS_PER_EDGE + 2
-    ));
+    store.adjudicate_merge(MergeAdjudicationRequest {
+        tenant_id: t.clone(),
+        survivor_asset_id: a1.clone(),
+        retired_asset_ids: BTreeSet::from([a3]),
+        carry_aliases: false,
+        actor: auth_requester_principal(&t, actor.clone())?,
+        occurred_at_unix: now,
+        reason: "overflow evidence refs merge preserves separate edge".to_owned(),
+        merge_adjudication: None,
+        safety_reconciliation: None,
+    })?;
+    let rels_after_overflow = store.list_relationships(&t)?;
+    assert_eq!(rels_after_overflow.len(), 2);
+    assert!(rels_after_overflow.iter().all(|r| {
+        r.source == RelationshipEndpoint::Asset(a1.clone())
+            && r.target == RelationshipEndpoint::Service("svc-shared".to_owned())
+            && r.evidence_refs.len() <= MAX_EVIDENCE_REFS_PER_EDGE
+    }));
 
     // 6. SafetyProfileAdjudication exact MAX_ADJUDICATION_TTL_SECS boundary succeeds
     let profile_verifier = AcceptingSafetyProfileAdjudicationVerifier {
@@ -2255,6 +2302,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
             previous_criticality: DeviceCriticality::Unknown,
             proposed_criticality: DeviceCriticality::Standard,
             proposed_profile_digest: p_digest,
+            requested_by: actor.clone(),
             approver: board.clone(),
             issued_at_unix: now,
             expires_at_unix: now + MAX_ADJUDICATION_TTL_SECS,
@@ -2278,6 +2326,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
                 previous_authorities_revision: 0,
                 previous_authorities_digest: auth_digest,
                 proposed_authorities_digest: auth_digest,
+                requested_by: actor.clone(),
                 approver: board.clone(),
                 issued_at_unix: now,
                 expires_at_unix: now,
@@ -2298,6 +2347,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
             previous_authorities_revision: 0,
             previous_authorities_digest: auth_digest,
             proposed_authorities_digest: auth_digest,
+            requested_by: actor.clone(),
             approver: board.clone(),
             issued_at_unix: now,
             expires_at_unix: now + MAX_ADJUDICATION_TTL_SECS,
@@ -2314,6 +2364,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
                 previous_authorities_revision: 0,
                 previous_authorities_digest: auth_digest,
                 proposed_authorities_digest: auth_digest,
+                requested_by: actor,
                 approver: board,
                 issued_at_unix: now,
                 expires_at_unix: now + MAX_ADJUDICATION_TTL_SECS + 2,
@@ -2347,6 +2398,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         &unconfigured_store,
         &t,
         &BTreeSet::from([board.clone()]),
+        actor.clone(),
         root.clone(),
         "no platform bootstrap configured",
         now,
@@ -2356,7 +2408,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
             TenantSafetyAuthoritiesUpdateRequest {
                 tenant_id: t.clone(),
                 authorities: BTreeSet::from([board.clone()]),
-                actor: actor.clone(),
+                actor: auth_requester_principal(&t, actor.clone())?,
                 occurred_at_unix: now,
                 reason: "unconfigured platform root".to_owned(),
                 adjudication: bad_boot_adj,
@@ -2369,6 +2421,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         &unconfigured_store,
         &t,
         &BTreeSet::from([board.clone()]),
+        actor.clone(),
         root.clone(),
         "no platform bootstrap configured on set",
         now,
@@ -2377,7 +2430,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         unconfigured_store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
             tenant_id: t.clone(),
             authorities: BTreeSet::from([board.clone()]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "unconfigured set".to_owned(),
             adjudication: bad_set_adj,
@@ -2400,6 +2453,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         &store,
         &t,
         &BTreeSet::from([board.clone()]),
+        actor.clone(),
         root.clone(),
         "implicit tenant rejected",
         now,
@@ -2408,7 +2462,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
             tenant_id: t.clone(),
             authorities: BTreeSet::from([board.clone()]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "implicit tenant".to_owned(),
             adjudication: implicit_adj,
@@ -2452,6 +2506,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         &store,
         &t,
         &BTreeSet::from([board.clone(), board_alt]),
+        actor.clone(),
         board.clone(),
         "noop authority rotation",
         now,
@@ -2460,7 +2515,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
             tenant_id: t.clone(),
             authorities: BTreeSet::from([board.clone(), principal("board-alt@hospital.example")?,]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "noop rotation".to_owned(),
             adjudication: noop_rot_adj,
@@ -2474,6 +2529,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         &store,
         &t_atomic,
         &BTreeSet::from([board.clone()]),
+        actor.clone(),
         board.clone(),
         "unauthorized bootstrapper",
         now,
@@ -2482,7 +2538,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
             tenant_id: t_atomic.clone(),
             authorities: BTreeSet::from([board.clone()]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t_atomic, actor.clone())?,
             occurred_at_unix: now,
             reason: "unauthorized atomic provision".to_owned(),
             adjudication: bad_atomic_adj,
@@ -2495,6 +2551,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         &store,
         &t_atomic,
         &BTreeSet::from([board.clone()]),
+        actor.clone(),
         root.clone(),
         "valid atomic provision",
         now,
@@ -2502,7 +2559,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
     store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
         tenant_id: t_atomic.clone(),
         authorities: BTreeSet::from([board.clone()]),
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t_atomic, actor.clone())?,
         occurred_at_unix: now,
         reason: "valid atomic provision".to_owned(),
         adjudication: ok_atomic_adj,
@@ -2514,15 +2571,16 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         &store,
         &t_atomic,
         &BTreeSet::from([board.clone()]),
+        actor.clone(),
         root.clone(),
         "duplicate atomic provision",
         now,
     )?;
     assert!(matches!(
         store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
-            tenant_id: t_atomic,
+            tenant_id: t_atomic.clone(),
             authorities: BTreeSet::from([board]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t_atomic, actor.clone())?,
             occurred_at_unix: now,
             reason: "duplicate atomic provision".to_owned(),
             adjudication: dup_atomic_adj,
@@ -2543,6 +2601,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         &store,
         &t_bounds,
         &exact_max_set,
+        actor.clone(),
         root.clone(),
         "over max authorities",
         now,
@@ -2551,7 +2610,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
             tenant_id: t_bounds.clone(),
             authorities: over_max_set,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t_bounds, actor.clone())?,
             occurred_at_unix: now,
             reason: "over max".to_owned(),
             adjudication: over_adj,
@@ -2565,6 +2624,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         &store,
         &t_bounds,
         &exact_max_set,
+        actor.clone(),
         root,
         "exact max authorities on existing rev 0 tenant",
         now,
@@ -2572,7 +2632,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
     store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
         tenant_id: t_bounds.clone(),
         authorities: exact_max_set,
-        actor,
+        actor: auth_requester_principal(&t_bounds, actor)?,
         occurred_at_unix: now,
         reason: "exact max".to_owned(),
         adjudication: exact_adj,

@@ -705,9 +705,10 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
         survivor_asset_id: a2.clone(),
         retired_asset_ids: retired,
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: 230,
         reason: "confirmed same hardware via CMDB".to_owned(),
+        merge_adjudication: None,
         safety_reconciliation: None,
     })?;
     assert_eq!(merged.aliases.len(), 3);
@@ -721,9 +722,10 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
             survivor_asset_id: a2.clone(),
             retired_asset_ids: BTreeSet::new(),
             carry_aliases: false,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: 231,
             reason: "empty".to_owned(),
+            merge_adjudication: None,
             safety_reconciliation: None,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -736,9 +738,10 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
             survivor_asset_id: a2.clone(),
             retired_asset_ids: self_set,
             carry_aliases: false,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: 231,
             reason: "self".to_owned(),
+            merge_adjudication: None,
             safety_reconciliation: None,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -941,9 +944,10 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         survivor_asset_id: a2.clone(),
         retired_asset_ids: BTreeSet::from([a1]),
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 30,
         reason: "Promote verified alias onto survivor".to_owned(),
+        merge_adjudication: None,
         safety_reconciliation: None,
     })?;
     let promoted = merged
@@ -994,9 +998,10 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         survivor_asset_id: a2,
         retired_asset_ids: BTreeSet::from([a3]),
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 40,
         reason: "Authoritative survivor must not downgrade to retired weak alias".to_owned(),
+        merge_adjudication: None,
         safety_reconciliation: None,
     })?;
     let kept_auth = merged_rev
@@ -1102,13 +1107,14 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         observed_at_unix: now + 48,
     })?;
     let weak_merged = store.adjudicate_merge(MergeAdjudicationRequest {
-        tenant_id: t,
+        tenant_id: t.clone(),
         survivor_asset_id: a6,
         retired_asset_ids: BTreeSet::from([a7]),
         carry_aliases: true,
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         occurred_at_unix: now + 49,
         reason: "Survivor weak alias must not be overwritten by retired weak alias".to_owned(),
+        merge_adjudication: None,
         safety_reconciliation: None,
     })?;
     let preserved_weak = weak_merged
@@ -1180,15 +1186,36 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
         Err(InventoryError::AssetQuarantined(_))
     ));
 
+    let board = principal("quarantine-board@hospital.example")?;
+    bootstrap_authorities(
+        &mut store,
+        &t,
+        BTreeSet::from([board.clone()]),
+        actor.clone(),
+        now,
+    )?;
+
     // Partial merge retiring ONLY a2 into a1 leaves a3 unresolved -> survivor a1 MUST stay Quarantined
+    let partial_adj = verify_merge_adjudication(
+        &t,
+        &a1,
+        BTreeSet::from([a2.clone()]),
+        BTreeSet::from([a1.clone(), a2.clone()]),
+        BTreeSet::from([a1.clone(), a2.clone(), a3.clone()]),
+        actor.clone(),
+        board.clone(),
+        "approved partial quarantine merge of a2 into a1",
+        store.trusted_now_unix(),
+    )?;
     let partial = store.adjudicate_merge(MergeAdjudicationRequest {
         tenant_id: t.clone(),
         survivor_asset_id: a1.clone(),
         retired_asset_ids: BTreeSet::from([a2.clone()]),
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 10,
         reason: "Merge a2 into a1 while a3 still unresolved".to_owned(),
+        merge_adjudication: Some(partial_adj),
         safety_reconciliation: None,
     })?;
     assert_eq!(partial.lifecycle_state, AssetLifecycleState::Quarantined);
@@ -1200,9 +1227,10 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             survivor_asset_id: a2.clone(),
             retired_asset_ids: BTreeSet::from([a1.clone()]),
             carry_aliases: false,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now + 14,
             reason: "Retry retired survivor".to_owned(),
+            merge_adjudication: None,
             safety_reconciliation: None,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -1215,9 +1243,10 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             survivor_asset_id: a1.clone(),
             retired_asset_ids: BTreeSet::from([a2.clone()]),
             carry_aliases: false,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now + 15,
             reason: "Retry retired asset".to_owned(),
+            merge_adjudication: None,
             safety_reconciliation: None,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -1277,14 +1306,26 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
     ));
 
     // Now merge the remaining peer a3 into a1 -> all peers resolved -> a1 returns to Active
+    let resolved_adj = verify_merge_adjudication(
+        &t,
+        &a1,
+        BTreeSet::from([a3.clone()]),
+        BTreeSet::from([a1.clone(), a3.clone()]),
+        BTreeSet::from([a1.clone(), a3.clone()]),
+        actor.clone(),
+        board.clone(),
+        "approved final quarantine merge of a3 into a1",
+        store.trusted_now_unix(),
+    )?;
     let resolved = store.adjudicate_merge(MergeAdjudicationRequest {
         tenant_id: t.clone(),
         survivor_asset_id: a1.clone(),
         retired_asset_ids: BTreeSet::from([a3]),
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 20,
         reason: "Merge final peer a3 into a1".to_owned(),
+        merge_adjudication: Some(resolved_adj),
         safety_reconciliation: None,
     })?;
     assert_eq!(resolved.lifecycle_state, AssetLifecycleState::Active);
@@ -1327,14 +1368,26 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
         CorrelationOutcome::QuarantinedAmbiguous { .. }
     ));
     // Merge q2 into q1 -> q3 and q4 remain -> q1 stays Quarantined AND keeps peers {q3, q4}
+    let first_merge_adj = verify_merge_adjudication(
+        &t,
+        &q1,
+        BTreeSet::from([q2.clone()]),
+        BTreeSet::from([q1.clone(), q2.clone()]),
+        BTreeSet::from([q1.clone(), q2.clone(), q3.clone(), q4.clone()]),
+        actor.clone(),
+        board.clone(),
+        "approved first of four quarantine merge",
+        store.trusted_now_unix(),
+    )?;
     let first_merge = store.adjudicate_merge(MergeAdjudicationRequest {
         tenant_id: t.clone(),
         survivor_asset_id: q1.clone(),
         retired_asset_ids: BTreeSet::from([q2]),
         carry_aliases: false,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: q_now + 1,
         reason: "Merge first of four".to_owned(),
+        merge_adjudication: Some(first_merge_adj),
         safety_reconciliation: None,
     })?;
     assert_eq!(
@@ -1342,14 +1395,26 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
         AssetLifecycleState::Quarantined
     );
     // Merge q3 into q1 -> q4 STILL remains -> q1 MUST still stay Quarantined (proves peers were not cleared!)
+    let second_merge_adj = verify_merge_adjudication(
+        &t,
+        &q1,
+        BTreeSet::from([q3.clone()]),
+        BTreeSet::from([q1.clone(), q3.clone()]),
+        BTreeSet::from([q1.clone(), q3.clone(), q4.clone()]),
+        actor.clone(),
+        board.clone(),
+        "approved second of four quarantine merge",
+        store.trusted_now_unix(),
+    )?;
     let second_merge = store.adjudicate_merge(MergeAdjudicationRequest {
         tenant_id: t.clone(),
         survivor_asset_id: q1.clone(),
         retired_asset_ids: BTreeSet::from([q3]),
         carry_aliases: false,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: q_now + 2,
         reason: "Merge second of four".to_owned(),
+        merge_adjudication: Some(second_merge_adj),
         safety_reconciliation: None,
     })?;
     assert_eq!(
@@ -1374,14 +1439,26 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
         observed_at_unix: q_now + 3,
     })?;
     // Merging final peer q4 into q1 at q_now + 10: q_ext only shares EXPIRED q-c1 and weak/non-overlapping aliases -> q1 clears to Active!
+    let third_merge_adj = verify_merge_adjudication(
+        &t,
+        &q1,
+        BTreeSet::from([q4.clone()]),
+        BTreeSet::from([q1.clone(), q4.clone()]),
+        BTreeSet::from([q1.clone(), q4.clone()]),
+        actor.clone(),
+        board.clone(),
+        "approved final peer merge of q4 into q1",
+        store.trusted_now_unix(),
+    )?;
     let third_merge = store.adjudicate_merge(MergeAdjudicationRequest {
         tenant_id: t.clone(),
         survivor_asset_id: q1,
         retired_asset_ids: BTreeSet::from([q4]),
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: q_now + 10,
         reason: "Resolve final peer when external alias is expired".to_owned(),
+        merge_adjudication: Some(third_merge_adj),
         safety_reconciliation: None,
     })?;
     assert_eq!(third_merge.lifecycle_state, AssetLifecycleState::Active);
@@ -1495,14 +1572,26 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
         actor: actor.clone(),
         observed_at_unix: r_now + 6,
     })?;
+    let s_merged_adj = verify_merge_adjudication(
+        &t,
+        &s1,
+        BTreeSet::from([s2.clone()]),
+        BTreeSet::from([s1.clone(), s2.clone()]),
+        BTreeSet::from([s1.clone(), s2.clone()]),
+        actor.clone(),
+        board,
+        "approved quarantine merge of s2 into s1",
+        store.trusted_now_unix(),
+    )?;
     let s_merged = store.adjudicate_merge(MergeAdjudicationRequest {
         tenant_id: t.clone(),
         survivor_asset_id: s1,
         retired_asset_ids: BTreeSet::from([s2]),
         carry_aliases: true,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: r_now + 10,
         reason: "Survivor expired alias does not block unquarantine".to_owned(),
+        merge_adjudication: Some(s_merged_adj),
         safety_reconciliation: None,
     })?;
     assert_eq!(s_merged.lifecycle_state, AssetLifecycleState::Active);
@@ -2100,7 +2189,7 @@ fn verified_external_id_alias_witness_guards_and_cross_tenant_rejection() -> Tes
 
     // Weak wrapper rejects nil tenant and authoritative authority
     assert!(matches!(
-        VerifiedExternalIdAlias::weak(&nil_tenant, raw_weak_alias("mac", "aa:bb")),
+        VerifiedExternalIdAlias::weak(&nil_tenant, raw_weak_alias("mac", "aa:bb:cc:dd:ee:ff")),
         Err(InventoryError::NilTenant)
     ));
     assert!(matches!(
@@ -2110,7 +2199,7 @@ fn verified_external_id_alias_witness_guards_and_cross_tenant_rejection() -> Tes
             ..
         })
     ));
-    let weak = VerifiedExternalIdAlias::weak(&t_a, raw_weak_alias("mac", "aa:bb"))?;
+    let weak = VerifiedExternalIdAlias::weak(&t_a, raw_weak_alias("mac", "aa:bb:cc:dd:ee:ff"))?;
     assert!(!weak.is_verified_authoritative());
     assert_eq!(weak.auth_evidence_ref(), None);
 
@@ -2184,6 +2273,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
                 asset_id: a1.clone(),
                 approval_id: "qc-nil".to_owned(),
                 acknowledged_quarantine_peers: BTreeSet::new(),
+                requested_by: actor.clone(),
                 approver: board.clone(),
                 issued_at_unix: now,
                 expires_at_unix: now + 60,
@@ -2202,6 +2292,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
                 asset_id: a1.clone(),
                 approval_id: String::new(),
                 acknowledged_quarantine_peers: BTreeSet::new(),
+                requested_by: actor.clone(),
                 approver: board.clone(),
                 issued_at_unix: now,
                 expires_at_unix: now + 60,
@@ -2221,6 +2312,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
             asset_id: a1.clone(),
             approval_id: "qc-exact-ttl".to_owned(),
             acknowledged_quarantine_peers: BTreeSet::new(),
+            requested_by: actor.clone(),
             approver: board.clone(),
             issued_at_unix: now,
             expires_at_unix: now + MAX_ADJUDICATION_TTL_SECS,
@@ -2236,6 +2328,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
                 asset_id: a1.clone(),
                 approval_id: "qc-bad-ttl".to_owned(),
                 acknowledged_quarantine_peers: BTreeSet::new(),
+                requested_by: actor.clone(),
                 approver: board.clone(),
                 issued_at_unix: now,
                 expires_at_unix: now + MAX_ADJUDICATION_TTL_SECS + 1,
@@ -2256,6 +2349,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
                 asset_id: a1.clone(),
                 approval_id: "qc-rejected".to_owned(),
                 acknowledged_quarantine_peers: BTreeSet::new(),
+                requested_by: actor.clone(),
                 approver: board.clone(),
                 issued_at_unix: now,
                 expires_at_unix: now + 60,
@@ -2308,6 +2402,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         &t,
         &a1,
         BTreeSet::from([a2.clone()]),
+        actor.clone(),
         board.clone(),
         "before bootstrap",
         now,
@@ -2316,7 +2411,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         store.clear_quarantine(ClearQuarantineRequest {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "before bootstrap".to_owned(),
             adjudication: unboot_adj,
@@ -2337,6 +2432,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         &t,
         &a1,
         BTreeSet::from([a2.clone()]),
+        actor.clone(),
         outsider,
         "outsider",
         now,
@@ -2345,7 +2441,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         store.clear_quarantine(ClearQuarantineRequest {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "outsider".to_owned(),
             adjudication: outsider_adj,
@@ -2353,23 +2449,42 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         Err(InventoryError::AdjudicationConflict(_))
     ));
 
-    // Self-approval (actor == approver) rejected
-    let self_adj = verify_quarantine_clearance_adjudication(
+    // Self-approval (requested_by == approver) rejected at verification, and actor == approver rejected at store
+    assert!(matches!(
+        VerifiedQuarantineClearanceAdjudication::verify(
+            QuarantineClearanceAdjudication {
+                tenant_id: t.clone(),
+                asset_id: a1.clone(),
+                approval_id: "qc-self-verify".to_owned(),
+                acknowledged_quarantine_peers: BTreeSet::from([a2.clone()]),
+                requested_by: board.clone(),
+                approver: board.clone(),
+                issued_at_unix: now,
+                expires_at_unix: now + 60,
+                justification: "self approve".to_owned(),
+            },
+            "safety-adjudication-sig-self-verify",
+            &accept,
+        ),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    let mismatched_actor_adj = verify_quarantine_clearance_adjudication(
         &t,
         &a1,
         BTreeSet::from([a2.clone()]),
+        actor.clone(),
         board.clone(),
-        "self approve",
+        "actor mismatch",
         now,
     )?;
     assert!(matches!(
         store.clear_quarantine(ClearQuarantineRequest {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
-            actor: board.clone(),
+            actor: auth_requester_principal(&t, board.clone())?,
             occurred_at_unix: now,
-            reason: "self approve".to_owned(),
-            adjudication: self_adj,
+            reason: "actor mismatch".to_owned(),
+            adjudication: mismatched_actor_adj,
         }),
         Err(InventoryError::AdjudicationConflict(_))
     ));
@@ -2379,6 +2494,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         &t_other,
         &a1,
         BTreeSet::from([a2.clone()]),
+        actor.clone(),
         board.clone(),
         "wrong tenant",
         now,
@@ -2388,7 +2504,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
             .clear_quarantine(ClearQuarantineRequest {
                 tenant_id: t.clone(),
                 asset_id: a1.clone(),
-                actor: actor.clone(),
+                actor: auth_requester_principal(&t, actor.clone())?,
                 occurred_at_unix: now,
                 reason: "wrong tenant".to_owned(),
                 adjudication: wrong_tenant_adj,
@@ -2400,6 +2516,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         &t,
         &a2,
         BTreeSet::from([a1.clone()]),
+        actor.clone(),
         board.clone(),
         "wrong asset",
         now,
@@ -2408,7 +2525,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         store.clear_quarantine(ClearQuarantineRequest {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "wrong asset".to_owned(),
             adjudication: wrong_asset_adj,
@@ -2423,6 +2540,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
             asset_id: a1.clone(),
             approval_id: "qc-expired-win".to_owned(),
             acknowledged_quarantine_peers: BTreeSet::from([a2.clone()]),
+            requested_by: actor.clone(),
             approver: board.clone(),
             issued_at_unix: now - 100,
             expires_at_unix: now,
@@ -2435,7 +2553,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         store.clear_quarantine(ClearQuarantineRequest {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "expired".to_owned(),
             adjudication: expired_adj,
@@ -2448,6 +2566,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
             asset_id: a1.clone(),
             approval_id: "qc-future-win".to_owned(),
             acknowledged_quarantine_peers: BTreeSet::from([a2.clone()]),
+            requested_by: actor.clone(),
             approver: board.clone(),
             issued_at_unix: now + 10,
             expires_at_unix: now + 100,
@@ -2460,7 +2579,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         store.clear_quarantine(ClearQuarantineRequest {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "future".to_owned(),
             adjudication: future_adj,
@@ -2473,6 +2592,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         &t,
         &a1,
         BTreeSet::new(),
+        actor.clone(),
         board.clone(),
         "missing peer",
         now,
@@ -2481,7 +2601,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         store.clear_quarantine(ClearQuarantineRequest {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "missing peer".to_owned(),
             adjudication: wrong_peers_adj,
@@ -2497,6 +2617,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
             asset_id: a1.clone(),
             approval_id: "qc-clear-a1".to_owned(),
             acknowledged_quarantine_peers: BTreeSet::from([a2.clone()]),
+            requested_by: actor.clone(),
             approver: board.clone(),
             issued_at_unix: now,
             expires_at_unix: now + 300,
@@ -2508,7 +2629,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
     let cleared_a1 = store.clear_quarantine(ClearQuarantineRequest {
         tenant_id: t.clone(),
         asset_id: a1,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now,
         reason: "verified hardware a1".to_owned(),
         adjudication: clear_a1_adj,
@@ -2522,6 +2643,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
             asset_id: a2.clone(),
             approval_id: "qc-clear-a1".to_owned(),
             acknowledged_quarantine_peers: BTreeSet::new(),
+            requested_by: actor.clone(),
             approver: board.clone(),
             issued_at_unix: now,
             expires_at_unix: now + 300,
@@ -2534,7 +2656,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         store.clear_quarantine(ClearQuarantineRequest {
             tenant_id: t.clone(),
             asset_id: a2.clone(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "replay id".to_owned(),
             adjudication: replay_id_adj,
@@ -2549,6 +2671,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
             asset_id: a2.clone(),
             approval_id: "qc-clear-a2-fresh-id".to_owned(),
             acknowledged_quarantine_peers: BTreeSet::new(),
+            requested_by: actor.clone(),
             approver: board.clone(),
             issued_at_unix: now,
             expires_at_unix: now + 300,
@@ -2561,7 +2684,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         store.clear_quarantine(ClearQuarantineRequest {
             tenant_id: t.clone(),
             asset_id: a2.clone(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now,
             reason: "replay ref".to_owned(),
             adjudication: replay_ref_adj,
@@ -2574,18 +2697,680 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         &t,
         &a2,
         BTreeSet::new(),
+        actor.clone(),
         board,
         "clear a2 after a1 resolved",
         now,
     )?;
     let cleared_a2 = store.clear_quarantine(ClearQuarantineRequest {
-        tenant_id: t,
+        tenant_id: t.clone(),
         asset_id: a2,
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         occurred_at_unix: now,
         reason: "verified hardware a2".to_owned(),
         adjudication: clear_a2_adj,
     })?;
     assert_eq!(cleared_a2.lifecycle_state, AssetLifecycleState::Active);
+    Ok(())
+}
+
+#[test]
+fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResult {
+    let now = 1_797_130_000u64;
+    let (_clock, mut store) = clocked_store(now);
+    let t = tenant_a()?;
+    let t_b = tenant_b()?;
+    let nil_t = TenantId::parse("00000000-0000-0000-0000-000000000000")?;
+    let actor = principal("operator@hospital.example")?;
+    let other_actor = principal("second-op@hospital.example")?;
+    let board = principal("safety-board@hospital.example")?;
+    let outsider = principal("outsider@hospital.example")?;
+    let a1 = asset_id(0xC1)?;
+    let a2 = asset_id(0xC2)?;
+    let a3 = asset_id(0xC3)?;
+
+    store.provision_tenant(&t)?;
+    bootstrap_authorities(
+        &mut store,
+        &t,
+        BTreeSet::from([board.clone()]),
+        actor.clone(),
+        now,
+    )?;
+
+    // 1. Strict canonical namespace enforcement rejects mixed-case / padded evasion attempts
+    //    without mutating signed payloads, while canonical aliases correlate identically.
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "ns-node-1".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t, "ek-canon-1", now - 60, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    let mixed_ns_raw = ExternalIdAlias {
+        issuer: "munio-ca".to_owned(),
+        realm: "prod".to_owned(),
+        namespace: " Device-Cert ".to_owned(),
+        value: "ek-canon-1".to_owned(),
+        uniqueness_scope: AliasUniquenessScope::TenantWide,
+        authority: AliasAuthority::AuthoritativeEnrolled,
+        confidence_bps: 10_000,
+        valid_from_unix: now - 30,
+        valid_until_unix: None,
+    };
+    assert!(matches!(
+        VerifiedExternalIdAlias::verify_authoritative(
+            &t,
+            mixed_ns_raw,
+            "alias-sig-canon",
+            &AcceptingAliasAttestationVerifier {
+                expected_ref: "alias-sig-canon",
+            },
+        ),
+        Err(InventoryError::InvalidField {
+            field: "alias.namespace",
+            ..
+        })
+    ));
+    let canonical_raw = ExternalIdAlias {
+        issuer: "munio-ca".to_owned(),
+        realm: "prod".to_owned(),
+        namespace: "device-cert".to_owned(),
+        value: "ek-canon-1".to_owned(),
+        uniqueness_scope: AliasUniquenessScope::TenantWide,
+        authority: AliasAuthority::AuthoritativeEnrolled,
+        confidence_bps: 10_000,
+        valid_from_unix: now - 30,
+        valid_until_unix: None,
+    };
+    let canonical_verified = VerifiedExternalIdAlias::verify_authoritative(
+        &t,
+        canonical_raw,
+        "alias-sig-canon",
+        &AcceptingAliasAttestationVerifier {
+            expected_ref: "alias-sig-canon",
+        },
+    )?;
+    assert_eq!(canonical_verified.alias().namespace, "device-cert");
+    let matched = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: asset_id(0xC9)?,
+        display_name: "ns-node-1-dup".to_owned(),
+        hostname: None,
+        aliases: vec![canonical_verified],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    assert_eq!(
+        matched,
+        CorrelationOutcome::MatchedExisting {
+            asset_id: a1.clone(),
+        }
+    );
+
+    // 2. VerifiedMergeAdjudication::verify input validation and signature verification
+    let accept = AcceptingMergeAdjudicationVerifier {
+        expected_prefix: "sig-merge-",
+    };
+    let valid_merge_adj = MergeAdjudication {
+        tenant_id: t.clone(),
+        approval_id: "merge-adj-01".to_owned(),
+        survivor_asset_id: a1.clone(),
+        retired_asset_ids: BTreeSet::from([a2.clone()]),
+        acknowledged_quarantined_assets: BTreeSet::from([a1.clone(), a2.clone()]),
+        acknowledged_quarantine_peers: BTreeSet::from([a1.clone(), a2.clone()]),
+        requested_by: actor.clone(),
+        approver: board.clone(),
+        issued_at_unix: now,
+        expires_at_unix: now + 300,
+        justification: "verified hardware identity merge".to_owned(),
+    };
+    assert_eq!(
+        VerifiedMergeAdjudication::verify(
+            MergeAdjudication {
+                tenant_id: nil_t,
+                ..valid_merge_adj.clone()
+            },
+            "sig-merge-1",
+            &accept,
+        ),
+        Err(InventoryError::NilTenant)
+    );
+    assert!(matches!(
+        VerifiedMergeAdjudication::verify(
+            MergeAdjudication {
+                retired_asset_ids: BTreeSet::new(),
+                ..valid_merge_adj.clone()
+            },
+            "sig-merge-1",
+            &accept,
+        ),
+        Err(InventoryError::InvalidField {
+            field: "merge_adjudication.retired_asset_ids",
+            ..
+        })
+    ));
+    assert!(matches!(
+        VerifiedMergeAdjudication::verify(
+            MergeAdjudication {
+                retired_asset_ids: BTreeSet::from([a1.clone()]),
+                ..valid_merge_adj.clone()
+            },
+            "sig-merge-1",
+            &accept,
+        ),
+        Err(InventoryError::InvalidField {
+            field: "merge_adjudication.retired_asset_ids",
+            ..
+        })
+    ));
+    assert!(matches!(
+        VerifiedMergeAdjudication::verify(
+            MergeAdjudication {
+                justification: "   ".to_owned(),
+                ..valid_merge_adj.clone()
+            },
+            "sig-merge-1",
+            &accept,
+        ),
+        Err(InventoryError::InvalidField {
+            field: "merge_adjudication.justification",
+            ..
+        })
+    ));
+    assert!(matches!(
+        VerifiedMergeAdjudication::verify(
+            MergeAdjudication {
+                approver: actor.clone(),
+                ..valid_merge_adj.clone()
+            },
+            "sig-merge-1",
+            &accept,
+        ),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    assert!(matches!(
+        VerifiedMergeAdjudication::verify(
+            MergeAdjudication {
+                expires_at_unix: now + MAX_ADJUDICATION_TTL_SECS + 1,
+                ..valid_merge_adj.clone()
+            },
+            "sig-merge-1",
+            &accept,
+        ),
+        Err(InventoryError::InvalidField {
+            field: "merge_adjudication.expires_at_unix",
+            ..
+        })
+    ));
+    assert_eq!(
+        VerifiedMergeAdjudication::verify(
+            valid_merge_adj.clone(),
+            "sig-merge-1",
+            &RejectingMergeAdjudicationVerifier,
+        ),
+        Err(InventoryError::UnauthenticatedIngest)
+    );
+
+    // 3. Quarantine a1 & a2 via collision, then verify quarantined merge guards
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a2.clone(),
+        display_name: "ns-node-2".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t, "ek-canon-2", now - 60, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    let _ = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a3.clone(),
+        display_name: "ns-collision".to_owned(),
+        hostname: None,
+        aliases: vec![
+            auth_alias_for(&t, "ek-canon-1", now, None)?,
+            auth_alias_for(&t, "ek-canon-2", now, None)?,
+        ],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+
+    // Missing merge_adjudication fails closed
+    assert!(matches!(
+        store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t.clone(),
+            survivor_asset_id: a1.clone(),
+            retired_asset_ids: BTreeSet::from([a2.clone()]),
+            carry_aliases: true,
+            actor: auth_requester_principal(&t, actor.clone())?,
+            occurred_at_unix: now,
+            reason: "unadjudicated quarantine merge".to_owned(),
+            merge_adjudication: None,
+            safety_reconciliation: None,
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    // Wrong tenant, wrong peers, unauthorized approver, mismatched requested_by, expired all fail closed
+    let wrong_tenant_merge = VerifiedMergeAdjudication::verify(
+        MergeAdjudication {
+            tenant_id: t_b,
+            ..valid_merge_adj.clone()
+        },
+        "sig-merge-wt",
+        &accept,
+    )?;
+    assert_eq!(
+        store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t.clone(),
+            survivor_asset_id: a1.clone(),
+            retired_asset_ids: BTreeSet::from([a2.clone()]),
+            carry_aliases: true,
+            actor: auth_requester_principal(&t, actor.clone())?,
+            occurred_at_unix: now,
+            reason: "wrong tenant".to_owned(),
+            merge_adjudication: Some(wrong_tenant_merge),
+            safety_reconciliation: None,
+        }),
+        Err(InventoryError::TenantMismatch)
+    );
+
+    let wrong_peers_merge = VerifiedMergeAdjudication::verify(
+        MergeAdjudication {
+            acknowledged_quarantine_peers: BTreeSet::from([a1.clone()]),
+            ..valid_merge_adj.clone()
+        },
+        "sig-merge-wp",
+        &accept,
+    )?;
+    assert!(matches!(
+        store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t.clone(),
+            survivor_asset_id: a1.clone(),
+            retired_asset_ids: BTreeSet::from([a2.clone()]),
+            carry_aliases: true,
+            actor: auth_requester_principal(&t, actor.clone())?,
+            occurred_at_unix: now,
+            reason: "missing quarantine peer".to_owned(),
+            merge_adjudication: Some(wrong_peers_merge),
+            safety_reconciliation: None,
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    let unauth_merge = VerifiedMergeAdjudication::verify(
+        MergeAdjudication {
+            approver: outsider,
+            ..valid_merge_adj.clone()
+        },
+        "sig-merge-unauth",
+        &accept,
+    )?;
+    assert!(matches!(
+        store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t.clone(),
+            survivor_asset_id: a1.clone(),
+            retired_asset_ids: BTreeSet::from([a2.clone()]),
+            carry_aliases: true,
+            actor: auth_requester_principal(&t, actor.clone())?,
+            occurred_at_unix: now,
+            reason: "unauthorized approver".to_owned(),
+            merge_adjudication: Some(unauth_merge),
+            safety_reconciliation: None,
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    let mismatched_req_merge = VerifiedMergeAdjudication::verify(
+        MergeAdjudication {
+            requested_by: other_actor,
+            ..valid_merge_adj.clone()
+        },
+        "sig-merge-mismatched-req",
+        &accept,
+    )?;
+    assert!(matches!(
+        store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t.clone(),
+            survivor_asset_id: a1.clone(),
+            retired_asset_ids: BTreeSet::from([a2.clone()]),
+            carry_aliases: true,
+            actor: auth_requester_principal(&t, actor.clone())?,
+            occurred_at_unix: now,
+            reason: "mismatched requester".to_owned(),
+            merge_adjudication: Some(mismatched_req_merge),
+            safety_reconciliation: None,
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    // Valid merge adjudication succeeds and carries ek-canon-2 into a1's authoritative alias index
+    let good_merge = VerifiedMergeAdjudication::verify(valid_merge_adj, "sig-merge-good", &accept)?;
+    let merged = store.adjudicate_merge(MergeAdjudicationRequest {
+        tenant_id: t.clone(),
+        survivor_asset_id: a1.clone(),
+        retired_asset_ids: BTreeSet::from([a2]),
+        carry_aliases: true,
+        actor: auth_requester_principal(&t, actor.clone())?,
+        occurred_at_unix: now,
+        reason: "adjudicated quarantine merge".to_owned(),
+        merge_adjudication: Some(good_merge),
+        safety_reconciliation: None,
+    })?;
+    assert_eq!(merged.lifecycle_state, AssetLifecycleState::Active);
+
+    // Correlation using carried alias ek-canon-2 resolves cleanly to survivor a1 via O(1) index
+    let corr_carried = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: asset_id(0xCA)?,
+        display_name: "post-merge-obs".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t, "ek-canon-2", now, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    assert_eq!(
+        corr_carried,
+        CorrelationOutcome::MatchedExisting {
+            asset_id: a1.clone(),
+        }
+    );
+
+    // Replay of merge-adj-01 approval_id or sig-merge-good on another quarantined pair fails closed
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a3.clone(),
+        display_name: "ns-node-3".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t, "ek-canon-3", now - 60, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    let _ = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: asset_id(0xCB)?,
+        display_name: "ns-collision-2".to_owned(),
+        hostname: None,
+        aliases: vec![
+            auth_alias_for(&t, "ek-canon-1", now, None)?,
+            auth_alias_for(&t, "ek-canon-3", now, None)?,
+        ],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    let replay_merge_id = VerifiedMergeAdjudication::verify(
+        MergeAdjudication {
+            tenant_id: t.clone(),
+            approval_id: "merge-adj-01".to_owned(),
+            survivor_asset_id: a1.clone(),
+            retired_asset_ids: BTreeSet::from([a3.clone()]),
+            acknowledged_quarantined_assets: BTreeSet::from([a1.clone(), a3.clone()]),
+            acknowledged_quarantine_peers: BTreeSet::from([a1.clone(), a3.clone()]),
+            requested_by: actor.clone(),
+            approver: board,
+            issued_at_unix: now,
+            expires_at_unix: now + 300,
+            justification: "replayed merge approval id".to_owned(),
+        },
+        "sig-merge-fresh-2",
+        &accept,
+    )?;
+    assert!(matches!(
+        store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t.clone(),
+            survivor_asset_id: a1,
+            retired_asset_ids: BTreeSet::from([a3]),
+            carry_aliases: false,
+            actor: auth_requester_principal(&t, actor)?,
+            occurred_at_unix: now,
+            reason: "replayed merge id".to_owned(),
+            merge_adjudication: Some(replay_merge_id),
+            safety_reconciliation: None,
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn alias_value_canonicalization_strict_validation_and_interval_edges() -> TestResult {
+    // 1. Hostname / FQDN / DNS canonicalization & invalid label guards
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("hostname", "Web-01.Hospital.Example.")?,
+        "web-01.hospital.example"
+    );
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("fqdn", "NODE-A.CLINIC.TEST")?,
+        "node-a.clinic.test"
+    );
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("dns-name", "api-01.example.")?,
+        "api-01.example"
+    );
+    let exact_253 = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    assert_eq!(exact_253.len(), 253);
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("hostname", &exact_253)?,
+        exact_253
+    );
+    for bad_host in [
+        ".",
+        "-leading.example",
+        "trailing-.example",
+        "empty..label.example",
+        "bad_char.example",
+        &"a".repeat(64),
+        &format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        ),
+    ] {
+        assert!(matches!(
+            ExternalIdAlias::canonicalize_value("hostname", bad_host),
+            Err(InventoryError::InvalidField {
+                field: "alias.value",
+                ..
+            })
+        ));
+    }
+
+    // 2. MAC address canonicalization (colon, hyphen, Cisco dot, bare hex) & invalid guards
+    for valid_mac in [
+        "AA:BB:CC:DD:EE:FF",
+        "aa-bb-cc-dd-ee-ff",
+        "AABB.CCDD.EEFF",
+        "aabbccddeeff",
+    ] {
+        assert_eq!(
+            ExternalIdAlias::canonicalize_value("mac", valid_mac)?,
+            "aa:bb:cc:dd:ee:ff"
+        );
+        assert_eq!(
+            ExternalIdAlias::canonicalize_value("mac-address", valid_mac)?,
+            "aa:bb:cc:dd:ee:ff"
+        );
+    }
+    for bad_mac in [
+        "aa:bb",
+        "aa:bb-cc:dd:ee:ff",
+        "aabb.ccddxeeff",
+        "aabbxccdd.eeff",
+        "zz:bb:cc:dd:ee:ff",
+        "aabbccddeefg",
+    ] {
+        assert!(matches!(
+            ExternalIdAlias::canonicalize_value("mac", bad_mac),
+            Err(InventoryError::InvalidField {
+                field: "alias.value",
+                ..
+            })
+        ));
+    }
+
+    // 3. IPv4 / IPv6 canonicalization & invalid guards
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("ip", "10.20.30.40")?,
+        "10.20.30.40"
+    );
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("ip-address", "2001:0db8:0000:0000::1")?,
+        "2001:db8::1"
+    );
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("ip", "::ffff:192.0.2.10")?,
+        "192.0.2.10"
+    );
+    assert!(matches!(
+        ExternalIdAlias::canonicalize_value("ip", "999.0.0.1"),
+        Err(InventoryError::InvalidField {
+            field: "alias.value",
+            ..
+        })
+    ));
+
+    // 4. UUID / SMBIOS UUID canonicalization & invalid guards
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("uuid", "550E8400-E29B-41D4-A716-446655440000")?,
+        "550e8400-e29b-41d4-a716-446655440000"
+    );
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("smbios-uuid", "550E8400-E29B-41D4-A716-446655440000")?,
+        "550e8400-e29b-41d4-a716-446655440000"
+    );
+    for bad_uuid in [
+        "550e8400e29b41d4a716446655440000",
+        "550e8400-e29b-41d4-a716-44665544000g",
+        "550e8400_e29b-41d4-a716-446655440000",
+    ] {
+        assert!(matches!(
+            ExternalIdAlias::canonicalize_value("uuid", bad_uuid),
+            Err(InventoryError::InvalidField {
+                field: "alias.value",
+                ..
+            })
+        ));
+    }
+
+    // 5. Thumbprint canonicalization & invalid guards
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("device-cert-thumbprint", "SHA256:AABBCCDD")?,
+        "sha256:aabbccdd"
+    );
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("tpm-ek-sha256", "DEADBEEF")?,
+        "deadbeef"
+    );
+    for bad_tp in ["sha256:", "abc", "sha256:zzzz"] {
+        assert!(matches!(
+            ExternalIdAlias::canonicalize_value("device-cert-thumbprint", bad_tp),
+            Err(InventoryError::InvalidField {
+                field: "alias.value",
+                ..
+            })
+        ));
+    }
+
+    // 6. Unrecognized namespace preserves trimmed opaque value
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("serial", " SN-9941 ")?,
+        "SN-9941"
+    );
+
+    // 7. ExternalIdAlias::validate rejects padded value and non-canonical value
+    let mut padded = raw_weak_alias("serial", " padded ");
+    assert!(matches!(
+        padded.validate(),
+        Err(InventoryError::InvalidField {
+            field: "alias.value",
+            ..
+        })
+    ));
+    padded.namespace = "mac".to_owned();
+    padded.value = "AA:BB:CC:DD:EE:FF".to_owned();
+    assert!(matches!(
+        padded.validate(),
+        Err(InventoryError::InvalidField {
+            field: "alias.value",
+            ..
+        })
+    ));
+
+    // 8. Empty validity intervals never overlap on either side
+    let empty_a = ExternalIdAlias {
+        issuer: "munio-ca".to_owned(),
+        realm: "prod".to_owned(),
+        namespace: "device-cert".to_owned(),
+        value: "ek-empty".to_owned(),
+        uniqueness_scope: AliasUniquenessScope::TenantWide,
+        authority: AliasAuthority::AuthoritativeEnrolled,
+        confidence_bps: 10_000,
+        valid_from_unix: 100,
+        valid_until_unix: Some(100),
+    };
+    let active_b = ExternalIdAlias {
+        valid_until_unix: Some(200),
+        ..empty_a.clone()
+    };
+    assert!(!empty_a.intervals_overlap(&active_b));
+    assert!(!active_b.intervals_overlap(&empty_a));
+
+    // 9. StoredAssetView::tenant_id accessor reflects persisted owning tenant
+    let t = tenant_a()?;
+    let a1 = asset_id(0xD5)?;
+    let actor = principal("collector@hospital.example")?;
+    let (_clock, mut store) = clocked_store(500);
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "view-check".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t, "ek-view-1", 400, None)?],
+        actor,
+        observed_at_unix: 500,
+    })?;
+    let view = store
+        .get_asset_view(&t, &a1)?
+        .ok_or(InventoryError::AssetNotFound(a1.to_string()))?;
+    assert_eq!(view.tenant_id(), &t);
+
+    // 10. Active-preserving lifecycle reconciliation keeps predecessor's authoritative alias
+    //     indexed, whereas inactive transitions deindex it.
+    let a_vdi_succ = asset_id(0xD6)?;
+    let _ = store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
+        tenant_id: t.clone(),
+        kind: LifecycleReconciliationKind::VdiPoolMember,
+        predecessor_asset_id: a1.clone(),
+        successor_asset_id: a_vdi_succ,
+        successor_display_name: "vdi-member".to_owned(),
+        successor_hostname: None,
+        successor_aliases: vec![auth_alias_for(&t, "ek-vdi-succ", 500, None)?],
+        actor: principal("collector@hospital.example")?,
+        occurred_at_unix: 500,
+        reason: "vdi pool spawn keeps predecessor active".to_owned(),
+    })?;
+    let still_matched = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: asset_id(0xD7)?,
+        display_name: "re-observe-pred".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t, "ek-view-1", 500, None)?],
+        actor: principal("collector@hospital.example")?,
+        observed_at_unix: 500,
+    })?;
+    assert_eq!(
+        still_matched,
+        CorrelationOutcome::MatchedExisting { asset_id: a1 }
+    );
     Ok(())
 }

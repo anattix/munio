@@ -27,31 +27,33 @@ use crate::{
     MAX_AUTHORIZED_ASSERTION_ISSUERS, MAX_AUTHORIZED_OVERRIDE_APPROVERS,
     MAX_CONSUMED_OVERRIDES_PER_TENANT, MAX_EVIDENCE_REFS_PER_EDGE, MAX_GATE_WITNESS_TTL_SECS,
     MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_HISTORY_PER_ASSET, MAX_NODE_KINDS, MAX_NODE_PROPERTIES,
-    MAX_OUTBOX_EVENTS_PER_TENANT, MAX_OVERRIDE_TTL_SECS, MAX_PROFILE_ACTIONS,
-    MAX_QUERY_OUTBOX_EVENTS_PER_TENANT, MAX_QUERY_PREDICATE_DEPTH_CEILING,
+    MAX_OPENGRAPH_JSON_BYTES, MAX_OUTBOX_EVENTS_PER_TENANT, MAX_OVERRIDE_TTL_SECS,
+    MAX_PROFILE_ACTIONS, MAX_QUERY_OUTBOX_EVENTS_PER_TENANT, MAX_QUERY_PREDICATE_DEPTH_CEILING,
     MAX_QUERY_PREDICATE_NODES_CEILING, MAX_QUERY_RESULTS_CEILING, MAX_QUERY_SCAN_CEILING,
-    MAX_QUERY_WALL_CLOCK_MS_CEILING, MAX_SAFETY_ASSERTIONS_PER_ASSET, MAX_SNAPSHOT_CLOCK_SKEW_SECS,
+    MAX_QUERY_WALL_CLOCK_MS_CEILING, MAX_SAFETY_ASSERTIONS_PER_ASSET,
+    MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET, MAX_SNAPSHOT_CLOCK_SKEW_SECS,
     MAX_SNAPSHOT_HISTORY_PER_ASSET, MAX_SOFTWARE_ITEMS, MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS,
-    ManagementPath, MergeAdjudicationRequest, MergeSafetyReconciliation, OpenGraphDocument,
-    OpenGraphNode, OpenGraphPageCursor, OpenGraphPageRequest, QuarantineClearanceAdjudication,
-    QuarantineClearanceAdjudicationVerifier, QueryGovernorLimits, QueryPredicate,
-    RedundancyReservationAttestation, Relationship, RelationshipEndpoint, RelationshipKind,
-    SafetyAssertion, SafetyAttestationVerifier, SafetyDecision, SafetyEvaluationRequest,
-    SafetyGateAttestationVerifier, SafetyGateBlockReason, SafetyOverride,
-    SafetyProfileAdjudication, SafetyProfileAdjudicationVerifier, SafetyProfileUpdateRequest,
-    SafetyProperty, SafetyRequesterAuthenticator, SafetyValue, SavedQuery, SnapshotAuthStatus,
-    SnapshotAuthenticator, SoftwareItem, SoftwareScope, SplitAdjudicationRequest, StoredAssetView,
-    SystemTrustedClock, TargetSelection, TenantSafetyAuthoritiesUpdateRequest,
-    TenantSafetyAuthorityAdjudication, TenantSafetyAuthorityAdjudicationVerifier,
-    TrustedInventoryClock, VerifiedExecutionGates, VerifiedExternalIdAlias,
-    VerifiedQuarantineClearanceAdjudication, VerifiedRedundancyReservation,
-    VerifiedSafetyAssertion, VerifiedSafetyOverride, VerifiedSafetyProfileAdjudication,
-    VerifiedTenantSafetyAuthorityAdjudication, VirtualizationKind, VirtualizationLineage,
-    build_inventory_evidence_record, canonical_safety_authorities_digest,
-    criticality_change_requires_adjudication, derive_inventory_evidence_record_id,
-    evaluate_dynamic_group, evaluate_freshness, evaluate_profile_safety, evaluate_saved_query,
-    export_opengraph_json, import_opengraph_json, project_snapshot_to_ocsf,
-    safety_profile_update_requires_adjudication, safety_profile_update_requires_tenant_authority,
+    ManagementPath, MergeAdjudication, MergeAdjudicationRequest, MergeAdjudicationVerifier,
+    MergeSafetyReconciliation, OpenGraphDocument, OpenGraphNode, OpenGraphPageCursor,
+    OpenGraphPageRequest, QuarantineClearanceAdjudication, QuarantineClearanceAdjudicationVerifier,
+    QueryGovernorLimits, QueryPredicate, RedundancyReservationAttestation, Relationship,
+    RelationshipEndpoint, RelationshipKind, SafetyAssertion, SafetyAttestationVerifier,
+    SafetyDecision, SafetyEvaluationRequest, SafetyGateAttestationVerifier, SafetyGateBlockReason,
+    SafetyOverride, SafetyProfileAdjudication, SafetyProfileAdjudicationVerifier,
+    SafetyProfileUpdateRequest, SafetyProperty, SafetyRequesterAuthenticator, SafetyValue,
+    SavedQuery, SnapshotAuthStatus, SnapshotAuthenticator, SoftwareItem, SoftwareScope,
+    SplitAdjudicationRequest, StoredAssetView, SystemTrustedClock, TargetSelection,
+    TenantSafetyAuthoritiesUpdateRequest, TenantSafetyAuthorityAdjudication,
+    TenantSafetyAuthorityAdjudicationVerifier, TrustedInventoryClock, VerifiedExecutionGates,
+    VerifiedExternalIdAlias, VerifiedMergeAdjudication, VerifiedQuarantineClearanceAdjudication,
+    VerifiedRedundancyReservation, VerifiedSafetyAssertion, VerifiedSafetyOverride,
+    VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
+    VirtualizationKind, VirtualizationLineage, build_inventory_evidence_record,
+    canonical_safety_authorities_digest, criticality_change_requires_adjudication,
+    derive_inventory_evidence_record_id, evaluate_dynamic_group, evaluate_freshness,
+    evaluate_profile_safety, evaluate_saved_query, export_opengraph_json, import_opengraph_json,
+    project_snapshot_to_ocsf, safety_profile_update_requires_adjudication,
+    safety_profile_update_requires_tenant_authority,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -357,10 +359,76 @@ impl QuarantineClearanceAdjudicationVerifier for RejectingQuarantineClearanceAdj
     }
 }
 
+struct AcceptingMergeAdjudicationVerifier {
+    expected_prefix: &'static str,
+}
+
+impl MergeAdjudicationVerifier for AcceptingMergeAdjudicationVerifier {
+    fn verify_merge_adjudication(
+        &self,
+        _adjudication: &MergeAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        if auth_evidence_ref.starts_with(self.expected_prefix) {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+}
+
+struct RejectingMergeAdjudicationVerifier;
+
+impl MergeAdjudicationVerifier for RejectingMergeAdjudicationVerifier {
+    fn verify_merge_adjudication(
+        &self,
+        _adjudication: &MergeAdjudication,
+        _auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        Err(InventoryError::UnauthenticatedIngest)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder mirrors MergeAdjudication fields"
+)]
+fn verify_merge_adjudication(
+    tenant_id: &TenantId,
+    survivor_asset_id: &AssetId,
+    retired_asset_ids: BTreeSet<AssetId>,
+    acknowledged_quarantined_assets: BTreeSet<AssetId>,
+    acknowledged_quarantine_peers: BTreeSet<AssetId>,
+    requested_by: PrincipalId,
+    approver: PrincipalId,
+    justification: &str,
+    now_unix: u64,
+) -> Result<VerifiedMergeAdjudication, Box<dyn std::error::Error>> {
+    let (approval_id, sig_ref) = next_adj_ids();
+    let verifier = AcceptingMergeAdjudicationVerifier {
+        expected_prefix: "safety-adjudication-sig-",
+    };
+    let adj = MergeAdjudication {
+        tenant_id: tenant_id.clone(),
+        survivor_asset_id: survivor_asset_id.clone(),
+        retired_asset_ids,
+        approval_id,
+        acknowledged_quarantined_assets,
+        acknowledged_quarantine_peers,
+        requested_by,
+        approver,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 300,
+        justification: justification.to_owned(),
+    };
+    Ok(VerifiedMergeAdjudication::verify(adj, &sig_ref, &verifier)?)
+}
+
 fn verify_quarantine_clearance_adjudication(
     tenant_id: &TenantId,
     asset_id: &AssetId,
     acknowledged_quarantine_peers: BTreeSet<AssetId>,
+    requested_by: PrincipalId,
     approver: PrincipalId,
     justification: &str,
     now_unix: u64,
@@ -374,6 +442,7 @@ fn verify_quarantine_clearance_adjudication(
         asset_id: asset_id.clone(),
         approval_id,
         acknowledged_quarantine_peers,
+        requested_by,
         approver,
         issued_at_unix: now_unix,
         expires_at_unix: now_unix + 300,
@@ -414,10 +483,19 @@ fn clear_quarantine_adjudicated(
 ) -> Result<crate::Asset, InventoryError> {
     let approver = PrincipalId::parse("quarantine-board@hospital.example")
         .map_err(|_| InventoryError::AdjudicationConflict("invalid test approver"))?;
+    let auth_actor = AuthenticatedRequester::authenticate(
+        tenant_id.clone(),
+        actor.clone(),
+        "requester-session-01",
+        &AcceptingSafetyRequesterAuthenticator {
+            expected_prefix: "requester-session-",
+        },
+    )?;
     let adjudication = verify_quarantine_clearance_adjudication(
         tenant_id,
         asset_id,
         acknowledged_quarantine_peers,
+        actor,
         approver,
         "verified independent hardware quarantine clearance",
         store.trusted_now_unix(),
@@ -426,7 +504,7 @@ fn clear_quarantine_adjudicated(
     store.clear_quarantine(ClearQuarantineRequest {
         tenant_id: tenant_id.clone(),
         asset_id: asset_id.clone(),
-        actor,
+        actor: auth_actor,
         occurred_at_unix,
         reason: reason.to_owned(),
         adjudication,
@@ -442,10 +520,12 @@ fn bootstrap_authorities(
 ) -> Result<(), Box<dyn std::error::Error>> {
     store.provision_tenant(tenant_id)?;
     let root = platform_root_authority()?;
+    let auth_actor = auth_requester_principal(tenant_id, actor.clone())?;
     let adjudication = verify_authority_adjudication(
         store,
         tenant_id,
         &authorities,
+        actor,
         root,
         "platform root bootstrap tenant safety authorities",
         store.trusted_now_unix(),
@@ -453,7 +533,7 @@ fn bootstrap_authorities(
     store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
         tenant_id: tenant_id.clone(),
         authorities,
-        actor,
+        actor: auth_actor,
         occurred_at_unix,
         reason: "bootstrap tenant safety authorities".to_owned(),
         adjudication,
@@ -465,6 +545,7 @@ fn verify_authority_adjudication(
     store: &InMemoryInventoryStore,
     tenant_id: &TenantId,
     proposed_authorities: &BTreeSet<PrincipalId>,
+    requested_by: PrincipalId,
     approver: PrincipalId,
     justification: &str,
     now_unix: u64,
@@ -484,6 +565,7 @@ fn verify_authority_adjudication(
             tenant_id,
             proposed_authorities,
         )?,
+        requested_by,
         approver,
         issued_at_unix: now_unix,
         expires_at_unix: now_unix + 300,
@@ -502,10 +584,12 @@ fn rotate_authorities(
     approver: PrincipalId,
     occurred_at_unix: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let auth_actor = auth_requester_principal(tenant_id, actor.clone())?;
     let adjudication = verify_authority_adjudication(
         store,
         tenant_id,
         &authorities,
+        actor,
         approver,
         "independent tenant safety authority rotation",
         occurred_at_unix,
@@ -513,7 +597,7 @@ fn rotate_authorities(
     store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
         tenant_id: tenant_id.clone(),
         authorities,
-        actor,
+        actor: auth_actor,
         occurred_at_unix,
         reason: "rotate tenant safety authorities".to_owned(),
         adjudication,
@@ -525,6 +609,7 @@ fn verify_profile_adjudication_for_store(
     store: &InMemoryInventoryStore,
     reconciled_profile: &DeviceSafetyProfile,
     target_asset_id: AssetId,
+    requested_by: PrincipalId,
     approver: PrincipalId,
     justification: &str,
     now_unix: u64,
@@ -552,6 +637,7 @@ fn verify_profile_adjudication_for_store(
         previous_criticality,
         proposed_criticality: reconciled_profile.criticality,
         proposed_profile_digest: reconciled_profile.canonical_digest()?,
+        requested_by,
         approver,
         issued_at_unix: now_unix,
         expires_at_unix: now_unix + 300,
@@ -567,6 +653,7 @@ fn verify_profile_adjudication_for_store(
 fn verify_profile_adjudication(
     store: &InMemoryInventoryStore,
     profile: &DeviceSafetyProfile,
+    requested_by: PrincipalId,
     approver: PrincipalId,
     justification: &str,
     now_unix: u64,
@@ -575,6 +662,7 @@ fn verify_profile_adjudication(
         store,
         profile,
         profile.asset_id.clone(),
+        requested_by,
         approver,
         justification,
         now_unix,
@@ -833,10 +921,12 @@ fn profile_update_request(
     occurred_at_unix: u64,
     adjudicator: Option<PrincipalId>,
 ) -> Result<SafetyProfileUpdateRequest, Box<dyn std::error::Error>> {
+    let auth_actor = auth_requester_principal(&profile.tenant_id, actor.clone())?;
     let adjudication = match adjudicator {
         Some(approver) => Some(verify_profile_adjudication(
             store,
             &profile,
+            actor,
             approver,
             "independent safety review approval",
             occurred_at_unix,
@@ -845,7 +935,7 @@ fn profile_update_request(
     };
     Ok(SafetyProfileUpdateRequest {
         profile,
-        actor,
+        actor: auth_actor,
         occurred_at_unix,
         reason: "configured device safety profile".to_owned(),
         adjudication,

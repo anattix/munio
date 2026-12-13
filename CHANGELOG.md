@@ -31,21 +31,26 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `active-use`/`patient-in-care` vetoes, vendor path exclusions, redundancy/last-healthy-member
   protection, and fail-closed unknown safety states.
 - Tenant-scoped asset inventory and safety-gating crate (`munio-inventory`, `#![forbid(unsafe_code)]`)
-  implementing issuer-qualified aliases, weak-identifier non-displacement, monotonic observation
-  identity updates, ambiguous collision quarantine, explicit merge/split and quarantine-clearance
-  adjudication (`VerifiedQuarantineClearanceAdjudication`), non-TOFU platform-root authority
-  bootstrap, read-only `StoredAssetView` inspection, clone/reimage lifecycle reconciliation with
-  `AuthorityInheritancePolicy::NeverInherit`, verifier-authenticated safety assertions, persisted
-  veto-preserving safety assertion retention, and single-use separation-enforced emergency overrides
-  with authenticated requester, execution-gate, and redundancy-reservation witnesses
-  (`SafetyAttestationVerifier`, `VerifiedSafetyAssertion`, `VerifiedSafetyOverride`,
-  `AuthenticatedRequester`, `VerifiedExecutionGates`, `VerifiedRedundancyReservation`) plus
-  TTL-pruned adjudication and override replay tracking, authenticated bounded inventory snapshots
-  with content-addressed Evidence 0.2 record identifiers and lifecycle-gated OCSF 1.10.0 class
-  `5001` projection via `munio-evidence`, deterministic OpenGraph JSON import/export,
-  safety-governor-bounded read-only saved queries (rejecting empty compound predicates and enforcing
-  wall-clock deadlines across scans and diffs), incremental dynamic groups with passive-only
-  campaign exclusion, and safety-preserving bounded outbox domain events.
+  implementing issuer-qualified aliases with canonical case-insensitive namespace lookup,
+  weak-identifier non-displacement, monotonic observation identity updates, ambiguous collision
+  quarantine, explicit merge/split and quarantine-clearance adjudication
+  (`VerifiedMergeAdjudication`, `VerifiedQuarantineClearanceAdjudication`), non-TOFU platform-root
+  authority bootstrap, read-only `StoredAssetView` inspection, clone/reimage lifecycle
+  reconciliation with `AuthorityInheritancePolicy::NeverInherit`, verifier-authenticated and
+  issuer-authorized safety assertions with per-issuer and per-asset quotas, persisted
+  veto-preserving safety assertion retention (blocking merges across unexpired vetoes), and
+  single-use separation-enforced emergency overrides (consumed only when an override actually
+  permits an otherwise-blocked action) with authenticated requester, execution-gate, and
+  redundancy-reservation witnesses (`SafetyAttestationVerifier`, `VerifiedSafetyAssertion`,
+  `VerifiedSafetyOverride`, `AuthenticatedRequester`, `VerifiedExecutionGates`,
+  `VerifiedRedundancyReservation`) plus TTL-pruned adjudication and override replay tracking,
+  authenticated bounded inventory snapshots with live-lifecycle-validated content-addressed
+  Evidence 0.2 record identifiers (`build_live_inventory_evidence_record`) and OCSF 1.10.0 class
+  `5001` projection (`project_live_snapshot_to_ocsf`) via `munio-evidence`, deterministic
+  byte-bounded OpenGraph JSON import/export (`MAX_OPENGRAPH_JSON_BYTES`), safety-governor-bounded
+  read-only saved queries (rejecting empty compound predicates and enforcing wall-clock deadlines
+  across scans and diffs), incremental dynamic groups with passive-only campaign exclusion, and
+  safety-preserving bounded outbox domain events.
 - Split `#![no_std]` (`alloc`, `#![forbid(unsafe_code)]`) tenant hardware quorum verification and
   approval ceremony crates:
   - Pure signing-free verification library (`munio-approver-verify`, zero `munio-custody`

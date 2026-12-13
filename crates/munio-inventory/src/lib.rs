@@ -2,6 +2,25 @@
 //! device safety gating, relationship graph OpenGraph import/export, governor-bounded queries,
 //! and OCSF 1.10.0 class `5001` evidence projection.
 //!
+//! # Security and Composition Contracts
+//!
+//! - **Verifier composition:** All cryptographic verification ports
+//!   ([`AliasAttestationVerifier`], [`SnapshotAuthenticator`], [`SafetyAttestationVerifier`],
+//!   [`SafetyGateAttestationVerifier`], [`SafetyProfileAdjudicationVerifier`],
+//!   [`TenantSafetyAuthorityAdjudicationVerifier`], [`QuarantineClearanceAdjudicationVerifier`],
+//!   [`MergeAdjudicationVerifier`], and [`SafetyRequesterAuthenticator`]) are composition-root
+//!   ports. Production services MUST bind them once during trusted application startup to
+//!   verified trust anchors and authenticated caller sessions, never to caller-selected adapters.
+//! - **Tenant admission:** [`InMemoryInventoryStore`] isolates state per [`munio_contracts::ids::TenantId`]
+//!   and caps tenant count at [`MAX_TENANTS`]. Upstream application boundaries MUST authenticate
+//!   and authorize tenant admission before routing requests into repository operations.
+//! - **Live vs. historical projection:** Prefer
+//!   [`InventoryRepository::build_live_inventory_evidence_record`] and
+//!   [`InventoryRepository::project_live_snapshot_to_ocsf`] whenever current lifecycle eligibility
+//!   and repository-trusted clock revalidation are required. The standalone helpers
+//!   [`build_inventory_evidence_record`] and [`project_snapshot_to_ocsf`] operate on a historical
+//!   [`StoredAssetView`] and caller-supplied authenticated snapshot.
+//!
 //! # Example
 //!
 //! ```rust
@@ -79,7 +98,7 @@ pub use error::InventoryError;
 pub use graph::{
     AssetQueryView, DynamicGroup, DynamicGroupDiff, GroupPurpose, MAX_EVIDENCE_REFS_PER_EDGE,
     MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_NODE_KINDS, MAX_NODE_PROPERTIES,
-    MAX_QUERY_PREDICATE_DEPTH_CEILING, MAX_QUERY_PREDICATE_NODES_CEILING,
+    MAX_OPENGRAPH_JSON_BYTES, MAX_QUERY_PREDICATE_DEPTH_CEILING, MAX_QUERY_PREDICATE_NODES_CEILING,
     MAX_QUERY_RESULTS_CEILING, MAX_QUERY_SCAN_CEILING, MAX_QUERY_WALL_CLOCK_MS_CEILING,
     OpenGraphDocument, OpenGraphExportPage, OpenGraphNode, OpenGraphPageCursor,
     OpenGraphPageRequest, QueryGovernorLimits, QueryPredicate, QueryResult, Relationship,
@@ -103,27 +122,29 @@ pub use repository::{
     LifecycleReconciliationRequest, MAX_ASSETS_PER_TENANT, MAX_CONSUMED_ADJUDICATIONS_PER_TENANT,
     MAX_CONSUMED_OVERRIDES_PER_TENANT, MAX_HISTORY_PER_ASSET, MAX_OUTBOX_EVENTS_PER_TENANT,
     MAX_QUERY_OUTBOX_EVENTS_PER_TENANT, MAX_RELATIONSHIPS_PER_TENANT,
-    MAX_SAFETY_ASSERTIONS_PER_ASSET, MAX_SAFETY_AUTHORITY_HISTORY_PER_TENANT,
-    MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS, MergeAdjudicationRequest,
-    MergeSafetyReconciliation, SafetyProfileAdjudication, SafetyProfileUpdateRequest,
-    SplitAdjudicationRequest, SystemTrustedClock, TenantSafetyAuthoritiesUpdateRequest,
-    TenantSafetyAuthorityHistoryEntry, TrustedInventoryClock,
+    MAX_SAFETY_ASSERTIONS_PER_ASSET, MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET,
+    MAX_SAFETY_AUTHORITY_HISTORY_PER_TENANT, MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS,
+    MergeAdjudicationRequest, MergeSafetyReconciliation, SafetyProfileAdjudication,
+    SafetyProfileUpdateRequest, SplitAdjudicationRequest, SystemTrustedClock,
+    TenantSafetyAuthoritiesUpdateRequest, TenantSafetyAuthorityHistoryEntry, TrustedInventoryClock,
 };
 pub use safety::{
     AuthenticatedRequester, DOMAIN_SAFETY_AUTHORITIES_SHA256, DOMAIN_SAFETY_PROFILE_SHA256,
     DeviceSafetyProfile, ExecutionGateAttestation, MAX_ADDITIONAL_SOURCES,
     MAX_ADJUDICATION_TTL_SECS, MAX_ASSERTION_AGE_SECS, MAX_AUTHORIZED_ASSERTION_ISSUERS,
     MAX_AUTHORIZED_OVERRIDE_APPROVERS, MAX_GATE_WITNESS_TTL_SECS, MAX_OVERRIDE_TTL_SECS,
-    MAX_PROFILE_ACTIONS, ManagementPath, QuarantineClearanceAdjudication,
-    QuarantineClearanceAdjudicationVerifier, RedundancyReservationAttestation, SafetyAssertion,
-    SafetyAttestationVerifier, SafetyEvaluationRequest, SafetyGateAttestationVerifier,
-    SafetyOverride, SafetyProfileAdjudicationVerifier, SafetyRequesterAuthenticator,
+    MAX_PROFILE_ACTIONS, ManagementPath, MergeAdjudication, MergeAdjudicationVerifier,
+    QuarantineClearanceAdjudication, QuarantineClearanceAdjudicationVerifier,
+    RedundancyReservationAttestation, SafetyAssertion, SafetyAttestationVerifier,
+    SafetyEvaluationRequest, SafetyGateAttestationVerifier, SafetyOverride,
+    SafetyProfileAdjudicationVerifier, SafetyRequesterAuthenticator,
     TenantSafetyAuthorityAdjudication, TenantSafetyAuthorityAdjudicationVerifier,
-    VerifiedExecutionGates, VerifiedQuarantineClearanceAdjudication, VerifiedRedundancyReservation,
-    VerifiedSafetyAssertion, VerifiedSafetyOverride, VerifiedSafetyProfileAdjudication,
-    VerifiedTenantSafetyAuthorityAdjudication, canonical_safety_authorities_digest,
-    criticality_change_requires_adjudication, evaluate_profile_safety,
-    safety_profile_update_requires_adjudication, safety_profile_update_requires_tenant_authority,
+    VerifiedExecutionGates, VerifiedMergeAdjudication, VerifiedQuarantineClearanceAdjudication,
+    VerifiedRedundancyReservation, VerifiedSafetyAssertion, VerifiedSafetyOverride,
+    VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
+    canonical_safety_authorities_digest, criticality_change_requires_adjudication,
+    evaluate_profile_safety, safety_profile_update_requires_adjudication,
+    safety_profile_update_requires_tenant_authority,
 };
 pub use snapshot::{
     AuthenticatedSnapshot, BootChainFacts, DOMAIN_INVENTORY_EVIDENCE_RECORD_ID_SHA256,

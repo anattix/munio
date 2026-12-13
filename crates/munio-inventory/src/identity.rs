@@ -228,16 +228,78 @@ pub struct ExternalIdAlias {
 }
 
 impl ExternalIdAlias {
-    /// Validate structural and temporal invariants of this alias.
+    /// Canonicalize a raw alias `value` according to the equivalence rules of `namespace`.
+    ///
+    /// Supported equivalence namespaces:
+    /// - `"hostname"`, `"fqdn"`, `"dns-name"`: trimmed, single trailing `.` stripped, lowercase
+    ///   ASCII DNS labels (`1..=63` bytes of `[a-z0-9-]`, total `<= 253` bytes, no leading/trailing
+    ///   hyphen per label).
+    /// - `"mac"`, `"mac-address"`: trimmed, parsed from `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`,
+    ///   `aabb.ccdd.eeff`, or 12 contiguous hex digits into canonical lowercase colon-separated
+    ///   `aa:bb:cc:dd:ee:ff`.
+    /// - `"ip"`, `"ip-address"`: trimmed, parsed as [`std::net::IpAddr`] and normalized via
+    ///   [`std::net::IpAddr::to_canonical`] (RFC 5952 lowercase compressed IPv6 and canonical IPv4,
+    ///   folding IPv4-mapped IPv6 addresses onto their IPv4 representation).
+    /// - `"uuid"`, `"smbios-uuid"`: trimmed, validated as canonical 36-byte hyphenated hex UUID
+    ///   (`8-4-4-4-12`) in lowercase.
+    /// - `"device-cert-thumbprint"`, `"tpm-ek-sha256"`: trimmed, optional `sha256:` prefix plus
+    ///   non-empty even-length lowercase ASCII hexadecimal digest.
+    /// - All other namespaces (including `"serial"` and custom issuer-defined namespaces):
+    ///   surrounding whitespace trimmed while preserving exact case so case-sensitive serial
+    ///   numbers or opaque identifiers are never blanket-lowercased.
+    ///
+    /// Callers MUST canonicalize values before signing/attesting so that the issuer-attested
+    /// value verified by [`AliasAttestationVerifier`] and the stored [`AliasCollisionKey`] always
+    /// agree byte-for-byte.
     ///
     /// # Errors
     ///
-    /// Returns [`InventoryError::InvalidField`] if any field is malformed or out of range.
+    /// Returns [`InventoryError::InvalidField`] if `namespace` is not a canonical token, `raw` is
+    /// empty/oversized/contains forbidden characters, or `raw` is malformed for a supported
+    /// equivalence namespace.
+    pub fn canonicalize_value(namespace: &str, raw: &str) -> Result<String, InventoryError> {
+        validate_canonical_token(namespace, "alias.namespace")?;
+        validate_printable_bounded(raw, "alias.value")?;
+        let trimmed = raw.trim();
+        match namespace {
+            "hostname" | "fqdn" | "dns-name" => canonicalize_dns_hostname(trimmed),
+            "mac" | "mac-address" => canonicalize_mac_address(trimmed),
+            "ip" | "ip-address" => canonicalize_ip_address(trimmed),
+            "uuid" | "smbios-uuid" => canonicalize_uuid_value(trimmed),
+            "device-cert-thumbprint" | "tpm-ek-sha256" => canonicalize_thumbprint(trimmed),
+            _ => Ok(trimmed.to_owned()),
+        }
+    }
+
+    /// Validate structural, canonical-namespace, and temporal invariants of this alias.
+    ///
+    /// Surrounding whitespace and non-canonical spellings in supported equivalence namespaces
+    /// (`hostname`, `fqdn`, `dns-name`, `mac`, `mac-address`, `ip`, `ip-address`, `uuid`,
+    /// `smbios-uuid`, `device-cert-thumbprint`, `tpm-ek-sha256`) are rejected fail-closed so the
+    /// issuer-attested value and stored [`AliasCollisionKey`] always agree byte-for-byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::InvalidField`] if any field is malformed, non-canonical for its
+    /// namespace, or out of range.
     pub fn validate(&self) -> Result<(), InventoryError> {
         validate_canonical_token(&self.issuer, "alias.issuer")?;
         validate_canonical_token(&self.realm, "alias.realm")?;
         validate_canonical_token(&self.namespace, "alias.namespace")?;
         validate_printable_bounded(&self.value, "alias.value")?;
+        if self.value != self.value.trim() {
+            return Err(InventoryError::InvalidField {
+                field: "alias.value",
+                detail: "must not contain leading or trailing whitespace",
+            });
+        }
+        let canonical = Self::canonicalize_value(&self.namespace, &self.value)?;
+        if self.value != canonical {
+            return Err(InventoryError::InvalidField {
+                field: "alias.value",
+                detail: "must use canonical representation for its namespace",
+            });
+        }
         if self.confidence_bps > MAX_CONFIDENCE_BPS {
             return Err(InventoryError::InvalidField {
                 field: "alias.confidence_bps",
@@ -315,6 +377,11 @@ impl ExternalIdAlias {
 /// Cryptographic verification port enforced when admitting an
 /// [`AliasAuthority::AuthoritativeEnrolled`] [`ExternalIdAlias`] into a
 /// [`VerifiedExternalIdAlias`] witness.
+///
+/// # Composition Contract
+///
+/// Implementations are trusted composition-root ports wired once during application construction.
+/// Untrusted callers MUST NOT be able to supply or select verifier implementations dynamically.
 pub trait AliasAttestationVerifier {
     /// Verify the cryptographic enrolment proof or authenticated directory binding for `alias`
     /// within `tenant_id` referenced by `auth_evidence_ref`.
@@ -687,11 +754,15 @@ impl Asset {
     }
 }
 
-/// Repository-issued read-only witness wrapping a persisted [`Asset`].
+/// Repository-issued read-only point-in-time witness wrapping a persisted [`Asset`] snapshot.
 ///
 /// Private fields prevent external callers from fabricating or modifying an asset's
-/// `lifecycle_state` (for example marking a quarantined asset as [`AssetLifecycleState::Active`])
-/// before passing it to evidence projection, OCSF 5001 rendering, or query evaluation.
+/// `lifecycle_state` (for example marking a quarantined asset as [`AssetLifecycleState::Active`]).
+/// Because `StoredAssetView` captures the asset state at query time, standalone projection
+/// helpers (`build_inventory_evidence_record`, `project_snapshot_to_ocsf`) evaluate that
+/// historical snapshot only. Callers enforcing current live quarantine or retirement eligibility
+/// MUST use `InventoryRepository::build_live_inventory_evidence_record` or
+/// `InventoryRepository::project_live_snapshot_to_ocsf`.
 ///
 /// Direct struct construction is forbidden outside this crate:
 ///
@@ -848,4 +919,139 @@ pub(crate) fn validate_printable_bounded(
         });
     }
     Ok(())
+}
+
+fn canonicalize_dns_hostname(trimmed: &str) -> Result<String, InventoryError> {
+    let stripped = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if stripped.is_empty() || stripped.len() > 253 {
+        return Err(InventoryError::InvalidField {
+            field: "alias.value",
+            detail: "hostname must be 1..=253 ASCII DNS bytes",
+        });
+    }
+    let lowered = stripped.to_ascii_lowercase();
+    for label in lowered.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(InventoryError::InvalidField {
+                field: "alias.value",
+                detail: "hostname labels must be 1..=63 ASCII [a-z0-9-] bytes without leading or trailing hyphens",
+            });
+        }
+    }
+    Ok(lowered)
+}
+
+fn canonicalize_mac_address(trimmed: &str) -> Result<String, InventoryError> {
+    let bytes = trimmed.as_bytes();
+    let hex_digits: String = if bytes.len() == 17
+        && (bytes[2] == b':' || bytes[2] == b'-')
+        && [2, 5, 8, 11, 14]
+            .into_iter()
+            .all(|idx| bytes[idx] == bytes[2])
+    {
+        trimmed
+            .bytes()
+            .enumerate()
+            .filter_map(|(idx, b)| {
+                if matches!(idx, 2 | 5 | 8 | 11 | 14) {
+                    None
+                } else {
+                    Some(char::from(b))
+                }
+            })
+            .collect()
+    } else if bytes.len() == 14 && bytes[4] == b'.' && bytes[9] == b'.' {
+        trimmed
+            .bytes()
+            .enumerate()
+            .filter_map(|(idx, b)| {
+                if matches!(idx, 4 | 9) {
+                    None
+                } else {
+                    Some(char::from(b))
+                }
+            })
+            .collect()
+    } else if bytes.len() == 12 {
+        trimmed.to_owned()
+    } else {
+        return Err(InventoryError::InvalidField {
+            field: "alias.value",
+            detail: "MAC address must use aa:bb:cc:dd:ee:ff, aa-bb-cc-dd-ee-ff, aabb.ccdd.eeff, or 12 hex digits",
+        });
+    };
+
+    if hex_digits.len() != 12 || !hex_digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(InventoryError::InvalidField {
+            field: "alias.value",
+            detail: "MAC address must contain exactly 12 hexadecimal digits",
+        });
+    }
+    let lower = hex_digits.to_ascii_lowercase();
+    let mut out = String::with_capacity(17);
+    for (idx, chunk) in lower.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        if idx > 0 {
+            out.push(':');
+        }
+        out.push(char::from(chunk[0]));
+        out.push(char::from(chunk[1]));
+    }
+    Ok(out)
+}
+
+fn canonicalize_ip_address(trimmed: &str) -> Result<String, InventoryError> {
+    let parsed: std::net::IpAddr = trimmed.parse().map_err(|_| InventoryError::InvalidField {
+        field: "alias.value",
+        detail: "must be a valid IPv4 or IPv6 address",
+    })?;
+    Ok(parsed.to_canonical().to_string())
+}
+
+fn canonicalize_uuid_value(trimmed: &str) -> Result<String, InventoryError> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 36 {
+        return Err(InventoryError::InvalidField {
+            field: "alias.value",
+            detail: "UUID alias must use hyphenated 8-4-4-4-12 hexadecimal format",
+        });
+    }
+    if !bytes.iter().enumerate().all(|(idx, b)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            *b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    }) {
+        return Err(InventoryError::InvalidField {
+            field: "alias.value",
+            detail: "UUID alias must contain only hexadecimal digits and canonical hyphens",
+        });
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn canonicalize_thumbprint(trimmed: &str) -> Result<String, InventoryError> {
+    let lower = trimmed.to_ascii_lowercase();
+    let (prefix, hex_part) = if let Some(rest) = lower.strip_prefix("sha256:") {
+        ("sha256:", rest)
+    } else {
+        ("", lower.as_str())
+    };
+    if hex_part.is_empty()
+        || !hex_part.len().is_multiple_of(2)
+        || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(InventoryError::InvalidField {
+            field: "alias.value",
+            detail: "thumbprint alias must be even-length lowercase hexadecimal (with optional sha256: prefix)",
+        });
+    }
+    Ok(format!("{prefix}{hex_part}"))
 }

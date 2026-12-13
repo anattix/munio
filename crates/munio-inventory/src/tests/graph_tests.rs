@@ -1279,9 +1279,10 @@ fn query_outbox_isolation_incremental_rel_index_and_merge_edge_rewrite() -> Test
         survivor_asset_id: a1.clone(),
         retired_asset_ids: BTreeSet::from([a2.clone()]),
         carry_aliases: false,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 5,
         reason: "merge with edge rewrite".to_owned(),
+        merge_adjudication: None,
         safety_reconciliation: None,
     })?;
 
@@ -1831,6 +1832,27 @@ fn query_and_dynamic_group_wall_clock_governor_enforces_empty_final_and_diff_bou
             limit: 10,
             observed: 11,
         })
+    ));
+    Ok(())
+}
+
+#[test]
+fn opengraph_import_rejects_oversized_payload_before_json_parsing() -> TestResult {
+    assert_eq!(MAX_OPENGRAPH_JSON_BYTES, 4_194_304);
+    let t = tenant_a()?;
+    let at_limit = " ".repeat(MAX_OPENGRAPH_JSON_BYTES);
+    assert!(matches!(
+        import_opengraph_json(&t, &at_limit),
+        Err(InventoryError::GraphFormat(_))
+    ));
+    let oversized = " ".repeat(MAX_OPENGRAPH_JSON_BYTES + 1);
+    assert!(matches!(
+        import_opengraph_json(&t, &oversized),
+        Err(InventoryError::LimitExceeded {
+            limit: "opengraph.raw_json_bytes",
+            max,
+            found,
+        }) if max == MAX_OPENGRAPH_JSON_BYTES && found == MAX_OPENGRAPH_JSON_BYTES + 1
     ));
     Ok(())
 }

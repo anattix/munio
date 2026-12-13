@@ -577,6 +577,11 @@ pub(crate) const fn adjudication_window_valid(
 
 /// Cryptographic verification port enforced when admitting [`SafetyProfileAdjudication`] records
 /// across the safety-profile governance boundary.
+///
+/// # Composition Contract
+///
+/// Implementations are trusted composition-root ports selected once during application
+/// construction and MUST NOT be caller-selectable across untrusted boundaries.
 pub trait SafetyProfileAdjudicationVerifier {
     /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
     /// referenced by `auth_evidence_ref`.
@@ -617,7 +622,10 @@ pub struct SafetyProfileAdjudication {
     pub proposed_criticality: DeviceCriticality,
     /// Canonical MCJ-1 SHA-256 digest of the exact proposed [`DeviceSafetyProfile`].
     pub proposed_profile_digest: Sha256Digest,
-    /// Adjudicating principal approving the transition (must be authorized and differ from actor).
+    /// Authenticated requesting principal bound to this adjudication (must differ from `approver`).
+    pub requested_by: PrincipalId,
+    /// Adjudicating principal approving the transition (must be authorized and differ from
+    /// `requested_by`).
     pub approver: PrincipalId,
     /// Issuance timestamp (Unix seconds).
     pub issued_at_unix: u64,
@@ -687,6 +695,11 @@ impl VerifiedSafetyProfileAdjudication {
             &adjudication.justification,
             "safety_profile_adjudication.justification",
         )?;
+        if adjudication.approver == adjudication.requested_by {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety profile adjudication approver must differ from requested_by",
+            ));
+        }
         verifier.verify_safety_profile_adjudication(&adjudication, &auth_evidence_ref)?;
         Ok(Self {
             adjudication,
@@ -709,6 +722,11 @@ impl VerifiedSafetyProfileAdjudication {
 
 /// Cryptographic verification port enforced when admitting
 /// [`TenantSafetyAuthorityAdjudication`] records that mutate a tenant's safety-authority set.
+///
+/// # Composition Contract
+///
+/// Implementations are trusted composition-root ports selected once during application
+/// construction and MUST NOT be caller-selectable across untrusted boundaries.
 pub trait TenantSafetyAuthorityAdjudicationVerifier {
     /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
     /// referenced by `auth_evidence_ref`.
@@ -738,7 +756,9 @@ pub struct TenantSafetyAuthorityAdjudication {
     pub previous_authorities_digest: Sha256Digest,
     /// Canonical MCJ-1 SHA-256 digest of the exact proposed safety-authority set.
     pub proposed_authorities_digest: Sha256Digest,
-    /// Current tenant safety authority approving this change (must differ from actor).
+    /// Authenticated requesting principal bound to this adjudication (must differ from `approver`).
+    pub requested_by: PrincipalId,
+    /// Current tenant safety authority approving this change (must differ from `requested_by`).
     pub approver: PrincipalId,
     /// Issuance timestamp (Unix seconds).
     pub issued_at_unix: u64,
@@ -795,6 +815,11 @@ impl VerifiedTenantSafetyAuthorityAdjudication {
             &adjudication.justification,
             "tenant_safety_authority_adjudication.justification",
         )?;
+        if adjudication.approver == adjudication.requested_by {
+            return Err(InventoryError::AdjudicationConflict(
+                "tenant safety authority adjudication approver must differ from requested_by",
+            ));
+        }
         verifier.verify_tenant_safety_authority_adjudication(&adjudication, &auth_evidence_ref)?;
         Ok(Self {
             adjudication,
@@ -817,6 +842,11 @@ impl VerifiedTenantSafetyAuthorityAdjudication {
 
 /// Cryptographic verification port enforced when admitting
 /// [`QuarantineClearanceAdjudication`] records at the governance boundary.
+///
+/// # Composition Contract
+///
+/// Implementations are trusted composition-root ports selected once during application
+/// construction and MUST NOT be caller-selectable across untrusted boundaries.
 pub trait QuarantineClearanceAdjudicationVerifier {
     /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
     /// referenced by `auth_evidence_ref`.
@@ -850,7 +880,9 @@ pub struct QuarantineClearanceAdjudication {
     /// Exact set of live unresolved quarantine collision peers explicitly reviewed and
     /// acknowledged by the approving safety authority (empty when no live peers remain).
     pub acknowledged_quarantine_peers: BTreeSet<AssetId>,
-    /// Current tenant safety authority approving this clearance (must differ from actor).
+    /// Authenticated requesting principal bound to this adjudication (must differ from `approver`).
+    pub requested_by: PrincipalId,
+    /// Current tenant safety authority approving this clearance (must differ from `requested_by`).
     pub approver: PrincipalId,
     /// Issuance timestamp (Unix seconds).
     pub issued_at_unix: u64,
@@ -907,6 +939,11 @@ impl VerifiedQuarantineClearanceAdjudication {
             &adjudication.justification,
             "quarantine_clearance_adjudication.justification",
         )?;
+        if adjudication.approver == adjudication.requested_by {
+            return Err(InventoryError::AdjudicationConflict(
+                "quarantine clearance adjudication approver must differ from requested_by",
+            ));
+        }
         verifier.verify_quarantine_clearance_adjudication(&adjudication, &auth_evidence_ref)?;
         Ok(Self {
             adjudication,
@@ -917,6 +954,144 @@ impl VerifiedQuarantineClearanceAdjudication {
     /// Borrow the verified [`QuarantineClearanceAdjudication`].
     #[must_use]
     pub const fn adjudication(&self) -> &QuarantineClearanceAdjudication {
+        &self.adjudication
+    }
+
+    /// Borrow the canonical authentication evidence reference token.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> &str {
+        &self.auth_evidence_ref
+    }
+}
+
+/// Cryptographic verification port enforced when admitting [`MergeAdjudication`] records that
+/// authorize merging quarantined asset identities.
+///
+/// # Composition Contract
+///
+/// Implementations are trusted composition-root ports selected once during application
+/// construction and MUST NOT be caller-selectable across untrusted boundaries.
+pub trait MergeAdjudicationVerifier {
+    /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
+    /// referenced by `auth_evidence_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if the adjudication cannot be cryptographically authenticated.
+    fn verify_merge_adjudication(
+        &self,
+        adjudication: &MergeAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+}
+
+/// Independent governance adjudication approving a merge involving one or more quarantined asset
+/// identities.
+///
+/// Must be verified into a move-only [`VerifiedMergeAdjudication`] via
+/// [`VerifiedMergeAdjudication::verify`] before submission in `MergeAdjudicationRequest`.
+/// The approver must be a current tenant safety authority distinct from `requested_by`, and the
+/// adjudication binds the exact tenant, survivor, retired identities, currently quarantined
+/// involved assets, and union of their live quarantine peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeAdjudication {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Canonical surviving asset identifier.
+    pub survivor_asset_id: AssetId,
+    /// Exact non-empty set of retired asset identifiers merged into `survivor_asset_id`.
+    pub retired_asset_ids: BTreeSet<AssetId>,
+    /// Unique canonical approval identifier enforced single-use by the repository.
+    pub approval_id: String,
+    /// Exact set of involved assets (from `{survivor} ∪ retired`) currently in
+    /// `AssetLifecycleState::Quarantined` at merge time.
+    pub acknowledged_quarantined_assets: BTreeSet<AssetId>,
+    /// Exact union of live unresolved quarantine peers across all involved quarantined assets.
+    pub acknowledged_quarantine_peers: BTreeSet<AssetId>,
+    /// Authenticated requesting principal bound to this adjudication (must differ from `approver`).
+    pub requested_by: PrincipalId,
+    /// Current tenant safety authority approving this merge (must differ from `requested_by`).
+    pub approver: PrincipalId,
+    /// Issuance timestamp (Unix seconds).
+    pub issued_at_unix: u64,
+    /// Exclusive expiration timestamp (Unix seconds, bounded by [`MAX_ADJUDICATION_TTL_SECS`]).
+    pub expires_at_unix: u64,
+    /// Bounded justification recorded alongside the audit trail and domain event.
+    pub justification: String,
+}
+
+/// Move-only type-state wrapper proving a [`MergeAdjudication`] passed
+/// [`MergeAdjudicationVerifier`] verification at the governance boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedMergeAdjudication {
+    adjudication: MergeAdjudication,
+    auth_evidence_ref: String,
+}
+
+impl VerifiedMergeAdjudication {
+    /// Verify `adjudication` via `verifier`, returning a move-only [`VerifiedMergeAdjudication`]
+    /// proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`],
+    /// [`InventoryError::AdjudicationConflict`], or [`InventoryError::UnauthenticatedIngest`]
+    /// (or another verifier error) when validation or cryptographic verification fails.
+    pub fn verify(
+        adjudication: MergeAdjudication,
+        auth_evidence_ref: impl Into<String>,
+        verifier: &dyn MergeAdjudicationVerifier,
+    ) -> Result<Self, InventoryError> {
+        let auth_evidence_ref = auth_evidence_ref.into();
+        validate_canonical_token(&auth_evidence_ref, "merge_adjudication.auth_evidence_ref")?;
+        if adjudication.tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        validate_canonical_token(&adjudication.approval_id, "merge_adjudication.approval_id")?;
+        if adjudication.retired_asset_ids.is_empty() {
+            return Err(InventoryError::InvalidField {
+                field: "merge_adjudication.retired_asset_ids",
+                detail: "at least one retired asset identifier is required",
+            });
+        }
+        if adjudication
+            .retired_asset_ids
+            .contains(&adjudication.survivor_asset_id)
+        {
+            return Err(InventoryError::InvalidField {
+                field: "merge_adjudication.retired_asset_ids",
+                detail: "survivor_asset_id must not appear in retired_asset_ids",
+            });
+        }
+        if adjudication.expires_at_unix <= adjudication.issued_at_unix
+            || adjudication.expires_at_unix - adjudication.issued_at_unix
+                > MAX_ADJUDICATION_TTL_SECS
+        {
+            return Err(InventoryError::InvalidField {
+                field: "merge_adjudication.expires_at_unix",
+                detail: "validity window must be positive and <= 86400 seconds",
+            });
+        }
+        validate_printable_bounded(
+            &adjudication.justification,
+            "merge_adjudication.justification",
+        )?;
+        if adjudication.approver == adjudication.requested_by {
+            return Err(InventoryError::AdjudicationConflict(
+                "merge adjudication approver must differ from requested_by",
+            ));
+        }
+        verifier.verify_merge_adjudication(&adjudication, &auth_evidence_ref)?;
+        Ok(Self {
+            adjudication,
+            auth_evidence_ref,
+        })
+    }
+
+    /// Borrow the verified [`MergeAdjudication`].
+    #[must_use]
+    pub const fn adjudication(&self) -> &MergeAdjudication {
         &self.adjudication
     }
 
@@ -948,6 +1123,11 @@ fn validate_bounded_window(
 /// Production control-plane endpoints construct [`AuthenticatedRequester`] only after verifying
 /// the caller's SPIFFE mTLS workload SVID, signed OIDC assertion, or authenticated operator
 /// session against this trait.
+///
+/// # Composition Contract
+///
+/// Implementations are trusted composition-root ports selected once during application
+/// construction and MUST NOT be caller-selectable across untrusted boundaries.
 pub trait SafetyRequesterAuthenticator {
     /// Verify that `principal` is authenticated within `tenant_id` under the cryptographic proof
     /// referenced by `auth_evidence_ref`.
@@ -1031,6 +1211,11 @@ impl AuthenticatedRequester {
 ///   and privilege gates.
 /// - [`VerifiedRedundancyReservation`] is minted by the fleet redundancy scheduler after
 ///   acquiring a bounded change reservation that preserves at least one healthy peer member.
+///
+/// # Composition Contract
+///
+/// Implementations are trusted composition-root ports selected once during application
+/// construction and MUST NOT be caller-selectable across untrusted boundaries.
 pub trait SafetyGateAttestationVerifier {
     /// Verify the control-plane attestation proving execution gates passed for `attestation`.
     ///
@@ -1252,6 +1437,13 @@ impl VerifiedRedundancyReservation {
 
 /// Cryptographic verification port enforced when admitting [`SafetyAssertion`] and
 /// [`SafetyOverride`] records across the trust boundary.
+///
+/// # Composition Contract
+///
+/// This trait is a public application-composition port: implementations MUST be selected
+/// exclusively during trusted application construction and bound to the deployment's real
+/// cryptographic trust roots (for example ML-DSA-65 verification keys). Callers MUST NOT accept
+/// untrusted or test verifier implementations across network or API boundaries.
 pub trait SafetyAttestationVerifier {
     /// Verify the cryptographic signature or authenticated transport binding for `assertion`
     /// referenced by `auth_evidence_ref`.
@@ -1353,12 +1545,18 @@ impl VerifiedSafetyAssertion {
     }
 
     /// Return `true` iff this verified assertion is bound to `profile`, unexpired, not
-    /// future-dated, and within `profile.max_assertion_age_secs`.
+    /// future-dated, and — for [`SafetyValue::Safe`] assertions — within
+    /// `profile.max_assertion_age_secs`.
+    ///
+    /// [`SafetyValue::Unsafe`] and [`SafetyValue::Unknown`] vetoes remain active until
+    /// `expires_at_unix` regardless of `profile.max_assertion_age_secs`, so narrowing the
+    /// freshness window can never silently discard an unexpired veto.
     #[must_use]
     pub fn is_fresh_for(&self, profile: &DeviceSafetyProfile, now_unix: u64) -> bool {
         assertion_is_fresh_core(
             self.assertion.tenant_id == profile.tenant_id,
             self.assertion.asset_id == profile.asset_id,
+            self.assertion.value,
             self.assertion.observed_at_unix,
             self.assertion.expires_at_unix,
             profile.max_assertion_age_secs,
@@ -1795,16 +1993,24 @@ pub(crate) struct OverrideValidationFacts {
 pub(crate) const fn assertion_is_fresh_core(
     tenant_matches: bool,
     asset_matches: bool,
+    value: SafetyValue,
     observed_at_unix: u64,
     expires_at_unix: u64,
     max_assertion_age_secs: u64,
     now_unix: u64,
 ) -> bool {
-    tenant_matches
+    if !(tenant_matches
         && asset_matches
         && observed_at_unix <= now_unix
-        && now_unix < expires_at_unix
-        && now_unix - observed_at_unix <= max_assertion_age_secs
+        && now_unix < expires_at_unix)
+    {
+        return false;
+    }
+    match value {
+        SafetyValue::Safe => now_unix - observed_at_unix <= max_assertion_age_secs,
+        // Unexpired Unsafe/Unknown vetoes remain binding until expiry regardless of age window.
+        SafetyValue::Unsafe | SafetyValue::Unknown => true,
+    }
 }
 
 #[must_use]
@@ -2045,30 +2251,37 @@ mod kani_proofs {
     fn kani_assertion_freshness_enforces_attestation_binding_window_and_age() {
         let tenant_ok: bool = kani::any();
         let asset_ok: bool = kani::any();
+        let value = any_safety_value();
         let observed: u64 = kani::any();
         let expires: u64 = kani::any();
         let max_age: u64 = kani::any();
         let now: u64 = kani::any();
         kani::assume(max_age >= 1 && max_age <= MAX_ASSERTION_AGE_SECS);
 
-        let fresh = assertion_is_fresh_core(tenant_ok, asset_ok, observed, expires, max_age, now);
+        let fresh =
+            assertion_is_fresh_core(tenant_ok, asset_ok, value, observed, expires, max_age, now);
 
         if fresh {
             assert!(tenant_ok);
             assert!(asset_ok);
             assert!(observed <= now);
             assert!(now < expires);
-            assert!(now - observed <= max_age);
+            if value == SafetyValue::Safe {
+                assert!(now - observed <= max_age);
+            }
         } else {
             assert!(
                 !tenant_ok
                     || !asset_ok
                     || observed > now
                     || now >= expires
-                    || now - observed > max_age
+                    || (value == SafetyValue::Safe && now - observed > max_age)
             );
         }
-        kani::cover!(fresh);
+        kani::cover!(fresh && value == SafetyValue::Safe);
+        kani::cover!(
+            fresh && value != SafetyValue::Safe && observed <= now && now - observed > max_age
+        );
         kani::cover!(!fresh && !tenant_ok);
         kani::cover!(!fresh && tenant_ok && asset_ok && now >= expires);
     }
