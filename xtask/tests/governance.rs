@@ -749,6 +749,13 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/evidence.rs",
         "xtask/src/mutants.rs",
         "xtask/src/supervisor.rs",
+        "crates/munio-approver-verify/src/activation.rs",
+        "crates/munio-approver-verify/src/enrollment.rs",
+        "crates/munio-approver-verify/src/error.rs",
+        "crates/munio-approver-verify/src/plan.rs",
+        "crates/munio-approver-verify/src/subject.rs",
+        "crates/munio-approver-verify/src/verifier.rs",
+        "crates/munio-approver/src/ceremony.rs",
         "crates/munio-authz/src/admissibility.rs",
         "crates/munio-authz/src/evaluator.rs",
         "crates/munio-authz/src/model.rs",
@@ -7857,4 +7864,85 @@ fn governance_three_view_256kib_single_char_alphabet_passes_check_text_file() ->
         three_view_256k.push_str(alpha_line);
     }
     run_pinned_check_text_file("scale-three-view-256kib", &three_view_256k)
+}
+
+#[test]
+fn governance_approver_production_decision_modules_remain_registered() -> Result<(), String> {
+    let root = repo_root()?;
+    let gates_toml = fs::read_to_string(root.join("ci/gates.toml"))
+        .map_err(|e| format!("read ci/gates.toml: {e}"))?;
+
+    let mut in_core_decisions = false;
+    let mut in_paths = false;
+    let mut registered = std::collections::BTreeSet::new();
+    for raw_line in gates_toml.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_core_decisions = line == "[coverage.core_decisions]";
+            in_paths = false;
+            continue;
+        }
+        if !in_core_decisions {
+            continue;
+        }
+        if line.starts_with("paths") && line.contains('[') {
+            in_paths = true;
+            if line.contains(']') {
+                for segment in line.split('"').skip(1).step_by(2) {
+                    registered.insert(segment.to_owned());
+                }
+                in_paths = false;
+            }
+            continue;
+        }
+        if in_paths {
+            if line.starts_with(']') {
+                in_paths = false;
+                continue;
+            }
+            for segment in line.split('"').skip(1).step_by(2) {
+                registered.insert(segment.to_owned());
+            }
+        }
+    }
+
+    if registered.is_empty() {
+        return Err(
+            "failed to parse [coverage.core_decisions].paths from ci/gates.toml".to_owned(),
+        );
+    }
+
+    let mut missing = Vec::new();
+    for crate_dir in ["crates/munio-approver-verify", "crates/munio-approver"] {
+        let src_dir = root.join(crate_dir).join("src");
+        let entries =
+            fs::read_dir(&src_dir).map_err(|e| format!("read {}: {e}", src_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("dir entry in {}: {e}", src_dir.display()))?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            // `lib.rs` in both crates is a re-export shim plus `#[cfg(test)]` test suite.
+            if file_name == "lib.rs" || file_name.ends_with("_tests.rs") {
+                continue;
+            }
+            let rel = format!("{crate_dir}/src/{file_name}");
+            if !registered.contains(&rel) {
+                missing.push(rel);
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(format!(
+            "unregistered approver decision modules in [coverage.core_decisions].paths: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
 }

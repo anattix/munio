@@ -26,6 +26,41 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Split `#![no_std]` (`alloc`, `#![forbid(unsafe_code)]`) tenant hardware quorum verification and
+  approval ceremony crates:
+  - Pure signing-free verification library (`munio-approver-verify`, zero `munio-custody`
+    dependency, safe for workspace executors) implementing signer-independent MCJ-1
+    `AuthorizationSubject` (binding concrete `SignatureDomain`) and SHA-512 subject digests, typed
+    `ExecutionWindow` (`start_unix_secs < end_unix_secs`, optional `window_id`), domain-separated
+    `ApproverAttestation` envelopes (`munio/auth01/approver/01`), fail-closed `ComponentCustody`
+    enforcement rejecting management-plane software keys and classical-software hybrids,
+    governance-authenticated and device-attested enrollments (`SignedApproverEnrollment`,
+    `HardwareDeviceAttestationEvidence`, `DeviceAttestationVerifier`,
+    `FailClosedDeviceAttestationVerifier`, opaque `VerifiedApproverEnrollment::verify`),
+    governance-signed tenant-bound canonical `ApproverSetSnapshot` (constructible solely via
+    `ApproverSetSnapshot::verify_signed` and committing `governance_root_binding()`),
+    `ApprovalPolicy` digests and `policy_revision` pins requiring mandatory PIN/user verification
+    under every accepted policy and monotonic epoch floors, independent `CompiledPlan` digest
+    re-verification with an unconditional `DisruptiveChange` floor for `ActionKind::Converge`, and
+    distinct-human quorum verification (`verify_quorum`) with executor-pinned roster, policy,
+    trust-root, domain, and authority checks, hard-pinned
+    `AttestationSubjectType::AuthorizationSubject`, independent epoch floors, subject-expiry and
+    scheduled `ExecutionWindow` enforcement across `verify_quorum`, `VerifiedQuorum::consume`, and
+    `VerifiedQuorum::consume_expected`, and durable `ReplayStore` / in-memory `ReplayGuard` replay
+    tracking.
+  - Isolated human approval ceremony and split-custody signing crate (`munio-approver`,
+    firewalled exclusively to `munio-approve` via `[gates.approver_boundary]` in `ci/gates.toml`)
+    implementing explicit `CeremonySession` state transitions
+    (`Prepared -> Reviewed -> Activated -> Signed -> Verified -> Consumed`) with fail-closed
+    pre-activation policy/snapshot/trust-root/domain/authority/governance/epoch checks,
+    internally generated CSPRNG challenge nonces (`ChallengeNonceGenerator`), timestamp-bound
+    `HardwareActivationChallenge` / `DeviceActivationAssertion` / `ActivatedCeremonyPermit`
+    (`issued_at_unix_secs`), durable `ActivationNonceStore` / in-memory `ActivationNonceGuard`
+    replay tracking, dedicated length-prefixed hardware activation preimages and disjoint
+    `"munio/01/hw-activation/"` signing contexts inside `CeremonySession::activate` (not carried
+    in `CoSignatureEnvelope`), and split-custody hardware composite co-signing
+    (`HardwareSplitApproverSigner` over opaque `HardwareKeyHandle` / `HardwareDeviceBackend` and
+    optional `LocalSealedPqSlot`).
 - Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
   implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
   bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and
