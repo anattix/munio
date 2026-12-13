@@ -2,7 +2,8 @@ use super::*;
 
 #[test]
 fn edge_cases_validation_and_error_paths() -> TestResult {
-    use crate::{AssetQueryView, evaluate_dynamic_group, evaluate_saved_query};
+    use crate::AssetQueryView;
+    use crate::graph::{evaluate_dynamic_group, evaluate_saved_query};
 
     let t1 = tenant_a()?;
     let t2 = tenant_b()?;
@@ -422,7 +423,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             successor_display_name: "Dup".to_owned(),
             successor_hostname: None,
             successor_aliases: vec![auth_alias("dup-tpm", now, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 1,
             reason: "dup successor".to_owned(),
         }),
@@ -437,7 +438,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             successor_display_name: "New".to_owned(),
             successor_hostname: None,
             successor_aliases: vec![auth_alias("new-tpm", now, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 1,
             reason: "missing pred".to_owned(),
         }),
@@ -582,7 +583,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             new_display_name: "Same".to_owned(),
             new_hostname: None,
             moved_alias_keys: BTreeSet::from([sample_key.clone()]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 6,
             reason: "same id".to_owned(),
         }),
@@ -596,7 +597,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             new_display_name: "Empty".to_owned(),
             new_hostname: None,
             moved_alias_keys: BTreeSet::new(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 6,
             reason: "empty keys".to_owned(),
         }),
@@ -610,7 +611,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             new_display_name: "MissingT".to_owned(),
             new_hostname: None,
             moved_alias_keys: BTreeSet::from([sample_key.clone()]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&missing_tenant, actor.clone())?,
             occurred_at_unix: now + 6,
             reason: "missing tenant".to_owned(),
         }),
@@ -624,7 +625,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             new_display_name: "DupNew".to_owned(),
             new_hostname: None,
             moved_alias_keys: BTreeSet::from([sample_key.clone()]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 6,
             reason: "dup new".to_owned(),
         }),
@@ -638,7 +639,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             new_display_name: "MissingSrc".to_owned(),
             new_hostname: None,
             moved_alias_keys: BTreeSet::from([sample_key]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 6,
             reason: "missing src".to_owned(),
         }),
@@ -671,7 +672,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             successor_display_name: "QPred".to_owned(),
             successor_hostname: None,
             successor_aliases: vec![auth_alias("q-pred-tpm", now + 8, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             occurred_at_unix: now + 8,
             reason: "quarantined pred".to_owned(),
         }),
@@ -904,14 +905,15 @@ fn exact_boundary_and_mutation_guards() -> TestResult {
     };
     exact_rel.validate()?;
 
-    let exact_kinds: BTreeSet<String> = (0..MAX_NODE_KINDS)
+    let mut exact_kinds: BTreeSet<String> = (1..MAX_NODE_KINDS)
         .map(|i| format!("kind-{i:02}"))
         .collect();
+    exact_kinds.insert("asset".to_owned());
     let exact_props: BTreeMap<String, String> = (0..MAX_NODE_PROPERTIES)
         .map(|i| (format!("prop-{i:02}"), format!("val-{i:02}")))
         .collect();
     let exact_node = OpenGraphNode {
-        id: a1.as_str().to_owned(),
+        id: format!("asset:{}", a1.as_str()),
         kinds: exact_kinds,
         properties: exact_props,
     };
@@ -920,8 +922,8 @@ fn exact_boundary_and_mutation_guards() -> TestResult {
     // OpenGraph exact node ceiling & +2 overshoot for export and import.
     let exact_nodes: Vec<OpenGraphNode> = (0..MAX_GRAPH_NODES)
         .map(|i| OpenGraphNode {
-            id: format!("node-{i:04}"),
-            kinds: BTreeSet::from(["asset".to_owned()]),
+            id: format!("service:node-{i:04}"),
+            kinds: BTreeSet::from(["service".to_owned()]),
             properties: BTreeMap::new(),
         })
         .collect();
@@ -1823,7 +1825,7 @@ fn mutation_boundary_and_quarantine_edge_invariants() -> TestResult {
         moved_alias_keys: BTreeSet::from(
             [auth_alias("cert-ret1", now - 50, None)?.collision_key()],
         ),
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 40,
         reason: "split quarantined source without collision".to_owned(),
     })?;
@@ -1902,7 +1904,7 @@ fn mutation_boundary_and_quarantine_edge_invariants() -> TestResult {
         new_display_name: "ExpChild".to_owned(),
         new_hostname: None,
         moved_alias_keys: BTreeSet::from([exp_alias.collision_key()]),
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 200,
         reason: "split expired alias".to_owned(),
     })?;
@@ -2638,5 +2640,1529 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         adjudication: exact_adj,
     })?;
     assert_eq!(store.tenant_safety_authorities_revision(&t_bounds)?, 1);
+    Ok(())
+}
+
+#[test]
+fn safety_veto_freshness_holds_for_future_and_aged_assertions() -> TestResult {
+    let t1 = tenant_a()?;
+    let t2 = tenant_b()?;
+    let a1 = asset_id(0xa1)?;
+    let a2 = asset_id(0xa2)?;
+    let owner = principal("owner@hospital.example")?;
+    let monitor = principal("monitor@hospital.example")?;
+    let operator = principal("operator@hospital.example")?;
+    let board = principal("board@hospital.example")?;
+    let now = 1_797_100_000u64;
+
+    let p_t1_a1 = sample_profile(
+        t1.clone(),
+        a1.clone(),
+        DeviceCriticality::Standard,
+        owner.clone(),
+    );
+    let p_t2_a1 = sample_profile(
+        t2.clone(),
+        a1.clone(),
+        DeviceCriticality::Standard,
+        owner.clone(),
+    );
+    let p_t1_a2 = sample_profile(
+        t1.clone(),
+        a2.clone(),
+        DeviceCriticality::Standard,
+        owner.clone(),
+    );
+
+    let future_unsafe = verify_test_assertion(SafetyAssertion {
+        tenant_id: t1.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unsafe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 60,
+        expires_at_unix: now + 300,
+    })?;
+    assert!(future_unsafe.is_fresh_for(&p_t1_a1, now));
+    assert!(future_unsafe.is_fresh_for(&p_t1_a1, now + 299));
+    assert!(!future_unsafe.is_fresh_for(&p_t1_a1, now + 300));
+    assert!(!future_unsafe.is_fresh_for(&p_t2_a1, now));
+    assert!(!future_unsafe.is_fresh_for(&p_t1_a2, now));
+
+    let aged_unknown = verify_test_assertion(SafetyAssertion {
+        tenant_id: t1.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::PatientInCare,
+        value: SafetyValue::Unknown,
+        issuer: owner.clone(),
+        source_id: "ehr-bed-feed".to_owned(),
+        observed_at_unix: now - MAX_ASSERTION_AGE_SECS - 10,
+        expires_at_unix: now + 120,
+    })?;
+    assert!(aged_unknown.is_fresh_for(&p_t1_a1, now));
+    assert!(!aged_unknown.is_fresh_for(&p_t1_a1, now + 120));
+
+    let future_safe = verify_test_assertion(SafetyAssertion {
+        tenant_id: t1.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 1,
+        expires_at_unix: now + 300,
+    })?;
+    assert!(!future_safe.is_fresh_for(&p_t1_a1, now));
+
+    let aged_safe = verify_test_assertion(SafetyAssertion {
+        tenant_id: t1.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now - 601,
+        expires_at_unix: now + 300,
+    })?;
+    assert!(!aged_safe.is_fresh_for(&p_t1_a1, now));
+
+    // Repository-level evaluation: future-dated Unsafe veto overrides concurrent fresh Safe.
+    let (_clock, mut store) = clocked_store(now);
+    bootstrap_authorities(
+        &mut store,
+        &t1,
+        BTreeSet::from([board.clone()]),
+        operator.clone(),
+        now,
+    )?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "clinical-mon-01".to_owned(),
+        hostname: Some("mon01.hospital.example".to_owned()),
+        aliases: vec![auth_alias_for(&t1, "mon-cert-01", now - 100, None)?],
+        actor: operator.clone(),
+        observed_at_unix: now,
+    })?;
+    let mut profile = sample_profile(
+        t1.clone(),
+        a1.clone(),
+        DeviceCriticality::Standard,
+        owner.clone(),
+    );
+    profile
+        .authorized_service_health_issuers
+        .insert(monitor.clone());
+    profile
+        .authorized_redundancy_issuers
+        .insert(monitor.clone());
+    store.upsert_safety_profile(profile_update_request(
+        &store,
+        profile,
+        operator.clone(),
+        now,
+        Some(board),
+    )?)?;
+
+    for assertion in full_safe_assertions(&t1, &a1, &owner, &monitor, now)? {
+        store.ingest_safety_assertion(assertion)?;
+    }
+    let future_veto = verify_test_assertion(SafetyAssertion {
+        tenant_id: t1.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unsafe,
+        issuer: owner,
+        source_id: "bedside-veto-feed".to_owned(),
+        observed_at_unix: now + 60,
+        expires_at_unix: now + 300,
+    })?;
+    store.ingest_safety_assertion(future_veto)?;
+
+    let requester = auth_requester_principal(&t1, operator)?;
+    let gates = valid_execution_gates(&t1, &a1, &requester, "patch.apply", now)?;
+    let reservation = valid_redundancy_reservation(&t1, &a1, "patch.apply", now)?;
+    let decision = store.evaluate_asset_safety(SafetyEvaluationRequest {
+        tenant_id: &t1,
+        asset_id: &a1,
+        action_id: "patch.apply",
+        intrusion: ActionIntrusion::Intrusive,
+        management_path: ManagementPath::Agent,
+        target_selection: TargetSelection::NamedAsset,
+        requester: &requester,
+        assertions: &[],
+        execution_gates: Some(&gates),
+        redundancy_reservation: Some(&reservation),
+        override_grant: None,
+    })?;
+    assert!(matches!(decision, SafetyDecision::Blocked { .. }));
+    Ok(())
+}
+
+#[test]
+fn lifecycle_split_and_merge_enforce_requester_tenant_and_live_safety_vetoes() -> TestResult {
+    let t1 = tenant_a()?;
+    let t2 = tenant_b()?;
+    let a1 = asset_id(0xb1)?;
+    let a2 = asset_id(0xb2)?;
+    let a3 = asset_id(0xb3)?;
+    let a4 = asset_id(0xb4)?;
+    let owner = principal("owner@hospital.example")?;
+    let operator = principal("operator@hospital.example")?;
+    let board = principal("board@hospital.example")?;
+    let now = 1_797_110_000u64;
+
+    let (_clock, mut store) = clocked_store(now);
+    bootstrap_authorities(
+        &mut store,
+        &t1,
+        BTreeSet::from([board.clone()]),
+        operator.clone(),
+        now,
+    )?;
+    store.provision_tenant(&t2)?;
+
+    for (aid, name, val) in [
+        (&a1, "asset-b1", "cert-b1"),
+        (&a2, "asset-b2", "cert-b2"),
+        (&a3, "asset-b3", "cert-b3"),
+    ] {
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: aid.clone(),
+            display_name: name.to_owned(),
+            hostname: Some(format!("{name}.hospital.example")),
+            aliases: vec![auth_alias_for(&t1, val, now - 100, None)?],
+            actor: operator.clone(),
+            observed_at_unix: now,
+        })?;
+    }
+
+    // Cross-tenant AuthenticatedRequester is rejected on lifecycle reconciliation and split.
+    let wrong_tenant_actor = auth_requester_principal(&t2, operator.clone())?;
+    assert!(matches!(
+        store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
+            tenant_id: t1.clone(),
+            kind: LifecycleReconciliationKind::Reimage,
+            predecessor_asset_id: a1.clone(),
+            successor_asset_id: a4.clone(),
+            successor_display_name: "asset-b4".to_owned(),
+            successor_hostname: Some("asset-b4.hospital.example".to_owned()),
+            successor_aliases: vec![auth_alias_for(&t1, "cert-b4", now - 50, None)?],
+            actor: wrong_tenant_actor.clone(),
+            occurred_at_unix: now,
+            reason: "cross-tenant lifecycle probe".to_owned(),
+        }),
+        Err(InventoryError::TenantMismatch)
+    ));
+    assert!(matches!(
+        store.adjudicate_split(SplitAdjudicationRequest {
+            tenant_id: t1.clone(),
+            source_asset_id: a1.clone(),
+            new_asset_id: a4.clone(),
+            new_display_name: "split-b4".to_owned(),
+            new_hostname: Some("split-b4.hospital.example".to_owned()),
+            moved_alias_keys: BTreeSet::new(),
+            actor: wrong_tenant_actor,
+            occurred_at_unix: now,
+            reason: "cross-tenant split probe".to_owned(),
+        }),
+        Err(InventoryError::TenantMismatch)
+    ));
+
+    // Register a safety profile for a1 so owner is authorized to emit clinical vetoes.
+    let profile_a1 = sample_profile(
+        t1.clone(),
+        a1.clone(),
+        DeviceCriticality::Standard,
+        owner.clone(),
+    );
+    store.upsert_safety_profile(profile_update_request(
+        &store,
+        profile_a1,
+        operator.clone(),
+        now,
+        Some(board.clone()),
+    )?)?;
+
+    // Attach a future-dated live Unsafe safety assertion on a1.
+    let veto = verify_test_assertion(SafetyAssertion {
+        tenant_id: t1.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::PatientInCare,
+        value: SafetyValue::Unsafe,
+        issuer: owner,
+        source_id: "clinical-veto".to_owned(),
+        observed_at_unix: now + 30,
+        expires_at_unix: now + 600,
+    })?;
+    store.ingest_safety_assertion(veto)?;
+
+    let valid_actor = auth_requester_principal(&t1, operator.clone())?;
+
+    // Destructive lifecycle transitions on a1 (Reimage, ReEnrolment, VmClone) must fail closed.
+    for kind in [
+        LifecycleReconciliationKind::Reimage,
+        LifecycleReconciliationKind::ReEnrolment,
+        LifecycleReconciliationKind::VmClone,
+    ] {
+        assert!(matches!(
+            store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
+                tenant_id: t1.clone(),
+                kind,
+                predecessor_asset_id: a1.clone(),
+                successor_asset_id: a4.clone(),
+                successor_display_name: "asset-b4".to_owned(),
+                successor_hostname: Some("asset-b4.hospital.example".to_owned()),
+                successor_aliases: vec![auth_alias_for(&t1, "cert-b4", now - 50, None)?],
+                actor: valid_actor.clone(),
+                occurred_at_unix: now,
+                reason: "blocked by live safety veto".to_owned(),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        assert!(store.get_asset(&t1, &a4)?.is_none());
+        let pred = store
+            .get_asset(&t1, &a1)?
+            .ok_or("predecessor asset must remain present")?;
+        assert_eq!(pred.lifecycle_state, AssetLifecycleState::Active);
+    }
+
+    // Split on a1 must fail closed under live safety veto.
+    assert!(matches!(
+        store.adjudicate_split(SplitAdjudicationRequest {
+            tenant_id: t1.clone(),
+            source_asset_id: a1.clone(),
+            new_asset_id: a4.clone(),
+            new_display_name: "split-b4".to_owned(),
+            new_hostname: Some("split-b4.hospital.example".to_owned()),
+            moved_alias_keys: BTreeSet::new(),
+            actor: valid_actor.clone(),
+            occurred_at_unix: now,
+            reason: "split blocked by veto".to_owned(),
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    // Merge retiring a1 must also fail closed under live safety veto.
+    let merge_adj = verify_merge_adjudication(
+        &t1,
+        &a2,
+        BTreeSet::from([a1.clone()]),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        operator.clone(),
+        board,
+        "merge retiring vetoed asset",
+        now,
+    )?;
+    assert!(matches!(
+        store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t1.clone(),
+            survivor_asset_id: a2.clone(),
+            retired_asset_ids: BTreeSet::from([a1.clone()]),
+            carry_aliases: false,
+            actor: valid_actor.clone(),
+            occurred_at_unix: now,
+            reason: "merge blocked by live veto".to_owned(),
+            merge_adjudication: Some(merge_adj),
+            safety_reconciliation: None,
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    assert_eq!(
+        store
+            .get_asset(&t1, &a1)?
+            .ok_or("a1 should remain active")?
+            .lifecycle_state,
+        AssetLifecycleState::Active
+    );
+
+    // Non-destructive lifecycle events (VdiPoolMember, HostnameReuse) keep predecessor Active
+    // and therefore succeed even when predecessor carries a live safety veto.
+    let a5 = asset_id(0xb5)?;
+    store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
+        tenant_id: t1.clone(),
+        kind: LifecycleReconciliationKind::VdiPoolMember,
+        predecessor_asset_id: a1.clone(),
+        successor_asset_id: a4.clone(),
+        successor_display_name: "vdi-peer-b4".to_owned(),
+        successor_hostname: Some("vdi-b4.hospital.example".to_owned()),
+        successor_aliases: vec![auth_alias_for(&t1, "cert-vdi-b4", now - 50, None)?],
+        actor: valid_actor.clone(),
+        occurred_at_unix: now,
+        reason: "vdi sibling provisioning".to_owned(),
+    })?;
+    store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
+        tenant_id: t1.clone(),
+        kind: LifecycleReconciliationKind::HostnameReuse,
+        predecessor_asset_id: a1.clone(),
+        successor_asset_id: a5.clone(),
+        successor_display_name: "host-reuse-b5".to_owned(),
+        successor_hostname: Some("asset-b1.hospital.example".to_owned()),
+        successor_aliases: vec![auth_alias_for(&t1, "cert-reuse-b5", now - 50, None)?],
+        actor: valid_actor,
+        occurred_at_unix: now,
+        reason: "hostname reuse sibling".to_owned(),
+    })?;
+    assert_eq!(
+        store
+            .get_asset(&t1, &a1)?
+            .ok_or("a1 stays active")?
+            .lifecycle_state,
+        AssetLifecycleState::Active
+    );
+    assert!(store.get_asset(&t1, &a4)?.is_some());
+    assert!(store.get_asset(&t1, &a5)?.is_some());
+    assert!(store.get_asset(&t1, &a3)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn merge_coalesces_colliding_edges_deterministically_and_preserves_overflow_evidence() -> TestResult
+{
+    let t1 = tenant_a()?;
+    let survivor = asset_id(0xc1)?;
+    let retired = asset_id(0xc2)?;
+    let retired_b = asset_id(0xc3)?;
+    let actor = principal("operator@hospital.example")?;
+    let board = principal("board@hospital.example")?;
+    let now = 1_797_120_000u64;
+
+    let (_clock, mut store) = clocked_store(now);
+    bootstrap_authorities(
+        &mut store,
+        &t1,
+        BTreeSet::from([board.clone()]),
+        actor.clone(),
+        now,
+    )?;
+
+    for (aid, name, val) in [
+        (&survivor, "surv-c1", "cert-c1"),
+        (&retired, "ret-c2", "cert-c2"),
+        (&retired_b, "ret-c3", "cert-c3"),
+    ] {
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: aid.clone(),
+            display_name: name.to_owned(),
+            hostname: Some(format!("{name}.hospital.example")),
+            aliases: vec![auth_alias_for(&t1, val, now - 100, None)?],
+            actor: actor.clone(),
+            observed_at_unix: now,
+        })?;
+    }
+
+    // Seed 2,000 unrelated edges to ensure indexed merge stays fast and leaves them intact.
+    for idx in 0..2_000u32 {
+        store.add_relationship(Relationship {
+            tenant_id: t1.clone(),
+            edge_id: format!("bg-edge-{idx:04}"),
+            kind: RelationshipKind::DependsOn,
+            source: RelationshipEndpoint::Service(format!("svc-src-{idx:04}")),
+            target: RelationshipEndpoint::Service(format!("svc-dst-{idx:04}")),
+            evidence_refs: BTreeSet::from([format!("ev-bg-{idx:04}")]),
+            observed_at_unix: now - 10,
+        })?;
+    }
+
+    // Colliding pair with an untouched survivor edge: existing survivor edge_id is preserved
+    // and absorbs the retired edge's evidence and newer timestamp.
+    store.add_relationship(Relationship {
+        tenant_id: t1.clone(),
+        edge_id: "edge-z-survivor".to_owned(),
+        kind: RelationshipKind::Runs,
+        source: RelationshipEndpoint::Asset(survivor.clone()),
+        target: RelationshipEndpoint::Service("svc-shared".to_owned()),
+        evidence_refs: BTreeSet::from(["ev-surv-1".to_owned()]),
+        observed_at_unix: now - 20,
+    })?;
+    store.add_relationship(Relationship {
+        tenant_id: t1.clone(),
+        edge_id: "edge-a-retired".to_owned(),
+        kind: RelationshipKind::Runs,
+        source: RelationshipEndpoint::Asset(retired.clone()),
+        target: RelationshipEndpoint::Service("svc-shared".to_owned()),
+        evidence_refs: BTreeSet::from(["ev-ret-1".to_owned()]),
+        observed_at_unix: now - 5,
+    })?;
+
+    // Colliding pair of rewritten edges with no pre-existing survivor edge: lexicographically
+    // smallest rewritten edge_id wins deterministically.
+    store.add_relationship(Relationship {
+        tenant_id: t1.clone(),
+        edge_id: "edge-pair-z".to_owned(),
+        kind: RelationshipKind::Runs,
+        source: RelationshipEndpoint::Asset(retired.clone()),
+        target: RelationshipEndpoint::Service("svc-pair".to_owned()),
+        evidence_refs: BTreeSet::from(["ev-pair-z".to_owned()]),
+        observed_at_unix: now - 18,
+    })?;
+    store.add_relationship(Relationship {
+        tenant_id: t1.clone(),
+        edge_id: "edge-pair-a".to_owned(),
+        kind: RelationshipKind::Runs,
+        source: RelationshipEndpoint::Asset(retired_b.clone()),
+        target: RelationshipEndpoint::Service("svc-pair".to_owned()),
+        evidence_refs: BTreeSet::from(["ev-pair-a".to_owned()]),
+        observed_at_unix: now - 3,
+    })?;
+
+    // Colliding pair whose union exceeds MAX_EVIDENCE_REFS_PER_EDGE: both edges retained cleanly.
+    let half = MAX_EVIDENCE_REFS_PER_EDGE / 2 + 1;
+    let surv_ev: BTreeSet<String> = (0..half).map(|i| format!("ev-ov-surv-{i:03}")).collect();
+    let ret_ev: BTreeSet<String> = (0..half).map(|i| format!("ev-ov-ret-{i:03}")).collect();
+    store.add_relationship(Relationship {
+        tenant_id: t1.clone(),
+        edge_id: "edge-ov-a".to_owned(),
+        kind: RelationshipKind::DependsOn,
+        source: RelationshipEndpoint::Asset(survivor.clone()),
+        target: RelationshipEndpoint::Service("svc-overflow".to_owned()),
+        evidence_refs: surv_ev,
+        observed_at_unix: now - 15,
+    })?;
+    store.add_relationship(Relationship {
+        tenant_id: t1.clone(),
+        edge_id: "edge-ov-b".to_owned(),
+        kind: RelationshipKind::DependsOn,
+        source: RelationshipEndpoint::Asset(retired.clone()),
+        target: RelationshipEndpoint::Service("svc-overflow".to_owned()),
+        evidence_refs: ret_ev,
+        observed_at_unix: now - 12,
+    })?;
+
+    let retired_set = BTreeSet::from([retired, retired_b]);
+    let adj = verify_merge_adjudication(
+        &t1,
+        &survivor,
+        retired_set.clone(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        actor.clone(),
+        board,
+        "merge with colliding and overflow edges",
+        now,
+    )?;
+    store.adjudicate_merge(MergeAdjudicationRequest {
+        tenant_id: t1.clone(),
+        survivor_asset_id: survivor.clone(),
+        retired_asset_ids: retired_set,
+        carry_aliases: false,
+        actor: auth_requester_principal(&t1, actor)?,
+        occurred_at_unix: now,
+        reason: "coalesce edges".to_owned(),
+        merge_adjudication: Some(adj),
+        safety_reconciliation: None,
+    })?;
+
+    let edges = store.list_relationships(&t1)?;
+    assert_eq!(edges.len(), 2_000 + 1 + 1 + 2);
+
+    let survivor_winner = edges
+        .iter()
+        .find(|e| e.edge_id == "edge-z-survivor")
+        .ok_or("untouched survivor edge_id must be preserved when coalescing retired edge")?;
+    assert_eq!(
+        survivor_winner.source,
+        RelationshipEndpoint::Asset(survivor.clone())
+    );
+    assert_eq!(survivor_winner.observed_at_unix, now - 5);
+    assert_eq!(
+        survivor_winner.evidence_refs,
+        BTreeSet::from(["ev-ret-1".to_owned(), "ev-surv-1".to_owned()])
+    );
+    assert!(!edges.iter().any(|e| e.edge_id == "edge-a-retired"));
+
+    let pair_winner = edges
+        .iter()
+        .find(|e| e.edge_id == "edge-pair-a")
+        .ok_or("lexicographically smallest rewritten edge_id must win")?;
+    assert_eq!(
+        pair_winner.source,
+        RelationshipEndpoint::Asset(survivor.clone())
+    );
+    assert_eq!(pair_winner.observed_at_unix, now - 3);
+    assert_eq!(
+        pair_winner.evidence_refs,
+        BTreeSet::from(["ev-pair-a".to_owned(), "ev-pair-z".to_owned()])
+    );
+    assert!(!edges.iter().any(|e| e.edge_id == "edge-pair-z"));
+
+    let ov_a = edges
+        .iter()
+        .find(|e| e.edge_id == "edge-ov-a")
+        .ok_or("overflow edge a must be retained")?;
+    let ov_b = edges
+        .iter()
+        .find(|e| e.edge_id == "edge-ov-b")
+        .ok_or("overflow edge b must be retained")?;
+    assert_eq!(ov_a.source, RelationshipEndpoint::Asset(survivor.clone()));
+    assert_eq!(ov_b.source, RelationshipEndpoint::Asset(survivor));
+    Ok(())
+}
+
+#[test]
+fn observation_age_bounds_and_expired_alias_correlation_ban() -> TestResult {
+    let t1 = tenant_a()?;
+    let a1 = asset_id(0xd1)?;
+    let a2 = asset_id(0xd2)?;
+    let a3 = asset_id(0xd3)?;
+    let a4 = asset_id(0xd4)?;
+    let actor = principal("collector@hospital.example")?;
+    let now = 1_797_130_000u64;
+
+    let (clock, mut store) = clocked_store(now);
+    store.provision_tenant(&t1)?;
+
+    // Backward age boundary: trusted_now - MAX_OBSERVATION_AGE_SECS - 1 rejected; exact bound accepted.
+    assert!(matches!(
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: a1.clone(),
+            display_name: "too-old".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias_for(
+                &t1,
+                "cert-old",
+                now - MAX_OBSERVATION_AGE_SECS - 10,
+                None
+            )?],
+            actor: actor.clone(),
+            observed_at_unix: now - MAX_OBSERVATION_AGE_SECS - 1,
+        }),
+        Err(InventoryError::InvalidField {
+            field: "observation.observed_at_unix",
+            ..
+        })
+    ));
+
+    // Forward skew boundary: trusted_now + MAX_SNAPSHOT_CLOCK_SKEW_SECS + 1 rejected.
+    assert!(matches!(
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: a1.clone(),
+            display_name: "too-future".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias_for(&t1, "cert-future", now - 10, None)?],
+            actor: actor.clone(),
+            observed_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS + 1,
+        }),
+        Err(InventoryError::InvalidField {
+            field: "observation.observed_at_unix",
+            ..
+        })
+    ));
+
+    // Exact backward age bound accepted.
+    let outcome_old = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "exact-age-bound".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(
+            &t1,
+            "cert-d1",
+            now - MAX_OBSERVATION_AGE_SECS,
+            None,
+        )?],
+        actor: actor.clone(),
+        observed_at_unix: now - MAX_OBSERVATION_AGE_SECS,
+    })?;
+    assert_eq!(
+        outcome_old,
+        CorrelationOutcome::CreatedNew {
+            asset_id: a1.clone()
+        }
+    );
+
+    // Exact forward skew bound accepted and clamped to trusted_now.
+    let outcome_fwd = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a2.clone(),
+        display_name: "exact-skew-bound".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t1, "cert-d2", now - 10, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS,
+    })?;
+    assert_eq!(
+        outcome_fwd,
+        CorrelationOutcome::CreatedNew {
+            asset_id: a2.clone()
+        }
+    );
+    let stored_a2 = store.get_asset(&t1, &a2)?.ok_or("a2 must exist")?;
+    assert_eq!(stored_a2.created_at_unix, now);
+    assert_eq!(stored_a2.updated_at_unix, now);
+
+    // Lifecycle reconciliation enforces the same backward/forward bounds.
+    let auth_actor = auth_requester_principal(&t1, actor.clone())?;
+    assert!(matches!(
+        store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
+            tenant_id: t1.clone(),
+            kind: LifecycleReconciliationKind::Reimage,
+            predecessor_asset_id: a1.clone(),
+            successor_asset_id: a3.clone(),
+            successor_display_name: "stale-lifecycle".to_owned(),
+            successor_hostname: None,
+            successor_aliases: vec![auth_alias_for(
+                &t1,
+                "cert-d3",
+                now - MAX_OBSERVATION_AGE_SECS - 10,
+                None
+            )?],
+            actor: auth_actor.clone(),
+            occurred_at_unix: now - MAX_OBSERVATION_AGE_SECS - 1,
+            reason: "too old".to_owned(),
+        }),
+        Err(InventoryError::InvalidField {
+            field: "lifecycle.occurred_at_unix",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
+            tenant_id: t1.clone(),
+            kind: LifecycleReconciliationKind::Reimage,
+            predecessor_asset_id: a1,
+            successor_asset_id: a3.clone(),
+            successor_display_name: "future-lifecycle".to_owned(),
+            successor_hostname: None,
+            successor_aliases: vec![auth_alias_for(&t1, "cert-d3", now - 10, None)?],
+            actor: auth_actor,
+            occurred_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS + 1,
+            reason: "too future".to_owned(),
+        }),
+        Err(InventoryError::InvalidField {
+            field: "lifecycle.occurred_at_unix",
+            ..
+        })
+    ));
+
+    // Register a3 with a time-limited alias valid [now - 100, now + 50).
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a3.clone(),
+        display_name: "expiring-alias-asset".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(
+            &t1,
+            "cert-expiring",
+            now - 100,
+            Some(now + 50),
+        )?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+
+    // Advance trusted clock past alias expiry, then submit a backdated observation within
+    // MAX_OBSERVATION_AGE_SECS where the alias was valid at observed_at_unix but is expired at trusted_now.
+    clock.set(now + 100);
+    assert!(matches!(
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: a4.clone(),
+            display_name: "expired-alias-attempt".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias_for(
+                &t1,
+                "cert-expiring",
+                now - 100,
+                Some(now + 50)
+            )?],
+            actor,
+            observed_at_unix: now + 20,
+        }),
+        Err(InventoryError::InvalidField {
+            field: "observation.aliases",
+            ..
+        })
+    ));
+    assert!(store.get_asset(&t1, &a4)?.is_none());
+    let stored_a3 = store.get_asset(&t1, &a3)?.ok_or("a3 must remain intact")?;
+    assert_eq!(stored_a3.lifecycle_state, AssetLifecycleState::Active);
+    Ok(())
+}
+
+#[test]
+fn safety_outbox_saturation_fails_closed_atomically_and_evicts_routine_telemetry() -> TestResult {
+    let t1 = tenant_a()?;
+    let a_active = asset_id(0xe0)?;
+    let a1 = asset_id(0xe1)?;
+    let a2 = asset_id(0xe2)?;
+    let a3 = asset_id(0xe3)?;
+    let owner = principal("owner@hospital.example")?;
+    let actor = principal("operator@hospital.example")?;
+    let board = principal("board@hospital.example")?;
+    let board2 = principal("board2@hospital.example")?;
+    let now = 1_797_140_000u64;
+
+    let (_clock, mut store) = clocked_store(now);
+    bootstrap_authorities(
+        &mut store,
+        &t1,
+        BTreeSet::from([board.clone()]),
+        actor.clone(),
+        now,
+    )?;
+
+    let a_active_alias_a = auth_alias_for(&t1, "cert-outbox-0a", now - 100, None)?;
+    let a_active_alias_b = auth_alias_for(&t1, "cert-outbox-0b", now - 100, None)?;
+    let move_alias_key = a_active_alias_b.collision_key();
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a_active.clone(),
+        display_name: "outbox-active".to_owned(),
+        hostname: None,
+        aliases: vec![a_active_alias_a, a_active_alias_b],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "outbox-a1".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t1, "cert-outbox-1", now - 100, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a2.clone(),
+        display_name: "outbox-a2".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t1, "cert-outbox-2", now - 100, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    // Establish a safety profile on a_active before draining so we can later tighten it without adjudication.
+    let mut profile = sample_profile(
+        t1.clone(),
+        a_active.clone(),
+        DeviceCriticality::Standard,
+        owner,
+    );
+    profile
+        .permitted_intrusive_actions
+        .insert("patch.apply".to_owned());
+    store.upsert_safety_profile(profile_update_request(
+        &store,
+        profile.clone(),
+        actor.clone(),
+        now,
+        Some(board.clone()),
+    )?)?;
+    let _ = store.drain_outbox(&t1)?;
+
+    // Fill outbox completely with MAX_OUTBOX_EVENTS_PER_TENANT safety-critical events.
+    // Each 2-asset alias collision emits 2 AssetQuarantined safety events.
+    let pairs = MAX_OUTBOX_EVENTS_PER_TENANT / 2;
+    for _ in 0..pairs {
+        let q_outcome = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: a3.clone(),
+            display_name: "outbox-q".to_owned(),
+            hostname: None,
+            aliases: vec![
+                auth_alias_for(&t1, "cert-outbox-1", now - 100, None)?,
+                auth_alias_for(&t1, "cert-outbox-2", now - 100, None)?,
+            ],
+            actor: actor.clone(),
+            observed_at_unix: now,
+        })?;
+        assert!(matches!(
+            q_outcome,
+            CorrelationOutcome::QuarantinedAmbiguous { .. }
+        ));
+    }
+    if MAX_OUTBOX_EVENTS_PER_TENANT % 2 == 1 {
+        let mut p_odd = profile.clone();
+        p_odd
+            .permitted_intrusive_actions
+            .insert("odd.op".to_owned());
+        store.upsert_safety_profile(profile_update_request(
+            &store,
+            p_odd,
+            actor.clone(),
+            now,
+            Some(board.clone()),
+        )?)?;
+    }
+
+    // Prepare a tightened (non-no-op) profile change that requires no adjudication.
+    let mut tightened_profile = profile;
+    tightened_profile
+        .permitted_intrusive_actions
+        .remove("patch.apply");
+
+    // Outbox now holds MAX_OUTBOX_EVENTS_PER_TENANT safety events; every safety mutation fails closed atomically.
+    // 1. Collision quarantine
+    assert!(matches!(
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: asset_id(0xe4)?,
+            display_name: "outbox-q2".to_owned(),
+            hostname: None,
+            aliases: vec![
+                auth_alias_for(&t1, "cert-outbox-1", now - 100, None)?,
+                auth_alias_for(&t1, "cert-outbox-2", now - 100, None)?,
+            ],
+            actor: actor.clone(),
+            observed_at_unix: now,
+        }),
+        Err(InventoryError::LimitExceeded {
+            limit: "tenant.outbox.safety_events",
+            ..
+        })
+    ));
+
+    // 2. upsert_safety_profile
+    let rev_before = store.safety_profile_revision(&t1, &a_active)?;
+    assert!(matches!(
+        store.upsert_safety_profile(profile_update_request(
+            &store,
+            tightened_profile.clone(),
+            actor.clone(),
+            now,
+            None,
+        )?),
+        Err(InventoryError::LimitExceeded {
+            limit: "tenant.outbox.safety_events",
+            ..
+        })
+    ));
+    assert_eq!(store.safety_profile_revision(&t1, &a_active)?, rev_before);
+
+    // 3. set_tenant_safety_authorities
+    let auth_rev_before = store.tenant_safety_authorities_revision(&t1)?;
+    let rot_adj = verify_authority_adjudication(
+        &store,
+        &t1,
+        &BTreeSet::from([board.clone(), board2.clone()]),
+        actor.clone(),
+        board.clone(),
+        "rotation under full safety outbox",
+        now,
+    )?;
+    assert!(matches!(
+        store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+            tenant_id: t1.clone(),
+            authorities: BTreeSet::from([board.clone(), board2]),
+            actor: auth_requester_principal(&t1, actor.clone())?,
+            occurred_at_unix: now,
+            reason: "blocked rotation".to_owned(),
+            adjudication: rot_adj,
+        }),
+        Err(InventoryError::LimitExceeded {
+            limit: "tenant.outbox.safety_events",
+            ..
+        })
+    ));
+    assert_eq!(
+        store.tenant_safety_authorities_revision(&t1)?,
+        auth_rev_before
+    );
+
+    // 4. clear_quarantine
+    let clear_adj = verify_quarantine_clearance_adjudication(
+        &t1,
+        &a2,
+        BTreeSet::from([a1.clone()]),
+        actor.clone(),
+        board.clone(),
+        "blocked clearance",
+        now,
+    )?;
+    assert!(matches!(
+        store.clear_quarantine(ClearQuarantineRequest {
+            tenant_id: t1.clone(),
+            asset_id: a2.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
+            occurred_at_unix: now,
+            reason: "blocked clearance".to_owned(),
+            adjudication: clear_adj,
+        }),
+        Err(InventoryError::LimitExceeded {
+            limit: "tenant.outbox.safety_events",
+            ..
+        })
+    ));
+    assert_eq!(
+        store
+            .get_asset(&t1, &a2)?
+            .ok_or("a2 present")?
+            .lifecycle_state,
+        AssetLifecycleState::Quarantined
+    );
+
+    // 5. adjudicate_split
+    assert!(matches!(
+        store.adjudicate_split(SplitAdjudicationRequest {
+            tenant_id: t1.clone(),
+            source_asset_id: a_active.clone(),
+            new_asset_id: asset_id(0xe5)?,
+            new_display_name: "blocked-split".to_owned(),
+            new_hostname: None,
+            moved_alias_keys: BTreeSet::from([move_alias_key]),
+            actor: auth_requester_principal(&t1, actor.clone())?,
+            occurred_at_unix: now,
+            reason: "blocked split".to_owned(),
+        }),
+        Err(InventoryError::LimitExceeded {
+            limit: "tenant.outbox.safety_events",
+            ..
+        })
+    ));
+    assert!(store.get_asset(&t1, &asset_id(0xe5)?)?.is_none());
+
+    // 6. adjudicate_merge
+    let merge_adj = verify_merge_adjudication(
+        &t1,
+        &a1,
+        BTreeSet::from([a2.clone()]),
+        BTreeSet::from([a1.clone(), a2.clone()]),
+        BTreeSet::from([a1.clone(), a2.clone()]),
+        actor.clone(),
+        board,
+        "blocked merge",
+        now,
+    )?;
+    assert!(matches!(
+        store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: t1.clone(),
+            survivor_asset_id: a1,
+            retired_asset_ids: BTreeSet::from([a2]),
+            carry_aliases: false,
+            actor: auth_requester_principal(&t1, actor.clone())?,
+            occurred_at_unix: now,
+            reason: "blocked merge".to_owned(),
+            merge_adjudication: Some(merge_adj),
+            safety_reconciliation: None,
+        }),
+        Err(InventoryError::LimitExceeded {
+            limit: "tenant.outbox.safety_events",
+            ..
+        })
+    ));
+
+    // Drain, insert 2 routine telemetry events + (MAX - 2) safety events -> next safety event
+    // evicts the oldest routine telemetry event and succeeds.
+    let drained = store.drain_outbox(&t1)?;
+    assert_eq!(drained.len(), MAX_OUTBOX_EVENTS_PER_TENANT);
+    for (ev_id, ev_cert) in [(0xe6u8, "cert-evict-1"), (0xe7u8, "cert-evict-2")] {
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: asset_id(ev_id)?,
+            display_name: format!("evict-{ev_id:x}"),
+            hostname: None,
+            aliases: vec![auth_alias_for(&t1, ev_cert, now - 100, None)?],
+            actor: actor.clone(),
+            observed_at_unix: now,
+        })?;
+    }
+    for _ in 0..((MAX_OUTBOX_EVENTS_PER_TENANT - 2) / 2) {
+        let _ = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: a3.clone(),
+            display_name: "outbox-q-fill".to_owned(),
+            hostname: None,
+            aliases: vec![
+                auth_alias_for(&t1, "cert-outbox-1", now - 100, None)?,
+                auth_alias_for(&t1, "cert-outbox-2", now - 100, None)?,
+            ],
+            actor: actor.clone(),
+            observed_at_unix: now,
+        })?;
+    }
+    store.upsert_safety_profile(profile_update_request(
+        &store,
+        tightened_profile,
+        actor,
+        now,
+        None,
+    )?)?;
+    assert_eq!(
+        store.safety_profile_revision(&t1, &a_active)?,
+        rev_before + 1
+    );
+    Ok(())
+}
+
+#[test]
+fn lazy_paginated_opengraph_export_matches_full_export_across_all_endpoint_kinds() -> TestResult {
+    let t1 = tenant_a()?;
+    let a1 = asset_id(0xf1)?;
+    let a2 = asset_id(0xf2)?;
+    let a3 = asset_id(0xf3)?;
+    let a_isolated = asset_id(0xf4)?;
+    assert_eq!(std::borrow::Borrow::<str>::borrow(&a1), a1.as_str());
+    let actor = principal("operator@hospital.example")?;
+    let user = principal("clinician@hospital.example")?;
+    let now = 1_797_150_000u64;
+
+    let (_clock, mut store) = clocked_store(now);
+    store.provision_tenant(&t1)?;
+    for (aid, name, host, val) in [
+        (&a1, "node-f1", Some("f1.hospital.example"), "cert-f1"),
+        (&a2, "node-f2", None, "cert-f2"),
+        (&a3, "node-f3", Some("f3.hospital.example"), "cert-f3"),
+        (&a_isolated, "node-f4-isolated", None, "cert-f4"),
+    ] {
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t1.clone(),
+            proposed_asset_id: aid.clone(),
+            display_name: name.to_owned(),
+            hostname: host.map(str::to_owned),
+            aliases: vec![auth_alias_for(&t1, val, now - 100, None)?],
+            actor: actor.clone(),
+            observed_at_unix: now,
+        })?;
+    }
+
+    let rels = [
+        Relationship {
+            tenant_id: t1.clone(),
+            edge_id: "e-01".to_owned(),
+            kind: RelationshipKind::Runs,
+            source: RelationshipEndpoint::Asset(a1.clone()),
+            target: RelationshipEndpoint::Service("svc-ehr".to_owned()),
+            evidence_refs: BTreeSet::from(["ev-01".to_owned()]),
+            observed_at_unix: now,
+        },
+        Relationship {
+            tenant_id: t1.clone(),
+            edge_id: "e-02".to_owned(),
+            kind: RelationshipKind::MemberOf,
+            source: RelationshipEndpoint::Asset(a2.clone()),
+            target: RelationshipEndpoint::Group("grp-icu".to_owned()),
+            evidence_refs: BTreeSet::from(["ev-02".to_owned()]),
+            observed_at_unix: now,
+        },
+        Relationship {
+            tenant_id: t1.clone(),
+            edge_id: "e-03".to_owned(),
+            kind: RelationshipKind::AdminTo,
+            source: RelationshipEndpoint::Principal(user),
+            target: RelationshipEndpoint::Asset(a3.clone()),
+            evidence_refs: BTreeSet::from(["ev-03".to_owned()]),
+            observed_at_unix: now,
+        },
+        Relationship {
+            tenant_id: t1.clone(),
+            edge_id: "e-04".to_owned(),
+            kind: RelationshipKind::DependsOn,
+            source: RelationshipEndpoint::Service("svc-ehr".to_owned()),
+            target: RelationshipEndpoint::Group("grp-icu".to_owned()),
+            evidence_refs: BTreeSet::from(["ev-04".to_owned()]),
+            observed_at_unix: now,
+        },
+    ];
+    for rel in rels {
+        store.add_relationship(rel)?;
+    }
+
+    let full_json = store.export_tenant_opengraph(&t1)?;
+    let full_doc = import_opengraph_json(&t1, &full_json)?;
+
+    // Paginate with minimal page bounds (max_nodes = 2, max_edges = 1) and verify exact parity
+    // and strictly ascending canonical node order during the node-streaming phase.
+    let mut node_cursor = OpenGraphPageCursor::Start;
+    let mut edge_cursor = OpenGraphPageCursor::Start;
+    let mut node_phase_ids: Vec<String> = Vec::new();
+    let mut collected_nodes: BTreeMap<String, OpenGraphNode> = BTreeMap::new();
+    let mut collected_edges: BTreeMap<String, Relationship> = BTreeMap::new();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 20, "pagination must terminate cleanly");
+        let in_node_phase = node_cursor != OpenGraphPageCursor::Exhausted;
+        let page = store.export_tenant_opengraph_page(
+            &t1,
+            &OpenGraphPageRequest {
+                node_cursor: node_cursor.clone(),
+                edge_cursor: edge_cursor.clone(),
+                max_nodes: 2,
+                max_edges: 1,
+            },
+        )?;
+        let parsed = import_opengraph_json(&t1, &page.json)?;
+        assert_eq!(parsed.nodes.len(), page.node_count);
+        assert_eq!(parsed.edges.len(), page.edge_count);
+        for node in parsed.nodes {
+            if in_node_phase {
+                node_phase_ids.push(node.id.clone());
+            }
+            if let Some(prev) = collected_nodes.insert(node.id.clone(), node.clone()) {
+                assert_eq!(prev, node);
+            }
+        }
+        for edge in parsed.edges {
+            assert!(collected_edges.insert(edge.edge_id.clone(), edge).is_none());
+        }
+        node_cursor = page.next_node_cursor;
+        edge_cursor = page.next_edge_cursor;
+        if !page.has_more {
+            break;
+        }
+    }
+
+    let expected_nodes: BTreeMap<String, OpenGraphNode> = full_doc
+        .nodes
+        .into_iter()
+        .map(|n| (n.id.clone(), n))
+        .collect();
+    let expected_edges: BTreeMap<String, Relationship> = full_doc
+        .edges
+        .into_iter()
+        .map(|e| (e.edge_id.clone(), e))
+        .collect();
+    assert!(node_phase_ids.windows(2).all(|w| w[0] < w[1]));
+    let expected_node_ids: Vec<String> = expected_nodes.keys().cloned().collect();
+    assert_eq!(node_phase_ids, expected_node_ids);
+    assert_eq!(collected_nodes, expected_nodes);
+    assert_eq!(collected_edges, expected_edges);
+    assert!(pages >= 5);
+
+    // Explicit cursor boundary checks around the `"asset:"` prefix boundary:
+    // - A cursor strictly less than `"asset:"` resumes from the first asset node.
+    // - A cursor strictly greater than `"asset:"` without the `"asset:"` prefix skips all assets.
+    let before_assets_page = store.export_tenant_opengraph_page(
+        &t1,
+        &OpenGraphPageRequest {
+            node_cursor: OpenGraphPageCursor::After("000-before".to_owned()),
+            edge_cursor: OpenGraphPageCursor::Start,
+            max_nodes: 2,
+            max_edges: 1,
+        },
+    )?;
+    let before_doc = import_opengraph_json(&t1, &before_assets_page.json)?;
+    assert_eq!(before_doc.nodes.len(), 2);
+    assert!(before_doc.nodes[0].id.starts_with("asset:"));
+    assert!(before_doc.nodes[1].id.starts_with("asset:"));
+
+    let after_assets_page = store.export_tenant_opengraph_page(
+        &t1,
+        &OpenGraphPageRequest {
+            node_cursor: OpenGraphPageCursor::After("group:zzz".to_owned()),
+            edge_cursor: OpenGraphPageCursor::Start,
+            max_nodes: 10,
+            max_edges: 1,
+        },
+    )?;
+    let after_doc = import_opengraph_json(&t1, &after_assets_page.json)?;
+    assert!(!after_doc.nodes.is_empty());
+    assert!(
+        after_doc
+            .nodes
+            .iter()
+            .all(|n| !n.id.starts_with("asset:") && n.id.as_str() > "group:zzz")
+    );
+    Ok(())
+}
+
+#[test]
+fn future_skewed_snapshot_timestamps_clamp_to_trusted_clock_and_stay_fresh() -> TestResult {
+    let t1 = tenant_a()?;
+    let a1 = asset_id(0x91)?;
+    let actor = principal("collector@hospital.example")?;
+    let now = 1_797_160_000u64;
+    let skewed = now + MAX_SNAPSHOT_CLOCK_SKEW_SECS;
+
+    let (_clock, mut store) = clocked_store(now);
+    store.provision_tenant(&t1)?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "skewed-host".to_owned(),
+        hostname: Some("skewed.hospital.example".to_owned()),
+        aliases: vec![auth_alias_for(&t1, "cert-skew-91", now - 100, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+
+    let snap = sample_snapshot(
+        t1.clone(),
+        a1.clone(),
+        "snap-skew-01",
+        "2026-12-13T11:11:40Z",
+        skewed,
+        "linux",
+        vec![sample_software("openssl")],
+    )?;
+    let authenticator = AcceptingSnapshotAuthenticator {
+        expected_ref: "mtls-test-session",
+    };
+    let auth_snap = AuthenticatedSnapshot::authenticate_at(
+        snap,
+        SnapshotAuthStatus::Verified {
+            auth_evidence_ref: "mtls-test-session".to_owned(),
+        },
+        &authenticator,
+        now,
+    )?;
+    store.ingest_snapshot(auth_snap)?;
+
+    let asset = store.get_asset(&t1, &a1)?.ok_or("asset must exist")?;
+    assert_eq!(asset.last_seen_unix, Some(now));
+    assert_eq!(asset.last_full_inventory_unix, Some(now));
+    assert_eq!(asset.updated_at_unix, now);
+    assert_eq!(
+        evaluate_freshness(
+            asset.last_seen_unix,
+            asset.last_full_inventory_unix,
+            now,
+            3_600
+        ),
+        FreshnessState::Fresh
+    );
+
+    let query = SavedQuery {
+        tenant_id: t1,
+        query_id: "q-fresh".to_owned(),
+        name: "Fresh assets".to_owned(),
+        predicate: QueryPredicate::FreshnessEquals(FreshnessState::Fresh),
+        limits: default_limits(),
+    };
+    let res = store.run_saved_query(&query, 3_600)?;
+    assert_eq!(res.asset_ids, vec![a1]);
+    Ok(())
+}
+
+#[test]
+fn opengraph_node_prefix_kind_binding_and_reserved_safety_keys_enforced() -> TestResult {
+    let t1 = tenant_a()?;
+    let a1 = asset_id(0x92)?;
+    let actor = principal("operator@hospital.example")?;
+    let now = 1_797_170_000u64;
+
+    // Unprefixed node id is rejected.
+    let unprefixed = OpenGraphNode {
+        id: "bare-node".to_owned(),
+        kinds: BTreeSet::from(["asset".to_owned()]),
+        properties: BTreeMap::new(),
+    };
+    assert!(matches!(
+        unprefixed.validate(),
+        Err(InventoryError::GraphFormat(_))
+    ));
+
+    // Prefix-mismatched kind is rejected.
+    let mismatched = OpenGraphNode {
+        id: format!("asset:{a1}"),
+        kinds: BTreeSet::from(["service".to_owned()]),
+        properties: BTreeMap::new(),
+    };
+    assert!(matches!(
+        mismatched.validate(),
+        Err(InventoryError::GraphFormat(_))
+    ));
+
+    // Every reserved safety/authority key or prefix is rejected on validation and JSON import.
+    for key in [
+        "criticality",
+        "lifecycle_state",
+        "quarantine_reason",
+        "authority_inheritance",
+        "safety_profile",
+        "safety_decision",
+        "safety_assertion",
+        "authorized_issuers",
+        "authorized_approvers",
+        "tenant_safety_authorities",
+        "safety.override",
+        "authority.root",
+    ] {
+        let node = OpenGraphNode {
+            id: format!("asset:{a1}"),
+            kinds: BTreeSet::from(["asset".to_owned()]),
+            properties: BTreeMap::from([(key.to_owned(), "injected".to_owned())]),
+        };
+        assert!(matches!(
+            node.validate(),
+            Err(InventoryError::InvalidField {
+                field: "opengraph.node.properties.key",
+                ..
+            })
+        ));
+        let json = format!(
+            r#"{{"schema_version":"opengraph/1.0","tenant_id":"{}","graph":{{"nodes":[{{"id":"asset:{a1}","kinds":["asset"],"properties":{{"{key}":"injected"}}}}],"edges":[]}}}}"#,
+            t1.as_str()
+        );
+        assert!(matches!(
+            import_opengraph_json(&t1, &json),
+            Err(InventoryError::InvalidField {
+                field: "opengraph.node.properties.key",
+                ..
+            })
+        ));
+    }
+
+    // Exported tenant OpenGraph uses export.* namespace and round-trips cleanly.
+    let (_clock, mut store) = clocked_store(now);
+    store.provision_tenant(&t1)?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "roundtrip-asset".to_owned(),
+        hostname: Some("rt.hospital.example".to_owned()),
+        aliases: vec![auth_alias_for(&t1, "cert-rt-92", now - 100, None)?],
+        actor,
+        observed_at_unix: now,
+    })?;
+    let exported = store.export_tenant_opengraph(&t1)?;
+    let parsed = import_opengraph_json(&t1, &exported)?;
+    assert_eq!(parsed.nodes.len(), 1);
+    let exported_node = parsed.nodes.first().ok_or("exported node present")?;
+    assert_eq!(
+        exported_node
+            .properties
+            .get("export.display_name")
+            .map(String::as_str),
+        Some("roundtrip-asset")
+    );
+    assert_eq!(
+        exported_node
+            .properties
+            .get("export.lifecycle_state")
+            .map(String::as_str),
+        Some("active")
+    );
+    assert_eq!(
+        exported_node
+            .properties
+            .get("export.hostname")
+            .map(String::as_str),
+        Some("rt.hospital.example")
+    );
+    Ok(())
+}
+
+#[test]
+fn inventory_error_debug_is_escaped_and_bounded_and_duplicate_software_id_is_hashed() -> TestResult
+{
+    let t1 = tenant_a()?;
+    let a1 = asset_id(0x93)?;
+    let now = 1_797_180_000u64;
+
+    // Debug escapes ANSI control sequences and truncates oversized payloads across every variant.
+    let long_id = format!("\x1b[31m{}\nsecret", "x".repeat(400));
+    let unit_and_struct_cases = [
+        (InventoryError::InvalidAssetId, "InvalidAssetId"),
+        (InventoryError::NilTenant, "NilTenant"),
+        (InventoryError::TenantMismatch, "TenantMismatch"),
+        (
+            InventoryError::InvalidField {
+                field: "snapshot.id",
+                detail: "bad format",
+            },
+            "InvalidField { field: \"snapshot.id\", detail: \"bad format\" }",
+        ),
+        (
+            InventoryError::UnauthenticatedIngest,
+            "UnauthenticatedIngest",
+        ),
+        (
+            InventoryError::LimitExceeded {
+                limit: "tenant.outbox",
+                max: 64,
+                found: 65,
+            },
+            "LimitExceeded { limit: \"tenant.outbox\", max: 64, found: 65 }",
+        ),
+        (
+            InventoryError::AdjudicationConflict("veto active"),
+            "AdjudicationConflict(\"veto active\")",
+        ),
+        (
+            InventoryError::QueryGovernorExceeded {
+                metric: "nodes",
+                limit: 32,
+                observed: 33,
+            },
+            "QueryGovernorExceeded { metric: \"nodes\", limit: 32, observed: 33 }",
+        ),
+        (
+            InventoryError::GraphFormat("missing prefix"),
+            "GraphFormat(\"missing prefix\")",
+        ),
+    ];
+    for (err, expected) in unit_and_struct_cases {
+        assert_eq!(format!("{err:?}"), expected);
+    }
+
+    let string_carrying_cases = [
+        (
+            InventoryError::TenantNotFound(long_id.clone()),
+            "TenantNotFound",
+        ),
+        (
+            InventoryError::AssetNotFound(long_id.clone()),
+            "AssetNotFound",
+        ),
+        (
+            InventoryError::AssetQuarantined(long_id.clone()),
+            "AssetQuarantined",
+        ),
+        (
+            InventoryError::AssetInactive(long_id.clone()),
+            "AssetInactive",
+        ),
+        (
+            InventoryError::DuplicateEntity {
+                kind: "software",
+                id: long_id.clone(),
+            },
+            "DuplicateEntity",
+        ),
+        (
+            InventoryError::EvidenceProjection(long_id),
+            "EvidenceProjection",
+        ),
+    ];
+    for (err, variant_name) in string_carrying_cases {
+        let dbg = format!("{err:?}");
+        assert!(dbg.starts_with(variant_name));
+        assert!(!dbg.contains('\x1b'));
+        assert!(!dbg.contains('\n'));
+        assert!(dbg.contains("\\u{1b}") || dbg.contains("\\x1b"));
+        assert!(dbg.contains("[truncated]"));
+        assert!(!dbg.contains("secret"));
+        assert!(dbg.len() < 400);
+    }
+
+    // Duplicate software snapshot validation hashes the identity and never leaks raw product names.
+    let secret_product = "sensitive-internal-clinical-app-42";
+    let res = sample_snapshot(
+        t1,
+        a1,
+        "snap-dup-sw",
+        "2026-12-13T16:40:00Z",
+        now,
+        "linux",
+        vec![
+            sample_software(secret_product),
+            sample_software(secret_product),
+        ],
+    );
+    let Err(boxed_err) = res else {
+        return Err("expected DuplicateEntity for duplicate software".into());
+    };
+    let Some(InventoryError::DuplicateEntity { kind, id }) =
+        boxed_err.downcast_ref::<InventoryError>()
+    else {
+        return Err(format!("expected DuplicateEntity, got {boxed_err:?}").into());
+    };
+    assert_eq!(*kind, "software");
+    assert!(id.starts_with("sha256:"));
+    assert_eq!(id.len(), "sha256:".len() + 16);
+    assert!(id["sha256:".len()..].chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(!id.contains(secret_product));
+    let display = format!("{boxed_err}");
+    let debug = format!("{boxed_err:?}");
+    assert!(!display.contains(secret_product));
+    assert!(!debug.contains(secret_product));
     Ok(())
 }

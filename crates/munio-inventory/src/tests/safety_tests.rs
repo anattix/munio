@@ -944,6 +944,7 @@ fn lifecycle_evidence_guard_out_of_order_identity_and_verified_safety_separation
 
     // 2. Out-of-order identity observations never regress timestamps or overwrite newer state
     let a_ooo = asset_id(0x92)?;
+    let ooo_base = 1_797_000_000u64;
     store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t.clone(),
         proposed_asset_id: a_ooo.clone(),
@@ -951,9 +952,9 @@ fn lifecycle_evidence_guard_out_of_order_identity_and_verified_safety_separation
         hostname: Some("newer-2000.hospital.example".to_owned()),
         aliases: vec![auth_alias("cert-ooo-01", 1_000, None)?],
         actor: actor.clone(),
-        observed_at_unix: 2_000,
+        observed_at_unix: ooo_base + 50,
     })?;
-    // Delayed observation at t=1000 MUST NOT replace display_name, hostname, or timestamps
+    // Delayed observation at ooo_base + 10 MUST NOT replace display_name, hostname, or timestamps
     let delayed_outcome = store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t.clone(),
         proposed_asset_id: asset_id(0x93)?,
@@ -961,7 +962,7 @@ fn lifecycle_evidence_guard_out_of_order_identity_and_verified_safety_separation
         hostname: Some("stale-1000.hospital.example".to_owned()),
         aliases: vec![auth_alias("cert-ooo-01", 1_000, None)?],
         actor: actor.clone(),
-        observed_at_unix: 1_000,
+        observed_at_unix: ooo_base + 10,
     })?;
     assert_eq!(
         delayed_outcome,
@@ -977,10 +978,10 @@ fn lifecycle_evidence_guard_out_of_order_identity_and_verified_safety_separation
         after_delayed.hostname.as_deref(),
         Some("newer-2000.hospital.example")
     );
-    assert_eq!(after_delayed.updated_at_unix, 2_000);
-    assert_eq!(after_delayed.last_seen_unix, Some(2_000));
+    assert_eq!(after_delayed.updated_at_unix, ooo_base + 50);
+    assert_eq!(after_delayed.last_seen_unix, Some(ooo_base + 50));
 
-    // Equal-timestamp observation at t=2000 updates name/hostname (exact >= boundary)
+    // Equal-timestamp observation at ooo_base + 50 updates name/hostname (exact >= boundary)
     store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t.clone(),
         proposed_asset_id: asset_id(0x94)?,
@@ -988,7 +989,7 @@ fn lifecycle_evidence_guard_out_of_order_identity_and_verified_safety_separation
         hostname: Some("same-ts-2000.hospital.example".to_owned()),
         aliases: vec![auth_alias("cert-ooo-01", 1_000, None)?],
         actor: actor.clone(),
-        observed_at_unix: 2_000,
+        observed_at_unix: ooo_base + 50,
     })?;
     let after_equal = store
         .get_asset(&t, &a_ooo)?
@@ -998,10 +999,10 @@ fn lifecycle_evidence_guard_out_of_order_identity_and_verified_safety_separation
         after_equal.hostname.as_deref(),
         Some("same-ts-2000.hospital.example")
     );
-    assert_eq!(after_equal.updated_at_unix, 2_000);
-    assert_eq!(after_equal.last_seen_unix, Some(2_000));
+    assert_eq!(after_equal.updated_at_unix, ooo_base + 50);
+    assert_eq!(after_equal.last_seen_unix, Some(ooo_base + 50));
 
-    // Newer observation at t=2500 updates name/hostname and advances timestamps
+    // Newer observation at ooo_base + 80 updates name/hostname and advances timestamps
     store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t.clone(),
         proposed_asset_id: asset_id(0x95)?,
@@ -1009,7 +1010,7 @@ fn lifecycle_evidence_guard_out_of_order_identity_and_verified_safety_separation
         hostname: Some("fresh-2500.hospital.example".to_owned()),
         aliases: vec![auth_alias("cert-ooo-01", 1_000, None)?],
         actor: actor.clone(),
-        observed_at_unix: 2_500,
+        observed_at_unix: ooo_base + 80,
     })?;
     let after_newer = store
         .get_asset(&t, &a_ooo)?
@@ -1019,8 +1020,8 @@ fn lifecycle_evidence_guard_out_of_order_identity_and_verified_safety_separation
         after_newer.hostname.as_deref(),
         Some("fresh-2500.hospital.example")
     );
-    assert_eq!(after_newer.updated_at_unix, 2_500);
-    assert_eq!(after_newer.last_seen_unix, Some(2_500));
+    assert_eq!(after_newer.updated_at_unix, ooo_base + 80);
+    assert_eq!(after_newer.last_seen_unix, Some(ooo_base + 80));
 
     // Recent full snapshot at 2026-12-12T10:00:00Z (1_797_069_600) followed by older identity
     // observation at 1_797_069_000 retains full snapshot freshness and newer name/hostname

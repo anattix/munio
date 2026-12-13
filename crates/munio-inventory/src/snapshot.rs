@@ -1067,9 +1067,11 @@ fn canonical_software_entries(software: &[SoftwareItem]) -> Result<Vec<String>, 
     entries.sort();
     for pair in entries.windows(2) {
         if pair[0] == pair[1] {
+            let hex = sha256(pair[0].as_bytes()).to_hex();
+            let short = hex.get(..16).unwrap_or(hex.as_str());
             return Err(InventoryError::DuplicateEntity {
                 kind: "software",
-                id: pair[0].clone(),
+                id: format!("sha256:{short}"),
             });
         }
     }

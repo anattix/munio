@@ -24,11 +24,13 @@
 //! # Example
 //!
 //! ```rust
+//! use std::sync::Arc;
+//!
 //! use munio_contracts::ids::{PrincipalId, TenantId};
 //! use munio_inventory::{
 //!     AliasAttestationVerifier, AliasAuthority, AliasUniquenessScope, AssetId,
-//!     AssetObservationRequest, CorrelationOutcome, ExternalIdAlias, InMemoryInventoryStore,
-//!     InventoryError, InventoryRepository, VerifiedExternalIdAlias,
+//!     AssetObservationRequest, CorrelationOutcome, ExternalIdAlias, FixedTrustedClock,
+//!     InMemoryInventoryStore, InventoryError, InventoryRepository, VerifiedExternalIdAlias,
 //! };
 //!
 //! struct EnrollmentVerifier;
@@ -69,7 +71,9 @@
 //!     &EnrollmentVerifier,
 //! )?;
 //!
-//! let mut store = InMemoryInventoryStore::new();
+//! let mut store = InMemoryInventoryStore::with_clock(Arc::new(FixedTrustedClock::new(
+//!     1_700_000_100,
+//! )));
 //! let outcome = store.correlate_or_register_asset(AssetObservationRequest {
 //!     tenant_id: tenant.clone(),
 //!     proposed_asset_id: asset_id.clone(),
@@ -102,8 +106,8 @@ pub use graph::{
     MAX_QUERY_RESULTS_CEILING, MAX_QUERY_SCAN_CEILING, MAX_QUERY_WALL_CLOCK_MS_CEILING,
     OpenGraphDocument, OpenGraphExportPage, OpenGraphNode, OpenGraphPageCursor,
     OpenGraphPageRequest, QueryGovernorLimits, QueryPredicate, QueryResult, Relationship,
-    RelationshipEndpoint, RelationshipKind, SavedQuery, evaluate_dynamic_group,
-    evaluate_saved_query, export_opengraph_json, import_opengraph_json,
+    RelationshipEndpoint, RelationshipKind, SavedQuery, export_opengraph_json,
+    import_opengraph_json,
 };
 pub use identity::{
     AliasAttestationVerifier, AliasAuthority, AliasCollisionKey, AliasUniquenessScope,
@@ -120,8 +124,8 @@ pub use repository::{
     AssetObservationRequest, ClearQuarantineRequest, FixedTrustedClock, InMemoryInventoryStore,
     InventoryDomainEvent, InventoryDomainEventKind, InventoryRepository,
     LifecycleReconciliationRequest, MAX_ASSETS_PER_TENANT, MAX_CONSUMED_ADJUDICATIONS_PER_TENANT,
-    MAX_CONSUMED_OVERRIDES_PER_TENANT, MAX_HISTORY_PER_ASSET, MAX_OUTBOX_EVENTS_PER_TENANT,
-    MAX_QUERY_OUTBOX_EVENTS_PER_TENANT, MAX_RELATIONSHIPS_PER_TENANT,
+    MAX_CONSUMED_OVERRIDES_PER_TENANT, MAX_HISTORY_PER_ASSET, MAX_OBSERVATION_AGE_SECS,
+    MAX_OUTBOX_EVENTS_PER_TENANT, MAX_QUERY_OUTBOX_EVENTS_PER_TENANT, MAX_RELATIONSHIPS_PER_TENANT,
     MAX_SAFETY_ASSERTIONS_PER_ASSET, MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET,
     MAX_SAFETY_AUTHORITY_HISTORY_PER_TENANT, MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS,
     MergeAdjudicationRequest, MergeSafetyReconciliation, SafetyProfileAdjudication,

@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::{
@@ -291,14 +293,34 @@ pub struct OpenGraphNode {
     pub properties: BTreeMap<String, String>,
 }
 
+/// Reserved bare safety and authority property keys rejected on OpenGraph import/validation so
+/// untrusted graph documents cannot spoof authoritative safety metadata.
+///
+/// Repository export uses the explicit `export.*` display namespace (`export.criticality`,
+/// `export.lifecycle_state`, `export.display_name`, `export.hostname`) for informational fields.
+const RESERVED_OPENGRAPH_SAFETY_KEYS: &[&str] = &[
+    "criticality",
+    "lifecycle_state",
+    "quarantine_reason",
+    "authority_inheritance",
+    "safety_profile",
+    "safety_decision",
+    "safety_assertion",
+    "authorized_issuers",
+    "authorized_approvers",
+    "tenant_safety_authorities",
+];
+
 impl OpenGraphNode {
-    /// Validate node identifier, kinds, and bounded properties.
+    /// Validate node identifier, prefix-bound kinds, and bounded non-reserved properties.
     ///
     /// # Errors
     ///
-    /// Returns [`InventoryError::InvalidField`] or [`InventoryError::LimitExceeded`].
+    /// Returns [`InventoryError::InvalidField`], [`InventoryError::GraphFormat`], or
+    /// [`InventoryError::LimitExceeded`].
     pub fn validate(&self) -> Result<(), InventoryError> {
         validate_entity_id(&self.id, "opengraph.node.id")?;
+        let endpoint = RelationshipEndpoint::parse(&self.id)?;
         if self.kinds.is_empty() {
             return Err(InventoryError::InvalidField {
                 field: "opengraph.node.kinds",
@@ -315,6 +337,11 @@ impl OpenGraphNode {
         for kind in &self.kinds {
             validate_canonical_token(kind, "opengraph.node.kinds")?;
         }
+        if !self.kinds.contains(endpoint.node_kind()) {
+            return Err(InventoryError::GraphFormat(
+                "opengraph node kinds must include the canonical kind matching its id prefix",
+            ));
+        }
         if self.properties.len() > MAX_NODE_PROPERTIES {
             return Err(InventoryError::LimitExceeded {
                 limit: "opengraph.node.properties",
@@ -324,6 +351,15 @@ impl OpenGraphNode {
         }
         for (key, value) in &self.properties {
             validate_canonical_token(key, "opengraph.node.properties.key")?;
+            if RESERVED_OPENGRAPH_SAFETY_KEYS.contains(&key.as_str())
+                || key.starts_with("safety.")
+                || key.starts_with("authority.")
+            {
+                return Err(InventoryError::InvalidField {
+                    field: "opengraph.node.properties.key",
+                    detail: "reserved safety or authority property key is forbidden in OpenGraph",
+                });
+            }
             validate_printable_bounded(value, "opengraph.node.properties.value")?;
         }
         Ok(())
@@ -864,7 +900,12 @@ pub struct QueryGovernorLimits {
     pub max_predicate_depth: usize,
     /// Maximum total AST nodes permitted in a boolean predicate tree.
     pub max_predicate_nodes: usize,
-    /// Wall-clock query budget in milliseconds enforced during evaluation.
+    /// Advisory wall-clock query watchdog budget in milliseconds enforced during evaluation.
+    ///
+    /// Deterministic structural resource ceilings are enforced by `max_nodes_scanned`,
+    /// `max_results`, `max_predicate_depth`, and `max_predicate_nodes`. This watchdog acts as a
+    /// fail-closed host-scheduling backstop; callers should treat `wall_clock_ms` exhaustion as a
+    /// retryable transient refusal or narrow the query scope.
     pub max_wall_clock_ms: u64,
 }
 
@@ -1220,7 +1261,8 @@ impl<'a> AssetQueryView<'a> {
 /// Returns [`InventoryError::TenantMismatch`] if any supplied view belongs to a different tenant,
 /// [`InventoryError::DuplicateEntity`] if duplicate asset views are supplied, or
 /// [`InventoryError::QueryGovernorExceeded`] if scan or wall-clock limits are exceeded.
-pub fn evaluate_saved_query(
+#[cfg(test)]
+pub(crate) fn evaluate_saved_query(
     query: &SavedQuery,
     views: &[AssetQueryView<'_>],
     now_unix: u64,
@@ -1234,6 +1276,7 @@ pub fn evaluate_saved_query(
 
 /// Evaluate a [`SavedQuery`] using a crate-internal elapsed-time meter for deterministic budget
 /// testing.
+#[cfg(test)]
 pub(crate) fn evaluate_saved_query_with_clock(
     query: &SavedQuery,
     views: &[AssetQueryView<'_>],
@@ -1351,7 +1394,8 @@ pub struct DynamicGroup {
     pub purpose: GroupPurpose,
 }
 
-/// Incremental membership diff returned by [`evaluate_dynamic_group`].
+/// Incremental membership diff returned by
+/// [`crate::repository::InventoryRepository::evaluate_group`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicGroupDiff {
     /// Current eligible group members.
@@ -1383,7 +1427,8 @@ pub struct DynamicGroupDiff {
 ///
 /// Returns [`InventoryError`] if tenant, group limits, `previous_members` size, duplicate views,
 /// predicate bounds, scan limits, or wall-clock limits fail.
-pub fn evaluate_dynamic_group(
+#[cfg(test)]
+pub(crate) fn evaluate_dynamic_group(
     group: &DynamicGroup,
     views: &[AssetQueryView<'_>],
     previous_members: &BTreeSet<AssetId>,
@@ -1403,6 +1448,7 @@ pub fn evaluate_dynamic_group(
 
 /// Evaluate incremental membership for a [`DynamicGroup`] using a crate-internal elapsed-time
 /// meter for deterministic budget testing.
+#[cfg(test)]
 pub(crate) fn evaluate_dynamic_group_with_clock(
     group: &DynamicGroup,
     views: &[AssetQueryView<'_>],

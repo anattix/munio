@@ -169,7 +169,7 @@ fn opengraph_roundtrip_saved_queries_and_dynamic_group_campaign_exclusion() -> T
 
     // OpenGraph node/doc limit checks
     let mut bad_node = OpenGraphNode {
-        id: "node-1".to_owned(),
+        id: "service:node-1".to_owned(),
         kinds: BTreeSet::new(),
         properties: BTreeMap::new(),
     };
@@ -191,7 +191,7 @@ fn opengraph_roundtrip_saved_queries_and_dynamic_group_campaign_exclusion() -> T
         })
     ));
     bad_node.kinds.clear();
-    bad_node.kinds.insert("asset".to_owned());
+    bad_node.kinds.insert("service".to_owned());
     for i in 0..=MAX_NODE_PROPERTIES {
         bad_node
             .properties
@@ -209,8 +209,8 @@ fn opengraph_roundtrip_saved_queries_and_dynamic_group_campaign_exclusion() -> T
         tenant_id: t.clone(),
         nodes: vec![
             OpenGraphNode {
-                id: "n".to_owned(),
-                kinds: BTreeSet::from(["asset".to_owned()]),
+                id: "service:n".to_owned(),
+                kinds: BTreeSet::from(["service".to_owned()]),
                 properties: BTreeMap::new(),
             };
             MAX_GRAPH_NODES + 1
@@ -867,6 +867,7 @@ fn paginated_opengraph_software_set_invariance_and_store_hardening() -> TestResu
             },
         )?;
         page_count += 1;
+        assert!(page_count <= 32, "pagination must terminate");
         let parsed = import_opengraph_json(&t, &page.json)?;
         assert_eq!(parsed.nodes.len(), page.node_count);
         assert_eq!(parsed.edges.len(), page.edge_count);
@@ -1034,7 +1035,7 @@ fn opengraph_page_edge_cases_split_live_peer_quarantine_and_source_rel_queries()
         new_display_name: "Split-Child".to_owned(),
         new_hostname: None,
         moved_alias_keys: BTreeSet::from([delayed_shared.collision_key()]),
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         occurred_at_unix: now + 2_000,
         reason: "split clean alias".to_owned(),
     })?;
@@ -1336,7 +1337,7 @@ fn query_outbox_isolation_incremental_rel_index_and_merge_edge_rewrite() -> Test
 #[test]
 fn zero_match_wall_clock_budget_and_long_snapshot_evidence_id_and_alias_overlap() -> TestResult {
     let now = 1_700_000_000u64;
-    let (_clock, mut store) = clocked_store(now);
+    let (clock, mut store) = clocked_store(now - 200);
     let t = tenant_a()?;
     let actor = principal("operator@hospital.example")?;
     let a1 = asset_id(0xEA)?;
@@ -1356,8 +1357,9 @@ fn zero_match_wall_clock_budget_and_long_snapshot_evidence_id_and_alias_overlap(
         actor: actor.clone(),
         observed_at_unix: now - 200,
     })?;
-    // Observed after a1's alias window [now - 500, now - 100] expired so it cannot correlate
-    // to a1, yet its own window [now - 200, now] overlaps a1's historical claim and fails closed.
+    // Observed after a1's alias window [now - 500, now - 100) expired so it cannot correlate
+    // to a1, yet its own window [now - 200, now) overlaps a1's historical claim and fails closed.
+    clock.set(now - 50);
     assert!(matches!(
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
@@ -1372,6 +1374,7 @@ fn zero_match_wall_clock_budget_and_long_snapshot_evidence_id_and_alias_overlap(
     ));
     // Adjacent half-open interval [now - 100, now + 10) does not overlap [now - 500, now - 100)
     // and is active at observed_at_unix == now.
+    clock.set(now);
     store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t.clone(),
         proposed_asset_id: a2.clone(),

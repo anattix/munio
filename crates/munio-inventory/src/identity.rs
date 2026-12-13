@@ -49,6 +49,12 @@ impl fmt::Display for AssetId {
     }
 }
 
+impl std::borrow::Borrow<str> for AssetId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Lifecycle state of an inventory asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AssetLifecycleState {

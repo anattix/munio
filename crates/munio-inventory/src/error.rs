@@ -8,7 +8,7 @@ use munio_contracts::ids::{MunioExitCode, format_escaped_bounded};
 const MAX_DIAG_CHARS: usize = 64;
 
 /// Deterministic error returned by `munio-inventory` domain operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InventoryError {
     /// Asset identifier was not a canonical non-nil lowercase UUID (`8-4-4-4-12`).
@@ -149,6 +149,69 @@ impl fmt::Display for InventoryError {
             Self::EvidenceProjection(detail) => {
                 let safe = format_escaped_bounded(detail, MAX_DIAG_CHARS);
                 write!(f, "inventory: evidence projection failed: {safe}")
+            }
+        }
+    }
+}
+
+impl fmt::Debug for InventoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAssetId => f.write_str("InvalidAssetId"),
+            Self::NilTenant => f.write_str("NilTenant"),
+            Self::TenantMismatch => f.write_str("TenantMismatch"),
+            Self::InvalidField { field, detail } => f
+                .debug_struct("InvalidField")
+                .field("field", field)
+                .field("detail", detail)
+                .finish(),
+            Self::TenantNotFound(id) => {
+                let safe = format_escaped_bounded(id, MAX_DIAG_CHARS);
+                f.debug_tuple("TenantNotFound").field(&safe).finish()
+            }
+            Self::AssetNotFound(id) => {
+                let safe = format_escaped_bounded(id, MAX_DIAG_CHARS);
+                f.debug_tuple("AssetNotFound").field(&safe).finish()
+            }
+            Self::AssetQuarantined(id) => {
+                let safe = format_escaped_bounded(id, MAX_DIAG_CHARS);
+                f.debug_tuple("AssetQuarantined").field(&safe).finish()
+            }
+            Self::AssetInactive(id) => {
+                let safe = format_escaped_bounded(id, MAX_DIAG_CHARS);
+                f.debug_tuple("AssetInactive").field(&safe).finish()
+            }
+            Self::UnauthenticatedIngest => f.write_str("UnauthenticatedIngest"),
+            Self::LimitExceeded { limit, max, found } => f
+                .debug_struct("LimitExceeded")
+                .field("limit", limit)
+                .field("max", max)
+                .field("found", found)
+                .finish(),
+            Self::DuplicateEntity { kind, id } => {
+                let safe = format_escaped_bounded(id, MAX_DIAG_CHARS);
+                f.debug_struct("DuplicateEntity")
+                    .field("kind", kind)
+                    .field("id", &safe)
+                    .finish()
+            }
+            Self::AdjudicationConflict(detail) => {
+                f.debug_tuple("AdjudicationConflict").field(detail).finish()
+            }
+            Self::QueryGovernorExceeded {
+                metric,
+                limit,
+                observed,
+            } => f
+                .debug_struct("QueryGovernorExceeded")
+                .field("metric", metric)
+                .field("limit", limit)
+                .field("observed", observed)
+                .finish(),
+            Self::GraphFormat(detail) => f.debug_tuple("GraphFormat").field(detail).finish(),
+            Self::EvidenceProjection(detail) => {
+                let safe = format_escaped_bounded(detail, MAX_DIAG_CHARS);
+                f.debug_tuple("EvidenceProjection").field(&safe).finish()
             }
         }
     }

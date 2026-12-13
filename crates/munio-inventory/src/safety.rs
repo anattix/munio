@@ -1544,13 +1544,15 @@ impl VerifiedSafetyAssertion {
         &self.auth_evidence_ref
     }
 
-    /// Return `true` iff this verified assertion is bound to `profile`, unexpired, not
-    /// future-dated, and — for [`SafetyValue::Safe`] assertions — within
-    /// `profile.max_assertion_age_secs`.
+    /// Return `true` iff this verified assertion is active for `profile` at `now_unix`:
     ///
-    /// [`SafetyValue::Unsafe`] and [`SafetyValue::Unknown`] vetoes remain active until
-    /// `expires_at_unix` regardless of `profile.max_assertion_age_secs`, so narrowing the
-    /// freshness window can never silently discard an unexpired veto.
+    /// - Tenant and asset identifiers match `profile` and `now_unix < expires_at_unix`.
+    /// - For [`SafetyValue::Safe`], `observed_at_unix <= now_unix` and
+    ///   `now_unix - observed_at_unix <= profile.max_assertion_age_secs`.
+    /// - For [`SafetyValue::Unsafe`] and [`SafetyValue::Unknown`], vetoes are immediately binding
+    ///   until `expires_at_unix` regardless of `profile.max_assertion_age_secs` or bounded future
+    ///   observation clock skew, so neither window narrowing nor clock skew can silently ignore an
+    ///   admitted clinical or active-use veto.
     #[must_use]
     pub fn is_fresh_for(&self, profile: &DeviceSafetyProfile, now_unix: u64) -> bool {
         assertion_is_fresh_core(
@@ -1999,16 +2001,15 @@ pub(crate) const fn assertion_is_fresh_core(
     max_assertion_age_secs: u64,
     now_unix: u64,
 ) -> bool {
-    if !(tenant_matches
-        && asset_matches
-        && observed_at_unix <= now_unix
-        && now_unix < expires_at_unix)
-    {
+    if !(tenant_matches && asset_matches && now_unix < expires_at_unix) {
         return false;
     }
     match value {
-        SafetyValue::Safe => now_unix - observed_at_unix <= max_assertion_age_secs,
-        // Unexpired Unsafe/Unknown vetoes remain binding until expiry regardless of age window.
+        SafetyValue::Safe => {
+            observed_at_unix <= now_unix && now_unix - observed_at_unix <= max_assertion_age_secs
+        }
+        // Unexpired Unsafe/Unknown vetoes remain immediately binding until expiry regardless of
+        // observation timestamp skew or age window.
         SafetyValue::Unsafe | SafetyValue::Unknown => true,
     }
 }
@@ -2264,18 +2265,17 @@ mod kani_proofs {
         if fresh {
             assert!(tenant_ok);
             assert!(asset_ok);
-            assert!(observed <= now);
             assert!(now < expires);
             if value == SafetyValue::Safe {
+                assert!(observed <= now);
                 assert!(now - observed <= max_age);
             }
         } else {
             assert!(
                 !tenant_ok
                     || !asset_ok
-                    || observed > now
                     || now >= expires
-                    || (value == SafetyValue::Safe && now - observed > max_age)
+                    || (value == SafetyValue::Safe && (observed > now || now - observed > max_age))
             );
         }
         kani::cover!(fresh && value == SafetyValue::Safe);

@@ -287,7 +287,7 @@ fn asset_id_and_alias_and_enum_parsers() -> TestResult {
 
 #[test]
 fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() -> TestResult {
-    let (_clock, mut store) = clocked_store(300);
+    let (clock, mut store) = clocked_store(300);
     let t_a = tenant_a()?;
     let t_b = tenant_b()?;
     let a1 = asset_id(1)?;
@@ -551,6 +551,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
         Err(InventoryError::AdjudicationConflict(_))
     ));
     // Non-overlapping touching intervals [100, 265) and [265, None) on distinct assets succeed.
+    clock.set(260);
     store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t_a.clone(),
         proposed_asset_id: a5,
@@ -560,6 +561,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
         actor: actor.clone(),
         observed_at_unix: 260,
     })?;
+    clock.set(300);
     store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t_a.clone(),
         proposed_asset_id: a4,
@@ -625,7 +627,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
 
 #[test]
 fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResult {
-    let mut store = InMemoryInventoryStore::new();
+    let (_clock, mut store) = clocked_store(300);
     let t = tenant_a()?;
     let a1 = asset_id(10)?;
     let a2 = asset_id(11)?;
@@ -658,7 +660,7 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
             auth_alias("cert-new", 200, None)?,
             weak_alias("serial", "SER-01")?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: 200,
         reason: "os upgrade reimage".to_owned(),
     })?;
@@ -681,7 +683,7 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
             successor_display_name: "bad".to_owned(),
             successor_hostname: None,
             successor_aliases: vec![auth_alias("cert-x", 210, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: 210,
             reason: "invalid".to_owned(),
         }),
@@ -757,7 +759,7 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
         new_display_name: "nic-dongle-host".to_owned(),
         new_hostname: Some("dongle.hospital.example".to_owned()),
         moved_alias_keys: moved_keys,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: 240,
         reason: "USB Ethernet adapter moved to another workstation".to_owned(),
     })?;
@@ -784,7 +786,7 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
             new_display_name: "empty-source".to_owned(),
             new_hostname: None,
             moved_alias_keys: all_keys.clone(),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: 245,
             reason: "bad".to_owned(),
         }),
@@ -802,7 +804,7 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
             new_display_name: "missing-key".to_owned(),
             new_hostname: None,
             moved_alias_keys: all_keys,
-            actor,
+            actor: auth_requester_principal(&t, actor)?,
             occurred_at_unix: 245,
             reason: "bad".to_owned(),
         }),
@@ -843,12 +845,12 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
 
 #[test]
 fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestResult {
-    let mut store = InMemoryInventoryStore::new();
+    let now = 1_797_070_000u64;
+    let (_clock, mut store) = clocked_store(now + 100);
     let t = tenant_a()?;
     let a1 = asset_id(0xA1)?;
     let a2 = asset_id(0xA2)?;
     let actor = principal("operator@hospital.example")?;
-    let now = 1_797_070_000u64;
 
     // Colons in values cannot collide across (issuer, realm, namespace, value) tuples
     let k_a = ExternalIdAlias {
@@ -1264,7 +1266,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
                 namespace: "device-cert".to_owned(),
                 value: "c-2".to_owned(),
             }]),
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now + 16,
             reason: "Invalid split of retired".to_owned(),
         }),
@@ -1298,7 +1300,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             successor_display_name: "From Retired".to_owned(),
             successor_hostname: None,
             successor_aliases: vec![auth_alias("c-new", now + 17, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             occurred_at_unix: now + 17,
             reason: "Invalid reconcile of retired".to_owned(),
         }),
@@ -1694,7 +1696,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
                 successor_display_name: "Colliding Successor".to_owned(),
                 successor_hostname: None,
                 successor_aliases: vec![auth_alias("cert-live-other", now - 10, None)?],
-                actor: actor.clone(),
+                actor: auth_requester_principal(&t, actor.clone())?,
                 occurred_at_unix: now,
                 reason: "Collision probe".to_owned(),
             }),
@@ -1721,7 +1723,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
                 successor_display_name: "Pred Alias Clone".to_owned(),
                 successor_hostname: None,
                 successor_aliases: vec![auth_alias("cert-pred", now - 10, None)?],
-                actor: actor.clone(),
+                actor: auth_requester_principal(&t, actor.clone())?,
                 occurred_at_unix: now,
                 reason: "Self alias reuse on non-retiring kind".to_owned(),
             }),
@@ -1806,7 +1808,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
             namespace: "device-cert".to_owned(),
             value: "cert-surv-split-extra".to_owned(),
         }]),
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         occurred_at_unix: now + 40,
         reason: "Split off secondary alias from quarantined asset".to_owned(),
     })?;
@@ -1856,7 +1858,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
 
 #[test]
 fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions() -> TestResult {
-    let (_clock, mut store) = clocked_store(1_500);
+    let (clock, mut store) = clocked_store(1_500);
     let t = tenant_a()?;
     let a1 = asset_id(0xD1)?;
     let actor = principal("collector@hospital.example")?;
@@ -1925,7 +1927,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
         display_name: "Stale Name".to_owned(),
         hostname: Some("stale.hospital.example".to_owned()),
         aliases: vec![
-            make_auth(Some(1_150), 5_000)?,
+            make_auth(Some(1_800), 5_000)?,
             make_weak("fresh", 2_000)?,
             make_weak("stale-delayed", 8_000)?,
         ],
@@ -1959,7 +1961,8 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
     assert_eq!(stored_fresh.alias().confidence_bps, 9_000);
     assert_eq!(store.identity_history(&t, &a1)?.len(), 2);
 
-    // Observation at t=1_500 (past delayed expiry 1_150, before renewed 5_000) still matches a1
+    // Observation at t=2_000 (past delayed expiry 1_800, before renewed 5_000) still matches a1
+    clock.set(2_000);
     let later = store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t.clone(),
         proposed_asset_id: asset_id(0xD4)?,
@@ -1967,7 +1970,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
         hostname: Some("mono.hospital.example".to_owned()),
         aliases: vec![make_auth(Some(5_000), 9_800)?],
         actor: actor.clone(),
-        observed_at_unix: 1_500,
+        observed_at_unix: 2_000,
     })?;
     assert_eq!(
         later,
@@ -1976,7 +1979,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
         }
     );
 
-    // Observation at exact equal timestamp (t=1_500) updates existing cert alias metadata
+    // Observation at exact equal timestamp (t=2_000) updates existing cert alias metadata
     let same_ts = store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t.clone(),
         proposed_asset_id: asset_id(0xD5)?,
@@ -1987,7 +1990,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
             make_weak("at-equal-ts", 7_000)?,
         ],
         actor,
-        observed_at_unix: 1_500,
+        observed_at_unix: 2_000,
     })?;
     assert_eq!(
         same_ts,
@@ -2013,7 +2016,7 @@ fn matched_alias_mutation_audit_trail_and_history_capacity_fail_closed() -> Test
     let a1 = asset_id(0xD6)?;
     let actor = principal("collector@hospital.example")?;
     let base = 1_700_000_000u64;
-    let (_clock, mut store) = clocked_store(base + 1_000);
+    let (_clock, mut store) = clocked_store(base + 2_000);
 
     store.correlate_or_register_asset(AssetObservationRequest {
         tenant_id: t.clone(),
@@ -2232,14 +2235,14 @@ fn verified_external_id_alias_witness_guards_and_cross_tenant_rejection() -> Tes
     })?;
     assert!(matches!(
         store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
-            tenant_id: t_a,
+            tenant_id: t_a.clone(),
             predecessor_asset_id: pred,
             successor_asset_id: asset_id(0xDD)?,
             kind: LifecycleReconciliationKind::Reimage,
             successor_display_name: "Succ".to_owned(),
             successor_hostname: None,
             successor_aliases: vec![cross_alias],
-            actor,
+            actor: auth_requester_principal(&t_a, actor)?,
             occurred_at_unix: 160,
             reason: "cross tenant alias rejected".to_owned(),
         }),
@@ -3355,7 +3358,7 @@ fn alias_value_canonicalization_strict_validation_and_interval_edges() -> TestRe
         successor_display_name: "vdi-member".to_owned(),
         successor_hostname: None,
         successor_aliases: vec![auth_alias_for(&t, "ek-vdi-succ", 500, None)?],
-        actor: principal("collector@hospital.example")?,
+        actor: auth_requester_principal(&t, principal("collector@hospital.example")?)?,
         occurred_at_unix: 500,
         reason: "vdi pool spawn keeps predecessor active".to_owned(),
     })?;

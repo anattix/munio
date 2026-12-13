@@ -14,7 +14,7 @@ fn snapshot_ingest_freshness_history_cap_and_ocsf_5001_projection() -> TestResul
         hostname: Some("app01.hospital.example".to_owned()),
         aliases: vec![auth_alias("cert-app-01", 1_700_000_000, None)?],
         actor,
-        observed_at_unix: 1_700_000_000,
+        observed_at_unix: 1_797_069_500,
     })?;
 
     // Freshness helper boundaries
