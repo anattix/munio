@@ -111,6 +111,13 @@ missing_input_result = "blocked"
 owner = "lead"
 decision = "ADR-0006"
 paths = [
+    "crates/munio-approver-verify/src/activation.rs",
+    "crates/munio-approver-verify/src/enrollment.rs",
+    "crates/munio-approver-verify/src/error.rs",
+    "crates/munio-approver-verify/src/plan.rs",
+    "crates/munio-approver-verify/src/subject.rs",
+    "crates/munio-approver-verify/src/verifier.rs",
+    "crates/munio-approver/src/ceremony.rs",
     "crates/munio-authz/src/admissibility.rs",
     "crates/munio-authz/src/evaluator.rs",
     "crates/munio-authz/src/model.rs",
@@ -230,6 +237,15 @@ precondition = "locked-toolchain-and-offline-metadata-cache"
 required_at = ["every-change", "release"]
 expected_exit = 0
 allowed_crates = ["munio-custody"]
+
+[gates.approver_boundary]
+owner = "lead"
+network = "none"
+provisioning_network = "declared-mirror"
+required_at = ["every-change", "release"]
+expected_exit = 0
+allowed_crates = ["munio-approve"]
+verifier_forbidden_crates = ["munio-approver", "munio-custody"]
 
 [gates.rustdoc]
 commands = [

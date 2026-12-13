@@ -521,6 +521,21 @@ impl SignatureSuite {
     pub const fn component_algorithms(self) -> &'static [&'static str] {
         self.as_suite_id().component_algorithms()
     }
+
+    /// Ordered classical (non-post-quantum) component algorithm identifiers in this suite.
+    #[must_use]
+    pub const fn classical_component_algorithms(self) -> &'static [&'static str] {
+        match self {
+            Self::Mns3Ed25519MlDsa65Slh192s | Self::Mns2Ed25519MlDsa65 => &["ed25519"],
+            Self::Cnsa2MlDsa87 | Self::Cnsa2MlDsa87Slh256s => &[],
+        }
+    }
+
+    /// Return `true` iff `algorithm` is a classical (non-post-quantum) component of this suite.
+    #[must_use]
+    pub fn is_classical_component(self, algorithm: &str) -> bool {
+        self.classical_component_algorithms().contains(&algorithm)
+    }
 }
 
 impl fmt::Display for SignatureSuite {
@@ -3233,5 +3248,39 @@ mod tests {
                 word + 1
             );
         }
+    }
+
+    #[test]
+    fn signature_suite_classical_component_predicates_match_registry() {
+        assert_eq!(
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s.classical_component_algorithms(),
+            &["ed25519"]
+        );
+        assert_eq!(
+            SignatureSuite::Mns2Ed25519MlDsa65.classical_component_algorithms(),
+            &["ed25519"]
+        );
+        assert!(
+            SignatureSuite::Cnsa2MlDsa87
+                .classical_component_algorithms()
+                .is_empty()
+        );
+        assert!(
+            SignatureSuite::Cnsa2MlDsa87Slh256s
+                .classical_component_algorithms()
+                .is_empty()
+        );
+
+        assert!(SignatureSuite::Mns3Ed25519MlDsa65Slh192s.is_classical_component("ed25519"));
+        assert!(!SignatureSuite::Mns3Ed25519MlDsa65Slh192s.is_classical_component("ml-dsa-65"));
+        assert!(
+            !SignatureSuite::Mns3Ed25519MlDsa65Slh192s.is_classical_component("slh-dsa-sha2-192s")
+        );
+        assert!(SignatureSuite::Mns2Ed25519MlDsa65.is_classical_component("ed25519"));
+        assert!(!SignatureSuite::Mns2Ed25519MlDsa65.is_classical_component("ml-dsa-65"));
+        assert!(!SignatureSuite::Cnsa2MlDsa87.is_classical_component("ml-dsa-87"));
+        assert!(!SignatureSuite::Cnsa2MlDsa87.is_classical_component("ed25519"));
+        assert!(!SignatureSuite::Cnsa2MlDsa87Slh256s.is_classical_component("ml-dsa-87"));
+        assert!(!SignatureSuite::Cnsa2MlDsa87Slh256s.is_classical_component("slh-dsa-sha2-256s"));
     }
 }
