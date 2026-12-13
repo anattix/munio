@@ -31,12 +31,14 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `active-use`/`patient-in-care` vetoes, vendor path exclusions, redundancy/last-healthy-member
   protection, and fail-closed unknown safety states.
 - Tenant-scoped asset inventory and safety-gating crate (`munio-inventory`, `#![forbid(unsafe_code)]`)
-  implementing issuer-qualified aliases, weak-identifier non-displacement, ambiguous collision
-  quarantine, explicit merge/split adjudication, clone/reimage lifecycle reconciliation with
-  `AuthorityInheritancePolicy::NeverInherit`, authenticated bounded inventory snapshots with OCSF
-  1.10.0 class `5001` projection via `munio-evidence`, deterministic OpenGraph JSON import/export,
-  safety-governor-bounded read-only saved queries, incremental dynamic groups with passive-only
-  campaign exclusion, and outbox domain events.
+  implementing issuer-qualified aliases, weak-identifier non-displacement, monotonic observation
+  identity updates, ambiguous collision quarantine, explicit merge/split adjudication, clone/reimage
+  lifecycle reconciliation with `AuthorityInheritancePolicy::NeverInherit`, verifier-authenticated
+  safety assertions and separation-enforced emergency overrides (`SafetyAttestationVerifier`,
+  `VerifiedSafetyAssertion`, `VerifiedSafetyOverride`), authenticated bounded inventory snapshots
+  with lifecycle-gated OCSF 1.10.0 class `5001` projection via `munio-evidence`, deterministic
+  OpenGraph JSON import/export, safety-governor-bounded read-only saved queries, incremental
+  dynamic groups with passive-only campaign exclusion, and outbox domain events.
 - Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
   implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
   bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and

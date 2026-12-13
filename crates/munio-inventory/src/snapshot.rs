@@ -18,7 +18,8 @@ use munio_evidence::verifier::{
 
 use crate::error::InventoryError;
 use crate::identity::{
-    Asset, AssetId, validate_canonical_token, validate_entity_id, validate_printable_bounded,
+    Asset, AssetId, AssetLifecycleState, validate_canonical_token, validate_entity_id,
+    validate_printable_bounded,
 };
 use crate::safety::ManagementPath;
 
@@ -735,8 +736,8 @@ impl InventoryEvidenceSignature {
 ///
 /// # Errors
 ///
-/// Returns [`InventoryError`] if tenant/asset bindings mismatch or signature fields fail
-/// validation.
+/// Returns [`InventoryError`] if `asset` is quarantined or inactive, tenant/asset bindings
+/// mismatch, or signature fields fail validation.
 pub fn build_inventory_evidence_record(
     asset: &Asset,
     snapshot: &AuthenticatedSnapshot,
@@ -753,6 +754,17 @@ pub fn build_inventory_evidence_record(
             field: "snapshot.asset_id",
             detail: "snapshot asset_id does not match asset",
         });
+    }
+    match asset.lifecycle_state {
+        AssetLifecycleState::Active => {}
+        AssetLifecycleState::Quarantined => {
+            return Err(InventoryError::AssetQuarantined(asset.asset_id.to_string()));
+        }
+        AssetLifecycleState::Retired
+        | AssetLifecycleState::Cloned
+        | AssetLifecycleState::Reimaged => {
+            return Err(InventoryError::AssetInactive(asset.asset_id.to_string()));
+        }
     }
 
     let mut subject = BTreeMap::new();
@@ -868,8 +880,11 @@ pub fn build_inventory_evidence_record(
 ///
 /// # Errors
 ///
-/// Returns [`InventoryError::EvidenceProjection`] if Evidence 0.2 schema validation,
-/// cryptographic signature verification, or canonical serialization fails.
+/// Returns [`InventoryError::AssetQuarantined`] or [`InventoryError::AssetInactive`] if `asset`
+/// is not active, [`InventoryError::TenantMismatch`] or [`InventoryError::InvalidField`] if
+/// bindings or signature metadata fail validation, or [`InventoryError::EvidenceProjection`] if
+/// Evidence 0.2 schema validation, cryptographic signature verification, or canonical
+/// serialization fails.
 pub fn project_snapshot_to_ocsf(
     asset: &Asset,
     snapshot: &AuthenticatedSnapshot,

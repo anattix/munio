@@ -928,7 +928,7 @@ impl InventoryRepository for InMemoryInventoryStore {
                 if let Some(asset) = state.assets.get_mut(asset_id) {
                     asset.lifecycle_state = AssetLifecycleState::Quarantined;
                     asset.quarantine_reason = Some(detail.clone());
-                    asset.updated_at_unix = request.observed_at_unix;
+                    asset.updated_at_unix = asset.updated_at_unix.max(request.observed_at_unix);
                 }
                 let mut related = matched_assets.clone();
                 related.remove(asset_id);
@@ -985,12 +985,24 @@ impl InventoryRepository for InMemoryInventoryStore {
                 });
             }
             existing.aliases = merged_by_key.into_values().collect();
-            existing.display_name = request.display_name;
-            if request.hostname.is_some() {
-                existing.hostname = request.hostname;
+            let stored_watermark = existing
+                .updated_at_unix
+                .max(existing.last_seen_unix.unwrap_or(0))
+                .max(existing.last_full_inventory_unix.unwrap_or(0));
+            if request.observed_at_unix >= stored_watermark {
+                existing.display_name = request.display_name;
+                if request.hostname.is_some() {
+                    existing.hostname = request.hostname;
+                }
             }
-            existing.updated_at_unix = request.observed_at_unix;
-            existing.last_seen_unix = Some(request.observed_at_unix);
+            existing.updated_at_unix = existing.updated_at_unix.max(request.observed_at_unix);
+            existing.last_seen_unix = Some(
+                existing
+                    .last_seen_unix
+                    .map_or(request.observed_at_unix, |prev| {
+                        prev.max(request.observed_at_unix)
+                    }),
+            );
             state.emit_event(
                 &request.tenant_id,
                 InventoryDomainEventKind::AssetObserved,
@@ -1123,7 +1135,9 @@ impl InventoryRepository for InMemoryInventoryStore {
 
         if let Some(predecessor_mut) = state.assets.get_mut(&request.predecessor_asset_id) {
             predecessor_mut.lifecycle_state = request.kind.predecessor_next_state();
-            predecessor_mut.updated_at_unix = request.occurred_at_unix;
+            predecessor_mut.updated_at_unix = predecessor_mut
+                .updated_at_unix
+                .max(request.occurred_at_unix);
         }
 
         let successor = Asset {
@@ -1335,7 +1349,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             if let Some(retired) = state.assets.get_mut(retired_id) {
                 retired.lifecycle_state = AssetLifecycleState::Retired;
                 retired.quarantine_reason = None;
-                retired.updated_at_unix = request.occurred_at_unix;
+                retired.updated_at_unix = retired.updated_at_unix.max(request.occurred_at_unix);
             }
             state.remove_quarantine_peer(retired_id);
             let mut rel = BTreeSet::new();
@@ -1390,7 +1404,7 @@ impl InventoryRepository for InMemoryInventoryStore {
                 survivor.lifecycle_state = AssetLifecycleState::Active;
                 survivor.quarantine_reason = None;
             }
-            survivor.updated_at_unix = request.occurred_at_unix;
+            survivor.updated_at_unix = survivor.updated_at_unix.max(request.occurred_at_unix);
             survivor.clone()
         };
 
@@ -1398,7 +1412,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             if let Some(peer) = state.assets.get_mut(peer_id) {
                 peer.lifecycle_state = AssetLifecycleState::Quarantined;
                 peer.quarantine_reason = Some(conflict_detail.clone());
-                peer.updated_at_unix = request.occurred_at_unix;
+                peer.updated_at_unix = peer.updated_at_unix.max(request.occurred_at_unix);
             }
             let mut rel = BTreeSet::new();
             rel.insert(request.survivor_asset_id.clone());
@@ -1581,7 +1595,7 @@ impl InventoryRepository for InMemoryInventoryStore {
 
         if let Some(source_mut) = state.assets.get_mut(&request.source_asset_id) {
             source_mut.aliases = remaining;
-            source_mut.updated_at_unix = request.occurred_at_unix;
+            source_mut.updated_at_unix = source_mut.updated_at_unix.max(request.occurred_at_unix);
         }
 
         let new_quarantine_detail = if !moved_conflicting_peers.is_empty() {
@@ -1632,7 +1646,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             if let Some(peer) = state.assets.get_mut(peer_id) {
                 peer.lifecycle_state = AssetLifecycleState::Quarantined;
                 peer.quarantine_reason = Some(new_quarantine_detail.clone());
-                peer.updated_at_unix = request.occurred_at_unix;
+                peer.updated_at_unix = peer.updated_at_unix.max(request.occurred_at_unix);
             }
             let mut rel = BTreeSet::new();
             rel.insert(request.new_asset_id.clone());
@@ -1746,7 +1760,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             };
             asset_mut.lifecycle_state = AssetLifecycleState::Active;
             asset_mut.quarantine_reason = None;
-            asset_mut.updated_at_unix = occurred_at_unix;
+            asset_mut.updated_at_unix = asset_mut.updated_at_unix.max(occurred_at_unix);
             asset_mut.clone()
         };
         state.remove_quarantine_peer(asset_id);

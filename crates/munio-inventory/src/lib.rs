@@ -82,7 +82,8 @@ pub use repository::{
 pub use safety::{
     DeviceSafetyProfile, MAX_ADDITIONAL_SOURCES, MAX_ASSERTION_AGE_SECS,
     MAX_AUTHORIZED_ASSERTION_ISSUERS, MAX_AUTHORIZED_OVERRIDE_APPROVERS, MAX_OVERRIDE_TTL_SECS,
-    MAX_PROFILE_ACTIONS, ManagementPath, SafetyAssertion, SafetyEvaluationRequest, SafetyOverride,
+    MAX_PROFILE_ACTIONS, ManagementPath, SafetyAssertion, SafetyAttestationVerifier,
+    SafetyEvaluationRequest, SafetyOverride, VerifiedSafetyAssertion, VerifiedSafetyOverride,
     evaluate_profile_safety,
 };
 pub use snapshot::{
@@ -126,10 +127,11 @@ mod tests {
         MAX_SNAPSHOT_CLOCK_SKEW_SECS, MAX_SNAPSHOT_HISTORY_PER_ASSET, MAX_SOFTWARE_ITEMS,
         MAX_TENANTS, ManagementPath, MergeAdjudicationRequest, OpenGraphDocument, OpenGraphNode,
         OpenGraphPageCursor, OpenGraphPageRequest, QueryGovernorLimits, QueryPredicate,
-        Relationship, RelationshipEndpoint, RelationshipKind, SafetyAssertion, SafetyDecision,
-        SafetyEvaluationRequest, SafetyGateBlockReason, SafetyOverride, SafetyProperty,
-        SafetyValue, SavedQuery, SnapshotAuthStatus, SnapshotAuthenticator, SoftwareItem,
-        SoftwareScope, SplitAdjudicationRequest, TargetSelection, VirtualizationKind,
+        Relationship, RelationshipEndpoint, RelationshipKind, SafetyAssertion,
+        SafetyAttestationVerifier, SafetyDecision, SafetyEvaluationRequest, SafetyGateBlockReason,
+        SafetyOverride, SafetyProperty, SafetyValue, SavedQuery, SnapshotAuthStatus,
+        SnapshotAuthenticator, SoftwareItem, SoftwareScope, SplitAdjudicationRequest,
+        TargetSelection, VerifiedSafetyAssertion, VerifiedSafetyOverride, VirtualizationKind,
         VirtualizationLineage, build_inventory_evidence_record, evaluate_dynamic_group,
         evaluate_freshness, evaluate_profile_safety, evaluate_saved_query, export_opengraph_json,
         import_opengraph_json, project_snapshot_to_ocsf,
@@ -165,6 +167,82 @@ mod tests {
         ) -> Result<(), InventoryError> {
             Err(InventoryError::UnauthenticatedIngest)
         }
+    }
+
+    struct AcceptingSafetyAttestationVerifier {
+        expected_ref: &'static str,
+    }
+
+    impl SafetyAttestationVerifier for AcceptingSafetyAttestationVerifier {
+        fn verify_safety_assertion(
+            &self,
+            _assertion: &SafetyAssertion,
+            auth_evidence_ref: &str,
+        ) -> Result<(), InventoryError> {
+            if auth_evidence_ref == self.expected_ref {
+                Ok(())
+            } else {
+                Err(InventoryError::UnauthenticatedIngest)
+            }
+        }
+
+        fn verify_safety_override(
+            &self,
+            _override_grant: &SafetyOverride,
+            auth_evidence_ref: &str,
+        ) -> Result<(), InventoryError> {
+            if auth_evidence_ref == self.expected_ref {
+                Ok(())
+            } else {
+                Err(InventoryError::UnauthenticatedIngest)
+            }
+        }
+    }
+
+    struct RejectingSafetyAttestationVerifier;
+
+    impl SafetyAttestationVerifier for RejectingSafetyAttestationVerifier {
+        fn verify_safety_assertion(
+            &self,
+            _assertion: &SafetyAssertion,
+            _auth_evidence_ref: &str,
+        ) -> Result<(), InventoryError> {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+
+        fn verify_safety_override(
+            &self,
+            _override_grant: &SafetyOverride,
+            _auth_evidence_ref: &str,
+        ) -> Result<(), InventoryError> {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+
+    fn verify_test_assertion(
+        assertion: SafetyAssertion,
+    ) -> Result<VerifiedSafetyAssertion, Box<dyn std::error::Error>> {
+        let verifier = AcceptingSafetyAttestationVerifier {
+            expected_ref: "sig-safety-assertion-01",
+        };
+        Ok(VerifiedSafetyAssertion::verify(
+            assertion,
+            "sig-safety-assertion-01",
+            &verifier,
+        )?)
+    }
+
+    fn verify_test_override(
+        override_grant: SafetyOverride,
+    ) -> Result<VerifiedSafetyOverride, Box<dyn std::error::Error>> {
+        let verifier = AcceptingSafetyAttestationVerifier {
+            expected_ref: "sig-safety-override-01",
+        };
+        Ok(VerifiedSafetyOverride::verify(
+            override_grant,
+            "sig-safety-override-01",
+            &verifier,
+        )?)
     }
 
     struct TestEvidenceVerifier {
@@ -378,9 +456,9 @@ mod tests {
         owner: &PrincipalId,
         monitor: &PrincipalId,
         now: u64,
-    ) -> Vec<SafetyAssertion> {
-        vec![
-            SafetyAssertion {
+    ) -> Result<Vec<VerifiedSafetyAssertion>, Box<dyn std::error::Error>> {
+        Ok(vec![
+            verify_test_assertion(SafetyAssertion {
                 tenant_id: tenant_id.clone(),
                 asset_id: asset_id.clone(),
                 property: SafetyProperty::ActiveUse,
@@ -389,9 +467,8 @@ mod tests {
                 source_id: "clinical-owner".to_owned(),
                 observed_at_unix: now - 60,
                 expires_at_unix: now + 300,
-                caller_attested_verified: true,
-            },
-            SafetyAssertion {
+            })?,
+            verify_test_assertion(SafetyAssertion {
                 tenant_id: tenant_id.clone(),
                 asset_id: asset_id.clone(),
                 property: SafetyProperty::PatientInCare,
@@ -400,9 +477,8 @@ mod tests {
                 source_id: "ehr-bed-feed".to_owned(),
                 observed_at_unix: now - 60,
                 expires_at_unix: now + 300,
-                caller_attested_verified: true,
-            },
-            SafetyAssertion {
+            })?,
+            verify_test_assertion(SafetyAssertion {
                 tenant_id: tenant_id.clone(),
                 asset_id: asset_id.clone(),
                 property: SafetyProperty::ServiceHealth,
@@ -411,9 +487,8 @@ mod tests {
                 source_id: "service-monitor".to_owned(),
                 observed_at_unix: now - 30,
                 expires_at_unix: now + 300,
-                caller_attested_verified: true,
-            },
-            SafetyAssertion {
+            })?,
+            verify_test_assertion(SafetyAssertion {
                 tenant_id: tenant_id.clone(),
                 asset_id: asset_id.clone(),
                 property: SafetyProperty::Redundancy,
@@ -422,9 +497,8 @@ mod tests {
                 source_id: "ha-monitor".to_owned(),
                 observed_at_unix: now - 30,
                 expires_at_unix: now + 300,
-                caller_attested_verified: true,
-            },
-        ]
+            })?,
+        ])
     }
 
     fn default_limits() -> QueryGovernorLimits {
@@ -1314,12 +1388,16 @@ mod tests {
         assert_eq!(unprofiled_passive, SafetyDecision::Allow);
 
         // Configure ClinicalLifeCritical profile requiring an additional biomedical-safety source
+        let override_approver = principal("chief-biomed@hospital.example")?;
         let mut profile = sample_profile(
             t.clone(),
             a1.clone(),
             DeviceCriticality::ClinicalLifeCritical,
             owner.clone(),
         );
+        profile
+            .authorized_override_approvers
+            .insert(override_approver.clone());
         profile
             .authorized_service_health_issuers
             .insert(monitor.clone());
@@ -1348,22 +1426,21 @@ mod tests {
         }
         assert_eq!(ManagementPath::parse("telnet"), None);
 
-        let override_grant = SafetyOverride {
+        let override_grant = verify_test_override(SafetyOverride {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
             action_id: "patch.apply".to_owned(),
             management_path: ManagementPath::VendorApi,
             requester: other.clone(),
-            approver: owner.clone(),
+            approver: override_approver,
             issued_at_unix: now - 100,
             expires_at_unix: now + 300,
             reason: "scheduled ICU maintenance window".to_owned(),
-            caller_attested_verified: true,
-        };
+        })?;
 
         // Without override -> blocked as PassiveOnlyDefault
-        let mut assertions = full_safe_assertions(&t, &a1, &owner, &monitor, now);
-        assertions.push(SafetyAssertion {
+        let mut assertions = full_safe_assertions(&t, &a1, &owner, &monitor, now)?;
+        assertions.push(verify_test_assertion(SafetyAssertion {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
             property: SafetyProperty::ServiceHealth,
@@ -1372,8 +1449,7 @@ mod tests {
             source_id: "biomed-interlock".to_owned(),
             observed_at_unix: now - 20,
             expires_at_unix: now + 300,
-            caller_attested_verified: true,
-        });
+        })?);
         let no_override = store.evaluate_asset_safety(&SafetyEvaluationRequest {
             tenant_id: &t,
             asset_id: &a1,
@@ -1413,8 +1489,9 @@ mod tests {
         assert_eq!(allowed, SafetyDecision::Allow);
 
         // Vendor-excluded action is ALWAYS blocked even with override
-        let mut excluded_override = override_grant.clone();
-        excluded_override.action_id = "reboot.force".to_owned();
+        let mut excluded_raw = override_grant.override_grant().clone();
+        excluded_raw.action_id = "reboot.force".to_owned();
+        let excluded_override = verify_test_override(excluded_raw)?;
         let vendor_blocked = store.evaluate_asset_safety(&SafetyEvaluationRequest {
             tenant_id: &t,
             asset_id: &a1,
@@ -1438,7 +1515,9 @@ mod tests {
 
         // Non-owner asserting ActiveUse=Safe cannot unlock active-use gate
         let mut non_owner_assertions = assertions.clone();
-        non_owner_assertions[0].issuer = other.clone();
+        let mut non_owner_first = non_owner_assertions[0].assertion().clone();
+        non_owner_first.issuer = other.clone();
+        non_owner_assertions[0] = verify_test_assertion(non_owner_first)?;
         let non_owner_res = store.evaluate_asset_safety(&SafetyEvaluationRequest {
             tenant_id: &t,
             asset_id: &a1,
@@ -1462,7 +1541,7 @@ mod tests {
 
         // Any verified Unsafe assertion vetoes even when owner also asserted Safe
         let mut veto_assertions = assertions.clone();
-        veto_assertions.push(SafetyAssertion {
+        veto_assertions.push(verify_test_assertion(SafetyAssertion {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
             property: SafetyProperty::PatientInCare,
@@ -1471,8 +1550,7 @@ mod tests {
             source_id: "bedside-sensor".to_owned(),
             observed_at_unix: now - 5,
             expires_at_unix: now + 60,
-            caller_attested_verified: true,
-        });
+        })?);
         let veto_res = store.evaluate_asset_safety(&SafetyEvaluationRequest {
             tenant_id: &t,
             asset_id: &a1,
@@ -1497,7 +1575,9 @@ mod tests {
         // Stale additional source fails closed
         let mut stale_additional = assertions.clone();
         if let Some(last) = stale_additional.last_mut() {
-            last.observed_at_unix = now - 601;
+            let mut raw = last.assertion().clone();
+            raw.observed_at_unix = now - 601;
+            *last = verify_test_assertion(raw)?;
         }
         let stale_res = store.evaluate_asset_safety(&SafetyEvaluationRequest {
             tenant_id: &t,
@@ -1523,7 +1603,9 @@ mod tests {
         // Additional source reporting Unknown fails closed
         let mut unknown_additional = assertions.clone();
         if let Some(last) = unknown_additional.last_mut() {
-            last.value = SafetyValue::Unknown;
+            let mut raw = last.assertion().clone();
+            raw.value = SafetyValue::Unknown;
+            *last = verify_test_assertion(raw)?;
         }
         let unknown_add_res = store.evaluate_asset_safety(&SafetyEvaluationRequest {
             tenant_id: &t,
@@ -1547,8 +1629,9 @@ mod tests {
         );
 
         // Override with wrong path fails closed
-        let mut wrong_path_override = override_grant.clone();
-        wrong_path_override.management_path = ManagementPath::Agent;
+        let mut wrong_path_raw = override_grant.override_grant().clone();
+        wrong_path_raw.management_path = ManagementPath::Agent;
+        let wrong_path_override = verify_test_override(wrong_path_raw)?;
         let bad_ov = store.evaluate_asset_safety(&SafetyEvaluationRequest {
             tenant_id: &t,
             asset_id: &a1,
@@ -3623,7 +3706,7 @@ mod tests {
             .collect();
         exact_profile.validate()?;
 
-        let exact_exp_assertion = SafetyAssertion {
+        let exact_exp_assertion = verify_test_assertion(SafetyAssertion {
             tenant_id: tenant.clone(),
             asset_id: a3.clone(),
             property: SafetyProperty::ActiveUse,
@@ -3632,13 +3715,12 @@ mod tests {
             source_id: "ehr-feed".to_owned(),
             observed_at_unix: 1_000,
             expires_at_unix: 1_500,
-            caller_attested_verified: true,
-        };
-        assert!(exact_exp_assertion.is_fresh_and_verified(&exact_profile, 1_499));
-        assert!(!exact_exp_assertion.is_fresh_and_verified(&exact_profile, 1_500));
+        })?;
+        assert!(exact_exp_assertion.is_fresh_for(&exact_profile, 1_499));
+        assert!(!exact_exp_assertion.is_fresh_for(&exact_profile, 1_500));
 
         let req_principal = principal("requester@hospital.example")?;
-        let exact_exp_override = SafetyOverride {
+        let exact_exp_override = verify_test_override(SafetyOverride {
             tenant_id: tenant.clone(),
             asset_id: a3.clone(),
             action_id: "act-000".to_owned(),
@@ -3648,13 +3730,13 @@ mod tests {
             issued_at_unix: 1_000,
             expires_at_unix: 1_500,
             reason: "Approved window".to_owned(),
-            caller_attested_verified: true,
-        };
+        })?;
         assert!(exact_exp_override.is_valid_for(
             &exact_profile,
             &req_principal,
             "act-000",
             ManagementPath::Agent,
+            &[],
             1_499
         ));
         assert!(!exact_exp_override.is_valid_for(
@@ -3662,6 +3744,7 @@ mod tests {
             &req_principal,
             "act-000",
             ManagementPath::Agent,
+            &[],
             1_500
         ));
 
@@ -4806,10 +4889,10 @@ mod tests {
             })
         ));
 
-        let assertions = full_safe_assertions(&t, &a1, &owner, &monitor, now);
+        let assertions = full_safe_assertions(&t, &a1, &owner, &monitor, now)?;
 
         // Self-approval (owner == requester) is rejected fail-closed
-        let self_approved = SafetyOverride {
+        let self_approved_raw = SafetyOverride {
             tenant_id: t.clone(),
             asset_id: a1.clone(),
             action_id: "patch.apply".to_owned(),
@@ -4819,8 +4902,8 @@ mod tests {
             issued_at_unix: now - 10,
             expires_at_unix: now + 600,
             reason: "Self-approval attempt".to_owned(),
-            caller_attested_verified: true,
         };
+        let self_approved = verify_test_override(self_approved_raw.clone())?;
         assert_eq!(
             evaluate_profile_safety(
                 &profile,
@@ -4845,41 +4928,43 @@ mod tests {
         );
 
         // Unauthorized approver is rejected fail-closed
-        let unauth_override = SafetyOverride {
+        let unauth_override = verify_test_override(SafetyOverride {
             requester: requester.clone(),
             approver: unauthorized,
-            ..self_approved.clone()
-        };
+            ..self_approved_raw.clone()
+        })?;
         assert!(!unauth_override.is_valid_for(
             &profile,
             &requester,
             "patch.apply",
             ManagementPath::VendorApi,
+            &assertions,
             now
         ));
 
         // Override TTL > MAX_OVERRIDE_TTL_SECS (24h) is rejected; exact 24h is allowed
-        let too_long_override = SafetyOverride {
+        let too_long_override = verify_test_override(SafetyOverride {
             requester: requester.clone(),
             approver: delegate.clone(),
             issued_at_unix: now,
             expires_at_unix: now + MAX_OVERRIDE_TTL_SECS + 1,
-            ..self_approved.clone()
-        };
+            ..self_approved_raw.clone()
+        })?;
         assert!(!too_long_override.is_valid_for(
             &profile,
             &requester,
             "patch.apply",
             ManagementPath::VendorApi,
+            &assertions,
             now
         ));
-        let exact_ttl_delegate_override = SafetyOverride {
+        let exact_ttl_delegate_override = verify_test_override(SafetyOverride {
             requester: requester.clone(),
             approver: delegate,
             issued_at_unix: now,
             expires_at_unix: now + MAX_OVERRIDE_TTL_SECS,
-            ..self_approved
-        };
+            ..self_approved_raw
+        })?;
         assert_eq!(
             evaluate_profile_safety(
                 &profile,
@@ -5453,12 +5538,16 @@ mod tests {
         let bms = principal("bms-sensor@hospital.example")?;
         let now = 1_797_075_000u64;
 
+        let override_approver = principal("clinical-director@hospital.example")?;
         let mut profile = sample_profile(
             t.clone(),
             a.clone(),
             DeviceCriticality::ClinicalLifeCritical,
             owner.clone(),
         );
+        profile
+            .authorized_override_approvers
+            .insert(override_approver.clone());
         profile
             .authorized_service_health_issuers
             .insert(monitor.clone());
@@ -5497,21 +5586,20 @@ mod tests {
             })
         ));
 
-        let ov = SafetyOverride {
+        let ov = verify_test_override(SafetyOverride {
             tenant_id: t.clone(),
             asset_id: a.clone(),
             action_id: "patch.apply".to_owned(),
             management_path: ManagementPath::VendorApi,
             requester: requester.clone(),
-            approver: owner.clone(),
+            approver: override_approver,
             issued_at_unix: now - 10,
             expires_at_unix: now + 600,
             reason: "Authorized clinical maintenance window".to_owned(),
-            caller_attested_verified: true,
-        };
+        })?;
 
-        let mut assertions = full_safe_assertions(&t, &a, &owner, &monitor, now);
-        assertions.push(SafetyAssertion {
+        let mut assertions = full_safe_assertions(&t, &a, &owner, &monitor, now)?;
+        assertions.push(verify_test_assertion(SafetyAssertion {
             tenant_id: t.clone(),
             asset_id: a.clone(),
             property: SafetyProperty::ServiceHealth,
@@ -5520,28 +5608,28 @@ mod tests {
             source_id: "bms-interlock".to_owned(),
             observed_at_unix: now - 5,
             expires_at_unix: now + 300,
-            caller_attested_verified: true,
-        });
+        })?);
 
-        let eval = |prof: &DeviceSafetyProfile, list: &[SafetyAssertion], req: &PrincipalId| {
-            evaluate_profile_safety(
-                prof,
-                &SafetyEvaluationRequest {
-                    tenant_id: &t,
-                    asset_id: &a,
-                    requester: req,
-                    action_id: "patch.apply",
-                    intrusion: ActionIntrusion::Intrusive,
-                    target_selection: TargetSelection::NamedAsset,
-                    management_path: ManagementPath::VendorApi,
-                    now_unix: now,
-                    assertions: list,
-                    override_grant: Some(&ov),
-                    redundancy_reservation_leaves_healthy_member: true,
-                    execution_gates_satisfied: true,
-                },
-            )
-        };
+        let eval =
+            |prof: &DeviceSafetyProfile, list: &[VerifiedSafetyAssertion], req: &PrincipalId| {
+                evaluate_profile_safety(
+                    prof,
+                    &SafetyEvaluationRequest {
+                        tenant_id: &t,
+                        asset_id: &a,
+                        requester: req,
+                        action_id: "patch.apply",
+                        intrusion: ActionIntrusion::Intrusive,
+                        target_selection: TargetSelection::NamedAsset,
+                        management_path: ManagementPath::VendorApi,
+                        now_unix: now,
+                        assertions: list,
+                        override_grant: Some(&ov),
+                        redundancy_reservation_leaves_healthy_member: true,
+                        execution_gates_satisfied: true,
+                    },
+                )
+            };
 
         // All authorized issuers + clean assertions -> Allow
         assert_eq!(
@@ -5551,7 +5639,9 @@ mod tests {
 
         // Rogue issuer for ServiceHealth cannot satisfy ServiceHealth
         let mut rogue_health = assertions.clone();
-        rogue_health[2].issuer = rogue.clone();
+        let mut rh_raw = rogue_health[2].assertion().clone();
+        rh_raw.issuer = rogue.clone();
+        rogue_health[2] = verify_test_assertion(rh_raw)?;
         assert_eq!(
             eval(&profile, &rogue_health, &requester)?,
             SafetyDecision::SafetyUnknown {
@@ -5561,7 +5651,9 @@ mod tests {
 
         // Rogue issuer for Redundancy cannot satisfy Redundancy
         let mut rogue_redundancy = assertions.clone();
-        rogue_redundancy[3].issuer = rogue.clone();
+        let mut rr_raw = rogue_redundancy[3].assertion().clone();
+        rr_raw.issuer = rogue.clone();
+        rogue_redundancy[3] = verify_test_assertion(rr_raw)?;
         assert_eq!(
             eval(&profile, &rogue_redundancy, &requester)?,
             SafetyDecision::SafetyUnknown {
@@ -5571,7 +5663,9 @@ mod tests {
 
         // Rogue issuer for required additional source cannot satisfy bms-interlock
         let mut rogue_bms = assertions.clone();
-        rogue_bms[4].issuer = rogue;
+        let mut rb_raw = rogue_bms[4].assertion().clone();
+        rb_raw.issuer = rogue;
+        rogue_bms[4] = verify_test_assertion(rb_raw)?;
         assert_eq!(
             eval(&profile, &rogue_bms, &requester)?,
             SafetyDecision::SafetyUnknown {
@@ -5585,7 +5679,9 @@ mod tests {
             .authorized_service_health_issuers
             .insert(requester.clone());
         let mut self_attested = assertions.clone();
-        self_attested[2].issuer = requester.clone();
+        let mut sa_raw = self_attested[2].assertion().clone();
+        sa_raw.issuer = requester.clone();
+        self_attested[2] = verify_test_assertion(sa_raw)?;
         assert_eq!(
             eval(&self_prof, &self_attested, &requester)?,
             SafetyDecision::SafetyUnknown {
@@ -5595,7 +5691,7 @@ mod tests {
 
         // Fail-closed veto: an authorized Unsafe assertion overrides a concurrent Safe assertion
         let mut veto_unsafe = assertions.clone();
-        veto_unsafe.push(SafetyAssertion {
+        veto_unsafe.push(verify_test_assertion(SafetyAssertion {
             tenant_id: t.clone(),
             asset_id: a.clone(),
             property: SafetyProperty::ActiveUse,
@@ -5604,8 +5700,7 @@ mod tests {
             source_id: "ehr-veto".to_owned(),
             observed_at_unix: now - 1,
             expires_at_unix: now + 300,
-            caller_attested_verified: true,
-        });
+        })?);
         assert_eq!(
             eval(&profile, &veto_unsafe, &requester)?,
             SafetyDecision::Blocked {
@@ -5615,7 +5710,7 @@ mod tests {
 
         // Fail-closed veto: an authorized Unknown assertion overrides a concurrent Safe assertion
         let mut veto_unknown = assertions;
-        veto_unknown.push(SafetyAssertion {
+        veto_unknown.push(verify_test_assertion(SafetyAssertion {
             tenant_id: t.clone(),
             asset_id: a.clone(),
             property: SafetyProperty::ServiceHealth,
@@ -5624,8 +5719,7 @@ mod tests {
             source_id: "bms-interlock".to_owned(),
             observed_at_unix: now - 1,
             expires_at_unix: now + 300,
-            caller_attested_verified: true,
-        });
+        })?);
         assert_eq!(
             eval(&profile, &veto_unknown, &requester)?,
             SafetyDecision::SafetyUnknown {
@@ -6521,6 +6615,542 @@ mod tests {
         assert_eq!(fit_page.edge_count, 2);
         assert_eq!(fit_page.node_count, 3);
         assert!(!fit_page.has_more);
+
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_evidence_guard_out_of_order_identity_and_verified_safety_separation() -> TestResult
+    {
+        let t = tenant_a()?;
+        let actor = principal("operator@hospital.example")?;
+        let owner = principal("owner@hospital.example")?;
+        let approver = principal("director@hospital.example")?;
+        let requester = principal("engineer@hospital.example")?;
+        let monitor = principal("monitor@hospital.example")?;
+        let sig = test_evidence_signature()?;
+        let ev_verifier = accepting_evidence_verifier();
+        let snap_auth = AcceptingSnapshotAuthenticator {
+            expected_ref: "mtls-session-01",
+        };
+
+        // 1. Evidence attribution & OCSF projection reject Quarantined and Inactive lifecycle states
+        let a_ev = asset_id(0x91)?;
+        let mut store = InMemoryInventoryStore::new();
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: a_ev.clone(),
+            display_name: "ward-ev-01".to_owned(),
+            hostname: Some("ward-ev-01.hospital.example".to_owned()),
+            aliases: vec![auth_alias("cert-ev-01", 1_797_000_000, None)],
+            actor: actor.clone(),
+            observed_at_unix: 1_797_000_100,
+        })?;
+        let active_asset = store
+            .get_asset(&t, &a_ev)?
+            .ok_or("expected active asset for evidence guard test")?;
+        let raw_snap = sample_snapshot(
+            t.clone(),
+            a_ev.clone(),
+            "snap-lifecycle-guard",
+            "2026-12-12T10:00:00Z",
+            1_797_069_600,
+            "linux",
+            vec![sample_software("openssl")],
+        )?;
+        let auth_snap = AuthenticatedSnapshot::authenticate(
+            raw_snap,
+            SnapshotAuthStatus::Verified {
+                auth_evidence_ref: "mtls-session-01".to_owned(),
+            },
+            &snap_auth,
+        )?;
+
+        // Active asset succeeds for both public entry points
+        let _ = build_inventory_evidence_record(
+            &active_asset,
+            &auth_snap,
+            AuthoritySource::Server,
+            &sig,
+        )?;
+        let _ = project_snapshot_to_ocsf(
+            &active_asset,
+            &auth_snap,
+            AuthoritySource::Server,
+            &sig,
+            &ev_verifier,
+        )?;
+
+        // Quarantined asset fails closed with AssetQuarantined on both public entry points
+        let mut quarantined_asset = active_asset.clone();
+        quarantined_asset.lifecycle_state = AssetLifecycleState::Quarantined;
+        assert_eq!(
+            build_inventory_evidence_record(
+                &quarantined_asset,
+                &auth_snap,
+                AuthoritySource::Server,
+                &sig,
+            ),
+            Err(InventoryError::AssetQuarantined(a_ev.to_string()))
+        );
+        assert_eq!(
+            project_snapshot_to_ocsf(
+                &quarantined_asset,
+                &auth_snap,
+                AuthoritySource::Server,
+                &sig,
+                &ev_verifier,
+            ),
+            Err(InventoryError::AssetQuarantined(a_ev.to_string()))
+        );
+
+        // Retired, Cloned, and Reimaged assets fail closed with AssetInactive on both entry points
+        for inactive_state in [
+            AssetLifecycleState::Retired,
+            AssetLifecycleState::Cloned,
+            AssetLifecycleState::Reimaged,
+        ] {
+            let mut inactive_asset = active_asset.clone();
+            inactive_asset.lifecycle_state = inactive_state;
+            assert_eq!(
+                build_inventory_evidence_record(
+                    &inactive_asset,
+                    &auth_snap,
+                    AuthoritySource::Server,
+                    &sig,
+                ),
+                Err(InventoryError::AssetInactive(a_ev.to_string()))
+            );
+            assert_eq!(
+                project_snapshot_to_ocsf(
+                    &inactive_asset,
+                    &auth_snap,
+                    AuthoritySource::Server,
+                    &sig,
+                    &ev_verifier,
+                ),
+                Err(InventoryError::AssetInactive(a_ev.to_string()))
+            );
+        }
+
+        // 2. Out-of-order identity observations never regress timestamps or overwrite newer state
+        let a_ooo = asset_id(0x92)?;
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: a_ooo.clone(),
+            display_name: "newer-name-2000".to_owned(),
+            hostname: Some("newer-2000.hospital.example".to_owned()),
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            actor: actor.clone(),
+            observed_at_unix: 2_000,
+        })?;
+        // Delayed observation at t=1000 MUST NOT replace display_name, hostname, or timestamps
+        let delayed_outcome = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0x93)?,
+            display_name: "stale-name-1000".to_owned(),
+            hostname: Some("stale-1000.hospital.example".to_owned()),
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            actor: actor.clone(),
+            observed_at_unix: 1_000,
+        })?;
+        assert_eq!(
+            delayed_outcome,
+            CorrelationOutcome::MatchedExisting {
+                asset_id: a_ooo.clone(),
+            }
+        );
+        let after_delayed = store
+            .get_asset(&t, &a_ooo)?
+            .ok_or("expected asset after delayed observation")?;
+        assert_eq!(after_delayed.display_name, "newer-name-2000");
+        assert_eq!(
+            after_delayed.hostname.as_deref(),
+            Some("newer-2000.hospital.example")
+        );
+        assert_eq!(after_delayed.updated_at_unix, 2_000);
+        assert_eq!(after_delayed.last_seen_unix, Some(2_000));
+
+        // Equal-timestamp observation at t=2000 updates name/hostname (exact >= boundary)
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0x94)?,
+            display_name: "same-ts-name-2000".to_owned(),
+            hostname: Some("same-ts-2000.hospital.example".to_owned()),
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            actor: actor.clone(),
+            observed_at_unix: 2_000,
+        })?;
+        let after_equal = store
+            .get_asset(&t, &a_ooo)?
+            .ok_or("expected asset after equal-ts observation")?;
+        assert_eq!(after_equal.display_name, "same-ts-name-2000");
+        assert_eq!(
+            after_equal.hostname.as_deref(),
+            Some("same-ts-2000.hospital.example")
+        );
+        assert_eq!(after_equal.updated_at_unix, 2_000);
+        assert_eq!(after_equal.last_seen_unix, Some(2_000));
+
+        // Newer observation at t=2500 updates name/hostname and advances timestamps
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0x95)?,
+            display_name: "fresh-name-2500".to_owned(),
+            hostname: Some("fresh-2500.hospital.example".to_owned()),
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            actor: actor.clone(),
+            observed_at_unix: 2_500,
+        })?;
+        let after_newer = store
+            .get_asset(&t, &a_ooo)?
+            .ok_or("expected asset after newer observation")?;
+        assert_eq!(after_newer.display_name, "fresh-name-2500");
+        assert_eq!(
+            after_newer.hostname.as_deref(),
+            Some("fresh-2500.hospital.example")
+        );
+        assert_eq!(after_newer.updated_at_unix, 2_500);
+        assert_eq!(after_newer.last_seen_unix, Some(2_500));
+
+        // Recent full snapshot at 2026-12-12T10:00:00Z (1_797_069_600) followed by older identity
+        // observation at 1_797_069_000 retains full snapshot freshness and newer name/hostname
+        let ooo_snap = AuthenticatedSnapshot::authenticate(
+            sample_snapshot(
+                t.clone(),
+                a_ooo.clone(),
+                "snap-ooo-fresh",
+                "2026-12-12T10:00:00Z",
+                1_797_069_600,
+                "linux",
+                vec![sample_software("openssl")],
+            )?,
+            SnapshotAuthStatus::Verified {
+                auth_evidence_ref: "mtls-session-01".to_owned(),
+            },
+            &snap_auth,
+        )?;
+        store.ingest_snapshot(ooo_snap, 1_797_069_650)?;
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0x96)?,
+            display_name: "older-than-snapshot".to_owned(),
+            hostname: Some("older-than-snapshot.hospital.example".to_owned()),
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            actor,
+            observed_at_unix: 1_797_069_000,
+        })?;
+        let after_snap_and_old_obs = store
+            .get_asset(&t, &a_ooo)?
+            .ok_or("expected asset after snapshot + older observation")?;
+        assert_eq!(after_snap_and_old_obs.display_name, "fresh-name-2500");
+        assert_eq!(
+            after_snap_and_old_obs.hostname.as_deref(),
+            Some("fresh-2500.hospital.example")
+        );
+        assert_eq!(after_snap_and_old_obs.updated_at_unix, 1_797_069_600);
+        assert_eq!(after_snap_and_old_obs.last_seen_unix, Some(1_797_069_600));
+        assert_eq!(
+            after_snap_and_old_obs.last_full_inventory_unix,
+            Some(1_797_069_600)
+        );
+        assert_eq!(
+            evaluate_freshness(
+                after_snap_and_old_obs.last_seen_unix,
+                after_snap_and_old_obs.last_full_inventory_unix,
+                1_797_069_700,
+                300,
+            ),
+            FreshnessState::Fresh
+        );
+
+        // 3. VerifiedSafetyAssertion & VerifiedSafetyOverride verifier port enforcement
+        let now = 1_797_080_000u64;
+        let accepting = AcceptingSafetyAttestationVerifier {
+            expected_ref: "sig-verify-test",
+        };
+        let rejecting = RejectingSafetyAttestationVerifier;
+        let valid_assertion_raw = SafetyAssertion {
+            tenant_id: t.clone(),
+            asset_id: a_ev.clone(),
+            property: SafetyProperty::ActiveUse,
+            value: SafetyValue::Safe,
+            issuer: owner.clone(),
+            source_id: "clinical-owner".to_owned(),
+            observed_at_unix: now - 10,
+            expires_at_unix: now + 300,
+        };
+        // Reject invalid auth_evidence_ref, nil tenant, invalid source_id, and verifier denial
+        assert!(matches!(
+            VerifiedSafetyAssertion::verify(valid_assertion_raw.clone(), "BAD REF!", &accepting),
+            Err(InventoryError::InvalidField {
+                field: "safety_assertion.auth_evidence_ref",
+                ..
+            })
+        ));
+        let mut nil_tenant_assertion = valid_assertion_raw.clone();
+        nil_tenant_assertion.tenant_id = TenantId::nil();
+        assert_eq!(
+            VerifiedSafetyAssertion::verify(nil_tenant_assertion, "sig-verify-test", &accepting),
+            Err(InventoryError::NilTenant)
+        );
+        let mut bad_source_assertion = valid_assertion_raw.clone();
+        bad_source_assertion.source_id = "BAD SOURCE".to_owned();
+        assert!(matches!(
+            VerifiedSafetyAssertion::verify(bad_source_assertion, "sig-verify-test", &accepting),
+            Err(InventoryError::InvalidField {
+                field: "safety_assertion.source_id",
+                ..
+            })
+        ));
+        assert_eq!(
+            VerifiedSafetyAssertion::verify(
+                valid_assertion_raw.clone(),
+                "sig-verify-test",
+                &rejecting
+            ),
+            Err(InventoryError::UnauthenticatedIngest)
+        );
+        let verified_assertion =
+            VerifiedSafetyAssertion::verify(valid_assertion_raw, "sig-verify-test", &accepting)?;
+        assert_eq!(verified_assertion.auth_evidence_ref(), "sig-verify-test");
+
+        let valid_override_raw = SafetyOverride {
+            tenant_id: t.clone(),
+            asset_id: a_ev.clone(),
+            action_id: "patch.apply".to_owned(),
+            management_path: ManagementPath::VendorApi,
+            requester: requester.clone(),
+            approver: approver.clone(),
+            issued_at_unix: now - 10,
+            expires_at_unix: now + 300,
+            reason: "Independent clinical director approval".to_owned(),
+        };
+        assert!(matches!(
+            VerifiedSafetyOverride::verify(valid_override_raw.clone(), "BAD REF!", &accepting),
+            Err(InventoryError::InvalidField {
+                field: "safety_override.auth_evidence_ref",
+                ..
+            })
+        ));
+        let mut nil_tenant_ov = valid_override_raw.clone();
+        nil_tenant_ov.tenant_id = TenantId::nil();
+        assert_eq!(
+            VerifiedSafetyOverride::verify(nil_tenant_ov, "sig-verify-test", &accepting),
+            Err(InventoryError::NilTenant)
+        );
+        let mut bad_action_ov = valid_override_raw.clone();
+        bad_action_ov.action_id = "BAD ACTION".to_owned();
+        assert!(matches!(
+            VerifiedSafetyOverride::verify(bad_action_ov, "sig-verify-test", &accepting),
+            Err(InventoryError::InvalidField {
+                field: "safety_override.action_id",
+                ..
+            })
+        ));
+        let mut blank_reason_ov = valid_override_raw.clone();
+        blank_reason_ov.reason = "   ".to_owned();
+        assert!(matches!(
+            VerifiedSafetyOverride::verify(blank_reason_ov, "sig-verify-test", &accepting),
+            Err(InventoryError::InvalidField {
+                field: "safety_override.reason",
+                ..
+            })
+        ));
+        assert_eq!(
+            VerifiedSafetyOverride::verify(
+                valid_override_raw.clone(),
+                "sig-verify-test",
+                &rejecting
+            ),
+            Err(InventoryError::UnauthenticatedIngest)
+        );
+        let verified_override =
+            VerifiedSafetyOverride::verify(valid_override_raw, "sig-verify-test", &accepting)?;
+        assert_eq!(verified_override.auth_evidence_ref(), "sig-verify-test");
+
+        // 4. Separation between override approver and ActiveUse / PatientInCare Safe issuers
+        let mut profile = sample_profile(
+            t.clone(),
+            a_ev.clone(),
+            DeviceCriticality::ClinicalLifeCritical,
+            owner.clone(),
+        );
+        profile
+            .authorized_override_approvers
+            .insert(approver.clone());
+        profile
+            .authorized_service_health_issuers
+            .insert(monitor.clone());
+        profile
+            .authorized_redundancy_issuers
+            .insert(monitor.clone());
+        let assertions = full_safe_assertions(&t, &a_ev, &owner, &monitor, now)?;
+
+        // Owner both attesting ActiveUse/PatientInCare Safe AND approving override is REJECTED
+        let owner_override = verify_test_override(SafetyOverride {
+            tenant_id: t.clone(),
+            asset_id: a_ev.clone(),
+            action_id: "patch.apply".to_owned(),
+            management_path: ManagementPath::VendorApi,
+            requester: requester.clone(),
+            approver: owner.clone(),
+            issued_at_unix: now - 10,
+            expires_at_unix: now + 300,
+            reason: "Owner attempting combined attestation and override".to_owned(),
+        })?;
+        assert!(!owner_override.is_valid_for(
+            &profile,
+            &requester,
+            "patch.apply",
+            ManagementPath::VendorApi,
+            &assertions,
+            now,
+        ));
+        // Only ActiveUse=Safe by owner still rejects owner as override approver
+        assert!(!owner_override.is_valid_for(
+            &profile,
+            &requester,
+            "patch.apply",
+            ManagementPath::VendorApi,
+            &assertions[0..1],
+            now,
+        ));
+        // Only PatientInCare=Safe by owner still rejects owner as override approver
+        assert!(!owner_override.is_valid_for(
+            &profile,
+            &requester,
+            "patch.apply",
+            ManagementPath::VendorApi,
+            &assertions[1..2],
+            now,
+        ));
+        // Direct evaluation blocks with OverrideScopeMismatch when owner approves override
+        assert_eq!(
+            evaluate_profile_safety(
+                &profile,
+                &SafetyEvaluationRequest {
+                    tenant_id: &t,
+                    asset_id: &a_ev,
+                    requester: &requester,
+                    action_id: "patch.apply",
+                    intrusion: ActionIntrusion::Intrusive,
+                    target_selection: TargetSelection::NamedAsset,
+                    management_path: ManagementPath::VendorApi,
+                    now_unix: now,
+                    assertions: &assertions,
+                    override_grant: Some(&owner_override),
+                    redundancy_reservation_leaves_healthy_member: true,
+                    execution_gates_satisfied: true,
+                },
+            )?,
+            SafetyDecision::Blocked {
+                reason: SafetyGateBlockReason::OverrideScopeMismatch,
+            }
+        );
+
+        // Single-property separation: even when only ActiveUse=Safe OR only PatientInCare=Safe is
+        // attested by `owner`, `evaluate_profile_safety` must still block with OverrideScopeMismatch
+        // (and never fall through to SafetyPropertyUnknown).
+        for partial_assertions in [&assertions[0..1], &assertions[1..2]] {
+            assert_eq!(
+                evaluate_profile_safety(
+                    &profile,
+                    &SafetyEvaluationRequest {
+                        tenant_id: &t,
+                        asset_id: &a_ev,
+                        requester: &requester,
+                        action_id: "patch.apply",
+                        intrusion: ActionIntrusion::Intrusive,
+                        target_selection: TargetSelection::NamedAsset,
+                        management_path: ManagementPath::VendorApi,
+                        now_unix: now,
+                        assertions: partial_assertions,
+                        override_grant: Some(&owner_override),
+                        redundancy_reservation_leaves_healthy_member: true,
+                        execution_gates_satisfied: true,
+                    },
+                )?,
+                SafetyDecision::Blocked {
+                    reason: SafetyGateBlockReason::OverrideScopeMismatch,
+                }
+            );
+        }
+
+        // Independent approver (distinct from requester and ActiveUse/PatientInCare issuer) ALLOWS
+        assert!(verified_override.is_valid_for(
+            &profile,
+            &requester,
+            "patch.apply",
+            ManagementPath::VendorApi,
+            &assertions,
+            now,
+        ));
+        assert_eq!(
+            evaluate_profile_safety(
+                &profile,
+                &SafetyEvaluationRequest {
+                    tenant_id: &t,
+                    asset_id: &a_ev,
+                    requester: &requester,
+                    action_id: "patch.apply",
+                    intrusion: ActionIntrusion::Intrusive,
+                    target_selection: TargetSelection::NamedAsset,
+                    management_path: ManagementPath::VendorApi,
+                    now_unix: now,
+                    assertions: &assertions,
+                    override_grant: Some(&verified_override),
+                    redundancy_reservation_leaves_healthy_member: true,
+                    execution_gates_satisfied: true,
+                },
+            )?,
+            SafetyDecision::Allow
+        );
+
+        // Approver may still be ServiceHealth/Redundancy monitor (only ActiveUse/PatientInCare
+        // issuers are separated from override approval)
+        profile
+            .authorized_override_approvers
+            .insert(monitor.clone());
+        let monitor_override = verify_test_override(SafetyOverride {
+            tenant_id: t.clone(),
+            asset_id: a_ev.clone(),
+            action_id: "patch.apply".to_owned(),
+            management_path: ManagementPath::VendorApi,
+            requester: requester.clone(),
+            approver: monitor,
+            issued_at_unix: now - 10,
+            expires_at_unix: now + 300,
+            reason: "Monitor approving override separate from clinical owner".to_owned(),
+        })?;
+        assert!(monitor_override.is_valid_for(
+            &profile,
+            &requester,
+            "patch.apply",
+            ManagementPath::VendorApi,
+            &assertions,
+            now,
+        ));
+        assert_eq!(
+            evaluate_profile_safety(
+                &profile,
+                &SafetyEvaluationRequest {
+                    tenant_id: &t,
+                    asset_id: &a_ev,
+                    requester: &requester,
+                    action_id: "patch.apply",
+                    intrusion: ActionIntrusion::Intrusive,
+                    target_selection: TargetSelection::NamedAsset,
+                    management_path: ManagementPath::VendorApi,
+                    now_unix: now,
+                    assertions: &assertions,
+                    override_grant: Some(&monitor_override),
+                    redundancy_reservation_leaves_healthy_member: true,
+                    execution_gates_satisfied: true,
+                },
+            )?,
+            SafetyDecision::Allow
+        );
 
         Ok(())
     }
