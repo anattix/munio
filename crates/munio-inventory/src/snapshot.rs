@@ -7,7 +7,7 @@ use std::fmt;
 
 use munio_contracts::digest::{DomainTag, Sha256Digest};
 use munio_contracts::ids::{PrincipalId, TenantId};
-use munio_contracts::mcj1::JsonValue;
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
 use munio_crypto::digest::{Sha256DomainHasher, sha256};
 use munio_evidence::EVIDENCE_SCHEMA_VERSION;
 use munio_evidence::base64::decode_standard;
@@ -190,6 +190,12 @@ impl HardwareOsFacts {
                 detail: "must be >= 1 MiB",
             });
         }
+        if !i64::try_from(self.memory_mib).is_ok_and(|v| v <= MCJ1_MAX_SAFE_INT) {
+            return Err(InventoryError::InvalidField {
+                field: "hardware_os.memory_mib",
+                detail: "memory_mib exceeds canonical MCJ-1 safe integer range (<= 2^53 - 1)",
+            });
+        }
         self.boot_chain.validate()?;
         self.virtualization.validate()?;
         Ok(())
@@ -351,17 +357,20 @@ impl InventorySnapshot {
                 detail,
             }
         }
-        let collected_at_i64 =
-            i64::try_from(self.collected_at_unix).map_err(|_| InventoryError::InvalidField {
+        let collected_at_i64 = i64::try_from(self.collected_at_unix)
+            .ok()
+            .filter(|&v| v <= MCJ1_MAX_SAFE_INT)
+            .ok_or(InventoryError::InvalidField {
                 field: "snapshot.collected_at_unix",
-                detail: "timestamp exceeds canonical MCJ-1 integer range",
+                detail: "timestamp exceeds canonical MCJ-1 safe integer range (<= 2^53 - 1)",
             })?;
-        let memory_mib_i64 = i64::try_from(self.hardware_os.memory_mib).map_err(|_| {
-            InventoryError::InvalidField {
+        let memory_mib_i64 = i64::try_from(self.hardware_os.memory_mib)
+            .ok()
+            .filter(|&v| v <= MCJ1_MAX_SAFE_INT)
+            .ok_or(InventoryError::InvalidField {
                 field: "hardware_os.memory_mib",
-                detail: "memory_mib exceeds canonical MCJ-1 integer range",
-            }
-        })?;
+                detail: "memory_mib exceeds canonical MCJ-1 safe integer range (<= 2^53 - 1)",
+            })?;
 
         let mut boot_chain = BTreeMap::new();
         boot_chain.insert(

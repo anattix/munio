@@ -301,6 +301,7 @@ harnesses = [
     "munio_evidence::verifier::kani_proofs::kani_rfc3339_calendar_validity_and_bounds",
     "munio_evidence::verifier::kani_proofs::kani_rfc3339_fractional_seconds_and_truncation",
     "munio_inventory::safety::kani_proofs::kani_assertion_freshness_enforces_attestation_binding_window_and_age",
+    "munio_inventory::safety::kani_proofs::kani_evaluate_profile_safety_enforces_intrusive_allow_invariants",
     "munio_inventory::safety::kani_proofs::kani_override_validation_enforces_attestation_separation_scope_and_ttl",
     "munio_inventory::safety::kani_proofs::kani_reconcile_additional_source_requires_authorized_non_requester_safe_and_preserves_veto",
     "munio_inventory::safety::kani_proofs::kani_reconcile_property_and_override_compose_with_kernel_safety_predicate",

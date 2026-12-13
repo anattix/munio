@@ -6,7 +6,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use munio_contracts::ids::{PrincipalId, TenantId};
-use munio_contracts::mcj1::{JsonValue, parse as parse_json};
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, parse as parse_json};
 use munio_kernel::device_safety::DeviceCriticality;
 
 use crate::error::InventoryError;
@@ -258,6 +258,12 @@ impl Relationship {
         for ev in &self.evidence_refs {
             validate_canonical_token(ev, "relationship.evidence_refs")?;
         }
+        if !i64::try_from(self.observed_at_unix).is_ok_and(|v| v <= MCJ1_MAX_SAFE_INT) {
+            return Err(InventoryError::InvalidField {
+                field: "relationship.observed_at_unix",
+                detail: "observed_at_unix exceeds canonical MCJ-1 safe integer range (<= 2^53 - 1)",
+            });
+        }
         Ok(())
     }
 }
@@ -506,9 +512,12 @@ pub fn export_opengraph_json(doc: &OpenGraphDocument) -> Result<String, Inventor
                         .collect(),
                 ),
             );
-            let observed = i64::try_from(edge.observed_at_unix).map_err(|_| {
-                InventoryError::GraphFormat("edge observed_at_unix exceeds MCJ-1 int")
-            })?;
+            let observed = i64::try_from(edge.observed_at_unix)
+                .ok()
+                .filter(|&v| v <= MCJ1_MAX_SAFE_INT)
+                .ok_or(InventoryError::GraphFormat(
+                    "edge observed_at_unix exceeds MCJ-1 safe integer range",
+                ))?;
             obj.insert("observed_at_unix".to_owned(), JsonValue::Int(observed));
             Ok(JsonValue::Object(obj))
         })
@@ -1058,10 +1067,16 @@ impl<'a> AssetQueryView<'a> {
 }
 
 /// Evaluate a [`SavedQuery`] across tenant-scoped [`AssetQueryView`] records under safety governor
-/// bounds.
+/// bounds using the live wall-clock watchdog (`Instant::now()`).
 ///
 /// Results are permutation-invariant: when more than `limits.max_results` assets match, the
 /// lexicographically smallest `max_results` [`AssetId`]s are retained and `truncated` is `true`.
+///
+/// If host scheduling stalls cause the wall-clock watchdog to trip, this function fails closed
+/// with [`InventoryError::QueryGovernorExceeded`] (`metric: "wall_clock_ms"`) without mutating
+/// state; callers should treat wall-clock budget exhaustion as a retryable transient refusal or
+/// narrow the query scope. Use [`evaluate_saved_query_with_clock`] for deterministic replay or
+/// caller-controlled budget testing.
 ///
 /// # Errors
 ///
@@ -1080,7 +1095,19 @@ pub fn evaluate_saved_query(
     })
 }
 
-pub(crate) fn evaluate_saved_query_with_clock(
+/// Evaluate a [`SavedQuery`] using a caller-supplied elapsed-time clock for deterministic replay
+/// and controlled budget enforcement.
+///
+/// `elapsed` is polled before each scanned view and compared against
+/// `query.limits.max_wall_clock_ms`, failing closed with [`InventoryError::QueryGovernorExceeded`]
+/// (`metric: "wall_clock_ms"`) once exceeded.
+///
+/// # Errors
+///
+/// Returns [`InventoryError::TenantMismatch`] if any supplied view belongs to a different tenant,
+/// [`InventoryError::DuplicateEntity`] if duplicate asset views are supplied, or
+/// [`InventoryError::QueryGovernorExceeded`] if scan or clock-budget limits are exceeded.
+pub fn evaluate_saved_query_with_clock(
     query: &SavedQuery,
     views: &[AssetQueryView<'_>],
     now_unix: u64,
@@ -1187,10 +1214,16 @@ pub struct DynamicGroupDiff {
     pub truncated: bool,
 }
 
-/// Evaluate incremental membership for a [`DynamicGroup`] against `previous_members`.
+/// Evaluate incremental membership for a [`DynamicGroup`] against `previous_members` using the
+/// live wall-clock watchdog (`Instant::now()`).
 ///
 /// Membership truncation is permutation-invariant: when more than `limits.max_results` eligible
 /// assets match, the lexicographically smallest `max_results` [`AssetId`]s are retained.
+///
+/// Wall-clock watchdog exhaustion fails closed with [`InventoryError::QueryGovernorExceeded`]
+/// (`metric: "wall_clock_ms"`) without mutating state and should be treated by callers as a
+/// retryable transient refusal or narrowed via smaller scan bounds. Use
+/// [`evaluate_dynamic_group_with_clock`] for deterministic replay or caller-controlled clocks.
 ///
 /// # Errors
 ///
@@ -1214,7 +1247,18 @@ pub fn evaluate_dynamic_group(
     )
 }
 
-pub(crate) fn evaluate_dynamic_group_with_clock(
+/// Evaluate incremental membership for a [`DynamicGroup`] using a caller-supplied elapsed-time
+/// clock for deterministic replay and controlled budget enforcement.
+///
+/// `elapsed` is polled before each scanned view and compared against
+/// `group.limits.max_wall_clock_ms`, failing closed with [`InventoryError::QueryGovernorExceeded`]
+/// (`metric: "wall_clock_ms"`) once exceeded.
+///
+/// # Errors
+///
+/// Returns [`InventoryError`] if tenant, group limits, duplicate views, predicate bounds, scan
+/// limits, or clock-budget limits fail.
+pub fn evaluate_dynamic_group_with_clock(
     group: &DynamicGroup,
     views: &[AssetQueryView<'_>],
     previous_members: &BTreeSet<AssetId>,

@@ -203,7 +203,8 @@ impl fmt::Display for AliasCollisionKey {
     }
 }
 
-/// Issuer-qualified identity assertion attached to an [`Asset`].
+/// Issuer-qualified identity assertion prior to boundary attestation wrapping into
+/// [`VerifiedExternalIdAlias`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExternalIdAlias {
     /// Issuing authority or directory system (canonical lowercase identifier).
@@ -224,21 +225,14 @@ pub struct ExternalIdAlias {
     pub valid_from_unix: u64,
     /// Optional exclusive validity end timestamp (Unix seconds).
     pub valid_until_unix: Option<u64>,
-    /// Whether the trusted ingestion boundary attested cryptographic verification of this alias.
-    ///
-    /// This flag does not perform signature verification itself; callers must only set it to
-    /// `true` after verifying the enrolment proof at the ingestion boundary.
-    pub caller_attested_verified: bool,
 }
 
 impl ExternalIdAlias {
-    /// Validate structural, temporal, and attestation invariants of this alias.
+    /// Validate structural and temporal invariants of this alias.
     ///
     /// # Errors
     ///
-    /// Returns [`InventoryError::InvalidField`] if any field is malformed, out of range, or if
-    /// an [`AliasAuthority::AuthoritativeEnrolled`] alias is not attested as verified by the
-    /// ingestion boundary.
+    /// Returns [`InventoryError::InvalidField`] if any field is malformed or out of range.
     pub fn validate(&self) -> Result<(), InventoryError> {
         validate_canonical_token(&self.issuer, "alias.issuer")?;
         validate_canonical_token(&self.realm, "alias.realm")?;
@@ -256,13 +250,6 @@ impl ExternalIdAlias {
             return Err(InventoryError::InvalidField {
                 field: "alias.valid_until_unix",
                 detail: "must be >= valid_from_unix",
-            });
-        }
-        if self.authority == AliasAuthority::AuthoritativeEnrolled && !self.caller_attested_verified
-        {
-            return Err(InventoryError::InvalidField {
-                field: "alias.caller_attested_verified",
-                detail: "authoritative enrolled alias must carry boundary verification attestation",
             });
         }
         Ok(())
@@ -295,6 +282,167 @@ impl ExternalIdAlias {
                 value: self.value.clone(),
             },
         }
+    }
+}
+
+/// Cryptographic verification port enforced when admitting an
+/// [`AliasAuthority::AuthoritativeEnrolled`] [`ExternalIdAlias`] into a
+/// [`VerifiedExternalIdAlias`] witness.
+pub trait AliasAttestationVerifier {
+    /// Verify the cryptographic enrolment proof or authenticated directory binding for `alias`
+    /// within `tenant_id` referenced by `auth_evidence_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if the alias enrolment proof cannot be cryptographically authenticated.
+    fn verify_external_id_alias(
+        &self,
+        tenant_id: &TenantId,
+        alias: &ExternalIdAlias,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+}
+
+/// Boundary-validated witness wrapping an [`ExternalIdAlias`] for tenant-scoped correlation and
+/// storage.
+///
+/// Authoritative enrolled aliases can ONLY be constructed via
+/// [`VerifiedExternalIdAlias::verify_authoritative`] after passing an
+/// [`AliasAttestationVerifier`]; weak identifiers use [`VerifiedExternalIdAlias::weak`] and can
+/// never acquire authoritative correlation privileges.
+///
+/// Direct struct construction is forbidden outside this module:
+///
+/// ```compile_fail
+/// use munio_inventory::{
+///     AliasAuthority, AliasUniquenessScope, ExternalIdAlias, VerifiedExternalIdAlias,
+/// };
+/// use munio_contracts::ids::TenantId;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let tenant = TenantId::parse("11111111-1111-4111-8111-111111111111")?;
+/// let alias = ExternalIdAlias {
+///     issuer: "munio-ca".to_owned(),
+///     realm: "prod".to_owned(),
+///     namespace: "device-cert-thumbprint".to_owned(),
+///     value: "sha256:forged".to_owned(),
+///     uniqueness_scope: AliasUniquenessScope::TenantWide,
+///     authority: AliasAuthority::AuthoritativeEnrolled,
+///     confidence_bps: 10_000,
+///     valid_from_unix: 1_700_000_000,
+///     valid_until_unix: None,
+/// };
+/// let _forged = VerifiedExternalIdAlias {
+///     tenant_id: tenant,
+///     alias,
+///     auth_evidence_ref: Some("forged".to_owned()),
+/// };
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VerifiedExternalIdAlias {
+    tenant_id: TenantId,
+    alias: ExternalIdAlias,
+    auth_evidence_ref: Option<String>,
+}
+
+impl VerifiedExternalIdAlias {
+    /// Cryptographically verify an [`AliasAuthority::AuthoritativeEnrolled`] alias through
+    /// `verifier` and bind it to `tenant_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`], or any
+    /// verification error returned by `verifier`.
+    pub fn verify_authoritative(
+        tenant_id: &TenantId,
+        alias: ExternalIdAlias,
+        auth_evidence_ref: impl Into<String>,
+        verifier: &dyn AliasAttestationVerifier,
+    ) -> Result<Self, InventoryError> {
+        if tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        alias.validate()?;
+        if alias.authority != AliasAuthority::AuthoritativeEnrolled {
+            return Err(InventoryError::InvalidField {
+                field: "alias.authority",
+                detail: "only authoritative enrolled aliases may be verified as authoritative",
+            });
+        }
+        let auth_evidence_ref = auth_evidence_ref.into();
+        validate_printable_bounded(&auth_evidence_ref, "alias.auth_evidence_ref")?;
+        verifier.verify_external_id_alias(tenant_id, &alias, &auth_evidence_ref)?;
+        Ok(Self {
+            tenant_id: tenant_id.clone(),
+            alias,
+            auth_evidence_ref: Some(auth_evidence_ref),
+        })
+    }
+
+    /// Wrap a validated [`AliasAuthority::WeakIdentifier`] alias bound to `tenant_id` without
+    /// granting authoritative correlation privileges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`] or [`InventoryError::InvalidField`] if `alias` is
+    /// malformed or declares [`AliasAuthority::AuthoritativeEnrolled`].
+    pub fn weak(tenant_id: &TenantId, alias: ExternalIdAlias) -> Result<Self, InventoryError> {
+        if tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        alias.validate()?;
+        if alias.authority != AliasAuthority::WeakIdentifier {
+            return Err(InventoryError::InvalidField {
+                field: "alias.authority",
+                detail: "authoritative enrolled alias requires cryptographic verifier attestation",
+            });
+        }
+        Ok(Self {
+            tenant_id: tenant_id.clone(),
+            alias,
+            auth_evidence_ref: None,
+        })
+    }
+
+    /// Borrow the owning tenant identifier bound to this witness.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Borrow the underlying validated [`ExternalIdAlias`].
+    #[must_use]
+    pub const fn alias(&self) -> &ExternalIdAlias {
+        &self.alias
+    }
+
+    /// Return `true` only when this alias is an [`AliasAuthority::AuthoritativeEnrolled`] alias
+    /// minted by [`Self::verify_authoritative`].
+    #[must_use]
+    pub const fn is_verified_authoritative(&self) -> bool {
+        self.auth_evidence_ref.is_some()
+    }
+
+    /// Borrow the verification evidence reference recorded when this authoritative alias was
+    /// verified, or `None` for weak identifiers.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> Option<&str> {
+        self.auth_evidence_ref.as_deref()
+    }
+
+    /// Return `true` when the underlying alias is within its validity interval at `now_unix`.
+    #[must_use]
+    pub const fn is_active_at(&self, now_unix: u64) -> bool {
+        self.alias.is_active_at(now_unix)
+    }
+
+    /// Deterministic uniqueness-scope key used for collision detection within a tenant.
+    #[must_use]
+    pub fn collision_key(&self) -> AliasCollisionKey {
+        self.alias.collision_key()
     }
 }
 
@@ -403,6 +551,8 @@ pub enum CorrelationOutcome {
 pub enum IdentityHistoryAction {
     /// Asset identity created.
     Created,
+    /// Verified aliases were attached to or updated on an existing active asset.
+    AliasesUpdated,
     /// Asset quarantined due to correlation ambiguity.
     Quarantined,
     /// Explicit operator merge adjudicated.
@@ -413,6 +563,8 @@ pub enum IdentityHistoryAction {
     QuarantineCleared,
     /// Explicit clone, reimage, re-enrolment, VDI pool, or hostname-reuse reconciliation.
     LifecycleReconciled,
+    /// Asset clinical/OT device safety profile was created or updated.
+    SafetyProfileUpdated,
 }
 
 impl IdentityHistoryAction {
@@ -421,11 +573,13 @@ impl IdentityHistoryAction {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Created => "created",
+            Self::AliasesUpdated => "aliases-updated",
             Self::Quarantined => "quarantined",
             Self::Merged => "merged",
             Self::Split => "split",
             Self::QuarantineCleared => "quarantine-cleared",
             Self::LifecycleReconciled => "lifecycle-reconciled",
+            Self::SafetyProfileUpdated => "safety-profile-updated",
         }
     }
 }
@@ -463,8 +617,8 @@ pub struct Asset {
     pub hostname: Option<String>,
     /// Current lifecycle state.
     pub lifecycle_state: AssetLifecycleState,
-    /// Issuer-qualified identity aliases bound to this asset.
-    pub aliases: Vec<ExternalIdAlias>,
+    /// Boundary-validated issuer-qualified identity aliases bound to this asset.
+    pub aliases: Vec<VerifiedExternalIdAlias>,
     /// Optional lineage link to a predecessor asset (never implies grant/approval inheritance).
     pub predecessor_asset_id: Option<AssetId>,
     /// Explicit authority inheritance policy (always [`AuthorityInheritancePolicy::NeverInherit`]).
@@ -482,15 +636,13 @@ pub struct Asset {
 }
 
 impl Asset {
-    /// Return `true` when this asset holds at least one active boundary-attested
+    /// Return `true` when this asset holds at least one active verifier-attested
     /// authoritative enrolled alias at `now_unix`.
     #[must_use]
     pub fn has_active_authoritative_alias(&self, now_unix: u64) -> bool {
-        self.aliases.iter().any(|alias| {
-            alias.authority == AliasAuthority::AuthoritativeEnrolled
-                && alias.caller_attested_verified
-                && alias.is_active_at(now_unix)
-        })
+        self.aliases
+            .iter()
+            .any(|alias| alias.is_verified_authoritative() && alias.is_active_at(now_unix))
     }
 
     /// Return `true` only when this asset is active and eligible for targeting and evidence

@@ -494,28 +494,23 @@ impl VerifiedSafetyOverride {
             SafetyProperty::PatientInCare,
             now_unix,
         );
-        self.is_valid_for_with_separation(
-            profile,
-            requester,
-            action_id,
-            path,
-            now_unix,
+        override_is_valid_core(
+            self.validation_facts(profile, requester, action_id, path, now_unix),
             active_acc.approver_distinct_from_safe_issuers()
                 && patient_acc.approver_distinct_from_safe_issuers(),
         )
     }
 
     #[must_use]
-    fn is_valid_for_with_separation(
+    fn validation_facts(
         &self,
         profile: &DeviceSafetyProfile,
         requester: &PrincipalId,
         action_id: &str,
         path: ManagementPath,
         now_unix: u64,
-        approver_distinct_from_safety_issuers: bool,
-    ) -> bool {
-        override_is_valid_core(OverrideValidationFacts {
+    ) -> OverrideValidationFacts {
+        OverrideValidationFacts {
             tenant_matches: self.override_grant.tenant_id == profile.tenant_id,
             asset_matches: self.override_grant.asset_id == profile.asset_id,
             requester_matches: &self.override_grant.requester == requester,
@@ -523,13 +518,12 @@ impl VerifiedSafetyOverride {
                 != self.override_grant.requester,
             approver_authorized: profile
                 .is_authorized_override_approver(&self.override_grant.approver),
-            approver_distinct_from_safety_issuers,
             action_matches: self.override_grant.action_id == action_id,
             path_matches: self.override_grant.management_path == path,
             issued_at_unix: self.override_grant.issued_at_unix,
             expires_at_unix: self.override_grant.expires_at_unix,
             now_unix,
-        })
+        }
     }
 }
 
@@ -609,26 +603,22 @@ pub fn evaluate_profile_safety(
         SafetyProperty::PatientInCare,
         request.now_unix,
     );
-    let active_use = active_acc.finalize();
-    let patient_in_care = patient_acc.finalize();
-    let service_health = reconcile_property(
+    let service_health_acc = reconcile_property(
         profile,
         request.requester,
         None,
         request.assertions,
         SafetyProperty::ServiceHealth,
         request.now_unix,
-    )
-    .finalize();
-    let redundancy = reconcile_property(
+    );
+    let redundancy_acc = reconcile_property(
         profile,
         request.requester,
         None,
         request.assertions,
         SafetyProperty::Redundancy,
         request.now_unix,
-    )
-    .finalize();
+    );
 
     let additional_sources_verified =
         profile
@@ -649,21 +639,17 @@ pub fn evaluate_profile_safety(
                 acc.is_verified()
             });
 
-    let approver_distinct_from_safety_issuers = active_acc.approver_distinct_from_safe_issuers()
-        && patient_acc.approver_distinct_from_safe_issuers();
-    let override_present = request.override_grant.is_some();
-    let override_valid_and_in_scope = request.override_grant.is_some_and(|grant| {
-        grant.is_valid_for_with_separation(
+    let override_facts = request.override_grant.map(|grant| {
+        grant.validation_facts(
             profile,
             request.requester,
             request.action_id,
             request.management_path,
             request.now_unix,
-            approver_distinct_from_safety_issuers,
         )
     });
 
-    let kernel_input = SafetyEvaluationInput {
+    Ok(evaluate_profile_safety_core(ProfileSafetyCoreInput {
         criticality: profile.criticality,
         intrusion: request.intrusion,
         target_selection: request.target_selection,
@@ -672,19 +658,63 @@ pub fn evaluate_profile_safety(
             request.management_path,
             request.action_id,
         ),
-        override_present,
-        override_valid_and_in_scope,
-        active_use,
-        patient_in_care,
-        service_health,
-        redundancy,
+        active_acc,
+        patient_acc,
+        service_health_acc,
+        redundancy_acc,
+        additional_sources_verified,
+        override_facts,
         redundancy_reservation_leaves_healthy_member: request
             .redundancy_reservation_leaves_healthy_member,
-        additional_sources_verified,
         execution_gates_satisfied: request.execution_gates_satisfied,
-    };
+    }))
+}
 
-    Ok(evaluate_device_safety(&kernel_input))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProfileSafetyCoreInput {
+    pub(crate) criticality: DeviceCriticality,
+    pub(crate) intrusion: ActionIntrusion,
+    pub(crate) target_selection: TargetSelection,
+    pub(crate) vendor_action_supported: bool,
+    pub(crate) active_acc: PropertyReconcileAcc,
+    pub(crate) patient_acc: PropertyReconcileAcc,
+    pub(crate) service_health_acc: PropertyReconcileAcc,
+    pub(crate) redundancy_acc: PropertyReconcileAcc,
+    pub(crate) additional_sources_verified: bool,
+    pub(crate) override_facts: Option<OverrideValidationFacts>,
+    pub(crate) redundancy_reservation_leaves_healthy_member: bool,
+    pub(crate) execution_gates_satisfied: bool,
+}
+
+#[must_use]
+pub(crate) const fn evaluate_profile_safety_core(input: ProfileSafetyCoreInput) -> SafetyDecision {
+    let approver_distinct_from_safety_issuers =
+        input.active_acc.approver_distinct_from_safe_issuers()
+            && input.patient_acc.approver_distinct_from_safe_issuers();
+    let (override_present, override_valid_and_in_scope) = match input.override_facts {
+        Some(facts) => (
+            true,
+            override_is_valid_core(facts, approver_distinct_from_safety_issuers),
+        ),
+        None => (false, false),
+    };
+    let kernel_input = SafetyEvaluationInput {
+        criticality: input.criticality,
+        intrusion: input.intrusion,
+        target_selection: input.target_selection,
+        vendor_action_supported: input.vendor_action_supported,
+        override_present,
+        override_valid_and_in_scope,
+        active_use: input.active_acc.finalize(),
+        patient_in_care: input.patient_acc.finalize(),
+        service_health: input.service_health_acc.finalize(),
+        redundancy: input.redundancy_acc.finalize(),
+        redundancy_reservation_leaves_healthy_member: input
+            .redundancy_reservation_leaves_healthy_member,
+        additional_sources_verified: input.additional_sources_verified,
+        execution_gates_satisfied: input.execution_gates_satisfied,
+    };
+    evaluate_device_safety(&kernel_input)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -694,7 +724,6 @@ pub(crate) struct OverrideValidationFacts {
     pub(crate) requester_matches: bool,
     pub(crate) approver_distinct_from_requester: bool,
     pub(crate) approver_authorized: bool,
-    pub(crate) approver_distinct_from_safety_issuers: bool,
     pub(crate) action_matches: bool,
     pub(crate) path_matches: bool,
     pub(crate) issued_at_unix: u64,
@@ -719,13 +748,16 @@ pub(crate) const fn assertion_is_fresh_core(
 }
 
 #[must_use]
-pub(crate) const fn override_is_valid_core(facts: OverrideValidationFacts) -> bool {
+pub(crate) const fn override_is_valid_core(
+    facts: OverrideValidationFacts,
+    approver_distinct_from_safety_issuers: bool,
+) -> bool {
     facts.tenant_matches
         && facts.asset_matches
         && facts.requester_matches
         && facts.approver_distinct_from_requester
         && facts.approver_authorized
-        && facts.approver_distinct_from_safety_issuers
+        && approver_distinct_from_safety_issuers
         && facts.action_matches
         && facts.path_matches
         && facts.issued_at_unix <= facts.now_unix
@@ -744,7 +776,7 @@ pub(crate) struct PropertyAssertionFact {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PropertyReconcileAcc {
+pub(crate) struct PropertyReconcileAcc {
     saw_unsafe: bool,
     saw_unknown: bool,
     saw_authorized_safe: bool,
@@ -1074,22 +1106,22 @@ mod kani_proofs {
             requester_matches: kani::any(),
             approver_distinct_from_requester: kani::any(),
             approver_authorized: kani::any(),
-            approver_distinct_from_safety_issuers: kani::any(),
             action_matches: kani::any(),
             path_matches: kani::any(),
             issued_at_unix: kani::any(),
             expires_at_unix: kani::any(),
             now_unix: kani::any(),
         };
+        let approver_distinct_from_safety_issuers: bool = kani::any();
 
-        let valid = override_is_valid_core(facts);
+        let valid = override_is_valid_core(facts, approver_distinct_from_safety_issuers);
         if valid {
             assert!(facts.tenant_matches);
             assert!(facts.asset_matches);
             assert!(facts.requester_matches);
             assert!(facts.approver_distinct_from_requester);
             assert!(facts.approver_authorized);
-            assert!(facts.approver_distinct_from_safety_issuers);
+            assert!(approver_distinct_from_safety_issuers);
             assert!(facts.action_matches);
             assert!(facts.path_matches);
             assert!(facts.issued_at_unix <= facts.now_unix);
@@ -1099,7 +1131,7 @@ mod kani_proofs {
         kani::cover!(valid);
         kani::cover!(!valid && !facts.approver_distinct_from_requester);
         kani::cover!(!valid && !facts.approver_authorized);
-        kani::cover!(!valid && !facts.approver_distinct_from_safety_issuers);
+        kani::cover!(!valid && !approver_distinct_from_safety_issuers);
     }
 
     #[kani::proof]
@@ -1112,10 +1144,8 @@ mod kani_proofs {
 
         let active_acc = reconcile_property_acc(&active_facts);
         let patient_acc = reconcile_property_acc(&patient_facts);
-        let active_use = active_acc.finalize();
-        let patient_in_care = patient_acc.finalize();
-        let service_health = reconcile_property_acc(&health_facts).finalize();
-        let redundancy = reconcile_property_acc(&redundancy_facts).finalize();
+        let service_health_acc = reconcile_property_acc(&health_facts);
+        let redundancy_acc = reconcile_property_acc(&redundancy_facts);
         let additional_sources_verified = reconcile_additional_source_facts(&extra_facts);
 
         let override_facts = OverrideValidationFacts {
@@ -1124,8 +1154,6 @@ mod kani_proofs {
             requester_matches: kani::any(),
             approver_distinct_from_requester: kani::any(),
             approver_authorized: kani::any(),
-            approver_distinct_from_safety_issuers: active_acc.approver_distinct_from_safe_issuers()
-                && patient_acc.approver_distinct_from_safe_issuers(),
             action_matches: kani::any(),
             path_matches: kani::any(),
             issued_at_unix: kani::any(),
@@ -1133,37 +1161,32 @@ mod kani_proofs {
             now_unix: kani::any(),
         };
         let override_present: bool = kani::any();
-        let override_valid_and_in_scope =
-            override_present && override_is_valid_core(override_facts);
+        let criticality = any_criticality();
 
-        let input = SafetyEvaluationInput {
-            criticality: any_criticality(),
+        let decision = evaluate_profile_safety_core(ProfileSafetyCoreInput {
+            criticality,
             intrusion: ActionIntrusion::Intrusive,
             target_selection: TargetSelection::NamedAsset,
             vendor_action_supported: kani::any(),
-            override_present,
-            override_valid_and_in_scope,
-            active_use,
-            patient_in_care,
-            service_health,
-            redundancy,
-            redundancy_reservation_leaves_healthy_member: kani::any(),
+            active_acc,
+            patient_acc,
+            service_health_acc,
+            redundancy_acc,
             additional_sources_verified,
+            override_facts: override_present.then_some(override_facts),
+            redundancy_reservation_leaves_healthy_member: kani::any(),
             execution_gates_satisfied: kani::any(),
-        };
-
-        let decision = evaluate_device_safety(&input);
+        });
         if decision == SafetyDecision::Allow {
-            assert_eq!(active_use, SafetyValue::Safe);
-            assert_eq!(patient_in_care, SafetyValue::Safe);
-            assert_eq!(service_health, SafetyValue::Safe);
-            assert_eq!(redundancy, SafetyValue::Safe);
+            assert_eq!(active_acc.finalize(), SafetyValue::Safe);
+            assert_eq!(patient_acc.finalize(), SafetyValue::Safe);
+            assert_eq!(service_health_acc.finalize(), SafetyValue::Safe);
+            assert_eq!(redundancy_acc.finalize(), SafetyValue::Safe);
             assert!(additional_sources_verified);
-            if input.criticality.is_passive_only_default() {
-                assert!(override_valid_and_in_scope);
+            if criticality.is_passive_only_default() {
+                assert!(override_present);
                 assert!(override_facts.approver_distinct_from_requester);
                 assert!(override_facts.approver_authorized);
-                assert!(override_facts.approver_distinct_from_safety_issuers);
                 assert!(active_acc.approver_distinct_from_safe_issuers());
                 assert!(patient_acc.approver_distinct_from_safe_issuers());
             }
@@ -1171,12 +1194,115 @@ mod kani_proofs {
 
         kani::cover!(decision == SafetyDecision::Allow);
         kani::cover!(decision != SafetyDecision::Allow);
-        kani::cover!(input.criticality == DeviceCriticality::Standard);
-        kani::cover!(input.criticality == DeviceCriticality::BusinessCritical);
-        kani::cover!(input.criticality == DeviceCriticality::ClinicalSupport);
-        kani::cover!(input.criticality == DeviceCriticality::ClinicalLifeCritical);
-        kani::cover!(input.criticality == DeviceCriticality::OtControl);
-        kani::cover!(input.criticality == DeviceCriticality::VendorManaged);
-        kani::cover!(input.criticality == DeviceCriticality::Unknown);
+        kani::cover!(criticality == DeviceCriticality::Standard);
+        kani::cover!(criticality == DeviceCriticality::BusinessCritical);
+        kani::cover!(criticality == DeviceCriticality::ClinicalSupport);
+        kani::cover!(criticality == DeviceCriticality::ClinicalLifeCritical);
+        kani::cover!(criticality == DeviceCriticality::OtControl);
+        kani::cover!(criticality == DeviceCriticality::VendorManaged);
+        kani::cover!(criticality == DeviceCriticality::Unknown);
+    }
+
+    #[kani::proof]
+    fn kani_evaluate_profile_safety_enforces_intrusive_allow_invariants() {
+        let criticality = any_criticality();
+        let intrusion = if kani::any() {
+            ActionIntrusion::Intrusive
+        } else {
+            ActionIntrusion::PassiveObserve
+        };
+        let target_selection = if kani::any() {
+            TargetSelection::NamedAsset
+        } else {
+            TargetSelection::BroadScope
+        };
+        let vendor_action_supported: bool = kani::any();
+        let redundancy_reservation_leaves_healthy_member: bool = kani::any();
+        let execution_gates_satisfied: bool = kani::any();
+
+        let active_facts = [any_property_fact()];
+        let patient_facts = [any_property_fact()];
+        let health_facts = [any_property_fact()];
+        let redundancy_facts = [any_property_fact()];
+        let extra_facts = [any_additional_source_fact()];
+
+        let active_acc = reconcile_property_acc(&active_facts);
+        let patient_acc = reconcile_property_acc(&patient_facts);
+        let service_health_acc = reconcile_property_acc(&health_facts);
+        let redundancy_acc = reconcile_property_acc(&redundancy_facts);
+        let additional_sources_verified = reconcile_additional_source_facts(&extra_facts);
+
+        let override_facts = OverrideValidationFacts {
+            tenant_matches: kani::any(),
+            asset_matches: kani::any(),
+            requester_matches: kani::any(),
+            approver_distinct_from_requester: kani::any(),
+            approver_authorized: kani::any(),
+            action_matches: kani::any(),
+            path_matches: kani::any(),
+            issued_at_unix: kani::any(),
+            expires_at_unix: kani::any(),
+            now_unix: kani::any(),
+        };
+        let override_present: bool = kani::any();
+
+        let decision = evaluate_profile_safety_core(ProfileSafetyCoreInput {
+            criticality,
+            intrusion,
+            target_selection,
+            vendor_action_supported,
+            active_acc,
+            patient_acc,
+            service_health_acc,
+            redundancy_acc,
+            additional_sources_verified,
+            override_facts: override_present.then_some(override_facts),
+            redundancy_reservation_leaves_healthy_member,
+            execution_gates_satisfied,
+        });
+
+        if decision == SafetyDecision::Allow {
+            match intrusion {
+                ActionIntrusion::PassiveObserve => {
+                    if target_selection == TargetSelection::BroadScope {
+                        assert!(!criticality.is_passive_only_default());
+                    }
+                }
+                ActionIntrusion::Intrusive => {
+                    assert!(vendor_action_supported);
+                    assert!(redundancy_reservation_leaves_healthy_member);
+                    assert!(execution_gates_satisfied);
+                    assert!(additional_sources_verified);
+                    assert_eq!(active_acc.finalize(), SafetyValue::Safe);
+                    assert_eq!(patient_acc.finalize(), SafetyValue::Safe);
+                    assert_eq!(service_health_acc.finalize(), SafetyValue::Safe);
+                    assert_eq!(redundancy_acc.finalize(), SafetyValue::Safe);
+                    if criticality.is_passive_only_default() {
+                        assert!(override_present);
+                        assert!(override_is_valid_core(
+                            override_facts,
+                            active_acc.approver_distinct_from_safe_issuers()
+                                && patient_acc.approver_distinct_from_safe_issuers(),
+                        ));
+                    }
+                }
+            }
+        }
+        kani::cover!(
+            decision == SafetyDecision::Allow
+                && intrusion == ActionIntrusion::PassiveObserve
+                && target_selection == TargetSelection::BroadScope
+        );
+        kani::cover!(
+            decision == SafetyDecision::Allow
+                && intrusion == ActionIntrusion::Intrusive
+                && criticality.is_passive_only_default()
+        );
+        kani::cover!(
+            decision == SafetyDecision::Allow
+                && intrusion == ActionIntrusion::Intrusive
+                && !criticality.is_passive_only_default()
+        );
+        kani::cover!(decision != SafetyDecision::Allow);
     }
 }

@@ -7,22 +7,35 @@
 //! ```rust
 //! use munio_contracts::ids::{PrincipalId, TenantId};
 //! use munio_inventory::{
-//!     AliasAuthority, AliasUniquenessScope, AssetId, AssetObservationRequest,
-//!     CorrelationOutcome, ExternalIdAlias, InMemoryInventoryStore, InventoryRepository,
+//!     AliasAttestationVerifier, AliasAuthority, AliasUniquenessScope, AssetId,
+//!     AssetObservationRequest, CorrelationOutcome, ExternalIdAlias, InMemoryInventoryStore,
+//!     InventoryError, InventoryRepository, VerifiedExternalIdAlias,
 //! };
+//!
+//! struct EnrollmentVerifier;
+//!
+//! impl AliasAttestationVerifier for EnrollmentVerifier {
+//!     fn verify_external_id_alias(
+//!         &self,
+//!         _tenant_id: &TenantId,
+//!         _alias: &ExternalIdAlias,
+//!         auth_evidence_ref: &str,
+//!     ) -> Result<(), InventoryError> {
+//!         if auth_evidence_ref == "enroll-cert-proof-alpha" {
+//!             Ok(())
+//!         } else {
+//!             Err(InventoryError::UnauthenticatedIngest)
+//!         }
+//!     }
+//! }
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let tenant = TenantId::parse("11111111-1111-4111-8111-111111111111")?;
 //! let asset_id = AssetId::parse("22222222-2222-4222-8222-222222222222")?;
 //! let actor = PrincipalId::parse("collector@hospital.example")?;
-//!
-//! let mut store = InMemoryInventoryStore::new();
-//! let outcome = store.correlate_or_register_asset(AssetObservationRequest {
-//!     tenant_id: tenant.clone(),
-//!     proposed_asset_id: asset_id.clone(),
-//!     display_name: "ward-a-workstation-01".to_owned(),
-//!     hostname: Some("ward-a-ws01.hospital.example".to_owned()),
-//!     aliases: vec![ExternalIdAlias {
+//! let alias = VerifiedExternalIdAlias::verify_authoritative(
+//!     &tenant,
+//!     ExternalIdAlias {
 //!         issuer: "munio-ca".to_owned(),
 //!         realm: "hospital-prod".to_owned(),
 //!         namespace: "device-cert-thumbprint".to_owned(),
@@ -32,8 +45,18 @@
 //!         confidence_bps: 10_000,
 //!         valid_from_unix: 1_700_000_000,
 //!         valid_until_unix: None,
-//!         caller_attested_verified: true,
-//!     }],
+//!     },
+//!     "enroll-cert-proof-alpha",
+//!     &EnrollmentVerifier,
+//! )?;
+//!
+//! let mut store = InMemoryInventoryStore::new();
+//! let outcome = store.correlate_or_register_asset(AssetObservationRequest {
+//!     tenant_id: tenant.clone(),
+//!     proposed_asset_id: asset_id.clone(),
+//!     display_name: "ward-a-workstation-01".to_owned(),
+//!     hostname: Some("ward-a-ws01.hospital.example".to_owned()),
+//!     aliases: vec![alias],
 //!     actor,
 //!     observed_at_unix: 1_700_000_100,
 //! })?;
@@ -61,13 +84,15 @@ pub use graph::{
     OpenGraphDocument, OpenGraphExportPage, OpenGraphNode, OpenGraphPageCursor,
     OpenGraphPageRequest, QueryGovernorLimits, QueryPredicate, QueryResult, Relationship,
     RelationshipEndpoint, RelationshipKind, SavedQuery, evaluate_dynamic_group,
-    evaluate_saved_query, export_opengraph_json, import_opengraph_json,
+    evaluate_dynamic_group_with_clock, evaluate_saved_query, evaluate_saved_query_with_clock,
+    export_opengraph_json, import_opengraph_json,
 };
 pub use identity::{
-    AliasAuthority, AliasCollisionKey, AliasUniquenessScope, AmbiguityReason, Asset, AssetId,
-    AssetLifecycleState, AuthorityInheritancePolicy, CorrelationOutcome, ExternalIdAlias,
-    IdentityHistoryAction, IdentityHistoryEntry, LifecycleReconciliationKind,
-    MAX_ALIASES_PER_ASSET, MAX_CONFIDENCE_BPS, MAX_IDENTITY_FIELD_BYTES,
+    AliasAttestationVerifier, AliasAuthority, AliasCollisionKey, AliasUniquenessScope,
+    AmbiguityReason, Asset, AssetId, AssetLifecycleState, AuthorityInheritancePolicy,
+    CorrelationOutcome, ExternalIdAlias, IdentityHistoryAction, IdentityHistoryEntry,
+    LifecycleReconciliationKind, MAX_ALIASES_PER_ASSET, MAX_CONFIDENCE_BPS,
+    MAX_IDENTITY_FIELD_BYTES, VerifiedExternalIdAlias,
 };
 pub use munio_kernel::device_safety::{
     ActionIntrusion, DeviceCriticality, SafetyDecision, SafetyGateBlockReason, SafetyProperty,
@@ -77,7 +102,8 @@ pub use repository::{
     AssetObservationRequest, InMemoryInventoryStore, InventoryDomainEvent,
     InventoryDomainEventKind, InventoryRepository, LifecycleReconciliationRequest,
     MAX_ASSETS_PER_TENANT, MAX_HISTORY_PER_ASSET, MAX_OUTBOX_EVENTS_PER_TENANT,
-    MAX_RELATIONSHIPS_PER_TENANT, MAX_TENANTS, MergeAdjudicationRequest, SplitAdjudicationRequest,
+    MAX_RELATIONSHIPS_PER_TENANT, MAX_TENANTS, MergeAdjudicationRequest, SafetyProfileAdjudication,
+    SafetyProfileUpdateRequest, SplitAdjudicationRequest,
 };
 pub use safety::{
     DeviceSafetyProfile, MAX_ADDITIONAL_SOURCES, MAX_ASSERTION_AGE_SECS,
@@ -109,32 +135,34 @@ mod tests {
         SignatureEnvelope,
     };
 
-    use crate::graph::{evaluate_dynamic_group_with_clock, evaluate_saved_query_with_clock};
     use crate::{
-        ActionIntrusion, AliasAuthority, AliasCollisionKey, AliasUniquenessScope, AmbiguityReason,
-        AssetId, AssetLifecycleState, AssetObservationRequest, AssetQueryView,
-        AuthenticatedSnapshot, AuthorityInheritancePolicy, BootChainFacts, CorrelationOutcome,
-        DeviceCriticality, DeviceSafetyProfile, DynamicGroup, ExternalIdAlias, FreshnessState,
-        GroupPurpose, HardwareOsFacts, IdentityHistoryAction, InMemoryInventoryStore,
-        InventoryDomainEventKind, InventoryError, InventoryEvidenceSignature, InventoryRepository,
-        InventorySnapshot, LifecycleReconciliationKind, LifecycleReconciliationRequest,
-        MAX_ADDITIONAL_SOURCES, MAX_ALIASES_PER_ASSET, MAX_ASSERTION_AGE_SECS,
-        MAX_AUTHORIZED_ASSERTION_ISSUERS, MAX_AUTHORIZED_OVERRIDE_APPROVERS,
-        MAX_EVIDENCE_REFS_PER_EDGE, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_NODE_KINDS,
-        MAX_NODE_PROPERTIES, MAX_OVERRIDE_TTL_SECS, MAX_PROFILE_ACTIONS,
-        MAX_QUERY_PREDICATE_DEPTH_CEILING, MAX_QUERY_PREDICATE_NODES_CEILING,
-        MAX_QUERY_RESULTS_CEILING, MAX_QUERY_SCAN_CEILING, MAX_QUERY_WALL_CLOCK_MS_CEILING,
-        MAX_SNAPSHOT_CLOCK_SKEW_SECS, MAX_SNAPSHOT_HISTORY_PER_ASSET, MAX_SOFTWARE_ITEMS,
-        MAX_TENANTS, ManagementPath, MergeAdjudicationRequest, OpenGraphDocument, OpenGraphNode,
-        OpenGraphPageCursor, OpenGraphPageRequest, QueryGovernorLimits, QueryPredicate,
-        Relationship, RelationshipEndpoint, RelationshipKind, SafetyAssertion,
-        SafetyAttestationVerifier, SafetyDecision, SafetyEvaluationRequest, SafetyGateBlockReason,
-        SafetyOverride, SafetyProperty, SafetyValue, SavedQuery, SnapshotAuthStatus,
-        SnapshotAuthenticator, SoftwareItem, SoftwareScope, SplitAdjudicationRequest,
-        TargetSelection, VerifiedSafetyAssertion, VerifiedSafetyOverride, VirtualizationKind,
-        VirtualizationLineage, build_inventory_evidence_record, evaluate_dynamic_group,
-        evaluate_freshness, evaluate_profile_safety, evaluate_saved_query, export_opengraph_json,
-        import_opengraph_json, project_snapshot_to_ocsf,
+        ActionIntrusion, AliasAttestationVerifier, AliasAuthority, AliasCollisionKey,
+        AliasUniquenessScope, AmbiguityReason, AssetId, AssetLifecycleState,
+        AssetObservationRequest, AssetQueryView, AuthenticatedSnapshot, AuthorityInheritancePolicy,
+        BootChainFacts, CorrelationOutcome, DeviceCriticality, DeviceSafetyProfile, DynamicGroup,
+        ExternalIdAlias, FreshnessState, GroupPurpose, HardwareOsFacts, IdentityHistoryAction,
+        InMemoryInventoryStore, InventoryDomainEventKind, InventoryError,
+        InventoryEvidenceSignature, InventoryRepository, InventorySnapshot,
+        LifecycleReconciliationKind, LifecycleReconciliationRequest, MAX_ADDITIONAL_SOURCES,
+        MAX_ALIASES_PER_ASSET, MAX_ASSERTION_AGE_SECS, MAX_AUTHORIZED_ASSERTION_ISSUERS,
+        MAX_AUTHORIZED_OVERRIDE_APPROVERS, MAX_EVIDENCE_REFS_PER_EDGE, MAX_GRAPH_EDGES,
+        MAX_GRAPH_NODES, MAX_HISTORY_PER_ASSET, MAX_NODE_KINDS, MAX_NODE_PROPERTIES,
+        MAX_OVERRIDE_TTL_SECS, MAX_PROFILE_ACTIONS, MAX_QUERY_PREDICATE_DEPTH_CEILING,
+        MAX_QUERY_PREDICATE_NODES_CEILING, MAX_QUERY_RESULTS_CEILING, MAX_QUERY_SCAN_CEILING,
+        MAX_QUERY_WALL_CLOCK_MS_CEILING, MAX_SNAPSHOT_CLOCK_SKEW_SECS,
+        MAX_SNAPSHOT_HISTORY_PER_ASSET, MAX_SOFTWARE_ITEMS, MAX_TENANTS, ManagementPath,
+        MergeAdjudicationRequest, OpenGraphDocument, OpenGraphNode, OpenGraphPageCursor,
+        OpenGraphPageRequest, QueryGovernorLimits, QueryPredicate, Relationship,
+        RelationshipEndpoint, RelationshipKind, SafetyAssertion, SafetyAttestationVerifier,
+        SafetyDecision, SafetyEvaluationRequest, SafetyGateBlockReason, SafetyOverride,
+        SafetyProfileAdjudication, SafetyProfileUpdateRequest, SafetyProperty, SafetyValue,
+        SavedQuery, SnapshotAuthStatus, SnapshotAuthenticator, SoftwareItem, SoftwareScope,
+        SplitAdjudicationRequest, TargetSelection, VerifiedExternalIdAlias,
+        VerifiedSafetyAssertion, VerifiedSafetyOverride, VirtualizationKind, VirtualizationLineage,
+        build_inventory_evidence_record, evaluate_dynamic_group, evaluate_dynamic_group_with_clock,
+        evaluate_freshness, evaluate_profile_safety, evaluate_saved_query,
+        evaluate_saved_query_with_clock, export_opengraph_json, import_opengraph_json,
+        project_snapshot_to_ocsf,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -308,7 +336,39 @@ mod tests {
         Ok(PrincipalId::parse(raw)?)
     }
 
-    fn auth_alias(value: &str, from: u64, until: Option<u64>) -> ExternalIdAlias {
+    struct AcceptingAliasAttestationVerifier {
+        expected_ref: &'static str,
+    }
+
+    impl AliasAttestationVerifier for AcceptingAliasAttestationVerifier {
+        fn verify_external_id_alias(
+            &self,
+            _tenant_id: &TenantId,
+            _alias: &ExternalIdAlias,
+            auth_evidence_ref: &str,
+        ) -> Result<(), InventoryError> {
+            if auth_evidence_ref == self.expected_ref {
+                Ok(())
+            } else {
+                Err(InventoryError::UnauthenticatedIngest)
+            }
+        }
+    }
+
+    struct RejectingAliasAttestationVerifier;
+
+    impl AliasAttestationVerifier for RejectingAliasAttestationVerifier {
+        fn verify_external_id_alias(
+            &self,
+            _tenant_id: &TenantId,
+            _alias: &ExternalIdAlias,
+            _auth_evidence_ref: &str,
+        ) -> Result<(), InventoryError> {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+
+    fn raw_auth_alias(value: &str, from: u64, until: Option<u64>) -> ExternalIdAlias {
         ExternalIdAlias {
             issuer: "munio-ca".to_owned(),
             realm: "prod".to_owned(),
@@ -319,11 +379,10 @@ mod tests {
             confidence_bps: 10_000,
             valid_from_unix: from,
             valid_until_unix: until,
-            caller_attested_verified: true,
         }
     }
 
-    fn weak_alias(namespace: &str, value: &str) -> ExternalIdAlias {
+    fn raw_weak_alias(namespace: &str, value: &str) -> ExternalIdAlias {
         ExternalIdAlias {
             issuer: "dhcp-sensor".to_owned(),
             realm: "campus-east".to_owned(),
@@ -334,7 +393,69 @@ mod tests {
             confidence_bps: 6_500,
             valid_from_unix: 100,
             valid_until_unix: None,
-            caller_attested_verified: false,
+        }
+    }
+
+    fn auth_alias_for(
+        tenant_id: &TenantId,
+        value: &str,
+        from: u64,
+        until: Option<u64>,
+    ) -> Result<VerifiedExternalIdAlias, Box<dyn std::error::Error>> {
+        let verifier = AcceptingAliasAttestationVerifier {
+            expected_ref: "enroll-alias-proof-alpha",
+        };
+        Ok(VerifiedExternalIdAlias::verify_authoritative(
+            tenant_id,
+            raw_auth_alias(value, from, until),
+            "enroll-alias-proof-alpha",
+            &verifier,
+        )?)
+    }
+
+    fn auth_alias(
+        value: &str,
+        from: u64,
+        until: Option<u64>,
+    ) -> Result<VerifiedExternalIdAlias, Box<dyn std::error::Error>> {
+        let t = tenant_a()?;
+        auth_alias_for(&t, value, from, until)
+    }
+
+    fn weak_alias_for(
+        tenant_id: &TenantId,
+        namespace: &str,
+        value: &str,
+    ) -> Result<VerifiedExternalIdAlias, Box<dyn std::error::Error>> {
+        Ok(VerifiedExternalIdAlias::weak(
+            tenant_id,
+            raw_weak_alias(namespace, value),
+        )?)
+    }
+
+    fn weak_alias(
+        namespace: &str,
+        value: &str,
+    ) -> Result<VerifiedExternalIdAlias, Box<dyn std::error::Error>> {
+        let t = tenant_a()?;
+        weak_alias_for(&t, namespace, value)
+    }
+
+    fn profile_update_request(
+        profile: DeviceSafetyProfile,
+        actor: PrincipalId,
+        occurred_at_unix: u64,
+        adjudicator: Option<PrincipalId>,
+    ) -> SafetyProfileUpdateRequest {
+        SafetyProfileUpdateRequest {
+            profile,
+            actor,
+            occurred_at_unix,
+            reason: "configured device safety profile".to_owned(),
+            adjudication: adjudicator.map(|approver| SafetyProfileAdjudication {
+                approver,
+                justification: "independent safety review approval".to_owned(),
+            }),
         }
     }
 
@@ -690,6 +811,11 @@ mod tests {
 
         for (action, label) in [
             (IdentityHistoryAction::Created, "created"),
+            (IdentityHistoryAction::AliasesUpdated, "aliases-updated"),
+            (
+                IdentityHistoryAction::SafetyProfileUpdated,
+                "safety-profile-updated",
+            ),
             (IdentityHistoryAction::Quarantined, "quarantined"),
             (IdentityHistoryAction::Merged, "merged"),
             (IdentityHistoryAction::Split, "split"),
@@ -706,7 +832,7 @@ mod tests {
         }
 
         // Alias validation edge cases
-        let mut bad = auth_alias("cert-1", 100, Some(200));
+        let mut bad = raw_auth_alias("cert-1", 100, Some(200));
         assert!(bad.validate().is_ok());
         assert!(!bad.is_active_at(99));
         assert!(bad.is_active_at(100));
@@ -739,15 +865,13 @@ mod tests {
             })
         ));
         bad.valid_until_unix = Some(200);
-        bad.caller_attested_verified = false;
         assert!(matches!(
-            bad.validate(),
+            VerifiedExternalIdAlias::weak(&tenant_a()?, bad.clone()),
             Err(InventoryError::InvalidField {
-                field: "alias.caller_attested_verified",
+                field: "alias.authority",
                 ..
             })
         ));
-        bad.caller_attested_verified = true;
         bad.issuer = "BAD UPPER".to_owned();
         assert!(matches!(
             bad.validate(),
@@ -774,7 +898,7 @@ mod tests {
             })
         ));
 
-        let weak = weak_alias("hostname", "ws-01");
+        let weak = weak_alias("hostname", "ws-01")?;
         assert_eq!(
             weak.collision_key(),
             AliasCollisionKey::IssuerRealm {
@@ -806,7 +930,7 @@ mod tests {
                 proposed_asset_id: a1.clone(),
                 display_name: "bad".to_owned(),
                 hostname: None,
-                aliases: vec![auth_alias("c1", 100, None)],
+                aliases: vec![auth_alias("c1", 100, None)?],
                 actor: actor.clone(),
                 observed_at_unix: 200,
             }),
@@ -835,7 +959,7 @@ mod tests {
                 proposed_asset_id: a1.clone(),
                 display_name: "ws-1".to_owned(),
                 hostname: None,
-                aliases: vec![auth_alias("c1", 500, None)],
+                aliases: vec![auth_alias("c1", 500, None)?],
                 actor: actor.clone(),
                 observed_at_unix: 200,
             }),
@@ -852,8 +976,8 @@ mod tests {
             display_name: "ws-1".to_owned(),
             hostname: Some("ws-1.hospital.example".to_owned()),
             aliases: vec![
-                auth_alias("cert-1", 100, None),
-                weak_alias("hostname", "ws-1"),
+                auth_alias("cert-1", 100, None)?,
+                weak_alias("hostname", "ws-1")?,
             ],
             actor: actor.clone(),
             observed_at_unix: 200,
@@ -872,7 +996,7 @@ mod tests {
                 proposed_asset_id: a1.clone(),
                 display_name: "ws-dup".to_owned(),
                 hostname: None,
-                aliases: vec![auth_alias("cert-unique", 100, None)],
+                aliases: vec![auth_alias("cert-unique", 100, None)?],
                 actor: actor.clone(),
                 observed_at_unix: 205,
             }),
@@ -886,8 +1010,8 @@ mod tests {
             display_name: "ws-1-updated".to_owned(),
             hostname: Some("ws-1b.hospital.example".to_owned()),
             aliases: vec![
-                auth_alias("cert-1", 100, None),
-                weak_alias("serial", "SN-1"),
+                auth_alias("cert-1", 100, None)?,
+                weak_alias("serial", "SN-1")?,
             ],
             actor: actor.clone(),
             observed_at_unix: 210,
@@ -910,7 +1034,7 @@ mod tests {
             proposed_asset_id: a2.clone(),
             display_name: "unverified-ws-1".to_owned(),
             hostname: Some("ws-1.hospital.example".to_owned()),
-            aliases: vec![weak_alias("hostname", "ws-1")],
+            aliases: vec![weak_alias("hostname", "ws-1")?],
             actor: actor.clone(),
             observed_at_unix: 220,
         })?;
@@ -931,7 +1055,7 @@ mod tests {
                 proposed_asset_id: a2.clone(),
                 display_name: "dup-weak".to_owned(),
                 hostname: None,
-                aliases: vec![weak_alias("mac", "aa:bb:cc:dd:ee:ff")],
+                aliases: vec![weak_alias("mac", "aa:bb:cc:dd:ee:ff")?],
                 actor: actor.clone(),
                 observed_at_unix: 225,
             }),
@@ -949,7 +1073,7 @@ mod tests {
             proposed_asset_id: a3.clone(),
             display_name: "ws-3".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-3", 100, None)],
+            aliases: vec![auth_alias("cert-3", 100, None)?],
             actor: actor.clone(),
             observed_at_unix: 230,
         })?;
@@ -961,8 +1085,8 @@ mod tests {
             display_name: "confused".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("cert-1", 100, None),
-                auth_alias("cert-3", 100, None),
+                auth_alias("cert-1", 100, None)?,
+                auth_alias("cert-3", 100, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: 240,
@@ -986,7 +1110,7 @@ mod tests {
                 proposed_asset_id: a4.clone(),
                 display_name: "retry-a1".to_owned(),
                 hostname: None,
-                aliases: vec![auth_alias("cert-1", 100, None)],
+                aliases: vec![auth_alias("cert-1", 100, None)?],
                 actor: actor.clone(),
                 observed_at_unix: 245,
             }),
@@ -1031,8 +1155,8 @@ mod tests {
             display_name: "vdi-dup-cert".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("cert-a5", 100, None),
-                auth_alias("cert-1", 265, None),
+                auth_alias("cert-a5", 100, None)?,
+                auth_alias("cert-1", 265, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: 260,
@@ -1042,7 +1166,7 @@ mod tests {
             proposed_asset_id: a4,
             display_name: "vdi-ping".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-1", 100, None)],
+            aliases: vec![auth_alias("cert-1", 100, None)?],
             actor,
             observed_at_unix: 270,
         })?;
@@ -1074,7 +1198,10 @@ mod tests {
             proposed_asset_id: asset_id(6)?,
             display_name: "dup-keys".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("same", 100, None), auth_alias("same", 100, None)],
+            aliases: vec![
+                auth_alias("same", 100, None)?,
+                auth_alias("same", 100, None)?,
+            ],
             actor: principal("collector@hospital.example")?,
             observed_at_unix: 280,
         });
@@ -1083,9 +1210,9 @@ mod tests {
             Err(InventoryError::DuplicateEntity { kind: "alias", .. })
         ));
 
-        let too_many: Vec<ExternalIdAlias> = (0..=MAX_ALIASES_PER_ASSET)
+        let too_many: Vec<VerifiedExternalIdAlias> = (0..=MAX_ALIASES_PER_ASSET)
             .map(|i| weak_alias("tag", &format!("v-{i}")))
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let over_limit = store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t_a.clone(),
             proposed_asset_id: asset_id(7)?,
@@ -1134,8 +1261,8 @@ mod tests {
             display_name: "server-01".to_owned(),
             hostname: Some("srv01.hospital.example".to_owned()),
             aliases: vec![
-                auth_alias("cert-old", 100, None),
-                weak_alias("serial", "SER-01"),
+                auth_alias("cert-old", 100, None)?,
+                weak_alias("serial", "SER-01")?,
             ],
             actor: actor.clone(),
             observed_at_unix: 100,
@@ -1150,8 +1277,8 @@ mod tests {
             successor_display_name: "server-01-reimaged".to_owned(),
             successor_hostname: Some("srv01.hospital.example".to_owned()),
             successor_aliases: vec![
-                auth_alias("cert-new", 200, None),
-                weak_alias("serial", "SER-01"),
+                auth_alias("cert-new", 200, None)?,
+                weak_alias("serial", "SER-01")?,
             ],
             actor: actor.clone(),
             occurred_at_unix: 200,
@@ -1175,7 +1302,7 @@ mod tests {
                 kind: LifecycleReconciliationKind::VmClone,
                 successor_display_name: "bad".to_owned(),
                 successor_hostname: None,
-                successor_aliases: vec![auth_alias("cert-x", 210, None)],
+                successor_aliases: vec![auth_alias("cert-x", 210, None)?],
                 actor: actor.clone(),
                 occurred_at_unix: 210,
                 reason: "invalid".to_owned(),
@@ -1189,7 +1316,7 @@ mod tests {
             proposed_asset_id: a3.clone(),
             display_name: "server-01-dup".to_owned(),
             hostname: None,
-            aliases: vec![weak_alias("mac", "00:11:22:33:44:55")],
+            aliases: vec![weak_alias("mac", "00:11:22:33:44:55")?],
             actor: actor.clone(),
             observed_at_unix: 220,
         })?;
@@ -1238,7 +1365,7 @@ mod tests {
 
         // Split moved alias out of a2 into a4
         let mut moved_keys = BTreeSet::new();
-        moved_keys.insert(weak_alias("mac", "00:11:22:33:44:55").collision_key());
+        moved_keys.insert(weak_alias("mac", "00:11:22:33:44:55")?.collision_key());
         let split_asset = store.adjudicate_split(SplitAdjudicationRequest {
             tenant_id: t.clone(),
             source_asset_id: a2.clone(),
@@ -1263,7 +1390,7 @@ mod tests {
         let mut all_keys: BTreeSet<AliasCollisionKey> = a2_after_split
             .aliases
             .iter()
-            .map(ExternalIdAlias::collision_key)
+            .map(VerifiedExternalIdAlias::collision_key)
             .collect();
         assert!(matches!(
             store.adjudicate_split(SplitAdjudicationRequest {
@@ -1321,6 +1448,7 @@ mod tests {
             InventoryDomainEventKind::AssetIdentitySplit,
             InventoryDomainEventKind::AssetQuarantined,
             InventoryDomainEventKind::AssetQuarantineCleared,
+            InventoryDomainEventKind::SafetyProfileChanged,
             InventoryDomainEventKind::InventoryChanged,
             InventoryDomainEventKind::QueryResultAvailable,
         ] {
@@ -1344,7 +1472,7 @@ mod tests {
             proposed_asset_id: a1.clone(),
             display_name: "icu-ventilator-01".to_owned(),
             hostname: Some("icu-vent-01.hospital.example".to_owned()),
-            aliases: vec![auth_alias("vent-cert-01", now - 1000, None)],
+            aliases: vec![auth_alias("vent-cert-01", now - 1000, None)?],
             actor: owner.clone(),
             observed_at_unix: now - 500,
         })?;
@@ -1409,7 +1537,12 @@ mod tests {
             BTreeSet::from([monitor.clone()]),
         );
         assert!(!profile.is_eligible_for_broad_campaign());
-        store.upsert_safety_profile(profile.clone())?;
+        store.upsert_safety_profile(profile_update_request(
+            profile.clone(),
+            owner.clone(),
+            now,
+            None,
+        ))?;
         assert_eq!(store.get_safety_profile(&t, &a1)?, Some(profile.clone()));
 
         // ManagementPath round-trip
@@ -1773,7 +1906,7 @@ mod tests {
             proposed_asset_id: a1.clone(),
             display_name: "app-node-01".to_owned(),
             hostname: Some("app01.hospital.example".to_owned()),
-            aliases: vec![auth_alias("cert-app-01", 1_700_000_000, None)],
+            aliases: vec![auth_alias("cert-app-01", 1_700_000_000, None)?],
             actor,
             observed_at_unix: 1_700_000_000,
         })?;
@@ -2109,7 +2242,7 @@ mod tests {
                 proposed_asset_id: id.clone(),
                 display_name: name.to_owned(),
                 hostname: Some(format!("{name}.hospital.example")),
-                aliases: vec![auth_alias(&format!("cert-{name}"), now - 1000, None)],
+                aliases: vec![auth_alias(&format!("cert-{name}"), now - 1000, None)?],
                 actor: owner.clone(),
                 observed_at_unix: now - 100,
             })?;
@@ -2125,17 +2258,27 @@ mod tests {
             store.ingest_snapshot(auth_snapshot(snap)?, now)?;
         }
 
-        store.upsert_safety_profile(sample_profile(
-            t.clone(),
-            a_std.clone(),
-            DeviceCriticality::Standard,
+        store.upsert_safety_profile(profile_update_request(
+            sample_profile(
+                t.clone(),
+                a_std.clone(),
+                DeviceCriticality::Standard,
+                owner.clone(),
+            ),
             owner.clone(),
+            now,
+            Some(principal("safety-reviewer@hospital.example")?),
         ))?;
-        store.upsert_safety_profile(sample_profile(
-            t.clone(),
-            a_clin.clone(),
-            DeviceCriticality::ClinicalLifeCritical,
+        store.upsert_safety_profile(profile_update_request(
+            sample_profile(
+                t.clone(),
+                a_clin.clone(),
+                DeviceCriticality::ClinicalLifeCritical,
+                owner.clone(),
+            ),
             owner.clone(),
+            now,
+            None,
         ))?;
         // a_unk intentionally left without a profile (defaults to Unknown)
 
@@ -2509,7 +2652,10 @@ mod tests {
                 nodes: vec![valid_node, valid_node_b],
                 edges: vec![overflow_edge],
             }),
-            Err(InventoryError::GraphFormat(_))
+            Err(InventoryError::InvalidField {
+                field: "relationship.observed_at_unix",
+                ..
+            })
         ));
 
         let t1s = t1.as_str();
@@ -2595,7 +2741,7 @@ mod tests {
             proposed_asset_id: a1.clone(),
             display_name: "Host One".to_owned(),
             hostname: Some("h1.hospital.example".to_owned()),
-            aliases: vec![auth_alias("h1-tpm", now, None)],
+            aliases: vec![auth_alias("h1-tpm", now, None)?],
             actor: actor.clone(),
             observed_at_unix: now,
         })?;
@@ -2604,7 +2750,7 @@ mod tests {
             proposed_asset_id: a2.clone(),
             display_name: "Host Two".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("h2-tpm", now, None)],
+            aliases: vec![auth_alias("h2-tpm", now, None)?],
             actor: actor.clone(),
             observed_at_unix: now,
         })?;
@@ -2613,7 +2759,7 @@ mod tests {
             proposed_asset_id: a_other.clone(),
             display_name: "Other Tenant Host".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("other-tpm", now, None)],
+            aliases: vec![auth_alias_for(&t2, "other-tpm", now, None)?],
             actor: actor.clone(),
             observed_at_unix: now,
         })?;
@@ -2842,7 +2988,7 @@ mod tests {
                 kind: LifecycleReconciliationKind::Reimage,
                 successor_display_name: "Dup".to_owned(),
                 successor_hostname: None,
-                successor_aliases: vec![auth_alias("dup-tpm", now, None)],
+                successor_aliases: vec![auth_alias("dup-tpm", now, None)?],
                 actor: actor.clone(),
                 occurred_at_unix: now + 1,
                 reason: "dup successor".to_owned(),
@@ -2857,7 +3003,7 @@ mod tests {
                 kind: LifecycleReconciliationKind::Reimage,
                 successor_display_name: "New".to_owned(),
                 successor_hostname: None,
-                successor_aliases: vec![auth_alias("new-tpm", now, None)],
+                successor_aliases: vec![auth_alias("new-tpm", now, None)?],
                 actor: actor.clone(),
                 occurred_at_unix: now + 1,
                 reason: "missing pred".to_owned(),
@@ -2906,10 +3052,10 @@ mod tests {
         // Merge with carry_aliases = true exceeding MAX_ALIASES_PER_ASSET
         let a_full_1 = asset_id(0x81)?;
         let a_full_2 = asset_id(0x82)?;
-        let aliases_1: Vec<ExternalIdAlias> = (0..MAX_ALIASES_PER_ASSET)
+        let aliases_1: Vec<VerifiedExternalIdAlias> = (0..MAX_ALIASES_PER_ASSET)
             .map(|idx| auth_alias(&format!("a1-{idx}"), now, None))
-            .collect();
-        let aliases_2 = vec![auth_alias("a2-extra", now, None)];
+            .collect::<Result<Vec<_>, _>>()?;
+        let aliases_2 = vec![auth_alias("a2-extra", now, None)?];
         let _ = store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t1.clone(),
             proposed_asset_id: a_full_1.clone(),
@@ -3062,8 +3208,8 @@ mod tests {
             display_name: "Colliding".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("a1-0", now + 7, None),
-                auth_alias("h1-tpm", now + 7, None),
+                auth_alias("a1-0", now + 7, None)?,
+                auth_alias("h1-tpm", now + 7, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: now + 7,
@@ -3080,7 +3226,7 @@ mod tests {
                 kind: LifecycleReconciliationKind::Reimage,
                 successor_display_name: "QPred".to_owned(),
                 successor_hostname: None,
-                successor_aliases: vec![auth_alias("q-pred-tpm", now + 8, None)],
+                successor_aliases: vec![auth_alias("q-pred-tpm", now + 8, None)?],
                 actor: actor.clone(),
                 occurred_at_unix: now + 8,
                 reason: "quarantined pred".to_owned(),
@@ -3156,20 +3302,30 @@ mod tests {
             Err(InventoryError::AssetNotFound(_))
         ));
         assert!(matches!(
-            store.upsert_safety_profile(sample_profile(
-                missing_tenant.clone(),
-                a1.clone(),
-                DeviceCriticality::Standard,
-                actor.clone()
+            store.upsert_safety_profile(profile_update_request(
+                sample_profile(
+                    missing_tenant.clone(),
+                    a1.clone(),
+                    DeviceCriticality::Standard,
+                    actor.clone()
+                ),
+                actor.clone(),
+                now + 9,
+                Some(principal("safety-approver@hospital.example")?),
             )),
             Err(InventoryError::AssetNotFound(_))
         ));
         assert!(matches!(
-            store.upsert_safety_profile(sample_profile(
-                t1.clone(),
-                missing_asset.clone(),
-                DeviceCriticality::Standard,
-                actor.clone()
+            store.upsert_safety_profile(profile_update_request(
+                sample_profile(
+                    t1.clone(),
+                    missing_asset.clone(),
+                    DeviceCriticality::Standard,
+                    actor.clone()
+                ),
+                actor.clone(),
+                now + 9,
+                Some(principal("safety-approver@hospital.example")?),
             )),
             Err(InventoryError::AssetNotFound(_))
         ));
@@ -3406,7 +3562,7 @@ mod tests {
                 proposed_asset_id: aid,
                 display_name: format!("Node {idx}"),
                 hostname: None,
-                aliases: vec![auth_alias(&format!("cert-q-{idx}"), 100, None)],
+                aliases: vec![auth_alias(&format!("cert-q-{idx}"), 100, None)?],
                 actor: actor.clone(),
                 observed_at_unix: 200,
             })?;
@@ -3485,18 +3641,14 @@ mod tests {
         // That's why we MUST also test views.len() == max_nodes_scanned (already tested above: 3 == 3)!
 
         // 3. identity.rs exact boundaries & has_active_authoritative_alias guards.
-        let zero_len_valid_alias = auth_alias("cert-zero-win", 500, Some(500));
+        let zero_len_valid_alias = raw_auth_alias("cert-zero-win", 500, Some(500));
         zero_len_valid_alias.validate()?;
         let mut fake_asset = store.get_asset(&tenant, &a1)?.ok_or("missing asset a1")?;
-        // Replace aliases with (a) weak active alias, (b) unverified authoritative active alias,
-        // (c) verified authoritative expired alias -> all must fail has_active_authoritative_alias.
+        // Replace aliases with (a) weak active alias and (b) verified authoritative expired alias
+        // -> all must fail has_active_authoritative_alias.
         fake_asset.aliases = vec![
-            weak_alias("mac", "aa:bb:cc:dd:ee:01"),
-            ExternalIdAlias {
-                caller_attested_verified: false,
-                ..auth_alias("unverified-auth", 100, None)
-            },
-            auth_alias("expired-auth", 100, Some(150)),
+            weak_alias("mac", "aa:bb:cc:dd:ee:01")?,
+            auth_alias("expired-auth", 100, Some(150))?,
         ];
         assert!(!fake_asset.has_active_authoritative_alias(200));
 
@@ -3532,6 +3684,10 @@ mod tests {
                 "asset.quarantine_cleared",
             ),
             (
+                InventoryDomainEventKind::SafetyProfileChanged,
+                "safety_profile.changed",
+            ),
+            (
                 InventoryDomainEventKind::InventoryChanged,
                 "inventory.changed",
             ),
@@ -3554,9 +3710,9 @@ mod tests {
             display_name: "Conflict Probe".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("unmatched-leading-cert", 100, None),
-                auth_alias("cert-q-1", 100, None),
-                auth_alias("cert-q-2", 100, None),
+                auth_alias("unmatched-leading-cert", 100, None)?,
+                auth_alias("cert-q-1", 100, None)?,
+                auth_alias("cert-q-2", 100, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: 250,
@@ -3581,7 +3737,7 @@ mod tests {
 
         // Exact MAX_ALIASES_PER_ASSET on merge into existing asset, then +2 overshoot.
         let a_cap = asset_id(10)?;
-        let initial_aliases: Vec<ExternalIdAlias> = (0..32)
+        let initial_aliases: Vec<VerifiedExternalIdAlias> = (0..32)
             .map(|i| {
                 if i == 0 {
                     auth_alias("cert-cap-0", 100, None)
@@ -3589,7 +3745,7 @@ mod tests {
                     weak_alias("tag", &format!("cap-{i:02}"))
                 }
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: tenant.clone(),
             proposed_asset_id: a_cap.clone(),
@@ -3600,9 +3756,9 @@ mod tests {
             observed_at_unix: 300,
         })?;
         // Add 32 more distinct aliases (plus the shared auth alias) => total == 64 (MAX_ALIASES_PER_ASSET).
-        let mut exact_fill_aliases = vec![auth_alias("cert-cap-0", 100, None)];
+        let mut exact_fill_aliases = vec![auth_alias("cert-cap-0", 100, None)?];
         for i in 32..MAX_ALIASES_PER_ASSET {
-            exact_fill_aliases.push(weak_alias("tag", &format!("cap-{i:02}")));
+            exact_fill_aliases.push(weak_alias("tag", &format!("cap-{i:02}"))?);
         }
         assert!(matches!(
             store.correlate_or_register_asset(AssetObservationRequest {
@@ -3624,9 +3780,9 @@ mod tests {
                 display_name: "Cap Host".to_owned(),
                 hostname: None,
                 aliases: vec![
-                    auth_alias("cert-cap-0", 100, None),
-                    weak_alias("tag", "cap-extra-1"),
-                    weak_alias("tag", "cap-extra-2"),
+                    auth_alias("cert-cap-0", 100, None)?,
+                    weak_alias("tag", "cap-extra-1")?,
+                    weak_alias("tag", "cap-extra-2")?,
                 ],
                 actor: actor.clone(),
                 observed_at_unix: 320,
@@ -3640,7 +3796,7 @@ mod tests {
         // adjudicate_merge carrying exact MAX_ALIASES_PER_ASSET succeeds.
         let m_surv = asset_id(13)?;
         let m_ret = asset_id(14)?;
-        let surv_aliases: Vec<ExternalIdAlias> = (0..32)
+        let surv_aliases: Vec<VerifiedExternalIdAlias> = (0..32)
             .map(|i| {
                 if i == 0 {
                     auth_alias("cert-msurv-0", 100, None)
@@ -3648,8 +3804,8 @@ mod tests {
                     weak_alias("msurv", &format!("k-{i:02}"))
                 }
             })
-            .collect();
-        let ret_aliases: Vec<ExternalIdAlias> = (0..32)
+            .collect::<Result<Vec<_>, _>>()?;
+        let ret_aliases: Vec<VerifiedExternalIdAlias> = (0..32)
             .map(|i| {
                 if i == 0 {
                     auth_alias("cert-mret-0", 100, None)
@@ -3657,7 +3813,7 @@ mod tests {
                     weak_alias("mret", &format!("k-{i:02}"))
                 }
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: tenant.clone(),
             proposed_asset_id: m_surv.clone(),
@@ -3896,7 +4052,6 @@ mod tests {
             uniqueness_scope: AliasUniquenessScope::IssuerRealm,
             authority: AliasAuthority::AuthoritativeEnrolled,
             confidence_bps: crate::identity::MAX_CONFIDENCE_BPS,
-            caller_attested_verified: true,
             valid_from_unix: 100,
             valid_until_unix: None,
         }
@@ -3909,7 +4064,6 @@ mod tests {
             uniqueness_scope: AliasUniquenessScope::IssuerRealm,
             authority: AliasAuthority::AuthoritativeEnrolled,
             confidence_bps: crate::identity::MAX_CONFIDENCE_BPS,
-            caller_attested_verified: true,
             valid_from_unix: 100,
             valid_until_unix: None,
         }
@@ -3917,8 +4071,8 @@ mod tests {
         assert_ne!(k_a, k_b);
 
         // Weak/unverified alias sharing the same key never downgrades a verified authoritative alias
-        let verified_alias = auth_alias("cert-solid", 100, None);
-        let match_alias = auth_alias("cert-match", 100, None);
+        let verified_alias = auth_alias("cert-solid", 100, None)?;
+        let match_alias = auth_alias("cert-match", 100, None)?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a1.clone(),
@@ -3928,19 +4082,21 @@ mod tests {
             actor: actor.clone(),
             observed_at_unix: now,
         })?;
-        let weak_same_key = ExternalIdAlias {
-            namespace: "device-cert".to_owned(),
-            value: "cert-solid".to_owned(),
-            issuer: "dhcp-sensor".to_owned(),
-            realm: "campus-east".to_owned(),
-            uniqueness_scope: AliasUniquenessScope::TenantWide,
-            authority: AliasAuthority::WeakIdentifier,
-            confidence_bps: 5_000,
-            caller_attested_verified: false,
-            valid_from_unix: 100,
-            valid_until_unix: None,
-        };
-        let weak_extra = weak_alias("tag", "extra");
+        let weak_same_key = VerifiedExternalIdAlias::weak(
+            &t,
+            ExternalIdAlias {
+                namespace: "device-cert".to_owned(),
+                value: "cert-solid".to_owned(),
+                issuer: "dhcp-sensor".to_owned(),
+                realm: "campus-east".to_owned(),
+                uniqueness_scope: AliasUniquenessScope::TenantWide,
+                authority: AliasAuthority::WeakIdentifier,
+                confidence_bps: 5_000,
+                valid_from_unix: 100,
+                valid_until_unix: None,
+            },
+        )?;
+        let weak_extra = weak_alias("tag", "extra")?;
         // Match a1 via cert-match while sending a weak/unverified shadow of cert-solid: rejected fail-closed!
         assert!(matches!(
             store.correlate_or_register_asset(AssetObservationRequest {
@@ -3958,10 +4114,13 @@ mod tests {
         let cert_entry = stored_a1
             .aliases
             .iter()
-            .find(|a| a.namespace == "device-cert" && a.value == "cert-solid")
+            .find(|a| a.alias().namespace == "device-cert" && a.alias().value == "cert-solid")
             .ok_or("missing device-cert alias")?;
-        assert_eq!(cert_entry.authority, AliasAuthority::AuthoritativeEnrolled);
-        assert!(cert_entry.caller_attested_verified);
+        assert_eq!(
+            cert_entry.alias().authority,
+            AliasAuthority::AuthoritativeEnrolled
+        );
+        assert!(cert_entry.is_verified_authoritative());
 
         // Merge with carry_aliases upgrades weak alias on survivor when retired holds verified authoritative
         store.correlate_or_register_asset(AssetObservationRequest {
@@ -3985,26 +4144,31 @@ mod tests {
         let promoted = merged
             .aliases
             .iter()
-            .find(|a| a.namespace == "device-cert" && a.value == "cert-solid")
+            .find(|a| a.alias().namespace == "device-cert" && a.alias().value == "cert-solid")
             .ok_or("missing promoted alias")?;
-        assert_eq!(promoted.authority, AliasAuthority::AuthoritativeEnrolled);
-        assert!(promoted.caller_attested_verified);
+        assert_eq!(
+            promoted.alias().authority,
+            AliasAuthority::AuthoritativeEnrolled
+        );
+        assert!(promoted.is_verified_authoritative());
 
         // Reverse merge: survivor already holds verified authoritative cert-solid, retired holds weak cert-solid -> survivor keeps authoritative
         let a3 = asset_id(0xA3)?;
-        let weak_crypto_verified = ExternalIdAlias {
-            namespace: "device-cert".to_owned(),
-            value: "cert-solid".to_owned(),
-            issuer: "dhcp-sensor".to_owned(),
-            realm: "campus-east".to_owned(),
-            uniqueness_scope: AliasUniquenessScope::TenantWide,
-            authority: AliasAuthority::WeakIdentifier,
-            confidence_bps: 7_000,
-            caller_attested_verified: true,
-            valid_from_unix: 100,
-            valid_until_unix: None,
-        };
-        // Even with caller_attested_verified=true, WeakIdentifier never correlates as AuthoritativeEnrolled
+        let weak_crypto_verified = VerifiedExternalIdAlias::weak(
+            &t,
+            ExternalIdAlias {
+                namespace: "device-cert".to_owned(),
+                value: "cert-solid".to_owned(),
+                issuer: "dhcp-sensor".to_owned(),
+                realm: "campus-east".to_owned(),
+                uniqueness_scope: AliasUniquenessScope::TenantWide,
+                authority: AliasAuthority::WeakIdentifier,
+                confidence_bps: 7_000,
+                valid_from_unix: 100,
+                valid_until_unix: None,
+            },
+        )?;
+        // WeakIdentifier never correlates as AuthoritativeEnrolled
         let weak_outcome = store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a3.clone(),
@@ -4032,26 +4196,31 @@ mod tests {
         let kept_auth = merged_rev
             .aliases
             .iter()
-            .find(|a| a.namespace == "device-cert" && a.value == "cert-solid")
+            .find(|a| a.alias().namespace == "device-cert" && a.alias().value == "cert-solid")
             .ok_or("missing kept auth alias")?;
-        assert_eq!(kept_auth.authority, AliasAuthority::AuthoritativeEnrolled);
-        assert!(kept_auth.caller_attested_verified);
+        assert_eq!(
+            kept_auth.alias().authority,
+            AliasAuthority::AuthoritativeEnrolled
+        );
+        assert!(kept_auth.is_verified_authoritative());
 
-        // An authoritative observation MUST NOT match an existing asset whose same key is WeakIdentifier even if caller_attested_verified=true
+        // An authoritative observation MUST NOT match an existing asset whose same key is WeakIdentifier
         let a4 = asset_id(0xA4)?;
         let a5 = asset_id(0xA5)?;
-        let weak_verified_only = ExternalIdAlias {
-            namespace: "device-cert".to_owned(),
-            value: "cert-weak-verified".to_owned(),
-            issuer: "dhcp-sensor".to_owned(),
-            realm: "campus-east".to_owned(),
-            uniqueness_scope: AliasUniquenessScope::TenantWide,
-            authority: AliasAuthority::WeakIdentifier,
-            confidence_bps: 7_500,
-            caller_attested_verified: true,
-            valid_from_unix: 100,
-            valid_until_unix: None,
-        };
+        let weak_verified_only = VerifiedExternalIdAlias::weak(
+            &t,
+            ExternalIdAlias {
+                namespace: "device-cert".to_owned(),
+                value: "cert-weak-verified".to_owned(),
+                issuer: "dhcp-sensor".to_owned(),
+                realm: "campus-east".to_owned(),
+                uniqueness_scope: AliasUniquenessScope::TenantWide,
+                authority: AliasAuthority::WeakIdentifier,
+                confidence_bps: 7_500,
+                valid_from_unix: 100,
+                valid_until_unix: None,
+            },
+        )?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a4.clone(),
@@ -4066,7 +4235,7 @@ mod tests {
             proposed_asset_id: a5.clone(),
             display_name: "True Authoritative Asset".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-weak-verified", 100, None)],
+            aliases: vec![auth_alias("cert-weak-verified", 100, None)?],
             actor: actor.clone(),
             observed_at_unix: now + 46,
         })?;
@@ -4079,30 +4248,34 @@ mod tests {
 
         // Weak-onto-weak merge preserves survivor's weak alias metadata rather than overwriting with retired's weak alias
         let a6 = asset_id(0xA6)?;
-        let survivor_weak = ExternalIdAlias {
-            namespace: "tag".to_owned(),
-            value: "shared-weak".to_owned(),
-            issuer: "survivor-sensor".to_owned(),
-            realm: "campus-east".to_owned(),
-            uniqueness_scope: AliasUniquenessScope::TenantWide,
-            authority: AliasAuthority::WeakIdentifier,
-            confidence_bps: 9_000,
-            caller_attested_verified: false,
-            valid_from_unix: 100,
-            valid_until_unix: None,
-        };
-        let retired_weak = ExternalIdAlias {
-            namespace: "tag".to_owned(),
-            value: "shared-weak".to_owned(),
-            issuer: "retired-sensor".to_owned(),
-            realm: "campus-west".to_owned(),
-            uniqueness_scope: AliasUniquenessScope::TenantWide,
-            authority: AliasAuthority::WeakIdentifier,
-            confidence_bps: 1_000,
-            caller_attested_verified: false,
-            valid_from_unix: 100,
-            valid_until_unix: None,
-        };
+        let survivor_weak = VerifiedExternalIdAlias::weak(
+            &t,
+            ExternalIdAlias {
+                namespace: "tag".to_owned(),
+                value: "shared-weak".to_owned(),
+                issuer: "survivor-sensor".to_owned(),
+                realm: "campus-east".to_owned(),
+                uniqueness_scope: AliasUniquenessScope::TenantWide,
+                authority: AliasAuthority::WeakIdentifier,
+                confidence_bps: 9_000,
+                valid_from_unix: 100,
+                valid_until_unix: None,
+            },
+        )?;
+        let retired_weak = VerifiedExternalIdAlias::weak(
+            &t,
+            ExternalIdAlias {
+                namespace: "tag".to_owned(),
+                value: "shared-weak".to_owned(),
+                issuer: "retired-sensor".to_owned(),
+                realm: "campus-west".to_owned(),
+                uniqueness_scope: AliasUniquenessScope::TenantWide,
+                authority: AliasAuthority::WeakIdentifier,
+                confidence_bps: 1_000,
+                valid_from_unix: 100,
+                valid_until_unix: None,
+            },
+        )?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a6.clone(),
@@ -4134,10 +4307,10 @@ mod tests {
         let preserved_weak = weak_merged
             .aliases
             .iter()
-            .find(|a| a.namespace == "tag" && a.value == "shared-weak")
+            .find(|a| a.alias().namespace == "tag" && a.alias().value == "shared-weak")
             .ok_or("missing preserved weak alias")?;
-        assert_eq!(preserved_weak.issuer, "survivor-sensor");
-        assert_eq!(preserved_weak.confidence_bps, 9_000);
+        assert_eq!(preserved_weak.alias().issuer, "survivor-sensor");
+        assert_eq!(preserved_weak.alias().confidence_bps, 9_000);
         assert_ne!(a4, a5);
         Ok(())
     }
@@ -4155,7 +4328,7 @@ mod tests {
             proposed_asset_id: a1.clone(),
             display_name: "Time Host".to_owned(),
             hostname: Some("time.hospital.example".to_owned()),
-            aliases: vec![auth_alias("cert-time", base - 100, None)],
+            aliases: vec![auth_alias("cert-time", base - 100, None)?],
             actor,
             observed_at_unix: base - 100,
         })?;
@@ -4463,7 +4636,7 @@ mod tests {
                 proposed_asset_id: id.clone(),
                 display_name: format!("Host {cert}"),
                 hostname: None,
-                aliases: vec![auth_alias(cert, now - 100, None)],
+                aliases: vec![auth_alias(cert, now - 100, None)?],
                 actor: actor.clone(),
                 observed_at_unix: now - 100,
             })?;
@@ -4476,9 +4649,9 @@ mod tests {
             display_name: "Three-Way Collision".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("c-1", now, None),
-                auth_alias("c-2", now, None),
-                auth_alias("c-3", now, None),
+                auth_alias("c-1", now, None)?,
+                auth_alias("c-2", now, None)?,
+                auth_alias("c-3", now, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: now,
@@ -4490,11 +4663,16 @@ mod tests {
 
         // Upsert safety profile on quarantined asset fails closed
         assert!(matches!(
-            store.upsert_safety_profile(sample_profile(
-                t.clone(),
-                a1.clone(),
-                DeviceCriticality::Standard,
+            store.upsert_safety_profile(profile_update_request(
+                sample_profile(
+                    t.clone(),
+                    a1.clone(),
+                    DeviceCriticality::Standard,
+                    actor.clone(),
+                ),
                 actor.clone(),
+                now + 5,
+                Some(principal("safety-approver@hospital.example")?),
             )),
             Err(InventoryError::AssetQuarantined(_))
         ));
@@ -4560,11 +4738,16 @@ mod tests {
 
         // Upsert safety profile on Retired asset (a2) fails closed
         assert!(matches!(
-            store.upsert_safety_profile(sample_profile(
-                t.clone(),
-                a2.clone(),
-                DeviceCriticality::Standard,
+            store.upsert_safety_profile(profile_update_request(
+                sample_profile(
+                    t.clone(),
+                    a2.clone(),
+                    DeviceCriticality::Standard,
+                    actor.clone(),
+                ),
                 actor.clone(),
+                now + 17,
+                Some(principal("safety-approver@hospital.example")?),
             )),
             Err(InventoryError::AssetInactive(_))
         ));
@@ -4578,7 +4761,7 @@ mod tests {
                 kind: LifecycleReconciliationKind::Reimage,
                 successor_display_name: "From Retired".to_owned(),
                 successor_hostname: None,
-                successor_aliases: vec![auth_alias("c-new", now + 17, None)],
+                successor_aliases: vec![auth_alias("c-new", now + 17, None)?],
                 actor: actor.clone(),
                 occurred_at_unix: now + 17,
                 reason: "Invalid reconcile of retired".to_owned(),
@@ -4611,7 +4794,7 @@ mod tests {
                 proposed_asset_id: id.clone(),
                 display_name: format!("Q-{cert}"),
                 hostname: None,
-                aliases: vec![auth_alias(cert, q_now - 100, None)],
+                aliases: vec![auth_alias(cert, q_now - 100, None)?],
                 actor: actor.clone(),
                 observed_at_unix: q_now - 50,
             })?;
@@ -4623,10 +4806,10 @@ mod tests {
             display_name: "Q-Four".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("q-c1", q_now, None),
-                auth_alias("q-c2", q_now, None),
-                auth_alias("q-c3", q_now, None),
-                auth_alias("q-c4", q_now, None),
+                auth_alias("q-c1", q_now, None)?,
+                auth_alias("q-c2", q_now, None)?,
+                auth_alias("q-c3", q_now, None)?,
+                auth_alias("q-c4", q_now, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: q_now,
@@ -4665,16 +4848,15 @@ mod tests {
         );
 
         // Add external active asset q_ext carrying an expired alias AND a weak alias
-        let mut q_ext_weak = weak_alias("tag", "ext-tag");
-        q_ext_weak.caller_attested_verified = false;
-        let q_ext_expired = auth_alias("q-c1", q_now - 100, Some(q_now));
+        let q_ext_weak = weak_alias("tag", "ext-tag")?;
+        let q_ext_expired = auth_alias("q-c1", q_now - 100, Some(q_now))?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: q_ext,
             display_name: "External Active".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("q-ext-only", q_now - 100, None),
+                auth_alias("q-ext-only", q_now - 100, None)?,
                 q_ext_expired,
                 q_ext_weak,
             ],
@@ -4704,8 +4886,8 @@ mod tests {
             display_name: "R1".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("r-c1", r_now - 50, None),
-                auth_alias("r-exp", r_now - 50, Some(r_now)),
+                auth_alias("r-c1", r_now - 50, None)?,
+                auth_alias("r-exp", r_now - 50, Some(r_now))?,
             ],
             actor: actor.clone(),
             observed_at_unix: r_now - 20,
@@ -4716,8 +4898,8 @@ mod tests {
             display_name: "R2".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("r-c2", r_now - 50, None),
-                auth_alias("r-shared", r_now + 2, Some(r_now + 20)),
+                auth_alias("r-c2", r_now - 50, None)?,
+                auth_alias("r-shared", r_now + 2, Some(r_now + 20))?,
             ],
             actor: actor.clone(),
             observed_at_unix: r_now - 20,
@@ -4728,8 +4910,8 @@ mod tests {
             display_name: "R-Collide".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("r-c1", r_now, None),
-                auth_alias("r-c2", r_now, None),
+                auth_alias("r-c1", r_now, None)?,
+                auth_alias("r-c2", r_now, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: r_now,
@@ -4741,9 +4923,9 @@ mod tests {
             display_name: "R3-NonPeer".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("r-c3", r_now - 50, None),
-                auth_alias("r-exp", r_now - 50, None),
-                auth_alias("r-shared", r_now - 50, None),
+                auth_alias("r-c3", r_now - 50, None)?,
+                auth_alias("r-exp", r_now - 50, None)?,
+                auth_alias("r-shared", r_now - 50, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: r_now + 1,
@@ -4768,8 +4950,8 @@ mod tests {
             display_name: "S1".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("s-c1", r_now - 50, None),
-                auth_alias("r-exp", r_now - 50, Some(r_now)),
+                auth_alias("s-c1", r_now - 50, None)?,
+                auth_alias("r-exp", r_now - 50, Some(r_now))?,
             ],
             actor: actor.clone(),
             observed_at_unix: r_now + 5,
@@ -4779,7 +4961,7 @@ mod tests {
             proposed_asset_id: s2.clone(),
             display_name: "S2".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("s-c2", r_now - 50, None)],
+            aliases: vec![auth_alias("s-c2", r_now - 50, None)?],
             actor: actor.clone(),
             observed_at_unix: r_now + 5,
         })?;
@@ -4789,8 +4971,8 @@ mod tests {
             display_name: "S-Collide".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("s-c1", r_now + 6, None),
-                auth_alias("s-c2", r_now + 6, None),
+                auth_alias("s-c1", r_now + 6, None)?,
+                auth_alias("s-c2", r_now + 6, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: r_now + 6,
@@ -4813,7 +4995,7 @@ mod tests {
             proposed_asset_id: a4.clone(),
             display_name: "Host 4".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("c-4", now + 25, None)],
+            aliases: vec![auth_alias("c-4", now + 25, None)?],
             actor: actor.clone(),
             observed_at_unix: now + 25,
         })?;
@@ -4823,8 +5005,8 @@ mod tests {
             display_name: "Clash 1-4".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("c-1", now + 26, None),
-                auth_alias("c-4", now + 26, None),
+                auth_alias("c-1", now + 26, None)?,
+                auth_alias("c-4", now + 26, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: now + 26,
@@ -5114,7 +5296,7 @@ mod tests {
                 proposed_asset_id: id.clone(),
                 display_name: name.to_owned(),
                 hostname: None,
-                aliases: vec![auth_alias(&format!("cert-{name}"), now, None)],
+                aliases: vec![auth_alias(&format!("cert-{name}"), now, None)?],
                 actor: actor.clone(),
                 observed_at_unix: now,
             })?;
@@ -5338,7 +5520,7 @@ mod tests {
             proposed_asset_id: live_other.clone(),
             display_name: "Other Live".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-live-other", now - 100, None)],
+            aliases: vec![auth_alias("cert-live-other", now - 100, None)?],
             actor: actor.clone(),
             observed_at_unix: now - 50,
         })?;
@@ -5347,7 +5529,7 @@ mod tests {
             proposed_asset_id: pred.clone(),
             display_name: "Predecessor".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-pred", now - 100, None)],
+            aliases: vec![auth_alias("cert-pred", now - 100, None)?],
             actor: actor.clone(),
             observed_at_unix: now - 50,
         })?;
@@ -5371,7 +5553,7 @@ mod tests {
                     kind,
                     successor_display_name: "Colliding Successor".to_owned(),
                     successor_hostname: None,
-                    successor_aliases: vec![auth_alias("cert-live-other", now - 10, None)],
+                    successor_aliases: vec![auth_alias("cert-live-other", now - 10, None)?],
                     actor: actor.clone(),
                     occurred_at_unix: now,
                     reason: "Collision probe".to_owned(),
@@ -5398,7 +5580,7 @@ mod tests {
                     kind,
                     successor_display_name: "Pred Alias Clone".to_owned(),
                     successor_hostname: None,
-                    successor_aliases: vec![auth_alias("cert-pred", now - 10, None)],
+                    successor_aliases: vec![auth_alias("cert-pred", now - 10, None)?],
                     actor: actor.clone(),
                     occurred_at_unix: now,
                     reason: "Self alias reuse on non-retiring kind".to_owned(),
@@ -5418,7 +5600,7 @@ mod tests {
             proposed_asset_id: surv_active.clone(),
             display_name: "Active Survivor".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-surv-act", now - 50, None)],
+            aliases: vec![auth_alias("cert-surv-act", now - 50, None)?],
             actor: actor.clone(),
             observed_at_unix: now - 20,
         })?;
@@ -5428,8 +5610,8 @@ mod tests {
             display_name: "Retired Carrier".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("cert-ret-src", now - 50, None),
-                auth_alias("cert-delayed-clash", now + 20, Some(now + 200)),
+                auth_alias("cert-ret-src", now - 50, None)?,
+                auth_alias("cert-delayed-clash", now + 20, Some(now + 200))?,
             ],
             actor: actor.clone(),
             observed_at_unix: now - 20,
@@ -5440,8 +5622,8 @@ mod tests {
             display_name: "Third Active Peer".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("cert-third", now - 50, None),
-                auth_alias("cert-delayed-clash", now - 10, None),
+                auth_alias("cert-third", now - 50, None)?,
+                auth_alias("cert-delayed-clash", now - 10, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: now,
@@ -5820,7 +6002,7 @@ mod tests {
                 proposed_asset_id: id,
                 display_name: format!("Host-{idx:04}"),
                 hostname: None,
-                aliases: vec![auth_alias(&format!("cert-scale-{idx:04}"), now - 10, None)],
+                aliases: vec![auth_alias(&format!("cert-scale-{idx:04}"), now - 10, None)?],
                 actor: actor.clone(),
                 observed_at_unix: now,
             })?;
@@ -5913,25 +6095,27 @@ mod tests {
         for idx in 0..MAX_TENANTS {
             let tid = TenantId::parse(&format!("10000000-0000-4000-8000-{idx:012x}"))?;
             let aid = AssetId::parse(&format!("20000000-0000-4000-8000-{idx:012x}"))?;
+            let alias = auth_alias_for(&tid, "c", now, None)?;
             multi_store.correlate_or_register_asset(AssetObservationRequest {
                 tenant_id: tid,
                 proposed_asset_id: aid,
                 display_name: "T".to_owned(),
                 hostname: None,
-                aliases: vec![auth_alias("c", now, None)],
+                aliases: vec![alias],
                 actor: actor.clone(),
                 observed_at_unix: now,
             })?;
         }
         let over_tid = TenantId::parse("10000000-0000-4000-8000-ffffffffffff")?;
         let over_aid = AssetId::parse("20000000-0000-4000-8000-ffffffffffff")?;
+        let over_alias = auth_alias_for(&over_tid, "c", now, None)?;
         assert!(matches!(
             multi_store.correlate_or_register_asset(AssetObservationRequest {
                 tenant_id: over_tid,
                 proposed_asset_id: over_aid,
                 display_name: "Over".to_owned(),
                 hostname: None,
-                aliases: vec![auth_alias("c", now, None)],
+                aliases: vec![over_alias],
                 actor,
                 observed_at_unix: now,
             }),
@@ -5978,9 +6162,9 @@ mod tests {
         let a_src = asset_id(0x73)?;
         let a_peer = asset_id(0x74)?;
         let a_split = asset_id(0x75)?;
-        let delayed_shared = auth_alias("cert-split-overlap", now + 1_000, Some(now + 5_000));
-        let keep_alias = auth_alias("cert-src-keep", now - 10, None);
-        let peer_shared = auth_alias("cert-split-overlap", now - 10, Some(now + 5_000));
+        let delayed_shared = auth_alias("cert-split-overlap", now + 1_000, Some(now + 5_000))?;
+        let keep_alias = auth_alias("cert-src-keep", now - 10, None)?;
+        let peer_shared = auth_alias("cert-split-overlap", now - 10, Some(now + 5_000))?;
 
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
@@ -6301,14 +6485,14 @@ mod tests {
         let a_other_live = asset_id(0x87)?;
 
         // Seed collision between a_surv and both a_peer1 & a_peer2 via a 3-way correlation.
-        let shared_orig = auth_alias("cert-orig-collision", now - 50, None);
+        let shared_orig = auth_alias("cert-orig-collision", now - 50, None)?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a_surv.clone(),
             display_name: "Surv".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("cert-surv-only", now - 50, None),
+                auth_alias("cert-surv-only", now - 50, None)?,
                 shared_orig.clone(),
             ],
             actor: actor.clone(),
@@ -6316,7 +6500,7 @@ mod tests {
         })?;
         // Register a_peer1 with an alias that activates at now+100 so initial registration succeeds,
         // then trigger collision at now+200 via a_peer2 sharing both a_surv and a_peer1 aliases.
-        let p1_alias = auth_alias("cert-p1-only", now - 50, None);
+        let p1_alias = auth_alias("cert-p1-only", now - 50, None)?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a_peer1.clone(),
@@ -6326,7 +6510,7 @@ mod tests {
             actor: actor.clone(),
             observed_at_unix: now,
         })?;
-        let p2_alias = auth_alias("cert-p2-only", now - 50, None);
+        let p2_alias = auth_alias("cert-p2-only", now - 50, None)?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a_peer2.clone(),
@@ -6364,7 +6548,7 @@ mod tests {
             proposed_asset_id: a_ret1.clone(),
             display_name: "Ret1".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-ret1", now - 50, None)],
+            aliases: vec![auth_alias("cert-ret1", now - 50, None)?],
             actor: actor.clone(),
             observed_at_unix: now + 20,
         })?;
@@ -6413,7 +6597,7 @@ mod tests {
             new_display_name: "SplitFromQuarantined".to_owned(),
             new_hostname: None,
             moved_alias_keys: BTreeSet::from([
-                auth_alias("cert-ret1", now - 50, None).collision_key()
+                auth_alias("cert-ret1", now - 50, None)?.collision_key()
             ]),
             actor: actor.clone(),
             occurred_at_unix: now + 40,
@@ -6434,13 +6618,16 @@ mod tests {
         // Merge an asset carrying a newly-active colliding alias into already-quarantined a_surv:
         // survivor's quarantine_reason updates to the collision detail, and NO duplicate quarantine
         // event is emitted for a_surv (only for the newly quarantined active peer a_other_live).
-        let delayed_collision = auth_alias("cert-delayed-merge-hit", now + 100, None);
+        let delayed_collision = auth_alias("cert-delayed-merge-hit", now + 100, None)?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a_ret2.clone(),
             display_name: "Ret2".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-ret2-active", now, None), delayed_collision],
+            aliases: vec![
+                auth_alias("cert-ret2-active", now, None)?,
+                delayed_collision,
+            ],
             actor: actor.clone(),
             observed_at_unix: now + 45,
         })?;
@@ -6449,7 +6636,7 @@ mod tests {
             proposed_asset_id: a_other_live.clone(),
             display_name: "OtherLive".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-delayed-merge-hit", now + 40, None)],
+            aliases: vec![auth_alias("cert-delayed-merge-hit", now + 40, None)?],
             actor: actor.clone(),
             observed_at_unix: now + 45,
         })?;
@@ -6483,14 +6670,14 @@ mod tests {
         let a_exp_src = asset_id(0x8a)?;
         let a_exp_live = asset_id(0x8b)?;
         let a_exp_child = asset_id(0x8c)?;
-        let exp_alias = auth_alias("cert-expired-overlap", now - 100, Some(now - 10));
+        let exp_alias = auth_alias("cert-expired-overlap", now - 100, Some(now - 10))?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a_exp_src.clone(),
             display_name: "ExpSrc".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("cert-exp-keep", now - 100, None),
+                auth_alias("cert-exp-keep", now - 100, None)?,
                 exp_alias.clone(),
             ],
             actor: actor.clone(),
@@ -6501,7 +6688,7 @@ mod tests {
             proposed_asset_id: a_exp_live.clone(),
             display_name: "ExpLive".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-expired-overlap", now - 5, None)],
+            aliases: vec![auth_alias("cert-expired-overlap", now - 5, None)?],
             actor: actor.clone(),
             observed_at_unix: now,
         })?;
@@ -6523,13 +6710,13 @@ mod tests {
         // holds an expired alias overlapping a_exp_live succeeds at now + 250.
         let a_clr_q = asset_id(0x8d)?;
         let a_clr_peer = asset_id(0x8e)?;
-        let clr_shared = auth_alias("cert-clr-exp", now, Some(now + 10));
+        let clr_shared = auth_alias("cert-clr-exp", now, Some(now + 10))?;
         store.correlate_or_register_asset(AssetObservationRequest {
             tenant_id: t.clone(),
             proposed_asset_id: a_clr_q.clone(),
             display_name: "ClrQ".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-clr-a", now, None), clr_shared.clone()],
+            aliases: vec![auth_alias("cert-clr-a", now, None)?, clr_shared.clone()],
             actor: actor.clone(),
             observed_at_unix: now + 1,
         })?;
@@ -6538,7 +6725,7 @@ mod tests {
             proposed_asset_id: a_clr_peer.clone(),
             display_name: "ClrPeer".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-clr-b", now, None)],
+            aliases: vec![auth_alias("cert-clr-b", now, None)?],
             actor: actor.clone(),
             observed_at_unix: now + 1,
         })?;
@@ -6548,8 +6735,8 @@ mod tests {
             display_name: "ClrTrig".to_owned(),
             hostname: None,
             aliases: vec![
-                auth_alias("cert-clr-a", now, None),
-                auth_alias("cert-clr-b", now, None),
+                auth_alias("cert-clr-a", now, None)?,
+                auth_alias("cert-clr-b", now, None)?,
             ],
             actor: actor.clone(),
             observed_at_unix: now + 2,
@@ -6560,7 +6747,7 @@ mod tests {
             proposed_asset_id: asset_id(0x90)?,
             display_name: "ClrActiveHolder".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-clr-exp", now + 20, None)],
+            aliases: vec![auth_alias("cert-clr-exp", now + 20, None)?],
             actor: actor.clone(),
             observed_at_unix: now + 25,
         })?;
@@ -6581,7 +6768,7 @@ mod tests {
             proposed_asset_id: a_exp_src.clone(),
             display_name: "Hub".to_owned(),
             hostname: None,
-            aliases: vec![auth_alias("cert-hub", now, None)],
+            aliases: vec![auth_alias("cert-hub", now, None)?],
             actor,
             observed_at_unix: now,
         })?;
@@ -6642,7 +6829,7 @@ mod tests {
             proposed_asset_id: a_ev.clone(),
             display_name: "ward-ev-01".to_owned(),
             hostname: Some("ward-ev-01.hospital.example".to_owned()),
-            aliases: vec![auth_alias("cert-ev-01", 1_797_000_000, None)],
+            aliases: vec![auth_alias("cert-ev-01", 1_797_000_000, None)?],
             actor: actor.clone(),
             observed_at_unix: 1_797_000_100,
         })?;
@@ -6740,7 +6927,7 @@ mod tests {
             proposed_asset_id: a_ooo.clone(),
             display_name: "newer-name-2000".to_owned(),
             hostname: Some("newer-2000.hospital.example".to_owned()),
-            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)?],
             actor: actor.clone(),
             observed_at_unix: 2_000,
         })?;
@@ -6750,7 +6937,7 @@ mod tests {
             proposed_asset_id: asset_id(0x93)?,
             display_name: "stale-name-1000".to_owned(),
             hostname: Some("stale-1000.hospital.example".to_owned()),
-            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)?],
             actor: actor.clone(),
             observed_at_unix: 1_000,
         })?;
@@ -6777,7 +6964,7 @@ mod tests {
             proposed_asset_id: asset_id(0x94)?,
             display_name: "same-ts-name-2000".to_owned(),
             hostname: Some("same-ts-2000.hospital.example".to_owned()),
-            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)?],
             actor: actor.clone(),
             observed_at_unix: 2_000,
         })?;
@@ -6798,7 +6985,7 @@ mod tests {
             proposed_asset_id: asset_id(0x95)?,
             display_name: "fresh-name-2500".to_owned(),
             hostname: Some("fresh-2500.hospital.example".to_owned()),
-            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)?],
             actor: actor.clone(),
             observed_at_unix: 2_500,
         })?;
@@ -6836,7 +7023,7 @@ mod tests {
             proposed_asset_id: asset_id(0x96)?,
             display_name: "older-than-snapshot".to_owned(),
             hostname: Some("older-than-snapshot.hospital.example".to_owned()),
-            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)],
+            aliases: vec![auth_alias("cert-ooo-01", 1_000, None)?],
             actor,
             observed_at_unix: 1_797_069_000,
         })?;
@@ -7152,6 +7339,1002 @@ mod tests {
             SafetyDecision::Allow
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions() -> TestResult
+    {
+        let mut store = InMemoryInventoryStore::new();
+        let t = tenant_a()?;
+        let a1 = asset_id(0xD1)?;
+        let actor = principal("collector@hospital.example")?;
+        let verifier = AcceptingAliasAttestationVerifier {
+            expected_ref: "enroll-alias-proof-alpha",
+        };
+
+        let make_auth = |valid_until: Option<u64>,
+                         confidence_bps: u16|
+         -> Result<VerifiedExternalIdAlias, Box<dyn std::error::Error>> {
+            let mut raw = raw_auth_alias("cert-monotonic", 900, valid_until);
+            raw.confidence_bps = confidence_bps;
+            Ok(VerifiedExternalIdAlias::verify_authoritative(
+                &t,
+                raw,
+                "enroll-alias-proof-alpha",
+                &verifier,
+            )?)
+        };
+        let make_weak = |value: &str,
+                         confidence_bps: u16|
+         -> Result<VerifiedExternalIdAlias, Box<dyn std::error::Error>> {
+            let mut raw = raw_weak_alias("tag", value);
+            raw.confidence_bps = confidence_bps;
+            Ok(VerifiedExternalIdAlias::weak(&t, raw)?)
+        };
+
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: a1.clone(),
+            display_name: "Monotonic Host".to_owned(),
+            hostname: Some("mono.hospital.example".to_owned()),
+            aliases: vec![make_auth(Some(2_000), 10_000)?],
+            actor: actor.clone(),
+            observed_at_unix: 1_000,
+        })?;
+
+        // Newer observation renews validity window to 5_000 and attaches tag/fresh
+        let renewed = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0xD2)?,
+            display_name: "Monotonic Host".to_owned(),
+            hostname: Some("mono.hospital.example".to_owned()),
+            aliases: vec![make_auth(Some(5_000), 9_800)?, make_weak("fresh", 9_000)?],
+            actor: actor.clone(),
+            observed_at_unix: 1_200,
+        })?;
+        assert_eq!(
+            renewed,
+            CorrelationOutcome::MatchedExisting {
+                asset_id: a1.clone()
+            }
+        );
+        let hist_after_renew = store.identity_history(&t, &a1)?;
+        assert_eq!(hist_after_renew.len(), 2);
+        assert_eq!(
+            hist_after_renew[1].action,
+            IdentityHistoryAction::AliasesUpdated
+        );
+        assert_eq!(hist_after_renew[1].occurred_at_unix, 1_200);
+
+        // Delayed observation (t=1_100 < 1_200) with shorter validity, lower confidence, and stale tag
+        let delayed = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0xD3)?,
+            display_name: "Stale Name".to_owned(),
+            hostname: Some("stale.hospital.example".to_owned()),
+            aliases: vec![
+                make_auth(Some(1_150), 5_000)?,
+                make_weak("fresh", 2_000)?,
+                make_weak("stale-delayed", 8_000)?,
+            ],
+            actor: actor.clone(),
+            observed_at_unix: 1_100,
+        })?;
+        assert_eq!(
+            delayed,
+            CorrelationOutcome::MatchedExisting {
+                asset_id: a1.clone()
+            }
+        );
+
+        let stored = store.get_asset(&t, &a1)?.ok_or("missing a1")?;
+        assert_eq!(stored.display_name, "Monotonic Host");
+        assert_eq!(stored.updated_at_unix, 1_200);
+        assert_eq!(stored.last_seen_unix, Some(1_200));
+        assert_eq!(stored.aliases.len(), 2);
+        let stored_cert = stored
+            .aliases
+            .iter()
+            .find(|a| a.alias().value == "cert-monotonic")
+            .ok_or("missing cert-monotonic")?;
+        assert_eq!(stored_cert.alias().valid_until_unix, Some(5_000));
+        assert_eq!(stored_cert.alias().confidence_bps, 9_800);
+        let stored_fresh = stored
+            .aliases
+            .iter()
+            .find(|a| a.alias().value == "fresh")
+            .ok_or("missing fresh")?;
+        assert_eq!(stored_fresh.alias().confidence_bps, 9_000);
+        assert_eq!(store.identity_history(&t, &a1)?.len(), 2);
+
+        // Observation at t=1_500 (past delayed expiry 1_150, before renewed 5_000) still matches a1
+        let later = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0xD4)?,
+            display_name: "Monotonic Host".to_owned(),
+            hostname: Some("mono.hospital.example".to_owned()),
+            aliases: vec![make_auth(Some(5_000), 9_800)?],
+            actor: actor.clone(),
+            observed_at_unix: 1_500,
+        })?;
+        assert_eq!(
+            later,
+            CorrelationOutcome::MatchedExisting {
+                asset_id: a1.clone()
+            }
+        );
+
+        // Observation at exact equal timestamp (t=1_500) updates existing cert alias metadata
+        let same_ts = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0xD5)?,
+            display_name: "Monotonic Host".to_owned(),
+            hostname: Some("mono.hospital.example".to_owned()),
+            aliases: vec![
+                make_auth(Some(6_000), 9_900)?,
+                make_weak("at-equal-ts", 7_000)?,
+            ],
+            actor,
+            observed_at_unix: 1_500,
+        })?;
+        assert_eq!(
+            same_ts,
+            CorrelationOutcome::MatchedExisting {
+                asset_id: a1.clone()
+            }
+        );
+        let updated = store.get_asset(&t, &a1)?.ok_or("missing a1")?;
+        assert_eq!(updated.aliases.len(), 3);
+        let updated_cert = updated
+            .aliases
+            .iter()
+            .find(|a| a.alias().value == "cert-monotonic")
+            .ok_or("missing updated cert")?;
+        assert_eq!(updated_cert.alias().valid_until_unix, Some(6_000));
+        assert_eq!(store.identity_history(&t, &a1)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn matched_alias_mutation_audit_trail_and_history_capacity_fail_closed() -> TestResult {
+        let mut store = InMemoryInventoryStore::new();
+        let t = tenant_a()?;
+        let a1 = asset_id(0xD6)?;
+        let actor = principal("collector@hospital.example")?;
+        let base = 1_700_000_000u64;
+
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: a1.clone(),
+            display_name: "Audit Host".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias("cert-audit", base, Some(base + 10_000))?],
+            actor: actor.clone(),
+            observed_at_unix: base,
+        })?;
+
+        // Identical re-observation does not append a spurious AliasesUpdated history entry
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0xD7)?,
+            display_name: "Audit Host".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias("cert-audit", base, Some(base + 10_000))?],
+            actor: actor.clone(),
+            observed_at_unix: base + 1,
+        })?;
+        assert_eq!(store.identity_history(&t, &a1)?.len(), 1);
+
+        // Fill identity history to exact MAX_HISTORY_PER_ASSET via distinct validity renewals
+        for i in 1..MAX_HISTORY_PER_ASSET {
+            let step = u64::try_from(i)?;
+            let ts = base + 10 + step;
+            store.correlate_or_register_asset(AssetObservationRequest {
+                tenant_id: t.clone(),
+                proposed_asset_id: asset_id(0xD8)?,
+                display_name: "Audit Host".to_owned(),
+                hostname: None,
+                aliases: vec![auth_alias("cert-audit", base, Some(base + 20_000 + step))?],
+                actor: actor.clone(),
+                observed_at_unix: ts,
+            })?;
+        }
+        let full_hist = store.identity_history(&t, &a1)?;
+        assert_eq!(full_hist.len(), MAX_HISTORY_PER_ASSET);
+        assert_eq!(full_hist[1].action, IdentityHistoryAction::AliasesUpdated);
+        assert!(full_hist[1].detail.contains("device-cert"));
+
+        let last_ts = base + 10 + u64::try_from(MAX_HISTORY_PER_ASSET)? - 1;
+        // Identical re-observation still succeeds when history is full (no history write needed)
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0xD9)?,
+            display_name: "Audit Host".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias(
+                "cert-audit",
+                base,
+                Some(base + 20_000 + u64::try_from(MAX_HISTORY_PER_ASSET)? - 1),
+            )?],
+            actor: actor.clone(),
+            observed_at_unix: last_ts + 1,
+        })?;
+
+        // Mutating aliases when history is full fails closed atomically BEFORE mutating asset
+        let overflow = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: asset_id(0xDA)?,
+            display_name: "Should Not Commit".to_owned(),
+            hostname: None,
+            aliases: vec![
+                auth_alias(
+                    "cert-audit",
+                    base,
+                    Some(base + 20_000 + u64::try_from(MAX_HISTORY_PER_ASSET)? - 1),
+                )?,
+                weak_alias("tag", "overflow-tag")?,
+            ],
+            actor,
+            observed_at_unix: last_ts + 5,
+        });
+        assert!(matches!(
+            overflow,
+            Err(InventoryError::LimitExceeded {
+                limit: "asset.history",
+                ..
+            })
+        ));
+        let unchanged = store.get_asset(&t, &a1)?.ok_or("missing a1")?;
+        assert_eq!(unchanged.aliases.len(), 1);
+        assert_eq!(unchanged.display_name, "Audit Host");
+        assert_eq!(unchanged.updated_at_unix, last_ts + 1);
+        assert_eq!(unchanged.last_seen_unix, Some(last_ts + 1));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_external_id_alias_witness_guards_and_cross_tenant_rejection() -> TestResult {
+        let t_a = tenant_a()?;
+        let t_b = tenant_b()?;
+        let nil_tenant = TenantId::parse("00000000-0000-0000-0000-000000000000")?;
+        let accept = AcceptingAliasAttestationVerifier {
+            expected_ref: "enroll-sig-01",
+        };
+        let reject = RejectingAliasAttestationVerifier;
+
+        // Authoritative verification rejects nil tenant, weak authority, blank evidence, and rejecting verifier
+        assert!(matches!(
+            VerifiedExternalIdAlias::verify_authoritative(
+                &nil_tenant,
+                raw_auth_alias("cert-1", 100, None),
+                "enroll-sig-01",
+                &accept,
+            ),
+            Err(InventoryError::NilTenant)
+        ));
+        assert!(matches!(
+            VerifiedExternalIdAlias::verify_authoritative(
+                &t_a,
+                raw_weak_alias("hostname", "ws-1"),
+                "enroll-sig-01",
+                &accept,
+            ),
+            Err(InventoryError::InvalidField {
+                field: "alias.authority",
+                ..
+            })
+        ));
+        assert!(matches!(
+            VerifiedExternalIdAlias::verify_authoritative(
+                &t_a,
+                raw_auth_alias("cert-1", 100, None),
+                "   ",
+                &accept,
+            ),
+            Err(InventoryError::InvalidField {
+                field: "alias.auth_evidence_ref",
+                ..
+            })
+        ));
+        assert!(matches!(
+            VerifiedExternalIdAlias::verify_authoritative(
+                &t_a,
+                raw_auth_alias("cert-1", 100, None),
+                "wrong-ref",
+                &accept,
+            ),
+            Err(InventoryError::UnauthenticatedIngest)
+        ));
+        assert!(matches!(
+            VerifiedExternalIdAlias::verify_authoritative(
+                &t_a,
+                raw_auth_alias("cert-1", 100, None),
+                "enroll-sig-01",
+                &reject,
+            ),
+            Err(InventoryError::UnauthenticatedIngest)
+        ));
+
+        let verified = VerifiedExternalIdAlias::verify_authoritative(
+            &t_a,
+            raw_auth_alias("cert-1", 100, Some(200)),
+            "enroll-sig-01",
+            &accept,
+        )?;
+        assert_eq!(verified.tenant_id(), &t_a);
+        assert_eq!(verified.alias().value, "cert-1");
+        assert!(verified.is_verified_authoritative());
+        assert_eq!(verified.auth_evidence_ref(), Some("enroll-sig-01"));
+        assert!(verified.is_active_at(150));
+        assert!(!verified.is_active_at(200));
+
+        // Weak wrapper rejects nil tenant and authoritative authority
+        assert!(matches!(
+            VerifiedExternalIdAlias::weak(&nil_tenant, raw_weak_alias("mac", "aa:bb")),
+            Err(InventoryError::NilTenant)
+        ));
+        assert!(matches!(
+            VerifiedExternalIdAlias::weak(&t_a, raw_auth_alias("cert-1", 100, None)),
+            Err(InventoryError::InvalidField {
+                field: "alias.authority",
+                ..
+            })
+        ));
+        let weak = VerifiedExternalIdAlias::weak(&t_a, raw_weak_alias("mac", "aa:bb"))?;
+        assert!(!weak.is_verified_authoritative());
+        assert_eq!(weak.auth_evidence_ref(), None);
+
+        // Cross-tenant alias witness is rejected in both correlation and lifecycle reconciliation
+        let mut store = InMemoryInventoryStore::new();
+        let actor = principal("collector@hospital.example")?;
+        let cross_alias = auth_alias_for(&t_b, "cert-other-tenant", 100, None)?;
+        assert!(matches!(
+            store.correlate_or_register_asset(AssetObservationRequest {
+                tenant_id: t_a.clone(),
+                proposed_asset_id: asset_id(0xDB)?,
+                display_name: "Cross Tenant Attempt".to_owned(),
+                hostname: None,
+                aliases: vec![cross_alias.clone()],
+                actor: actor.clone(),
+                observed_at_unix: 150,
+            }),
+            Err(InventoryError::TenantMismatch)
+        ));
+
+        let pred = asset_id(0xDC)?;
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t_a.clone(),
+            proposed_asset_id: pred.clone(),
+            display_name: "Pred".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias("cert-pred-valid", 100, None)?],
+            actor: actor.clone(),
+            observed_at_unix: 150,
+        })?;
+        assert!(matches!(
+            store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
+                tenant_id: t_a,
+                predecessor_asset_id: pred,
+                successor_asset_id: asset_id(0xDD)?,
+                kind: LifecycleReconciliationKind::Reimage,
+                successor_display_name: "Succ".to_owned(),
+                successor_hostname: None,
+                successor_aliases: vec![cross_alias],
+                actor,
+                occurred_at_unix: 160,
+                reason: "cross tenant alias rejected".to_owned(),
+            }),
+            Err(InventoryError::TenantMismatch)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn safety_profile_upsert_enforces_attribution_adjudication_and_audit_trail() -> TestResult {
+        let mut store = InMemoryInventoryStore::new();
+        let t = tenant_a()?;
+        let a1 = asset_id(0xDE)?;
+        let a2 = asset_id(0xDF)?;
+        let actor = principal("ops-admin@hospital.example")?;
+        let approver = principal("clinical-safety-officer@hospital.example")?;
+        let owner_1 = principal("owner-one@hospital.example")?;
+        let owner_2 = principal("owner-two@hospital.example")?;
+        let override_approver = principal("override-approver@hospital.example")?;
+        let now = 1_700_005_000u64;
+
+        for (id, cert) in [(&a1, "cert-sp-1"), (&a2, "cert-sp-2")] {
+            store.correlate_or_register_asset(AssetObservationRequest {
+                tenant_id: t.clone(),
+                proposed_asset_id: id.clone(),
+                display_name: "Safety Profile Host".to_owned(),
+                hostname: None,
+                aliases: vec![auth_alias(cert, now - 100, None)?],
+                actor: actor.clone(),
+                observed_at_unix: now - 50,
+            })?;
+        }
+
+        let std_profile = sample_profile(
+            t.clone(),
+            a1.clone(),
+            DeviceCriticality::Standard,
+            owner_1.clone(),
+        );
+
+        // Blank reason rejected
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: std_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "   ".to_owned(),
+                adjudication: Some(SafetyProfileAdjudication {
+                    approver: approver.clone(),
+                    justification: "approved".to_owned(),
+                }),
+            }),
+            Err(InventoryError::InvalidField {
+                field: "safety_profile_update.reason",
+                ..
+            })
+        ));
+
+        // Initial transition from implicit Unknown (passive-only) -> Standard requires independent adjudication
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: std_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "initial standard classification".to_owned(),
+                adjudication: None,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        // Self-adjudication rejected
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: std_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "self approved".to_owned(),
+                adjudication: Some(SafetyProfileAdjudication {
+                    approver: actor.clone(),
+                    justification: "self ok".to_owned(),
+                }),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        // Blank adjudication justification rejected
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: std_profile.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "blank justification".to_owned(),
+                adjudication: Some(SafetyProfileAdjudication {
+                    approver: approver.clone(),
+                    justification: "   ".to_owned(),
+                }),
+            }),
+            Err(InventoryError::InvalidField {
+                field: "safety_profile_update.adjudication.justification",
+                ..
+            })
+        ));
+
+        // Independent adjudication succeeds and records history + SafetyProfileChanged event
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: std_profile.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now,
+            reason: "verified standard workstation".to_owned(),
+            adjudication: Some(SafetyProfileAdjudication {
+                approver: approver.clone(),
+                justification: "verified non-clinical workstation".to_owned(),
+            }),
+        })?;
+        let hist = store.identity_history(&t, &a1)?;
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[1].action, IdentityHistoryAction::SafetyProfileUpdated);
+        assert_eq!(hist[1].actor, actor);
+        assert!(
+            hist[1]
+                .detail
+                .contains("clinical-safety-officer@hospital.example")
+        );
+        let events = store.drain_outbox(&t)?;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == InventoryDomainEventKind::SafetyProfileChanged)
+        );
+
+        // Non-sensitive tweak on Standard (adding management path, same owner/approvers/criticality) succeeds without adjudication
+        let mut tweaked = std_profile.clone();
+        tweaked.supported_paths.insert(ManagementPath::Ssh);
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: tweaked.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now + 5,
+            reason: "enable ssh management path".to_owned(),
+            adjudication: None,
+        })?;
+
+        // Changing accountable_owner requires independent adjudication
+        let mut changed_owner = tweaked.clone();
+        changed_owner.accountable_owner = owner_2;
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: changed_owner.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now + 10,
+                reason: "transfer ownership".to_owned(),
+                adjudication: None,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: changed_owner.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now + 10,
+            reason: "transfer ownership".to_owned(),
+            adjudication: Some(SafetyProfileAdjudication {
+                approver: approver.clone(),
+                justification: "department handover".to_owned(),
+            }),
+        })?;
+
+        // Changing authorized_override_approvers requires independent adjudication
+        let mut changed_approvers = changed_owner.clone();
+        changed_approvers
+            .authorized_override_approvers
+            .insert(override_approver);
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: changed_approvers.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now + 15,
+                reason: "add override approver".to_owned(),
+                adjudication: None,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: changed_approvers.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now + 15,
+            reason: "add override approver".to_owned(),
+            adjudication: Some(SafetyProfileAdjudication {
+                approver: approver.clone(),
+                justification: "approved delegate".to_owned(),
+            }),
+        })?;
+
+        // Tightening (Standard -> ClinicalLifeCritical) succeeds without adjudication
+        let mut tightened = changed_approvers;
+        tightened.criticality = DeviceCriticality::ClinicalLifeCritical;
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: tightened.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now + 20,
+            reason: "reclassified to clinical life critical".to_owned(),
+            adjudication: None,
+        })?;
+
+        // Downgrading out of ClinicalLifeCritical requires independent adjudication
+        let mut downgraded = tightened;
+        downgraded.criticality = DeviceCriticality::BusinessCritical;
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: downgraded.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now + 25,
+                reason: "downgrade criticality".to_owned(),
+                adjudication: None,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: downgraded,
+            actor: actor.clone(),
+            occurred_at_unix: now + 25,
+            reason: "downgrade criticality".to_owned(),
+            adjudication: Some(SafetyProfileAdjudication {
+                approver: approver.clone(),
+                justification: "clinical unit decommissioned".to_owned(),
+            }),
+        })?;
+
+        // Initial passive-only classification (None -> ClinicalLifeCritical) requires no adjudication
+        let clin_a2 = sample_profile(
+            t.clone(),
+            a2.clone(),
+            DeviceCriticality::ClinicalLifeCritical,
+            owner_1,
+        );
+        store.upsert_safety_profile(SafetyProfileUpdateRequest {
+            profile: clin_a2.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now + 30,
+            reason: "initial clinical classification".to_owned(),
+            adjudication: None,
+        })?;
+
+        // History capacity exhaustion fails closed BEFORE mutating the stored profile
+        // (a2 already has 2 history entries: Created + initial SafetyProfileUpdated)
+        let mut path_toggle = clin_a2;
+        for i in 2..MAX_HISTORY_PER_ASSET {
+            let step = u64::try_from(i)?;
+            if i % 2 == 0 {
+                path_toggle.supported_paths.insert(ManagementPath::Ssh);
+            } else {
+                path_toggle.supported_paths.remove(&ManagementPath::Ssh);
+            }
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: path_toggle.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now + 30 + step,
+                reason: "path maintenance".to_owned(),
+                adjudication: None,
+            })?;
+        }
+        assert_eq!(
+            store.identity_history(&t, &a2)?.len(),
+            MAX_HISTORY_PER_ASSET
+        );
+        let mut overflow_profile = path_toggle.clone();
+        overflow_profile.criticality = DeviceCriticality::Standard;
+        assert!(matches!(
+            store.upsert_safety_profile(SafetyProfileUpdateRequest {
+                profile: overflow_profile,
+                actor,
+                occurred_at_unix: now + 1_000,
+                reason: "history full overflow".to_owned(),
+                adjudication: Some(SafetyProfileAdjudication {
+                    approver,
+                    justification: "approved but history full".to_owned(),
+                }),
+            }),
+            Err(InventoryError::LimitExceeded {
+                limit: "asset.history",
+                ..
+            })
+        ));
+        assert_eq!(store.get_safety_profile(&t, &a2)?, Some(path_toggle));
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_profile_safety_matrix_enforces_intrusive_invariants() -> TestResult {
+        let t = tenant_a()?;
+        let a_id = asset_id(0xE0)?;
+        let owner = principal("owner@hospital.example")?;
+        let requester = principal("ops@hospital.example")?;
+        let approver = principal("approver@hospital.example")?;
+        let monitor = principal("monitor@hospital.example")?;
+        let now = 1_700_010_000u64;
+
+        let all_criticalities = [
+            DeviceCriticality::Unknown,
+            DeviceCriticality::Standard,
+            DeviceCriticality::BusinessCritical,
+            DeviceCriticality::ClinicalSupport,
+            DeviceCriticality::ClinicalLifeCritical,
+            DeviceCriticality::OtControl,
+            DeviceCriticality::VendorManaged,
+        ];
+
+        for criticality in all_criticalities {
+            let mut profile = sample_profile(t.clone(), a_id.clone(), criticality, owner.clone());
+            profile
+                .authorized_override_approvers
+                .insert(approver.clone());
+            profile
+                .authorized_service_health_issuers
+                .insert(monitor.clone());
+            profile
+                .authorized_redundancy_issuers
+                .insert(monitor.clone());
+
+            let full_assertions = full_safe_assertions(&t, &a_id, &owner, &monitor, now)?;
+            let valid_override = verify_test_override(SafetyOverride {
+                tenant_id: t.clone(),
+                asset_id: a_id.clone(),
+                action_id: "patch.apply".to_owned(),
+                management_path: ManagementPath::VendorApi,
+                requester: requester.clone(),
+                approver: approver.clone(),
+                issued_at_unix: now - 10,
+                expires_at_unix: now + 300,
+                reason: "matrix verification".to_owned(),
+            })?;
+
+            // Passive-only classes must ALWAYS block intrusive actions without an override
+            let without_override = evaluate_profile_safety(
+                &profile,
+                &SafetyEvaluationRequest {
+                    tenant_id: &t,
+                    asset_id: &a_id,
+                    requester: &requester,
+                    action_id: "patch.apply",
+                    intrusion: ActionIntrusion::Intrusive,
+                    target_selection: TargetSelection::NamedAsset,
+                    management_path: ManagementPath::VendorApi,
+                    now_unix: now,
+                    assertions: &full_assertions,
+                    override_grant: None,
+                    redundancy_reservation_leaves_healthy_member: true,
+                    execution_gates_satisfied: true,
+                },
+            )?;
+            if criticality.is_passive_only_default() {
+                assert!(matches!(without_override, SafetyDecision::Blocked { .. }));
+            } else {
+                assert_eq!(without_override, SafetyDecision::Allow);
+            }
+
+            // Unknown must NEVER allow intrusive actions even with a valid override + full assertions
+            let with_override = evaluate_profile_safety(
+                &profile,
+                &SafetyEvaluationRequest {
+                    tenant_id: &t,
+                    asset_id: &a_id,
+                    requester: &requester,
+                    action_id: "patch.apply",
+                    intrusion: ActionIntrusion::Intrusive,
+                    target_selection: TargetSelection::NamedAsset,
+                    management_path: ManagementPath::VendorApi,
+                    now_unix: now,
+                    assertions: &full_assertions,
+                    override_grant: Some(&valid_override),
+                    redundancy_reservation_leaves_healthy_member: true,
+                    execution_gates_satisfied: true,
+                },
+            )?;
+            if criticality == DeviceCriticality::Unknown {
+                assert_eq!(
+                    with_override,
+                    SafetyDecision::Blocked {
+                        reason: SafetyGateBlockReason::UnknownClassification,
+                    }
+                );
+            } else {
+                assert_eq!(with_override, SafetyDecision::Allow);
+            }
+
+            // Broad campaign targeting must be blocked for every clinical/OT/unknown class
+            let broad = evaluate_profile_safety(
+                &profile,
+                &SafetyEvaluationRequest {
+                    tenant_id: &t,
+                    asset_id: &a_id,
+                    requester: &requester,
+                    action_id: "patch.apply",
+                    intrusion: ActionIntrusion::Intrusive,
+                    target_selection: TargetSelection::BroadScope,
+                    management_path: ManagementPath::VendorApi,
+                    now_unix: now,
+                    assertions: &full_assertions,
+                    override_grant: Some(&valid_override),
+                    redundancy_reservation_leaves_healthy_member: true,
+                    execution_gates_satisfied: true,
+                },
+            )?;
+            if !profile.is_eligible_for_broad_campaign() {
+                assert!(matches!(broad, SafetyDecision::Blocked { .. }));
+            }
+
+            // Passive observation is always allowed when execution gates are satisfied
+            let passive = evaluate_profile_safety(
+                &profile,
+                &SafetyEvaluationRequest {
+                    tenant_id: &t,
+                    asset_id: &a_id,
+                    requester: &requester,
+                    action_id: "inventory.observe",
+                    intrusion: ActionIntrusion::PassiveObserve,
+                    target_selection: TargetSelection::NamedAsset,
+                    management_path: ManagementPath::PassiveNetwork,
+                    now_unix: now,
+                    assertions: &[],
+                    override_grant: None,
+                    redundancy_reservation_leaves_healthy_member: false,
+                    execution_gates_satisfied: true,
+                },
+            )?;
+            assert_eq!(passive, SafetyDecision::Allow);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn public_controlled_clock_evaluators_enforce_deterministic_wall_clock_budgets() -> TestResult {
+        let mut store = InMemoryInventoryStore::new();
+        let t = tenant_a()?;
+        let a1 = asset_id(0xE9)?;
+        let actor = principal("collector@hospital.example")?;
+        let now = 1_797_070_000u64;
+
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: a1.clone(),
+            display_name: "Clocked Host".to_owned(),
+            hostname: Some("clocked.hospital.example".to_owned()),
+            aliases: vec![auth_alias("cert-clocked", now - 10, None)?],
+            actor,
+            observed_at_unix: now,
+        })?;
+        let _ = store.drain_outbox(&t)?;
+
+        let query = SavedQuery {
+            tenant_id: t.clone(),
+            query_id: "q-clocked".to_owned(),
+            name: "Clocked Query".to_owned(),
+            predicate: QueryPredicate::LifecycleEquals(AssetLifecycleState::Active),
+            limits: QueryGovernorLimits {
+                max_predicate_depth: 4,
+                max_predicate_nodes: 8,
+                max_nodes_scanned: 10,
+                max_results: 10,
+                max_wall_clock_ms: 50,
+            },
+        };
+        let group = DynamicGroup {
+            tenant_id: t.clone(),
+            group_id: "g-clocked".to_owned(),
+            name: "Clocked Group".to_owned(),
+            predicate: query.predicate.clone(),
+            limits: query.limits,
+            purpose: GroupPurpose::PassiveObservation,
+        };
+
+        // Store-level controlled-clock query & group evaluation succeed within budget
+        let q_res =
+            store.run_saved_query_with_clock(&query, now, 300, || Duration::from_millis(5))?;
+        assert_eq!(q_res.asset_ids, vec![a1.clone()]);
+        assert!(q_res.outbox_event_emitted);
+
+        let g_diff = store.evaluate_group_with_clock(&group, &BTreeSet::new(), now, 300, || {
+            Duration::from_millis(5)
+        })?;
+        assert_eq!(g_diff.members, BTreeSet::from([a1.clone()]));
+
+        // Store-level controlled-clock query & group fail closed when wall_clock_ms is exceeded
+        assert!(matches!(
+            store.run_saved_query_with_clock(&query, now, 300, || Duration::from_millis(51)),
+            Err(InventoryError::QueryGovernorExceeded {
+                metric: "wall_clock_ms",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.evaluate_group_with_clock(&group, &BTreeSet::new(), now, 300, || {
+                Duration::from_millis(51)
+            }),
+            Err(InventoryError::QueryGovernorExceeded {
+                metric: "wall_clock_ms",
+                ..
+            })
+        ));
+
+        // Direct crate-root re-exports also enforce deterministic clock budgets
+        let asset_rec = store.get_asset(&t, &a1)?.ok_or("missing a1")?;
+        let rels = BTreeSet::new();
+        let view = AssetQueryView::new(&asset_rec, None, None, &rels)?;
+        let direct_q = evaluate_saved_query_with_clock(&query, &[view], now, 300, || {
+            Duration::from_millis(10)
+        })?;
+        assert_eq!(direct_q.asset_ids, vec![a1.clone()]);
+        let direct_g =
+            evaluate_dynamic_group_with_clock(&group, &[view], &BTreeSet::new(), now, 300, || {
+                Duration::from_millis(10)
+            })?;
+        assert_eq!(direct_g.members, BTreeSet::from([a1]));
+        Ok(())
+    }
+
+    #[test]
+    fn mcj1_safe_integer_boundaries_for_snapshots_and_relationships() -> TestResult {
+        const MCJ1_MAX_SAFE: u64 = 9_007_199_254_740_991;
+
+        let t = tenant_a()?;
+        let a1 = asset_id(0xEA)?;
+        let a2 = asset_id(0xEB)?;
+
+        // Snapshot HardwareOsFacts::memory_mib boundary (2^53 - 1 accepted, 2^53 rejected)
+        let mut hw = sample_hardware_os("linux");
+        hw.memory_mib = MCJ1_MAX_SAFE;
+        hw.validate()?;
+        hw.memory_mib = MCJ1_MAX_SAFE + 1;
+        assert!(matches!(
+            hw.validate(),
+            Err(InventoryError::InvalidField {
+                field: "hardware_os.memory_mib",
+                ..
+            })
+        ));
+
+        let mut snap = sample_snapshot(
+            t.clone(),
+            a1.clone(),
+            "snap-mcj1-ok",
+            "2026-12-12T10:00:00Z",
+            MCJ1_MAX_SAFE,
+            "linux",
+            Vec::new(),
+        )?;
+        snap.hardware_os.memory_mib = MCJ1_MAX_SAFE;
+        let _ = snap.canonical_digest()?;
+
+        snap.hardware_os.memory_mib = MCJ1_MAX_SAFE + 1;
+        assert!(matches!(
+            snap.canonical_digest(),
+            Err(InventoryError::InvalidField {
+                field: "hardware_os.memory_mib",
+                ..
+            })
+        ));
+        snap.hardware_os.memory_mib = MCJ1_MAX_SAFE;
+
+        snap.collected_at_unix = MCJ1_MAX_SAFE + 1;
+        assert!(matches!(
+            snap.canonical_digest(),
+            Err(InventoryError::InvalidField {
+                field: "snapshot.collected_at_unix",
+                ..
+            })
+        ));
+
+        // Relationship::observed_at_unix boundary (2^53 - 1 accepted, 2^53 rejected in validate & export)
+        let node_a1 = OpenGraphNode {
+            id: RelationshipEndpoint::Asset(a1.clone()).to_wire_id(),
+            kinds: BTreeSet::from(["asset".to_owned()]),
+            properties: BTreeMap::new(),
+        };
+        let node_a2 = OpenGraphNode {
+            id: RelationshipEndpoint::Asset(a2.clone()).to_wire_id(),
+            kinds: BTreeSet::from(["asset".to_owned()]),
+            properties: BTreeMap::new(),
+        };
+        let mut rel = Relationship {
+            tenant_id: t.clone(),
+            edge_id: "edge-mcj1".to_owned(),
+            kind: RelationshipKind::DependsOn,
+            source: RelationshipEndpoint::Asset(a1),
+            target: RelationshipEndpoint::Asset(a2),
+            observed_at_unix: MCJ1_MAX_SAFE,
+            evidence_refs: BTreeSet::from(["ev-mcj1".to_owned()]),
+        };
+        rel.validate()?;
+        let valid_doc = OpenGraphDocument {
+            tenant_id: t.clone(),
+            nodes: vec![node_a1.clone(), node_a2.clone()],
+            edges: vec![rel.clone()],
+        };
+        let exported = export_opengraph_json(&valid_doc)?;
+        assert!(exported.contains(&MCJ1_MAX_SAFE.to_string()));
+
+        rel.observed_at_unix = MCJ1_MAX_SAFE + 1;
+        assert!(matches!(
+            rel.validate(),
+            Err(InventoryError::InvalidField {
+                field: "relationship.observed_at_unix",
+                ..
+            })
+        ));
+        let invalid_doc = OpenGraphDocument {
+            tenant_id: t,
+            nodes: vec![node_a1, node_a2],
+            edges: vec![rel],
+        };
+        assert!(matches!(
+            export_opengraph_json(&invalid_doc),
+            Err(InventoryError::InvalidField {
+                field: "relationship.observed_at_unix",
+                ..
+            })
+        ));
         Ok(())
     }
 }
