@@ -12446,4 +12446,499 @@ mod tests {
         assert_eq!(store.safety_profile_revision(&t, &a1)?, 2);
         Ok(())
     }
+
+    #[test]
+    fn safety_authority_bootstrap_update_and_snapshot_read_guards() -> TestResult {
+        let now = 1_700_000_000u64;
+        let (_clock, mut store) = clocked_store(now);
+        let root = platform_root_authority()?;
+        let actor = principal("operator@hospital.example")?;
+        let board_a = principal("board-a@hospital.example")?;
+        let board_b = principal("board-b@hospital.example")?;
+        let t = tenant_a()?;
+        let t_other = tenant_b()?;
+        let accept = AcceptingTenantSafetyAuthorityAdjudicationVerifier {
+            expected_prefix: "sig-",
+        };
+        let qc_accept = AcceptingQuarantineClearanceAdjudicationVerifier {
+            expected_prefix: "sig-",
+        };
+
+        let empty_digest = canonical_safety_authorities_digest(&t, &BTreeSet::new())?;
+        let set_a = BTreeSet::from([board_a.clone()]);
+        let set_b = BTreeSet::from([board_a.clone(), board_b.clone()]);
+        let digest_a = canonical_safety_authorities_digest(&t, &set_a)?;
+        let digest_b = canonical_safety_authorities_digest(&t, &set_b)?;
+
+        let make_auth_adj =
+            |tenant_id: TenantId,
+             approval_id: &str,
+             prev_rev: u64,
+             prev_digest: Sha256Digest,
+             prop_digest: Sha256Digest,
+             approver: PrincipalId,
+             issued_at_unix: u64,
+             expires_at_unix: u64,
+             sig: &str|
+             -> Result<VerifiedTenantSafetyAuthorityAdjudication, InventoryError> {
+                VerifiedTenantSafetyAuthorityAdjudication::verify(
+                    TenantSafetyAuthorityAdjudication {
+                        tenant_id,
+                        approval_id: approval_id.to_owned(),
+                        previous_authorities_revision: prev_rev,
+                        previous_authorities_digest: prev_digest,
+                        proposed_authorities_digest: prop_digest,
+                        approver,
+                        issued_at_unix,
+                        expires_at_unix,
+                        justification: "authority lifecycle check".to_owned(),
+                    },
+                    sig,
+                    &accept,
+                )
+            };
+
+        // 1. provision_tenant_with_safety_authorities fail-closed guards
+        let empty_boot_adj = make_auth_adj(
+            t.clone(),
+            "boot-empty",
+            0,
+            empty_digest,
+            digest_a,
+            root.clone(),
+            now,
+            now + 600,
+            "sig-boot-empty",
+        )?;
+        assert!(matches!(
+            store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: BTreeSet::new(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "empty".to_owned(),
+                adjudication: empty_boot_adj,
+            }),
+            Err(InventoryError::InvalidField {
+                field: "tenant_safety_authorities.authorities",
+                ..
+            })
+        ));
+
+        let wrong_tenant_adj = make_auth_adj(
+            t_other.clone(),
+            "boot-wrong-tenant",
+            0,
+            empty_digest,
+            digest_a,
+            root.clone(),
+            now,
+            now + 600,
+            "sig-boot-wrong-tenant",
+        )?;
+        assert!(matches!(
+            store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_a.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "wrong tenant".to_owned(),
+                adjudication: wrong_tenant_adj,
+            }),
+            Err(InventoryError::TenantMismatch)
+        ));
+
+        let bad_prev_digest = make_auth_adj(
+            t.clone(),
+            "boot-bad-prev",
+            0,
+            digest_a,
+            digest_a,
+            root.clone(),
+            now,
+            now + 600,
+            "sig-boot-bad-prev",
+        )?;
+        assert!(matches!(
+            store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_a.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "bad prev digest".to_owned(),
+                adjudication: bad_prev_digest,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        let bad_prop_digest = make_auth_adj(
+            t.clone(),
+            "boot-bad-prop",
+            0,
+            empty_digest,
+            digest_b,
+            root.clone(),
+            now,
+            now + 600,
+            "sig-boot-bad-prop",
+        )?;
+        assert!(matches!(
+            store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_a.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "bad prop digest".to_owned(),
+                adjudication: bad_prop_digest,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        let expired_boot = make_auth_adj(
+            t.clone(),
+            "boot-expired",
+            0,
+            empty_digest,
+            digest_a,
+            root.clone(),
+            now - 100,
+            now - 10,
+            "sig-boot-expired",
+        )?;
+        assert!(matches!(
+            store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_a.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "expired".to_owned(),
+                adjudication: expired_boot,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        let self_approve_boot = make_auth_adj(
+            t.clone(),
+            "boot-self-approve",
+            0,
+            empty_digest,
+            digest_a,
+            root.clone(),
+            now,
+            now + 600,
+            "sig-boot-self-approve",
+        )?;
+        assert!(matches!(
+            store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_a.clone(),
+                actor: root.clone(),
+                occurred_at_unix: now,
+                reason: "self approve".to_owned(),
+                adjudication: self_approve_boot,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // Succeed bootstrap for t, then verify re-bootstrap is refused.
+        let valid_boot = make_auth_adj(
+            t.clone(),
+            "boot-valid",
+            0,
+            empty_digest,
+            digest_a,
+            root.clone(),
+            now,
+            now + 600,
+            "sig-boot-valid",
+        )?;
+        store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+            tenant_id: t.clone(),
+            authorities: set_a.clone(),
+            actor: actor.clone(),
+            occurred_at_unix: now,
+            reason: "initial bootstrap".to_owned(),
+            adjudication: valid_boot,
+        })?;
+        let re_boot = make_auth_adj(
+            t.clone(),
+            "boot-second",
+            0,
+            empty_digest,
+            digest_b,
+            root.clone(),
+            now,
+            now + 600,
+            "sig-boot-second",
+        )?;
+        assert!(matches!(
+            store.provision_tenant_with_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_b.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "already bootstrapped".to_owned(),
+                adjudication: re_boot,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // Pre-existing rev-0 tenant cannot clear quarantine before authorities bootstrap.
+        let t_rev0 = TenantId::parse("01960000-0000-7000-8000-000000000099")?;
+        store.provision_tenant(&t_rev0)?;
+        let a_r1 = asset_id(91)?;
+        let a_r2 = asset_id(92)?;
+        let _ = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t_rev0.clone(),
+            proposed_asset_id: a_r1.clone(),
+            display_name: "Rev0 Node 1".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias_for(&t_rev0, "ek-r0-1", now, None)?],
+            actor: actor.clone(),
+            observed_at_unix: now,
+        })?;
+        let _ = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t_rev0.clone(),
+            proposed_asset_id: a_r2.clone(),
+            display_name: "Rev0 Node 2".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias_for(&t_rev0, "ek-r0-2", now, None)?],
+            actor: actor.clone(),
+            observed_at_unix: now,
+        })?;
+        let _ = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t_rev0.clone(),
+            proposed_asset_id: asset_id(93)?,
+            display_name: "Rev0 Collision".to_owned(),
+            hostname: None,
+            aliases: vec![
+                auth_alias_for(&t_rev0, "ek-r0-1", now, None)?,
+                auth_alias_for(&t_rev0, "ek-r0-2", now, None)?,
+            ],
+            actor: actor.clone(),
+            observed_at_unix: now,
+        })?;
+        let clearance = VerifiedQuarantineClearanceAdjudication::verify(
+            QuarantineClearanceAdjudication {
+                tenant_id: t_rev0.clone(),
+                asset_id: a_r1.clone(),
+                approval_id: "rev0-consumed-id".to_owned(),
+                acknowledged_quarantine_peers: BTreeSet::from([a_r2]),
+                approver: root,
+                issued_at_unix: now,
+                expires_at_unix: now + 600,
+                justification: "clear rev0 quarantine".to_owned(),
+            },
+            "sig-rev0-consumed",
+            &qc_accept,
+        )?;
+        assert!(matches!(
+            store.clear_quarantine(ClearQuarantineRequest {
+                tenant_id: t_rev0,
+                asset_id: a_r1,
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "clear rev0 before bootstrap".to_owned(),
+                adjudication: clearance,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // 2. set_tenant_safety_authorities fail-closed guards (tenant mismatch, prev rev,
+        //    prev digest, prop digest, expired window, replayed approval_id, replayed auth_ref).
+        let upd_wrong_tenant = make_auth_adj(
+            t_other,
+            "upd-wrong-tenant",
+            1,
+            digest_a,
+            digest_b,
+            board_a.clone(),
+            now,
+            now + 600,
+            "sig-upd-wrong-tenant",
+        )?;
+        assert!(matches!(
+            store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_b.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "wrong tenant".to_owned(),
+                adjudication: upd_wrong_tenant,
+            }),
+            Err(InventoryError::TenantMismatch)
+        ));
+
+        let upd_bad_rev = make_auth_adj(
+            t.clone(),
+            "upd-bad-rev",
+            0,
+            digest_a,
+            digest_b,
+            board_a.clone(),
+            now,
+            now + 600,
+            "sig-upd-bad-rev",
+        )?;
+        assert!(matches!(
+            store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_b.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "bad rev".to_owned(),
+                adjudication: upd_bad_rev,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        let upd_bad_prev = make_auth_adj(
+            t.clone(),
+            "upd-bad-prev",
+            1,
+            empty_digest,
+            digest_b,
+            board_a.clone(),
+            now,
+            now + 600,
+            "sig-upd-bad-prev",
+        )?;
+        assert!(matches!(
+            store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_b.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "bad prev".to_owned(),
+                adjudication: upd_bad_prev,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        let upd_bad_prop = make_auth_adj(
+            t.clone(),
+            "upd-bad-prop",
+            1,
+            digest_a,
+            digest_a,
+            board_a.clone(),
+            now,
+            now + 600,
+            "sig-upd-bad-prop",
+        )?;
+        assert!(matches!(
+            store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_b.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "bad prop".to_owned(),
+                adjudication: upd_bad_prop,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        let upd_expired = make_auth_adj(
+            t.clone(),
+            "upd-expired",
+            1,
+            digest_a,
+            digest_b,
+            board_a.clone(),
+            now - 100,
+            now - 5,
+            "sig-upd-expired",
+        )?;
+        assert!(matches!(
+            store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_b.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "expired".to_owned(),
+                adjudication: upd_expired,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        let upd_replay_id = make_auth_adj(
+            t.clone(),
+            "boot-valid",
+            1,
+            digest_a,
+            digest_b,
+            board_a.clone(),
+            now,
+            now + 600,
+            "sig-upd-fresh-1",
+        )?;
+        assert!(matches!(
+            store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_b.clone(),
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "replay id".to_owned(),
+                adjudication: upd_replay_id,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        let upd_replay_sig = make_auth_adj(
+            t.clone(),
+            "upd-fresh-id",
+            1,
+            digest_a,
+            digest_b,
+            board_a,
+            now,
+            now + 600,
+            "sig-boot-valid",
+        )?;
+        assert!(matches!(
+            store.set_tenant_safety_authorities(TenantSafetyAuthoritiesUpdateRequest {
+                tenant_id: t.clone(),
+                authorities: set_b,
+                actor: actor.clone(),
+                occurred_at_unix: now,
+                reason: "replay sig".to_owned(),
+                adjudication: upd_replay_sig,
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+
+        // 3. latest_authenticated_snapshot read path (None and Some)
+        let snap_asset = asset_id(94)?;
+        assert!(
+            store
+                .latest_authenticated_snapshot(&t, &snap_asset)?
+                .is_none()
+        );
+        let _ = store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: t.clone(),
+            proposed_asset_id: snap_asset.clone(),
+            display_name: "Snap WS".to_owned(),
+            hostname: None,
+            aliases: vec![auth_alias_for(&t, "ek-snap-ws-1", now, None)?],
+            actor,
+            observed_at_unix: now,
+        })?;
+        let snap = sample_snapshot(
+            t.clone(),
+            snap_asset.clone(),
+            "snap-auth-read-1",
+            "2023-11-14T22:13:20Z",
+            now,
+            "linux",
+            vec![],
+        )?;
+        let auth_snap = auth_snapshot(snap)?;
+        store.ingest_snapshot(auth_snap)?;
+        let fetched = store.latest_authenticated_snapshot(&t, &snap_asset)?;
+        assert_eq!(
+            fetched.as_ref().map(|s| s.snapshot().snapshot_id.as_str()),
+            Some("snap-auth-read-1")
+        );
+        Ok(())
+    }
 }
