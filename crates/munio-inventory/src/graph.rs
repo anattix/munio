@@ -6,7 +6,9 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use munio_contracts::ids::{PrincipalId, TenantId};
-use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, parse as parse_json};
+use munio_contracts::mcj1::{
+    JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES, parse as parse_json,
+};
 use munio_kernel::device_safety::DeviceCriticality;
 
 use crate::error::InventoryError;
@@ -20,7 +22,11 @@ use crate::snapshot::{FreshnessState, InventorySnapshot, evaluate_freshness};
 /// Maximum nodes permitted in an OpenGraph document.
 pub const MAX_GRAPH_NODES: usize = 2048;
 
-/// Maximum directed edges permitted in an OpenGraph document (bounded safely within `MCJ1_MAX_NODES`).
+/// Maximum directed edges permitted in a single OpenGraph document.
+///
+/// Export pagination additionally enforces MCJ-1's cumulative node-count (`MCJ1_MAX_NODES`) and
+/// decoded UTF-8 string-byte (`MCJ1_MAX_STRING_BYTES`) budgets so pages with dense node
+/// properties or edge evidence references never fail canonical serialization.
 pub const MAX_GRAPH_EDGES: usize = 4096;
 
 /// Maximum evidence references attached to a single relationship edge.
@@ -406,6 +412,87 @@ pub struct OpenGraphDocument {
     pub nodes: Vec<OpenGraphNode>,
     /// Directed edges sorted deterministically by `edge_id` on export.
     pub edges: Vec<Relationship>,
+}
+
+/// Exact MCJ-1 canonical serialization budget contribution (JSON value nodes and cumulative
+/// decoded UTF-8 string bytes across keys and string values).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Mcj1BudgetCost {
+    pub(crate) nodes: usize,
+    pub(crate) string_bytes: usize,
+}
+
+impl Mcj1BudgetCost {
+    #[must_use]
+    pub(crate) const fn add(self, other: Self) -> Self {
+        Self {
+            nodes: self.nodes.saturating_add(other.nodes),
+            string_bytes: self.string_bytes.saturating_add(other.string_bytes),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn fits_mcj1(self) -> bool {
+        self.nodes <= MCJ1_MAX_NODES && self.string_bytes <= MCJ1_MAX_STRING_BYTES
+    }
+}
+
+/// Exact MCJ-1 budget overhead of the outer OpenGraph JSON envelope
+/// (`{"graph":{"edges":[],"nodes":[]},"schema_version":"opengraph/1.0","tenant_id":"<uuid>"}`).
+#[must_use]
+pub(crate) fn opengraph_envelope_mcj1_cost(tenant_id: &TenantId) -> Mcj1BudgetCost {
+    // 6 nodes: root Object, schema_version String, tenant_id String, graph Object, nodes Array,
+    // edges Array.
+    // Static keys/values: "schema_version"(14) + "opengraph/1.0"(13) + "tenant_id"(9)
+    // + "graph"(5) + "nodes"(5) + "edges"(5) = 51 bytes + tenant_id.len().
+    Mcj1BudgetCost {
+        nodes: 6,
+        string_bytes: 51usize.saturating_add(tenant_id.as_str().len()),
+    }
+}
+
+/// Exact MCJ-1 budget cost of serializing a single [`OpenGraphNode`].
+#[must_use]
+pub(crate) fn opengraph_node_mcj1_cost(node: &OpenGraphNode) -> Mcj1BudgetCost {
+    // 4 base nodes: node Object, id String, kinds Array, properties Object.
+    // Plus 1 String node per kind and 1 String node per property value.
+    let nodes = 4usize
+        .saturating_add(node.kinds.len())
+        .saturating_add(node.properties.len());
+    // Keys: "id"(2) + "kinds"(5) + "properties"(10) = 17 bytes.
+    let mut string_bytes = 17usize.saturating_add(node.id.len());
+    for kind in &node.kinds {
+        string_bytes = string_bytes.saturating_add(kind.len());
+    }
+    for (k, v) in &node.properties {
+        string_bytes = string_bytes.saturating_add(k.len()).saturating_add(v.len());
+    }
+    Mcj1BudgetCost {
+        nodes,
+        string_bytes,
+    }
+}
+
+/// Exact MCJ-1 budget cost of serializing a single [`Relationship`] edge.
+#[must_use]
+pub(crate) fn opengraph_edge_mcj1_cost(edge: &Relationship) -> Mcj1BudgetCost {
+    // 7 base nodes: edge Object, id String, kind String, source String, target String,
+    // evidence_refs Array, observed_at_unix Int. Plus 1 String node per evidence_ref.
+    let nodes = 7usize.saturating_add(edge.evidence_refs.len());
+    // Keys: "id"(2) + "kind"(4) + "source"(6) + "target"(6) + "evidence_refs"(13)
+    // + "observed_at_unix"(16) = 47 bytes.
+    let mut string_bytes = 47usize
+        .saturating_add(edge.edge_id.len())
+        .saturating_add(edge.kind.as_str().len())
+        .saturating_add(edge.source.to_wire_id().len())
+        .saturating_add(edge.target.to_wire_id().len());
+    for ev_ref in &edge.evidence_refs {
+        string_bytes = string_bytes.saturating_add(ev_ref.len());
+    }
+    Mcj1BudgetCost {
+        nodes,
+        string_bytes,
+    }
 }
 
 /// Export a tenant-scoped [`OpenGraphDocument`] to canonical deterministic MCJ-1 JSON.
@@ -1112,6 +1199,34 @@ pub fn evaluate_saved_query_with_clock(
     views: &[AssetQueryView<'_>],
     now_unix: u64,
     max_stale_secs: u64,
+    elapsed: impl FnMut() -> Duration,
+) -> Result<QueryResult, InventoryError> {
+    evaluate_saved_query_iter_with_clock(
+        query,
+        views.iter().copied().map(Ok),
+        now_unix,
+        max_stale_secs,
+        elapsed,
+    )
+}
+
+/// Evaluate a [`SavedQuery`] lazily over a streaming iterator of validated [`AssetQueryView`]
+/// items using a caller-supplied elapsed-time clock.
+///
+/// Streaming avoids upfront tenant-wide materialization and enforces scan, duplicate-asset, and
+/// wall-clock governor bounds on every yielded view.
+///
+/// # Errors
+///
+/// Returns any error yielded by `views`, [`InventoryError::TenantMismatch`] if any view belongs
+/// to a different tenant, [`InventoryError::DuplicateEntity`] if duplicate asset views are
+/// supplied, or [`InventoryError::QueryGovernorExceeded`] if scan or clock-budget limits are
+/// exceeded.
+pub fn evaluate_saved_query_iter_with_clock<'a>(
+    query: &SavedQuery,
+    views: impl IntoIterator<Item = Result<AssetQueryView<'a>, InventoryError>>,
+    now_unix: u64,
+    max_stale_secs: u64,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<QueryResult, InventoryError> {
     query.validate()?;
@@ -1120,8 +1235,9 @@ pub fn evaluate_saved_query_with_clock(
     let mut scanned = 0usize;
     let mut truncated = false;
 
-    for view in views {
+    for view_res in views {
         check_wall_clock_budget(elapsed(), query.limits.max_wall_clock_ms)?;
+        let view = view_res?;
         if view.asset.tenant_id != query.tenant_id {
             return Err(InventoryError::TenantMismatch);
         }
@@ -1139,7 +1255,7 @@ pub fn evaluate_saved_query_with_clock(
                 observed: scanned,
             });
         }
-        if eval_predicate(&query.predicate, view, now_unix, max_stale_secs) {
+        if eval_predicate(&query.predicate, &view, now_unix, max_stale_secs) {
             matched.insert(view.asset.asset_id.clone());
             if matched.len() > query.limits.max_results {
                 let _ = matched.pop_last();
@@ -1264,6 +1380,31 @@ pub fn evaluate_dynamic_group_with_clock(
     previous_members: &BTreeSet<AssetId>,
     now_unix: u64,
     max_stale_secs: u64,
+    elapsed: impl FnMut() -> Duration,
+) -> Result<DynamicGroupDiff, InventoryError> {
+    evaluate_dynamic_group_iter_with_clock(
+        group,
+        views.iter().copied().map(Ok),
+        previous_members,
+        now_unix,
+        max_stale_secs,
+        elapsed,
+    )
+}
+
+/// Evaluate incremental membership for a [`DynamicGroup`] lazily over a streaming iterator of
+/// validated [`AssetQueryView`] items using a caller-supplied elapsed-time clock.
+///
+/// # Errors
+///
+/// Returns any error yielded by `views`, or [`InventoryError`] if tenant, group limits,
+/// duplicate views, predicate bounds, scan limits, or clock-budget limits fail.
+pub fn evaluate_dynamic_group_iter_with_clock<'a>(
+    group: &DynamicGroup,
+    views: impl IntoIterator<Item = Result<AssetQueryView<'a>, InventoryError>>,
+    previous_members: &BTreeSet<AssetId>,
+    now_unix: u64,
+    max_stale_secs: u64,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<DynamicGroupDiff, InventoryError> {
     if group.tenant_id.is_nil() {
@@ -1280,8 +1421,9 @@ pub fn evaluate_dynamic_group_with_clock(
     let mut scanned = 0usize;
     let mut truncated = false;
 
-    for view in views {
+    for view_res in views {
         check_wall_clock_budget(elapsed(), group.limits.max_wall_clock_ms)?;
+        let view = view_res?;
         if view.asset.tenant_id != group.tenant_id {
             return Err(InventoryError::TenantMismatch);
         }
@@ -1299,7 +1441,7 @@ pub fn evaluate_dynamic_group_with_clock(
                 observed: scanned,
             });
         }
-        if !eval_predicate(&group.predicate, view, now_unix, max_stale_secs) {
+        if !eval_predicate(&group.predicate, &view, now_unix, max_stale_secs) {
             continue;
         }
         let campaign_eligible = view.asset.is_targetable()

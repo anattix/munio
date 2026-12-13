@@ -19,11 +19,19 @@ use crate::identity::{AssetId, validate_canonical_token, validate_printable_boun
 /// Domain-separation prefix for canonical MCJ-1 [`DeviceSafetyProfile`] SHA-256 digests.
 pub const DOMAIN_SAFETY_PROFILE_SHA256: &[u8] = b"munio:inventory:safety-profile:mcj1:sha256:v1\0";
 
+/// Domain-separation prefix for canonical MCJ-1 tenant safety-authority set SHA-256 digests.
+pub const DOMAIN_SAFETY_AUTHORITIES_SHA256: &[u8] =
+    b"munio:inventory:safety-authorities:mcj1:sha256:v1\0";
+
 /// Maximum permitted assertion freshness window (24 hours in seconds).
 pub const MAX_ASSERTION_AGE_SECS: u64 = 86_400;
 
 /// Maximum permitted override validity window (24 hours in seconds).
 pub const MAX_OVERRIDE_TTL_SECS: u64 = 86_400;
+
+/// Maximum permitted validity window for safety-profile and tenant-authority adjudications
+/// (24 hours in seconds).
+pub const MAX_ADJUDICATION_TTL_SECS: u64 = 86_400;
 
 /// Maximum permitted additional assertion sources per device safety profile.
 pub const MAX_ADDITIONAL_SOURCES: usize = 32;
@@ -418,6 +426,25 @@ pub const fn criticality_change_requires_adjudication(
     true
 }
 
+/// Return `true` when applying `proposed` over `existing` requires a tenant-level safety
+/// authority rather than a per-asset `authorized_override_approvers` member.
+///
+/// Tenant-level authority is mandatory for initial profile creation, any criticality transition
+/// requiring adjudication, or any change to governance principals (`accountable_owner` or
+/// `authorized_override_approvers`).
+#[must_use]
+pub fn safety_profile_update_requires_tenant_authority(
+    existing: Option<&DeviceSafetyProfile>,
+    proposed: &DeviceSafetyProfile,
+) -> bool {
+    let Some(prev) = existing else {
+        return true;
+    };
+    criticality_change_requires_adjudication(prev.criticality, proposed.criticality)
+        || prev.accountable_owner != proposed.accountable_owner
+        || prev.authorized_override_approvers != proposed.authorized_override_approvers
+}
+
 /// Return `true` when applying `proposed` over `existing` initializes a new device safety profile
 /// or relaxes any safety-governing field (criticality, governance principals, vendor exclusions,
 /// permitted intrusive actions, supported paths, authorized assertion issuers, freshness window,
@@ -438,12 +465,7 @@ pub fn safety_profile_update_requires_adjudication(
         // and must always be verified by a tenant safety authority to prevent unreviewed bootstrap.
         return true;
     };
-    if criticality_change_requires_adjudication(prev.criticality, proposed.criticality) {
-        return true;
-    }
-    if prev.accountable_owner != proposed.accountable_owner
-        || prev.authorized_override_approvers != proposed.authorized_override_approvers
-    {
+    if safety_profile_update_requires_tenant_authority(Some(prev), proposed) {
         return true;
     }
     if !prev
@@ -486,6 +508,69 @@ pub fn safety_profile_update_requires_adjudication(
         })
 }
 
+/// Compute the deterministic domain-separated canonical MCJ-1 SHA-256 digest of a tenant's
+/// authorized safety-authority principal set.
+///
+/// # Errors
+///
+/// Returns [`InventoryError::NilTenant`] if `tenant_id` is nil, or
+/// [`InventoryError::InvalidField`] if canonical serialization or domain hashing fails.
+pub fn canonical_safety_authorities_digest(
+    tenant_id: &TenantId,
+    authorities: &BTreeSet<PrincipalId>,
+) -> Result<Sha256Digest, InventoryError> {
+    if tenant_id.is_nil() {
+        return Err(InventoryError::NilTenant);
+    }
+    let digest_err = |detail: &'static str| InventoryError::InvalidField {
+        field: "tenant_safety_authorities.digest",
+        detail,
+    };
+    let mut payload = BTreeMap::new();
+    payload.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(tenant_id.as_str().to_owned()),
+    );
+    payload.insert(
+        "authorities".to_owned(),
+        JsonValue::Array(
+            authorities
+                .iter()
+                .map(|principal| JsonValue::String(principal.as_str().to_owned()))
+                .collect(),
+        ),
+    );
+    let canonical = JsonValue::Object(payload)
+        .to_canonical_string()
+        .map_err(|_| digest_err("safety authority set exceeds canonical MCJ-1 limits"))?;
+    let domain = DomainTag::new(DOMAIN_SAFETY_AUTHORITIES_SHA256)
+        .map_err(|_| digest_err("invalid safety authority digest domain tag"))?;
+    let mut hasher = Sha256DomainHasher::try_new(domain)
+        .map_err(|_| digest_err("safety authority digest initialization failed"))?;
+    let payload_len = u64::try_from(canonical.len())
+        .map_err(|_| digest_err("safety authority payload length exceeds u64"))?;
+    hasher
+        .try_update(&payload_len.to_be_bytes())
+        .and_then(|()| hasher.try_update(canonical.as_bytes()))
+        .map_err(|_| digest_err("safety authority digest input exceeds SHA-256 limit"))?;
+    hasher
+        .try_finalize()
+        .map_err(|_| digest_err("safety authority digest finalization failed"))
+}
+
+/// Return `true` iff an adjudication with validity window `[issued_at_unix, expires_at_unix)` is
+/// active at `now_unix` and respects [`MAX_ADJUDICATION_TTL_SECS`].
+#[must_use]
+pub(crate) const fn adjudication_window_valid(
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+    now_unix: u64,
+) -> bool {
+    issued_at_unix <= now_unix
+        && now_unix < expires_at_unix
+        && expires_at_unix - issued_at_unix <= MAX_ADJUDICATION_TTL_SECS
+}
+
 /// Cryptographic verification port enforced when admitting [`SafetyProfileAdjudication`] records
 /// across the safety-profile governance boundary.
 pub trait SafetyProfileAdjudicationVerifier {
@@ -503,10 +588,12 @@ pub trait SafetyProfileAdjudicationVerifier {
     ) -> Result<(), InventoryError>;
 }
 
-/// Bound operator adjudication payload required for initial creation or any safety-relaxing
-/// [`DeviceSafetyProfile`] transition.
+/// Bound one-shot operator adjudication payload required for initial creation or any
+/// safety-relaxing [`DeviceSafetyProfile`] transition.
 ///
-/// Adjudications must be verified into [`VerifiedSafetyProfileAdjudication`] via
+/// Adjudications bind to a unique `approval_id`, the exact predecessor revision and canonical
+/// digest, a bounded validity window (`[issued_at_unix, expires_at_unix)`), and the canonical
+/// proposed profile digest. They must be verified into [`VerifiedSafetyProfileAdjudication`] via
 /// [`VerifiedSafetyProfileAdjudication::verify`] before repository admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetyProfileAdjudication {
@@ -514,6 +601,12 @@ pub struct SafetyProfileAdjudication {
     pub tenant_id: TenantId,
     /// Target asset identifier whose safety posture is being adjudicated.
     pub asset_id: AssetId,
+    /// Unique canonical approval identifier consumed atomically on admission to prevent replay.
+    pub approval_id: String,
+    /// Monotonic safety-profile revision before the transition (`0` for initial creation).
+    pub previous_profile_revision: u64,
+    /// Canonical MCJ-1 SHA-256 digest of the previous profile (`None` for initial creation).
+    pub previous_profile_digest: Option<Sha256Digest>,
     /// Asset criticality before the transition (`DeviceCriticality::Unknown` if unprofiled).
     pub previous_criticality: DeviceCriticality,
     /// Proposed criticality after the transition.
@@ -522,22 +615,29 @@ pub struct SafetyProfileAdjudication {
     pub proposed_profile_digest: Sha256Digest,
     /// Adjudicating principal approving the transition (must be authorized and differ from actor).
     pub approver: PrincipalId,
+    /// Issuance timestamp (Unix seconds).
+    pub issued_at_unix: u64,
+    /// Exclusive expiration timestamp (Unix seconds, bounded by [`MAX_ADJUDICATION_TTL_SECS`]).
+    pub expires_at_unix: u64,
     /// Bounded justification recorded alongside the audit entry and domain event.
     pub justification: String,
 }
 
-/// Type-state wrapper proving a [`SafetyProfileAdjudication`] passed
+/// Move-only type-state wrapper proving a [`SafetyProfileAdjudication`] passed
 /// [`SafetyProfileAdjudicationVerifier`] cryptographic verification and structural validation at
 /// the governance boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Intentionally does not implement `Clone` so each verified approval is consumed once by value.
+#[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedSafetyProfileAdjudication {
     adjudication: SafetyProfileAdjudication,
     auth_evidence_ref: String,
 }
 
 impl VerifiedSafetyProfileAdjudication {
-    /// Verify `adjudication` via `verifier`, returning a [`VerifiedSafetyProfileAdjudication`]
-    /// proof only when `auth_evidence_ref` is a canonical token, structural invariants hold, and
+    /// Verify `adjudication` via `verifier`, returning a move-only
+    /// [`VerifiedSafetyProfileAdjudication`] proof only when `auth_evidence_ref` and `approval_id`
+    /// are canonical tokens, revision/digest pairing and TTL bounds hold, and
     /// `verifier.verify_safety_profile_adjudication(&adjudication, &auth_evidence_ref)` succeeds.
     ///
     /// # Errors
@@ -558,6 +658,27 @@ impl VerifiedSafetyProfileAdjudication {
         if adjudication.tenant_id.is_nil() {
             return Err(InventoryError::NilTenant);
         }
+        validate_canonical_token(
+            &adjudication.approval_id,
+            "safety_profile_adjudication.approval_id",
+        )?;
+        if (adjudication.previous_profile_revision == 0)
+            != adjudication.previous_profile_digest.is_none()
+        {
+            return Err(InventoryError::InvalidField {
+                field: "safety_profile_adjudication.previous_profile_revision",
+                detail: "revision 0 requires None previous_profile_digest and revision > 0 requires Some digest",
+            });
+        }
+        if adjudication.expires_at_unix <= adjudication.issued_at_unix
+            || adjudication.expires_at_unix - adjudication.issued_at_unix
+                > MAX_ADJUDICATION_TTL_SECS
+        {
+            return Err(InventoryError::InvalidField {
+                field: "safety_profile_adjudication.expires_at_unix",
+                detail: "validity window must be positive and <= 86400 seconds",
+            });
+        }
         validate_printable_bounded(
             &adjudication.justification,
             "safety_profile_adjudication.justification",
@@ -572,6 +693,114 @@ impl VerifiedSafetyProfileAdjudication {
     /// Borrow the verified [`SafetyProfileAdjudication`].
     #[must_use]
     pub const fn adjudication(&self) -> &SafetyProfileAdjudication {
+        &self.adjudication
+    }
+
+    /// Borrow the canonical authentication evidence reference token.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> &str {
+        &self.auth_evidence_ref
+    }
+}
+
+/// Cryptographic verification port enforced when admitting
+/// [`TenantSafetyAuthorityAdjudication`] records that mutate a tenant's safety-authority set.
+pub trait TenantSafetyAuthorityAdjudicationVerifier {
+    /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
+    /// referenced by `auth_evidence_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if the adjudication cannot be cryptographically authenticated.
+    fn verify_tenant_safety_authority_adjudication(
+        &self,
+        adjudication: &TenantSafetyAuthorityAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+}
+
+/// Bound one-shot adjudication payload required for any post-bootstrap mutation of a tenant's
+/// authorized safety-authority principal set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantSafetyAuthorityAdjudication {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Unique canonical approval identifier consumed atomically on admission to prevent replay.
+    pub approval_id: String,
+    /// Current monotonic revision of the tenant's safety-authority set before the change.
+    pub previous_authorities_revision: u64,
+    /// Canonical MCJ-1 SHA-256 digest of the tenant's current safety-authority set.
+    pub previous_authorities_digest: Sha256Digest,
+    /// Canonical MCJ-1 SHA-256 digest of the exact proposed safety-authority set.
+    pub proposed_authorities_digest: Sha256Digest,
+    /// Current tenant safety authority approving this change (must differ from actor).
+    pub approver: PrincipalId,
+    /// Issuance timestamp (Unix seconds).
+    pub issued_at_unix: u64,
+    /// Exclusive expiration timestamp (Unix seconds, bounded by [`MAX_ADJUDICATION_TTL_SECS`]).
+    pub expires_at_unix: u64,
+    /// Bounded justification recorded alongside the governance audit trail and domain event.
+    pub justification: String,
+}
+
+/// Move-only type-state wrapper proving a [`TenantSafetyAuthorityAdjudication`] passed
+/// [`TenantSafetyAuthorityAdjudicationVerifier`] verification at the governance boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedTenantSafetyAuthorityAdjudication {
+    adjudication: TenantSafetyAuthorityAdjudication,
+    auth_evidence_ref: String,
+}
+
+impl VerifiedTenantSafetyAuthorityAdjudication {
+    /// Verify `adjudication` via `verifier`, returning a move-only
+    /// [`VerifiedTenantSafetyAuthorityAdjudication`] proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`], or
+    /// [`InventoryError::UnauthenticatedIngest`] (or another verifier error) when validation or
+    /// cryptographic verification fails.
+    pub fn verify(
+        adjudication: TenantSafetyAuthorityAdjudication,
+        auth_evidence_ref: impl Into<String>,
+        verifier: &dyn TenantSafetyAuthorityAdjudicationVerifier,
+    ) -> Result<Self, InventoryError> {
+        let auth_evidence_ref = auth_evidence_ref.into();
+        validate_canonical_token(
+            &auth_evidence_ref,
+            "tenant_safety_authority_adjudication.auth_evidence_ref",
+        )?;
+        if adjudication.tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        validate_canonical_token(
+            &adjudication.approval_id,
+            "tenant_safety_authority_adjudication.approval_id",
+        )?;
+        if adjudication.expires_at_unix <= adjudication.issued_at_unix
+            || adjudication.expires_at_unix - adjudication.issued_at_unix
+                > MAX_ADJUDICATION_TTL_SECS
+        {
+            return Err(InventoryError::InvalidField {
+                field: "tenant_safety_authority_adjudication.expires_at_unix",
+                detail: "validity window must be positive and <= 86400 seconds",
+            });
+        }
+        validate_printable_bounded(
+            &adjudication.justification,
+            "tenant_safety_authority_adjudication.justification",
+        )?;
+        verifier.verify_tenant_safety_authority_adjudication(&adjudication, &auth_evidence_ref)?;
+        Ok(Self {
+            adjudication,
+            auth_evidence_ref,
+        })
+    }
+
+    /// Borrow the verified [`TenantSafetyAuthorityAdjudication`].
+    #[must_use]
+    pub const fn adjudication(&self) -> &TenantSafetyAuthorityAdjudication {
         &self.adjudication
     }
 
@@ -861,8 +1090,6 @@ pub struct SafetyEvaluationRequest<'a> {
     pub target_selection: TargetSelection,
     /// Management path selected for execution.
     pub management_path: ManagementPath,
-    /// Current evaluation timestamp (Unix seconds).
-    pub now_unix: u64,
     /// Verified safety assertions collected for this asset.
     pub assertions: &'a [VerifiedSafetyAssertion],
     /// Optional verified narrow override relaxing passive-only default on classified passive-only
@@ -875,7 +1102,12 @@ pub struct SafetyEvaluationRequest<'a> {
     pub execution_gates_satisfied: bool,
 }
 
-/// Reconcile verified safety assertions against `profile` and evaluate the pure kernel safety gate.
+/// Reconcile verified safety assertions against `profile` at `trusted_now_unix` and evaluate the
+/// pure kernel safety gate.
+///
+/// Callers invoking this pure function directly MUST supply a trusted monotonic or wall-clock
+/// timestamp from the control plane; repository callers should prefer
+/// `InventoryRepository::evaluate_asset_safety`, which derives the clock internally.
 ///
 /// # Errors
 ///
@@ -885,6 +1117,7 @@ pub struct SafetyEvaluationRequest<'a> {
 pub fn evaluate_profile_safety(
     profile: &DeviceSafetyProfile,
     request: &SafetyEvaluationRequest<'_>,
+    trusted_now_unix: u64,
 ) -> Result<SafetyDecision, InventoryError> {
     profile.validate()?;
     if request.tenant_id.is_nil() {
@@ -910,7 +1143,7 @@ pub fn evaluate_profile_safety(
         override_approver,
         request.assertions,
         SafetyProperty::ActiveUse,
-        request.now_unix,
+        trusted_now_unix,
     );
     let patient_acc = reconcile_property(
         profile,
@@ -918,7 +1151,7 @@ pub fn evaluate_profile_safety(
         override_approver,
         request.assertions,
         SafetyProperty::PatientInCare,
-        request.now_unix,
+        trusted_now_unix,
     );
     let service_health_acc = reconcile_property(
         profile,
@@ -926,7 +1159,7 @@ pub fn evaluate_profile_safety(
         None,
         request.assertions,
         SafetyProperty::ServiceHealth,
-        request.now_unix,
+        trusted_now_unix,
     );
     let redundancy_acc = reconcile_property(
         profile,
@@ -934,7 +1167,7 @@ pub fn evaluate_profile_safety(
         None,
         request.assertions,
         SafetyProperty::Redundancy,
-        request.now_unix,
+        trusted_now_unix,
     );
 
     let additional_sources_verified =
@@ -947,7 +1180,7 @@ pub fn evaluate_profile_safety(
                     let assertion = verified.assertion();
                     acc = acc.observe(AdditionalSourceFact {
                         source_matches: assertion.source_id == *source_id,
-                        fresh_and_verified: verified.is_fresh_for(profile, request.now_unix),
+                        fresh_and_verified: verified.is_fresh_for(profile, trusted_now_unix),
                         issuer_authorized: authorized_issuers.contains(&assertion.issuer),
                         issuer_distinct_from_requester: &assertion.issuer != request.requester,
                         value: assertion.value,
@@ -962,7 +1195,7 @@ pub fn evaluate_profile_safety(
             request.requester,
             request.action_id,
             request.management_path,
-            request.now_unix,
+            trusted_now_unix,
         )
     });
 

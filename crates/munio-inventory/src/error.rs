@@ -24,6 +24,8 @@ pub enum InventoryError {
         /// Static validation detail.
         detail: &'static str,
     },
+    /// Referenced tenant is not provisioned in the inventory store.
+    TenantNotFound(String),
     /// Referenced asset does not exist in the specified tenant.
     AssetNotFound(String),
     /// Referenced asset is quarantined and excluded from targeting and evidence attribution.
@@ -77,7 +79,7 @@ impl InventoryError {
             | Self::GraphFormat(_)
             | Self::EvidenceProjection(_) => MunioExitCode::ValidationError,
             Self::TenantMismatch | Self::UnauthenticatedIngest => MunioExitCode::AuthDenied,
-            Self::AssetNotFound(_) => MunioExitCode::NotFound,
+            Self::TenantNotFound(_) | Self::AssetNotFound(_) => MunioExitCode::NotFound,
             Self::DuplicateEntity { .. } | Self::AdjudicationConflict(_) => MunioExitCode::Conflict,
             Self::AssetQuarantined(_)
             | Self::AssetInactive(_)
@@ -100,6 +102,10 @@ impl fmt::Display for InventoryError {
             }
             Self::InvalidField { field, detail } => {
                 write!(f, "inventory: invalid field `{field}`: {detail}")
+            }
+            Self::TenantNotFound(id) => {
+                let safe = format_escaped_bounded(id, MAX_DIAG_CHARS);
+                write!(f, "inventory: tenant `{safe}` not found")
             }
             Self::AssetNotFound(id) => {
                 let safe = format_escaped_bounded(id, MAX_DIAG_CHARS);

@@ -267,6 +267,33 @@ impl ExternalIdAlias {
         }
     }
 
+    /// Return `true` when the half-open validity intervals `[valid_from_unix, valid_until_unix)`
+    /// of `self` and `other` share at least one timestamp.
+    ///
+    /// Empty intervals (`valid_until_unix == Some(valid_from_unix)`) never overlap any interval.
+    #[must_use]
+    pub const fn intervals_overlap(&self, other: &Self) -> bool {
+        if let Some(a_end) = self.valid_until_unix
+            && a_end <= self.valid_from_unix
+        {
+            return false;
+        }
+        if let Some(b_end) = other.valid_until_unix
+            && b_end <= other.valid_from_unix
+        {
+            return false;
+        }
+        let a_before_b = match self.valid_until_unix {
+            Some(a_end) => a_end <= other.valid_from_unix,
+            None => false,
+        };
+        let b_before_a = match other.valid_until_unix {
+            Some(b_end) => b_end <= self.valid_from_unix,
+            None => false,
+        };
+        !a_before_b && !b_before_a
+    }
+
     /// Deterministic uniqueness-scope key used for collision detection within a tenant.
     #[must_use]
     pub fn collision_key(&self) -> AliasCollisionKey {
@@ -437,6 +464,13 @@ impl VerifiedExternalIdAlias {
     #[must_use]
     pub const fn is_active_at(&self, now_unix: u64) -> bool {
         self.alias.is_active_at(now_unix)
+    }
+
+    /// Return `true` when the underlying half-open validity intervals of `self` and `other`
+    /// overlap.
+    #[must_use]
+    pub const fn intervals_overlap(&self, other: &Self) -> bool {
+        self.alias.intervals_overlap(&other.alias)
     }
 
     /// Deterministic uniqueness-scope key used for collision detection within a tenant.
