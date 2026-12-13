@@ -18,7 +18,7 @@ use munio_evidence::verifier::{
 
 use crate::error::InventoryError;
 use crate::identity::{
-    Asset, AssetId, AssetLifecycleState, validate_canonical_token, validate_entity_id,
+    AssetId, AssetLifecycleState, StoredAssetView, validate_canonical_token, validate_entity_id,
     validate_printable_bounded,
 };
 use crate::safety::ManagementPath;
@@ -815,11 +815,12 @@ pub fn derive_inventory_evidence_record_id(
 /// Returns [`InventoryError`] if `asset` is quarantined or inactive, tenant/asset bindings
 /// mismatch, or signature fields fail validation.
 pub fn build_inventory_evidence_record(
-    asset: &Asset,
+    asset: &StoredAssetView,
     snapshot: &AuthenticatedSnapshot,
     authority_source: AuthoritySource,
     signature: &InventoryEvidenceSignature,
 ) -> Result<JsonValue, InventoryError> {
+    let asset = asset.asset();
     let snap = snapshot.snapshot();
     signature.validate()?;
     if asset.tenant_id != snap.tenant_id {
@@ -960,7 +961,7 @@ pub fn build_inventory_evidence_record(
 /// Evidence 0.2 schema validation, cryptographic signature verification, or canonical
 /// serialization fails.
 pub fn project_snapshot_to_ocsf(
-    asset: &Asset,
+    asset: &StoredAssetView,
     snapshot: &AuthenticatedSnapshot,
     authority_source: AuthoritySource,
     signature: &InventoryEvidenceSignature,

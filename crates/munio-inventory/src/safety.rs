@@ -811,6 +811,118 @@ impl VerifiedTenantSafetyAuthorityAdjudication {
     }
 }
 
+/// Cryptographic verification port enforced when admitting
+/// [`QuarantineClearanceAdjudication`] records at the governance boundary.
+pub trait QuarantineClearanceAdjudicationVerifier {
+    /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
+    /// referenced by `auth_evidence_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if the adjudication cannot be cryptographically authenticated.
+    fn verify_quarantine_clearance_adjudication(
+        &self,
+        adjudication: &QuarantineClearanceAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+}
+
+/// Independent governance adjudication approving clearance of an asset's quarantine state.
+///
+/// Must be verified into [`VerifiedQuarantineClearanceAdjudication`] via
+/// [`VerifiedQuarantineClearanceAdjudication::verify`] before submission to
+/// `InventoryRepository::clear_quarantine`. The approver must be a current tenant safety
+/// authority distinct from the requesting actor, and `acknowledged_quarantine_peers` must
+/// exactly match the asset's live unresolved quarantine peers at clearance time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineClearanceAdjudication {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Quarantined asset identifier being cleared.
+    pub asset_id: AssetId,
+    /// Unique canonical approval identifier enforced single-use by the repository.
+    pub approval_id: String,
+    /// Exact set of live unresolved quarantine collision peers explicitly reviewed and
+    /// acknowledged by the approving safety authority (empty when no live peers remain).
+    pub acknowledged_quarantine_peers: BTreeSet<AssetId>,
+    /// Current tenant safety authority approving this clearance (must differ from actor).
+    pub approver: PrincipalId,
+    /// Issuance timestamp (Unix seconds).
+    pub issued_at_unix: u64,
+    /// Exclusive expiration timestamp (Unix seconds, bounded by [`MAX_ADJUDICATION_TTL_SECS`]).
+    pub expires_at_unix: u64,
+    /// Bounded justification recorded alongside the audit trail and domain event.
+    pub justification: String,
+}
+
+/// Move-only type-state wrapper proving a [`QuarantineClearanceAdjudication`] passed
+/// [`QuarantineClearanceAdjudicationVerifier`] verification at the governance boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedQuarantineClearanceAdjudication {
+    adjudication: QuarantineClearanceAdjudication,
+    auth_evidence_ref: String,
+}
+
+impl VerifiedQuarantineClearanceAdjudication {
+    /// Verify `adjudication` via `verifier`, returning a move-only
+    /// [`VerifiedQuarantineClearanceAdjudication`] proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`], or
+    /// [`InventoryError::UnauthenticatedIngest`] (or another verifier error) when validation or
+    /// cryptographic verification fails.
+    pub fn verify(
+        adjudication: QuarantineClearanceAdjudication,
+        auth_evidence_ref: impl Into<String>,
+        verifier: &dyn QuarantineClearanceAdjudicationVerifier,
+    ) -> Result<Self, InventoryError> {
+        let auth_evidence_ref = auth_evidence_ref.into();
+        validate_canonical_token(
+            &auth_evidence_ref,
+            "quarantine_clearance_adjudication.auth_evidence_ref",
+        )?;
+        if adjudication.tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        validate_canonical_token(
+            &adjudication.approval_id,
+            "quarantine_clearance_adjudication.approval_id",
+        )?;
+        if adjudication.expires_at_unix <= adjudication.issued_at_unix
+            || adjudication.expires_at_unix - adjudication.issued_at_unix
+                > MAX_ADJUDICATION_TTL_SECS
+        {
+            return Err(InventoryError::InvalidField {
+                field: "quarantine_clearance_adjudication.expires_at_unix",
+                detail: "validity window must be positive and <= 86400 seconds",
+            });
+        }
+        validate_printable_bounded(
+            &adjudication.justification,
+            "quarantine_clearance_adjudication.justification",
+        )?;
+        verifier.verify_quarantine_clearance_adjudication(&adjudication, &auth_evidence_ref)?;
+        Ok(Self {
+            adjudication,
+            auth_evidence_ref,
+        })
+    }
+
+    /// Borrow the verified [`QuarantineClearanceAdjudication`].
+    #[must_use]
+    pub const fn adjudication(&self) -> &QuarantineClearanceAdjudication {
+        &self.adjudication
+    }
+
+    /// Borrow the canonical authentication evidence reference token.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> &str {
+        &self.auth_evidence_ref
+    }
+}
+
 /// Cryptographic verification port enforced when admitting [`SafetyAssertion`] and
 /// [`SafetyOverride`] records across the trust boundary.
 pub trait SafetyAttestationVerifier {

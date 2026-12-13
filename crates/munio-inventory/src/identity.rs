@@ -687,6 +687,81 @@ impl Asset {
     }
 }
 
+/// Repository-issued read-only witness wrapping a persisted [`Asset`].
+///
+/// Private fields prevent external callers from fabricating or modifying an asset's
+/// `lifecycle_state` (for example marking a quarantined asset as [`AssetLifecycleState::Active`])
+/// before passing it to evidence projection, OCSF 5001 rendering, or query evaluation.
+///
+/// Direct struct construction is forbidden outside this crate:
+///
+/// ```compile_fail
+/// use munio_contracts::ids::TenantId;
+/// use munio_inventory::{
+///     Asset, AssetId, AssetLifecycleState, AuthorityInheritancePolicy, StoredAssetView,
+/// };
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let asset = Asset {
+///     tenant_id: TenantId::parse("11111111-1111-4111-8111-111111111111")?,
+///     asset_id: AssetId::parse("22222222-2222-4222-8222-222222222222")?,
+///     display_name: "spoofed".to_owned(),
+///     hostname: None,
+///     lifecycle_state: AssetLifecycleState::Active,
+///     aliases: Vec::new(),
+///     predecessor_asset_id: None,
+///     authority_inheritance: AuthorityInheritancePolicy::NeverInherit,
+///     quarantine_reason: None,
+///     created_at_unix: 1_700_000_000,
+///     updated_at_unix: 1_700_000_000,
+///     last_seen_unix: None,
+///     last_full_inventory_unix: None,
+/// };
+/// let _forged = StoredAssetView { asset };
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAssetView {
+    asset: Asset,
+}
+
+impl StoredAssetView {
+    #[must_use]
+    pub(crate) const fn from_stored(asset: Asset) -> Self {
+        Self { asset }
+    }
+
+    #[must_use]
+    pub(crate) fn asset_mut(&mut self) -> &mut Asset {
+        &mut self.asset
+    }
+
+    /// Borrow the underlying persisted [`Asset`] snapshot.
+    #[must_use]
+    pub const fn asset(&self) -> &Asset {
+        &self.asset
+    }
+
+    /// Return the owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.asset.tenant_id
+    }
+
+    /// Return the canonical asset identifier.
+    #[must_use]
+    pub const fn asset_id(&self) -> &AssetId {
+        &self.asset.asset_id
+    }
+
+    /// Return the persisted lifecycle state of this asset.
+    #[must_use]
+    pub const fn lifecycle_state(&self) -> AssetLifecycleState {
+        self.asset.lifecycle_state
+    }
+}
+
 /// Validate a canonical lowercase ASCII identifier within [`MAX_IDENTITY_FIELD_BYTES`].
 ///
 /// # Errors

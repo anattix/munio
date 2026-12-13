@@ -13,11 +13,13 @@ use munio_kernel::device_safety::DeviceCriticality;
 
 use crate::error::InventoryError;
 use crate::identity::{
-    Asset, AssetId, AssetLifecycleState, validate_canonical_token, validate_entity_id,
-    validate_printable_bounded,
+    Asset, AssetId, AssetLifecycleState, StoredAssetView, validate_canonical_token,
+    validate_entity_id, validate_printable_bounded,
 };
 use crate::safety::DeviceSafetyProfile;
-use crate::snapshot::{FreshnessState, InventorySnapshot, evaluate_freshness};
+use crate::snapshot::{
+    AuthenticatedSnapshot, FreshnessState, InventorySnapshot, evaluate_freshness,
+};
 
 /// Maximum nodes permitted in an OpenGraph document.
 pub const MAX_GRAPH_NODES: usize = 2048;
@@ -975,13 +977,15 @@ impl QueryPredicate {
         total
     }
 
-    /// Iteratively validate that this predicate satisfies `limits.max_predicate_depth` and
-    /// `limits.max_predicate_nodes` with early exit (zero recursion).
+    /// Iteratively validate that this predicate satisfies `limits.max_predicate_depth`,
+    /// `limits.max_predicate_nodes`, and non-empty boolean combinators with early exit (zero
+    /// recursion).
     ///
     /// # Errors
     ///
-    /// Returns [`InventoryError::QueryGovernorExceeded`] if depth or total node count exceeds
-    /// the configured governor ceilings.
+    /// Returns [`InventoryError::InvalidField`] if an `And` or `Or` combinator has zero child
+    /// predicates, or [`InventoryError::QueryGovernorExceeded`] if depth or total node count
+    /// exceeds the configured governor ceilings.
     pub fn validate_bounds(&self, limits: &QueryGovernorLimits) -> Result<(), InventoryError> {
         let mut node_count = 0usize;
         let mut stack: Vec<(&Self, usize)> = vec![(self, 1)];
@@ -1009,7 +1013,24 @@ impl QueryPredicate {
                 | Self::SoftwareProductPresent(_)
                 | Self::HasRelationshipKind(_)
                 | Self::FreshnessEquals(_) => {}
-                Self::And(children) | Self::Or(children) => {
+                Self::And(children) => {
+                    if children.is_empty() {
+                        return Err(InventoryError::InvalidField {
+                            field: "query_predicate.and",
+                            detail: "boolean combinator must contain at least one child predicate",
+                        });
+                    }
+                    for child in children {
+                        stack.push((child, next_depth));
+                    }
+                }
+                Self::Or(children) => {
+                    if children.is_empty() {
+                        return Err(InventoryError::InvalidField {
+                            field: "query_predicate.or",
+                            detail: "boolean combinator must contain at least one child predicate",
+                        });
+                    }
                     for child in children {
                         stack.push((child, next_depth));
                     }
@@ -1069,15 +1090,16 @@ pub struct QueryResult {
     pub outbox_event_emitted: bool,
 }
 
-/// Validated read-only view of an asset evaluated against a [`QueryPredicate`].
+/// Validated read-only view of a store-persisted asset evaluated against a [`QueryPredicate`].
 ///
-/// Construction via [`AssetQueryView::new`] enforces that any supplied safety profile or latest
+/// Construction via [`AssetQueryView::new`] requires a repository-issued [`StoredAssetView`] and
+/// optional [`AuthenticatedSnapshot`], enforcing that any supplied safety profile or latest
 /// snapshot belongs to the exact same `(tenant_id, asset_id)` as `asset`.
 #[derive(Debug, Clone, Copy)]
 pub struct AssetQueryView<'a> {
-    asset: &'a Asset,
+    asset: &'a StoredAssetView,
     safety_profile: Option<&'a DeviceSafetyProfile>,
-    latest_snapshot: Option<&'a InventorySnapshot>,
+    latest_snapshot: Option<&'a AuthenticatedSnapshot>,
     relationship_kinds: &'a BTreeSet<RelationshipKind>,
 }
 
@@ -1090,30 +1112,32 @@ impl<'a> AssetQueryView<'a> {
     /// Returns [`InventoryError::NilTenant`], [`InventoryError::TenantMismatch`], or
     /// [`InventoryError::InvalidField`] if bindings are inconsistent.
     pub fn new(
-        asset: &'a Asset,
+        asset: &'a StoredAssetView,
         safety_profile: Option<&'a DeviceSafetyProfile>,
-        latest_snapshot: Option<&'a InventorySnapshot>,
+        latest_snapshot: Option<&'a AuthenticatedSnapshot>,
         relationship_kinds: &'a BTreeSet<RelationshipKind>,
     ) -> Result<Self, InventoryError> {
-        if asset.tenant_id.is_nil() {
+        let inner_asset = asset.asset();
+        if inner_asset.tenant_id.is_nil() {
             return Err(InventoryError::NilTenant);
         }
         if let Some(profile) = safety_profile {
-            if profile.tenant_id != asset.tenant_id {
+            if profile.tenant_id != inner_asset.tenant_id {
                 return Err(InventoryError::TenantMismatch);
             }
-            if profile.asset_id != asset.asset_id {
+            if profile.asset_id != inner_asset.asset_id {
                 return Err(InventoryError::InvalidField {
                     field: "query_view.safety_profile",
                     detail: "safety profile asset_id does not match asset",
                 });
             }
         }
-        if let Some(snap) = latest_snapshot {
-            if snap.tenant_id != asset.tenant_id {
+        if let Some(auth_snap) = latest_snapshot {
+            let snap = auth_snap.snapshot();
+            if snap.tenant_id != inner_asset.tenant_id {
                 return Err(InventoryError::TenantMismatch);
             }
-            if snap.asset_id != asset.asset_id {
+            if snap.asset_id != inner_asset.asset_id {
                 return Err(InventoryError::InvalidField {
                     field: "query_view.latest_snapshot",
                     detail: "latest snapshot asset_id does not match asset",
@@ -1128,10 +1152,16 @@ impl<'a> AssetQueryView<'a> {
         })
     }
 
-    /// Borrow the asset aggregate.
+    /// Borrow the store-issued read-only asset view.
+    #[must_use]
+    pub const fn stored_asset(&self) -> &'a StoredAssetView {
+        self.asset
+    }
+
+    /// Borrow the underlying asset aggregate.
     #[must_use]
     pub const fn asset(&self) -> &'a Asset {
-        self.asset
+        self.asset.asset()
     }
 
     /// Borrow the optional validated device safety profile.
@@ -1140,10 +1170,19 @@ impl<'a> AssetQueryView<'a> {
         self.safety_profile
     }
 
-    /// Borrow the optional validated latest inventory snapshot.
+    /// Borrow the optional validated latest authenticated inventory snapshot.
+    #[must_use]
+    pub const fn latest_authenticated_snapshot(&self) -> Option<&'a AuthenticatedSnapshot> {
+        self.latest_snapshot
+    }
+
+    /// Borrow the optional validated latest inventory snapshot payload.
     #[must_use]
     pub const fn latest_snapshot(&self) -> Option<&'a InventorySnapshot> {
-        self.latest_snapshot
+        match self.latest_snapshot {
+            Some(auth_snap) => Some(auth_snap.snapshot()),
+            None => None,
+        }
     }
 
     /// Borrow the set of incident relationship kinds for this asset.
@@ -1238,13 +1277,14 @@ pub fn evaluate_saved_query_iter_with_clock<'a>(
     for view_res in views {
         check_wall_clock_budget(elapsed(), query.limits.max_wall_clock_ms)?;
         let view = view_res?;
-        if view.asset.tenant_id != query.tenant_id {
+        let asset = view.asset();
+        if asset.tenant_id != query.tenant_id {
             return Err(InventoryError::TenantMismatch);
         }
-        if !seen_assets.insert(&view.asset.asset_id) {
+        if !seen_assets.insert(&asset.asset_id) {
             return Err(InventoryError::DuplicateEntity {
                 kind: "asset",
-                id: view.asset.asset_id.to_string(),
+                id: asset.asset_id.to_string(),
             });
         }
         scanned += 1;
@@ -1256,7 +1296,7 @@ pub fn evaluate_saved_query_iter_with_clock<'a>(
             });
         }
         if eval_predicate(&query.predicate, &view, now_unix, max_stale_secs) {
-            matched.insert(view.asset.asset_id.clone());
+            matched.insert(asset.asset_id.clone());
             if matched.len() > query.limits.max_results {
                 let _ = matched.pop_last();
                 truncated = true;
@@ -1424,13 +1464,14 @@ pub fn evaluate_dynamic_group_iter_with_clock<'a>(
     for view_res in views {
         check_wall_clock_budget(elapsed(), group.limits.max_wall_clock_ms)?;
         let view = view_res?;
-        if view.asset.tenant_id != group.tenant_id {
+        let asset = view.asset();
+        if asset.tenant_id != group.tenant_id {
             return Err(InventoryError::TenantMismatch);
         }
-        if !seen_assets.insert(&view.asset.asset_id) {
+        if !seen_assets.insert(&asset.asset_id) {
             return Err(InventoryError::DuplicateEntity {
                 kind: "asset",
-                id: view.asset.asset_id.to_string(),
+                id: asset.asset_id.to_string(),
             });
         }
         scanned += 1;
@@ -1444,15 +1485,15 @@ pub fn evaluate_dynamic_group_iter_with_clock<'a>(
         if !eval_predicate(&group.predicate, &view, now_unix, max_stale_secs) {
             continue;
         }
-        let campaign_eligible = view.asset.is_targetable()
+        let campaign_eligible = asset.is_targetable()
             && view
                 .safety_profile
                 .is_some_and(DeviceSafetyProfile::is_eligible_for_broad_campaign);
         if group.purpose == GroupPurpose::Campaign && !campaign_eligible {
-            excluded_passive_only.insert(view.asset.asset_id.clone());
+            excluded_passive_only.insert(asset.asset_id.clone());
             continue;
         }
-        members.insert(view.asset.asset_id.clone());
+        members.insert(asset.asset_id.clone());
         if members.len() > group.limits.max_results {
             let _ = members.pop_last();
             truncated = true;
@@ -1500,18 +1541,19 @@ fn eval_predicate(
                 .map_or(DeviceCriticality::Unknown, |p| p.criticality);
             actual == *expected
         }
-        QueryPredicate::LifecycleEquals(expected) => view.asset.lifecycle_state == *expected,
+        QueryPredicate::LifecycleEquals(expected) => view.asset().lifecycle_state == *expected,
         QueryPredicate::OsFamilyEquals(expected) => view
-            .latest_snapshot
+            .latest_snapshot()
             .is_some_and(|snap| snap.hardware_os.os_family == *expected),
         QueryPredicate::SoftwareProductPresent(product) => view
-            .latest_snapshot
+            .latest_snapshot()
             .is_some_and(|snap| snap.software.iter().any(|item| item.product == *product)),
         QueryPredicate::HasRelationshipKind(kind) => view.relationship_kinds.contains(kind),
         QueryPredicate::FreshnessEquals(expected) => {
+            let asset = view.asset();
             let actual = evaluate_freshness(
-                view.asset.last_seen_unix,
-                view.asset.last_full_inventory_unix,
+                asset.last_seen_unix,
+                asset.last_full_inventory_unix,
                 now_unix,
                 max_stale_secs,
             );
