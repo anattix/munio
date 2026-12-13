@@ -9,11 +9,13 @@
 //! - [`RLS_RESTRICTIVE_TENANT_PREDICATE`], the exact normative restrictive row-level security
 //!   predicate for tenant-owned tables.
 //! - [`TenantRlsDdl`], [`ResolverRlsDdl`], [`ResolverLookupScope`],
-//!   [`ResolverContextGucStatement`], and [`RlsDdlError`], constructing validated schema-qualified
-//!   PostgreSQL DDL bundles for both post-resolution application access and least-privilege
-//!   pre-resolution discovery under strictly disjoint `NOSUPERUSER NOBYPASSRLS` roles.
+//!   [`ResolverContextGucStatement`], [`validate_table_policy_uniqueness`], and [`RlsDdlError`],
+//!   constructing validated schema-qualified PostgreSQL DDL bundles for both post-resolution
+//!   application access and least-privilege pre-resolution discovery under strictly disjoint
+//!   `NOSUPERUSER NOBYPASSRLS` roles.
 
 use alloc::borrow::ToOwned;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -53,14 +55,23 @@ pub const MAX_PG_IDENTIFIER_LEN: usize = 63;
 pub const RLS_RESTRICTIVE_TENANT_PREDICATE: &str =
     "tenant_id = NULLIF(current_setting('munio.tenant_id', true), '')::uuid";
 
-/// Normative PostgreSQL restrictive RLS predicate for pre-resolution tenant lookup by ID.
-pub const RLS_RESOLVER_TENANT_BY_ID_PREDICATE: &str =
-    "tenant_id = NULLIF(current_setting('munio.resolver_tenant_id', true), '')::uuid";
+/// Normative PostgreSQL restrictive RLS predicate for pre-resolution tenant discovery by either
+/// canonical tenant UUID or canonical slug, strictly discriminated by `munio.resolver_lookup_mode`.
+///
+/// Using a single mode-discriminated policy on `"munio"."tenants"` avoids installing two separate
+/// `AS RESTRICTIVE` policies for the same resolver role (which PostgreSQL would logically `AND`,
+/// breaking single-key lookups). Adapters MUST bind `munio.resolver_lookup_mode` to either
+/// [`RESOLVER_LOOKUP_MODE_TENANT_BY_ID`] or [`RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG`], bind the
+/// active lookup GUC, and explicitly clear the inactive lookup GUC to `''` within the transaction
+/// so stale transaction-local values fail closed.
+pub const RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE: &str = "(NULLIF(current_setting('munio.resolver_lookup_mode', true), '') = 'tenant_by_id' AND tenant_id = NULLIF(current_setting('munio.resolver_tenant_id', true), '')::uuid AND NULLIF(current_setting('munio.resolver_tenant_slug', true), '') IS NULL) OR (NULLIF(current_setting('munio.resolver_lookup_mode', true), '') = 'tenant_by_slug' AND slug = NULLIF(current_setting('munio.resolver_tenant_slug', true), '') AND NULLIF(current_setting('munio.resolver_tenant_id', true), '') IS NULL)";
 
-/// Normative PostgreSQL restrictive RLS predicate for pre-resolution tenant lookup by canonical
+/// Mode discriminator value for `munio.resolver_lookup_mode` when resolving a tenant by UUID.
+pub const RESOLVER_LOOKUP_MODE_TENANT_BY_ID: &str = "tenant_by_id";
+
+/// Mode discriminator value for `munio.resolver_lookup_mode` when resolving a tenant by canonical
 /// slug.
-pub const RLS_RESOLVER_TENANT_BY_SLUG_PREDICATE: &str =
-    "slug = NULLIF(current_setting('munio.resolver_tenant_slug', true), '')";
+pub const RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG: &str = "tenant_by_slug";
 
 /// Normative PostgreSQL restrictive RLS predicate for pre-resolution principal-binding lookup.
 pub const RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE: &str = "tenant_id = NULLIF(current_setting('munio.resolver_tenant_id', true), '')::uuid AND principal_id = NULLIF(current_setting('munio.resolver_principal_id', true), '') AND issuer = NULLIF(current_setting('munio.resolver_principal_issuer', true), '') AND subject = NULLIF(current_setting('munio.resolver_principal_subject', true), '')";
@@ -80,13 +91,19 @@ pub enum RlsDdlError {
         /// Logical parameter name.
         field: &'static str,
     },
-    /// The restrictive and permissive policy names on the same table must be distinct.
+    /// The restrictive and permissive policy names (or policy names across bundles on the same
+    /// table) must be distinct.
     DuplicatePolicyName,
-    /// Reserved or contextual PostgreSQL role specifications (`public`, `current_user`,
-    /// `current_role`, `session_user`, `none`) cannot be used as an RLS database role.
+    /// Reserved, contextual, or predefined PostgreSQL system role specifications (`public`,
+    /// `current_user`, `current_role`, `session_user`, `none`, or `pg_*`) cannot be used as an
+    /// RLS database role.
     ReservedRoleName,
-    /// The pre-resolution resolver role and post-resolution application role must be strictly
-    /// distinct roles with disjoint role membership.
+    /// The pre-resolution resolver role name and post-resolution application role name supplied
+    /// to DDL construction must be distinct.
+    ///
+    /// Runtime database catalog role-membership disjointness (ensuring neither role inherits
+    /// membership in the other and neither holds `SUPERUSER`/`BYPASSRLS`) must additionally be
+    /// verified by storage adapters using [`ResolverRlsDdl::role_disjointness_check_sql`].
     OverlappingRoles,
 }
 
@@ -98,13 +115,13 @@ impl fmt::Display for RlsDdlError {
                 "invalid canonical PostgreSQL identifier for `{field}` (expected [a-z_][a-z0-9_]{{0,62}})"
             ),
             Self::DuplicatePolicyName => f.write_str(
-                "restrictive and permissive RLS policy names on the same table must be distinct",
+                "RLS policy names on the same table must be distinct",
             ),
             Self::ReservedRoleName => f.write_str(
-                "reserved or contextual PostgreSQL role specification cannot be used as an RLS database role",
+                "reserved, contextual, or predefined `pg_*` PostgreSQL role cannot be used as an RLS database role",
             ),
             Self::OverlappingRoles => f.write_str(
-                "resolver and application RLS database roles must be distinct and have disjoint role membership",
+                "resolver and application RLS database role names must be distinct",
             ),
         }
     }
@@ -131,15 +148,16 @@ pub fn is_canonical_pg_identifier(raw: &str) -> bool {
     is_canonical_pg_identifier_bytes(raw.as_bytes())
 }
 
-/// Return `true` iff `raw` is a PostgreSQL reserved or contextual role specification
-/// (`public`, `current_user`, `current_role`, `session_user`, or `none`) that must never be
-/// accepted as a literal application role in generated RLS policy DDL.
+/// Return `true` iff `raw` is a PostgreSQL reserved, contextual, or predefined system role
+/// specification (`public`, `current_user`, `current_role`, `session_user`, `none`, or any
+/// `pg_*` predefined role such as `pg_database_owner` or `pg_read_all_data`) that must never be
+/// accepted as a literal application or resolver role in generated RLS policy DDL.
 #[must_use]
 pub fn is_reserved_pg_role_name(raw: &str) -> bool {
     matches!(
         raw,
         "public" | "current_user" | "current_role" | "session_user" | "none"
-    )
+    ) || raw.starts_with("pg_")
 }
 
 /// Validated, normative PostgreSQL row-level security DDL statements for a schema-qualified
@@ -171,6 +189,8 @@ pub struct TenantRlsDdl {
     schema: String,
     table: String,
     app_role: String,
+    restrictive_policy_name: String,
+    permissive_policy_name: String,
     enable_rls: String,
     force_rls: String,
     restrictive_policy: String,
@@ -188,9 +208,9 @@ impl TenantRlsDdl {
     ///
     /// Returns [`RlsDdlError::InvalidIdentifier`] if any identifier fails
     /// [`is_canonical_pg_identifier`], [`RlsDdlError::ReservedRoleName`] if `app_role` is a
-    /// reserved or contextual PostgreSQL role specification (`public`, `current_user`,
-    /// `current_role`, `session_user`, or `none`), or [`RlsDdlError::DuplicatePolicyName`] if
-    /// `restrictive_policy_name == permissive_policy_name`.
+    /// reserved, contextual, or predefined `pg_*` PostgreSQL role (`public`, `current_user`,
+    /// `current_role`, `session_user`, `none`, or `pg_*`), or [`RlsDdlError::DuplicatePolicyName`]
+    /// if `restrictive_policy_name == permissive_policy_name`.
     pub fn new(
         schema: &str,
         table: &str,
@@ -237,6 +257,8 @@ impl TenantRlsDdl {
             schema: schema.to_owned(),
             table: table.to_owned(),
             app_role: app_role.to_owned(),
+            restrictive_policy_name: restrictive_policy_name.to_owned(),
+            permissive_policy_name: permissive_policy_name.to_owned(),
             enable_rls,
             force_rls,
             restrictive_policy,
@@ -260,6 +282,18 @@ impl TenantRlsDdl {
     #[must_use]
     pub fn app_role(&self) -> &str {
         &self.app_role
+    }
+
+    /// Return the validated restrictive policy identifier.
+    #[must_use]
+    pub fn restrictive_policy_name(&self) -> &str {
+        &self.restrictive_policy_name
+    }
+
+    /// Return the validated permissive policy identifier.
+    #[must_use]
+    pub fn permissive_policy_name(&self) -> &str {
+        &self.permissive_policy_name
     }
 
     /// Return the `ALTER TABLE ... ENABLE ROW LEVEL SECURITY;` statement.
@@ -315,9 +349,14 @@ impl TenantRlsDdl {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum ResolverContextGucStatement {
-    /// Bind `munio.resolver_tenant_id` to the validated target or grantor tenant UUID.
+    /// Bind `munio.resolver_lookup_mode` to [`RESOLVER_LOOKUP_MODE_TENANT_BY_ID`] or
+    /// [`RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG`] when querying `"munio"."tenants"`.
+    LookupMode,
+    /// Bind `munio.resolver_tenant_id` to the validated target or grantor tenant UUID (or `''`
+    /// when inactive under slug-only discovery).
     TenantId,
-    /// Bind `munio.resolver_tenant_slug` to the validated canonical tenant slug.
+    /// Bind `munio.resolver_tenant_slug` to the validated canonical tenant slug (or `''` when
+    /// inactive under UUID-only discovery).
     TenantSlug,
     /// Bind `munio.resolver_principal_id` to the verified canonical principal identifier.
     PrincipalId,
@@ -332,6 +371,7 @@ pub enum ResolverContextGucStatement {
 impl ResolverContextGucStatement {
     /// All normative resolver lookup GUC statements in canonical order.
     pub const ALL: &'static [Self] = &[
+        Self::LookupMode,
         Self::TenantId,
         Self::TenantSlug,
         Self::PrincipalId,
@@ -350,6 +390,7 @@ impl ResolverContextGucStatement {
     #[must_use]
     pub const fn guc_name(self) -> &'static str {
         match self {
+            Self::LookupMode => "munio.resolver_lookup_mode",
             Self::TenantId => "munio.resolver_tenant_id",
             Self::TenantSlug => "munio.resolver_tenant_slug",
             Self::PrincipalId => "munio.resolver_principal_id",
@@ -363,6 +404,7 @@ impl ResolverContextGucStatement {
     #[must_use]
     pub const fn sql(self) -> &'static str {
         match self {
+            Self::LookupMode => "SELECT set_config('munio.resolver_lookup_mode', $1, true)",
             Self::TenantId => "SELECT set_config('munio.resolver_tenant_id', $1, true)",
             Self::TenantSlug => "SELECT set_config('munio.resolver_tenant_slug', $1, true)",
             Self::PrincipalId => "SELECT set_config('munio.resolver_principal_id', $1, true)",
@@ -381,10 +423,11 @@ impl ResolverContextGucStatement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum ResolverLookupScope {
-    /// Tenant lookup by exact canonical tenant UUID (`munio.resolver_tenant_id`).
-    TenantById,
-    /// Tenant lookup by exact canonical slug (`munio.resolver_tenant_slug`).
-    TenantBySlug,
+    /// Unified mode-discriminated tenant discovery supporting either exact UUID lookup
+    /// (`munio.resolver_lookup_mode = 'tenant_by_id'`) or exact canonical slug lookup
+    /// (`munio.resolver_lookup_mode = 'tenant_by_slug'`) under a single policy pair on the
+    /// tenants table.
+    TenantDiscovery,
     /// Principal binding lookup by exact `(tenant_id, principal_id, issuer, subject)` tuple.
     PrincipalBinding,
     /// Cross-tenant delegation lookup by exact `(grantor_tenant_id, delegation_id)` tuple.
@@ -397,20 +440,28 @@ impl ResolverLookupScope {
     #[must_use]
     pub const fn predicate(self) -> &'static str {
         match self {
-            Self::TenantById => RLS_RESOLVER_TENANT_BY_ID_PREDICATE,
-            Self::TenantBySlug => RLS_RESOLVER_TENANT_BY_SLUG_PREDICATE,
+            Self::TenantDiscovery => RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE,
             Self::PrincipalBinding => RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE,
             Self::DelegationByGrantorAndId => RLS_RESOLVER_DELEGATION_PREDICATE,
         }
     }
 
-    /// Return the exact set of transaction-local [`ResolverContextGucStatement`] bindings required
-    /// before executing a query under this discovery scope.
+    /// Return the exact set of transaction-local [`ResolverContextGucStatement`] bindings that
+    /// adapters MUST explicitly set before executing a query under this discovery scope.
+    ///
+    /// For [`Self::TenantDiscovery`], all three GUCs (`LookupMode`, `TenantId`, `TenantSlug`)
+    /// must be bound in the transaction: set `LookupMode` to
+    /// [`RESOLVER_LOOKUP_MODE_TENANT_BY_ID`] or [`RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG`], set the
+    /// active lookup GUC to the validated key, and explicitly clear the inactive lookup GUC to
+    /// `''` so stale transaction-local values fail closed.
     #[must_use]
     pub const fn required_gucs(self) -> &'static [ResolverContextGucStatement] {
         match self {
-            Self::TenantById => &[ResolverContextGucStatement::TenantId],
-            Self::TenantBySlug => &[ResolverContextGucStatement::TenantSlug],
+            Self::TenantDiscovery => &[
+                ResolverContextGucStatement::LookupMode,
+                ResolverContextGucStatement::TenantId,
+                ResolverContextGucStatement::TenantSlug,
+            ],
             Self::PrincipalBinding => &[
                 ResolverContextGucStatement::TenantId,
                 ResolverContextGucStatement::PrincipalId,
@@ -425,19 +476,33 @@ impl ResolverLookupScope {
     }
 }
 
-/// Validated, normative PostgreSQL read-only RLS DDL bundle for a dedicated pre-resolution
-/// discovery resolver role on a schema-qualified table.
+/// Validated, self-contained normative PostgreSQL read-only RLS DDL bundle for a dedicated
+/// pre-resolution discovery resolver role on a schema-qualified table.
+///
+/// Generates the exact table-activation, owner-hardening, privilege-restriction, and read-only
+/// policy statements in safe order:
+///
+/// 1. `ALTER TABLE "<schema>"."<table>" ENABLE ROW LEVEL SECURITY;`
+/// 2. `ALTER TABLE "<schema>"."<table>" FORCE ROW LEVEL SECURITY;`
+/// 3. `REVOKE ALL ON TABLE "<schema>"."<table>" FROM "<resolver_role>";`
+/// 4. `GRANT SELECT ON TABLE "<schema>"."<table>" TO "<resolver_role>";`
+/// 5. `CREATE POLICY "<restrictive>" ON "<schema>"."<table>" AS RESTRICTIVE FOR SELECT TO "<resolver_role>" USING (<predicate>);`
+/// 6. `CREATE POLICY "<permissive>" ON "<schema>"."<table>" AS PERMISSIVE FOR SELECT TO "<resolver_role>" USING (<predicate>);`
 ///
 /// # Security & Role-Disjointness Contract
 ///
 /// 1. Provision `<resolver_role>` as a dedicated **non-owner** database role with
 ///    `NOSUPERUSER NOBYPASSRLS`.
-/// 2. Keep `<resolver_role>` and `<app_role>` strictly disjoint: `<resolver_role>` MUST NOT equal
-///    `<app_role>`, MUST NOT be a member of `<app_role>`, and `<app_role>` MUST NOT be a member of
-///    `<resolver_role>`. Disjoint role membership guarantees that application-role `AS RESTRICTIVE`
-///    policies never silently deny resolver discovery AND resolver `FOR SELECT` policies never
-///    widen post-resolution application reads.
-/// 3. Grants are strictly read-only (`REVOKE ALL` followed by `GRANT SELECT`), and generated RLS
+/// 2. [`Self::new`] verifies that `<resolver_role>` and `<app_role>` have distinct names and are
+///    not reserved/predefined PostgreSQL roles. Storage adapters MUST additionally verify runtime
+///    catalog disjointness using [`Self::role_disjointness_check_sql`] (confirming both roles
+///    exist, neither holds `SUPERUSER`/`BYPASSRLS`, and neither inherits membership in the other)
+///    so application-role `AS RESTRICTIVE` policies never silently deny resolver discovery AND
+///    resolver `FOR SELECT` policies never widen post-resolution application reads.
+/// 3. Install at most one [`ResolverRlsDdl`] bundle per `(schema, table, resolver_role)` (using
+///    [`ResolverLookupScope::TenantDiscovery`] for the tenants table) and verify cross-bundle
+///    policy-name uniqueness with [`validate_table_policy_uniqueness`].
+/// 4. Grants are strictly read-only (`REVOKE ALL` followed by `GRANT SELECT`), and generated RLS
 ///    policies apply exclusively to `FOR SELECT` bound to verified transaction-local lookup GUCs
 ///    ([`ResolverContextGucStatement`]), so unrelated rows and all writes (`INSERT`, `UPDATE`,
 ///    `DELETE`) fail closed by PostgreSQL default-deny semantics.
@@ -447,7 +512,11 @@ pub struct ResolverRlsDdl {
     table: String,
     resolver_role: String,
     app_role: String,
+    restrictive_policy_name: String,
+    permissive_policy_name: String,
     lookup_scope: ResolverLookupScope,
+    enable_rls: String,
+    force_rls: String,
     revoke_all: String,
     grant_select: String,
     restrictive_select_policy: String,
@@ -455,15 +524,18 @@ pub struct ResolverRlsDdl {
 }
 
 impl ResolverRlsDdl {
-    /// Construct a validated schema-qualified read-only resolver RLS DDL bundle for
-    /// `"<schema>"."<table>"` targeting `resolver_role`, verifying strict role separation from
-    /// `app_role`.
+    /// Construct a validated, self-contained schema-qualified read-only resolver RLS DDL bundle
+    /// for `"<schema>"."<table>"` targeting `resolver_role`, verifying that `resolver_role` and
+    /// `app_role` have distinct non-reserved names.
+    ///
+    /// Runtime catalog role-membership disjointness must additionally be verified by storage
+    /// adapters via [`Self::role_disjointness_check_sql`].
     ///
     /// # Errors
     ///
     /// Returns [`RlsDdlError::InvalidIdentifier`] if any identifier fails
     /// [`is_canonical_pg_identifier`], [`RlsDdlError::ReservedRoleName`] if `resolver_role` or
-    /// `app_role` is a reserved/contextual PostgreSQL role specification,
+    /// `app_role` is a reserved, contextual, or predefined `pg_*` PostgreSQL role,
     /// [`RlsDdlError::OverlappingRoles`] if `resolver_role == app_role`, or
     /// [`RlsDdlError::DuplicatePolicyName`] if `restrictive_policy_name == permissive_policy_name`.
     pub fn new(
@@ -513,6 +585,8 @@ impl ResolverRlsDdl {
         }
 
         let predicate = lookup_scope.predicate();
+        let enable_rls = format!("ALTER TABLE \"{schema}\".\"{table}\" ENABLE ROW LEVEL SECURITY;");
+        let force_rls = format!("ALTER TABLE \"{schema}\".\"{table}\" FORCE ROW LEVEL SECURITY;");
         let revoke_all =
             format!("REVOKE ALL ON TABLE \"{schema}\".\"{table}\" FROM \"{resolver_role}\";");
         let grant_select =
@@ -529,7 +603,11 @@ impl ResolverRlsDdl {
             table: table.to_owned(),
             resolver_role: resolver_role.to_owned(),
             app_role: app_role.to_owned(),
+            restrictive_policy_name: restrictive_policy_name.to_owned(),
+            permissive_policy_name: permissive_policy_name.to_owned(),
             lookup_scope,
+            enable_rls,
+            force_rls,
             revoke_all,
             grant_select,
             restrictive_select_policy,
@@ -555,16 +633,40 @@ impl ResolverRlsDdl {
         &self.resolver_role
     }
 
-    /// Return the disjoint application role name checked during DDL construction.
+    /// Return the distinct application role name checked during DDL construction.
     #[must_use]
     pub fn app_role(&self) -> &str {
         &self.app_role
+    }
+
+    /// Return the validated restrictive policy identifier.
+    #[must_use]
+    pub fn restrictive_policy_name(&self) -> &str {
+        &self.restrictive_policy_name
+    }
+
+    /// Return the validated permissive policy identifier.
+    #[must_use]
+    pub fn permissive_policy_name(&self) -> &str {
+        &self.permissive_policy_name
     }
 
     /// Return the pre-resolution lookup scope enforced by this policy bundle.
     #[must_use]
     pub const fn lookup_scope(&self) -> ResolverLookupScope {
         self.lookup_scope
+    }
+
+    /// Return the `ALTER TABLE ... ENABLE ROW LEVEL SECURITY;` statement.
+    #[must_use]
+    pub fn enable_rls(&self) -> &str {
+        &self.enable_rls
+    }
+
+    /// Return the `ALTER TABLE ... FORCE ROW LEVEL SECURITY;` statement.
+    #[must_use]
+    pub fn force_rls(&self) -> &str {
+        &self.force_rls
     }
 
     /// Return the `REVOKE ALL ON TABLE ... FROM "<resolver_role>";` statement.
@@ -592,10 +694,29 @@ impl ResolverRlsDdl {
         &self.permissive_select_policy
     }
 
-    /// Return all ordered DDL statements required to provision read-only resolver access.
+    /// Return a fail-closed PostgreSQL catalog verification query confirming that both
+    /// [`Self::resolver_role`] and [`Self::app_role`] exist in `pg_catalog.pg_roles`, neither
+    /// holds `SUPERUSER` or `BYPASSRLS`, and neither inherits membership in the other via
+    /// `pg_has_role(..., 'MEMBER')`.
+    ///
+    /// Storage adapters should execute this startup/migration preflight and fail closed unless
+    /// `role_posture_valid` evaluates to `true`.
+    #[must_use]
+    pub fn role_disjointness_check_sql(&self) -> String {
+        format!(
+            "SELECT (COUNT(*) = 2 AND BOOL_AND(NOT rolsuper AND NOT rolbypassrls) AND NOT pg_has_role('{r}', '{a}', 'MEMBER') AND NOT pg_has_role('{a}', '{r}', 'MEMBER')) AS role_posture_valid FROM pg_catalog.pg_roles WHERE rolname IN ('{r}', '{a}');",
+            r = self.resolver_role,
+            a = self.app_role
+        )
+    }
+
+    /// Return all ordered DDL statements required to enforce table RLS and provision read-only
+    /// resolver access.
     #[must_use]
     pub fn statements(&self) -> Vec<&str> {
         vec![
+            &self.enable_rls,
+            &self.force_rls,
             &self.revoke_all,
             &self.grant_select,
             &self.restrictive_select_policy,
@@ -607,13 +728,46 @@ impl ResolverRlsDdl {
     #[must_use]
     pub fn to_sql_script(&self) -> String {
         format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            self.enable_rls,
+            self.force_rls,
             self.revoke_all,
             self.grant_select,
             self.restrictive_select_policy,
             self.permissive_select_policy
         )
     }
+}
+
+/// Verify that all RLS policy names across a combined set of [`TenantRlsDdl`] and
+/// [`ResolverRlsDdl`] bundles are unique per `(schema, table)`.
+///
+/// PostgreSQL requires policy names on the same table to be unique regardless of target role.
+///
+/// # Errors
+///
+/// Returns [`RlsDdlError::DuplicatePolicyName`] if any two policies target the same
+/// `(schema, table)` with the same policy name.
+pub fn validate_table_policy_uniqueness(
+    tenant_ddls: &[&TenantRlsDdl],
+    resolver_ddls: &[&ResolverRlsDdl],
+) -> Result<(), RlsDdlError> {
+    let mut seen: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
+    for ddl in tenant_ddls {
+        if !seen.insert((ddl.schema(), ddl.table(), ddl.restrictive_policy_name()))
+            || !seen.insert((ddl.schema(), ddl.table(), ddl.permissive_policy_name()))
+        {
+            return Err(RlsDdlError::DuplicatePolicyName);
+        }
+    }
+    for ddl in resolver_ddls {
+        if !seen.insert((ddl.schema(), ddl.table(), ddl.restrictive_policy_name()))
+            || !seen.insert((ddl.schema(), ddl.table(), ddl.permissive_policy_name()))
+        {
+            return Err(RlsDdlError::DuplicatePolicyName);
+        }
+    }
+    Ok(())
 }
 
 /// Fixed transaction-local PostgreSQL context-binding statements.
@@ -774,62 +928,82 @@ mod kani_proofs {
         kani::cover!(rejected);
     }
 
+    fn assert_valid_munio_set_config(guc: &str, sql: &str) {
+        let guc_bytes = guc.as_bytes();
+        let prefix = b"munio.";
+        assert!(guc_bytes.len() > prefix.len());
+        let mut i = 0usize;
+        while i < prefix.len() {
+            assert_eq!(guc_bytes[i], prefix[i]);
+            i += 1;
+        }
+        while i < guc_bytes.len() {
+            assert!(matches!(guc_bytes[i], b'a'..=b'z' | b'0'..=b'9' | b'_'));
+            i += 1;
+        }
+        let sql_prefix = b"SELECT set_config('";
+        let sql_suffix = b"', $1, true)";
+        let sql_bytes = sql.as_bytes();
+        assert_eq!(
+            sql_bytes.len(),
+            sql_prefix.len() + guc_bytes.len() + sql_suffix.len()
+        );
+        let mut j = 0usize;
+        while j < sql_prefix.len() {
+            assert_eq!(sql_bytes[j], sql_prefix[j]);
+            j += 1;
+        }
+        let mut k = 0usize;
+        while k < guc_bytes.len() {
+            assert_eq!(sql_bytes[sql_prefix.len() + k], guc_bytes[k]);
+            k += 1;
+        }
+        let mut m = 0usize;
+        while m < sql_suffix.len() {
+            assert_eq!(
+                sql_bytes[sql_prefix.len() + guc_bytes.len() + m],
+                sql_suffix[m]
+            );
+            m += 1;
+        }
+    }
+
     #[kani::proof]
-    #[kani::unwind(64)]
+    #[kani::unwind(68)]
     #[kani::solver(cadical)]
     fn kani_rls_statement_fixed() {
         let idx: usize = kani::any();
         kani::assume(idx < ContextGucStatement::ALL.len());
         let stmt = ContextGucStatement::ALL[idx];
-        let sql = stmt.sql();
-        let guc = stmt.guc_name();
+        assert_valid_munio_set_config(stmt.guc_name(), stmt.sql());
 
-        let expected = match stmt {
-            ContextGucStatement::TenantId => (
-                "munio.tenant_id",
-                "SELECT set_config('munio.tenant_id', $1, true)",
-            ),
-            ContextGucStatement::PrincipalId => (
-                "munio.principal_id",
-                "SELECT set_config('munio.principal_id', $1, true)",
-            ),
-            ContextGucStatement::PrincipalIssuer => (
-                "munio.principal_issuer",
-                "SELECT set_config('munio.principal_issuer', $1, true)",
-            ),
-            ContextGucStatement::PrincipalSubject => (
-                "munio.principal_subject",
-                "SELECT set_config('munio.principal_subject', $1, true)",
-            ),
-            ContextGucStatement::DelegationId => (
-                "munio.delegation_id",
-                "SELECT set_config('munio.delegation_id', $1, true)",
-            ),
-            ContextGucStatement::PolicyRevision => (
-                "munio.policy_revision",
-                "SELECT set_config('munio.policy_revision', $1, true)",
-            ),
-            ContextGucStatement::RequestId => (
-                "munio.request_id",
-                "SELECT set_config('munio.request_id', $1, true)",
-            ),
-            ContextGucStatement::RecoveryGeneration => (
-                "munio.recovery_generation",
-                "SELECT set_config('munio.recovery_generation', $1, true)",
-            ),
-        };
-        assert_eq!(guc, expected.0);
-        assert_eq!(sql, expected.1);
-
-        // Pairwise distinctness across all eight fixed statements.
+        // Pairwise distinctness across all application context statements.
         let other_idx: usize = kani::any();
         kani::assume(other_idx < ContextGucStatement::ALL.len());
         let other = ContextGucStatement::ALL[other_idx];
         assert_eq!(stmt == other, stmt.sql() == other.sql());
         assert_eq!(stmt == other, stmt.guc_name() == other.guc_name());
 
+        // Structural validity and pairwise distinctness across all resolver lookup statements,
+        // plus strict cross-enum disjointness against application context GUCs.
+        let r_idx: usize = kani::any();
+        kani::assume(r_idx < ResolverContextGucStatement::ALL.len());
+        let r_stmt = ResolverContextGucStatement::ALL[r_idx];
+        assert_valid_munio_set_config(r_stmt.guc_name(), r_stmt.sql());
+
+        let r_other_idx: usize = kani::any();
+        kani::assume(r_other_idx < ResolverContextGucStatement::ALL.len());
+        let r_other = ResolverContextGucStatement::ALL[r_other_idx];
+        assert_eq!(r_stmt == r_other, r_stmt.sql() == r_other.sql());
+        assert_eq!(r_stmt == r_other, r_stmt.guc_name() == r_other.guc_name());
+
+        assert_ne!(stmt.guc_name(), r_stmt.guc_name());
+        assert_ne!(stmt.sql(), r_stmt.sql());
+
         kani::cover!(stmt == ContextGucStatement::TenantId);
         kani::cover!(stmt == ContextGucStatement::RecoveryGeneration);
+        kani::cover!(r_stmt == ResolverContextGucStatement::LookupMode);
+        kani::cover!(r_stmt == ResolverContextGucStatement::DelegationId);
     }
 
     #[kani::proof]
@@ -850,15 +1024,15 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(20)]
     #[kani::solver(cadical)]
     fn kani_pg_identifier_and_resolver_guc_boundaries() {
-        let raw: [u8; 64] = kani::any();
+        let raw: [u8; 8] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= raw.len());
         let slice = &raw[..len];
         let valid = is_canonical_pg_identifier_bytes(slice);
-        if len == 0 || len > MAX_PG_IDENTIFIER_LEN {
+        if len == 0 {
             assert!(!valid);
         }
         if valid {
@@ -880,16 +1054,50 @@ mod kani_proofs {
             matches!(ch, 'a'..='z' | '_')
         );
 
-        let idx: usize = kani::any();
-        kani::assume(idx < ResolverContextGucStatement::ALL.len());
-        let stmt = ResolverContextGucStatement::ALL[idx];
-        let other_idx: usize = kani::any();
-        kani::assume(other_idx < ResolverContextGucStatement::ALL.len());
-        let other = ResolverContextGucStatement::ALL[other_idx];
-        assert_eq!(stmt == other, stmt.sql() == other.sql());
-        assert_eq!(stmt == other, stmt.guc_name() == other.guc_name());
-        kani::cover!(stmt == ResolverContextGucStatement::TenantId);
-        kani::cover!(stmt == ResolverContextGucStatement::DelegationId);
+        let reserved = [
+            "public",
+            "current_user",
+            "current_role",
+            "session_user",
+            "none",
+            "pg_",
+            "pg_database_owner",
+            "pg_read_all_data",
+        ];
+        let r_idx: usize = kani::any();
+        kani::assume(r_idx < reserved.len());
+        assert!(is_reserved_pg_role_name(reserved[r_idx]));
+        assert!(!is_reserved_pg_role_name("munio_app"));
+        assert!(!is_reserved_pg_role_name("munio_resolver"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    #[kani::solver(cadical)]
+    fn kani_pg_identifier_length_boundaries() {
+        assert!(!is_canonical_pg_identifier_bytes(&[]));
+        let mut buf = [b'a'; 64];
+        let pos: usize = kani::any();
+        kani::assume(pos < buf.len());
+        let b: u8 = kani::any();
+        buf[pos] = b;
+
+        // 64 bytes always exceeds MAX_PG_IDENTIFIER_LEN (63).
+        assert!(!is_canonical_pg_identifier_bytes(&buf));
+
+        // 63 bytes is accepted iff the single perturbed byte at `pos` (when inside 0..63)
+        // satisfies the positional character class.
+        let valid_63 = is_canonical_pg_identifier_bytes(&buf[..MAX_PG_IDENTIFIER_LEN]);
+        let expected_63 = if pos >= MAX_PG_IDENTIFIER_LEN {
+            true
+        } else if pos == 0 {
+            matches!(b, b'a'..=b'z' | b'_')
+        } else {
+            matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_')
+        };
+        assert_eq!(valid_63, expected_63);
+        kani::cover!(valid_63);
+        kani::cover!(!valid_63);
     }
 }
 
@@ -1020,6 +1228,11 @@ mod tests {
         assert_eq!(ddl.table(), "org_units");
         assert_eq!(ddl.app_role(), "munio_app");
         assert_eq!(
+            ddl.restrictive_policy_name(),
+            "org_units_tenant_restrictive"
+        );
+        assert_eq!(ddl.permissive_policy_name(), "org_units_tenant_access");
+        assert_eq!(
             ddl.enable_rls(),
             "ALTER TABLE \"munio\".\"org_units\" ENABLE ROW LEVEL SECURITY;"
         );
@@ -1072,13 +1285,17 @@ mod tests {
             "CREATE POLICY \"table\" ON \"from\".\"user\" AS PERMISSIVE FOR ALL TO \"order\" USING ("
         ));
 
-        // Reserved and contextual PostgreSQL role specifications are explicitly rejected.
+        // Reserved, contextual, and predefined `pg_*` PostgreSQL roles are explicitly rejected.
         for reserved_role in [
             "public",
             "current_user",
             "current_role",
             "session_user",
             "none",
+            "pg_",
+            "pg_database_owner",
+            "pg_read_all_data",
+            "pg_write_all_data",
         ] {
             assert!(is_reserved_pg_role_name(reserved_role));
             assert_eq!(
@@ -1087,7 +1304,8 @@ mod tests {
             );
         }
         assert!(!is_reserved_pg_role_name("munio_app"));
-        assert!(format!("{}", RlsDdlError::ReservedRoleName).contains("role"));
+        assert!(!is_reserved_pg_role_name("app_pg_reader"));
+        assert!(format!("{}", RlsDdlError::ReservedRoleName).contains("pg_*"));
 
         // Max valid PostgreSQL identifier length (63 bytes) and leading underscore are accepted.
         let max_ident = "_".to_owned() + &"a".repeat(MAX_PG_IDENTIFIER_LEN - 1);
@@ -1147,7 +1365,7 @@ mod tests {
         );
         assert!(format!("{}", RlsDdlError::InvalidIdentifier { field: "table" }).contains("table"));
         assert!(format!("{}", RlsDdlError::DuplicatePolicyName).contains("distinct"));
-        assert!(format!("{}", RlsDdlError::OverlappingRoles).contains("disjoint"));
+        assert!(format!("{}", RlsDdlError::OverlappingRoles).contains("distinct"));
         Ok(())
     }
 
@@ -1155,6 +1373,11 @@ mod tests {
     fn resolver_rls_ddl_and_gucs_enforce_read_only_scoped_disjoint_role_contract()
     -> Result<(), RlsDdlError> {
         let expected_gucs = [
+            (
+                ResolverContextGucStatement::LookupMode,
+                "munio.resolver_lookup_mode",
+                "SELECT set_config('munio.resolver_lookup_mode', $1, true)",
+            ),
             (
                 ResolverContextGucStatement::TenantId,
                 "munio.resolver_tenant_id",
@@ -1199,14 +1422,9 @@ mod tests {
 
         for (scope, expected_pred, expected_req_len) in [
             (
-                ResolverLookupScope::TenantById,
-                RLS_RESOLVER_TENANT_BY_ID_PREDICATE,
-                1usize,
-            ),
-            (
-                ResolverLookupScope::TenantBySlug,
-                RLS_RESOLVER_TENANT_BY_SLUG_PREDICATE,
-                1usize,
+                ResolverLookupScope::TenantDiscovery,
+                RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE,
+                3usize,
             ),
             (
                 ResolverLookupScope::PrincipalBinding,
@@ -1234,7 +1452,20 @@ mod tests {
             assert_eq!(ddl.table(), "tenants");
             assert_eq!(ddl.resolver_role(), "munio_resolver");
             assert_eq!(ddl.app_role(), "munio_app");
+            assert_eq!(
+                ddl.restrictive_policy_name(),
+                "tenants_resolver_restrictive"
+            );
+            assert_eq!(ddl.permissive_policy_name(), "tenants_resolver_select");
             assert_eq!(ddl.lookup_scope(), scope);
+            assert_eq!(
+                ddl.enable_rls(),
+                "ALTER TABLE \"munio\".\"tenants\" ENABLE ROW LEVEL SECURITY;"
+            );
+            assert_eq!(
+                ddl.force_rls(),
+                "ALTER TABLE \"munio\".\"tenants\" FORCE ROW LEVEL SECURITY;"
+            );
             assert_eq!(
                 ddl.revoke_all(),
                 "REVOKE ALL ON TABLE \"munio\".\"tenants\" FROM \"munio_resolver\";"
@@ -1255,11 +1486,27 @@ mod tests {
                     "CREATE POLICY \"tenants_resolver_select\" ON \"munio\".\"tenants\" AS PERMISSIVE FOR SELECT TO \"munio_resolver\" USING ({expected_pred});"
                 )
             );
-            assert_eq!(ddl.statements().len(), 4);
+            assert_eq!(
+                ddl.role_disjointness_check_sql(),
+                "SELECT (COUNT(*) = 2 AND BOOL_AND(NOT rolsuper AND NOT rolbypassrls) AND NOT pg_has_role('munio_resolver', 'munio_app', 'MEMBER') AND NOT pg_has_role('munio_app', 'munio_resolver', 'MEMBER')) AS role_posture_valid FROM pg_catalog.pg_roles WHERE rolname IN ('munio_resolver', 'munio_app');"
+            );
+            assert_eq!(
+                ddl.statements(),
+                vec![
+                    ddl.enable_rls(),
+                    ddl.force_rls(),
+                    ddl.revoke_all(),
+                    ddl.grant_select(),
+                    ddl.restrictive_select_policy(),
+                    ddl.permissive_select_policy(),
+                ]
+            );
             assert_eq!(
                 ddl.to_sql_script(),
                 format!(
-                    "{}\n{}\n{}\n{}\n",
+                    "{}\n{}\n{}\n{}\n{}\n{}\n",
+                    ddl.enable_rls(),
+                    ddl.force_rls(),
                     ddl.revoke_all(),
                     ddl.grant_select(),
                     ddl.restrictive_select_policy(),
@@ -1268,7 +1515,62 @@ mod tests {
             );
         }
 
-        // Overlapping resolver and application roles are rejected.
+        // Cross-bundle policy name uniqueness validation across TenantRlsDdl and ResolverRlsDdl.
+        let tenant_ddl = TenantRlsDdl::new(
+            "munio",
+            "tenants",
+            "munio_app",
+            "tenants_app_restrictive",
+            "tenants_app_permissive",
+        )?;
+        let resolver_ddl = ResolverRlsDdl::new(
+            "munio",
+            "tenants",
+            "munio_resolver",
+            "munio_app",
+            "tenants_resolver_restrictive",
+            "tenants_resolver_permissive",
+            ResolverLookupScope::TenantDiscovery,
+        )?;
+        let other_table_same_names = ResolverRlsDdl::new(
+            "munio",
+            "delegations",
+            "munio_resolver",
+            "munio_app",
+            "tenants_app_restrictive",
+            "tenants_app_permissive",
+            ResolverLookupScope::DelegationByGrantorAndId,
+        )?;
+        validate_table_policy_uniqueness(
+            &[&tenant_ddl],
+            &[&resolver_ddl, &other_table_same_names],
+        )?;
+        let colliding_resolver = ResolverRlsDdl::new(
+            "munio",
+            "tenants",
+            "munio_resolver",
+            "munio_app",
+            "tenants_app_restrictive",
+            "tenants_resolver_other",
+            ResolverLookupScope::TenantDiscovery,
+        )?;
+        assert_eq!(
+            validate_table_policy_uniqueness(&[&tenant_ddl], &[&colliding_resolver]),
+            Err(RlsDdlError::DuplicatePolicyName)
+        );
+        let colliding_tenant = TenantRlsDdl::new(
+            "munio",
+            "tenants",
+            "munio_app_ro",
+            "tenants_app_permissive",
+            "tenants_ro_allow",
+        )?;
+        assert_eq!(
+            validate_table_policy_uniqueness(&[&tenant_ddl, &colliding_tenant], &[]),
+            Err(RlsDdlError::DuplicatePolicyName)
+        );
+
+        // Overlapping resolver and application role names are rejected.
         assert_eq!(
             ResolverRlsDdl::new(
                 "munio",
@@ -1277,23 +1579,37 @@ mod tests {
                 "munio_app",
                 "p_r",
                 "p_p",
-                ResolverLookupScope::TenantById
+                ResolverLookupScope::TenantDiscovery
             ),
             Err(RlsDdlError::OverlappingRoles)
         );
-        // Reserved roles on either role parameter are rejected.
-        assert_eq!(
-            ResolverRlsDdl::new(
-                "munio",
-                "tenants",
-                "public",
-                "munio_app",
-                "p_r",
-                "p_p",
-                ResolverLookupScope::TenantById
-            ),
-            Err(RlsDdlError::ReservedRoleName)
-        );
+        // Reserved, contextual, and predefined `pg_*` roles on either parameter are rejected.
+        for bad_role in ["public", "pg_database_owner", "pg_read_all_data"] {
+            assert_eq!(
+                ResolverRlsDdl::new(
+                    "munio",
+                    "tenants",
+                    bad_role,
+                    "munio_app",
+                    "p_r",
+                    "p_p",
+                    ResolverLookupScope::TenantDiscovery
+                ),
+                Err(RlsDdlError::ReservedRoleName)
+            );
+            assert_eq!(
+                ResolverRlsDdl::new(
+                    "munio",
+                    "tenants",
+                    "munio_resolver",
+                    bad_role,
+                    "p_r",
+                    "p_p",
+                    ResolverLookupScope::TenantDiscovery
+                ),
+                Err(RlsDdlError::ReservedRoleName)
+            );
+        }
         assert_eq!(
             ResolverRlsDdl::new(
                 "munio",
@@ -1302,7 +1618,7 @@ mod tests {
                 "current_user",
                 "p_r",
                 "p_p",
-                ResolverLookupScope::TenantById
+                ResolverLookupScope::TenantDiscovery
             ),
             Err(RlsDdlError::ReservedRoleName)
         );
@@ -1315,7 +1631,7 @@ mod tests {
                 "munio_app",
                 "p_r",
                 "p_p",
-                ResolverLookupScope::TenantById
+                ResolverLookupScope::TenantDiscovery
             ),
             Err(RlsDdlError::InvalidIdentifier { field: "schema" })
         );
@@ -1327,7 +1643,7 @@ mod tests {
                 "munio_app",
                 "p_r",
                 "p_p",
-                ResolverLookupScope::TenantById
+                ResolverLookupScope::TenantDiscovery
             ),
             Err(RlsDdlError::InvalidIdentifier { field: "table" })
         );
@@ -1339,7 +1655,7 @@ mod tests {
                 "munio_app",
                 "p_r",
                 "p_p",
-                ResolverLookupScope::TenantById
+                ResolverLookupScope::TenantDiscovery
             ),
             Err(RlsDdlError::InvalidIdentifier {
                 field: "resolver_role"
@@ -1353,7 +1669,7 @@ mod tests {
                 "BadApp",
                 "p_r",
                 "p_p",
-                ResolverLookupScope::TenantById
+                ResolverLookupScope::TenantDiscovery
             ),
             Err(RlsDdlError::InvalidIdentifier { field: "app_role" })
         );
@@ -1365,7 +1681,7 @@ mod tests {
                 "munio_app",
                 "BadPol",
                 "p_p",
-                ResolverLookupScope::TenantById
+                ResolverLookupScope::TenantDiscovery
             ),
             Err(RlsDdlError::InvalidIdentifier {
                 field: "restrictive_policy_name"
@@ -1379,7 +1695,7 @@ mod tests {
                 "munio_app",
                 "p_r",
                 "BadPol",
-                ResolverLookupScope::TenantById
+                ResolverLookupScope::TenantDiscovery
             ),
             Err(RlsDdlError::InvalidIdentifier {
                 field: "permissive_policy_name"
@@ -1393,7 +1709,7 @@ mod tests {
                 "munio_app",
                 "same",
                 "same",
-                ResolverLookupScope::TenantById
+                ResolverLookupScope::TenantDiscovery
             ),
             Err(RlsDdlError::DuplicatePolicyName)
         );

@@ -35,10 +35,14 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `munio.principal_issuer`, `munio.principal_subject`, `munio.delegation_id`,
   `munio.policy_revision`, `munio.request_id`, and `munio.recovery_generation`) and restrictive RLS
   predicate (`RLS_RESTRICTIVE_TENANT_PREDICATE`), schema-qualified double-quoted tenant RLS DDL
-  (`TenantRlsDdl`), and pre-resolution read-only resolver RLS DDL (`ResolverRlsDdl`,
-  `ResolverContextGucStatement`, `ResolverLookupScope`, `RLS_RESOLVER_*_PREDICATE`)
-  backed by seven bounded Kani proof harnesses in `ci/gates.toml`
-  (`kani_pg_identifier_and_resolver_guc_boundaries`, `kani_rls_statement_fixed`,
+  (`TenantRlsDdl`), and self-contained pre-resolution read-only resolver RLS DDL with mode-scoped
+  tenant discovery, cross-bundle policy-name uniqueness validation, and runtime role-disjointness
+  posture SQL (`ResolverRlsDdl`, `ResolverContextGucStatement`, `ResolverLookupScope`,
+  `RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE`, `RLS_RESOLVER_BINDING_LOOKUP_PREDICATE`,
+  `RLS_RESOLVER_DELEGATION_LOOKUP_PREDICATE`, `validate_table_policy_uniqueness`)
+  backed by eight bounded Kani proof harnesses in `ci/gates.toml`
+  (`kani_pg_identifier_and_resolver_guc_boundaries`, `kani_pg_identifier_length_boundaries`,
+  `kani_rls_statement_fixed`,
   `kani_rls_uuid_canonical`, `kani_tenant_id_parse_display_roundtrip`,
   `kani_alias_collapse_order_independent`, `kani_review_decision_merge_semilattice`, and
   `kani_ip_prefix_mapped_v4_equivalence`), tenant aggregate lifecycle with
@@ -58,11 +62,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   repository port traits (`TenantRepository`, `PrincipalBindingRepository`,
   `DelegationRepository`, `OrgHierarchyRepository`, `SiteRepository`, `BreakGlassRepository`),
   and human-only, strongly authenticated, tenant-entitled, organisational-scope-enforced,
-  time-bounded break-glass emergency access sessions with validated persistence rehydration
-  (`BreakGlassSessionRecord`, `BreakGlassReviewerRecord`, `BreakGlassSession::restore`),
-  authenticated revocation, structured unsigned domain evidence emission, preserved termination
-  history, non-waivable device safety exclusions, and mandatory order-independent post-hoc M-of-N
-  (`>= 2`) tenant-authorized distinct-reviewer quorum governance (`BreakGlassSession`,
+  time-bounded break-glass emergency access sessions with ongoing live re-authorization
+  (`BreakGlassSession::reauthorize_at`), validated persistence rehydration and externally pinned
+  minimum review-policy floor verification (`BreakGlassSessionRecord`, `BreakGlassReviewerRecord`,
+  `BreakGlassSession::restore`, `BreakGlassSession::restore_with_minimum_policy`),
+  authenticated revocation, structured unsigned domain evidence emission committing the session's
+  required review policy (`BreakGlassEvidenceRecord::required_review_policy`), preserved
+  termination history, non-waivable device safety exclusions, and mandatory order-independent
+  post-hoc M-of-N (`>= 2`) tenant-authorized distinct-reviewer quorum governance with
+  connected-component alias collapse across shared `PrincipalId` or `(issuer, subject)`
+  (`BreakGlassSession`,
   `BreakGlassSessionId`, `BreakGlassEntitlement`, `BreakGlassReviewPolicy`,
   `AuthenticatedRevoker`, `AuthenticatedReviewer`, `BreakGlassEvidenceKind`,
   `BreakGlassActorRecord`, `BreakGlassEvidenceRecord`, `BreakGlassTermination`,

@@ -13,7 +13,11 @@
 //!   review transitions.
 //! - Require mandatory post-hoc M-of-N distinct-principal review (`>= 2` by policy) performed solely
 //!   by verified, strongly authenticated, tenant-authorized human reviewers where the requester
-//!   cannot count toward their own approval quorum.
+//!   cannot count toward their own approval quorum. Connected-component alias collapse merges
+//!   reviewer records sharing a `PrincipalId` or `(issuer, subject)` pair; preventing one human
+//!   from approving across unrelated IdP accounts with distinct `(issuer, subject)` and
+//!   `PrincipalId` requires trusted upstream provisioning linkage (for example a stable person
+//!   identifier).
 
 use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -303,6 +307,7 @@ pub struct BreakGlassEvidenceRecord {
     actors: Vec<BreakGlassActorRecord>,
     reason: Option<String>,
     occurred_at_unix_secs: i64,
+    required_review_policy: BreakGlassReviewPolicy,
     controls: BreakGlassMandatoryControls,
 }
 
@@ -347,6 +352,12 @@ impl BreakGlassEvidenceRecord {
     #[must_use]
     pub const fn occurred_at_unix_secs(&self) -> i64 {
         self.occurred_at_unix_secs
+    }
+
+    /// Return the tenant-bound minimum post-hoc review quorum policy committed for this session.
+    #[must_use]
+    pub const fn required_review_policy(&self) -> BreakGlassReviewPolicy {
+        self.required_review_policy
     }
 
     /// Return the mandatory telemetry and safety controls bound to the session.
@@ -642,6 +653,9 @@ where
 /// `(`[`IssuerId`]`, `[`SubjectId`]`)` in `O(n log n)` time using `BTreeMap` first-seen indices
 /// and union-by-rank Disjoint-Set Union with path halving.
 ///
+/// Two records with both distinct `PrincipalId` and distinct `(issuer, subject)` remain separate
+/// components unless linked upstream during identity provisioning.
+///
 /// Returns `(canonical_component_labels, distinct_component_count, dsu_steps)`.
 fn assign_actor_equivalence_components(
     entries: &[(BreakGlassActorRecord, BreakGlassReviewOutcome)],
@@ -847,6 +861,7 @@ impl BreakGlassSession {
         let reason = validate_display_text(reason, MAX_BREAK_GLASS_REASON_LEN, "reason")?;
 
         let controls = BreakGlassMandatoryControls::ENFORCED;
+        let required_review_policy = tenant.break_glass_review_policy();
         let evidence = BreakGlassEvidenceRecord {
             session_id: id.clone(),
             tenant_id: tenant.id().clone(),
@@ -859,6 +874,7 @@ impl BreakGlassSession {
             }],
             reason: Some(reason.clone()),
             occurred_at_unix_secs: now_unix_secs,
+            required_review_policy,
             controls,
         };
         let session = Self {
@@ -879,7 +895,7 @@ impl BreakGlassSession {
             revoked_by_subject: None,
             revocation_reason: None,
             controls,
-            required_review_policy: tenant.break_glass_review_policy(),
+            required_review_policy,
             review_policy: None,
             reviewed_at_unix_secs: None,
             reviewer_records: Vec::new(),
@@ -891,11 +907,17 @@ impl BreakGlassSession {
 
     /// Rehydrate a persisted [`BreakGlassSession`] from a [`BreakGlassSessionRecord`], enforcing
     /// every domain invariant across TTL bounds, lifecycle state, monotonic revision floors,
-    /// tenant-bound review policy floors, termination metadata, revocation attribution, and
-    /// post-hoc review quorum / incident-flag integrity.
+    /// internal consistency against `record.required_review_policy`, termination metadata,
+    /// revocation attribution, and post-hoc review quorum / incident-flag integrity.
+    ///
+    /// Note that `restore` checks internal consistency of the supplied record; verifying storage
+    /// authenticity (preventing tampered `required_review_policy` rows in a compromised store) is
+    /// a storage-adapter obligation. Callers holding an externally authenticated policy floor
+    /// (for example from an authenticated [`Tenant`] record or immutable custody evidence stream)
+    /// SHOULD prefer [`Self::restore_with_minimum_policy`].
     ///
     /// Storage adapters implementing [`crate::ports::BreakGlassRepository`] MUST reconstruct
-    /// persisted sessions through this boundary.
+    /// persisted sessions through this boundary (or [`Self::restore_with_minimum_policy`]).
     ///
     /// # Errors
     ///
@@ -1408,12 +1430,109 @@ impl BreakGlassSession {
         &self.reviewers
     }
 
-    /// Return `true` iff this session is active at `now_unix_secs` (half-open `[start, expires)`).
+    /// Rehydrate a persisted [`BreakGlassSession`] while additionally enforcing an externally
+    /// authenticated minimum post-hoc review policy floor (`min_required_policy`), preventing a
+    /// tampered database row from silently downgrading `record.required_review_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::BreakGlassPolicyDowngrade`] if
+    /// `record.required_review_policy.required_quorum() < min_required_policy.required_quorum()`,
+    /// or any error returned by [`Self::restore`].
+    pub fn restore_with_minimum_policy(
+        record: BreakGlassSessionRecord,
+        min_required_policy: BreakGlassReviewPolicy,
+    ) -> Result<Self, TenancyError> {
+        if record.required_review_policy.required_quorum() < min_required_policy.required_quorum() {
+            return Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: min_required_policy.required_quorum(),
+                supplied: record.required_review_policy.required_quorum(),
+            });
+        }
+        Self::restore(record)
+    }
+
+    /// Return `true` iff this stored session snapshot is in [`BreakGlassStatus::Active`] within
+    /// its half-open `[started_at_unix_secs, expires_at_unix_secs)` window.
+    ///
+    /// This is a pure stored-record liveness predicate and MUST NOT be used alone to authorize
+    /// ongoing break-glass operations: it does not re-verify live tenant status, identity
+    /// assurance, principal bindings, MSP delegations, or organisational scope. Callers
+    /// authorizing ongoing operations MUST call [`Self::reauthorize_at`].
     #[must_use]
     pub const fn is_active_at(&self, now_unix_secs: i64) -> bool {
         matches!(self.status, BreakGlassStatus::Active)
             && now_unix_secs >= self.started_at_unix_secs
             && now_unix_secs < self.expires_at_unix_secs
+    }
+
+    /// Re-authorize an ongoing break-glass operation at `now_unix_secs` against current live
+    /// tenant state, verified requester identity, strong authentication, and active direct or
+    /// delegated entitlement covering [`Self::org_scope`].
+    ///
+    /// Callers MUST invoke this method before permitting privileged operations under an active
+    /// break-glass session so post-initiation tenant suspension, binding revocation, scope
+    /// narrowing, or MSP delegation revocation/expiration take effect immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`TenancyError::BreakGlassAlreadyReviewed`] if post-hoc review has already completed.
+    /// - [`TenancyError::BreakGlassAlreadyTerminated`] if the session is expired/revoked or
+    ///   `now_unix_secs >= self.expires_at_unix_secs()`.
+    /// - [`TenancyError::InvalidIdentifier`] (`field: "now_unix_secs"`) if
+    ///   `now_unix_secs < self.started_at_unix_secs()`.
+    /// - [`TenancyError::CrossTenantAccessDenied`] if `tenant.id() != self.tenant_id()` or
+    ///   `hierarchy` / MSP parent does not match.
+    /// - [`TenancyError::TenantNotActive`] if `tenant` (or the delegated grantee tenant) is not
+    ///   active.
+    /// - [`TenancyError::AiPrincipalForbidden`], [`TenancyError::HumanPrincipalRequired`], or
+    ///   [`TenancyError::StrongAuthRequired`] if `identity` fails human strong-auth verification.
+    /// - [`TenancyError::BreakGlassEntitlementDenied`] if `identity` does not match the session
+    ///   requester across `(principal_id, issuer, subject)` or no longer holds an active
+    ///   initiation entitlement.
+    /// - [`TenancyError::DelegationRevoked`], [`TenancyError::DelegationExpired`],
+    ///   [`TenancyError::DelegationScopeMismatch`], [`TenancyError::OrgUnitNotFound`], or
+    ///   [`TenancyError::TenantResolutionDenied`] if the caller's live direct binding or MSP
+    ///   delegation no longer covers `self.org_scope()`.
+    pub fn reauthorize_at(
+        &self,
+        tenant: &Tenant,
+        identity: &VerifiedIdentity,
+        entitlement: BreakGlassEntitlement<'_>,
+        hierarchy: Option<&OrgHierarchy>,
+        now_unix_secs: i64,
+    ) -> Result<(), TenancyError> {
+        if self.status.is_reviewed() {
+            return Err(TenancyError::BreakGlassAlreadyReviewed);
+        }
+        if self.status.is_terminated() || now_unix_secs >= self.expires_at_unix_secs {
+            return Err(TenancyError::BreakGlassAlreadyTerminated);
+        }
+        if now_unix_secs < self.started_at_unix_secs {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "now_unix_secs",
+            });
+        }
+        if tenant.id() != &self.tenant_id {
+            return Err(TenancyError::CrossTenantAccessDenied);
+        }
+        tenant.require_active()?;
+        verify_human_strong_auth(identity)?;
+        if identity.principal_id() != &self.requester_id
+            || identity.issuer() != &self.requester_issuer
+            || identity.subject() != &self.requester_subject
+        {
+            return Err(TenancyError::BreakGlassEntitlementDenied);
+        }
+        verify_initiation_entitlement(
+            tenant,
+            identity,
+            entitlement,
+            &self.org_scope,
+            hierarchy,
+            now_unix_secs,
+        )
     }
 
     fn bump_revision(&mut self) -> Result<(), TenancyError> {
@@ -1476,6 +1595,7 @@ impl BreakGlassSession {
             }],
             reason: Some(validated_reason),
             occurred_at_unix_secs: now_unix_secs,
+            required_review_policy: self.required_review_policy,
             controls: self.controls,
         })
     }
@@ -1616,10 +1736,12 @@ impl BreakGlassSession {
     ///
     /// Each [`AuthenticatedReviewer`] supplies an independent [`BreakGlassReviewOutcome`] decision.
     /// Reviewers are deduplicated deterministically and order-independently via connected-component
-    /// equivalence closure across both `(issuer, subject)` identity and [`PrincipalId`], so any
-    /// transitive chain of aliases belonging to the same human collapses into a single reviewer
+    /// equivalence closure across shared `(issuer, subject)` identity OR shared [`PrincipalId`], so
+    /// any transitive chain of aliases sharing either identifier collapses into a single reviewer
     /// equivalence class while preserving every observed alias in
     /// [`BreakGlassReviewerRecord::additional_aliases`] and [`BreakGlassEvidenceRecord::actors`].
+    /// Preventing one human from approving across unrelated IdP accounts that share neither
+    /// `(issuer, subject)` nor `PrincipalId` requires trusted upstream provisioning linkage.
     /// Duplicate or aliased identities with conflicting verdicts preserve
     /// [`BreakGlassReviewOutcome::FlaggedForIncident`] fail-closed.
     ///
@@ -1831,6 +1953,7 @@ impl BreakGlassSession {
             actors: evidence_actors,
             reason: None,
             occurred_at_unix_secs: now_unix_secs,
+            required_review_policy: self.required_review_policy,
             controls: self.controls,
         })
     }
@@ -6181,6 +6304,608 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reauthorize_at_enforces_live_state_identity_entitlement_and_delegation()
+    -> Result<(), TenancyError> {
+        let tenant = active_tenant(0x61, "hospital-reauth", None)?;
+        let other_tenant = active_tenant(0x62, "other-reauth", None)?;
+
+        let root_ou = OrgUnitId::parse("ou-root")?;
+        let clinical_ou = OrgUnitId::parse("ou-clinical")?;
+        let icu_ou = OrgUnitId::parse("ou-icu")?;
+        let hierarchy = OrgHierarchy::from_units(
+            tenant.id().clone(),
+            vec![
+                OrgUnit::new(
+                    root_ou.clone(),
+                    tenant.id().clone(),
+                    None,
+                    OrgUnitKind::Department,
+                    "Root",
+                    InheritanceMode::Enforced,
+                )?,
+                OrgUnit::new(
+                    clinical_ou.clone(),
+                    tenant.id().clone(),
+                    Some(root_ou),
+                    OrgUnitKind::Department,
+                    "Clinical",
+                    InheritanceMode::Enforced,
+                )?,
+                OrgUnit::new(
+                    icu_ou.clone(),
+                    tenant.id().clone(),
+                    Some(clinical_ou.clone()),
+                    OrgUnitKind::Unit,
+                    "ICU",
+                    InheritanceMode::Enforced,
+                )?,
+            ],
+        )?;
+        let clinical_scope = OrgScope::org_units(vec![clinical_ou])?;
+        let icu_scope = OrgScope::org_units(vec![icu_ou])?;
+
+        let alice = verified_with(
+            "alice@hosp.invalid",
+            PrincipalKind::Human,
+            "oidc.hospital.invalid",
+            "sub-alice",
+            AuthAssurance::HardwareAttested,
+        )?;
+        let alice_binding = binding_for_scope(
+            tenant.id(),
+            &alice,
+            true,
+            clinical_scope.clone(),
+            BreakGlassPermissions::INITIATOR,
+        )?;
+
+        let (mut session, _) = BreakGlassSession::initiate(
+            BreakGlassSessionId::parse("bg-reauth-direct")?,
+            &tenant,
+            &alice,
+            BreakGlassEntitlement::DirectBinding(&alice_binding),
+            clinical_scope.clone(),
+            Some(&hierarchy),
+            "Live reauthorization test",
+            1_000,
+            600,
+        )?;
+
+        // Half-open window [1_000, 1_600): valid at start, middle, and expires - 1.
+        session.reauthorize_at(
+            &tenant,
+            &alice,
+            BreakGlassEntitlement::DirectBinding(&alice_binding),
+            Some(&hierarchy),
+            1_000,
+        )?;
+        session.reauthorize_at(
+            &tenant,
+            &alice,
+            BreakGlassEntitlement::DirectBinding(&alice_binding),
+            Some(&hierarchy),
+            1_300,
+        )?;
+        session.reauthorize_at(
+            &tenant,
+            &alice,
+            BreakGlassEntitlement::DirectBinding(&alice_binding),
+            Some(&hierarchy),
+            1_599,
+        )?;
+
+        // Boundary rejections: before start and at/after expiry.
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &alice,
+                BreakGlassEntitlement::DirectBinding(&alice_binding),
+                Some(&hierarchy),
+                999,
+            ),
+            Err(TenancyError::InvalidIdentifier {
+                field: "now_unix_secs"
+            })
+        );
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &alice,
+                BreakGlassEntitlement::DirectBinding(&alice_binding),
+                Some(&hierarchy),
+                1_600,
+            ),
+            Err(TenancyError::BreakGlassAlreadyTerminated)
+        );
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &alice,
+                BreakGlassEntitlement::DirectBinding(&alice_binding),
+                Some(&hierarchy),
+                1_700,
+            ),
+            Err(TenancyError::BreakGlassAlreadyTerminated)
+        );
+
+        // Cross-tenant rejection.
+        assert_eq!(
+            session.reauthorize_at(
+                &other_tenant,
+                &alice,
+                BreakGlassEntitlement::DirectBinding(&alice_binding),
+                Some(&hierarchy),
+                1_200,
+            ),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+
+        // Weak auth and non-human identities rejected.
+        let alice_weak = verified_with(
+            "alice@hosp.invalid",
+            PrincipalKind::Human,
+            "oidc.hospital.invalid",
+            "sub-alice",
+            AuthAssurance::PasswordOnly,
+        )?;
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &alice_weak,
+                BreakGlassEntitlement::DirectBinding(&alice_binding),
+                Some(&hierarchy),
+                1_200,
+            ),
+            Err(TenancyError::StrongAuthRequired)
+        );
+        let ai_identity = verified(
+            "assistant-reauth",
+            PrincipalKind::AiAssistant,
+            AuthAssurance::WorkloadMtls,
+        )?;
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &ai_identity,
+                BreakGlassEntitlement::DirectBinding(&alice_binding),
+                Some(&hierarchy),
+                1_200,
+            ),
+            Err(TenancyError::AiPrincipalForbidden)
+        );
+
+        // Each requester identity component (principal_id, issuer, subject) must match exactly.
+        let wrong_principal = verified_with(
+            "bob@hosp.invalid",
+            PrincipalKind::Human,
+            "oidc.hospital.invalid",
+            "sub-alice",
+            AuthAssurance::HardwareAttested,
+        )?;
+        let wrong_principal_binding = binding_for_scope(
+            tenant.id(),
+            &wrong_principal,
+            true,
+            clinical_scope.clone(),
+            BreakGlassPermissions::INITIATOR,
+        )?;
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &wrong_principal,
+                BreakGlassEntitlement::DirectBinding(&wrong_principal_binding),
+                Some(&hierarchy),
+                1_200,
+            ),
+            Err(TenancyError::BreakGlassEntitlementDenied)
+        );
+
+        let wrong_issuer = verified_with(
+            "alice@hosp.invalid",
+            PrincipalKind::Human,
+            "oidc.other.invalid",
+            "sub-alice",
+            AuthAssurance::HardwareAttested,
+        )?;
+        let wrong_issuer_binding = binding_for_scope(
+            tenant.id(),
+            &wrong_issuer,
+            true,
+            clinical_scope.clone(),
+            BreakGlassPermissions::INITIATOR,
+        )?;
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &wrong_issuer,
+                BreakGlassEntitlement::DirectBinding(&wrong_issuer_binding),
+                Some(&hierarchy),
+                1_200,
+            ),
+            Err(TenancyError::BreakGlassEntitlementDenied)
+        );
+
+        let wrong_subject = verified_with(
+            "alice@hosp.invalid",
+            PrincipalKind::Human,
+            "oidc.hospital.invalid",
+            "sub-other",
+            AuthAssurance::HardwareAttested,
+        )?;
+        let wrong_subject_binding = binding_for_scope(
+            tenant.id(),
+            &wrong_subject,
+            true,
+            clinical_scope.clone(),
+            BreakGlassPermissions::INITIATOR,
+        )?;
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &wrong_subject,
+                BreakGlassEntitlement::DirectBinding(&wrong_subject_binding),
+                Some(&hierarchy),
+                1_200,
+            ),
+            Err(TenancyError::BreakGlassEntitlementDenied)
+        );
+
+        // Live binding revocation and scope narrowing take effect immediately.
+        let deactivated_binding = binding_for_scope(
+            tenant.id(),
+            &alice,
+            false,
+            clinical_scope.clone(),
+            BreakGlassPermissions::INITIATOR,
+        )?;
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &alice,
+                BreakGlassEntitlement::DirectBinding(&deactivated_binding),
+                Some(&hierarchy),
+                1_200,
+            ),
+            Err(TenancyError::BreakGlassEntitlementDenied)
+        );
+        let narrowed_binding = binding_for_scope(
+            tenant.id(),
+            &alice,
+            true,
+            icu_scope,
+            BreakGlassPermissions::INITIATOR,
+        )?;
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &alice,
+                BreakGlassEntitlement::DirectBinding(&narrowed_binding),
+                Some(&hierarchy),
+                1_200,
+            ),
+            Err(TenancyError::DelegationScopeMismatch)
+        );
+
+        // Post-initiation tenant suspension takes effect immediately.
+        let mut suspended_tenant = tenant.clone();
+        suspended_tenant.suspend()?;
+        assert_eq!(
+            session.reauthorize_at(
+                &suspended_tenant,
+                &alice,
+                BreakGlassEntitlement::DirectBinding(&alice_binding),
+                Some(&hierarchy),
+                1_200,
+            ),
+            Err(TenancyError::TenantNotActive {
+                state: crate::tenant::TenantLifecycleState::Suspended,
+            })
+        );
+
+        // Revoked session is rejected even within its original TTL window.
+        let mut revoked_session = session.clone();
+        revoked_session.revoke(
+            AuthenticatedRevoker {
+                identity: &alice,
+                binding: &alice_binding,
+            },
+            Some(&hierarchy),
+            "No longer needed",
+            1_200,
+        )?;
+        assert_eq!(
+            revoked_session.reauthorize_at(
+                &tenant,
+                &alice,
+                BreakGlassEntitlement::DirectBinding(&alice_binding),
+                Some(&hierarchy),
+                1_250,
+            ),
+            Err(TenancyError::BreakGlassAlreadyTerminated)
+        );
+
+        // Reviewed session returns BreakGlassAlreadyReviewed.
+        let bob = verified(
+            "bob@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::PhishingResistantMfa,
+        )?;
+        let bob_binding = binding_for(tenant.id(), &bob, true, BreakGlassPermissions::REVIEWER)?;
+        let carol = verified(
+            "carol@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let carol_binding =
+            binding_for(tenant.id(), &carol, true, BreakGlassPermissions::REVIEWER)?;
+        session.record_post_hoc_review(
+            BreakGlassReviewPolicy::default_policy(),
+            &[
+                AuthenticatedReviewer {
+                    identity: &bob,
+                    binding: &bob_binding,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &carol,
+                    binding: &carol_binding,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+            ],
+            Some(&hierarchy),
+            1_300,
+        )?;
+        assert_eq!(
+            session.reauthorize_at(
+                &tenant,
+                &alice,
+                BreakGlassEntitlement::DirectBinding(&alice_binding),
+                Some(&hierarchy),
+                1_300,
+            ),
+            Err(TenancyError::BreakGlassAlreadyReviewed)
+        );
+
+        // Delegated MSP re-authorization reflects revocation, expiration, and MSP suspension.
+        let mut msp = active_tenant(0x63, "msp-reauth", None)?;
+        let customer = active_tenant(0x64, "customer-reauth", Some(msp.id().clone()))?;
+        let tech = verified(
+            "tech@msp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let tech_binding = binding_for(msp.id(), &tech, true, BreakGlassPermissions::INITIATOR)?;
+        let bg_action = ActionScope::parse(BREAK_GLASS_INITIATE_ACTION)?;
+        let mut delegation = Delegation::new(
+            DelegationId::parse("del-reauth")?,
+            customer.id().clone(),
+            msp.id().clone(),
+            tech.principal_id().clone(),
+            tech.issuer().clone(),
+            tech.subject().clone(),
+            vec![bg_action.clone()],
+            OrgScope::whole_tenant(),
+            1_000,
+            1_500,
+        )?;
+        let (msp_session, _) = BreakGlassSession::initiate(
+            BreakGlassSessionId::parse("bg-reauth-msp")?,
+            &customer,
+            &tech,
+            BreakGlassEntitlement::Delegated {
+                context: DelegationContext {
+                    delegation: &delegation,
+                    grantee_tenant: &msp,
+                    grantee_binding: &tech_binding,
+                },
+                action: &bg_action,
+            },
+            OrgScope::whole_tenant(),
+            None,
+            "MSP emergency",
+            1_100,
+            600,
+        )?;
+
+        msp_session.reauthorize_at(
+            &customer,
+            &tech,
+            BreakGlassEntitlement::Delegated {
+                context: DelegationContext {
+                    delegation: &delegation,
+                    grantee_tenant: &msp,
+                    grantee_binding: &tech_binding,
+                },
+                action: &bg_action,
+            },
+            None,
+            1_200,
+        )?;
+
+        // Delegation expiry while break-glass session is still inside its own TTL.
+        assert_eq!(
+            msp_session.reauthorize_at(
+                &customer,
+                &tech,
+                BreakGlassEntitlement::Delegated {
+                    context: DelegationContext {
+                        delegation: &delegation,
+                        grantee_tenant: &msp,
+                        grantee_binding: &tech_binding,
+                    },
+                    action: &bg_action,
+                },
+                None,
+                1_500,
+            ),
+            Err(TenancyError::DelegationExpired)
+        );
+
+        // Grantee MSP tenant suspension while session is active.
+        msp.suspend()?;
+        assert_eq!(
+            msp_session.reauthorize_at(
+                &customer,
+                &tech,
+                BreakGlassEntitlement::Delegated {
+                    context: DelegationContext {
+                        delegation: &delegation,
+                        grantee_tenant: &msp,
+                        grantee_binding: &tech_binding,
+                    },
+                    action: &bg_action,
+                },
+                None,
+                1_250,
+            ),
+            Err(TenancyError::TenantNotActive {
+                state: crate::tenant::TenantLifecycleState::Suspended,
+            })
+        );
+        msp.activate()?;
+
+        // Delegation revocation while session is active.
+        delegation.revoke()?;
+        assert_eq!(
+            msp_session.reauthorize_at(
+                &customer,
+                &tech,
+                BreakGlassEntitlement::Delegated {
+                    context: DelegationContext {
+                        delegation: &delegation,
+                        grantee_tenant: &msp,
+                        grantee_binding: &tech_binding,
+                    },
+                    action: &bg_action,
+                },
+                None,
+                1_250,
+            ),
+            Err(TenancyError::DelegationRevoked)
+        );
+
+        // Ensure tenant binding test left original tenant active.
+        tenant.require_active()?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_with_minimum_policy_and_evidence_commit_required_review_policy()
+    -> Result<(), TenancyError> {
+        let mut tenant = active_tenant(0x65, "hospital-policy-floor", None)?;
+        let policy_two = BreakGlassReviewPolicy::new(2)?;
+        let policy_three = BreakGlassReviewPolicy::new(3)?;
+        let policy_four = BreakGlassReviewPolicy::new(4)?;
+        tenant.update_break_glass_review_policy(policy_three)?;
+
+        let alice = verified(
+            "alice@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let alice_binding = binding_for(
+            tenant.id(),
+            &alice,
+            true,
+            BreakGlassPermissions::INITIATOR_AND_REVIEWER,
+        )?;
+        let bob = verified(
+            "bob@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::PhishingResistantMfa,
+        )?;
+        let bob_binding = binding_for(tenant.id(), &bob, true, BreakGlassPermissions::REVIEWER)?;
+        let carol = verified(
+            "carol@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let carol_binding =
+            binding_for(tenant.id(), &carol, true, BreakGlassPermissions::REVIEWER)?;
+        let dave = verified(
+            "dave@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::PhishingResistantMfa,
+        )?;
+        let dave_binding = binding_for(tenant.id(), &dave, true, BreakGlassPermissions::REVIEWER)?;
+
+        let (mut session, init_evidence) = BreakGlassSession::initiate(
+            BreakGlassSessionId::parse("bg-policy-floor")?,
+            &tenant,
+            &alice,
+            BreakGlassEntitlement::DirectBinding(&alice_binding),
+            OrgScope::whole_tenant(),
+            None,
+            "Policy floor evidence check",
+            2_000,
+            1_800,
+        )?;
+        assert_eq!(init_evidence.required_review_policy(), policy_three);
+
+        let record = session.to_record();
+        // Equal or weaker minimum policy floor succeeds.
+        let restored_eq =
+            BreakGlassSession::restore_with_minimum_policy(record.clone(), policy_three)?;
+        assert_eq!(restored_eq.required_review_policy(), policy_three);
+        let restored_gt =
+            BreakGlassSession::restore_with_minimum_policy(record.clone(), policy_two)?;
+        assert_eq!(restored_gt.required_review_policy(), policy_three);
+
+        // Tampered record below externally authenticated minimum floor is rejected.
+        assert_eq!(
+            BreakGlassSession::restore_with_minimum_policy(record.clone(), policy_four),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 4,
+                supplied: 3,
+            })
+        );
+
+        // Underlying restore validation still executes when the floor passes.
+        let mut bad_record = record;
+        bad_record.tenant_id = TenantId::nil();
+        assert_eq!(
+            BreakGlassSession::restore_with_minimum_policy(bad_record, policy_three),
+            Err(TenancyError::NilTenantForbidden)
+        );
+
+        let revoke_evidence = session.revoke(
+            AuthenticatedRevoker {
+                identity: &alice,
+                binding: &alice_binding,
+            },
+            None,
+            "Resolved early",
+            2_300,
+        )?;
+        assert_eq!(revoke_evidence.required_review_policy(), policy_three);
+
+        let review_evidence = session.record_post_hoc_review(
+            policy_three,
+            &[
+                AuthenticatedReviewer {
+                    identity: &bob,
+                    binding: &bob_binding,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &carol,
+                    binding: &carol_binding,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &dave,
+                    binding: &dave_binding,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+            ],
+            None,
+            2_600,
+        )?;
+        assert_eq!(review_evidence.required_review_policy(), policy_three);
         Ok(())
     }
 }

@@ -14,18 +14,26 @@
 //!   resolve [`crate::identity::ResolvedTenantContext`]. Adapters MUST execute these lookups under
 //!   a dedicated **non-owner** `NOSUPERUSER NOBYPASSRLS` read-only resolver database role
 //!   provisioned via [`munio_contracts::tenancy::ResolverRlsDdl`]:
-//!   1. **Strict role disjointness:** the resolver role MUST be distinct from the application role
-//!      and neither role may be granted membership in the other, so application-role
-//!      `AS RESTRICTIVE` policies never unintentionally apply to resolver lookups and resolver
-//!      `FOR SELECT` policies never widen application access.
+//!   1. **Self-contained table RLS activation & role disjointness:** every pre-resolution table
+//!      MUST enable and force row-level security (`ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL
+//!      SECURITY`), the resolver role MUST be distinct from the application role, neither role may
+//!      be granted membership in the other, and adapters MUST verify catalog posture via
+//!      [`munio_contracts::tenancy::ResolverRlsDdl::role_disjointness_check_sql`].
 //!   2. **Read-only privileges & RLS default-deny on writes:** revoke all table privileges and
 //!      grant `SELECT` only (`REVOKE ALL` + `GRANT SELECT`), attaching only `FOR SELECT` policies
-//!      (`AS RESTRICTIVE` + `AS PERMISSIVE`) so all writes fail closed.
-//!   3. **Verified lookup scoping:** bind the required
+//!      (`AS RESTRICTIVE` + `AS PERMISSIVE`) so all writes fail closed, and verifying cross-bundle
+//!      policy-name uniqueness with
+//!      [`munio_contracts::tenancy::validate_table_policy_uniqueness`].
+//!   3. **Mode-discriminated verified lookup scoping:** bind all required
 //!      [`munio_contracts::tenancy::ResolverContextGucStatement`] values transaction-locally from
 //!      verified lookup inputs matching the table's [`munio_contracts::tenancy::ResolverLookupScope`]
-//!      predicate, alongside explicit SQL `tenant_id` / `grantor_tenant_id` predicates, and NEVER
-//!      expose raw records outside the tenant resolver boundary or trust unverified request headers.
+//!      predicate (for [`munio_contracts::tenancy::ResolverLookupScope::TenantDiscovery`], bind
+//!      `munio.resolver_lookup_mode` to
+//!      [`munio_contracts::tenancy::RESOLVER_LOOKUP_MODE_TENANT_BY_ID`] or
+//!      [`munio_contracts::tenancy::RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG`], bind the active lookup
+//!      GUC, and explicitly clear the inactive lookup GUC to `''`), alongside explicit SQL
+//!      `tenant_id` / `grantor_tenant_id` predicates, and NEVER expose raw records outside the
+//!      tenant resolver boundary or trust unverified request headers.
 //! - **Post-resolution tenant-scoped operations** (all mutating operations and reads on
 //!   [`OrgHierarchyRepository`], [`SiteRepository`], and [`BreakGlassRepository`]): adapters MUST
 //!   execute inside a transaction where every fixed statement in
@@ -312,8 +320,10 @@ mod tests {
     use std::sync::Mutex;
 
     use munio_contracts::tenancy::{
-        ContextGucStatement, RLS_RESTRICTIVE_TENANT_PREDICATE, ResolverContextGucStatement,
-        ResolverLookupScope, ResolverRlsDdl, TenantId, TenantRlsDdl,
+        ContextGucStatement, RESOLVER_LOOKUP_MODE_TENANT_BY_ID,
+        RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG, RLS_RESTRICTIVE_TENANT_PREDICATE,
+        ResolverContextGucStatement, ResolverLookupScope, ResolverRlsDdl, TenantId, TenantRlsDdl,
+        validate_table_policy_uniqueness,
     };
 
     use super::*;
@@ -922,8 +932,15 @@ mod tests {
         gucs: BTreeMap<ResolverContextGucStatement, String>,
     }
 
+    enum RowLookupTarget<'a> {
+        Tenant(&'a crate::tenant::TenantRecord),
+        Binding(&'a PrincipalBindingKey),
+        Delegation(&'a TenantId, &'a DelegationId),
+    }
+
     struct InMemoryResolverStore {
         tx: Mutex<SimulatedResolverTx>,
+        installed_resolver_ddls: Vec<ResolverRlsDdl>,
         tenants: BTreeMap<TenantId, crate::tenant::TenantRecord>,
         bindings: BTreeMap<PrincipalBindingKey, PrincipalBinding>,
         delegations: BTreeMap<(TenantId, DelegationId), Delegation>,
@@ -939,10 +956,54 @@ mod tests {
             Ok(())
         }
 
-        fn check_resolver_read(
-            &self,
+        fn evaluate_scope_predicate(
             scope: ResolverLookupScope,
-        ) -> Result<SimulatedResolverTx, TenancyError> {
+            gucs: &BTreeMap<ResolverContextGucStatement, String>,
+            target: RowLookupTarget<'_>,
+        ) -> bool {
+            let guc = |stmt: ResolverContextGucStatement| -> &str {
+                gucs.get(&stmt).map(String::as_str).unwrap_or("")
+            };
+            match (scope, target) {
+                (ResolverLookupScope::TenantDiscovery, RowLookupTarget::Tenant(rec)) => {
+                    let mode = guc(ResolverContextGucStatement::LookupMode);
+                    let tid = guc(ResolverContextGucStatement::TenantId);
+                    let slug = guc(ResolverContextGucStatement::TenantSlug);
+                    (mode == RESOLVER_LOOKUP_MODE_TENANT_BY_ID
+                        && tid == rec.id.as_str()
+                        && slug.is_empty())
+                        || (mode == RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG
+                            && slug == rec.slug.as_str()
+                            && tid.is_empty())
+                }
+                (ResolverLookupScope::PrincipalBinding, RowLookupTarget::Binding(key)) => {
+                    guc(ResolverContextGucStatement::TenantId) == key.tenant_id().as_str()
+                        && guc(ResolverContextGucStatement::PrincipalId)
+                            == key.principal_id().as_str()
+                        && guc(ResolverContextGucStatement::PrincipalIssuer)
+                            == key.issuer().as_str()
+                        && guc(ResolverContextGucStatement::PrincipalSubject)
+                            == key.subject().as_str()
+                }
+                (
+                    ResolverLookupScope::DelegationByGrantorAndId,
+                    RowLookupTarget::Delegation(grantor_id, delegation_id),
+                ) => {
+                    guc(ResolverContextGucStatement::TenantId) == grantor_id.as_str()
+                        && guc(ResolverContextGucStatement::DelegationId) == delegation_id.as_str()
+                }
+                _ => false,
+            }
+        }
+
+        /// Simulate PostgreSQL's exact RLS policy composition for `table` under the active
+        /// resolver role: all applicable `AS RESTRICTIVE` policies are logically ANDed and at
+        /// least one applicable `AS PERMISSIVE` policy must match (logical OR).
+        fn evaluate_installed_select_policies(
+            &self,
+            table: &str,
+            target: RowLookupTarget<'_>,
+        ) -> Result<bool, TenancyError> {
             let tx = self
                 .tx
                 .lock()
@@ -961,49 +1022,62 @@ mod tests {
             if !tx.role.has_select_policy {
                 return Err(TenancyError::CrossTenantAccessDenied);
             }
-            for &required in scope.required_gucs() {
-                let bound = tx.gucs.get(&required).map(String::as_str).unwrap_or("");
-                if bound.is_empty() {
-                    return Err(TenancyError::CrossTenantAccessDenied);
-                }
+            let matching: Vec<&ResolverRlsDdl> = self
+                .installed_resolver_ddls
+                .iter()
+                .filter(|ddl| ddl.table() == table)
+                .collect();
+            if matching.is_empty() {
+                return Err(TenancyError::CrossTenantAccessDenied);
             }
-            Ok(tx)
+            let mut all_restrictive_pass = true;
+            let mut any_permissive_pass = false;
+            for ddl in matching {
+                let matched = match &target {
+                    RowLookupTarget::Tenant(rec) => Self::evaluate_scope_predicate(
+                        ddl.lookup_scope(),
+                        &tx.gucs,
+                        RowLookupTarget::Tenant(rec),
+                    ),
+                    RowLookupTarget::Binding(key) => Self::evaluate_scope_predicate(
+                        ddl.lookup_scope(),
+                        &tx.gucs,
+                        RowLookupTarget::Binding(key),
+                    ),
+                    RowLookupTarget::Delegation(grantor, del) => Self::evaluate_scope_predicate(
+                        ddl.lookup_scope(),
+                        &tx.gucs,
+                        RowLookupTarget::Delegation(grantor, del),
+                    ),
+                };
+                all_restrictive_pass &= matched;
+                any_permissive_pass |= matched;
+            }
+            Ok(all_restrictive_pass && any_permissive_pass)
         }
     }
 
     impl TenantRepository for InMemoryResolverStore {
         fn get_tenant(&self, tenant_id: &TenantId) -> Result<Tenant, TenancyError> {
-            let tx = self.check_resolver_read(ResolverLookupScope::TenantById)?;
-            let bound = tx
-                .gucs
-                .get(&ResolverContextGucStatement::TenantId)
-                .map(String::as_str)
-                .unwrap_or("");
-            if bound != tenant_id.as_str() {
-                return Err(TenancyError::CrossTenantAccessDenied);
-            }
             let rec = self
                 .tenants
                 .get(tenant_id)
                 .ok_or(TenancyError::TenantNotFound)?;
+            if !self.evaluate_installed_select_policies("tenants", RowLookupTarget::Tenant(rec))? {
+                return Err(TenancyError::CrossTenantAccessDenied);
+            }
             Tenant::restore(rec.clone())
         }
 
         fn get_tenant_by_slug(&self, slug: &CanonicalSlug) -> Result<Tenant, TenancyError> {
-            let tx = self.check_resolver_read(ResolverLookupScope::TenantBySlug)?;
-            let bound = tx
-                .gucs
-                .get(&ResolverContextGucStatement::TenantSlug)
-                .map(String::as_str)
-                .unwrap_or("");
-            if bound != slug.as_str() {
-                return Err(TenancyError::CrossTenantAccessDenied);
-            }
             let rec = self
                 .tenants
                 .values()
                 .find(|t| t.slug == *slug)
                 .ok_or(TenancyError::TenantNotFound)?;
+            if !self.evaluate_installed_select_policies("tenants", RowLookupTarget::Tenant(rec))? {
+                return Err(TenancyError::CrossTenantAccessDenied);
+            }
             Tenant::restore(rec.clone())
         }
 
@@ -1029,30 +1103,11 @@ mod tests {
             &self,
             key: &PrincipalBindingKey,
         ) -> Result<Option<PrincipalBinding>, TenancyError> {
-            let tx = self.check_resolver_read(ResolverLookupScope::PrincipalBinding)?;
-            let expected = [
-                (
-                    ResolverContextGucStatement::TenantId,
-                    key.tenant_id().as_str(),
-                ),
-                (
-                    ResolverContextGucStatement::PrincipalId,
-                    key.principal_id().as_str(),
-                ),
-                (
-                    ResolverContextGucStatement::PrincipalIssuer,
-                    key.issuer().as_str(),
-                ),
-                (
-                    ResolverContextGucStatement::PrincipalSubject,
-                    key.subject().as_str(),
-                ),
-            ];
-            for (guc, want) in expected {
-                let bound = tx.gucs.get(&guc).map(String::as_str).unwrap_or("");
-                if bound != want {
-                    return Err(TenancyError::CrossTenantAccessDenied);
-                }
+            if !self.evaluate_installed_select_policies(
+                "principal_bindings",
+                RowLookupTarget::Binding(key),
+            )? {
+                return Err(TenancyError::CrossTenantAccessDenied);
             }
             Ok(self.bindings.get(key).cloned())
         }
@@ -1074,20 +1129,10 @@ mod tests {
             grantor_tenant_id: &TenantId,
             delegation_id: &DelegationId,
         ) -> Result<Option<Delegation>, TenancyError> {
-            let tx = self.check_resolver_read(ResolverLookupScope::DelegationByGrantorAndId)?;
-            let bound_tenant = tx
-                .gucs
-                .get(&ResolverContextGucStatement::TenantId)
-                .map(String::as_str)
-                .unwrap_or("");
-            let bound_delegation = tx
-                .gucs
-                .get(&ResolverContextGucStatement::DelegationId)
-                .map(String::as_str)
-                .unwrap_or("");
-            if bound_tenant != grantor_tenant_id.as_str()
-                || bound_delegation != delegation_id.as_str()
-            {
+            if !self.evaluate_installed_select_policies(
+                "delegations",
+                RowLookupTarget::Delegation(grantor_tenant_id, delegation_id),
+            )? {
                 return Err(TenancyError::CrossTenantAccessDenied);
             }
             Ok(self
@@ -1118,23 +1163,83 @@ mod tests {
         };
         use crate::tenant::{DataResidencyPolicy, RegionId, TenantQuotas};
 
-        // 1. Validate ResolverRlsDdl contract across all four pre-resolution scopes.
-        for (table, scope) in [
-            ("tenants", ResolverLookupScope::TenantById),
-            ("tenants", ResolverLookupScope::TenantBySlug),
-            ("principal_bindings", ResolverLookupScope::PrincipalBinding),
-            ("delegations", ResolverLookupScope::DelegationByGrantorAndId),
+        // 1. Construct paired TenantRlsDdl and ResolverRlsDdl bundles across all discovery tables
+        //    with globally unique per-table policy names and verify self-contained RLS DDL.
+        let tenants_app_ddl = TenantRlsDdl::new(
+            "munio",
+            "tenants",
+            "munio_app",
+            "tenants_app_restrictive",
+            "tenants_app_permissive",
+        )
+        .map_err(|err| TenancyError::Repository(format!("{err}")))?;
+        let bindings_app_ddl = TenantRlsDdl::new(
+            "munio",
+            "principal_bindings",
+            "munio_app",
+            "principal_bindings_app_restrictive",
+            "principal_bindings_app_permissive",
+        )
+        .map_err(|err| TenancyError::Repository(format!("{err}")))?;
+        let delegations_app_ddl = TenantRlsDdl::new(
+            "munio",
+            "delegations",
+            "munio_app",
+            "delegations_app_restrictive",
+            "delegations_app_permissive",
+        )
+        .map_err(|err| TenancyError::Repository(format!("{err}")))?;
+
+        let tenants_resolver_ddl = ResolverRlsDdl::new(
+            "munio",
+            "tenants",
+            "munio_resolver",
+            "munio_app",
+            "tenants_resolver_restrictive",
+            "tenants_resolver_permissive",
+            ResolverLookupScope::TenantDiscovery,
+        )
+        .map_err(|err| TenancyError::Repository(format!("{err}")))?;
+        let bindings_resolver_ddl = ResolverRlsDdl::new(
+            "munio",
+            "principal_bindings",
+            "munio_resolver",
+            "munio_app",
+            "principal_bindings_resolver_restrictive",
+            "principal_bindings_resolver_permissive",
+            ResolverLookupScope::PrincipalBinding,
+        )
+        .map_err(|err| TenancyError::Repository(format!("{err}")))?;
+        let delegations_resolver_ddl = ResolverRlsDdl::new(
+            "munio",
+            "delegations",
+            "munio_resolver",
+            "munio_app",
+            "delegations_resolver_restrictive",
+            "delegations_resolver_permissive",
+            ResolverLookupScope::DelegationByGrantorAndId,
+        )
+        .map_err(|err| TenancyError::Repository(format!("{err}")))?;
+
+        validate_table_policy_uniqueness(
+            &[&tenants_app_ddl, &bindings_app_ddl, &delegations_app_ddl],
+            &[
+                &tenants_resolver_ddl,
+                &bindings_resolver_ddl,
+                &delegations_resolver_ddl,
+            ],
+        )
+        .map_err(|err| TenancyError::Repository(format!("{err}")))?;
+
+        for ddl in [
+            &tenants_resolver_ddl,
+            &bindings_resolver_ddl,
+            &delegations_resolver_ddl,
         ] {
-            let ddl = ResolverRlsDdl::new(
-                "munio",
-                table,
-                "munio_resolver",
-                "munio_app",
-                "resolver_restrictive_sel",
-                "resolver_permissive_sel",
-                scope,
-            )
-            .map_err(|err| TenancyError::Repository(format!("{err}")))?;
+            let stmts = ddl.statements();
+            assert_eq!(stmts.len(), 6);
+            assert!(stmts[0].contains("ENABLE ROW LEVEL SECURITY;"));
+            assert!(stmts[1].contains("FORCE ROW LEVEL SECURITY;"));
             assert!(ddl.revoke_all().contains("REVOKE ALL ON TABLE \"munio\"."));
             assert!(
                 ddl.grant_select()
@@ -1147,6 +1252,10 @@ mod tests {
             assert!(
                 ddl.permissive_select_policy()
                     .contains("AS PERMISSIVE FOR SELECT TO \"munio_resolver\"")
+            );
+            assert!(
+                ddl.role_disjointness_check_sql()
+                    .contains("pg_has_role('munio_resolver', 'munio_app', 'MEMBER')")
             );
             assert!(!ddl.to_sql_script().contains("FOR ALL"));
             assert!(!ddl.to_sql_script().contains("FOR INSERT"));
@@ -1238,6 +1347,11 @@ mod tests {
                 role: compliant_resolver,
                 gucs: BTreeMap::new(),
             }),
+            installed_resolver_ddls: vec![
+                tenants_resolver_ddl,
+                bindings_resolver_ddl,
+                delegations_resolver_ddl,
+            ],
             tenants,
             bindings,
             delegations,
@@ -1261,46 +1375,23 @@ mod tests {
             Err(TenancyError::CrossTenantAccessDenied)
         );
 
-        // 3. Permitted scoped discovery succeeds while unrelated reads under the same tx fail closed.
-        let mut gucs = BTreeMap::new();
-        gucs.insert(
+        // 3a. Independent UUID-only tenant lookup succeeds when mode = tenant_by_id and slug GUC
+        //     is explicitly cleared (`""`), while unrelated tenant and slug lookup fail closed.
+        let mut id_only_gucs = BTreeMap::new();
+        id_only_gucs.insert(
+            ResolverContextGucStatement::LookupMode,
+            RESOLVER_LOOKUP_MODE_TENANT_BY_ID.to_owned(),
+        );
+        id_only_gucs.insert(
             ResolverContextGucStatement::TenantId,
             tenant_a_id.as_str().to_owned(),
         );
-        gucs.insert(
-            ResolverContextGucStatement::TenantSlug,
-            slug_a.as_str().to_owned(),
-        );
-        gucs.insert(
-            ResolverContextGucStatement::PrincipalId,
-            binding_a.principal_id().as_str().to_owned(),
-        );
-        gucs.insert(
-            ResolverContextGucStatement::PrincipalIssuer,
-            binding_a.issuer().as_str().to_owned(),
-        );
-        gucs.insert(
-            ResolverContextGucStatement::PrincipalSubject,
-            binding_a.subject().as_str().to_owned(),
-        );
-        gucs.insert(
-            ResolverContextGucStatement::DelegationId,
-            delegation_id.as_str().to_owned(),
-        );
+        id_only_gucs.insert(ResolverContextGucStatement::TenantSlug, String::new());
         store.set_tx(SimulatedResolverTx {
             role: compliant_resolver,
-            gucs: gucs.clone(),
+            gucs: id_only_gucs.clone(),
         })?;
         assert_eq!(store.get_tenant(&tenant_a_id)?.id(), &tenant_a_id);
-        assert_eq!(store.get_tenant_by_slug(&slug_a)?.slug(), &slug_a);
-        assert!(store.get_binding(&binding_a.binding_key())?.is_some());
-        assert!(
-            store
-                .get_delegation(&tenant_a_id, &delegation_id)?
-                .is_some()
-        );
-
-        // Unrelated tenant/slug/binding/delegation reads are denied fail-closed.
         assert_eq!(
             store.get_tenant(&tenant_b_id),
             Err(TenancyError::CrossTenantAccessDenied)
@@ -1308,6 +1399,85 @@ mod tests {
         assert_eq!(
             store.get_tenant_by_slug(&slug_b),
             Err(TenancyError::CrossTenantAccessDenied)
+        );
+
+        // 3b. Independent slug-only tenant lookup succeeds when mode = tenant_by_slug and tenant_id
+        //     GUC is explicitly cleared (`""`), while unrelated slug fails closed.
+        let mut slug_only_gucs = BTreeMap::new();
+        slug_only_gucs.insert(
+            ResolverContextGucStatement::LookupMode,
+            RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG.to_owned(),
+        );
+        slug_only_gucs.insert(ResolverContextGucStatement::TenantId, String::new());
+        slug_only_gucs.insert(
+            ResolverContextGucStatement::TenantSlug,
+            slug_a.as_str().to_owned(),
+        );
+        store.set_tx(SimulatedResolverTx {
+            role: compliant_resolver,
+            gucs: slug_only_gucs,
+        })?;
+        assert_eq!(store.get_tenant_by_slug(&slug_a)?.slug(), &slug_a);
+        assert_eq!(
+            store.get_tenant_by_slug(&slug_b),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+
+        // 3c. Stale inactive lookup GUC or invalid/missing lookup mode fails closed.
+        let mut stale_slug_gucs = id_only_gucs.clone();
+        stale_slug_gucs.insert(
+            ResolverContextGucStatement::TenantSlug,
+            slug_a.as_str().to_owned(),
+        );
+        store.set_tx(SimulatedResolverTx {
+            role: compliant_resolver,
+            gucs: stale_slug_gucs,
+        })?;
+        assert_eq!(
+            store.get_tenant(&tenant_a_id),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+        let mut wrong_mode_gucs = id_only_gucs.clone();
+        wrong_mode_gucs.insert(
+            ResolverContextGucStatement::LookupMode,
+            "unknown_mode".to_owned(),
+        );
+        store.set_tx(SimulatedResolverTx {
+            role: compliant_resolver,
+            gucs: wrong_mode_gucs,
+        })?;
+        assert_eq!(
+            store.get_tenant(&tenant_a_id),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+
+        // 3d. Scoped principal-binding and delegation lookups succeed while unrelated reads fail.
+        let mut binding_and_del_gucs = id_only_gucs.clone();
+        binding_and_del_gucs.insert(
+            ResolverContextGucStatement::PrincipalId,
+            binding_a.principal_id().as_str().to_owned(),
+        );
+        binding_and_del_gucs.insert(
+            ResolverContextGucStatement::PrincipalIssuer,
+            binding_a.issuer().as_str().to_owned(),
+        );
+        binding_and_del_gucs.insert(
+            ResolverContextGucStatement::PrincipalSubject,
+            binding_a.subject().as_str().to_owned(),
+        );
+        binding_and_del_gucs.insert(
+            ResolverContextGucStatement::DelegationId,
+            delegation_id.as_str().to_owned(),
+        );
+        store.set_tx(SimulatedResolverTx {
+            role: compliant_resolver,
+            gucs: binding_and_del_gucs,
+        })?;
+        assert!(store.get_binding(&binding_a.binding_key())?.is_some());
+        assert!(
+            store
+                .get_delegation(&tenant_a_id, &delegation_id)?
+                .is_some()
         );
         assert_eq!(
             store.get_binding(&binding_b_key),
@@ -1343,7 +1513,7 @@ mod tests {
                 has_select_policy: false,
                 ..compliant_resolver
             },
-            gucs: gucs.clone(),
+            gucs: id_only_gucs.clone(),
         })?;
         assert_eq!(
             store.get_tenant(&tenant_a_id),
@@ -1369,7 +1539,7 @@ mod tests {
         ] {
             store.set_tx(SimulatedResolverTx {
                 role: bad_role,
-                gucs: gucs.clone(),
+                gucs: id_only_gucs.clone(),
             })?;
             assert!(matches!(
                 store.get_tenant(&tenant_a_id),

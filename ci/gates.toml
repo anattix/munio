@@ -304,6 +304,7 @@ harnesses = [
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_path_full_length_bounds",
     "munio_contracts::mnb1_header::kani_proofs::kani_mnb1_segment_reserved_names",
     "munio_contracts::tenancy::kani_proofs::kani_pg_identifier_and_resolver_guc_boundaries",
+    "munio_contracts::tenancy::kani_proofs::kani_pg_identifier_length_boundaries",
     "munio_contracts::tenancy::kani_proofs::kani_rls_statement_fixed",
     "munio_contracts::tenancy::kani_proofs::kani_rls_uuid_canonical",
     "munio_contracts::tenancy::kani_proofs::kani_tenant_id_parse_display_roundtrip",
