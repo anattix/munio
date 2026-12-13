@@ -26,6 +26,47 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Multi-tenant domain contracts (`munio-contracts::tenancy`) and IO-free tenancy bounded context
+  crate (`munio-tenancy`, `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`, depending on
+  `munio-contracts` and `munio-kernel`) providing canonical lowercase hyphenated tenant UUID text
+  validation (version and variant bits not enforced; `TenantId`, `TenantIdError`), fixed
+  parameterized transaction-local PostgreSQL context GUC statements (`ContextGucStatement::ALL`
+  across all eight `munio.*` session settings `munio.tenant_id`, `munio.principal_id`,
+  `munio.principal_issuer`, `munio.principal_subject`, `munio.delegation_id`,
+  `munio.policy_revision`, `munio.request_id`, and `munio.recovery_generation`) and restrictive RLS
+  predicate (`RLS_RESTRICTIVE_TENANT_PREDICATE`), schema-qualified double-quoted tenant RLS DDL
+  (`TenantRlsDdl`), and pre-resolution read-only resolver RLS DDL (`ResolverRlsDdl`,
+  `ResolverContextGucStatement`, `ResolverLookupScope`, `RLS_RESOLVER_*_PREDICATE`)
+  backed by seven bounded Kani proof harnesses in `ci/gates.toml`
+  (`kani_pg_identifier_and_resolver_guc_boundaries`, `kani_rls_statement_fixed`,
+  `kani_rls_uuid_canonical`, `kani_tenant_id_parse_display_roundtrip`,
+  `kani_alias_collapse_order_independent`, `kani_review_decision_merge_semilattice`, and
+  `kani_ip_prefix_mapped_v4_equivalence`), tenant aggregate lifecycle with
+  validated persistence rehydration (`TenantRecord`, `Tenant::restore`), data-residency lock
+  ratcheting, per-tenant fairness quotas, legal-hold/retention offboarding guards, and privacy
+  erasure precedence (`Tenant`, `TenantLifecycleState`, `DataResidencyPolicy`, `TenantQuotas`,
+  `ProcessingRecord`, `ErasurePrecedenceDecision`, `evaluate_erasure_precedence`), loop-free
+  bounded organisational hierarchies with GPO-class inheritance and validated longest-prefix CIDR
+  site location hints including IPv4-mapped IPv6 CIDR prefix rejection, symmetric IPv4-mapped
+  client address canonicalization, and strict lowercase `https://`/`tls://` relay URI validation
+  (`OrgHierarchy`, `OrgUnit`, `OrgUnitId`, `InheritanceMode`, `Site`, `SiteId`, `IpPrefix`),
+  hexagonal identity verification boundary, issuer/subject-bound principal bindings, and
+  cross-tenant MSP delegation resolution enforcing active grantee tenant and technician membership
+  (`IdentityVerifier`, `VerifiedClaims`, `VerifiedIdentity`, `verify_identity`, `OrgScope`,
+  `BreakGlassPermissions`, `PrincipalBinding`, `Delegation`, `DelegationContext`,
+  `TenantResolutionRequest`, `ResolvedTenantContext`, `resolve_tenant_context`), tenant-scoped
+  repository port traits (`TenantRepository`, `PrincipalBindingRepository`,
+  `DelegationRepository`, `OrgHierarchyRepository`, `SiteRepository`, `BreakGlassRepository`),
+  and human-only, strongly authenticated, tenant-entitled, organisational-scope-enforced,
+  time-bounded break-glass emergency access sessions with validated persistence rehydration
+  (`BreakGlassSessionRecord`, `BreakGlassReviewerRecord`, `BreakGlassSession::restore`),
+  authenticated revocation, structured unsigned domain evidence emission, preserved termination
+  history, non-waivable device safety exclusions, and mandatory order-independent post-hoc M-of-N
+  (`>= 2`) tenant-authorized distinct-reviewer quorum governance (`BreakGlassSession`,
+  `BreakGlassSessionId`, `BreakGlassEntitlement`, `BreakGlassReviewPolicy`,
+  `AuthenticatedRevoker`, `AuthenticatedReviewer`, `BreakGlassEvidenceKind`,
+  `BreakGlassActorRecord`, `BreakGlassEvidenceRecord`, `BreakGlassTermination`,
+  `BreakGlassMandatoryControls`).
 - Split `#![no_std]` (`alloc`, `#![forbid(unsafe_code)]`) tenant hardware quorum verification and
   approval ceremony crates:
   - Pure signing-free verification library (`munio-approver-verify`, zero `munio-custody`
