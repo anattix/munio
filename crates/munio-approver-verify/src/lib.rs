@@ -3984,7 +3984,25 @@ mod tests {
             &base_act_pol,
             &TestVerifier,
         )?;
-        for bad_ts in [0u64, max_safe + 1] {
+        let min_safe_act = sign_activation_for(
+            &low_subj,
+            &sw_pq_member,
+            SignatureDomain::TenantAuthorization,
+            suite,
+            1,
+            63,
+        )?;
+        assert!(!encode_activation_assertion_preimage(&min_safe_act)?.is_empty());
+        verify_device_activation_assertion(
+            &min_safe_act,
+            low_subj.subject_digest(),
+            SignatureDomain::TenantAuthorization,
+            suite,
+            sw_pq_enrollment,
+            &base_act_pol,
+            &TestVerifier,
+        )?;
+        for bad_ts in [0u64, max_safe + 1, u64::MAX] {
             let mut ts_act = valid_act.clone();
             ts_act.issued_at_unix_secs = bad_ts;
             assert_eq!(
@@ -4109,7 +4127,7 @@ mod tests {
         ));
         // Hardware component algorithm matches enrollment while hardware_component_key_id is forged
         // (and device_signature is legitimately signed by the enrolled hardware component key).
-        let mut forged_hw_kid_act = valid_act;
+        let mut forged_hw_kid_act = valid_act.clone();
         forged_hw_kid_act.hardware_component_key_id = String::from("key:forged-hw-slot");
         let forged_preimage = encode_activation_assertion_preimage(&forged_hw_kid_act)?;
         forged_hw_kid_act.device_signature =
@@ -4128,6 +4146,189 @@ mod tests {
                 "activation assertion signing component is not enrolled"
             ))
         );
+        // Hardware component key_id matches enrollment while algorithm is forged.
+        let mut forged_hw_alg_act = valid_act.clone();
+        forged_hw_alg_act.hardware_component_algorithm = String::from("slh-dsa-sha2-128s");
+        let forged_alg_preimage = encode_activation_assertion_preimage(&forged_hw_alg_act)?;
+        forged_hw_alg_act.device_signature =
+            TestVerifier::compute_sig(&hw_alg, hw_pk, &forged_alg_preimage, hw_ctx.as_deref());
+        assert_eq!(
+            verify_device_activation_assertion(
+                &forged_hw_alg_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "activation assertion signing component is not enrolled"
+            ))
+        );
+
+        // Activation signature context derivation (None for Ed25519, dedicated prefix for ML-DSA,
+        // error for unknown algorithm) and non-trivial hex nibble encoding in preimage.
+        assert_eq!(
+            activation_signature_context(SignatureDomain::TenantAuthorization, "ed25519")?,
+            None
+        );
+        assert_eq!(
+            activation_signature_context(SignatureDomain::TenantAuthorization, "ml-dsa-65")?,
+            Some(b"munio/01/hw-activation/tenant-authorization".to_vec())
+        );
+        assert!(matches!(
+            activation_signature_context(SignatureDomain::TenantAuthorization, "unknown-alg"),
+            Err(ApproverError::SignatureVerify(_))
+        ));
+        let mut hex_probe_act = valid_act.clone();
+        hex_probe_act.challenge_nonce = [
+            0x0a, 0xf5, 0x1e, 0x9c, 0x20, 0x3b, 0x47, 0x8d, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+            0x07, 0x08, 0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb,
+            0xdc, 0xed, 0xfe, 0xff,
+        ];
+        let hex_probe_preimage = encode_activation_assertion_preimage(&hex_probe_act)?;
+        assert!(
+            hex_probe_preimage
+                .windows(16)
+                .any(|w| w == b"0af51e9c203b478d")
+        );
+
+        // Evidence digest rejects empty signature and commits to signature bytes.
+        let mut empty_sig_act = valid_act.clone();
+        empty_sig_act.device_signature.clear();
+        assert_eq!(
+            empty_sig_act.evidence_digest(),
+            Err(ApproverError::ActivationRequired(
+                "device activation assertion signature cannot be empty"
+            ))
+        );
+        assert_eq!(
+            verify_device_activation_assertion(
+                &empty_sig_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "device activation assertion signature cannot be empty"
+            ))
+        );
+        let mut alt_sig_act = valid_act.clone();
+        alt_sig_act.device_signature.push(0x42);
+        assert_ne!(valid_act.evidence_digest()?, alt_sig_act.evidence_digest()?);
+
+        // Zero challenge nonce rejected even when cryptographically signed.
+        let mut zero_nonce_act = valid_act.clone();
+        zero_nonce_act.challenge_nonce = [0u8; 32];
+        let zn_preimage = encode_activation_assertion_preimage(&zero_nonce_act)?;
+        zero_nonce_act.device_signature =
+            TestVerifier::compute_sig(&hw_alg, hw_pk, &zn_preimage, hw_ctx.as_deref());
+        assert_eq!(
+            verify_device_activation_assertion(
+                &zero_nonce_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "activation assertion challenge nonce cannot be all zeros"
+            ))
+        );
+
+        // Subject digest mismatch rejected with SubjectDigestMismatch.
+        let wrong_digest = munio_contracts::digest::Sha512Digest::from_bytes([0xAB; 64]);
+        assert_eq!(
+            verify_device_activation_assertion(
+                &valid_act,
+                wrong_digest,
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::SubjectDigestMismatch)
+        );
+
+        // Enrollment suite mismatch rejected with HardwareProfileUnavailable.
+        assert_eq!(
+            verify_device_activation_assertion(
+                &wrong_suite_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                SignatureSuite::Mns2Ed25519MlDsa65,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::HardwareProfileUnavailable(
+                "enrolled suite does not match activation suite"
+            ))
+        );
+
+        // False pin_verified and false per_signature_presence_verified rejected even when signed.
+        let mut no_pin_act = valid_act.clone();
+        no_pin_act.pin_verified = false;
+        let np_preimage = encode_activation_assertion_preimage(&no_pin_act)?;
+        no_pin_act.device_signature =
+            TestVerifier::compute_sig(&hw_alg, hw_pk, &np_preimage, hw_ctx.as_deref());
+        assert_eq!(
+            verify_device_activation_assertion(
+                &no_pin_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "PIN user verification is required by policy"
+            ))
+        );
+        let mut no_presence_act = valid_act.clone();
+        no_presence_act.per_signature_presence_verified = false;
+        let npr_preimage = encode_activation_assertion_preimage(&no_presence_act)?;
+        no_presence_act.device_signature =
+            TestVerifier::compute_sig(&hw_alg, hw_pk, &npr_preimage, hw_ctx.as_deref());
+        assert_eq!(
+            verify_device_activation_assertion(
+                &no_presence_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &base_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::ActivationRequired(
+                "fresh per-signature hardware presence is required (cached touch is disallowed)"
+            ))
+        );
+        // Invalid activation policy rejected before signature checks.
+        let bad_act_pol = HardwareActivationPolicy {
+            max_activation_age_secs: 0,
+            ..base_act_pol
+        };
+        assert!(matches!(
+            verify_device_activation_assertion(
+                &valid_act,
+                low_subj.subject_digest(),
+                SignatureDomain::TenantAuthorization,
+                suite,
+                sw_pq_enrollment,
+                &bad_act_pol,
+                &TestVerifier,
+            ),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
 
         // ApproverAttestation::to_canonical_bytes / from_canonical_bytes exact MCJ1_MAX_SAFE_INT boundary.
         let mut boundary_att = ApproverAttestation {

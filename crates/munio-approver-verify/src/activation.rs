@@ -86,18 +86,28 @@ impl DeviceActivationAssertion {
         }
         let preimage = encode_activation_assertion_preimage(self)?;
         let mut framed = Vec::new();
-        write_lp(&mut framed, HARDWARE_ACTIVATION_DIGEST_DOMAIN.as_bytes()).map_err(|_| {
-            ApproverError::CanonicalEncode("failed to frame activation digest domain")
-        })?;
-        write_lp(&mut framed, &preimage).map_err(|_| {
-            ApproverError::CanonicalEncode("failed to frame activation digest preimage")
-        })?;
-        write_lp(&mut framed, &self.device_signature).map_err(|_| {
-            ApproverError::CanonicalEncode("failed to frame activation digest signature")
-        })?;
+        frame_lp(
+            &mut framed,
+            HARDWARE_ACTIVATION_DIGEST_DOMAIN.as_bytes(),
+            "failed to frame activation digest domain",
+        )?;
+        frame_lp(
+            &mut framed,
+            &preimage,
+            "failed to frame activation digest preimage",
+        )?;
+        frame_lp(
+            &mut framed,
+            &self.device_signature,
+            "failed to frame activation digest signature",
+        )?;
         try_sha512(&framed)
             .map_err(|_| ApproverError::CanonicalEncode("failed to hash activation evidence"))
     }
+}
+
+fn frame_lp(buf: &mut Vec<u8>, bytes: &[u8], msg: &'static str) -> Result<(), ApproverError> {
+    write_lp(buf, bytes).map_err(|_| ApproverError::CanonicalEncode(msg))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -151,15 +161,12 @@ pub fn activation_signature_context(
 pub fn encode_activation_assertion_preimage(
     assertion: &DeviceActivationAssertion,
 ) -> Result<Vec<u8>, ApproverError> {
-    if assertion.issued_at_unix_secs == 0
-        || i128::from(assertion.issued_at_unix_secs) > i128::from(MCJ1_MAX_SAFE_INT)
-    {
-        return Err(ApproverError::CanonicalEncode(
-            "activation assertion issued_at_unix_secs must be a positive safe integer",
-        ));
-    }
     let issued_i64 = i64::try_from(assertion.issued_at_unix_secs)
-        .map_err(|_| ApproverError::CanonicalEncode("activation timestamp out of safe range"))?;
+        .ok()
+        .filter(|&v| v > 0 && v <= MCJ1_MAX_SAFE_INT)
+        .ok_or(ApproverError::CanonicalEncode(
+            "activation assertion issued_at_unix_secs must be a positive safe integer",
+        ))?;
     let mut map = BTreeMap::new();
     map.insert(
         String::from("schema_version"),
@@ -249,19 +256,31 @@ pub fn encode_activation_assertion_preimage(
         .to_canonical_string()
         .map_err(|_| ApproverError::CanonicalEncode("failed to serialize activation assertion"))?;
     let mut preimage = Vec::new();
-    write_lp(&mut preimage, HARDWARE_ACTIVATION_DOMAIN.as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation domain"))?;
-    write_lp(&mut preimage, assertion.domain.as_str().as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation sig domain"))?;
-    write_lp(&mut preimage, assertion.suite.as_str().as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation suite"))?;
-    write_lp(
+    frame_lp(
+        &mut preimage,
+        HARDWARE_ACTIVATION_DOMAIN.as_bytes(),
+        "failed to frame activation domain",
+    )?;
+    frame_lp(
+        &mut preimage,
+        assertion.domain.as_str().as_bytes(),
+        "failed to frame activation sig domain",
+    )?;
+    frame_lp(
+        &mut preimage,
+        assertion.suite.as_str().as_bytes(),
+        "failed to frame activation suite",
+    )?;
+    frame_lp(
         &mut preimage,
         assertion.hardware_component_algorithm.as_bytes(),
-    )
-    .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation algorithm"))?;
-    write_lp(&mut preimage, canonical.as_bytes())
-        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation payload"))?;
+        "failed to frame activation algorithm",
+    )?;
+    frame_lp(
+        &mut preimage,
+        canonical.as_bytes(),
+        "failed to frame activation payload",
+    )?;
     Ok(preimage)
 }
 

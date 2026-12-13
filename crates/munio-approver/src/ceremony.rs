@@ -282,21 +282,46 @@ pub trait ChallengeNonceGenerator {
 ///
 /// External callers cannot construct a challenge directly outside `munio-approver`:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0624
 /// use munio_approver::ceremony::HardwareActivationChallenge;
 /// use munio_contracts::digest::Sha512Digest;
 /// use munio_contracts::ids::PrincipalId;
 /// use munio_crypto::registry::{SignatureDomain, SignatureSuite};
 ///
+/// let Ok(principal) = PrincipalId::parse("human@tenant.example") else {
+///     return;
+/// };
 /// let _ = HardwareActivationChallenge::new(
 ///     Sha512Digest::from_bytes([1u8; 64]),
 ///     [7u8; 32],
 ///     1_700_000_000,
-///     PrincipalId::parse("human@tenant.example").unwrap(),
+///     principal,
 ///     String::from("k1"),
 ///     SignatureDomain::TenantAuthorization,
-///     SignatureSuite::Ed25519MlDsa65,
+///     SignatureSuite::Mns2Ed25519MlDsa65,
 /// );
+/// ```
+///
+/// Positive control using the same imports and suite through the public inspection API:
+///
+/// ```rust
+/// use munio_approver::ceremony::HardwareActivationChallenge;
+/// use munio_contracts::digest::Sha512Digest;
+/// use munio_contracts::ids::PrincipalId;
+/// use munio_crypto::registry::{SignatureDomain, SignatureSuite};
+///
+/// fn inspect_session_challenge(challenge: &HardwareActivationChallenge) -> bool {
+///     let Ok(principal) = PrincipalId::parse("human@tenant.example") else {
+///         return false;
+///     };
+///     challenge.subject_digest() == Sha512Digest::from_bytes([1u8; 64])
+///         && challenge.challenge_nonce() == [7u8; 32]
+///         && challenge.issued_at_unix_secs() == 1_700_000_000
+///         && challenge.principal_id() == &principal
+///         && challenge.key_id() == "k1"
+///         && challenge.domain() == SignatureDomain::TenantAuthorization
+///         && challenge.suite() == SignatureSuite::Mns2Ed25519MlDsa65
+/// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareActivationChallenge {
@@ -629,7 +654,7 @@ impl ActivatedCeremonyPermit {
 /// External callers cannot bypass [`CeremonySession`] to invoke [`Self::sign_with_handle`] with a
 /// raw [`DeviceActivationAssertion`]:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use munio_approver::ceremony::{
 ///     DeviceActivationAssertion, HardwareDeviceBackend, HardwareKeyHandle,
 /// };
@@ -643,10 +668,35 @@ impl ActivatedCeremonyPermit {
 ///     let _ = backend.sign_with_handle(
 ///         handle,
 ///         SignatureDomain::TenantAuthorization,
-///         SignatureSuite::Ed25519MlDsa65,
+///         SignatureSuite::Mns2Ed25519MlDsa65,
 ///         b"preimage",
 ///         None,
 ///         assertion,
+///     );
+/// }
+/// ```
+///
+/// Positive control using the same imports, suite, and supported [`ActivatedCeremonyPermit`] API:
+///
+/// ```rust
+/// use munio_approver::ceremony::{
+///     ActivatedCeremonyPermit, DeviceActivationAssertion, HardwareDeviceBackend, HardwareKeyHandle,
+/// };
+/// use munio_crypto::registry::{SignatureDomain, SignatureSuite};
+///
+/// fn can_pass_activated_permit(
+///     backend: &dyn HardwareDeviceBackend,
+///     handle: &HardwareKeyHandle,
+///     permit: &ActivatedCeremonyPermit,
+/// ) {
+///     let _assertion: &DeviceActivationAssertion = permit.assertion();
+///     let _ = backend.sign_with_handle(
+///         handle,
+///         SignatureDomain::TenantAuthorization,
+///         SignatureSuite::Mns2Ed25519MlDsa65,
+///         b"preimage",
+///         None,
+///         permit,
 ///     );
 /// }
 /// ```
