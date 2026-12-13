@@ -10,7 +10,9 @@
 //! `munio-kernel::quorum::evaluate_quorum`, and consume replay keys by
 //! `(tenant_id, ceremony_id, logical_operation, subject_digest)` through a [`ReplayStore`].
 
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
@@ -33,7 +35,7 @@ use crate::ceremony::{
 use crate::enrollment::{ApprovalPolicy, ApproverSetSnapshot};
 use crate::error::ApproverError;
 use crate::subject::{
-    ApproverAttestation, AttestationSubjectType, AuthorizationSubject, ImpactClass,
+    ApproverAttestation, AttestationSubjectType, AuthorityScope, AuthorizationSubject, ImpactClass,
 };
 
 /// Replay-protection key bound to logical authorization semantics rather than randomized signature
@@ -215,10 +217,10 @@ impl TrustedEpochFloors {
 pub struct VerificationContext<'a> {
     /// Expected logical operation identifier (must equal the signed `subject.logical_operation`).
     pub logical_operation: &'a str,
+    /// Expected authority scope (must equal `subject.authority`).
+    pub expected_authority: AuthorityScope,
     /// Expected signature domain (`TenantAuthorization` or `TrustRootUpdate`).
     pub expected_domain: SignatureDomain,
-    /// Expected attestation subject type (`AuthorizationSubject` or exception/selection type).
-    pub expected_subject_type: AttestationSubjectType,
     /// Executor-pinned SHA-512 digest of the authoritative [`ApproverSetSnapshot`].
     pub expected_approver_set_digest: Sha512Digest,
     /// Executor-pinned SHA-512 digest of the authoritative [`ApprovalPolicy`].
@@ -489,60 +491,58 @@ fn validate_executor_epoch_floors(
     Ok(())
 }
 
-/// Independently verify a complete set of approver [`CoSignatureEnvelope`] records against
-/// `subject`, `plan`, `snapshot`, `policy`, and `ctx`.
-///
-/// Enforces every invariant fail-closed:
-/// - `ctx.logical_operation` is a canonical identifier,
-/// - `subject.approval_policy_digest == policy.policy_digest()`,
-/// - `subject.approver_set_digest == snapshot.snapshot_digest()`,
-/// - `subject.quorum == policy.quorum` and `subject.assurance_label == policy.assurance_label`,
-/// - `subject.required_components` matches `policy.suite.component_algorithms()` in exact order,
-/// - `subject.profile_selection_ref` and `ctx.profile_selection` are both absent or both present
-///   with identical SHA-512 witness digests,
-/// - `subject.profile_exception_ref` and `ctx.profile_exception` are both absent or both present
-///   with identical SHA-512 witness digests,
-/// - `plan` matches `subject.tenant_id`, dual plan digests, dual target-scope digests, execution
-///   window digest, content digests, and minimum derived impact class,
-/// - `subject` validity window and all five monotonic epoch floors hold at `ctx.now`,
-/// - every submitted envelope passes policy-bound strict AND-verification under its enrolled
-///   active composite key-set,
-/// - every attestation carries `subject_digest == H` and `subject_type == ctx.expected_subject_type`
-///   (rejecting mixed subjects), matches `enrollment_binding_digest`, satisfies custody policy
-///   (including at least one hardware-backed component), and never counts the requester,
-/// - multiple envelopes or multiple enrolled keys for the same human count as **one** human vote
-///   via [`munio_kernel::quorum::evaluate_quorum`].
-///
-/// # Errors
-///
-/// Returns [`ApproverError`] on any integrity, policy, enrollment, custody, mixed-subject,
-/// self-approval, cryptographic, or quorum defect.
-pub fn verify_quorum(
+pub(crate) struct SubjectPolicyExpectations<'a> {
+    pub(crate) logical_operation: &'a str,
+    pub(crate) expected_authority: AuthorityScope,
+    pub(crate) expected_domain: SignatureDomain,
+    pub(crate) expected_approver_set_digest: Sha512Digest,
+    pub(crate) expected_approval_policy_digest: Sha512Digest,
+    pub(crate) min_epochs: TrustedEpochFloors,
+    pub(crate) now: u64,
+    pub(crate) profile_selection: Option<&'a VerifiedProfileSelection>,
+    pub(crate) profile_exception: Option<&'a VerifiedProfileException>,
+}
+
+pub(crate) fn validate_subject_policy_compatibility(
     subject: &AuthorizationSubject,
-    plan: &CompiledPlan,
     snapshot: &ApproverSetSnapshot,
     policy: &ApprovalPolicy,
-    envelopes: &[CoSignatureEnvelope],
-    ctx: &VerificationContext<'_>,
-) -> Result<VerifiedQuorum, ApproverError> {
+    expected: &SubjectPolicyExpectations<'_>,
+) -> Result<(), ApproverError> {
     let fields = subject.fields();
     let p = policy.fields();
 
-    if !is_canonical_identifier(ctx.logical_operation) {
+    if !is_canonical_identifier(expected.logical_operation) {
         return Err(ApproverError::InvalidSubject(
             "logical_operation must be a canonical identifier",
         ));
     }
-    if fields.logical_operation != ctx.logical_operation {
+    if fields.logical_operation != expected.logical_operation {
         return Err(ApproverError::MixedSubject);
     }
-    if policy.policy_digest() != ctx.expected_approval_policy_digest {
+    if fields.authority != expected.expected_authority {
+        return Err(ApproverError::MixedSubject);
+    }
+    if p.tenant_id != fields.tenant_id {
+        return Err(ApproverError::InvalidPolicy(
+            "approval policy tenant_id does not match subject tenant_id",
+        ));
+    }
+    if *snapshot.tenant_id() != fields.tenant_id {
+        return Err(ApproverError::InvalidEnrollment(
+            "approver set snapshot tenant_id does not match subject tenant_id",
+        ));
+    }
+    if policy.policy_digest() != expected.expected_approval_policy_digest {
         return Err(ApproverError::PolicyDigestMismatch);
     }
-    if snapshot.snapshot_digest() != ctx.expected_approver_set_digest {
+    if snapshot.snapshot_digest() != expected.expected_approver_set_digest {
         return Err(ApproverError::ApproverSetDigestMismatch);
     }
     if fields.approval_policy_digest != policy.policy_digest() {
+        return Err(ApproverError::PolicyDigestMismatch);
+    }
+    if fields.approval_policy_revision != policy.policy_revision() {
         return Err(ApproverError::PolicyDigestMismatch);
     }
     if fields.approver_set_digest != snapshot.snapshot_digest() {
@@ -558,7 +558,7 @@ pub fn verify_quorum(
             "subject assurance_label does not match pinned approval policy",
         ));
     }
-    if ctx.expected_domain == SignatureDomain::TrustRootUpdate
+    if expected.expected_domain == SignatureDomain::TrustRootUpdate
         && fields.impact_class != ImpactClass::TrustChange
     {
         return Err(ApproverError::InvalidSubject(
@@ -577,7 +577,7 @@ pub fn verify_quorum(
         ));
     }
 
-    if ctx
+    if expected
         .profile_selection
         .map(VerifiedProfileSelection::digest)
         .copied()
@@ -588,7 +588,7 @@ pub fn verify_quorum(
         ));
     }
 
-    if ctx
+    if expected
         .profile_exception
         .map(VerifiedProfileException::digest)
         .copied()
@@ -600,8 +600,81 @@ pub fn verify_quorum(
     }
 
     policy.validate_against_snapshot(snapshot, &fields.requester)?;
-    validate_executor_epoch_floors(fields, policy, &ctx.min_epochs)?;
-    validate_subject_window_and_epochs(fields, policy, ctx.now)?;
+    validate_executor_epoch_floors(fields, policy, &expected.min_epochs)?;
+    validate_subject_window_and_epochs(fields, policy, expected.now)?;
+    Ok(())
+}
+
+/// Independently verify a complete set of approver [`CoSignatureEnvelope`] records against
+/// `subject`, `plan`, `snapshot`, `policy`, and `ctx`.
+///
+/// Enforces every invariant fail-closed:
+/// - `ctx.logical_operation` is a canonical identifier and matches `subject.logical_operation`,
+/// - `subject.authority == ctx.expected_authority`,
+/// - `policy.fields().tenant_id == subject.tenant_id` and
+///   `snapshot.tenant_id() == &subject.tenant_id`,
+/// - `subject.approval_policy_digest == policy.policy_digest()` and
+///   `subject.approval_policy_revision == policy.policy_revision()`,
+/// - `subject.approver_set_digest == snapshot.snapshot_digest()`,
+/// - `subject.quorum == policy.quorum` and `subject.assurance_label == policy.assurance_label`,
+/// - `subject.required_components` matches `policy.suite.component_algorithms()` in exact order,
+/// - `subject.profile_selection_ref` and `ctx.profile_selection` are both absent or both present
+///   with identical SHA-512 witness digests,
+/// - `subject.profile_exception_ref` and `ctx.profile_exception` are both absent or both present
+///   with identical SHA-512 witness digests,
+/// - `plan` matches `subject.tenant_id`, dual plan digests, dual target-scope digests, execution
+///   window digest, content digests, and minimum derived impact class,
+/// - `subject` validity window and all five monotonic epoch floors hold at `ctx.now`,
+/// - every submitted envelope passes policy-bound strict AND-verification under its enrolled
+///   active composite key-set,
+/// - every attestation carries `subject_digest == H` and
+///   `subject_type == AttestationSubjectType::AuthorizationSubject` (rejecting mixed subjects and
+///   governance-record subject types), matches `enrollment_binding_digest`, satisfies custody
+///   policy (including at least one hardware-backed component), and never counts the requester,
+/// - multiple envelopes or multiple enrolled keys for the same human count as **one** human vote
+///   via [`munio_kernel::quorum::evaluate_quorum`].
+///
+/// # Hardware Trust Boundary
+///
+/// Executor-side verification validates the enrolled custody/non-exportability metadata committed
+/// into [`ApproverSetSnapshot`] and verifies every composite component signature over
+/// [`ApproverAttestation`]. Because [`ApproverAttestation`] does not embed an executor-verifiable
+/// hardware activation assertion or device certificate chain, per-signature PIN/presence
+/// enforcement and hardware non-exportability at signing time rely on trusted enrollment vetting
+/// and a trustworthy hardware device/backend (enforced locally during
+/// [`crate::ceremony::CeremonySession::activate`]).
+///
+/// # Errors
+///
+/// Returns [`ApproverError`] on any integrity, policy, enrollment, custody, mixed-subject,
+/// self-approval, cryptographic, or quorum defect.
+pub fn verify_quorum(
+    subject: &AuthorizationSubject,
+    plan: &CompiledPlan,
+    snapshot: &ApproverSetSnapshot,
+    policy: &ApprovalPolicy,
+    envelopes: &[CoSignatureEnvelope],
+    ctx: &VerificationContext<'_>,
+) -> Result<VerifiedQuorum, ApproverError> {
+    let fields = subject.fields();
+    let p = policy.fields();
+
+    validate_subject_policy_compatibility(
+        subject,
+        snapshot,
+        policy,
+        &SubjectPolicyExpectations {
+            logical_operation: ctx.logical_operation,
+            expected_authority: ctx.expected_authority,
+            expected_domain: ctx.expected_domain,
+            expected_approver_set_digest: ctx.expected_approver_set_digest,
+            expected_approval_policy_digest: ctx.expected_approval_policy_digest,
+            min_epochs: ctx.min_epochs,
+            now: ctx.now,
+            profile_selection: ctx.profile_selection,
+            profile_exception: ctx.profile_exception,
+        },
+    )?;
     if envelopes.len() > MAX_QUORUM_APPROVERS {
         return Err(ApproverError::Kernel(KernelError::TooManyQuorumApprovers {
             max: MAX_QUORUM_APPROVERS,
@@ -618,7 +691,7 @@ pub fn verify_quorum(
 
     for envelope in envelopes {
         let attestation = ApproverAttestation::from_canonical_bytes(&envelope.canonical_subject)?;
-        if attestation.subject_type != ctx.expected_subject_type
+        if attestation.subject_type != AttestationSubjectType::AuthorizationSubject
             || attestation.subject_digest != expected_subject_digest
         {
             return Err(ApproverError::MixedSubject);

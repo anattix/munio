@@ -26,19 +26,25 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
-- Standalone human approval ceremony, hardware-custody enrollment, and quorum verification crate
-  (`munio-approver`, `#![forbid(unsafe_code)]`, isolated from management-plane binaries)
+- Standalone `#![no_std]` (`alloc`) human approval ceremony, hardware-custody enrollment, and
+  quorum verification crate (`munio-approver`, `#![forbid(unsafe_code)]`, isolated from
+  management-plane binaries and enforced via `[gates.approver_boundary]` in `ci/gates.toml`)
   implementing signer-independent MCJ-1 `AuthorizationSubject` and SHA-512 subject digests,
   domain-separated `ApproverAttestation` envelopes (`munio/auth01/approver/01`), fail-closed
   `ComponentCustody` enforcement rejecting management-plane software keys and classical-software
-  hybrids, canonical `ApproverSetSnapshot` and `ApprovalPolicy` digests with monotonic epoch floors,
-  explicit `CeremonySession` state transitions (`Prepared -> Reviewed -> Activated -> Signed ->
-  Verified -> Consumed`) with independent `CompiledPlan` digest re-verification and approver-local
-  hardware activation proof verification inside `CeremonySession::activate` (not carried in
-  `CoSignatureEnvelope`), split-custody hardware composite co-signing
-  (`HardwareSplitApproverSigner`), and distinct-human quorum verification (`verify_quorum`) with
-  executor-pinned roster/policy digests, independent epoch floors, expiry-enforced single-use
-  consumption, and label-independent `ReplayGuard` replay tracking.
+  hybrids (with explicit hardware trust boundaries documented for `HardwareDeviceBackend` and
+  executor verification), tenant-bound canonical `ApproverSetSnapshot`, `ApprovalPolicy` digests
+  and `policy_revision` pins with mandatory PIN or equivalent user verification under every
+  accepted policy and monotonic epoch floors, explicit `CeremonySession` state transitions
+  (`Prepared -> Reviewed -> Activated -> Signed -> Verified -> Consumed`) with fail-closed
+  pre-activation policy/snapshot/authority/governance/epoch checks, independent `CompiledPlan`
+  digest re-verification with an unconditional `DisruptiveChange` floor for `ActionKind::Converge`,
+  dedicated length-prefixed hardware activation preimages and disjoint `"munio/01/hw-activation/"`
+  signing contexts inside `CeremonySession::activate` (not carried in `CoSignatureEnvelope`),
+  split-custody hardware composite co-signing (`HardwareSplitApproverSigner`), and distinct-human
+  quorum verification (`verify_quorum`) with executor-pinned roster/policy/authority digests,
+  hard-pinned `AttestationSubjectType::AuthorizationSubject`, independent epoch floors,
+  expiry-enforced single-use consumption, and label-independent `ReplayGuard` replay tracking.
 - Deterministic `MNB-1` portable bundle crate (`munio-bundle`, `#![forbid(unsafe_code)]`)
   implementing canonical uncompressed POSIX ustar writing and reading (`munio-bundle::ustar`),
   bounded admission limits (`munio-bundle::limits`), closed `MNB-1` manifest, TUF metadata, and

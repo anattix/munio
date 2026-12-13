@@ -1,6 +1,6 @@
 //! Repository governance policy validation decisions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -32,6 +32,156 @@ pub(crate) use workflow::{
 };
 
 const DEV_ONLY_REFERENCE_CRATES: [&str; 1] = ["munio-authz-ref"];
+const APPROVER_BOUNDARY_CRATE: &str = "munio-approver";
+
+fn parse_approver_boundary_allowlist(gates_toml: &str) -> Result<BTreeSet<String>, String> {
+    let array_body = extract_toml_array(gates_toml, "gates.approver_boundary", "allowed_crates")
+        .ok_or_else(|| "missing-approver-boundary-policy".to_owned())?;
+    let trimmed = array_body.trim();
+    if trimmed.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut raw_items: Vec<&str> = trimmed.split(',').collect();
+    if raw_items.last().is_some_and(|tail| tail.trim().is_empty()) {
+        raw_items.pop();
+    }
+    let mut allowed = BTreeSet::new();
+    for item in raw_items {
+        let name = unquote_toml_string(item.trim())
+            .ok_or_else(|| "invalid-approver-boundary-allowlist".to_owned())?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || name == APPROVER_BOUNDARY_CRATE
+            || !allowed.insert(name.to_owned())
+        {
+            return Err("invalid-approver-boundary-allowlist".to_owned());
+        }
+    }
+    Ok(allowed)
+}
+
+/// Enforce `[gates.approver_boundary]` across a `cargo metadata` graph: no crate outside
+/// `allowed_crates` (and `munio-approver` itself) may depend on `munio-approver` directly (normal,
+/// dev, build, optional, or renamed) or transitively through resolved dependency edges.
+pub(crate) fn validate_approver_boundary(
+    gates_toml: &str,
+    cargo_metadata_json: &str,
+) -> Result<(), String> {
+    use crate::evidence::JsonValue;
+
+    let allowed = parse_approver_boundary_allowlist(gates_toml)?;
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let JsonValue::Object(root) = parsed else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    let Some(JsonValue::Array(packages)) = root.get("packages") else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+
+    let mut pkg_id_to_name: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut approver_ids: BTreeSet<&str> = BTreeSet::new();
+    for raw_pkg in packages {
+        let JsonValue::Object(pkg) = raw_pkg else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(JsonValue::String(pkg_id)) = pkg.get("id") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(JsonValue::String(pkg_name)) = pkg.get("name") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        if pkg_id.is_empty()
+            || pkg_name.is_empty()
+            || pkg_id_to_name
+                .insert(pkg_id.as_str(), pkg_name.as_str())
+                .is_some()
+        {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        }
+        if pkg_name == APPROVER_BOUNDARY_CRATE {
+            approver_ids.insert(pkg_id.as_str());
+        }
+        let Some(JsonValue::Array(deps)) = pkg.get("dependencies") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let pkg_is_allowed =
+            pkg_name == APPROVER_BOUNDARY_CRATE || allowed.contains(pkg_name.as_str());
+        for raw_dep in deps {
+            let JsonValue::Object(dep) = raw_dep else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let Some(JsonValue::String(dep_name)) = dep.get("name") else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            if dep_name == APPROVER_BOUNDARY_CRATE && !pkg_is_allowed {
+                return Err("approver-boundary-violation".to_owned());
+            }
+        }
+    }
+
+    let Some(JsonValue::Object(resolve)) = root.get("resolve") else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    let Some(JsonValue::Array(nodes)) = resolve.get("nodes") else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    let mut adjacency: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for raw_node in nodes {
+        let JsonValue::Object(node) = raw_node else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(JsonValue::String(node_id)) = node.get("id") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        if !pkg_id_to_name.contains_key(node_id.as_str()) {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        }
+        let Some(JsonValue::Array(node_deps)) = node.get("dependencies") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let mut dep_ids = Vec::with_capacity(node_deps.len());
+        for raw_dep_id in node_deps {
+            let JsonValue::String(dep_id) = raw_dep_id else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            if !pkg_id_to_name.contains_key(dep_id.as_str()) {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            }
+            dep_ids.push(dep_id.as_str());
+        }
+        if adjacency.insert(node_id.as_str(), dep_ids).is_some() {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        }
+    }
+
+    if !approver_ids.is_empty() {
+        for (&pkg_id, &pkg_name) in &pkg_id_to_name {
+            if pkg_name == APPROVER_BOUNDARY_CRATE || allowed.contains(pkg_name) {
+                continue;
+            }
+            let mut visited: BTreeSet<&str> = BTreeSet::new();
+            let mut stack: Vec<&str> = Vec::new();
+            if let Some(direct) = adjacency.get(pkg_id) {
+                stack.extend(direct.iter().copied());
+            }
+            while let Some(next_id) = stack.pop() {
+                if !visited.insert(next_id) {
+                    continue;
+                }
+                if approver_ids.contains(next_id) {
+                    return Err("approver-boundary-violation".to_owned());
+                }
+                if let Some(children) = adjacency.get(next_id) {
+                    stack.extend(children.iter().copied());
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Verify that test-only reference crates remain unpublishable (`publish = false`) and appear
 /// exclusively under `[dev-dependencies]` across the Cargo metadata graph.
@@ -1209,6 +1359,8 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_custody_seal_source_usage(&gates_toml, &cargo_metadata_json)?;
     validate_dev_only_reference_crates(&cargo_metadata_json)?;
     validate_dev_only_reference_crates(&cargo_metadata_all_features_json)?;
+    validate_approver_boundary(&gates_toml, &cargo_metadata_json)?;
+    validate_approver_boundary(&gates_toml, &cargo_metadata_all_features_json)?;
     validate_custody_protected_backend_seal(&cargo_metadata_json)?;
     validate_workspace_unsafe_boundary(
         &root_cargo_toml,
@@ -2542,6 +2694,195 @@ cover_exempt_harnesses = []
         ] {
             assert_eq!(
                 validate_dev_only_reference_crates(malformed),
+                Err("invalid-cargo-metadata-json".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn approver_boundary_enforces_direct_and_transitive_isolation() {
+        let gates_allow = "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\n";
+        let gates_trailing = "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\",]\n";
+        let gates_empty = "[gates.approver_boundary]\nallowed_crates = []\n";
+
+        let valid_graph = r#"{
+            "packages": [
+                {"id": "pkg-approver", "name": "munio-approver", "dependencies": []},
+                {"id": "pkg-approve", "name": "munio-approve", "dependencies": [
+                    {"name": "munio-approver", "kind": null}
+                ]},
+                {"id": "pkg-helper", "name": "munio-helper", "dependencies": []},
+                {"id": "pkg-cli", "name": "munio-cli", "dependencies": [
+                    {"name": "munio-helper", "kind": null}
+                ]}
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "pkg-approver", "dependencies": []},
+                    {"id": "pkg-approve", "dependencies": ["pkg-approver"]},
+                    {"id": "pkg-helper", "dependencies": []},
+                    {"id": "pkg-cli", "dependencies": ["pkg-helper"]}
+                ]
+            }
+        }"#;
+        assert_eq!(validate_approver_boundary(gates_allow, valid_graph), Ok(()));
+        assert_eq!(
+            validate_approver_boundary(gates_trailing, valid_graph),
+            Ok(())
+        );
+        assert_eq!(
+            validate_approver_boundary(gates_empty, valid_graph),
+            Err("approver-boundary-violation".to_owned())
+        );
+
+        let no_approver_graph = r#"{
+            "packages": [
+                {"id": "pkg-cli", "name": "munio-cli", "dependencies": []}
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "pkg-cli", "dependencies": []}
+                ]
+            }
+        }"#;
+        assert_eq!(
+            validate_approver_boundary(gates_allow, no_approver_graph),
+            Ok(())
+        );
+
+        // Direct normal, dev, and build dependencies by non-allowlisted crates fail closed.
+        for kind in ["null", "\"dev\"", "\"build\""] {
+            let direct_bad = format!(
+                r#"{{
+                    "packages": [
+                        {{"id": "pkg-approver", "name": "munio-approver", "dependencies": []}},
+                        {{"id": "pkg-server", "name": "munio-server", "dependencies": [
+                            {{"name": "munio-approver", "kind": {kind}}}
+                        ]}}
+                    ],
+                    "resolve": {{
+                        "nodes": [
+                            {{"id": "pkg-approver", "dependencies": []}},
+                            {{"id": "pkg-server", "dependencies": ["pkg-approver"]}}
+                        ]
+                    }}
+                }}"#
+            );
+            assert_eq!(
+                validate_approver_boundary(gates_allow, &direct_bad),
+                Err("approver-boundary-violation".to_owned())
+            );
+        }
+
+        // Unresolved manifest-only dependency (e.g. inactive optional/dev edge absent from
+        // `resolve.nodes`) still fails closed for disallowed crates, while `munio-approver` itself
+        // may declare a self dev-dependency without tripping the boundary.
+        let manifest_only_bad = r#"{
+            "packages": [
+                {"id": "pkg-approver", "name": "munio-approver", "dependencies": []},
+                {"id": "pkg-server", "name": "munio-server", "dependencies": [
+                    {"name": "munio-approver", "kind": "dev"}
+                ]}
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "pkg-approver", "dependencies": []},
+                    {"id": "pkg-server", "dependencies": []}
+                ]
+            }
+        }"#;
+        assert_eq!(
+            validate_approver_boundary(gates_allow, manifest_only_bad),
+            Err("approver-boundary-violation".to_owned())
+        );
+
+        let approver_self_dev_ok = r#"{
+            "packages": [
+                {"id": "pkg-approver", "name": "munio-approver", "dependencies": [
+                    {"name": "munio-approver", "kind": "dev"}
+                ]}
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "pkg-approver", "dependencies": []}
+                ]
+            }
+        }"#;
+        assert_eq!(
+            validate_approver_boundary(gates_allow, approver_self_dev_ok),
+            Ok(())
+        );
+
+        // Transitive reachability through an allowlisted crate still fails closed for callers.
+        let transitive_bad = r#"{
+            "packages": [
+                {"id": "pkg-approver", "name": "munio-approver", "dependencies": []},
+                {"id": "pkg-approve", "name": "munio-approve", "dependencies": [
+                    {"name": "munio-approver", "kind": null}
+                ]},
+                {"id": "pkg-helper", "name": "munio-helper", "dependencies": []},
+                {"id": "pkg-server", "name": "munio-server", "dependencies": [
+                    {"name": "munio-helper", "kind": null}
+                ]}
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "pkg-approver", "dependencies": []},
+                    {"id": "pkg-approve", "dependencies": ["pkg-approver"]},
+                    {"id": "pkg-helper", "dependencies": ["pkg-approve", "pkg-helper"]},
+                    {"id": "pkg-server", "dependencies": ["pkg-helper"]}
+                ]
+            }
+        }"#;
+        assert_eq!(
+            validate_approver_boundary(gates_allow, transitive_bad),
+            Err("approver-boundary-violation".to_owned())
+        );
+
+        // Policy config validation failures.
+        assert_eq!(
+            validate_approver_boundary("[gates.other]\nallowed_crates = []\n", valid_graph),
+            Err("missing-approver-boundary-policy".to_owned())
+        );
+        for bad_policy in [
+            "[gates.approver_boundary]\nallowed_crates = [\"\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"bad crate\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approver\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\", \"munio-approve\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [unquoted]\n",
+        ] {
+            assert_eq!(
+                validate_approver_boundary(bad_policy, valid_graph),
+                Err("invalid-approver-boundary-allowlist".to_owned())
+            );
+        }
+
+        // Malformed metadata fails closed.
+        for malformed in [
+            "not-json",
+            "[]",
+            "{}",
+            r#"{"packages": [1], "resolve": {"nodes": []}}"#,
+            r#"{"packages": [{}], "resolve": {"nodes": []}}"#,
+            r#"{"packages": [{"id": "a"}], "resolve": {"nodes": []}}"#,
+            r#"{"packages": [{"id": "", "name": "a", "dependencies": []}], "resolve": {"nodes": []}}"#,
+            r#"{"packages": [{"id": "a", "name": "", "dependencies": []}], "resolve": {"nodes": []}}"#,
+            r#"{"packages": [{"id": "a", "name": "x", "dependencies": []}, {"id": "a", "name": "y", "dependencies": []}], "resolve": {"nodes": []}}"#,
+            r#"{"packages": [{"id": "a", "name": "x"}], "resolve": {"nodes": []}}"#,
+            r#"{"packages": [{"id": "a", "name": "x", "dependencies": [1]}], "resolve": {"nodes": []}}"#,
+            r#"{"packages": [{"id": "a", "name": "x", "dependencies": [{}]}], "resolve": {"nodes": []}}"#,
+            r#"{"packages": []}"#,
+            r#"{"packages": [], "resolve": {}}"#,
+            r#"{"packages": [], "resolve": {"nodes": [1]}}"#,
+            r#"{"packages": [], "resolve": {"nodes": [{}]}}"#,
+            r#"{"packages": [], "resolve": {"nodes": [{"id": "missing", "dependencies": []}]}}"#,
+            r#"{"packages": [{"id": "a", "name": "x", "dependencies": []}], "resolve": {"nodes": [{"id": "a"}]}}"#,
+            r#"{"packages": [{"id": "a", "name": "x", "dependencies": []}], "resolve": {"nodes": [{"id": "a", "dependencies": [1]}]}}"#,
+            r#"{"packages": [{"id": "a", "name": "x", "dependencies": []}], "resolve": {"nodes": [{"id": "a", "dependencies": ["missing"]}]}}"#,
+            r#"{"packages": [{"id": "a", "name": "x", "dependencies": []}], "resolve": {"nodes": [{"id": "a", "dependencies": []}, {"id": "a", "dependencies": []}]}}"#,
+        ] {
+            assert_eq!(
+                validate_approver_boundary(gates_allow, malformed),
                 Err("invalid-cargo-metadata-json".to_owned())
             );
         }

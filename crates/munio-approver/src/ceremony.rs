@@ -8,16 +8,21 @@
 //! inside [`LocalSealedPqSlot`] for non-classical post-quantum components when explicitly permitted
 //! by [`HardwareActivationPolicy::allow_local_sealed_pq_software`].
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use munio_contracts::digest::{Sha256Digest, Sha512Digest};
-use munio_contracts::envelope_frame::check_component_order;
+use munio_contracts::envelope_frame::{check_component_order, write_lp};
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
 use munio_contracts::plan::{ActionKind, CompiledPlan, PlanAction};
 use munio_crypto::digest::{try_sha256, try_sha512};
-use munio_crypto::registry::{SignatureDomain, SignatureSuite};
+use munio_crypto::registry::{
+    SignatureDomain, SignatureSuite, VerifiedProfileException, VerifiedProfileSelection,
+};
 use munio_crypto::roles::SignatureVerifier;
 use munio_crypto::verify::{
     CoSignatureEnvelope, ComponentSignature, encode_signature_preimage, signature_context,
@@ -30,7 +35,11 @@ use crate::enrollment::{
 };
 use crate::error::ApproverError;
 use crate::subject::{
-    ApproverAttestation, AttestationSubjectType, AuthorizationSubject, ImpactClass, QuorumSpec,
+    ApproverAttestation, AttestationSubjectType, AuthorityScope, AuthorizationSubject, ImpactClass,
+    QuorumSpec,
+};
+use crate::verifier::{
+    SubjectPolicyExpectations, TrustedEpochFloors, validate_subject_policy_compatibility,
 };
 
 /// Normative domain-separation string for canonical plan target-scope digests.
@@ -41,6 +50,11 @@ pub const EXECUTION_WINDOW_DOMAIN: &str = "munio/auth01/window/01";
 
 /// Normative domain-separation string for challenge-response hardware activation assertions.
 pub const HARDWARE_ACTIVATION_DOMAIN: &str = "munio/auth01/hw-activation/01";
+
+/// Dedicated UTF-8 signature context prefix for context-bearing PQ algorithms signing
+/// [`DeviceActivationAssertion`] preimages (strictly disjoint from `"munio/01/"` attestation
+/// signing contexts).
+pub const HARDWARE_ACTIVATION_CONTEXT_PREFIX: &str = "munio/01/hw-activation/";
 
 /// Monotonic lifecycle state of an approval ceremony.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -354,13 +368,14 @@ impl ActionImpactClassifier for ConservativeImpactClassifier {
 /// using a trusted [`ActionImpactClassifier`].
 ///
 /// Enforces fail-closed rules:
-/// - Any `converge` action with missing `impact_class` metadata conservatively requires at least
-///   [`ImpactClass::DisruptiveChange`] (mandatory quorum), even if a custom classifier would
-///   otherwise permit `StandardChange`.
+/// - Every `converge` action unconditionally requires at least [`ImpactClass::DisruptiveChange`]
+///   (mandatory tenant hardware quorum), regardless of explicit `impact_class` metadata or custom
+///   classifier results.
 /// - Any `converge` action declaring `impact_class = "observe"` or classified as `Observe` is
 ///   rejected fail-closed with [`ApproverError::InvalidSubject`].
 /// - Explicit `impact_class` metadata on the plan or any action can only raise the floor
-///   monotonically above the classifier's authoritative result; it can never lower it.
+///   monotonically above both the unconditional `converge` floor and the classifier's
+///   authoritative result; it can never lower it.
 ///
 /// # Errors
 ///
@@ -389,9 +404,7 @@ pub fn derive_minimum_impact_class_with_classifier(
                     "mutating converge action cannot be classified as observe",
                 ));
             }
-            if action_impact.is_none() {
-                floor = floor.max(ImpactClass::DisruptiveChange);
-            }
+            floor = floor.max(ImpactClass::DisruptiveChange);
         }
         floor = floor.max(classified);
         if let Some(explicit) = action_impact {
@@ -907,12 +920,44 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Encode the canonical domain-separated preimage signed by the hardware device for a
-/// [`DeviceActivationAssertion`].
+/// Derive the dedicated hardware-activation signature context for `(domain, algorithm)`.
+///
+/// Algorithms that do not take an explicit signature context (such as `ed25519`) receive `None`
+/// (relying on the disjoint length-prefixed [`encode_activation_assertion_preimage`] framing),
+/// while context-bearing post-quantum algorithms (`ml-dsa-*`, `slh-dsa-*`) receive the dedicated
+/// context `"munio/01/hw-activation/" + domain`, which is strictly disjoint from the
+/// `"munio/01/" + domain` attestation signing context.
 ///
 /// # Errors
 ///
-/// Returns [`ApproverError::CanonicalEncode`] if MCJ-1 canonicalization fails.
+/// Returns [`ApproverError::SignatureVerify`] if `algorithm` is unrecognized by `munio-crypto`.
+pub fn activation_signature_context(
+    domain: SignatureDomain,
+    algorithm: &str,
+) -> Result<Option<Vec<u8>>, ApproverError> {
+    let base = signature_context(domain, algorithm).map_err(ApproverError::SignatureVerify)?;
+    if base.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(
+        format!("{HARDWARE_ACTIVATION_CONTEXT_PREFIX}{}", domain.as_str()).into_bytes(),
+    ))
+}
+
+/// Encode the canonical length-prefixed, domain-separated preimage signed by the hardware device
+/// for a [`DeviceActivationAssertion`]:
+///
+/// `LP("munio/auth01/hw-activation/01") || LP(domain) || LP(suite_id) ||
+///  LP(hardware_component_algorithm) || LP(MCJ-1(assertion))`
+///
+/// Because every composite attestation preimage begins with `LP("munio/sign/01")`, activation
+/// assertion signatures are cryptographically domain-separated from attestation signatures even
+/// when sharing the same hardware component key.
+///
+/// # Errors
+///
+/// Returns [`ApproverError::CanonicalEncode`] if MCJ-1 canonicalization or length-prefixed
+/// framing fails.
 pub fn encode_activation_assertion_preimage(
     assertion: &DeviceActivationAssertion,
 ) -> Result<Vec<u8>, ApproverError> {
@@ -989,7 +1034,21 @@ pub fn encode_activation_assertion_preimage(
     let canonical = JsonValue::Object(map)
         .to_canonical_string()
         .map_err(|_| ApproverError::CanonicalEncode("failed to serialize activation assertion"))?;
-    Ok(canonical.into_bytes())
+    let mut preimage = Vec::new();
+    write_lp(&mut preimage, HARDWARE_ACTIVATION_DOMAIN.as_bytes())
+        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation domain"))?;
+    write_lp(&mut preimage, assertion.domain.as_str().as_bytes())
+        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation sig domain"))?;
+    write_lp(&mut preimage, assertion.suite.as_str().as_bytes())
+        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation suite"))?;
+    write_lp(
+        &mut preimage,
+        assertion.hardware_component_algorithm.as_bytes(),
+    )
+    .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation algorithm"))?;
+    write_lp(&mut preimage, canonical.as_bytes())
+        .map_err(|_| ApproverError::CanonicalEncode("failed to frame activation payload"))?;
+    Ok(preimage)
 }
 
 /// Opaque, non-cloneable single-use capability proving that a hardware device cryptographically
@@ -1120,13 +1179,12 @@ impl ActivatedCeremonyPermit {
         }
 
         let preimage = encode_activation_assertion_preimage(&assertion)?;
-        let context = signature_context(assertion.domain, &hw_comp.algorithm)
-            .map_err(ApproverError::SignatureVerify)?;
+        let context = activation_signature_context(assertion.domain, &hw_comp.algorithm)?;
         if !verifier.verify_component(
             &hw_comp.algorithm,
             &hw_comp.public_key,
             &preimage,
-            context,
+            context.as_deref(),
             &assertion.device_signature,
         ) {
             return Err(ApproverError::ActivationRequired(
@@ -1537,6 +1595,33 @@ impl HardwareApproverSigner for HardwareSplitApproverSigner<'_> {
     }
 }
 
+/// Trusted context supplied by the independent tenant approver artifact when preparing a
+/// [`CeremonySession`].
+///
+/// Shares the exact same subject-to-policy compatibility checks executed by
+/// [`crate::verifier::verify_quorum`] so incompatible subjects are rejected before human review
+/// or hardware activation.
+pub struct CeremonyPrepareContext<'a> {
+    /// Expected logical operation identifier (must equal the signed `subject.logical_operation`).
+    pub logical_operation: &'a str,
+    /// Expected authority scope (must equal `subject.authority`).
+    pub expected_authority: AuthorityScope,
+    /// Expected signature domain (`TenantAuthorization` or `TrustRootUpdate`).
+    pub domain: SignatureDomain,
+    /// Approver-pinned SHA-512 digest of the authoritative [`ApproverSetSnapshot`].
+    pub expected_approver_set_digest: Sha512Digest,
+    /// Approver-pinned SHA-512 digest of the authoritative [`ApprovalPolicy`].
+    pub expected_approval_policy_digest: Sha512Digest,
+    /// Independently trusted monotonic epoch floors enforced before human review and activation.
+    pub min_epochs: TrustedEpochFloors,
+    /// Current trusted clock timestamp (seconds since Unix epoch).
+    pub now: u64,
+    /// Optional verified profile selection witness (must match `subject.profile_selection_ref`).
+    pub profile_selection: Option<&'a VerifiedProfileSelection>,
+    /// Optional verified profile exception witness (must match `subject.profile_exception_ref`).
+    pub profile_exception: Option<&'a VerifiedProfileException>,
+}
+
 /// Stateful per-human approver ceremony driving `Prepared -> Reviewed -> Activated -> Signed`.
 #[derive(Debug)]
 pub struct CeremonySession<'a> {
@@ -1552,43 +1637,40 @@ pub struct CeremonySession<'a> {
 }
 
 impl<'a> CeremonySession<'a> {
-    /// Prepare an independent approver ceremony after validating policy/snapshot digests,
-    /// clock validity, epoch floors, enrollment, custody, and requester separation.
+    /// Prepare an independent approver ceremony after validating full subject-to-policy
+    /// compatibility (operation, authority, tenant binding, policy digest and revision, snapshot
+    /// digest, quorum, assurance label, required components, profile witnesses, epoch floors,
+    /// clock validity), enrollment, custody, and requester separation.
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError`] if any subject, policy, snapshot, expiry, epoch, enrollment,
-    /// custody, or requester-separation check fails.
+    /// Returns [`ApproverError`] if any subject, policy, snapshot, witness, expiry, epoch,
+    /// enrollment, custody, or requester-separation check fails.
     pub fn prepare(
         subject: &'a AuthorizationSubject,
         snapshot: &'a ApproverSetSnapshot,
         policy: &'a ApprovalPolicy,
         principal_id: PrincipalId,
         key_id: String,
-        domain: SignatureDomain,
-        now: u64,
+        ctx: &CeremonyPrepareContext<'_>,
     ) -> Result<Self, ApproverError> {
         let fields = subject.fields();
-        if fields.approval_policy_digest != policy.policy_digest() {
-            return Err(ApproverError::PolicyDigestMismatch);
-        }
-        if fields.approver_set_digest != snapshot.snapshot_digest() {
-            return Err(ApproverError::ApproverSetDigestMismatch);
-        }
-        if fields.quorum != policy.fields().quorum {
-            return Err(ApproverError::InvalidPolicy(
-                "subject quorum does not match pinned approval policy",
-            ));
-        }
-        if domain == SignatureDomain::TrustRootUpdate
-            && fields.impact_class != ImpactClass::TrustChange
-        {
-            return Err(ApproverError::InvalidSubject(
-                "trust-root-update ceremonies require trust-change impact_class",
-            ));
-        }
-        policy.validate_against_snapshot(snapshot, &fields.requester)?;
-        validate_subject_window_and_epochs(fields, policy, now)?;
+        validate_subject_policy_compatibility(
+            subject,
+            snapshot,
+            policy,
+            &SubjectPolicyExpectations {
+                logical_operation: ctx.logical_operation,
+                expected_authority: ctx.expected_authority,
+                expected_domain: ctx.domain,
+                expected_approver_set_digest: ctx.expected_approver_set_digest,
+                expected_approval_policy_digest: ctx.expected_approval_policy_digest,
+                min_epochs: ctx.min_epochs,
+                now: ctx.now,
+                profile_selection: ctx.profile_selection,
+                profile_exception: ctx.profile_exception,
+            },
+        )?;
 
         if principal_id == fields.requester {
             return Err(ApproverError::RequesterSelfApproval);
@@ -1607,7 +1689,7 @@ impl<'a> CeremonySession<'a> {
             policy,
             principal_id,
             key_id,
-            domain,
+            domain: ctx.domain,
             state: CeremonyState::Prepared,
             review_view: None,
             permit: None,
@@ -1771,7 +1853,9 @@ impl<'a> CeremonySession<'a> {
     }
 
     /// Atomically consume the single-use [`ActivatedCeremonyPermit`] and emit the signed
-    /// [`CoSignatureEnvelope`] over canonical `MCJ-1(ApproverAttestation)` (`Activated -> Signed`).
+    /// [`CoSignatureEnvelope`] over canonical `MCJ-1(ApproverAttestation)` with
+    /// [`AttestationSubjectType::AuthorizationSubject`] unconditionally pinned
+    /// (`Activated -> Signed`).
     ///
     /// On expiry, revocation, encoding, or signing error, clears the permit and transitions the
     /// session into the corresponding terminal state ([`CeremonyState::Expired`],
@@ -1785,7 +1869,6 @@ impl<'a> CeremonySession<'a> {
     pub fn sign(
         &mut self,
         signer: &dyn HardwareApproverSigner,
-        subject_type: AttestationSubjectType,
         now: u64,
     ) -> Result<CoSignatureEnvelope, ApproverError> {
         let next = self.state.transition_to(CeremonyState::Signed)?;
@@ -1795,7 +1878,7 @@ impl<'a> CeremonySession<'a> {
                 .snapshot
                 .resolve_active(&self.key_id, &self.principal_id)?;
             let attestation = ApproverAttestation {
-                subject_type,
+                subject_type: AttestationSubjectType::AuthorizationSubject,
                 subject_digest: self.subject.subject_digest(),
                 key_id: self.key_id.clone(),
                 signer_principal_id: self.principal_id.clone(),

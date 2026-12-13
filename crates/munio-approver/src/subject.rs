@@ -5,8 +5,11 @@
 //! [`ApproverAttestation`] carrying `subject_digest = H`, their enrolled composite `key_id`,
 //! `signer_principal_id`, and `enrollment_binding_digest`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use munio_contracts::digest::{Sha256Digest, Sha512Digest};
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};

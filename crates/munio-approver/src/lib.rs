@@ -1,19 +1,32 @@
 //! Independent tenant-controlled hardware quorum approver for Munio.
 //!
-//! This crate is linked exclusively into the separately installed tenant approver artifact
-//! (`munio-approve`) and never into management-plane binaries. It implements:
+//! This `#![no_std]` (`alloc`) crate is linked exclusively into the separately installed tenant
+//! approver artifact (`munio-approve`, enforced by `[gates.approver_boundary]` in `ci/gates.toml`)
+//! and never into management-plane binaries. It implements:
 //! - signer-independent canonical [`subject::AuthorizationSubject`] and per-human
 //!   [`subject::ApproverAttestation`] MCJ-1 encoding and closed-schema decoding,
-//! - hardware-custody enforcement, immutable principal-sorted [`enrollment::ApproverSetSnapshot`],
-//!   and pinned [`enrollment::ApprovalPolicy`],
-//! - independent [`ceremony::CeremonySession`] with plan, scope, window, content, and impact
-//!   verification, deterministic review rendering, challenge-response hardware activation over
-//!   opaque [`ceremony::HardwareKeyHandle`] handles backed by [`ceremony::HardwareDeviceBackend`],
+//! - hardware-custody enforcement, tenant-bound immutable principal-sorted
+//!   [`enrollment::ApproverSetSnapshot`], and tenant-bound pinned [`enrollment::ApprovalPolicy`]
+//!   with mandatory PIN or equivalent user verification under every accepted policy,
+//! - independent [`ceremony::CeremonySession`] with fail-closed pre-activation policy, authority,
+//!   snapshot, witness, epoch, plan, scope, window, content, and impact verification, deterministic
+//!   review rendering, challenge-response hardware activation over opaque
+//!   [`ceremony::HardwareKeyHandle`] handles backed by [`ceremony::HardwareDeviceBackend`],
 //!   single-use [`ceremony::ActivatedCeremonyPermit`] permits, and split-custody
 //!   [`ceremony::HardwareSplitApproverSigner`] composite co-signature emission,
 //! - executor-side [`verifier::verify_quorum`], opaque [`verifier::VerifiedQuorum`], and logical
 //!   [`verifier::ReplayStore`] / [`verifier::ReplayGuard`] delegating distinct-human counting to
 //!   `munio-kernel::quorum::evaluate_quorum`.
+//!
+//! # Hardware Trust Boundary
+//!
+//! Hardware-backed custody, non-exportability, PIN verification, and per-signature physical
+//! presence are enforced at enrollment and inside the local [`ceremony::HardwareDeviceBackend`]
+//! implementation (`munio-approve` talking to a hardware token, smartcard, FIDO2/PIV module, or
+//! tenant HSM). [`verifier::verify_quorum`] operates strictly on the tenant-pinned
+//! [`enrollment::ApproverSetSnapshot`], [`enrollment::ApprovalPolicy`], and composite
+//! `CoSignatureEnvelope`s; it cannot independently prove hardware non-exportability or physical
+//! user presence from an unattested software signer if enrollment accepted an uncertified key.
 //!
 //! # Example
 //!
@@ -30,7 +43,12 @@
 //! # }
 //! ```
 
+#![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod ceremony;
 pub mod enrollment;
@@ -40,9 +58,14 @@ pub mod verifier;
 
 #[cfg(test)]
 mod tests {
+    use std::boxed::Box;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::error::Error as _;
+    use std::format;
+    use std::string::String;
+    use std::vec;
+    use std::vec::Vec;
 
     use munio_contracts::digest::{Sha256Digest, Sha512Digest};
     use munio_contracts::ids::{MunioExitCode, PrincipalId, TenantId};
@@ -71,10 +94,11 @@ mod tests {
 
     use crate::ceremony::{
         ActionImpactClassifier, ActivatedCeremonyPermit, ActivationNonceGuard, ApproverKeySlot,
-        CeremonySession, CeremonyState, ConservativeImpactClassifier, DeviceActivationAssertion,
-        HardwareActivationChallenge, HardwareApproverSigner, HardwareDeviceBackend,
-        HardwareKeyAttestation, HardwareKeyHandle, HardwareSplitApproverSigner, LocalSealedPqSlot,
-        QuorumRequirement, compute_target_scope_digests, compute_window_digest,
+        CeremonyPrepareContext, CeremonySession, CeremonyState, ConservativeImpactClassifier,
+        DeviceActivationAssertion, HARDWARE_ACTIVATION_CONTEXT_PREFIX, HardwareActivationChallenge,
+        HardwareApproverSigner, HardwareDeviceBackend, HardwareKeyAttestation, HardwareKeyHandle,
+        HardwareSplitApproverSigner, LocalSealedPqSlot, QuorumRequirement,
+        activation_signature_context, compute_target_scope_digests, compute_window_digest,
         derive_minimum_impact_class, derive_minimum_impact_class_with_classifier,
         encode_activation_assertion_preimage, evaluate_quorum_requirement,
         evaluate_quorum_requirement_with_classifier, extract_plan_content_digests,
@@ -296,14 +320,13 @@ mod tests {
                 device_signature: Vec::new(),
             };
             let preimage = encode_activation_assertion_preimage(&assertion)?;
-            let context = signature_context(assertion.domain, handle.algorithm())
-                .map_err(ApproverError::SignatureVerify)?;
+            let context = activation_signature_context(assertion.domain, handle.algorithm())?;
             let mut sig = TestSignerVerifier
                 .sign_component(
                     handle.algorithm(),
                     slot.secret_key.as_slice(),
                     &preimage,
-                    context,
+                    context.as_deref(),
                 )
                 .map_err(ApproverError::CustodySign)?;
             if self.tamper_activation_sig
@@ -492,6 +515,7 @@ mod tests {
     }
 
     fn build_policy(
+        tenant_id: &TenantId,
         m: usize,
         n: usize,
         profile: CryptoProfile,
@@ -499,6 +523,7 @@ mod tests {
         assurance_label: AssuranceLabel,
     ) -> Result<ApprovalPolicy, Box<dyn std::error::Error>> {
         Ok(ApprovalPolicy::new(ApprovalPolicyInput {
+            tenant_id: tenant_id.clone(),
             quorum: QuorumSpec::new(m, n)?,
             enforce_requester_separation: true,
             profile,
@@ -512,6 +537,26 @@ mod tests {
             min_profile_epoch: 0,
             min_key_set_epoch: 6,
         })?)
+    }
+
+    fn prepare_ctx<'a>(
+        subject: &'a AuthorizationSubject,
+        snapshot: &ApproverSetSnapshot,
+        policy: &ApprovalPolicy,
+        domain: SignatureDomain,
+        now: u64,
+    ) -> CeremonyPrepareContext<'a> {
+        CeremonyPrepareContext {
+            logical_operation: &subject.fields().logical_operation,
+            expected_authority: subject.fields().authority,
+            domain,
+            expected_approver_set_digest: snapshot.snapshot_digest(),
+            expected_approval_policy_digest: policy.policy_digest(),
+            min_epochs: TrustedEpochFloors::from_policy(policy),
+            now,
+            profile_selection: None,
+            profile_exception: None,
+        }
     }
 
     fn build_subject(
@@ -554,7 +599,6 @@ mod tests {
         let (target_scope_digest, secure_scope_digest) = compute_target_scope_digests(plan)?;
         let content_digests = extract_plan_content_digests(plan)?;
         let window_digest = compute_window_digest(plan)?;
-        let policy_rev = try_sha256(b"policy-rev:1")?;
         let p = policy.fields();
         Ok(AuthorizationSubject::new(AuthorizationSubjectInput {
             ceremony_id: String::from("ceremony:2026-001"),
@@ -570,7 +614,7 @@ mod tests {
             content_digests,
             window_digest,
             approval_refs: vec![String::from("CHG-10042")],
-            approval_policy_revision: policy_rev,
+            approval_policy_revision: policy.policy_revision(),
             requester: PrincipalId::parse(requester)?,
             issued_at: 1_700_000_000,
             expires_at: 1_700_003_600,
@@ -634,23 +678,31 @@ mod tests {
         )?;
 
         // Pass unsorted to prove canonical stable-principal sorting gives identical digests.
-        let snap_a = ApproverSetSnapshot::new(vec![
-            carol.enrollment.clone(),
-            alice2.enrollment.clone(),
-            bob.enrollment.clone(),
-            alice1.enrollment.clone(),
-        ])?;
-        let snap_b = ApproverSetSnapshot::new(vec![
-            alice1.enrollment,
-            alice2.enrollment,
-            bob.enrollment,
-            carol.enrollment,
-        ])?;
+        let snap_a = ApproverSetSnapshot::new(
+            tenant.clone(),
+            vec![
+                carol.enrollment.clone(),
+                alice2.enrollment.clone(),
+                bob.enrollment.clone(),
+                alice1.enrollment.clone(),
+            ],
+        )?;
+        let snap_b = ApproverSetSnapshot::new(
+            tenant.clone(),
+            vec![
+                alice1.enrollment,
+                alice2.enrollment,
+                bob.enrollment,
+                carol.enrollment,
+            ],
+        )?;
         assert_eq!(snap_a.snapshot_digest(), snap_b.snapshot_digest());
+        assert_eq!(snap_a.tenant_id(), &tenant);
         assert_eq!(snap_a.distinct_eligible_humans(), 3);
         assert_eq!(snap_a.enrollments().len(), 4);
 
         let policy = build_policy(
+            &tenant,
             2,
             3,
             CryptoProfile::HybridDefenseInDepth,
@@ -686,14 +738,20 @@ mod tests {
             &hw,
             None,
         )?;
+        let pctx = prepare_ctx(
+            &subject,
+            &snap_a,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
         let mut s_a1 = CeremonySession::prepare(
             &subject,
             &snap_a,
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-1"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         assert_eq!(s_a1.state(), CeremonyState::Prepared);
         let view = s_a1.review_plan(&plan)?;
@@ -712,11 +770,7 @@ mod tests {
         assert_eq!(act.challenge_nonce, [0x11; 32]);
         assert!(nonce_guard.is_consumed(&[0x11; 32]));
         assert_eq!(s_a1.state(), CeremonyState::Activated);
-        let env_a1 = s_a1.sign(
-            &alice_signer_1,
-            AttestationSubjectType::AuthorizationSubject,
-            now,
-        )?;
+        let env_a1 = s_a1.sign(&alice_signer_1, now)?;
         assert_eq!(s_a1.state(), CeremonyState::Signed);
 
         let alice_signer_2 = HardwareSplitApproverSigner::new(
@@ -732,21 +786,16 @@ mod tests {
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-2"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         let _ = s_a2.review_plan(&plan)?;
         let _ = s_a2.activate(&alice_signer_2, [0x22; 32], &tv, &mut nonce_guard)?;
-        let env_a2 = s_a2.sign(
-            &alice_signer_2,
-            AttestationSubjectType::AuthorizationSubject,
-            now,
-        )?;
+        let env_a2 = s_a2.sign(&alice_signer_2, now)?;
 
         let ctx = VerificationContext {
             logical_operation: "op:apply-ring-0",
+            expected_authority: AuthorityScope::Tenant,
             expected_domain: SignatureDomain::TenantAuthorization,
-            expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             expected_approver_set_digest: snap_a.snapshot_digest(),
             expected_approval_policy_digest: policy.policy_digest(),
             min_epochs: TrustedEpochFloors::from_policy(&policy),
@@ -788,16 +837,11 @@ mod tests {
             &policy,
             PrincipalId::parse("bob@hospital.example")?,
             String::from("key:bob-1"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         let _ = s_bob.review_plan(&plan)?;
         let _ = s_bob.activate(&bob_signer, [0x33; 32], &tv, &mut nonce_guard)?;
-        let env_bob = s_bob.sign(
-            &bob_signer,
-            AttestationSubjectType::AuthorizationSubject,
-            now,
-        )?;
+        let env_bob = s_bob.sign(&bob_signer, now)?;
 
         let mut verified =
             verify_quorum(&subject, &plan, &snap_a, &policy, &[env_a1, env_bob], &ctx)?;
@@ -901,8 +945,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice.enrollment])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment])?;
         let policy = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -929,23 +974,29 @@ mod tests {
             &hw,
             None,
         )?;
+        let pctx = prepare_ctx(
+            &subject,
+            &snap,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
         let mut session = CeremonySession::prepare(
             &subject,
             &snap,
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-dur"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         let _ = session.review_plan(&plan)?;
         let _ = session.activate(&signer, [0x91; 32], &tv, &mut nonce_guard)?;
-        let env = session.sign(&signer, AttestationSubjectType::AuthorizationSubject, now)?;
+        let env = session.sign(&signer, now)?;
 
         let ctx = VerificationContext {
             logical_operation: "op:durable-test",
+            expected_authority: AuthorityScope::Tenant,
             expected_domain: SignatureDomain::TenantAuthorization,
-            expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             expected_approver_set_digest: snap.snapshot_digest(),
             expected_approval_policy_digest: policy.policy_digest(),
             min_epochs: TrustedEpochFloors::from_policy(&policy),
@@ -1069,8 +1120,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![a_fix.enrollment])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![a_fix.enrollment])?;
         let policy = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -1497,8 +1549,9 @@ mod tests {
             ))
         );
 
-        // Snapshot rejections: empty, duplicate composite key_id, all revoked.
-        assert!(ApproverSetSnapshot::new(Vec::new()).is_err());
+        // Snapshot rejections: empty, nil tenant, duplicate composite key_id, all revoked.
+        let tenant = sample_tenant()?;
+        assert!(ApproverSetSnapshot::new(tenant.clone(), Vec::new()).is_err());
         let e1 = ApproverEnrollment::new(
             alice.clone(),
             String::from("key:dup"),
@@ -1513,7 +1566,7 @@ mod tests {
             good_comps.clone(),
             false,
         )?;
-        assert!(ApproverSetSnapshot::new(vec![e1.clone(), e2]).is_err());
+        assert!(ApproverSetSnapshot::new(tenant.clone(), vec![e1.clone(), e2]).is_err());
         let rev_comps = vec![
             EnrolledComponentKey {
                 algorithm: String::from("ed25519"),
@@ -1537,9 +1590,9 @@ mod tests {
             rev_comps,
             true,
         )?;
-        assert!(ApproverSetSnapshot::new(vec![revoked_e.clone()]).is_err());
+        assert!(ApproverSetSnapshot::new(tenant.clone(), vec![revoked_e.clone()]).is_err());
 
-        let snap = ApproverSetSnapshot::new(vec![e1, revoked_e])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![e1, revoked_e])?;
         assert_eq!(snap.distinct_eligible_humans(), 1);
         assert_eq!(
             snap.resolve_active("key:rev", &alice),
@@ -1557,6 +1610,7 @@ mod tests {
         // Policy rejections: separation off, validity 0 or > MAX, profile/suite mismatch,
         // snapshot n mismatch, impossible quorum after excluding requester.
         let mut bad_p = ApprovalPolicyInput {
+            tenant_id: tenant.clone(),
             quorum: QuorumSpec::new(1, 1)?,
             enforce_requester_separation: false,
             profile: CryptoProfile::HybridDefenseInDepth,
@@ -1584,6 +1638,7 @@ mod tests {
 
         // Validate against snapshot: impossible when sole enrolled human is the requester.
         let pol_1_of_1 = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -1592,6 +1647,7 @@ mod tests {
         )?;
         assert!(pol_1_of_1.validate_against_snapshot(&snap, &alice).is_err());
         let pol_1_of_2 = build_policy(
+            &tenant,
             1,
             2,
             CryptoProfile::HybridDefenseInDepth,
@@ -1926,8 +1982,12 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice.enrollment.clone(), bob.enrollment])?;
+        let snap = ApproverSetSnapshot::new(
+            tenant.clone(),
+            vec![alice.enrollment.clone(), bob.enrollment],
+        )?;
         let policy = build_policy(
+            &tenant,
             1,
             2,
             CryptoProfile::HybridDefenseInDepth,
@@ -2058,6 +2118,20 @@ mod tests {
 
         // Prepare error branches: requester self-approval, wrong enrolled suite, TrustRootUpdate
         // without TrustChange impact class.
+        let pctx = prepare_ctx(
+            &subject,
+            &snap,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
+        let trust_pctx = prepare_ctx(
+            &subject,
+            &snap,
+            &policy,
+            SignatureDomain::TrustRootUpdate,
+            now,
+        );
         assert_eq!(
             CeremonySession::prepare(
                 &subject,
@@ -2065,8 +2139,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("req@hospital.example")?,
                 String::from("key:alice-1"),
-                SignatureDomain::TenantAuthorization,
-                now,
+                &pctx,
             )
             .err(),
             Some(ApproverError::RequesterSelfApproval)
@@ -2078,8 +2151,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("bob@hospital.example")?,
                 String::from("key:bob-1"),
-                SignatureDomain::TenantAuthorization,
-                now,
+                &pctx,
             ),
             Err(ApproverError::HardwareProfileUnavailable(_))
         ));
@@ -2090,8 +2162,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("alice@hospital.example")?,
                 String::from("key:alice-1"),
-                SignatureDomain::TrustRootUpdate,
-                now,
+                &trust_pctx,
             ),
             Err(ApproverError::InvalidSubject(_))
         ));
@@ -2103,8 +2174,7 @@ mod tests {
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-1"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         deny_session.deny()?;
         assert_eq!(deny_session.state(), CeremonyState::Denied);
@@ -2144,8 +2214,7 @@ mod tests {
                     &policy,
                     PrincipalId::parse("alice@hospital.example")?,
                     String::from("key:alice-1"),
-                    SignatureDomain::TenantAuthorization,
-                    now,
+                    &pctx,
                 )?;
                 let _ = session.review_plan(&plan)?;
                 Ok(session)
@@ -2319,25 +2388,13 @@ mod tests {
         // Expiry at exact exclusive boundary expires_at fails and transitions session to Expired;
         // fresh activated session at expires_at - 1 succeeds.
         assert!(matches!(
-            s_expired.sign(
-                &valid_signer,
-                AttestationSubjectType::AuthorizationSubject,
-                1_700_003_600,
-            ),
+            s_expired.sign(&valid_signer, 1_700_003_600),
             Err(ApproverError::Expired { .. })
         ));
         assert_eq!(s_expired.state(), CeremonyState::Expired);
         let mut s_boundary_ok = make_reviewed_session()?;
         let _ = s_boundary_ok.activate(&valid_signer, [0x0c; 32], &tv, &mut nonce_guard)?;
-        assert!(
-            s_boundary_ok
-                .sign(
-                    &valid_signer,
-                    AttestationSubjectType::AuthorizationSubject,
-                    1_700_003_599,
-                )
-                .is_ok()
-        );
+        assert!(s_boundary_ok.sign(&valid_signer, 1_700_003_599).is_ok());
         assert_eq!(s_boundary_ok.state(), CeremonyState::Signed);
 
         // Direct ActivatedCeremonyPermit verification edge cases: mismatched signer/domain on sign_attestation.
@@ -2381,27 +2438,18 @@ mod tests {
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-1"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         let _ = s_empty.review_plan(&plan)?;
         let _ = s_empty.activate(&empty_comp_signer, [0x0b; 32], &tv, &mut nonce_guard)?;
         assert!(matches!(
-            s_empty.sign(
-                &empty_comp_signer,
-                AttestationSubjectType::AuthorizationSubject,
-                now,
-            ),
+            s_empty.sign(&empty_comp_signer, now),
             Err(ApproverError::CustodySign(_))
         ));
         assert_eq!(s_empty.state(), CeremonyState::Failed);
         // Subsequent sign on failed session reports InvalidTransition (never orphaned Activated).
         assert_eq!(
-            s_empty.sign(
-                &empty_comp_signer,
-                AttestationSubjectType::AuthorizationSubject,
-                now,
-            ),
+            s_empty.sign(&empty_comp_signer, now),
             Err(ApproverError::InvalidTransition {
                 from: CeremonyState::Failed,
                 to: CeremonyState::Signed,
@@ -2441,12 +2489,16 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![
-            alice.enrollment.clone(),
-            alice_alt.enrollment.clone(),
-            req.enrollment.clone(),
-        ])?;
+        let snap = ApproverSetSnapshot::new(
+            tenant.clone(),
+            vec![
+                alice.enrollment.clone(),
+                alice_alt.enrollment.clone(),
+                req.enrollment.clone(),
+            ],
+        )?;
         let policy = build_policy(
+            &tenant,
             1,
             2,
             CryptoProfile::HybridDefenseInDepth,
@@ -2474,27 +2526,29 @@ mod tests {
             &hw,
             None,
         )?;
+        let pctx = prepare_ctx(
+            &subject,
+            &snap,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
         let mut s = CeremonySession::prepare(
             &subject,
             &snap,
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-1"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         let _ = s.review_plan(&plan)?;
         let _ = s.activate(&alice_signer, [0x44; 32], &tv, &mut nonce_guard)?;
-        let env_alice = s.sign(
-            &alice_signer,
-            AttestationSubjectType::AuthorizationSubject,
-            now,
-        )?;
+        let env_alice = s.sign(&alice_signer, now)?;
 
         let ctx = VerificationContext {
             logical_operation: "op:verify-test",
+            expected_authority: AuthorityScope::Tenant,
             expected_domain: SignatureDomain::TenantAuthorization,
-            expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             expected_approver_set_digest: snap.snapshot_digest(),
             expected_approval_policy_digest: policy.policy_digest(),
             min_epochs: TrustedEpochFloors::from_policy(&policy),
@@ -2532,20 +2586,23 @@ mod tests {
             Err(ApproverError::InvalidSubject(_))
         ));
 
-        // Mixed subject type rejected.
-        let wrong_type_ctx = VerificationContext {
-            expected_subject_type: AttestationSubjectType::ProfileException,
-            ..ctx
+        // Mixed subject type (signed ProfileException attestation) is hard-rejected by verify_quorum.
+        let wrong_type_att = ApproverAttestation {
+            subject_type: AttestationSubjectType::ProfileException,
+            subject_digest: subject.subject_digest(),
+            key_id: String::from("key:alice-1"),
+            signer_principal_id: PrincipalId::parse("alice@hospital.example")?,
+            enrollment_binding_digest: alice.enrollment.binding_digest(),
         };
+        let wrong_type_env = sign_cosignature_envelope(
+            SignatureDomain::TenantAuthorization,
+            suite,
+            &wrong_type_att.to_canonical_bytes()?,
+            &alice.raw_signing_keys,
+            &tv,
+        )?;
         assert_eq!(
-            verify_quorum(
-                &subject,
-                &plan,
-                &snap,
-                &policy,
-                std::slice::from_ref(&env_alice),
-                &wrong_type_ctx,
-            ),
+            verify_quorum(&subject, &plan, &snap, &policy, &[wrong_type_env], &ctx),
             Err(ApproverError::MixedSubject)
         );
 
@@ -2683,6 +2740,7 @@ mod tests {
         };
         let mut pe_regressed = subject.fields().clone();
         pe_regressed.approval_policy_digest = high_pe_policy.policy_digest();
+        pe_regressed.approval_policy_revision = high_pe_policy.policy_revision();
         pe_regressed.profile_epoch = 4;
         assert_eq!(
             verify_quorum(
@@ -2826,8 +2884,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let m2_snap = ApproverSetSnapshot::new(vec![m2.enrollment])?;
+        let m2_snap = ApproverSetSnapshot::new(tenant.clone(), vec![m2.enrollment.clone()])?;
         let m2_policy = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -2844,28 +2903,38 @@ mod tests {
             Some(exc_digest),
             None,
         )?;
-        let m2_signer = HardwareSplitApproverSigner::new(
-            String::from("key:alice-mns2"),
-            mns2_suite,
-            m2.slots,
-            &hw,
-            None,
-        )?;
-        let mut s_m2 = CeremonySession::prepare(
+        // Missing exception witness fails closed already at CeremonySession::prepare.
+        let m2_pctx = prepare_ctx(
             &m2_subject,
             &m2_snap,
             &m2_policy,
-            PrincipalId::parse("alice@hospital.example")?,
-            String::from("key:alice-mns2"),
             SignatureDomain::TenantAuthorization,
             now,
-        )?;
-        let _ = s_m2.review_plan(&plan)?;
-        let _ = s_m2.activate(&m2_signer, [0x55; 32], &tv, &mut nonce_guard)?;
-        let env_m2 = s_m2.sign(
-            &m2_signer,
-            AttestationSubjectType::AuthorizationSubject,
-            now,
+        );
+        assert!(matches!(
+            CeremonySession::prepare(
+                &m2_subject,
+                &m2_snap,
+                &m2_policy,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-mns2"),
+                &m2_pctx,
+            ),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+        let m2_att = ApproverAttestation {
+            subject_type: AttestationSubjectType::AuthorizationSubject,
+            subject_digest: m2_subject.subject_digest(),
+            key_id: String::from("key:alice-mns2"),
+            signer_principal_id: PrincipalId::parse("alice@hospital.example")?,
+            enrollment_binding_digest: m2.enrollment.binding_digest(),
+        };
+        let env_m2 = sign_cosignature_envelope(
+            SignatureDomain::TenantAuthorization,
+            mns2_suite,
+            &m2_att.to_canonical_bytes()?,
+            &m2.raw_signing_keys,
+            &tv,
         )?;
 
         // Missing exception witness fails closed when subject carries profile_exception_ref.
@@ -2958,8 +3027,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let c_snap = ApproverSetSnapshot::new(vec![c_fix.enrollment])?;
+        let c_snap = ApproverSetSnapshot::new(tenant.clone(), vec![c_fix.enrollment.clone()])?;
         let c_policy = ApprovalPolicy::new(ApprovalPolicyInput {
+            tenant_id: tenant.clone(),
             quorum: QuorumSpec::new(1, 1)?,
             enforce_requester_separation: true,
             profile: CryptoProfile::Cnsa2_0,
@@ -2983,25 +3053,39 @@ mod tests {
             None,
             Some(sel_digest),
         )?;
-        let c_signer = HardwareSplitApproverSigner::new(
-            String::from("key:alice-cnsa"),
-            cnsa_suite,
-            c_fix.slots,
-            &hw,
-            None,
-        )?;
-        let mut s_c = CeremonySession::prepare(
+        // Missing selection witness fails closed already at CeremonySession::prepare.
+        let c_pctx = prepare_ctx(
             &c_subject,
             &c_snap,
             &c_policy,
-            PrincipalId::parse("alice@hospital.example")?,
-            String::from("key:alice-cnsa"),
             SignatureDomain::TenantAuthorization,
             now,
+        );
+        assert!(matches!(
+            CeremonySession::prepare(
+                &c_subject,
+                &c_snap,
+                &c_policy,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-cnsa"),
+                &c_pctx,
+            ),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+        let c_att = ApproverAttestation {
+            subject_type: AttestationSubjectType::AuthorizationSubject,
+            subject_digest: c_subject.subject_digest(),
+            key_id: String::from("key:alice-cnsa"),
+            signer_principal_id: PrincipalId::parse("alice@hospital.example")?,
+            enrollment_binding_digest: c_fix.enrollment.binding_digest(),
+        };
+        let env_c = sign_cosignature_envelope(
+            SignatureDomain::TenantAuthorization,
+            cnsa_suite,
+            &c_att.to_canonical_bytes()?,
+            &c_fix.raw_signing_keys,
+            &tv,
         )?;
-        let _ = s_c.review_plan(&plan)?;
-        let _ = s_c.activate(&c_signer, [0x66; 32], &tv, &mut nonce_guard)?;
-        let env_c = s_c.sign(&c_signer, AttestationSubjectType::AuthorizationSubject, now)?;
 
         // Missing selection witness fails closed when subject carries profile_selection_ref.
         let c_ctx = VerificationContext {
@@ -3062,22 +3146,22 @@ mod tests {
             "\"suite_id\":\"mns2-ed25519-mldsa65-01\"}",
         );
         const ENR_SHA512: &str = "317ed9c6190bb5e62df6cdbc4a346cfcc5d2182063afc75c2137bb89892168c73727e132da01bdb95ec7f87b911e475bd74df8ea2b5b18e2f13cb7e11eaa950e";
-        const SNAP_SHA512: &str = "f30d049aca61c08fcc01b0e87e4824b12b6f989d62a191eab9a5a27d8f9eda59f3bb8b64e2afed6d5ae400d4df86650611c4610bfa5b052dc3a8fe2c12a1bb26";
-        const POL_SHA512: &str = "0aa131deb9dec2ef931ce2562ba7df456064134d18cd7da3419bfe1c17f01e373c1ef71335e48e98506b174837659ca12ef636766507319caf1f9ee9d009727b";
+        const SNAP_SHA512: &str = "39cd51d01c5a79e925360f7303f90bf72522eec56854c8350385ec4fa8da9967a5d7bfde7ecd54b0c04fd722d57961a06d6a6f77ebcc8ce2166b6a89d7014ef2";
+        const POL_SHA512: &str = "6d1fb2dc50748b950d93d8962966fd3844b24de60f026d67ff47b1b3c4044d47a4e16c559f093439c59210be395900a7db94b3a39ece003a04e02ce0bc7db224";
         const SUBJ_STD_SHA256: &str =
-            "b2c3c8f0966cad105a63e496b78f0ecbf8b7cff7f924b03862b42eee6df3636d";
-        const SUBJ_STD_SHA512: &str = "60642b4c8f1d4ea2ca50942e49ad09b55688d386965564eebb80165fe430d1b5f1a40b1dac8e51001fd55d2e050e4a6c50bdc31bafd3a7f90f6007248d32247d";
-        const SUBJ_NULL_SHA512: &str = "366ce6ab113f0cddfc96b3a16b879c3fb151b5d2a84a1dbd0de3fda4ed259221a666c08cea9adbd75d0b643b2b7b871f28a5b38f7fa8f36f9bc4fc456d263843";
+            "df154d4ff45ed325e157226baa491ec8c59ab93b5e9f3dabccaa0d44df73f822";
+        const SUBJ_STD_SHA512: &str = "ce6d8123bfd705c23178c682df2879d50663649dc3677cded658bf858da5558822f0cf23c7ac6ab40bd1f3d4be8b1cd0733d196ec539d4ac08617af7aeeb59e2";
+        const SUBJ_NULL_SHA512: &str = "ca9d0cc70977ed62d76c58480ba17104e3c9426f3deff16d410283ecefb2ec53cb143ae55fb7323eaeaa36254d185e647b7f84ec90318dd665c9fb5fa934af62";
         const ATT_BYTES: &str = concat!(
             "{\"attestation_domain\":\"munio/auth01/approver/01\",",
             "\"enrollment_binding_digest\":\"sha512:317ed9c6190bb5e62df6cdbc4a346cfcc5d2182063afc75c2137bb89892168c73727e132da01bdb95ec7f87b911e475bd74df8ea2b5b18e2f13cb7e11eaa950e\",",
             "\"key_id\":\"key:kat-alice-1\",",
             "\"signer_principal_id\":\"alice@hospital.example\",",
-            "\"subject_digest\":\"sha512:60642b4c8f1d4ea2ca50942e49ad09b55688d386965564eebb80165fe430d1b5f1a40b1dac8e51001fd55d2e050e4a6c50bdc31bafd3a7f90f6007248d32247d\",",
+            "\"subject_digest\":\"sha512:ce6d8123bfd705c23178c682df2879d50663649dc3677cded658bf858da5558822f0cf23c7ac6ab40bd1f3d4be8b1cd0733d196ec539d4ac08617af7aeeb59e2\",",
             "\"subject_type\":\"AuthorizationSubject\"}",
         );
-        const ATT_SHA256: &str = "caca4d9dec2e2544a256e09d81ab5393d8d2f9201747d4a3bdaf60fa3d9b12db";
-        const ATT_SHA512: &str = "c44082d99cad3898629d7d48a420b726264477d4358616dd23c0de9034c075776f3af7ffcb94560032d4b54a9d2371cd63e0cb392471655bf2365bed8164d38a";
+        const ATT_SHA256: &str = "2c6fe36b223eb3c389b322cda2b5e2b188c0663747188e49333af0b4d06bcb95";
+        const ATT_SHA512: &str = "8d1ced92bd91f2c5c5ea879782590944bbfd423b182dfc6bc0dfe5de365db22027efc95d5f1b7401cca18c459bca4f34c8d62300515f1f7a681e624ad35ad6a3";
 
         assert_eq!(APPROVER_OBJECT_SCHEMA_VERSION, "0.1");
         assert_eq!(ENROLLMENT_BINDING_DOMAIN, "munio/auth01/enrollment/01");
@@ -3109,10 +3193,12 @@ mod tests {
         assert_eq!(enr.binding_digest().to_hex(), ENR_SHA512);
         assert_eq!(try_sha512(ENR_BYTES.as_bytes())?.to_hex(), ENR_SHA512);
 
-        let snap = ApproverSetSnapshot::new(vec![enr.clone()])?;
+        let tenant = sample_tenant()?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![enr.clone()])?;
         assert_eq!(snap.snapshot_digest().to_hex(), SNAP_SHA512);
 
         let pol = ApprovalPolicy::new(ApprovalPolicyInput {
+            tenant_id: tenant,
             quorum: QuorumSpec::new(1, 1)?,
             enforce_requester_separation: true,
             profile: CryptoProfile::HybridDefenseInDepth,
@@ -3472,8 +3558,12 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![active.enrollment, bob_active.enrollment])?;
+        let snap = ApproverSetSnapshot::new(
+            tenant.clone(),
+            vec![active.enrollment, bob_active.enrollment],
+        )?;
         let policy = build_policy(
+            &tenant,
             1,
             2,
             CryptoProfile::HybridDefenseInDepth,
@@ -3537,8 +3627,8 @@ mod tests {
         let tv = TestSignerVerifier;
         let ctx = VerificationContext {
             logical_operation: "op:boundary-test",
+            expected_authority: AuthorityScope::Tenant,
             expected_domain: SignatureDomain::TenantAuthorization,
-            expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             expected_approver_set_digest: snap.snapshot_digest(),
             expected_approval_policy_digest: policy.policy_digest(),
             min_epochs: TrustedEpochFloors::from_policy(&policy),
@@ -3777,14 +3867,17 @@ mod tests {
             alice.enrollment.binding_digest()
         );
 
-        let snap =
-            ApproverSetSnapshot::new(vec![alice.enrollment.clone(), bob.enrollment.clone()])?;
+        let snap = ApproverSetSnapshot::new(
+            tenant.clone(),
+            vec![alice.enrollment.clone(), bob.enrollment.clone()],
+        )?;
         assert!(!snap.canonical_bytes().is_empty());
         assert_eq!(try_sha512(snap.canonical_bytes())?, snap.snapshot_digest());
 
         let mut split_act_policy = default_activation_policy();
         split_act_policy.allow_local_sealed_pq_software = true;
         let mut pol_input = ApprovalPolicyInput {
+            tenant_id: tenant.clone(),
             quorum: QuorumSpec::new(1, 2)?,
             enforce_requester_separation: true,
             profile: CryptoProfile::HybridDefenseInDepth,
@@ -3869,12 +3962,12 @@ mod tests {
         let resign_assertion = |a: &mut DeviceActivationAssertion| -> TestResult {
             let preimage = encode_activation_assertion_preimage(a)?;
             let hw_comp = &alice.enrollment.components()[0];
-            let context = signature_context(a.domain, &hw_comp.algorithm)?;
+            let context = activation_signature_context(a.domain, &hw_comp.algorithm)?;
             a.device_signature = TestSignerVerifier::compute_sig(
                 &hw_comp.algorithm,
                 &hw_comp.public_key,
                 &preimage,
-                context,
+                context.as_deref(),
             );
             Ok(())
         };
@@ -4286,6 +4379,13 @@ mod tests {
         )?;
         pol_input.max_validity_secs = 599;
         let other_policy = ApprovalPolicy::new(pol_input)?;
+        let other_pol_pctx = prepare_ctx(
+            &subject,
+            &snap,
+            &other_policy,
+            SignatureDomain::TenantAuthorization,
+            1_700_000_050,
+        );
         assert_eq!(
             CeremonySession::prepare(
                 &subject,
@@ -4293,13 +4393,19 @@ mod tests {
                 &other_policy,
                 alice.enrollment.principal_id().clone(),
                 String::from(alice.enrollment.key_id()),
-                SignatureDomain::TenantAuthorization,
-                1_700_000_050,
+                &other_pol_pctx,
             )
             .err(),
             Some(ApproverError::PolicyDigestMismatch)
         );
-        let other_snap = ApproverSetSnapshot::new(vec![alice.enrollment.clone()])?;
+        let other_snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment.clone()])?;
+        let other_snap_pctx = prepare_ctx(
+            &subject,
+            &other_snap,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            1_700_000_050,
+        );
         assert_eq!(
             CeremonySession::prepare(
                 &subject,
@@ -4307,11 +4413,17 @@ mod tests {
                 &policy,
                 alice.enrollment.principal_id().clone(),
                 String::from(alice.enrollment.key_id()),
-                SignatureDomain::TenantAuthorization,
-                1_700_000_050,
+                &other_snap_pctx,
             )
             .err(),
             Some(ApproverError::ApproverSetDigestMismatch)
+        );
+        let trust_pctx = prepare_ctx(
+            &subject,
+            &snap,
+            &policy,
+            SignatureDomain::TrustRootUpdate,
+            1_700_000_050,
         );
         assert!(matches!(
             CeremonySession::prepare(
@@ -4320,8 +4432,7 @@ mod tests {
                 &policy,
                 alice.enrollment.principal_id().clone(),
                 String::from(alice.enrollment.key_id()),
-                SignatureDomain::TrustRootUpdate,
-                1_700_000_050,
+                &trust_pctx,
             ),
             Err(ApproverError::InvalidSubject(_))
         ));
@@ -4330,6 +4441,7 @@ mod tests {
 
     #[test]
     fn enrollment_snapshot_rejects_shared_hardware_identity_and_revoked_aliases() -> TestResult {
+        let tenant = sample_tenant()?;
         let suite = SignatureSuite::Mns2Ed25519MlDsa65;
         let hw = MockHardwareDeviceBackend::new();
         let alice_a = make_enrollment_and_slots(
@@ -4350,8 +4462,10 @@ mod tests {
         )?;
 
         // Multiple distinct keys for the SAME human principal remain allowed.
-        let valid_multi =
-            ApproverSetSnapshot::new(vec![alice_a.enrollment.clone(), alice_b.enrollment])?;
+        let valid_multi = ApproverSetSnapshot::new(
+            tenant.clone(),
+            vec![alice_a.enrollment.clone(), alice_b.enrollment],
+        )?;
         assert_eq!(valid_multi.distinct_eligible_humans(), 1);
         assert_eq!(valid_multi.enrollments().len(), 2);
 
@@ -4379,7 +4493,10 @@ mod tests {
             false,
         )?;
         assert!(matches!(
-            ApproverSetSnapshot::new(vec![alice_a.enrollment.clone(), bob_same_composite]),
+            ApproverSetSnapshot::new(
+                tenant.clone(),
+                vec![alice_a.enrollment.clone(), bob_same_composite],
+            ),
             Err(ApproverError::InvalidEnrollment(_))
         ));
 
@@ -4409,7 +4526,10 @@ mod tests {
             false,
         )?;
         assert!(matches!(
-            ApproverSetSnapshot::new(vec![alice_a.enrollment.clone(), bob_shared_pk]),
+            ApproverSetSnapshot::new(
+                tenant.clone(),
+                vec![alice_a.enrollment.clone(), bob_shared_pk],
+            ),
             Err(ApproverError::InvalidEnrollment(_))
         ));
 
@@ -4438,7 +4558,10 @@ mod tests {
             false,
         )?;
         assert!(matches!(
-            ApproverSetSnapshot::new(vec![alice_a.enrollment.clone(), bob_shared_comp_id]),
+            ApproverSetSnapshot::new(
+                tenant.clone(),
+                vec![alice_a.enrollment.clone(), bob_shared_comp_id],
+            ),
             Err(ApproverError::InvalidEnrollment(_))
         ));
 
@@ -4466,7 +4589,7 @@ mod tests {
             true,
         )?;
         assert!(matches!(
-            ApproverSetSnapshot::new(vec![alice_a.enrollment, revoked_alias]),
+            ApproverSetSnapshot::new(tenant, vec![alice_a.enrollment, revoked_alias]),
             Err(ApproverError::InvalidEnrollment(_))
         ));
         Ok(())
@@ -4486,8 +4609,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice.enrollment])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment])?;
         let policy = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -4515,27 +4639,29 @@ mod tests {
             &hw,
             None,
         )?;
+        let pctx = prepare_ctx(
+            &subject,
+            &snap,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            issued_at,
+        );
         let mut session = CeremonySession::prepare(
             &subject,
             &snap,
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-exp"),
-            SignatureDomain::TenantAuthorization,
-            issued_at,
+            &pctx,
         )?;
         let _ = session.review_plan(&plan)?;
         let _ = session.activate(&signer, [0x71; 32], &tv, &mut nonce_guard)?;
-        let env = session.sign(
-            &signer,
-            AttestationSubjectType::AuthorizationSubject,
-            issued_at,
-        )?;
+        let env = session.sign(&signer, issued_at)?;
 
         let ctx = VerificationContext {
             logical_operation: "op:expiry-check",
+            expected_authority: AuthorityScope::Tenant,
             expected_domain: SignatureDomain::TenantAuthorization,
-            expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             expected_approver_set_digest: snap.snapshot_digest(),
             expected_approval_policy_digest: policy.policy_digest(),
             min_epochs: TrustedEpochFloors::from_policy(&policy),
@@ -4597,8 +4723,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice.enrollment])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment])?;
         let policy = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -4645,24 +4772,30 @@ mod tests {
             &hw,
             None,
         )?;
+        let pctx = prepare_ctx(
+            &subject_a,
+            &snap,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
         let mut session = CeremonySession::prepare(
             &subject_a,
             &snap,
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-op"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         let _ = session.review_plan(&plan)?;
         let _ = session.activate(&signer, [0x72; 32], &tv, &mut nonce_guard)?;
-        let env = session.sign(&signer, AttestationSubjectType::AuthorizationSubject, now)?;
+        let env = session.sign(&signer, now)?;
 
         // Mismatched ctx.logical_operation vs signed subject.logical_operation fails closed.
         let wrong_op_ctx = VerificationContext {
             logical_operation: "op:apply-beta",
+            expected_authority: AuthorityScope::Tenant,
             expected_domain: SignatureDomain::TenantAuthorization,
-            expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             expected_approver_set_digest: snap.snapshot_digest(),
             expected_approval_policy_digest: policy.policy_digest(),
             min_epochs: TrustedEpochFloors::from_policy(&policy),
@@ -4720,8 +4853,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice.enrollment])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment])?;
         let policy = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -4742,8 +4876,8 @@ mod tests {
         let tv = TestSignerVerifier;
         let base_ctx = VerificationContext {
             logical_operation: "op:pin-check",
+            expected_authority: AuthorityScope::Tenant,
             expected_domain: SignatureDomain::TenantAuthorization,
-            expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             expected_approver_set_digest: snap.snapshot_digest(),
             expected_approval_policy_digest: policy.policy_digest(),
             min_epochs: TrustedEpochFloors::from_policy(&policy),
@@ -4938,8 +5072,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice.enrollment])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment])?;
         let policy = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -4984,8 +5119,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice.enrollment])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment])?;
         let policy = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -5005,14 +5141,20 @@ mod tests {
         let now = 1_700_000_100;
 
         // Plan mismatch during review_plan transitions Prepared -> Failed.
+        let pctx = prepare_ctx(
+            &subject,
+            &snap,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
         let mut s_bad_plan = CeremonySession::prepare(
             &subject,
             &snap,
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-term"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         let mut tampered_snap = plan.snapshot().clone();
         tampered_snap.plan_id = String::from("plan:wrong-id");
@@ -5049,6 +5191,7 @@ mod tests {
         // ApprovalPolicy::new rejects disabled PIN policy.
         assert!(matches!(
             ApprovalPolicy::new(ApprovalPolicyInput {
+                tenant_id: sample_tenant()?,
                 quorum: QuorumSpec::new(1, 1)?,
                 enforce_requester_separation: true,
                 profile: CryptoProfile::HybridDefenseInDepth,
@@ -5152,8 +5295,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice.enrollment])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment])?;
         let policy = ApprovalPolicy::new(ApprovalPolicyInput {
+            tenant_id: tenant.clone(),
             quorum: QuorumSpec::new(1, 1)?,
             enforce_requester_separation: true,
             profile: CryptoProfile::HybridDefenseInDepth,
@@ -5190,6 +5334,13 @@ mod tests {
         high_epochs.profile_epoch = 2;
         high_epochs.key_set_epoch = 2;
         let valid_subject = AuthorizationSubject::new(high_epochs.clone())?;
+        let pctx = prepare_ctx(
+            &valid_subject,
+            &snap,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
 
         // Subject quorum mismatch against pinned policy fails closed during prepare.
         let mut wrong_quorum = high_epochs.clone();
@@ -5202,8 +5353,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("alice@hospital.example")?,
                 String::from("key:alice-cov"),
-                SignatureDomain::TenantAuthorization,
-                now,
+                &pctx,
             ),
             Err(ApproverError::InvalidPolicy(_))
         ));
@@ -5218,8 +5368,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("alice@hospital.example")?,
                 String::from("key:alice-cov"),
-                SignatureDomain::TenantAuthorization,
-                now,
+                &pctx,
             )
             .err(),
             Some(ApproverError::EpochRegression {
@@ -5238,8 +5387,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("alice@hospital.example")?,
                 String::from("key:alice-cov"),
-                SignatureDomain::TenantAuthorization,
-                now,
+                &pctx,
             )
             .err(),
             Some(ApproverError::EpochRegression {
@@ -5258,8 +5406,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("alice@hospital.example")?,
                 String::from("key:alice-cov"),
-                SignatureDomain::TenantAuthorization,
-                now,
+                &pctx,
             )
             .err(),
             Some(ApproverError::EpochRegression {
@@ -5278,8 +5425,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("alice@hospital.example")?,
                 String::from("key:alice-cov"),
-                SignatureDomain::TenantAuthorization,
-                now,
+                &pctx,
             )
             .err(),
             Some(ApproverError::EpochRegression {
@@ -5298,8 +5444,7 @@ mod tests {
                 &policy,
                 PrincipalId::parse("alice@hospital.example")?,
                 String::from("key:alice-cov"),
-                SignatureDomain::TenantAuthorization,
-                now,
+                &pctx,
             )
             .err(),
             Some(ApproverError::EpochRegression {
@@ -5316,8 +5461,7 @@ mod tests {
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-cov"),
-            SignatureDomain::TenantAuthorization,
-            now,
+            &pctx,
         )?;
         let _ = s_revoked.review_plan(&plan)?;
         let tv = TestSignerVerifier;
@@ -5358,8 +5502,9 @@ mod tests {
             ComponentCustody::TenantHsm,
             false,
         )?;
-        let snap = ApproverSetSnapshot::new(vec![alice.enrollment])?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment])?;
         let mut pol_fields = build_policy(
+            &tenant,
             1,
             1,
             CryptoProfile::HybridDefenseInDepth,
@@ -5404,22 +5549,24 @@ mod tests {
             &hw,
             None,
         )?;
+        let pctx = prepare_ctx(
+            &subject,
+            &snap,
+            &policy,
+            SignatureDomain::TenantAuthorization,
+            issued_at,
+        );
         let mut session = CeremonySession::prepare(
             &subject,
             &snap,
             &policy,
             PrincipalId::parse("alice@hospital.example")?,
             String::from("key:alice-bnd"),
-            SignatureDomain::TenantAuthorization,
-            issued_at,
+            &pctx,
         )?;
         let _ = session.review_plan(&plan)?;
         let _ = session.activate(&alice_signer, [0x75; 32], &tv, &mut nonce_guard)?;
-        let env = session.sign(
-            &alice_signer,
-            AttestationSubjectType::AuthorizationSubject,
-            issued_at,
-        )?;
+        let env = session.sign(&alice_signer, issued_at)?;
 
         // Executor floors strictly below policy minimums (1 < 2 < 3) MUST succeed.
         let lower_floors = TrustedEpochFloors {
@@ -5431,8 +5578,8 @@ mod tests {
         };
         let ctx = VerificationContext {
             logical_operation: "op:boundary-epochs",
+            expected_authority: AuthorityScope::Tenant,
             expected_domain: SignatureDomain::TenantAuthorization,
-            expected_subject_type: AttestationSubjectType::AuthorizationSubject,
             expected_approver_set_digest: snap.snapshot_digest(),
             expected_approval_policy_digest: policy.policy_digest(),
             min_epochs: lower_floors,
@@ -5466,6 +5613,549 @@ mod tests {
         let mut replay_b = ReplayGuard::new();
         verified_b.consume_expected(&mut replay_b, &key_a, issued_at)?;
         assert_eq!(verified_b.state(), CeremonyState::Consumed);
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_isolation_authority_policy_revision_converge_floor_and_activation_context()
+    -> TestResult {
+        struct DowngradingClassifier;
+
+        impl ActionImpactClassifier for DowngradingClassifier {
+            fn classify_action(&self, _action: &PlanAction) -> Result<ImpactClass, ApproverError> {
+                Ok(ImpactClass::StandardChange)
+            }
+        }
+
+        let tenant_a = sample_tenant()?;
+        let tenant_b = TenantId::parse("22222222-2222-2222-2222-222222222222")?;
+        let nil_tenant = TenantId::parse("00000000-0000-0000-0000-000000000000")?;
+        let plan_a = sample_plan(&tenant_a)?;
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let hw = MockHardwareDeviceBackend::new();
+        let alice = make_enrollment_and_slots(
+            &hw,
+            "alice@hospital.example",
+            "key:alice-iso",
+            suite,
+            ComponentCustody::TenantHsm,
+            false,
+        )?;
+
+        // 1. Nil tenant rejected for ApproverSetSnapshot and ApprovalPolicy.
+        assert!(matches!(
+            ApproverSetSnapshot::new(nil_tenant.clone(), vec![alice.enrollment.clone()]),
+            Err(ApproverError::InvalidEnrollment(_))
+        ));
+        assert!(
+            build_policy(
+                &nil_tenant,
+                1,
+                1,
+                CryptoProfile::HybridDefenseInDepth,
+                suite,
+                AssuranceLabel::FullDiversity,
+            )
+            .is_err()
+        );
+
+        // 2. Same enrollments/settings under different tenants produce distinct digests & revisions.
+        let snap_a = ApproverSetSnapshot::new(tenant_a.clone(), vec![alice.enrollment.clone()])?;
+        let snap_b = ApproverSetSnapshot::new(tenant_b.clone(), vec![alice.enrollment])?;
+        assert_ne!(snap_a.snapshot_digest(), snap_b.snapshot_digest());
+
+        let pol_a = build_policy(
+            &tenant_a,
+            1,
+            1,
+            CryptoProfile::HybridDefenseInDepth,
+            suite,
+            AssuranceLabel::FullDiversity,
+        )?;
+        let pol_b = build_policy(
+            &tenant_b,
+            1,
+            1,
+            CryptoProfile::HybridDefenseInDepth,
+            suite,
+            AssuranceLabel::FullDiversity,
+        )?;
+        assert_ne!(pol_a.policy_digest(), pol_b.policy_digest());
+        assert_ne!(pol_a.policy_revision(), pol_b.policy_revision());
+        assert_eq!(
+            pol_a.policy_revision(),
+            try_sha256(pol_a.canonical_bytes())?
+        );
+
+        // Cross-tenant policy vs snapshot rejected by validate_against_snapshot.
+        let requester = PrincipalId::parse("req@hospital.example")?;
+        assert!(matches!(
+            pol_a.validate_against_snapshot(&snap_b, &requester),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+
+        // 3. Cross-tenant subject/policy/snapshot, expected_authority, and approval_policy_revision
+        //    mismatches fail closed in BOTH CeremonySession::prepare and verify_quorum.
+        let subject_a = build_subject_for_op(
+            &tenant_a,
+            &plan_a,
+            &snap_a,
+            &pol_a,
+            "req@hospital.example",
+            "op:iso-test",
+            None,
+            None,
+        )?;
+        let now = 1_700_000_100;
+        let tv = TestSignerVerifier;
+        let base_pctx = prepare_ctx(
+            &subject_a,
+            &snap_a,
+            &pol_a,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
+        let base_vctx = VerificationContext {
+            logical_operation: "op:iso-test",
+            expected_authority: AuthorityScope::Tenant,
+            expected_domain: SignatureDomain::TenantAuthorization,
+            expected_approver_set_digest: snap_a.snapshot_digest(),
+            expected_approval_policy_digest: pol_a.policy_digest(),
+            min_epochs: TrustedEpochFloors::from_policy(&pol_a),
+            now,
+            profile_selection: None,
+            profile_exception: None,
+            expected_trust_root: None,
+            impact_classifier: &ConservativeImpactClassifier,
+            verifier: &tv,
+        };
+
+        // Cross-tenant policy against tenant_a subject.
+        let pol_b_pctx = prepare_ctx(
+            &subject_a,
+            &snap_a,
+            &pol_b,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
+        assert!(matches!(
+            CeremonySession::prepare(
+                &subject_a,
+                &snap_a,
+                &pol_b,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-iso"),
+                &pol_b_pctx,
+            ),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+        let pol_b_vctx = VerificationContext {
+            expected_approval_policy_digest: pol_b.policy_digest(),
+            ..base_vctx
+        };
+        assert!(matches!(
+            verify_quorum(&subject_a, &plan_a, &snap_a, &pol_b, &[], &pol_b_vctx),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+
+        // Cross-tenant snapshot against tenant_a subject.
+        let snap_b_pctx = prepare_ctx(
+            &subject_a,
+            &snap_b,
+            &pol_a,
+            SignatureDomain::TenantAuthorization,
+            now,
+        );
+        assert!(matches!(
+            CeremonySession::prepare(
+                &subject_a,
+                &snap_b,
+                &pol_a,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-iso"),
+                &snap_b_pctx,
+            ),
+            Err(ApproverError::InvalidEnrollment(_))
+        ));
+        let snap_b_vctx = VerificationContext {
+            expected_approver_set_digest: snap_b.snapshot_digest(),
+            ..base_vctx
+        };
+        assert!(matches!(
+            verify_quorum(&subject_a, &plan_a, &snap_b, &pol_a, &[], &snap_b_vctx),
+            Err(ApproverError::InvalidEnrollment(_))
+        ));
+
+        // Mismatched expected_authority rejected in both prepare and verify_quorum.
+        let wrong_auth_pctx = CeremonyPrepareContext {
+            expected_authority: AuthorityScope::Site,
+            ..base_pctx
+        };
+        assert_eq!(
+            CeremonySession::prepare(
+                &subject_a,
+                &snap_a,
+                &pol_a,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-iso"),
+                &wrong_auth_pctx,
+            )
+            .err(),
+            Some(ApproverError::MixedSubject)
+        );
+        let wrong_auth_vctx = VerificationContext {
+            expected_authority: AuthorityScope::Site,
+            ..base_vctx
+        };
+        assert_eq!(
+            verify_quorum(&subject_a, &plan_a, &snap_a, &pol_a, &[], &wrong_auth_vctx),
+            Err(ApproverError::MixedSubject)
+        );
+
+        // Mismatched approval_policy_revision rejected in both prepare and verify_quorum.
+        let mut wrong_rev_input = subject_a.fields().clone();
+        wrong_rev_input.approval_policy_revision = try_sha256(b"stale-policy-revision")?;
+        let wrong_rev_subj = AuthorizationSubject::new(wrong_rev_input)?;
+        assert_eq!(
+            CeremonySession::prepare(
+                &wrong_rev_subj,
+                &snap_a,
+                &pol_a,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-iso"),
+                &base_pctx,
+            )
+            .err(),
+            Some(ApproverError::PolicyDigestMismatch)
+        );
+        assert_eq!(
+            verify_quorum(&wrong_rev_subj, &plan_a, &snap_a, &pol_a, &[], &base_vctx,),
+            Err(ApproverError::PolicyDigestMismatch)
+        );
+
+        // Mismatched logical_operation, assurance_label, required_components, and pinned digests
+        // are all rejected at CeremonySession::prepare BEFORE human review or activation.
+        let wrong_op_pctx = CeremonyPrepareContext {
+            logical_operation: "op:other-operation",
+            ..base_pctx
+        };
+        assert_eq!(
+            CeremonySession::prepare(
+                &subject_a,
+                &snap_a,
+                &pol_a,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-iso"),
+                &wrong_op_pctx,
+            )
+            .err(),
+            Some(ApproverError::MixedSubject)
+        );
+        let wrong_pin_pol_pctx = CeremonyPrepareContext {
+            expected_approval_policy_digest: try_sha512(b"wrong-pin-pol")?,
+            ..base_pctx
+        };
+        assert_eq!(
+            CeremonySession::prepare(
+                &subject_a,
+                &snap_a,
+                &pol_a,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-iso"),
+                &wrong_pin_pol_pctx,
+            )
+            .err(),
+            Some(ApproverError::PolicyDigestMismatch)
+        );
+        let wrong_pin_snap_pctx = CeremonyPrepareContext {
+            expected_approver_set_digest: try_sha512(b"wrong-pin-snap")?,
+            ..base_pctx
+        };
+        assert_eq!(
+            CeremonySession::prepare(
+                &subject_a,
+                &snap_a,
+                &pol_a,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-iso"),
+                &wrong_pin_snap_pctx,
+            )
+            .err(),
+            Some(ApproverError::ApproverSetDigestMismatch)
+        );
+        let mut wrong_rc_input = subject_a.fields().clone();
+        wrong_rc_input.required_components = vec![String::from("ed25519")];
+        assert!(matches!(
+            CeremonySession::prepare(
+                &AuthorizationSubject::new(wrong_rc_input)?,
+                &snap_a,
+                &pol_a,
+                PrincipalId::parse("alice@hospital.example")?,
+                String::from("key:alice-iso"),
+                &base_pctx,
+            ),
+            Err(ApproverError::InvalidPolicy(_))
+        ));
+
+        // 4. ActionKind::Converge enforces an unconditional DisruptiveChange floor even when
+        //    untrusted metadata declares "standard-change" AND a custom classifier returns
+        //    StandardChange.
+        let mut std_extra = BTreeMap::new();
+        std_extra.insert(
+            String::from("impact_class"),
+            JsonValue::String(String::from("standard-change")),
+        );
+        let std_converge_plan = CompiledPlan::from_snapshot(PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant_a,
+            plan_id: String::from("plan:converge-std-meta"),
+            actions: vec![PlanAction {
+                action_id: String::from("act:patch-svc"),
+                target: String::from("host:srv-09"),
+                kind: ActionKind::Converge,
+                priority: 1,
+                extra_fields: std_extra,
+            }],
+            extra_fields: BTreeMap::new(),
+        })?;
+        assert_eq!(
+            derive_minimum_impact_class(&std_converge_plan)?,
+            ImpactClass::DisruptiveChange
+        );
+        assert_eq!(
+            derive_minimum_impact_class_with_classifier(
+                &std_converge_plan,
+                &DowngradingClassifier,
+            )?,
+            ImpactClass::DisruptiveChange
+        );
+        assert!(
+            evaluate_quorum_requirement_with_classifier(
+                &std_converge_plan,
+                ImpactClass::StandardChange,
+                &DowngradingClassifier,
+            )
+            .is_err()
+        );
+
+        // 5. Dedicated hardware activation context is disjoint from attestation signature_context,
+        //    returns None for ed25519, Some("munio/01/hw-activation/<domain>") for PQ algorithms,
+        //    and fails closed on unknown algorithms.
+        assert_eq!(
+            activation_signature_context(SignatureDomain::TenantAuthorization, "ed25519")?,
+            None
+        );
+        let pq_act_ctx =
+            activation_signature_context(SignatureDomain::TenantAuthorization, "ml-dsa-65")?
+                .ok_or("expected dedicated PQ activation context")?;
+        let pq_att_ctx = signature_context(SignatureDomain::TenantAuthorization, "ml-dsa-65")?
+            .ok_or("expected attestation PQ context")?;
+        assert!(pq_act_ctx.starts_with(HARDWARE_ACTIVATION_CONTEXT_PREFIX.as_bytes()));
+        assert_ne!(pq_act_ctx.as_slice(), pq_att_ctx);
+        assert!(
+            activation_signature_context(SignatureDomain::TenantAuthorization, "unknown-alg")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ceremony_epoch_regression_and_hardware_custody_drift_guards() -> TestResult {
+        let tenant = sample_tenant()?;
+        let hw = MockHardwareDeviceBackend::new();
+        let tv = TestSignerVerifier;
+        let full_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let split_suite = SignatureSuite::Mns2Ed25519MlDsa65;
+        let alice = make_enrollment_and_slots(
+            &hw,
+            "alice@hospital.example",
+            "key:alice-epoch",
+            full_suite,
+            ComponentCustody::TenantHsm,
+            false,
+        )?;
+        let snap = ApproverSetSnapshot::new(tenant.clone(), vec![alice.enrollment.clone()])?;
+        let policy = ApprovalPolicy::new(ApprovalPolicyInput {
+            tenant_id: tenant.clone(),
+            quorum: QuorumSpec::new(1, 1)?,
+            enforce_requester_separation: true,
+            profile: CryptoProfile::HybridDefenseInDepth,
+            suite: full_suite,
+            assurance_label: AssuranceLabel::FullDiversity,
+            activation_policy: HardwareActivationPolicy {
+                require_pin: true,
+                require_per_signature_presence: true,
+                require_certified_non_exportable: true,
+                allow_local_sealed_pq_software: false,
+            },
+            max_validity_secs: 3_600,
+            min_recovery_generation: 2,
+            min_trust_epoch: 3,
+            min_revocation_epoch: 4,
+            min_profile_epoch: 5,
+            min_key_set_epoch: 6,
+        })?;
+        let plan = CompiledPlan::from_snapshot(PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::from("plan:epoch-check"),
+            actions: vec![PlanAction {
+                action_id: String::from("act:1"),
+                kind: ActionKind::Observe,
+                target: String::from("host:a"),
+                priority: 1,
+                extra_fields: BTreeMap::new(),
+            }],
+            extra_fields: BTreeMap::new(),
+        })?;
+        let base_input = AuthorizationSubjectInput {
+            ceremony_id: String::from("ceremony:epoch-check"),
+            logical_operation: String::from("op:epoch-check"),
+            nonce_b64: String::from("ZXBvY2gtbm9uY2U="),
+            tenant_id: tenant,
+            authority: AuthorityScope::Tenant,
+            plan_digest: try_sha256(plan.canonical_bytes())?,
+            secure_plan_digest: try_sha512(plan.canonical_bytes())?,
+            target_scope_digest: Sha256Digest::from_bytes([0x11; 32]),
+            secure_scope_digest: Sha512Digest::from_bytes([0x22; 64]),
+            impact_class: ImpactClass::StandardChange,
+            content_digests: vec![],
+            window_digest: Sha256Digest::from_bytes([0x33; 32]),
+            approval_refs: vec![String::from("CHG-EPOCH-1")],
+            approval_policy_revision: policy.policy_revision(),
+            requester: PrincipalId::parse("req@hospital.example")?,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_003_600,
+            recovery_generation: 2,
+            trust_epoch: 3,
+            revocation_epoch: 4,
+            profile_epoch: 5,
+            key_set_epoch: 6,
+            required_components: SignatureSuite::Mns3Ed25519MlDsa65Slh192s
+                .component_algorithms()
+                .iter()
+                .map(|c| String::from(*c))
+                .collect(),
+            approver_set_digest: snap.snapshot_digest(),
+            approval_policy_digest: policy.policy_digest(),
+            quorum: QuorumSpec::new(1, 1)?,
+            profile_exception_ref: None,
+            profile_selection_ref: None,
+            assurance_label: AssuranceLabel::FullDiversity,
+        };
+        let pctx = CeremonyPrepareContext {
+            logical_operation: "op:epoch-check",
+            expected_authority: AuthorityScope::Tenant,
+            domain: SignatureDomain::TenantAuthorization,
+            expected_approver_set_digest: snap.snapshot_digest(),
+            expected_approval_policy_digest: policy.policy_digest(),
+            min_epochs: TrustedEpochFloors {
+                min_recovery_generation: 0,
+                min_trust_epoch: 0,
+                min_revocation_epoch: 0,
+                min_profile_epoch: 0,
+                min_key_set_epoch: 0,
+            },
+            now: 1_700_000_100,
+            profile_selection: None,
+            profile_exception: None,
+        };
+
+        // 1. Every policy epoch floor triggers EpochRegression through CeremonySession::prepare.
+        type EpochMutator = fn(&mut AuthorizationSubjectInput);
+        let epoch_cases: [(&str, u64, EpochMutator); 5] = [
+            ("recovery_generation", 2, |inp| inp.recovery_generation = 1),
+            ("trust_epoch", 3, |inp| inp.trust_epoch = 2),
+            ("revocation_epoch", 4, |inp| inp.revocation_epoch = 3),
+            ("profile_epoch", 5, |inp| inp.profile_epoch = 4),
+            ("key_set_epoch", 6, |inp| inp.key_set_epoch = 5),
+        ];
+        for (field, required_min, mutate) in epoch_cases {
+            let mut bad_input = base_input.clone();
+            mutate(&mut bad_input);
+            let bad_subject = AuthorizationSubject::new(bad_input)?;
+            assert_eq!(
+                CeremonySession::prepare(
+                    &bad_subject,
+                    &snap,
+                    &policy,
+                    PrincipalId::parse("alice@hospital.example")?,
+                    String::from("key:alice-epoch"),
+                    &pctx,
+                )
+                .err(),
+                Some(ApproverError::EpochRegression {
+                    field,
+                    required_min,
+                    found: required_min.saturating_sub(1),
+                })
+            );
+        }
+
+        // 2. Live hardware backend drift after signer construction fails closed in describe_custody.
+        let drift_hw = MockHardwareDeviceBackend::new();
+        let initial_pk = drift_hw.insert_slot(
+            String::from("slot:live-drift"),
+            "ed25519",
+            vec![10, 20, 30],
+            ComponentCustody::TenantHsm,
+            true,
+        );
+        let hw_handle = HardwareKeyHandle::new(
+            String::from("ed25519"),
+            String::from("k:live-drift:ed"),
+            String::from("slot:live-drift"),
+            initial_pk.clone(),
+        )?;
+        let pq_slot = ApproverKeySlot::LocalSealedPq(LocalSealedPqSlot::new(
+            split_suite,
+            SigningComponentKey {
+                algorithm: String::from("ml-dsa-65"),
+                key_id: String::from("k:live-drift:ml"),
+                secret_key: SecretVec::new(vec![4, 5, 6]),
+            },
+            vec![7, 8, 9],
+        )?);
+        let signer = HardwareSplitApproverSigner::new(
+            String::from("key:live-drift"),
+            split_suite,
+            vec![ApproverKeySlot::Hardware(hw_handle), pq_slot],
+            &drift_hw,
+            Some(&tv),
+        )?;
+        assert_eq!(
+            signer
+                .describe_custody(split_suite, "key:live-drift")?
+                .len(),
+            2
+        );
+
+        // Custody downgraded to software after construction -> CustodyViolation.
+        drift_hw.insert_slot(
+            String::from("slot:live-drift"),
+            "ed25519",
+            vec![10, 20, 30],
+            ComponentCustody::TenantLocalSealedSoftware,
+            false,
+        );
+        assert!(matches!(
+            signer.describe_custody(split_suite, "key:live-drift"),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+
+        // Hardware custody restored, but live public key mutated -> CustodyViolation.
+        drift_hw.insert_slot(
+            String::from("slot:live-drift"),
+            "ed25519",
+            vec![99, 98, 97],
+            ComponentCustody::TenantHsm,
+            true,
+        );
+        assert!(matches!(
+            signer.describe_custody(split_suite, "key:live-drift"),
+            Err(ApproverError::CustodyViolation(_))
+        ));
+        assert_ne!(initial_pk, vec![99, 98, 97]);
         Ok(())
     }
 }

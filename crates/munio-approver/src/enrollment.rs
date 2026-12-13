@@ -6,14 +6,16 @@
 //! tenant-local sealed signing service (`TenantLocalSealedSoftware`). Management-plane software
 //! custody is unconditionally refused.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
-use munio_contracts::digest::Sha512Digest;
+use munio_contracts::digest::{Sha256Digest, Sha512Digest};
 use munio_contracts::envelope_frame::check_component_order;
-use munio_contracts::ids::{PrincipalId, is_canonical_identifier};
+use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
-use munio_crypto::digest::try_sha512;
+use munio_crypto::digest::{try_sha256, try_sha512};
 use munio_crypto::registry::{AssuranceLabel, CryptoProfile, SignatureSuite};
 use munio_crypto::verify::TrustedComponentKey;
 
@@ -201,6 +203,15 @@ impl HardwareActivationPolicy {
 }
 
 /// Enrolled public key material and real custody metadata for a single signature component.
+///
+/// # Trust Boundary
+///
+/// `custody` and `certified_non_exportable` record hardware-custody assertions validated at
+/// enrollment time and committed into [`ApproverEnrollment::binding_digest`] and
+/// [`ApproverSetSnapshot::snapshot_digest`]. Because [`crate::subject::ApproverAttestation`]
+/// does not carry an executor-verifiable hardware activation assertion or device attestation
+/// certificate chain, execution-time hardware provenance and per-signature PIN/presence
+/// enforcement rely on trusted enrollment vetting and a trustworthy hardware device/backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrolledComponentKey {
     /// Canonical algorithm identifier matching the suite's component slot.
@@ -466,9 +477,10 @@ fn compute_enrollment_binding(
     Ok((bytes, digest))
 }
 
-/// Immutable, stable-principal-sorted snapshot of enrolled approver key-sets.
+/// Immutable, tenant-bound, stable-principal-sorted snapshot of enrolled approver key-sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApproverSetSnapshot {
+    tenant_id: TenantId,
     enrollments: Vec<ApproverEnrollment>,
     distinct_eligible_humans: usize,
     canonical_bytes: Vec<u8>,
@@ -476,22 +488,31 @@ pub struct ApproverSetSnapshot {
 }
 
 impl ApproverSetSnapshot {
-    /// Construct a canonical snapshot sorted stably by `(principal_id, key_id)`.
+    /// Construct a canonical tenant-bound snapshot sorted stably by `(principal_id, key_id)`.
     ///
-    /// Enforces globally unique composite `key_id` values, globally unique component `key_id`
-    /// values, and globally unique component `(algorithm, public_key)` pairs across **all**
-    /// enrollments (both active and revoked, preventing hardware-identity aliasing and
-    /// revocation-alias bypasses), and computes `approver_set_digest` as
-    /// `sha512(MCJ-1(snapshot))`. Multiple distinct keys bound to the same human principal are
-    /// allowed and collapse to a single distinct eligible human for quorum counting.
+    /// Enforces a non-nil `tenant_id`, globally unique composite `key_id` values, globally unique
+    /// component `key_id` values, and globally unique component `(algorithm, public_key)` pairs
+    /// across **all** enrollments (both active and revoked, preventing hardware-identity aliasing
+    /// and revocation-alias bypasses), and computes `approver_set_digest` as
+    /// `sha512(MCJ-1(snapshot))` with `tenant_id` cryptographically committed inside the digest.
+    /// Multiple distinct keys bound to the same human principal are allowed and collapse to a
+    /// single distinct eligible human for quorum counting.
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::InvalidEnrollment`] if `enrollments` is empty, contains duplicate
-    /// composite `key_id` values, reuses any component `key_id` or `(algorithm, public_key)`
-    /// across enrollments (including revoked entries), or has zero active (non-revoked) eligible
-    /// humans.
-    pub fn new(mut enrollments: Vec<ApproverEnrollment>) -> Result<Self, ApproverError> {
+    /// Returns [`ApproverError::InvalidEnrollment`] if `tenant_id` is nil, `enrollments` is empty,
+    /// contains duplicate composite `key_id` values, reuses any component `key_id` or
+    /// `(algorithm, public_key)` across enrollments (including revoked entries), or has zero
+    /// active (non-revoked) eligible humans.
+    pub fn new(
+        tenant_id: TenantId,
+        mut enrollments: Vec<ApproverEnrollment>,
+    ) -> Result<Self, ApproverError> {
+        if tenant_id.is_nil() {
+            return Err(ApproverError::InvalidEnrollment(
+                "approver set snapshot tenant_id cannot be the nil UUID",
+            ));
+        }
         if enrollments.is_empty() {
             return Err(ApproverError::InvalidEnrollment(
                 "approver set snapshot cannot be empty",
@@ -548,6 +569,10 @@ impl ApproverSetSnapshot {
             JsonValue::String(String::from(APPROVER_SET_DOMAIN)),
         );
         root.insert(
+            String::from("tenant_id"),
+            JsonValue::String(String::from(tenant_id.as_str())),
+        );
+        root.insert(
             String::from("enrollments"),
             JsonValue::Array(
                 enrollments
@@ -578,11 +603,18 @@ impl ApproverSetSnapshot {
         drop(seen_key_ids);
 
         Ok(Self {
+            tenant_id,
             enrollments,
             distinct_eligible_humans,
             canonical_bytes,
             snapshot_digest,
         })
+    }
+
+    /// Owning tenant identifier bound inside this snapshot and its [`Self::snapshot_digest`].
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
     }
 
     /// Canonical MCJ-1 UTF-8 bytes hashed to produce [`Self::snapshot_digest`].
@@ -632,9 +664,11 @@ impl ApproverSetSnapshot {
     }
 }
 
-/// Raw construction parameters for a pinned [`ApprovalPolicy`].
+/// Raw construction parameters for a tenant-bound pinned [`ApprovalPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalPolicyInput {
+    /// Owning tenant identifier bound into this policy and its digests.
+    pub tenant_id: TenantId,
     /// Required M-of-N human quorum.
     pub quorum: QuorumSpec,
     /// Mandatory requester/approver separation flag (must be `true`).
@@ -661,23 +695,31 @@ pub struct ApprovalPolicyInput {
     pub min_key_set_epoch: u64,
 }
 
-/// Immutable pinned approval policy with deterministic SHA-512 `approval_policy_digest`.
+/// Immutable tenant-bound pinned approval policy with deterministic SHA-512
+/// `approval_policy_digest` and SHA-256 compatibility `approval_policy_revision`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalPolicy {
     input: ApprovalPolicyInput,
     canonical_bytes: Vec<u8>,
+    policy_revision: Sha256Digest,
     policy_digest: Sha512Digest,
 }
 
 impl ApprovalPolicy {
-    /// Validate `input` and compute `approval_policy_digest = sha512(MCJ-1(policy))`.
+    /// Validate `input` and compute `approval_policy_revision = sha256(MCJ-1(policy))` and
+    /// `approval_policy_digest = sha512(MCJ-1(policy))`.
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::InvalidPolicy`] if requester separation is disabled, activation
-    /// policy is weakened, `max_validity_secs` is zero or exceeds [`MAX_SUBJECT_VALIDITY_SECS`],
-    /// or `suite` does not belong to `profile`.
+    /// Returns [`ApproverError::InvalidPolicy`] if `tenant_id` is nil, requester separation is
+    /// disabled, activation policy is weakened, `max_validity_secs` is zero or exceeds
+    /// [`MAX_SUBJECT_VALIDITY_SECS`], or `suite` does not belong to `profile`.
     pub fn new(input: ApprovalPolicyInput) -> Result<Self, ApproverError> {
+        if input.tenant_id.is_nil() {
+            return Err(ApproverError::InvalidPolicy(
+                "approval policy tenant_id cannot be the nil UUID",
+            ));
+        }
         if !input.enforce_requester_separation {
             return Err(ApproverError::InvalidPolicy(
                 "requester/approver separation is mandatory",
@@ -703,6 +745,10 @@ impl ApprovalPolicy {
         map.insert(
             String::from("domain"),
             JsonValue::String(String::from(APPROVAL_POLICY_DOMAIN)),
+        );
+        map.insert(
+            String::from("tenant_id"),
+            JsonValue::String(String::from(input.tenant_id.as_str())),
         );
         let mut q = BTreeMap::new();
         q.insert(
@@ -777,12 +823,16 @@ impl ApprovalPolicy {
             .to_canonical_string()
             .map_err(|_| ApproverError::CanonicalEncode("failed to serialize approval policy"))?;
         let canonical_bytes = canonical.into_bytes();
+        let policy_revision = try_sha256(&canonical_bytes).map_err(|_| {
+            ApproverError::CanonicalEncode("failed to hash approval policy SHA-256")
+        })?;
         let policy_digest = try_sha512(&canonical_bytes)
             .map_err(|_| ApproverError::CanonicalEncode("failed to hash approval policy"))?;
 
         Ok(Self {
             input,
             canonical_bytes,
+            policy_revision,
             policy_digest,
         })
     }
@@ -793,10 +843,17 @@ impl ApprovalPolicy {
         &self.input
     }
 
-    /// Canonical MCJ-1 UTF-8 bytes hashed to produce [`Self::policy_digest`].
+    /// Canonical MCJ-1 UTF-8 bytes hashed to produce [`Self::policy_revision`] and
+    /// [`Self::policy_digest`].
     #[must_use]
     pub fn canonical_bytes(&self) -> &[u8] {
         &self.canonical_bytes
+    }
+
+    /// Immutable compatibility SHA-256 revision digest (`approval_policy_revision`).
+    #[must_use]
+    pub const fn policy_revision(&self) -> Sha256Digest {
+        self.policy_revision
     }
 
     /// Immutable SHA-512 digest (`approval_policy_digest`).
@@ -805,18 +862,25 @@ impl ApprovalPolicy {
         self.policy_digest
     }
 
-    /// Validate that `snapshot` can satisfy this policy's exact `N` eligible human count and that
-    /// `requester` leaves at least `M` distinct eligible non-requester humans.
+    /// Validate that `snapshot` belongs to the same tenant, can satisfy this policy's exact `N`
+    /// eligible human count, and leaves at least `M` distinct eligible non-requester humans for
+    /// `requester`.
     ///
     /// # Errors
     ///
-    /// Returns [`ApproverError::InvalidPolicy`] if `snapshot.distinct_eligible_humans() != quorum.n`
-    /// or if requester separation makes the quorum mathematically impossible.
+    /// Returns [`ApproverError::InvalidPolicy`] if `snapshot.tenant_id() != &self.input.tenant_id`,
+    /// `snapshot.distinct_eligible_humans() != quorum.n`, or requester separation makes the quorum
+    /// mathematically impossible.
     pub fn validate_against_snapshot(
         &self,
         snapshot: &ApproverSetSnapshot,
         requester: &PrincipalId,
     ) -> Result<(), ApproverError> {
+        if *snapshot.tenant_id() != self.input.tenant_id {
+            return Err(ApproverError::InvalidPolicy(
+                "approver set snapshot tenant_id does not match approval policy tenant_id",
+            ));
+        }
         if snapshot.distinct_eligible_humans() != self.input.quorum.eligible() {
             return Err(ApproverError::InvalidPolicy(
                 "policy quorum n must equal distinct eligible human count in snapshot",
