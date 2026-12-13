@@ -38,14 +38,10 @@ pub const MAX_SNAPSHOT_CLOCK_SKEW_SECS: u64 = 300;
 /// Domain-separation prefix for canonical MCJ-1 inventory snapshot SHA-256 digests.
 pub const DOMAIN_INVENTORY_SNAPSHOT_SHA256: &[u8] = b"munio:inventory:snapshot:mcj1:sha256:v1\0";
 
-/// Domain-separation prefix for derived Evidence 0.2 `record_id` digests when
-/// `(asset_id, snapshot_id)` exceeds the 256-byte token bound.
+/// Domain-separation prefix for derived Evidence 0.2 `record_id` digests binding
+/// `(tenant_id, asset_id, snapshot_id, snapshot_digest)`.
 pub const DOMAIN_INVENTORY_EVIDENCE_RECORD_ID_SHA256: &[u8] =
-    b"munio:inventory:evidence-record-id:sha256:v1\0";
-
-/// Maximum raw `snapshot_id` length embedded verbatim in an Evidence 0.2 `record_id`
-/// (`"raw:"` + 36-byte UUID + `":"` + `215` bytes = `256` bytes).
-const MAX_RAW_EVIDENCE_SNAPSHOT_ID_BYTES: usize = 215;
+    b"munio:inventory:evidence-record-id:sha256:v2\0";
 
 /// UEFI, Secure Boot, CA trust state, SBAT, and TPM boot-chain facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -762,50 +758,51 @@ impl InventoryEvidenceSignature {
     }
 }
 
-/// Derive a deterministic, asset-scoped Evidence 0.2 `record_id` bounded to `<= 256` ASCII
-/// graphic bytes so distinct assets sharing a `snapshot_id` never collide in downstream
-/// evidence stores.
+/// Derive a deterministic, tenant-, asset-, label-, and content-bound Evidence 0.2 `record_id`
+/// bounded to `<= 256` ASCII graphic bytes.
+///
+/// Every record identifier is derived by hashing length-framed
+/// `(tenant_id, asset_id, snapshot_id, snapshot_digest)` under
+/// [`DOMAIN_INVENTORY_EVIDENCE_RECORD_ID_SHA256`]. As a result:
+/// - distinct tenants or assets sharing a `snapshot_id` never collide,
+/// - reusing a `snapshot_id` label after retention rollover with distinct snapshot content
+///   produces a distinct `record_id` and distinct OCSF `metadata.uid`, and
+/// - re-projecting identical authenticated snapshot content is deterministic.
 ///
 /// # Errors
 ///
-/// Returns [`InventoryError::InvalidField`] if `snapshot_id` is not a valid entity identifier,
-/// or [`InventoryError::EvidenceProjection`] if domain-separated hashing fails.
+/// Returns [`InventoryError::NilTenant`] if `tenant_id` is nil, [`InventoryError::InvalidField`]
+/// if `snapshot_id` is not a valid entity identifier, or [`InventoryError::EvidenceProjection`] if
+/// domain-separated hashing fails.
 pub fn derive_inventory_evidence_record_id(
+    tenant_id: &TenantId,
     asset_id: &AssetId,
     snapshot_id: &str,
+    snapshot_digest: &Sha256Digest,
 ) -> Result<String, InventoryError> {
-    validate_entity_id(snapshot_id, "snapshot.snapshot_id")?;
-    if snapshot_id.len() <= MAX_RAW_EVIDENCE_SNAPSHOT_ID_BYTES {
-        return Ok(format!("raw:{asset_id}:{snapshot_id}"));
+    let hash_err =
+        || InventoryError::EvidenceProjection("evidence record id hashing failed".to_owned());
+    if tenant_id.is_nil() {
+        return Err(InventoryError::NilTenant);
     }
-    let domain = DomainTag::new(DOMAIN_INVENTORY_EVIDENCE_RECORD_ID_SHA256).map_err(|_| {
-        InventoryError::EvidenceProjection("invalid evidence record id domain tag".to_owned())
-    })?;
-    let mut hasher = Sha256DomainHasher::try_new(domain).map_err(|_| {
-        InventoryError::EvidenceProjection(
-            "evidence record id hasher initialization failed".to_owned(),
-        )
-    })?;
-    let asset_bytes = asset_id.as_str().as_bytes();
-    let snap_bytes = snapshot_id.as_bytes();
-    let asset_len = u64::try_from(asset_bytes.len()).map_err(|_| {
-        InventoryError::EvidenceProjection("asset id length exceeds u64".to_owned())
-    })?;
-    let snap_len = u64::try_from(snap_bytes.len()).map_err(|_| {
-        InventoryError::EvidenceProjection("snapshot id length exceeds u64".to_owned())
-    })?;
-    hasher
-        .try_update(&asset_len.to_be_bytes())
-        .and_then(|()| hasher.try_update(asset_bytes))
-        .and_then(|()| hasher.try_update(&snap_len.to_be_bytes()))
-        .and_then(|()| hasher.try_update(snap_bytes))
-        .map_err(|_| {
-            InventoryError::EvidenceProjection("evidence record id hashing failed".to_owned())
-        })?;
-    let digest = hasher.try_finalize().map_err(|_| {
-        InventoryError::EvidenceProjection("evidence record id hash finalization failed".to_owned())
-    })?;
-    Ok(format!("h:{asset_id}:{}", digest.to_hex()))
+    validate_entity_id(snapshot_id, "snapshot.snapshot_id")?;
+    let domain =
+        DomainTag::new(DOMAIN_INVENTORY_EVIDENCE_RECORD_ID_SHA256).map_err(|_| hash_err())?;
+    let mut hasher = Sha256DomainHasher::try_new(domain).map_err(|_| hash_err())?;
+    for part in [
+        tenant_id.as_str().as_bytes(),
+        asset_id.as_str().as_bytes(),
+        snapshot_id.as_bytes(),
+        snapshot_digest.as_bytes().as_slice(),
+    ] {
+        let len = u64::try_from(part.len()).map_err(|_| hash_err())?;
+        hasher
+            .try_update(&len.to_be_bytes())
+            .and_then(|()| hasher.try_update(part))
+            .map_err(|_| hash_err())?;
+    }
+    let digest = hasher.try_finalize().map_err(|_| hash_err())?;
+    Ok(format!("h2:{asset_id}:{}", digest.to_hex()))
 }
 
 /// Build an Evidence 0.2 `inventory-observation` JSON object for `asset` and `snapshot`.
@@ -922,7 +919,12 @@ pub fn build_inventory_evidence_record(
         "profile".to_owned(),
         JsonValue::String("inventory-observation".to_owned()),
     );
-    let record_id = derive_inventory_evidence_record_id(&snap.asset_id, &snap.snapshot_id)?;
+    let record_id = derive_inventory_evidence_record_id(
+        &snap.tenant_id,
+        &snap.asset_id,
+        &snap.snapshot_id,
+        &snap.snapshot_digest,
+    )?;
     root.insert("record_id".to_owned(), JsonValue::String(record_id));
     root.insert(
         "tenant_id".to_owned(),

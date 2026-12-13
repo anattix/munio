@@ -33,6 +33,10 @@ pub const MAX_OVERRIDE_TTL_SECS: u64 = 86_400;
 /// (24 hours in seconds).
 pub const MAX_ADJUDICATION_TTL_SECS: u64 = 86_400;
 
+/// Maximum permitted validity window for control-plane execution-gate and redundancy-reservation
+/// witnesses (1 hour in seconds).
+pub const MAX_GATE_WITNESS_TTL_SECS: u64 = 3_600;
+
 /// Maximum permitted additional assertion sources per device safety profile.
 pub const MAX_ADDITIONAL_SOURCES: usize = 32;
 
@@ -923,6 +927,329 @@ impl VerifiedQuarantineClearanceAdjudication {
     }
 }
 
+fn validate_bounded_window(
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+    max_ttl_secs: u64,
+    field: &'static str,
+) -> Result<(), InventoryError> {
+    if expires_at_unix <= issued_at_unix || expires_at_unix - issued_at_unix > max_ttl_secs {
+        return Err(InventoryError::InvalidField {
+            field,
+            detail: "validity window must be positive and within the maximum TTL ceiling",
+        });
+    }
+    Ok(())
+}
+
+/// Cryptographic authentication port proving a requesting principal's identity and tenant binding
+/// at the control-plane API or gRPC ingress boundary.
+///
+/// Production control-plane endpoints construct [`AuthenticatedRequester`] only after verifying
+/// the caller's SPIFFE mTLS workload SVID, signed OIDC assertion, or authenticated operator
+/// session against this trait.
+pub trait SafetyRequesterAuthenticator {
+    /// Verify that `principal` is authenticated within `tenant_id` under the cryptographic proof
+    /// referenced by `auth_evidence_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if requester authentication fails.
+    fn authenticate_safety_requester(
+        &self,
+        tenant_id: &TenantId,
+        principal: &PrincipalId,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+}
+
+/// Type-state witness proving that a requesting [`PrincipalId`] was cryptographically
+/// authenticated for a specific [`TenantId`] at the control-plane ingress boundary.
+///
+/// Private fields prevent arbitrary callers from forging or swapping requester identities to
+/// bypass issuer-requester or approver-requester separation of duty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedRequester {
+    tenant_id: TenantId,
+    principal: PrincipalId,
+    auth_evidence_ref: String,
+}
+
+impl AuthenticatedRequester {
+    /// Authenticate `principal` within `tenant_id` via `authenticator`, returning an
+    /// [`AuthenticatedRequester`] witness only when structural validation and cryptographic
+    /// verification succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`], or
+    /// [`InventoryError::UnauthenticatedIngest`] (or another authenticator error) on failure.
+    pub fn authenticate(
+        tenant_id: TenantId,
+        principal: PrincipalId,
+        auth_evidence_ref: impl Into<String>,
+        authenticator: &dyn SafetyRequesterAuthenticator,
+    ) -> Result<Self, InventoryError> {
+        let auth_evidence_ref = auth_evidence_ref.into();
+        validate_canonical_token(&auth_evidence_ref, "requester.auth_evidence_ref")?;
+        if tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        authenticator.authenticate_safety_requester(&tenant_id, &principal, &auth_evidence_ref)?;
+        Ok(Self {
+            tenant_id,
+            principal,
+            auth_evidence_ref,
+        })
+    }
+
+    /// Borrow the authenticated owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Borrow the authenticated requesting principal.
+    #[must_use]
+    pub const fn principal(&self) -> &PrincipalId {
+        &self.principal
+    }
+
+    /// Borrow the canonical authentication evidence reference token.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> &str {
+        &self.auth_evidence_ref
+    }
+}
+
+/// Cryptographic verification port enforced when admitting control-plane execution-gate and
+/// redundancy-reservation witnesses into the device safety gate.
+///
+/// - [`VerifiedExecutionGates`] is minted by the control-plane execution admission coordinator
+///   after verifying signature, quorum, content, maintenance window, lease, epoch, generation,
+///   and privilege gates.
+/// - [`VerifiedRedundancyReservation`] is minted by the fleet redundancy scheduler after
+///   acquiring a bounded change reservation that preserves at least one healthy peer member.
+pub trait SafetyGateAttestationVerifier {
+    /// Verify the control-plane attestation proving execution gates passed for `attestation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if verification fails.
+    fn verify_execution_gates(
+        &self,
+        attestation: &ExecutionGateAttestation,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+
+    /// Verify the scheduler attestation proving a redundancy reservation preserves healthy peer
+    /// capacity for `attestation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if verification fails.
+    fn verify_redundancy_reservation(
+        &self,
+        attestation: &RedundancyReservationAttestation,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+}
+
+/// Control-plane attestation payload proving that all prerequisite execution gates (signature,
+/// quorum, content, maintenance window, lease, epoch, generation, and privilege) succeeded for a
+/// specific `(tenant_id, asset_id, requester, action_id)` within a bounded validity window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionGateAttestation {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Target asset identifier.
+    pub asset_id: AssetId,
+    /// Authenticated requesting principal bound to this gate check.
+    pub requester: PrincipalId,
+    /// Exact canonical action identifier cleared by the execution gates.
+    pub action_id: String,
+    /// Inclusive issuance timestamp (Unix seconds).
+    pub issued_at_unix: u64,
+    /// Exclusive expiration timestamp (Unix seconds, bounded by [`MAX_GATE_WITNESS_TTL_SECS`]).
+    pub expires_at_unix: u64,
+}
+
+/// Type-state witness proving an [`ExecutionGateAttestation`] passed
+/// [`SafetyGateAttestationVerifier::verify_execution_gates`] and structural validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedExecutionGates {
+    attestation: ExecutionGateAttestation,
+    auth_evidence_ref: String,
+}
+
+impl VerifiedExecutionGates {
+    /// Verify `attestation` via `verifier`, returning a [`VerifiedExecutionGates`] witness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`], or
+    /// [`InventoryError::UnauthenticatedIngest`] (or another verifier error) on failure.
+    pub fn verify(
+        attestation: ExecutionGateAttestation,
+        auth_evidence_ref: impl Into<String>,
+        verifier: &dyn SafetyGateAttestationVerifier,
+    ) -> Result<Self, InventoryError> {
+        let auth_evidence_ref = auth_evidence_ref.into();
+        validate_canonical_token(&auth_evidence_ref, "execution_gates.auth_evidence_ref")?;
+        if attestation.tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        validate_canonical_token(&attestation.action_id, "execution_gates.action_id")?;
+        validate_bounded_window(
+            attestation.issued_at_unix,
+            attestation.expires_at_unix,
+            MAX_GATE_WITNESS_TTL_SECS,
+            "execution_gates.expires_at_unix",
+        )?;
+        verifier.verify_execution_gates(&attestation, &auth_evidence_ref)?;
+        Ok(Self {
+            attestation,
+            auth_evidence_ref,
+        })
+    }
+
+    /// Borrow the verified [`ExecutionGateAttestation`].
+    #[must_use]
+    pub const fn attestation(&self) -> &ExecutionGateAttestation {
+        &self.attestation
+    }
+
+    /// Borrow the canonical authentication evidence reference token.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> &str {
+        &self.auth_evidence_ref
+    }
+
+    /// Return `true` iff this execution-gate witness matches
+    /// `(tenant_id, asset_id, requester, action_id)` and is active at `now_unix`.
+    #[must_use]
+    pub fn is_valid_for(
+        &self,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+        requester: &PrincipalId,
+        action_id: &str,
+        now_unix: u64,
+    ) -> bool {
+        &self.attestation.tenant_id == tenant_id
+            && &self.attestation.asset_id == asset_id
+            && &self.attestation.requester == requester
+            && self.attestation.action_id == action_id
+            && self.attestation.issued_at_unix <= now_unix
+            && now_unix < self.attestation.expires_at_unix
+    }
+}
+
+/// Control-plane scheduler attestation payload proving an active redundancy change reservation
+/// leaves at least one healthy peer member for `(tenant_id, asset_id, action_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedundancyReservationAttestation {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Target asset identifier.
+    pub asset_id: AssetId,
+    /// Exact canonical action identifier covered by this reservation.
+    pub action_id: String,
+    /// Canonical reservation identifier issued by the redundancy scheduler.
+    pub reservation_id: String,
+    /// Count of remaining verified healthy peer members (must be `>= 1`).
+    pub healthy_peer_count: u32,
+    /// Inclusive issuance timestamp (Unix seconds).
+    pub issued_at_unix: u64,
+    /// Exclusive expiration timestamp (Unix seconds, bounded by [`MAX_GATE_WITNESS_TTL_SECS`]).
+    pub expires_at_unix: u64,
+}
+
+/// Type-state witness proving a [`RedundancyReservationAttestation`] passed
+/// [`SafetyGateAttestationVerifier::verify_redundancy_reservation`] and structural validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRedundancyReservation {
+    attestation: RedundancyReservationAttestation,
+    auth_evidence_ref: String,
+}
+
+impl VerifiedRedundancyReservation {
+    /// Verify `attestation` via `verifier`, returning a [`VerifiedRedundancyReservation`] witness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`], or
+    /// [`InventoryError::UnauthenticatedIngest`] (or another verifier error) on failure.
+    pub fn verify(
+        attestation: RedundancyReservationAttestation,
+        auth_evidence_ref: impl Into<String>,
+        verifier: &dyn SafetyGateAttestationVerifier,
+    ) -> Result<Self, InventoryError> {
+        let auth_evidence_ref = auth_evidence_ref.into();
+        validate_canonical_token(
+            &auth_evidence_ref,
+            "redundancy_reservation.auth_evidence_ref",
+        )?;
+        if attestation.tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        validate_canonical_token(&attestation.action_id, "redundancy_reservation.action_id")?;
+        validate_canonical_token(
+            &attestation.reservation_id,
+            "redundancy_reservation.reservation_id",
+        )?;
+        if attestation.healthy_peer_count == 0 {
+            return Err(InventoryError::InvalidField {
+                field: "redundancy_reservation.healthy_peer_count",
+                detail: "must leave at least one healthy peer member",
+            });
+        }
+        validate_bounded_window(
+            attestation.issued_at_unix,
+            attestation.expires_at_unix,
+            MAX_GATE_WITNESS_TTL_SECS,
+            "redundancy_reservation.expires_at_unix",
+        )?;
+        verifier.verify_redundancy_reservation(&attestation, &auth_evidence_ref)?;
+        Ok(Self {
+            attestation,
+            auth_evidence_ref,
+        })
+    }
+
+    /// Borrow the verified [`RedundancyReservationAttestation`].
+    #[must_use]
+    pub const fn attestation(&self) -> &RedundancyReservationAttestation {
+        &self.attestation
+    }
+
+    /// Borrow the canonical authentication evidence reference token.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> &str {
+        &self.auth_evidence_ref
+    }
+
+    /// Return `true` iff this redundancy reservation matches `(tenant_id, asset_id, action_id)`
+    /// and is active at `now_unix`.
+    #[must_use]
+    pub fn is_valid_for(
+        &self,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+        action_id: &str,
+        now_unix: u64,
+    ) -> bool {
+        &self.attestation.tenant_id == tenant_id
+            && &self.attestation.asset_id == asset_id
+            && self.attestation.action_id == action_id
+            && self.attestation.issued_at_unix <= now_unix
+            && now_unix < self.attestation.expires_at_unix
+    }
+}
+
 /// Cryptographic verification port enforced when admitting [`SafetyAssertion`] and
 /// [`SafetyOverride`] records across the trust boundary.
 pub trait SafetyAttestationVerifier {
@@ -1040,19 +1367,22 @@ impl VerifiedSafetyAssertion {
     }
 }
 
-/// Narrowly scoped override payload relaxing the passive-only default for a named vendor-supported
-/// action.
+/// Narrowly scoped one-shot override payload relaxing the passive-only default for a named
+/// vendor-supported action.
 ///
-/// Overrides must be verified into [`VerifiedSafetyOverride`] via
-/// [`VerifiedSafetyOverride::verify`] before safety evaluation. Overrides can never waive unknown
-/// classification, vendor exclusions, active-use or patient-in-care vetoes, unhealthy
-/// service/redundancy, or last-healthy-member protection.
+/// Overrides must be verified into a move-only [`VerifiedSafetyOverride`] via
+/// [`VerifiedSafetyOverride::verify`] before safety evaluation and are consumed atomically on
+/// successful authorization in `InventoryRepository::evaluate_asset_safety`. Overrides can never
+/// waive unknown classification, vendor exclusions, active-use or patient-in-care vetoes,
+/// unhealthy service/redundancy, or last-healthy-member protection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetyOverride {
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
     /// Target asset identifier.
     pub asset_id: AssetId,
+    /// Unique canonical override identifier enforced single-use by the repository.
+    pub override_id: String,
     /// Exact canonical action identifier authorized by this override.
     pub action_id: String,
     /// Exact vendor-supported management path authorized by this override.
@@ -1065,24 +1395,28 @@ pub struct SafetyOverride {
     pub approver: PrincipalId,
     /// Inclusive issuance timestamp (Unix seconds).
     pub issued_at_unix: u64,
-    /// Exclusive expiration timestamp (Unix seconds).
+    /// Exclusive expiration timestamp (Unix seconds, bounded by [`MAX_OVERRIDE_TTL_SECS`]).
     pub expires_at_unix: u64,
     /// Non-empty justification recorded for audit.
     pub reason: String,
 }
 
-/// Type-state wrapper proving a [`SafetyOverride`] passed [`SafetyAttestationVerifier`]
+/// Move-only type-state wrapper proving a [`SafetyOverride`] passed [`SafetyAttestationVerifier`]
 /// cryptographic verification and structural validation at the approval boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Intentionally omits `Clone` so one-shot override authorizations cannot be duplicated in memory
+/// and replayed across multiple evaluations.
+#[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedSafetyOverride {
     override_grant: SafetyOverride,
     auth_evidence_ref: String,
 }
 
 impl VerifiedSafetyOverride {
-    /// Verify `override_grant` via `verifier`, returning a [`VerifiedSafetyOverride`] proof only
-    /// when `auth_evidence_ref` is a canonical token, structural invariants hold, and
-    /// `verifier.verify_safety_override(&override_grant, &auth_evidence_ref)` succeeds.
+    /// Verify `override_grant` via `verifier`, returning a move-only [`VerifiedSafetyOverride`]
+    /// proof only when `auth_evidence_ref` and `override_id` are canonical tokens, structural and
+    /// TTL invariants hold, and `verifier.verify_safety_override(&override_grant,
+    /// &auth_evidence_ref)` succeeds.
     ///
     /// # Errors
     ///
@@ -1099,7 +1433,14 @@ impl VerifiedSafetyOverride {
         if override_grant.tenant_id.is_nil() {
             return Err(InventoryError::NilTenant);
         }
+        validate_canonical_token(&override_grant.override_id, "safety_override.override_id")?;
         validate_canonical_token(&override_grant.action_id, "safety_override.action_id")?;
+        validate_bounded_window(
+            override_grant.issued_at_unix,
+            override_grant.expires_at_unix,
+            MAX_OVERRIDE_TTL_SECS,
+            "safety_override.expires_at_unix",
+        )?;
         validate_printable_bounded(&override_grant.reason, "safety_override.reason")?;
         verifier.verify_safety_override(&override_grant, &auth_evidence_ref)?;
         Ok(Self {
@@ -1129,16 +1470,20 @@ impl VerifiedSafetyOverride {
     pub fn is_valid_for(
         &self,
         profile: &DeviceSafetyProfile,
-        requester: &PrincipalId,
+        requester: &AuthenticatedRequester,
         action_id: &str,
         path: ManagementPath,
         assertions: &[VerifiedSafetyAssertion],
         now_unix: u64,
     ) -> bool {
+        if requester.tenant_id() != &profile.tenant_id {
+            return false;
+        }
+        let requester_principal = requester.principal();
         let approver = Some(&self.override_grant.approver);
         let active_acc = reconcile_property(
             profile,
-            requester,
+            requester_principal,
             approver,
             assertions,
             SafetyProperty::ActiveUse,
@@ -1146,14 +1491,14 @@ impl VerifiedSafetyOverride {
         );
         let patient_acc = reconcile_property(
             profile,
-            requester,
+            requester_principal,
             approver,
             assertions,
             SafetyProperty::PatientInCare,
             now_unix,
         );
         override_is_valid_core(
-            self.validation_facts(profile, requester, action_id, path, now_unix),
+            self.validation_facts(profile, requester_principal, action_id, path, now_unix),
             active_acc.approver_distinct_from_safe_issuers()
                 && patient_acc.approver_distinct_from_safe_issuers(),
         )
@@ -1186,14 +1531,25 @@ impl VerifiedSafetyOverride {
 }
 
 /// Caller context for evaluating a [`DeviceSafetyProfile`] through the kernel safety predicate.
-#[derive(Debug, Clone)]
+///
+/// Every security-sensitive input is carried as a cryptographically verified witness:
+/// - `requester` is an [`AuthenticatedRequester`] minted at the control-plane ingress boundary,
+/// - `assertions` are [`VerifiedSafetyAssertion`] records (merged with persisted asset assertions
+///   during `InventoryRepository::evaluate_asset_safety`),
+/// - `override_grant` is an owned, move-only [`VerifiedSafetyOverride`] consumed single-use on
+///   authorization,
+/// - `redundancy_reservation` is an optional [`VerifiedRedundancyReservation`] minted by the
+///   redundancy scheduler, and
+/// - `execution_gates` is an optional [`VerifiedExecutionGates`] witness minted by the execution
+///   admission coordinator.
+#[derive(Debug)]
 pub struct SafetyEvaluationRequest<'a> {
     /// Tenant context of the caller.
     pub tenant_id: &'a TenantId,
     /// Target asset identifier.
     pub asset_id: &'a AssetId,
-    /// Principal requesting execution of `action_id`.
-    pub requester: &'a PrincipalId,
+    /// Authenticated principal requesting execution of `action_id`.
+    pub requester: &'a AuthenticatedRequester,
     /// Canonical action identifier being requested.
     pub action_id: &'a str,
     /// Passive observation versus intrusive operation.
@@ -1202,24 +1558,36 @@ pub struct SafetyEvaluationRequest<'a> {
     pub target_selection: TargetSelection,
     /// Management path selected for execution.
     pub management_path: ManagementPath,
-    /// Verified safety assertions collected for this asset.
+    /// Verified safety assertions supplied by the caller.
+    ///
+    /// When calling [`evaluate_profile_safety`] directly, callers MUST pass the complete set of
+    /// known assertions (including all active vetoes). When calling
+    /// `InventoryRepository::evaluate_asset_safety`, these assertions are merged additively with
+    /// all persisted verified assertions stored for the asset.
     pub assertions: &'a [VerifiedSafetyAssertion],
-    /// Optional verified narrow override relaxing passive-only default on classified passive-only
-    /// assets.
-    pub override_grant: Option<&'a VerifiedSafetyOverride>,
-    /// Whether a redundancy reservation has been acquired leaving at least one healthy member.
-    pub redundancy_reservation_leaves_healthy_member: bool,
-    /// Whether signature, quorum, content, maintenance window, lease, epoch, generation, and
-    /// privilege gates all passed.
-    pub execution_gates_satisfied: bool,
+    /// Optional owned one-shot verified override relaxing passive-only default on classified
+    /// passive-only assets.
+    pub override_grant: Option<VerifiedSafetyOverride>,
+    /// Optional verified redundancy reservation proving at least one healthy peer member remains.
+    pub redundancy_reservation: Option<&'a VerifiedRedundancyReservation>,
+    /// Optional verified execution-gate witness proving signature, quorum, content, maintenance
+    /// window, lease, epoch, generation, and privilege gates all passed.
+    pub execution_gates: Option<&'a VerifiedExecutionGates>,
 }
 
 /// Reconcile verified safety assertions against `profile` at `trusted_now_unix` and evaluate the
 /// pure kernel safety gate.
 ///
-/// Callers invoking this pure function directly MUST supply a trusted monotonic or wall-clock
-/// timestamp from the control plane; repository callers should prefer
-/// `InventoryRepository::evaluate_asset_safety`, which derives the clock internally.
+/// # Preconditions
+///
+/// 1. Callers invoking this pure function directly MUST supply a trusted control-plane timestamp
+///    `trusted_now_unix`.
+/// 2. Callers invoking this pure function directly MUST supply the **complete** set of active
+///    [`VerifiedSafetyAssertion`] records for `(profile.tenant_id, profile.asset_id)`, including
+///    all active `Unsafe` and `Unknown` vetoes. Omitting an active veto from `request.assertions`
+///    would blind this pure evaluator; repository callers MUST prefer
+///    `InventoryRepository::evaluate_asset_safety`, which derives the clock internally, merges
+///    all persisted asset assertions automatically, and enforces single-use override consumption.
 ///
 /// # Errors
 ///
@@ -1231,11 +1599,21 @@ pub fn evaluate_profile_safety(
     request: &SafetyEvaluationRequest<'_>,
     trusted_now_unix: u64,
 ) -> Result<SafetyDecision, InventoryError> {
+    evaluate_profile_safety_with_assertions(profile, request, request.assertions, trusted_now_unix)
+}
+
+pub(crate) fn evaluate_profile_safety_with_assertions(
+    profile: &DeviceSafetyProfile,
+    request: &SafetyEvaluationRequest<'_>,
+    assertions: &[VerifiedSafetyAssertion],
+    trusted_now_unix: u64,
+) -> Result<SafetyDecision, InventoryError> {
     profile.validate()?;
     if request.tenant_id.is_nil() {
         return Err(InventoryError::NilTenant);
     }
-    if request.tenant_id != &profile.tenant_id {
+    if request.tenant_id != &profile.tenant_id || request.requester.tenant_id() != request.tenant_id
+    {
         return Err(InventoryError::TenantMismatch);
     }
     if request.asset_id != &profile.asset_id {
@@ -1246,38 +1624,40 @@ pub fn evaluate_profile_safety(
     }
     validate_canonical_token(request.action_id, "safety_request.action_id")?;
 
+    let requester_principal = request.requester.principal();
     let override_approver = request
         .override_grant
+        .as_ref()
         .map(|grant| &grant.override_grant().approver);
     let active_acc = reconcile_property(
         profile,
-        request.requester,
+        requester_principal,
         override_approver,
-        request.assertions,
+        assertions,
         SafetyProperty::ActiveUse,
         trusted_now_unix,
     );
     let patient_acc = reconcile_property(
         profile,
-        request.requester,
+        requester_principal,
         override_approver,
-        request.assertions,
+        assertions,
         SafetyProperty::PatientInCare,
         trusted_now_unix,
     );
     let service_health_acc = reconcile_property(
         profile,
-        request.requester,
+        requester_principal,
         None,
-        request.assertions,
+        assertions,
         SafetyProperty::ServiceHealth,
         trusted_now_unix,
     );
     let redundancy_acc = reconcile_property(
         profile,
-        request.requester,
+        requester_principal,
         None,
-        request.assertions,
+        assertions,
         SafetyProperty::Redundancy,
         trusted_now_unix,
     );
@@ -1288,25 +1668,44 @@ pub fn evaluate_profile_safety(
             .iter()
             .all(|(source_id, authorized_issuers)| {
                 let mut acc = AdditionalSourceReconcileAcc::new();
-                for verified in request.assertions {
+                for verified in assertions {
                     let assertion = verified.assertion();
                     acc = acc.observe(AdditionalSourceFact {
                         source_matches: assertion.source_id == *source_id,
                         fresh_and_verified: verified.is_fresh_for(profile, trusted_now_unix),
                         issuer_authorized: authorized_issuers.contains(&assertion.issuer),
-                        issuer_distinct_from_requester: &assertion.issuer != request.requester,
+                        issuer_distinct_from_requester: &assertion.issuer != requester_principal,
                         value: assertion.value,
                     });
                 }
                 acc.is_verified()
             });
 
-    let override_facts = request.override_grant.map(|grant| {
+    let override_facts = request.override_grant.as_ref().map(|grant| {
         grant.validation_facts(
             profile,
-            request.requester,
+            requester_principal,
             request.action_id,
             request.management_path,
+            trusted_now_unix,
+        )
+    });
+
+    let redundancy_reservation_leaves_healthy_member =
+        request.redundancy_reservation.is_some_and(|witness| {
+            witness.is_valid_for(
+                request.tenant_id,
+                request.asset_id,
+                request.action_id,
+                trusted_now_unix,
+            )
+        });
+    let execution_gates_satisfied = request.execution_gates.is_some_and(|witness| {
+        witness.is_valid_for(
+            request.tenant_id,
+            request.asset_id,
+            requester_principal,
+            request.action_id,
             trusted_now_unix,
         )
     });
@@ -1326,9 +1725,8 @@ pub fn evaluate_profile_safety(
         redundancy_acc,
         additional_sources_verified,
         override_facts,
-        redundancy_reservation_leaves_healthy_member: request
-            .redundancy_reservation_leaves_healthy_member,
-        execution_gates_satisfied: request.execution_gates_satisfied,
+        redundancy_reservation_leaves_healthy_member,
+        execution_gates_satisfied,
     }))
 }
 

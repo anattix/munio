@@ -35,13 +35,17 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   identity updates, ambiguous collision quarantine, explicit merge/split and quarantine-clearance
   adjudication (`VerifiedQuarantineClearanceAdjudication`), non-TOFU platform-root authority
   bootstrap, read-only `StoredAssetView` inspection, clone/reimage lifecycle reconciliation with
-  `AuthorityInheritancePolicy::NeverInherit`, verifier-authenticated safety assertions and
-  separation-enforced emergency overrides (`SafetyAttestationVerifier`, `VerifiedSafetyAssertion`,
-  `VerifiedSafetyOverride`) with TTL-pruned adjudication replay tracking, authenticated bounded
-  inventory snapshots with lifecycle-gated OCSF 1.10.0 class `5001` projection via `munio-evidence`,
-  deterministic OpenGraph JSON import/export, safety-governor-bounded read-only saved queries
-  (rejecting empty compound predicates), incremental dynamic groups with passive-only campaign
-  exclusion, and safety-preserving bounded outbox domain events.
+  `AuthorityInheritancePolicy::NeverInherit`, verifier-authenticated safety assertions, persisted
+  veto-preserving safety assertion retention, and single-use separation-enforced emergency overrides
+  with authenticated requester, execution-gate, and redundancy-reservation witnesses
+  (`SafetyAttestationVerifier`, `VerifiedSafetyAssertion`, `VerifiedSafetyOverride`,
+  `AuthenticatedRequester`, `VerifiedExecutionGates`, `VerifiedRedundancyReservation`) plus
+  TTL-pruned adjudication and override replay tracking, authenticated bounded inventory snapshots
+  with content-addressed Evidence 0.2 record identifiers and lifecycle-gated OCSF 1.10.0 class
+  `5001` projection via `munio-evidence`, deterministic OpenGraph JSON import/export,
+  safety-governor-bounded read-only saved queries (rejecting empty compound predicates and enforcing
+  wall-clock deadlines across scans and diffs), incremental dynamic groups with passive-only
+  campaign exclusion, and safety-preserving bounded outbox domain events.
 - Split `#![no_std]` (`alloc`, `#![forbid(unsafe_code)]`) tenant hardware quorum verification and
   approval ceremony crates:
   - Pure signing-free verification library (`munio-approver-verify`, zero `munio-custody`

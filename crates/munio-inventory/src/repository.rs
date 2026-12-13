@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_kernel::device_safety::{
-    ActionIntrusion, DeviceCriticality, SafetyDecision, SafetyEvaluationInput, SafetyValue,
-    evaluate_device_safety,
+    ActionIntrusion, DeviceCriticality, SafetyDecision, SafetyEvaluationInput, SafetyProperty,
+    SafetyValue, evaluate_device_safety,
 };
 
 use crate::error::InventoryError;
@@ -33,8 +33,9 @@ use crate::identity::{
 };
 use crate::safety::{
     DeviceSafetyProfile, SafetyEvaluationRequest, VerifiedQuarantineClearanceAdjudication,
-    VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
-    adjudication_window_valid, canonical_safety_authorities_digest, evaluate_profile_safety,
+    VerifiedSafetyAssertion, VerifiedSafetyProfileAdjudication,
+    VerifiedTenantSafetyAuthorityAdjudication, adjudication_window_valid,
+    canonical_safety_authorities_digest, evaluate_profile_safety_with_assertions,
     safety_profile_update_requires_adjudication, safety_profile_update_requires_tenant_authority,
 };
 pub use crate::safety::{
@@ -68,6 +69,21 @@ pub const MAX_SAFETY_AUTHORITY_HISTORY_PER_TENANT: usize = 1_024;
 /// Maximum number of consumed one-shot adjudication identifiers retained per tenant for replay
 /// prevention.
 pub const MAX_CONSUMED_ADJUDICATIONS_PER_TENANT: usize = 65_536;
+/// Maximum number of retained verified safety assertions per asset in memory.
+pub const MAX_SAFETY_ASSERTIONS_PER_ASSET: usize = 256;
+/// Maximum number of consumed one-shot safety override identifiers retained per tenant for replay
+/// prevention.
+pub const MAX_CONSUMED_OVERRIDES_PER_TENANT: usize = 65_536;
+
+type SafetyAssertionKey = (SafetyProperty, PrincipalId, String);
+
+const fn safety_value_strictness(value: SafetyValue) -> u8 {
+    match value {
+        SafetyValue::Safe => 0,
+        SafetyValue::Unknown => 1,
+        SafetyValue::Unsafe => 2,
+    }
+}
 
 /// Trusted control-plane clock used by inventory repositories to enforce freshness, adjudication
 /// validity windows, and forward clock-skew ceilings without trusting caller-supplied clocks.
@@ -492,6 +508,18 @@ pub trait InventoryRepository {
     /// Ingest an authenticated point-in-time inventory snapshot for an active asset, checking
     /// freshness skew against the repository's trusted clock and monotonic eviction ordering.
     ///
+    /// # Retention Rollover & Label Reuse
+    ///
+    /// Within the active retention window ([`MAX_SNAPSHOT_HISTORY_PER_ASSET`]), duplicate
+    /// `snapshot_id` labels are rejected with [`InventoryError::DuplicateEntity`], and any
+    /// snapshot at or older than the evicted retention floor is rejected with
+    /// [`InventoryError::AdjudicationConflict`]. Once a historical snapshot has aged past the
+    /// retention floor, reusing its `snapshot_id` label with a strictly newer `collected_at_unix`
+    /// is admitted as a new observation; downstream Evidence 0.2 `record_id` and OCSF
+    /// `metadata.uid` values bind `(tenant_id, asset_id, snapshot_id, snapshot_digest)` via
+    /// [`crate::snapshot::derive_inventory_evidence_record_id`], guaranteeing distinct evidence
+    /// identities for distinct snapshot content across retention rollovers.
+    ///
     /// # Errors
     ///
     /// Returns [`InventoryError`] if asset is missing/quarantined/inactive, skew/replay checks
@@ -621,17 +649,56 @@ pub trait InventoryRepository {
         asset_id: &AssetId,
     ) -> Result<u64, InventoryError>;
 
-    /// Evaluate the positive-allow clinical/OT device safety gate for an asset.
+    /// Persist a cryptographically verified [`VerifiedSafetyAssertion`] for an active asset.
     ///
-    /// Unprofiled active assets fail closed as [`DeviceCriticality::Unknown`].
+    /// Assertions are keyed per asset by `(property, issuer, source_id)` within
+    /// [`MAX_SAFETY_ASSERTIONS_PER_ASSET`]. A strictly newer verified assertion from the exact
+    /// same `(property, issuer, source_id)` supersedes the prior reading from that source; a
+    /// different issuer or source can never supersede or evict an effective fresh veto (`Unsafe`
+    /// or `Unknown`). During [`Self::evaluate_asset_safety`], all retained assertions for the
+    /// asset are automatically reconciled alongside any additive assertions supplied on the
+    /// request so callers cannot bypass active vetoes by omitting them.
     ///
     /// # Errors
     ///
-    /// Returns [`InventoryError`] if the asset is missing, quarantined, inactive, or request
-    /// validation fails.
-    fn evaluate_asset_safety(
+    /// Returns [`InventoryError`] if the asset is missing, quarantined, or inactive, if the
+    /// assertion is expired, future-skewed, older than the latest reading for the same
+    /// `(property, issuer, source_id)`, attempts to weaken a same-timestamp veto, or if all
+    /// [`MAX_SAFETY_ASSERTIONS_PER_ASSET`] slots hold active non-evictable vetoes.
+    fn ingest_safety_assertion(
+        &mut self,
+        assertion: VerifiedSafetyAssertion,
+    ) -> Result<(), InventoryError>;
+
+    /// Return all currently retained unexpired [`VerifiedSafetyAssertion`] records for a
+    /// tenant-scoped asset in deterministic `(property, issuer, source_id)` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`] if `tenant_id` is nil.
+    fn safety_assertions(
         &self,
-        request: &SafetyEvaluationRequest<'_>,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+    ) -> Result<Vec<VerifiedSafetyAssertion>, InventoryError>;
+
+    /// Evaluate the positive-allow clinical/OT device safety gate for an asset.
+    ///
+    /// Unprofiled active assets fail closed as [`DeviceCriticality::Unknown`]. Persisted
+    /// [`VerifiedSafetyAssertion`] records stored via [`Self::ingest_safety_assertion`] are
+    /// merged automatically with `request.assertions` so omitted vetoes cannot be bypassed.
+    /// Any presented one-shot [`crate::safety::VerifiedSafetyOverride`] is checked against
+    /// per-tenant replay sets and atomically consumed (both `override_id` and
+    /// `auth_evidence_ref`) when authorization succeeds ([`SafetyDecision::Allow`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError`] if the asset is missing, quarantined, or inactive, if
+    /// requester tenant binding or request validation fails, if a presented override or its
+    /// authentication reference was already consumed, or if replay-tracking capacity is full.
+    fn evaluate_asset_safety(
+        &mut self,
+        request: SafetyEvaluationRequest<'_>,
     ) -> Result<SafetyDecision, InventoryError>;
 
     /// Insert a validated directed relationship edge into the tenant's inventory graph.
@@ -762,8 +829,11 @@ struct TenantInventoryState {
     safety_authority_history: Vec<TenantSafetyAuthorityHistoryEntry>,
     safety_profiles: BTreeMap<AssetId, DeviceSafetyProfile>,
     safety_profile_revisions: BTreeMap<AssetId, u64>,
+    safety_assertions: BTreeMap<AssetId, BTreeMap<SafetyAssertionKey, VerifiedSafetyAssertion>>,
     consumed_adjudication_ids: BTreeMap<String, u64>,
     consumed_adjudication_auth_refs: BTreeMap<String, u64>,
+    consumed_override_ids: BTreeMap<String, u64>,
+    consumed_override_auth_refs: BTreeMap<String, u64>,
     relationships: BTreeMap<String, Relationship>,
     asset_relationship_kind_counts: BTreeMap<AssetId, BTreeMap<RelationshipKind, usize>>,
     asset_relationship_kinds: BTreeMap<AssetId, BTreeSet<RelationshipKind>>,
@@ -885,6 +955,48 @@ impl TenantInventoryState {
         self.consumed_adjudication_ids
             .insert(approval_id.to_owned(), expires_at_unix);
         self.consumed_adjudication_auth_refs
+            .insert(auth_evidence_ref.to_owned(), expires_at_unix);
+    }
+
+    fn prune_expired_overrides(&mut self, trusted_now_unix: u64) {
+        self.consumed_override_ids
+            .retain(|_, expires_at| *expires_at > trusted_now_unix);
+        self.consumed_override_auth_refs
+            .retain(|_, expires_at| *expires_at > trusted_now_unix);
+    }
+
+    fn check_consumed_overrides_capacity(&self, adding: usize) -> Result<(), InventoryError> {
+        let found_ids = self.consumed_override_ids.len().saturating_add(adding);
+        if found_ids > MAX_CONSUMED_OVERRIDES_PER_TENANT {
+            return Err(InventoryError::LimitExceeded {
+                limit: "tenant.consumed_overrides",
+                max: MAX_CONSUMED_OVERRIDES_PER_TENANT,
+                found: found_ids,
+            });
+        }
+        let found_refs = self
+            .consumed_override_auth_refs
+            .len()
+            .saturating_add(adding);
+        if found_refs > MAX_CONSUMED_OVERRIDES_PER_TENANT {
+            return Err(InventoryError::LimitExceeded {
+                limit: "tenant.consumed_overrides",
+                max: MAX_CONSUMED_OVERRIDES_PER_TENANT,
+                found: found_refs,
+            });
+        }
+        Ok(())
+    }
+
+    fn consume_override(
+        &mut self,
+        override_id: &str,
+        auth_evidence_ref: &str,
+        expires_at_unix: u64,
+    ) {
+        self.consumed_override_ids
+            .insert(override_id.to_owned(), expires_at_unix);
+        self.consumed_override_auth_refs
             .insert(auth_evidence_ref.to_owned(), expires_at_unix);
     }
 
@@ -1368,16 +1480,8 @@ impl InMemoryInventoryStore {
     }
 
     /// Execute a governor-bounded read-only [`SavedQuery`] using the store's trusted clock and a
-    /// caller-supplied elapsed-time meter for deterministic budget enforcement.
-    ///
-    /// Streams asset query views lazily from the incremental relationship index without materializing
-    /// all tenant views up front and emits query events into the dedicated query outbox so mutations
-    /// cannot be starved.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InventoryError`] if query validation or governor ceilings fail.
-    pub fn run_saved_query_with_clock(
+    /// crate-internal elapsed-time meter for deterministic budget testing.
+    pub(crate) fn run_saved_query_with_clock(
         &mut self,
         query: &SavedQuery,
         max_stale_secs: u64,
@@ -1434,12 +1538,8 @@ impl InMemoryInventoryStore {
     }
 
     /// Evaluate a [`DynamicGroup`] incrementally against `previous_members` using the store's
-    /// trusted clock and a caller-supplied elapsed-time meter for deterministic budget testing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InventoryError`] if group validation or governor ceilings fail.
-    pub fn evaluate_group_with_clock(
+    /// trusted clock and a crate-internal elapsed-time meter for deterministic budget testing.
+    pub(crate) fn evaluate_group_with_clock(
         &self,
         group: &DynamicGroup,
         previous_members: &BTreeSet<AssetId>,
@@ -3706,13 +3806,147 @@ impl InventoryRepository for InMemoryInventoryStore {
             .unwrap_or(0))
     }
 
-    fn evaluate_asset_safety(
+    fn ingest_safety_assertion(
+        &mut self,
+        assertion: VerifiedSafetyAssertion,
+    ) -> Result<(), InventoryError> {
+        let trusted_now = self.clock.now_unix();
+        let inner = assertion.assertion();
+        Self::require_non_nil_tenant(&inner.tenant_id)?;
+        self.validate_not_future_skewed(
+            inner.observed_at_unix,
+            "safety_assertion.observed_at_unix",
+        )?;
+        if inner.expires_at_unix <= inner.observed_at_unix {
+            return Err(InventoryError::InvalidField {
+                field: "safety_assertion.expires_at_unix",
+                detail: "expires_at_unix must be strictly greater than observed_at_unix",
+            });
+        }
+        if inner.expires_at_unix <= trusted_now {
+            return Err(InventoryError::InvalidField {
+                field: "safety_assertion.expires_at_unix",
+                detail: "safety assertion is already expired at trusted clock",
+            });
+        }
+
+        let Some(state) = self.tenants.get_mut(&inner.tenant_id) else {
+            return Err(InventoryError::AssetNotFound(inner.asset_id.to_string()));
+        };
+        let Some(asset_view) = state.assets.get(&inner.asset_id) else {
+            return Err(InventoryError::AssetNotFound(inner.asset_id.to_string()));
+        };
+        match asset_view.lifecycle_state() {
+            AssetLifecycleState::Active => {}
+            AssetLifecycleState::Quarantined => {
+                return Err(InventoryError::AssetQuarantined(inner.asset_id.to_string()));
+            }
+            AssetLifecycleState::Retired
+            | AssetLifecycleState::Cloned
+            | AssetLifecycleState::Reimaged => {
+                return Err(InventoryError::AssetInactive(inner.asset_id.to_string()));
+            }
+        }
+
+        let asset_id = inner.asset_id.clone();
+        let key: SafetyAssertionKey = (
+            inner.property,
+            inner.issuer.clone(),
+            inner.source_id.clone(),
+        );
+        let max_age_secs = state
+            .safety_profiles
+            .get(&asset_id)
+            .map(|profile| profile.max_assertion_age_secs);
+        let entries = state.safety_assertions.entry(asset_id).or_default();
+        entries.retain(|_, stored| stored.assertion().expires_at_unix > trusted_now);
+
+        if let Some(existing) = entries.get(&key) {
+            let ex = existing.assertion();
+            if inner.observed_at_unix < ex.observed_at_unix {
+                return Err(InventoryError::AdjudicationConflict(
+                    "safety assertion is older than the latest retained reading for the same property, issuer, and source",
+                ));
+            }
+            if inner.observed_at_unix == ex.observed_at_unix {
+                if existing == &assertion {
+                    return Ok(());
+                }
+                let new_strict = safety_value_strictness(inner.value);
+                let ex_strict = safety_value_strictness(ex.value);
+                if new_strict < ex_strict
+                    || (new_strict == ex_strict && inner.expires_at_unix < ex.expires_at_unix)
+                {
+                    return Err(InventoryError::AdjudicationConflict(
+                        "conflicting same-timestamp safety assertion cannot weaken or shorten an existing retained assertion",
+                    ));
+                }
+            }
+            entries.insert(key, assertion);
+            return Ok(());
+        }
+
+        if entries.len() >= MAX_SAFETY_ASSERTIONS_PER_ASSET {
+            if let Some(max_age) = max_age_secs {
+                entries.retain(|_, stored| {
+                    trusted_now.saturating_sub(stored.assertion().observed_at_unix) <= max_age
+                });
+            }
+            if entries.len() >= MAX_SAFETY_ASSERTIONS_PER_ASSET {
+                // Never evict an active Unsafe or Unknown veto to admit another assertion;
+                // reclaim only the oldest Safe entry when capacity is saturated.
+                let oldest_safe_key = entries
+                    .iter()
+                    .filter(|(_, stored)| stored.assertion().value == SafetyValue::Safe)
+                    .min_by_key(|(k, stored)| (stored.assertion().observed_at_unix, *k))
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest_safe_key else {
+                    return Err(InventoryError::LimitExceeded {
+                        limit: "asset.safety_assertions",
+                        max: MAX_SAFETY_ASSERTIONS_PER_ASSET,
+                        found: entries.len().saturating_add(1),
+                    });
+                };
+                entries.remove(&evict_key);
+            }
+        }
+
+        entries.insert(key, assertion);
+        Ok(())
+    }
+
+    fn safety_assertions(
         &self,
-        request: &SafetyEvaluationRequest<'_>,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+    ) -> Result<Vec<VerifiedSafetyAssertion>, InventoryError> {
+        Self::require_non_nil_tenant(tenant_id)?;
+        let trusted_now = self.clock.now_unix();
+        Ok(self
+            .tenants
+            .get(tenant_id)
+            .and_then(|state| state.safety_assertions.get(asset_id))
+            .map(|entries| {
+                entries
+                    .values()
+                    .filter(|stored| stored.assertion().expires_at_unix > trusted_now)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn evaluate_asset_safety(
+        &mut self,
+        request: SafetyEvaluationRequest<'_>,
     ) -> Result<SafetyDecision, InventoryError> {
         Self::require_non_nil_tenant(request.tenant_id)?;
+        if request.requester.tenant_id() != request.tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
         validate_canonical_token(request.action_id, "safety_request.action_id")?;
-        let Some(state) = self.tenants.get(request.tenant_id) else {
+        let trusted_now = self.clock.now_unix();
+        let Some(state) = self.tenants.get_mut(request.tenant_id) else {
             return Err(InventoryError::AssetNotFound(request.asset_id.to_string()));
         };
         let Some(asset_view) = state.assets.get(request.asset_id) else {
@@ -3731,10 +3965,61 @@ impl InventoryRepository for InMemoryInventoryStore {
                 return Err(InventoryError::AssetInactive(request.asset_id.to_string()));
             }
         }
-        if let Some(profile) = state.safety_profiles.get(request.asset_id) {
-            evaluate_profile_safety(profile, request, self.clock.now_unix())
+
+        state.prune_expired_overrides(trusted_now);
+        if let Some(grant) = request.override_grant.as_ref() {
+            if state
+                .consumed_override_ids
+                .contains_key(&grant.override_grant().override_id)
+            {
+                return Err(InventoryError::AdjudicationConflict(
+                    "safety override identifier has already been consumed",
+                ));
+            }
+            if state
+                .consumed_override_auth_refs
+                .contains_key(grant.auth_evidence_ref())
+            {
+                return Err(InventoryError::AdjudicationConflict(
+                    "safety override authentication evidence reference has already been consumed",
+                ));
+            }
+            state.check_consumed_overrides_capacity(1)?;
+        }
+
+        let decision = if let Some(profile) = state.safety_profiles.get(request.asset_id) {
+            let mut merged_assertions: Vec<VerifiedSafetyAssertion> = state
+                .safety_assertions
+                .get(request.asset_id)
+                .map(|entries| entries.values().cloned().collect())
+                .unwrap_or_default();
+            merged_assertions.extend(request.assertions.iter().cloned());
+            evaluate_profile_safety_with_assertions(
+                profile,
+                &request,
+                &merged_assertions,
+                trusted_now,
+            )?
         } else {
             // Unprofiled assets fail closed as Unknown (passive-only default).
+            let redundancy_reservation_leaves_healthy_member =
+                request.redundancy_reservation.is_some_and(|witness| {
+                    witness.is_valid_for(
+                        request.tenant_id,
+                        request.asset_id,
+                        request.action_id,
+                        trusted_now,
+                    )
+                });
+            let execution_gates_satisfied = request.execution_gates.is_some_and(|witness| {
+                witness.is_valid_for(
+                    request.tenant_id,
+                    request.asset_id,
+                    request.requester.principal(),
+                    request.action_id,
+                    trusted_now,
+                )
+            });
             let input = SafetyEvaluationInput {
                 criticality: DeviceCriticality::Unknown,
                 intrusion: request.intrusion,
@@ -3746,13 +4031,24 @@ impl InventoryRepository for InMemoryInventoryStore {
                 patient_in_care: SafetyValue::Unknown,
                 service_health: SafetyValue::Unknown,
                 redundancy: SafetyValue::Unknown,
-                redundancy_reservation_leaves_healthy_member: request
-                    .redundancy_reservation_leaves_healthy_member,
+                redundancy_reservation_leaves_healthy_member,
                 additional_sources_verified: false,
-                execution_gates_satisfied: request.execution_gates_satisfied,
+                execution_gates_satisfied,
             };
-            Ok(evaluate_device_safety(&input))
+            evaluate_device_safety(&input)
+        };
+
+        if decision == SafetyDecision::Allow
+            && let Some(grant) = request.override_grant
+        {
+            state.consume_override(
+                &grant.override_grant().override_id,
+                grant.auth_evidence_ref(),
+                grant.override_grant().expires_at_unix,
+            );
         }
+
+        Ok(decision)
     }
 
     fn add_relationship(&mut self, edge: Relationship) -> Result<(), InventoryError> {
@@ -4201,6 +4497,73 @@ mod capacity_unit_tests {
             state
                 .consumed_adjudication_auth_refs
                 .contains_key("ref-active")
+        );
+
+        // Verify consumed overrides capacity bounds (both id map and auth-ref map) and boundary pruning.
+        state.check_consumed_overrides_capacity(MAX_CONSUMED_OVERRIDES_PER_TENANT)?;
+        assert!(matches!(
+            state.check_consumed_overrides_capacity(MAX_CONSUMED_OVERRIDES_PER_TENANT + 1),
+            Err(InventoryError::LimitExceeded {
+                limit: "tenant.consumed_overrides",
+                max: MAX_CONSUMED_OVERRIDES_PER_TENANT,
+                found,
+            }) if found == MAX_CONSUMED_OVERRIDES_PER_TENANT + 1
+        ));
+        assert!(matches!(
+            state.check_consumed_overrides_capacity(MAX_CONSUMED_OVERRIDES_PER_TENANT + 2),
+            Err(InventoryError::LimitExceeded {
+                limit: "tenant.consumed_overrides",
+                max: MAX_CONSUMED_OVERRIDES_PER_TENANT,
+                found,
+            }) if found == MAX_CONSUMED_OVERRIDES_PER_TENANT + 2
+        ));
+        // Populate auth-ref map ahead of id map so the second capacity guard fires independently.
+        state
+            .consumed_override_auth_refs
+            .insert("ov-orphan-ref-1".to_owned(), 2_000);
+        state
+            .consumed_override_auth_refs
+            .insert("ov-orphan-ref-2".to_owned(), 2_000);
+        state.check_consumed_overrides_capacity(MAX_CONSUMED_OVERRIDES_PER_TENANT - 2)?;
+        assert!(matches!(
+            state.check_consumed_overrides_capacity(MAX_CONSUMED_OVERRIDES_PER_TENANT - 1),
+            Err(InventoryError::LimitExceeded {
+                limit: "tenant.consumed_overrides",
+                max: MAX_CONSUMED_OVERRIDES_PER_TENANT,
+                found,
+            }) if found == MAX_CONSUMED_OVERRIDES_PER_TENANT + 1
+        ));
+        assert!(matches!(
+            state.check_consumed_overrides_capacity(MAX_CONSUMED_OVERRIDES_PER_TENANT),
+            Err(InventoryError::LimitExceeded {
+                limit: "tenant.consumed_overrides",
+                max: MAX_CONSUMED_OVERRIDES_PER_TENANT,
+                found,
+            }) if found == MAX_CONSUMED_OVERRIDES_PER_TENANT + 2
+        ));
+        state.consumed_override_auth_refs.clear();
+
+        state.consume_override("ov-expired", "ov-ref-expired", 1_000);
+        state.consume_override("ov-boundary", "ov-ref-boundary", 1_500);
+        state.consume_override("ov-active", "ov-ref-active", 2_000);
+        state.prune_expired_overrides(1_500);
+        assert!(!state.consumed_override_ids.contains_key("ov-expired"));
+        assert!(!state.consumed_override_ids.contains_key("ov-boundary"));
+        assert!(state.consumed_override_ids.contains_key("ov-active"));
+        assert!(
+            !state
+                .consumed_override_auth_refs
+                .contains_key("ov-ref-expired")
+        );
+        assert!(
+            !state
+                .consumed_override_auth_refs
+                .contains_key("ov-ref-boundary")
+        );
+        assert!(
+            state
+                .consumed_override_auth_refs
+                .contains_key("ov-ref-active")
         );
 
         // Verify remove_quarantine_peer prunes empty peer sets while preserving non-empty peer sets

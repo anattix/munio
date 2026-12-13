@@ -1201,8 +1201,8 @@ impl<'a> AssetQueryView<'a> {
 /// If host scheduling stalls cause the wall-clock watchdog to trip, this function fails closed
 /// with [`InventoryError::QueryGovernorExceeded`] (`metric: "wall_clock_ms"`) without mutating
 /// state; callers should treat wall-clock budget exhaustion as a retryable transient refusal or
-/// narrow the query scope. Use [`evaluate_saved_query_with_clock`] for deterministic replay or
-/// caller-controlled budget testing.
+/// narrow the query scope. The monotonic timer is owned internally so callers cannot bypass the
+/// wall-clock governor.
 ///
 /// # Errors
 ///
@@ -1221,19 +1221,9 @@ pub fn evaluate_saved_query(
     })
 }
 
-/// Evaluate a [`SavedQuery`] using a caller-supplied elapsed-time clock for deterministic replay
-/// and controlled budget enforcement.
-///
-/// `elapsed` is polled before each scanned view and compared against
-/// `query.limits.max_wall_clock_ms`, failing closed with [`InventoryError::QueryGovernorExceeded`]
-/// (`metric: "wall_clock_ms"`) once exceeded.
-///
-/// # Errors
-///
-/// Returns [`InventoryError::TenantMismatch`] if any supplied view belongs to a different tenant,
-/// [`InventoryError::DuplicateEntity`] if duplicate asset views are supplied, or
-/// [`InventoryError::QueryGovernorExceeded`] if scan or clock-budget limits are exceeded.
-pub fn evaluate_saved_query_with_clock(
+/// Evaluate a [`SavedQuery`] using a crate-internal elapsed-time meter for deterministic budget
+/// testing.
+pub(crate) fn evaluate_saved_query_with_clock(
     query: &SavedQuery,
     views: &[AssetQueryView<'_>],
     now_unix: u64,
@@ -1250,18 +1240,12 @@ pub fn evaluate_saved_query_with_clock(
 }
 
 /// Evaluate a [`SavedQuery`] lazily over a streaming iterator of validated [`AssetQueryView`]
-/// items using a caller-supplied elapsed-time clock.
+/// items using a crate-internal elapsed-time meter.
 ///
 /// Streaming avoids upfront tenant-wide materialization and enforces scan, duplicate-asset, and
-/// wall-clock governor bounds on every yielded view.
-///
-/// # Errors
-///
-/// Returns any error yielded by `views`, [`InventoryError::TenantMismatch`] if any view belongs
-/// to a different tenant, [`InventoryError::DuplicateEntity`] if duplicate asset views are
-/// supplied, or [`InventoryError::QueryGovernorExceeded`] if scan or clock-budget limits are
-/// exceeded.
-pub fn evaluate_saved_query_iter_with_clock<'a>(
+/// wall-clock governor bounds before every scanned view and after completion (covering empty
+/// inputs and deadline overruns on the final view).
+pub(crate) fn evaluate_saved_query_iter_with_clock<'a>(
     query: &SavedQuery,
     views: impl IntoIterator<Item = Result<AssetQueryView<'a>, InventoryError>>,
     now_unix: u64,
@@ -1303,6 +1287,8 @@ pub fn evaluate_saved_query_iter_with_clock<'a>(
             }
         }
     }
+
+    check_wall_clock_budget(elapsed(), query.limits.max_wall_clock_ms)?;
 
     Ok(QueryResult {
         query_id: query.query_id.clone(),
@@ -1378,13 +1364,14 @@ pub struct DynamicGroupDiff {
 ///
 /// Wall-clock watchdog exhaustion fails closed with [`InventoryError::QueryGovernorExceeded`]
 /// (`metric: "wall_clock_ms"`) without mutating state and should be treated by callers as a
-/// retryable transient refusal or narrowed via smaller scan bounds. Use
-/// [`evaluate_dynamic_group_with_clock`] for deterministic replay or caller-controlled clocks.
+/// retryable transient refusal or narrowed via smaller scan bounds. The monotonic timer is owned
+/// internally so callers cannot bypass the wall-clock governor, and `previous_members` is bounded
+/// to [`MAX_QUERY_RESULTS_CEILING`].
 ///
 /// # Errors
 ///
-/// Returns [`InventoryError`] if tenant, group limits, duplicate views, predicate bounds, scan
-/// limits, or wall-clock limits fail.
+/// Returns [`InventoryError`] if tenant, group limits, `previous_members` size, duplicate views,
+/// predicate bounds, scan limits, or wall-clock limits fail.
 pub fn evaluate_dynamic_group(
     group: &DynamicGroup,
     views: &[AssetQueryView<'_>],
@@ -1403,18 +1390,9 @@ pub fn evaluate_dynamic_group(
     )
 }
 
-/// Evaluate incremental membership for a [`DynamicGroup`] using a caller-supplied elapsed-time
-/// clock for deterministic replay and controlled budget enforcement.
-///
-/// `elapsed` is polled before each scanned view and compared against
-/// `group.limits.max_wall_clock_ms`, failing closed with [`InventoryError::QueryGovernorExceeded`]
-/// (`metric: "wall_clock_ms"`) once exceeded.
-///
-/// # Errors
-///
-/// Returns [`InventoryError`] if tenant, group limits, duplicate views, predicate bounds, scan
-/// limits, or clock-budget limits fail.
-pub fn evaluate_dynamic_group_with_clock(
+/// Evaluate incremental membership for a [`DynamicGroup`] using a crate-internal elapsed-time
+/// meter for deterministic budget testing.
+pub(crate) fn evaluate_dynamic_group_with_clock(
     group: &DynamicGroup,
     views: &[AssetQueryView<'_>],
     previous_members: &BTreeSet<AssetId>,
@@ -1433,13 +1411,8 @@ pub fn evaluate_dynamic_group_with_clock(
 }
 
 /// Evaluate incremental membership for a [`DynamicGroup`] lazily over a streaming iterator of
-/// validated [`AssetQueryView`] items using a caller-supplied elapsed-time clock.
-///
-/// # Errors
-///
-/// Returns any error yielded by `views`, or [`InventoryError`] if tenant, group limits,
-/// duplicate views, predicate bounds, scan limits, or clock-budget limits fail.
-pub fn evaluate_dynamic_group_iter_with_clock<'a>(
+/// validated [`AssetQueryView`] items using a crate-internal elapsed-time meter.
+pub(crate) fn evaluate_dynamic_group_iter_with_clock<'a>(
     group: &DynamicGroup,
     views: impl IntoIterator<Item = Result<AssetQueryView<'a>, InventoryError>>,
     previous_members: &BTreeSet<AssetId>,
@@ -1454,6 +1427,13 @@ pub fn evaluate_dynamic_group_iter_with_clock<'a>(
     validate_printable_bounded(&group.name, "dynamic_group.name")?;
     group.limits.validate()?;
     group.predicate.validate_bounds(&group.limits)?;
+    if previous_members.len() > MAX_QUERY_RESULTS_CEILING {
+        return Err(InventoryError::QueryGovernorExceeded {
+            metric: "previous_members",
+            limit: MAX_QUERY_RESULTS_CEILING,
+            observed: previous_members.len(),
+        });
+    }
 
     let mut members = BTreeSet::new();
     let mut excluded_passive_only = BTreeSet::new();
@@ -1500,8 +1480,23 @@ pub fn evaluate_dynamic_group_iter_with_clock<'a>(
         }
     }
 
-    let added: BTreeSet<AssetId> = members.difference(previous_members).cloned().collect();
-    let removed: BTreeSet<AssetId> = previous_members.difference(&members).cloned().collect();
+    let mut added = BTreeSet::new();
+    for asset_id in &members {
+        check_wall_clock_budget(elapsed(), group.limits.max_wall_clock_ms)?;
+        if !previous_members.contains(asset_id) {
+            added.insert(asset_id.clone());
+        }
+    }
+
+    let mut removed = BTreeSet::new();
+    for asset_id in previous_members {
+        check_wall_clock_budget(elapsed(), group.limits.max_wall_clock_ms)?;
+        if !members.contains(asset_id) {
+            removed.insert(asset_id.clone());
+        }
+    }
+
+    check_wall_clock_budget(elapsed(), group.limits.max_wall_clock_ms)?;
 
     Ok(DynamicGroupDiff {
         members,

@@ -18,6 +18,12 @@
 use core::fmt;
 
 /// Asset criticality classification governing default management posture and campaign eligibility.
+///
+/// # Closed-Set Semantics
+///
+/// This enum is intentionally closed and exhaustive across the seven regulatory and operational
+/// criticality tiers. Exhaustiveness across all seven variants is formally verified in both the
+/// kernel safety predicate and inventory safety-profile transition proofs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeviceCriticality {
     /// Standard general-purpose workstation or server.
@@ -152,6 +158,12 @@ impl fmt::Display for SafetyProperty {
 }
 
 /// Three-valued safety assertion state (missing, stale, or conflicting evidence maps to `Unknown`).
+///
+/// # Closed-Set Semantics
+///
+/// This enum is intentionally closed: safety reconciliation implements three-valued Kleene logic
+/// over `{Safe, Unsafe, Unknown}` where `Unsafe` dominates `Unknown` and `Unknown` dominates
+/// `Safe`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SafetyValue {
     /// Positively verified safe within freshness and cryptographic trust bounds.
@@ -252,6 +264,12 @@ impl fmt::Display for SafetyGateBlockReason {
 }
 
 /// Three-outcome safety evaluation result distinguishing hard blocks from unknown safety posture.
+///
+/// # Closed-Set Semantics
+///
+/// This enum is intentionally closed to the three top-level gate outcomes (`Allow`, `Blocked`,
+/// and `SafetyUnknown`). Future block or unknown diagnostics extend the `#[non_exhaustive]`
+/// [`SafetyGateBlockReason`] enum rather than adding new top-level decision states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SafetyDecision {
     /// Every required positive safety condition and execution gate succeeded.
