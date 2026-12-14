@@ -22,12 +22,14 @@ use crate::reference::{SecretMaterial, SecretProviderKind, SecretPurpose, Secret
 const MAX_MOUNT_SEGMENT_LEN: usize = 64;
 const MAX_ENDPOINT_URI_LEN: usize = 2_048;
 
-/// Cryptographically pinned TLS 1.3 endpoint metadata advertised by an [`OpenBaoTransport`]
-/// implementation and enforced by [`OpenBaoProvider`] and [`VaultCompatProvider`].
+/// Configured TLS 1.3 pinned endpoint metadata advertised by an [`OpenBaoTransport`]
+/// implementation and checked for configuration consistency by [`OpenBaoProvider`] and
+/// [`VaultCompatProvider`].
 ///
-/// Server authentication relies on TLS 1.3 and this pinned server SPKI SHA-256 digest rather than
-/// on `/v1/sys/health` JSON fields (which serve only as an advisory operational guard against
-/// cluster/version misconfiguration).
+/// Actual TLS 1.3 handshake enforcement and server CA/SPKI pin verification on the wire are
+/// performed by the concrete qualified [`OpenBaoTransport`] implementation rather than by
+/// [`PinnedTransportEndpoint`] itself or by `/v1/sys/health` JSON fields (which serve only as an
+/// advisory operational guard against cluster/version misconfiguration).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedTransportEndpoint {
     endpoint_uri: String,
@@ -63,8 +65,9 @@ impl PinnedTransportEndpoint {
         }
     }
 
-    /// Validate that this pinned transport endpoint enforces TLS 1.3 over `https://` with a
-    /// non-zero pinned SPKI SHA-256 digest.
+    /// Validate that this pinned transport endpoint metadata specifies a canonical `https://` URI
+    /// with a non-zero pinned SPKI SHA-256 digest (wire-level TLS 1.3 and SPKI pinning enforcement
+    /// is delegated to the qualified [`OpenBaoTransport`] adapter).
     ///
     /// # Errors
     ///

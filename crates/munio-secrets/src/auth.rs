@@ -1543,6 +1543,7 @@ static NEXT_VERIFIER_AUTHORITY_ID: AtomicU64 = AtomicU64::new(1);
 struct VerifierAuthorityState {
     authority_id: u64,
     clock: Arc<dyn TrustedClock>,
+    observed_clock_high_water_secs: AtomicU64,
     edit_generation: AtomicU64,
     tenant_generations: Mutex<BTreeMap<TenantId, u64>>,
     spiffe_trust_domains: Mutex<BTreeMap<String, BTreeSet<String>>>,
@@ -1552,6 +1553,10 @@ impl fmt::Debug for VerifierAuthorityState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VerifierAuthorityState")
             .field("authority_id", &self.authority_id)
+            .field(
+                "observed_clock_high_water_secs",
+                &self.observed_clock_high_water_secs,
+            )
             .field("edit_generation", &self.edit_generation)
             .field("tenant_generations", &self.tenant_generations)
             .field("spiffe_trust_domains", &self.spiffe_trust_domains)
@@ -1562,17 +1567,30 @@ impl fmt::Debug for VerifierAuthorityState {
 impl VerifierAuthorityState {
     fn new(clock: Arc<dyn TrustedClock>) -> Self {
         let authority_id = NEXT_VERIFIER_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed);
+        let initial_now_secs = clock.now_secs();
         Self {
             authority_id,
             clock,
+            observed_clock_high_water_secs: AtomicU64::new(initial_now_secs),
             edit_generation: AtomicU64::new(1),
             tenant_generations: Mutex::new(BTreeMap::new()),
             spiffe_trust_domains: Mutex::new(BTreeMap::new()),
         }
     }
 
-    fn now_secs(&self) -> u64 {
-        self.clock.now_secs()
+    /// Read the verifier's authoritative clock and monotonically advance the verifier-wide
+    /// observed high-water mark, returning `(raw_authority_now, high_water_authority_now)`.
+    ///
+    /// Evaluating both values preserves pre-issuance rejection (via `raw_authority_now`) while
+    /// preventing clock-rewind revival of leases or bootstrap capabilities that were once observed
+    /// past expiry (via `high_water_authority_now`). Only the verifier's authoritative clock ever
+    /// advances this high-water mark; untrusted caller clocks cannot poison shared verifier state.
+    fn observe_clock(&self) -> (u64, u64) {
+        let raw_now = self.clock.now_secs();
+        let prev_high_water = self
+            .observed_clock_high_water_secs
+            .fetch_max(raw_now, Ordering::AcqRel);
+        (raw_now, prev_high_water.max(raw_now))
     }
 
     fn set_spiffe_trust_domain(
@@ -1819,11 +1837,13 @@ impl TrustedBootstrapIssuer {
                 "response-wrapped token TTL must be within 1..=120 seconds",
             ));
         }
-        let authority_now_secs = self.authority_state.now_secs();
-        self.check_fresh_at(authority_now_secs)?;
+        let (authority_raw_now_secs, authority_high_water_now_secs) =
+            self.authority_state.observe_clock();
+        self.check_fresh_at(authority_raw_now_secs)?;
+        self.check_fresh_at(authority_high_water_now_secs)?;
         let caller_now_secs = clock.now_secs();
         self.check_fresh_at(caller_now_secs)?;
-        let issued_at_secs = authority_now_secs.max(caller_now_secs);
+        let issued_at_secs = authority_high_water_now_secs.max(caller_now_secs);
         let raw_expires_at_secs =
             issued_at_secs
                 .checked_add(ttl_secs)
@@ -3626,11 +3646,10 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::TenantMismatch`] if `policy.consumer_role()` is only registered
-    /// under a different tenant, or [`SecretsError::AuthPolicyViolation`],
-    /// [`SecretsError::InvalidSecretRef`], or [`SecretsError::ForbiddenCustodyDomain`] if not
-    /// registered, if a SPIFFE identity is owned by another tenant, or if policy grants are
-    /// invalid.
+    /// Returns [`SecretsError::AuthPolicyViolation`], [`SecretsError::InvalidSecretRef`], or
+    /// [`SecretsError::ForbiddenCustodyDomain`] if `policy.consumer_role()` is not registered
+    /// under `policy.tenant_id()`, if a SPIFFE identity is owned by another tenant, or if policy
+    /// grants are invalid.
     pub fn replace_approle_identity(
         &mut self,
         policy: AppRoleBootstrap,
@@ -3640,13 +3659,6 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ) -> Result<(), SecretsError> {
         let key = (policy.tenant_id().clone(), policy.consumer_role().clone());
         if !self.approle_identities.contains_key(&key) {
-            if self
-                .approle_identities
-                .keys()
-                .any(|(_, role)| role == &key.1)
-            {
-                return Err(SecretsError::TenantMismatch);
-            }
             return Err(SecretsError::AuthPolicyViolation(
                 "AppRole consumer role is not registered and cannot be replaced",
             ));
@@ -3683,9 +3695,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::TenantMismatch`] if `consumer_role` is only registered under a
-    /// different tenant, or [`SecretsError::AuthPolicyViolation`] if `consumer_role` is not
-    /// currently registered.
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `consumer_role` is not currently
+    /// registered under `tenant_id`.
     pub fn remove_approle_identity(
         &mut self,
         tenant_id: &TenantId,
@@ -3693,13 +3704,6 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ) -> Result<(), SecretsError> {
         let key = (tenant_id.clone(), consumer_role.clone());
         if !self.approle_identities.contains_key(&key) {
-            if self
-                .approle_identities
-                .keys()
-                .any(|(_, role)| role == consumer_role)
-            {
-                return Err(SecretsError::TenantMismatch);
-            }
             return Err(SecretsError::AuthPolicyViolation(
                 "AppRole consumer role is not registered and cannot be removed",
             ));
@@ -3717,13 +3721,6 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ) -> Result<&RegisteredAppRole, SecretsError> {
         let key = (issuer.tenant_id().clone(), consumer_role.clone());
         let Some(registered) = self.approle_identities.get(&key) else {
-            if self
-                .approle_identities
-                .keys()
-                .any(|(_, role)| role == consumer_role)
-            {
-                return Err(SecretsError::TenantMismatch);
-            }
             return Err(SecretsError::AuthPolicyViolation(
                 "AppRole consumer role is not registered with this verifier",
             ));
@@ -3796,8 +3793,9 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::LeaseExpired`], [`SecretsError::TenantMismatch`], or
-    /// [`SecretsError::AuthPolicyViolation`] on any failed check.
+    /// Returns [`SecretsError::LeaseExpired`] or [`SecretsError::AuthPolicyViolation`] on any
+    /// failed check (unregistered roles across tenants fail uniformly with
+    /// [`SecretsError::AuthPolicyViolation`] to avoid cross-tenant role-existence disclosure).
     pub fn authorize_bootstrap_issuer(
         &self,
         auth: VerifiedWorkloadAuth,
@@ -3828,19 +3826,15 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             .ok_or(SecretsError::AuthPolicyViolation(
                 "bootstrap issuer capability expiry timestamp overflow",
             ))?;
-        let now_secs = self.clock.now_secs();
-        if now_secs < auth.authenticated_at_secs || now_secs >= expires_at_secs {
+        let (raw_now_secs, high_water_now_secs) = self.authority_state.observe_clock();
+        if raw_now_secs < auth.authenticated_at_secs
+            || raw_now_secs >= expires_at_secs
+            || high_water_now_secs >= expires_at_secs
+        {
             return Err(SecretsError::LeaseExpired);
         }
         let key = (auth.tenant_id.clone(), consumer_role.clone());
         let Some(registered) = self.approle_identities.get(&key) else {
-            if self
-                .approle_identities
-                .keys()
-                .any(|(_, role)| role == consumer_role)
-            {
-                return Err(SecretsError::TenantMismatch);
-            }
             return Err(SecretsError::AuthPolicyViolation(
                 "AppRole consumer role is not registered with this verifier",
             ));
@@ -4197,13 +4191,6 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 //    a valid bootstrap SecretID.
                 let approle_key = (tenant_id.clone(), principal_id.clone());
                 let Some(registered) = self.approle_identities.get(&approle_key) else {
-                    if self
-                        .approle_identities
-                        .keys()
-                        .any(|(_, role)| role == &principal_id)
-                    {
-                        return Err(SecretsError::TenantMismatch);
-                    }
                     return Err(SecretsError::AuthPolicyViolation(
                         "AppRole consumer role is not registered with a verifier-owned policy",
                     ));
@@ -5420,8 +5407,14 @@ impl IssuedLease {
         new_ttl_secs: u64,
         policy: LeaseRenewalPolicy,
     ) -> Result<(), SecretsError> {
+        let (authority_raw_now_secs, authority_high_water_now_secs) =
+            self.authority_state.observe_clock();
         let now_secs = reauth.authenticated_at_secs;
-        for check_secs in [self.authority_state.now_secs(), now_secs] {
+        for check_secs in [
+            authority_raw_now_secs,
+            authority_high_water_now_secs,
+            now_secs,
+        ] {
             match self.state_at(check_secs) {
                 LeaseState::Revoked => return Err(SecretsError::LeaseRevoked),
                 LeaseState::Expired => return Err(SecretsError::LeaseExpired),
@@ -5625,7 +5618,13 @@ impl WorkloadCallerContext {
         secret_ref: &SecretRef,
         clock: &dyn TrustedClock,
     ) -> Result<(), SecretsError> {
-        for now_secs in [self.lease.authority_state.now_secs(), clock.now_secs()] {
+        let (authority_raw_now_secs, authority_high_water_now_secs) =
+            self.lease.authority_state.observe_clock();
+        for now_secs in [
+            authority_raw_now_secs,
+            authority_high_water_now_secs,
+            clock.now_secs(),
+        ] {
             match self.lease.state_at(now_secs) {
                 LeaseState::Revoked => return Err(SecretsError::LeaseRevoked),
                 LeaseState::Expired => return Err(SecretsError::LeaseExpired),
@@ -5671,7 +5670,13 @@ impl WorkloadCallerContext {
         spiffe_id: &ParsedSpiffeId,
         clock: &dyn TrustedClock,
     ) -> Result<(), SecretsError> {
-        for now_secs in [self.lease.authority_state.now_secs(), clock.now_secs()] {
+        let (authority_raw_now_secs, authority_high_water_now_secs) =
+            self.lease.authority_state.observe_clock();
+        for now_secs in [
+            authority_raw_now_secs,
+            authority_high_water_now_secs,
+            clock.now_secs(),
+        ] {
             match self.lease.state_at(now_secs) {
                 LeaseState::Revoked => return Err(SecretsError::LeaseRevoked),
                 LeaseState::Expired => return Err(SecretsError::LeaseExpired),
@@ -8221,8 +8226,9 @@ mod unit_tests {
         )?;
         assert_eq!(verified_b.tenant_id(), &tenant_b);
 
-        // Removing tenant B leaves tenant A intact; attempting to replace or remove an unregistered
-        // tenant C for the same consumer_role returns TenantMismatch.
+        // Removing tenant B leaves tenant A intact; attempting to replace, remove, or authorize
+        // an unregistered tenant C for the same consumer_role returns uniform tenant-local
+        // `AuthPolicyViolation` without leaking whether another tenant registered that role name.
         verifier.remove_approle_identity(&tenant_b, &shared_consumer)?;
         assert_eq!(
             verifier.tenant_trust_policy_generation(&tenant_a)?,
@@ -8247,15 +8253,19 @@ mod unit_tests {
                     BTreeSet::from(["tenant-c/db".to_owned()]),
                 )
                 .err(),
-            Some(SecretsError::TenantMismatch)
+            Some(SecretsError::AuthPolicyViolation(
+                "AppRole consumer role is not registered and cannot be replaced",
+            ))
         );
         assert_eq!(
             verifier
                 .remove_approle_identity(&tenant_c, &shared_consumer)
                 .err(),
-            Some(SecretsError::TenantMismatch)
+            Some(SecretsError::AuthPolicyViolation(
+                "AppRole consumer role is not registered and cannot be removed",
+            ))
         );
-        // Cross-tenant authorize_bootstrap_issuer also returns TenantMismatch.
+        // Cross-tenant authorize_bootstrap_issuer also returns uniform tenant-local error.
         let auth_c = VerifiedWorkloadAuth {
             tenant_id: tenant_c,
             principal_id: issuer_b,
@@ -8273,7 +8283,9 @@ mod unit_tests {
             verifier
                 .authorize_bootstrap_issuer(auth_c, &shared_consumer)
                 .err(),
-            Some(SecretsError::TenantMismatch)
+            Some(SecretsError::AuthPolicyViolation(
+                "AppRole consumer role is not registered with this verifier",
+            ))
         );
 
         Ok(())
@@ -8667,40 +8679,251 @@ mod unit_tests {
         let peer_b = ObservedPeerIp::from_transport_peer(IpAddr::V4(Ipv4Addr::new(10, 41, 1, 9)))?;
 
         // Presenting a live wrapped token for `(tenant_b, shared_consumer)` while `shared_consumer`
-        // is registered ONLY under `tenant_a` returns `TenantMismatch`.
+        // is registered ONLY under `tenant_a` returns the exact same tenant-local
+        // `AuthPolicyViolation` as a globally unregistered role, preventing cross-tenant role
+        // existence enumeration.
+        let err_other_tenant_role = verifier
+            .authenticate(
+                WorkloadIdentityCredential::AppRole {
+                    source_ip: peer_b,
+                    wrapped_secret_id: &wrapped_b_shared,
+                    expected_issuer: &issuer_b,
+                },
+                tenant_b,
+                shared_consumer,
+            )
+            .err();
         assert_eq!(
-            verifier
-                .authenticate(
-                    WorkloadIdentityCredential::AppRole {
-                        source_ip: peer_b,
-                        wrapped_secret_id: &wrapped_b_shared,
-                        expected_issuer: &issuer_b,
-                    },
-                    tenant_b,
-                    shared_consumer,
-                )
-                .err(),
-            Some(SecretsError::TenantMismatch)
-        );
-
-        // Presenting a live wrapped token for `(tenant_a, ephemeral_consumer)` while another role
-        // (`shared_consumer`) is registered returns `AuthPolicyViolation`, NOT `TenantMismatch`.
-        assert_eq!(
-            verifier
-                .authenticate(
-                    WorkloadIdentityCredential::AppRole {
-                        source_ip: peer_a,
-                        wrapped_secret_id: &wrapped_ephemeral,
-                        expected_issuer: &issuer_a,
-                    },
-                    tenant_a,
-                    ephemeral_consumer,
-                )
-                .err(),
+            err_other_tenant_role,
             Some(SecretsError::AuthPolicyViolation(
                 "AppRole consumer role is not registered with a verifier-owned policy",
             ))
         );
+
+        // Presenting a live wrapped token for `(tenant_a, ephemeral_consumer)` while another role
+        // (`shared_consumer`) is registered returns the identical `AuthPolicyViolation`.
+        let err_unregistered_role = verifier
+            .authenticate(
+                WorkloadIdentityCredential::AppRole {
+                    source_ip: peer_a,
+                    wrapped_secret_id: &wrapped_ephemeral,
+                    expected_issuer: &issuer_a,
+                },
+                tenant_a,
+                ephemeral_consumer,
+            )
+            .err();
+        assert_eq!(err_unregistered_role, err_other_tenant_role);
+
+        Ok(())
+    }
+
+    #[test]
+    fn authority_clock_high_water_blocks_double_clock_rewind_revival()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let issuer = PrincipalId::parse("0193a8b2-7c4d-7e01-8a9b-111111111111")?;
+        let consumer = PrincipalId::parse("0193a8b2-7c4d-7e01-8a9b-222222222222")?;
+        let spiffe = ParsedSpiffeId::parse("spiffe://munio.example/ns/prod/sa/api")?;
+        let secret_ref = SecretRef::new(
+            crate::reference::SecretProviderKind::OpenBao,
+            tenant.clone(),
+            SecretPurpose::DatabaseCredential,
+            "tenant-a/db/main",
+            None,
+        )?;
+        let entropy = CounterEntropy(Mutex::new(0x41));
+
+        // 1. Untrusted caller clock jump must NOT poison shared verifier high-water mark,
+        //    and pre-issuance authority clock rewind must still fail closed.
+        {
+            let auth_clock = AtomicClock::new(10_000);
+            let wrap_store = InMemoryWrapStore::new(&auth_clock);
+            let mut verifier = CryptographicWorkloadVerifier::new(
+                &NoopSignatureVerifier,
+                &wrap_store,
+                Arc::new(auth_clock.clone()),
+            );
+            let domain_cfg = SpiffeTrustDomainConfig::new(
+                Sha256Digest::from_bytes([0x11; 32]),
+                BTreeSet::from([PkiSignatureAlgorithm::Ed25519]),
+                BTreeSet::from(["/ns/prod".to_owned()]),
+                600,
+            )?;
+            verifier.register_spiffe_trust_domain("munio.example", domain_cfg)?;
+            let auth = VerifiedWorkloadAuth {
+                tenant_id: tenant.clone(),
+                principal_id: issuer.clone(),
+                authenticated_at_secs: 10_000,
+                max_token_ttl_secs: 120,
+                auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
+                authenticated_spiffe_id: Some(spiffe.clone()),
+                authorized_spiffe_ids: BTreeSet::from([spiffe.clone()]),
+                allowed_purposes: BTreeSet::from([
+                    SecretPurpose::DatabaseCredential,
+                    SecretPurpose::TransportPki,
+                ]),
+                allowed_path_prefixes: BTreeSet::from(["tenant-a/db".to_owned()]),
+                trust_policy_generation: verifier.tenant_trust_policy_generation(&tenant)?,
+                authority_state: Arc::clone(&verifier.authority_state),
+            };
+            let lease = IssuedLease::issue_with_max_lifetime(auth, "lease-hw-1", 60, 600)?;
+            let caller = WorkloadCallerContext::from_lease(
+                lease,
+                BTreeSet::from([
+                    SecretPurpose::DatabaseCredential,
+                    SecretPurpose::TransportPki,
+                ]),
+                BTreeSet::from(["tenant-a/db".to_owned()]),
+            )?;
+            // Untrusted caller clock past expiry fails that call without poisoning verifier state.
+            assert_eq!(
+                caller.enforce_access(&secret_ref, &TestClock(10_100)).err(),
+                Some(SecretsError::LeaseExpired)
+            );
+            assert!(
+                caller
+                    .enforce_access(&secret_ref, &TestClock(10_010))
+                    .is_ok()
+            );
+
+            // Pre-issuance authority clock rewind still fails closed via raw authority clock.
+            auth_clock.set(9_999);
+            assert_eq!(
+                caller.enforce_access(&secret_ref, &TestClock(10_010)).err(),
+                Some(SecretsError::LeaseExpired)
+            );
+            auth_clock.set(10_010);
+            assert!(
+                caller
+                    .enforce_access(&secret_ref, &TestClock(10_010))
+                    .is_ok()
+            );
+
+            // Advance authority clock past expiry (10_060) and observe expiry via enforce_access.
+            auth_clock.set(10_060);
+            assert_eq!(
+                caller.enforce_access(&secret_ref, &TestClock(10_060)).err(),
+                Some(SecretsError::LeaseExpired)
+            );
+
+            // Rewind BOTH authority clock and caller clock back inside [10_000, 10_060):
+            // enforce_access, enforce_svid_issuance, and renew_with_policy MUST all stay expired.
+            auth_clock.set(10_020);
+            let rewound_caller = TestClock(10_020);
+            assert_eq!(
+                caller.enforce_access(&secret_ref, &rewound_caller).err(),
+                Some(SecretsError::LeaseExpired)
+            );
+            assert_eq!(
+                caller
+                    .enforce_svid_issuance(&tenant, &spiffe, &rewound_caller)
+                    .err(),
+                Some(SecretsError::LeaseExpired)
+            );
+            let mut rewound_lease = caller.lease().clone();
+            let reauth = VerifiedWorkloadAuth {
+                tenant_id: tenant.clone(),
+                principal_id: issuer.clone(),
+                authenticated_at_secs: 10_020,
+                max_token_ttl_secs: 120,
+                auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
+                authenticated_spiffe_id: Some(spiffe.clone()),
+                authorized_spiffe_ids: BTreeSet::from([spiffe]),
+                allowed_purposes: BTreeSet::from([
+                    SecretPurpose::DatabaseCredential,
+                    SecretPurpose::TransportPki,
+                ]),
+                allowed_path_prefixes: BTreeSet::from(["tenant-a/db".to_owned()]),
+                trust_policy_generation: verifier.tenant_trust_policy_generation(&tenant)?,
+                authority_state: Arc::clone(&verifier.authority_state),
+            };
+            assert_eq!(
+                rewound_lease
+                    .renew_with_policy(reauth, 60, LeaseRenewalPolicy::SameAuthClassOnly)
+                    .err(),
+                Some(SecretsError::LeaseExpired)
+            );
+        }
+
+        // 2. Bootstrap issuer authorization & wrapped token issuance also block double-clock rewind.
+        {
+            let auth_clock = AtomicClock::new(20_000);
+            let wrap_store = InMemoryWrapStore::new(&auth_clock);
+            let mut verifier = CryptographicWorkloadVerifier::new(
+                &NoopSignatureVerifier,
+                &wrap_store,
+                Arc::new(auth_clock.clone()),
+            );
+            let policy = AppRoleBootstrap::new(
+                tenant.clone(),
+                issuer.clone(),
+                consumer.clone(),
+                300,
+                1,
+                600,
+                BTreeSet::from(["10.50.0.0/16".to_owned()]),
+            )?;
+            verifier.register_approle_identity(
+                policy,
+                BTreeSet::new(),
+                BTreeSet::from([SecretPurpose::DatabaseCredential]),
+                BTreeSet::from(["tenant-a/db".to_owned()]),
+            )?;
+            let policy_gen = verifier.tenant_trust_policy_generation(&tenant)?;
+            let cap_auth = VerifiedWorkloadAuth {
+                tenant_id: tenant.clone(),
+                principal_id: issuer.clone(),
+                authenticated_at_secs: 20_000,
+                max_token_ttl_secs: 60,
+                auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
+                authenticated_spiffe_id: None,
+                authorized_spiffe_ids: BTreeSet::new(),
+                allowed_purposes: BTreeSet::from([SecretPurpose::DatabaseCredential]),
+                allowed_path_prefixes: BTreeSet::from(["tenant-a/db".to_owned()]),
+                trust_policy_generation: policy_gen,
+                authority_state: Arc::clone(&verifier.authority_state),
+            };
+            let cap = verifier.authorize_bootstrap_issuer(cap_auth, &consumer)?;
+
+            // Advance authority clock past capability expiry (20_060), observe expiry, then rewind.
+            auth_clock.set(20_060);
+            let payload_1 = SecretMaterial::from_secret_vec(SecretVec::new(b"s1".to_vec()))?;
+            assert_eq!(
+                verifier
+                    .issue_wrapped_bootstrap_token(&cap, &consumer, &entropy, 30, payload_1)
+                    .err(),
+                Some(SecretsError::LeaseExpired)
+            );
+
+            auth_clock.set(20_010);
+            let payload_2 = SecretMaterial::from_secret_vec(SecretVec::new(b"s2".to_vec()))?;
+            assert_eq!(
+                verifier
+                    .issue_wrapped_bootstrap_token(&cap, &consumer, &entropy, 30, payload_2)
+                    .err(),
+                Some(SecretsError::LeaseExpired)
+            );
+            let rewound_auth = VerifiedWorkloadAuth {
+                tenant_id: tenant,
+                principal_id: issuer,
+                authenticated_at_secs: 20_000,
+                max_token_ttl_secs: 60,
+                auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
+                authenticated_spiffe_id: None,
+                authorized_spiffe_ids: BTreeSet::new(),
+                allowed_purposes: BTreeSet::from([SecretPurpose::DatabaseCredential]),
+                allowed_path_prefixes: BTreeSet::from(["tenant-a/db".to_owned()]),
+                trust_policy_generation: policy_gen,
+                authority_state: Arc::clone(&verifier.authority_state),
+            };
+            assert_eq!(
+                verifier
+                    .authorize_bootstrap_issuer(rewound_auth, &consumer)
+                    .err(),
+                Some(SecretsError::LeaseExpired)
+            );
+        }
 
         Ok(())
     }

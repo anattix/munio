@@ -336,7 +336,22 @@ mod tests {
                 key.push(1);
                 key.extend_from_slice(ctx);
             }
-            hmac_sha512(&key, message).map_or_else(|_| vec![0u8; 64], |mac| mac.as_slice().to_vec())
+            let base = hmac_sha512(&key, message)
+                .map_or_else(|_| vec![0u8; 64], |mac| mac.as_slice().to_vec());
+            let target_len = match algorithm {
+                "ml-dsa-65" => 3_309,
+                "ml-dsa-87" => 4_627,
+                _ => 64,
+            };
+            if target_len == base.len() {
+                return base;
+            }
+            let mut out = Vec::with_capacity(target_len);
+            while out.len() < target_len {
+                let take = (target_len - out.len()).min(base.len());
+                out.extend_from_slice(&base[..take]);
+            }
+            out
         }
     }
 
@@ -3461,14 +3476,14 @@ mod tests {
 
         // Mismatched or zero expected_revision rejected fail-closed before decryption.
         assert!(matches!(
-            ring.unwrap_object(&aead, &wrapped, 0),
+            ring.unwrap_object(&aead, &wrapped, "obj-1", PayloadClass::Unprotected, 0),
             Err(SecretsError::StorageRevisionConflict(_))
         ));
         assert!(matches!(
-            ring.unwrap_object(&aead, &wrapped, 2),
+            ring.unwrap_object(&aead, &wrapped, "obj-1", PayloadClass::Unprotected, 2),
             Err(SecretsError::StorageRevisionConflict(_))
         ));
-        let opened = ring.unwrap_object(&aead, &wrapped, 1)?;
+        let opened = ring.unwrap_object(&aead, &wrapped, "obj-1", PayloadClass::Unprotected, 1)?;
         assert_eq!(opened.expose_bytes(), b"artifact-index-payload");
 
         // All-zero entropy and failing entropy rejected fail-closed; immutable &self wrapping
@@ -3534,26 +3549,52 @@ mod tests {
         assert_eq!(ring.version_state(1), Some(KeyLifecycleState::DecryptOnly));
         assert_eq!(ring.version_state(2), Some(KeyLifecycleState::Active));
 
-        let rewrapped = ring.rewrap_dek(&aead, &entropy, &ring_clock, &wrapped, 1)?;
+        let rewrapped = ring.rewrap_dek(
+            &aead,
+            &entropy,
+            &ring_clock,
+            &wrapped,
+            "obj-1",
+            PayloadClass::Unprotected,
+            1,
+        )?;
         assert_eq!(rewrapped.kek_version(), 2);
         assert_eq!(rewrapped.object_revision(), 1);
         assert_ne!(rewrapped.dek_wrap_salt(), wrapped.dek_wrap_salt());
         assert_eq!(rewrapped.ciphertext(), wrapped.ciphertext());
         assert_eq!(rewrapped.object_nonce(), wrapped.object_nonce());
         assert_eq!(rewrapped.object_tag(), wrapped.object_tag());
-        let opened_rewrapped = ring.unwrap_object(&aead, &rewrapped, 1)?;
+        let opened_rewrapped =
+            ring.unwrap_object(&aead, &rewrapped, "obj-1", PayloadClass::Unprotected, 1)?;
         assert_eq!(opened_rewrapped.expose_bytes(), b"artifact-index-payload");
 
         // Re-encrypt advances object_revision and changes ciphertext (rejecting wrong expected_revision).
         assert!(matches!(
-            ring.reencrypt_object(&aead, &entropy, &ring_clock, &rewrapped, 2),
+            ring.reencrypt_object(
+                &aead,
+                &entropy,
+                &ring_clock,
+                &rewrapped,
+                "obj-1",
+                PayloadClass::Unprotected,
+                2,
+            ),
             Err(SecretsError::StorageRevisionConflict(_))
         ));
-        let reencrypted = ring.reencrypt_object(&aead, &entropy, &ring_clock, &rewrapped, 1)?;
+        let reencrypted = ring.reencrypt_object(
+            &aead,
+            &entropy,
+            &ring_clock,
+            &rewrapped,
+            "obj-1",
+            PayloadClass::Unprotected,
+            1,
+        )?;
         assert_eq!(reencrypted.object_revision(), 2);
         assert_eq!(reencrypted.kek_version(), 2);
         assert_ne!(reencrypted.ciphertext(), rewrapped.ciphertext());
-        let opened_reenc = ring.unwrap_object(&aead, &reencrypted, 2)?;
+        let opened_reenc =
+            ring.unwrap_object(&aead, &reencrypted, "obj-1", PayloadClass::Unprotected, 2)?;
         assert_eq!(opened_reenc.expose_bytes(), b"artifact-index-payload");
 
         // Advance min_decryption_version to 2 via signed authorization; v1 object fails closed.
@@ -3670,7 +3711,8 @@ mod tests {
             Err(SecretsError::KeyVersionUnavailable(3))
         );
         assert_eq!(
-            ring.unwrap_object(&aead, &wrapped, 1).err(),
+            ring.unwrap_object(&aead, &wrapped, "obj-1", PayloadClass::Unprotected, 1)
+                .err(),
             Some(SecretsError::KeyVersionUnavailable(1))
         );
 
@@ -3694,7 +3736,7 @@ mod tests {
             true,
             &approver_sk,
         )?;
-        let destroy_clock = FixedClock::new(TEST_ISSUED_AT + 10);
+        let destroy_clock = FixedClock::new(TEST_ISSUED_AT);
         assert!(matches!(
             ring.destroy_version(
                 2,
@@ -3885,7 +3927,8 @@ mod tests {
             Err(SecretsError::KeyVersionDestroyed(1))
         );
         assert_eq!(
-            ring.unwrap_object(&aead, &wrapped, 1).err(),
+            ring.unwrap_object(&aead, &wrapped, "obj-1", PayloadClass::Unprotected, 1)
+                .err(),
             Some(SecretsError::KeyVersionDestroyed(1))
         );
 
@@ -3899,7 +3942,9 @@ mod tests {
             &ring_clock,
         )?;
         assert_eq!(
-            other_ring.unwrap_object(&aead, &reencrypted, 2).err(),
+            other_ring
+                .unwrap_object(&aead, &reencrypted, "obj-1", PayloadClass::Unprotected, 2)
+                .err(),
             Some(SecretsError::TenantMismatch)
         );
 
@@ -4135,7 +4180,13 @@ mod tests {
             wrapped_prot.protected_envelope_digest(),
             Some(verified_ta.envelope_digest())
         );
-        let opened_prot = ring.unwrap_object(&aead, &wrapped_prot, 1)?;
+        let opened_prot = ring.unwrap_object(
+            &aead,
+            &wrapped_prot,
+            "escrow-obj-1",
+            PayloadClass::EscrowSecret,
+            1,
+        )?;
         assert_eq!(opened_prot.expose_bytes(), verified_ta.canonical_bytes());
 
         let _v2 = ring.rotate(Box::new(SecretBytes::from_array([0x66; 32])), &ring_clock)?;
@@ -4143,7 +4194,7 @@ mod tests {
         let (approver_sk, approver_pk) = test_cosign_keypair(sig_suite, "approver-k", 0x35);
         let approver_authority =
             build_destruction_authority(ta.clone(), sig_suite, approver_pk, 0x63)?;
-        let destroy_clock = FixedClock::new(TEST_ISSUED_AT + 10);
+        let destroy_clock = FixedClock::new(TEST_ISSUED_AT);
         let approval_v1 = sign_destruction_approval(
             &ta,
             ring.ring_genesis_fingerprint(),
@@ -4188,25 +4239,54 @@ mod tests {
             Err(SecretsError::KeyRetirementUnapproved(_))
         ));
 
-        let rewrapped_prot = ring.rewrap_dek(&aead, &entropy, &ring_clock, &wrapped_prot, 1)?;
+        let rewrapped_prot = ring.rewrap_dek(
+            &aead,
+            &entropy,
+            &ring_clock,
+            &wrapped_prot,
+            "escrow-obj-1",
+            PayloadClass::EscrowSecret,
+            1,
+        )?;
         assert_eq!(rewrapped_prot.kek_version(), 2);
         assert_eq!(
             rewrapped_prot.protected_envelope_digest(),
             Some(verified_ta.envelope_digest())
         );
         assert_eq!(
-            ring.unwrap_object(&aead, &rewrapped_prot, 1)?
-                .expose_bytes(),
+            ring.unwrap_object(
+                &aead,
+                &rewrapped_prot,
+                "escrow-obj-1",
+                PayloadClass::EscrowSecret,
+                1,
+            )?
+            .expose_bytes(),
             verified_ta.canonical_bytes()
         );
-        let reenc_prot = ring.reencrypt_object(&aead, &entropy, &ring_clock, &rewrapped_prot, 1)?;
+        let reenc_prot = ring.reencrypt_object(
+            &aead,
+            &entropy,
+            &ring_clock,
+            &rewrapped_prot,
+            "escrow-obj-1",
+            PayloadClass::EscrowSecret,
+            1,
+        )?;
         assert_eq!(reenc_prot.object_revision(), 2);
         assert_eq!(
             reenc_prot.protected_envelope_digest(),
             Some(verified_ta.envelope_digest())
         );
         assert_eq!(
-            ring.unwrap_object(&aead, &reenc_prot, 2)?.expose_bytes(),
+            ring.unwrap_object(
+                &aead,
+                &reenc_prot,
+                "escrow-obj-1",
+                PayloadClass::EscrowSecret,
+                2,
+            )?
+            .expose_bytes(),
             verified_ta.canonical_bytes()
         );
 
@@ -4242,7 +4322,13 @@ mod tests {
             &ring_clock,
         )?;
         assert!(matches!(
-            sibling_ring.unwrap_object(&aead, &reenc_prot, 2),
+            sibling_ring.unwrap_object(
+                &aead,
+                &reenc_prot,
+                "escrow-obj-1",
+                PayloadClass::EscrowSecret,
+                2,
+            ),
             Err(SecretsError::StorageIntegrityFailure(_))
         ));
         let v1_only_ring = StorageKekRing::new(
@@ -4255,7 +4341,15 @@ mod tests {
             &ring_clock,
         )?;
         assert_eq!(
-            v1_only_ring.unwrap_object(&aead, &reenc_prot, 2).err(),
+            v1_only_ring
+                .unwrap_object(
+                    &aead,
+                    &reenc_prot,
+                    "escrow-obj-1",
+                    PayloadClass::EscrowSecret,
+                    2,
+                )
+                .err(),
             Some(SecretsError::KeyVersionUnavailable(2))
         );
 
@@ -4290,20 +4384,40 @@ mod tests {
                 &entropy,
                 &ring_clock,
                 &reenc_prot,
-                2
+                "escrow-obj-1",
+                PayloadClass::EscrowSecret,
+                2,
             ),
             Err(SecretsError::StorageIntegrityFailure(_))
         ));
         assert!(matches!(
-            ring.unwrap_object(&FailingAead::new(0, 1, false), &reenc_prot, 2),
+            ring.unwrap_object(
+                &FailingAead::new(0, 1, false),
+                &reenc_prot,
+                "escrow-obj-1",
+                PayloadClass::EscrowSecret,
+                2,
+            ),
             Err(SecretsError::StorageIntegrityFailure(_))
         ));
         assert!(matches!(
-            ring.unwrap_object(&FailingAead::new(0, 2, false), &reenc_prot, 2),
+            ring.unwrap_object(
+                &FailingAead::new(0, 2, false),
+                &reenc_prot,
+                "escrow-obj-1",
+                PayloadClass::EscrowSecret,
+                2,
+            ),
             Err(SecretsError::StorageIntegrityFailure(_))
         ));
         assert!(matches!(
-            ring.unwrap_object(&FailingAead::new(0, 0, true), &reenc_prot, 2),
+            ring.unwrap_object(
+                &FailingAead::new(0, 0, true),
+                &reenc_prot,
+                "escrow-obj-1",
+                PayloadClass::EscrowSecret,
+                2,
+            ),
             Err(SecretsError::StorageIntegrityFailure(_))
         ));
         Ok(())
@@ -6264,12 +6378,12 @@ mod tests {
             bad_spki_unused,
             attrs.clone(),
         ]);
-        let bad_csr_1 = der_seq(&[bad_cri_1, der_alg_ed25519(), der_bit_string(0, &[0x11; 16])]);
+        let bad_csr_1 = der_seq(&[bad_cri_1, der_alg_ed25519(), der_bit_string(0, &[0x11; 64])]);
         assert!(parse_pkcs10_csr(&bad_csr_1).is_err());
 
         let bad_spki_empty = der_seq(&[der_alg_ed25519(), der_bit_string(0, &[])]);
         let bad_cri_2 = der_seq(&[der_int(&[0x00]), der_seq(&[]), bad_spki_empty, attrs]);
-        let bad_csr_2 = der_seq(&[bad_cri_2, der_alg_ed25519(), der_bit_string(0, &[0x11; 16])]);
+        let bad_csr_2 = der_seq(&[bad_cri_2, der_alg_ed25519(), der_bit_string(0, &[0x11; 64])]);
         assert!(parse_pkcs10_csr(&bad_csr_2).is_err());
 
         // SPIFFE trust-domain and path exact boundaries.
@@ -12735,7 +12849,7 @@ mod tests {
                 workload.clone(),
             ),
             Err(SecretsError::AuthPolicyViolation(
-                "leaf certificate must not reuse the issuing CA public key"
+                "leaf certificate must not reuse any CA public key in the chain"
             ))
         ));
 
@@ -12868,7 +12982,7 @@ mod tests {
                 workload.clone(),
             ),
             Err(SecretsError::AuthPolicyViolation(
-                "CA chain link must not reuse identical SubjectPublicKeyInfo"
+                "CA chain certificates must not reuse identical SubjectPublicKeyInfo"
             ))
         ));
 
@@ -14135,29 +14249,57 @@ mod tests {
         let dec_v2 = WrappedStorageObject::decode_canonical(&raw_v2)?;
         let dec_v3 = WrappedStorageObject::decode_canonical(&raw_v3)?;
         assert_eq!(
-            restored.unwrap_object(&TestAead, &dec_v1, 1).err(),
+            restored
+                .unwrap_object(&TestAead, &dec_v1, "obj/v1", PayloadClass::Unprotected, 1)
+                .err(),
             Some(SecretsError::KeyVersionDestroyed(1))
         );
         assert_eq!(
             restored
-                .unwrap_object(&TestAead, &dec_v2, 1)?
+                .unwrap_object(&TestAead, &dec_v2, "obj/v2", PayloadClass::Unprotected, 1)?
                 .expose_bytes(),
             b"v2-data"
         );
         let post_destroy_clock = FixedClock::new(TEST_ISSUED_AT + 10);
-        let recovered_v3 = restored.unwrap_object(&TestAead, &dec_v3, 1)?;
+        let recovered_v3 = restored.unwrap_object(
+            &TestAead,
+            &dec_v3,
+            "obj/v3-cred",
+            PayloadClass::EscrowSecret,
+            1,
+        )?;
         assert_eq!(recovered_v3.expose_bytes(), protected_env.canonical_bytes());
-        let rewrapped =
-            restored.rewrap_dek(&TestAead, &entropy, &post_destroy_clock, &dec_v2, 1)?;
+        let rewrapped = restored.rewrap_dek(
+            &TestAead,
+            &entropy,
+            &post_destroy_clock,
+            &dec_v2,
+            "obj/v2",
+            PayloadClass::Unprotected,
+            1,
+        )?;
         assert_eq!(rewrapped.kek_version(), 3);
         assert_eq!(
             restored
-                .unwrap_object(&TestAead, &rewrapped, 1)?
+                .unwrap_object(
+                    &TestAead,
+                    &rewrapped,
+                    "obj/v2",
+                    PayloadClass::Unprotected,
+                    1,
+                )?
                 .expose_bytes(),
             b"v2-data"
         );
-        let reencrypted =
-            restored.reencrypt_object(&TestAead, &entropy, &post_destroy_clock, &dec_v2, 1)?;
+        let reencrypted = restored.reencrypt_object(
+            &TestAead,
+            &entropy,
+            &post_destroy_clock,
+            &dec_v2,
+            "obj/v2",
+            PayloadClass::Unprotected,
+            1,
+        )?;
         assert_eq!(reencrypted.kek_version(), 3);
         assert_eq!(reencrypted.object_revision(), 2);
         assert_eq!(restored.rotate(kek4(), &post_destroy_clock)?, 4);
@@ -16094,9 +16236,13 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             issuer_role.clone(),
             TEST_ISSUED_AT,
         )?;
+        // Cross-tenant role mismatch fails uniformly with AuthPolicyViolation to prevent
+        // leaking whether `consumer_role` exists under another tenant.
         assert!(matches!(
             verifier.authorize_bootstrap_issuer(wrong_tenant_witness, &consumer_role),
-            Err(SecretsError::TenantMismatch)
+            Err(SecretsError::AuthPolicyViolation(
+                "AppRole consumer role is not registered with this verifier"
+            ))
         ));
         let wrong_role_witness = oidc_auth_on_verifier(
             &mut verifier,
@@ -16681,7 +16827,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             Err(SecretsError::KeyRetirementUnapproved(_))
         ));
 
-        // Not-yet-valid and expired approval windows fail closed.
+        // Not-yet-valid and expired approval windows fail closed (keeping ring clock monotonic).
         let valid_v1_approval = sign_destruction_approval_full(
             &tenant,
             TEST_RING_INSTANCE_ID,
@@ -16690,7 +16836,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             1,
             3,
             "chg-replay-001",
-            TEST_ISSUED_AT,
+            TEST_ISSUED_AT + 20,
             TEST_ISSUED_AT + 600,
             true,
             true,
@@ -16709,24 +16855,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 &approver_authority,
                 1,
                 &HmacSignatureVerifier,
-                &FixedClock::new(TEST_ISSUED_AT - 1),
-            ),
-            Err(SecretsError::KeyRetirementUnapproved(_))
-        ));
-        assert!(matches!(
-            ring.destroy_version(
-                1,
-                &valid_v1_approval,
-                CryptoProfile::HybridDefenseInDepth,
-                sig_suite,
-                0,
-                None,
-                None,
-                None,
-                &approver_authority,
-                1,
-                &HmacSignatureVerifier,
-                &FixedClock::new(TEST_ISSUED_AT + 600),
+                &FixedClock::new(TEST_ISSUED_AT + 10),
             ),
             Err(SecretsError::KeyRetirementUnapproved(_))
         ));
@@ -16744,7 +16873,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             &approver_authority,
             1,
             &HmacSignatureVerifier,
-            &FixedClock::new(TEST_ISSUED_AT + 10),
+            &FixedClock::new(TEST_ISSUED_AT + 20),
         )?;
         assert!(ring.consumed_approval_ids().contains("chg-replay-001"));
 
@@ -16757,7 +16886,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             2,
             3,
             "chg-replay-001",
-            TEST_ISSUED_AT,
+            TEST_ISSUED_AT + 20,
             TEST_ISSUED_AT + 600,
             true,
             true,
@@ -16776,7 +16905,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 &approver_authority,
                 1,
                 &HmacSignatureVerifier,
-                &FixedClock::new(TEST_ISSUED_AT + 10),
+                &FixedClock::new(TEST_ISSUED_AT + 20),
             ),
             Err(SecretsError::KeyRetirementUnapproved(_))
         ));
@@ -16784,7 +16913,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         // Persisted consumed_approval_ids prevent replay across restore.
         let ring_anchor = ring.export_restore_anchor()?;
         let mut restored_ring = StorageKekRing::restore(
-            tenant,
+            tenant.clone(),
             TEST_RING_INSTANCE_ID,
             "replay-kek",
             ring.controls(),
@@ -16822,7 +16951,40 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 &approver_authority,
                 1,
                 &HmacSignatureVerifier,
-                &FixedClock::new(TEST_ISSUED_AT + 10),
+                &FixedClock::new(TEST_ISSUED_AT + 20),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+
+        // Expired approval window fails closed at exact expiry boundary.
+        let expired_v2_approval = sign_destruction_approval_full(
+            &tenant,
+            TEST_RING_INSTANCE_ID,
+            restored_ring.ring_genesis_fingerprint(),
+            "replay-kek",
+            2,
+            3,
+            "chg-expired-002",
+            TEST_ISSUED_AT + 20,
+            TEST_ISSUED_AT + 600,
+            true,
+            true,
+            &approver_key,
+        )?;
+        assert!(matches!(
+            restored_ring.destroy_version(
+                2,
+                &expired_v2_approval,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                None,
+                &approver_authority,
+                1,
+                &HmacSignatureVerifier,
+                &FixedClock::new(TEST_ISSUED_AT + 600),
             ),
             Err(SecretsError::KeyRetirementUnapproved(_))
         ));
@@ -18510,14 +18672,37 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         // rewrap_dek rejects stale expected_revision with StorageRevisionConflict.
         assert!(matches!(
-            ring.rewrap_dek(&TestAead, &entropy, &ring_clock, &wrapped_v1, 2),
+            ring.rewrap_dek(
+                &TestAead,
+                &entropy,
+                &ring_clock,
+                &wrapped_v1,
+                "obj-cas",
+                PayloadClass::Unprotected,
+                2,
+            ),
             Err(SecretsError::StorageRevisionConflict(_))
         ));
-        let rewrapped = ring.rewrap_dek(&TestAead, &entropy, &ring_clock, &wrapped_v1, 1)?;
+        let rewrapped = ring.rewrap_dek(
+            &TestAead,
+            &entropy,
+            &ring_clock,
+            &wrapped_v1,
+            "obj-cas",
+            PayloadClass::Unprotected,
+            1,
+        )?;
         assert_eq!(rewrapped.kek_version(), 3);
         assert_eq!(rewrapped.object_revision(), 1);
         assert_eq!(
-            ring.unwrap_object(&TestAead, &rewrapped, 1)?.expose_bytes(),
+            ring.unwrap_object(
+                &TestAead,
+                &rewrapped,
+                "obj-cas",
+                PayloadClass::Unprotected,
+                1,
+            )?
+            .expose_bytes(),
             b"anchored-secret"
         );
         advance_ring_min_decryption_version(&mut ring, 2, "chg-floor-anc-1", 0x61)?;
@@ -18674,24 +18859,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             true,
             &app_sk,
         )?;
-        // Destroy rejected when authority is expired at clock time or revoked by epoch floor.
-        assert!(matches!(
-            ring.destroy_version(
-                1,
-                &approval,
-                CryptoProfile::HybridDefenseInDepth,
-                sig_suite,
-                0,
-                None,
-                None,
-                None,
-                &authority,
-                2,
-                &HmacSignatureVerifier,
-                &FixedClock::new(TEST_ISSUED_AT + 1_000),
-            ),
-            Err(SecretsError::KeyRetirementUnapproved(_))
-        ));
+        // Destroy rejected when authority is revoked by epoch floor.
         assert!(matches!(
             ring.destroy_version(
                 1,
@@ -18727,6 +18895,24 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         // Export trusted restore anchor and verify rollback, resurrection, and key substitution fail.
         let anchor = ring.export_restore_anchor()?;
+        // Advancing clock to authority expiry rejects further ceremony calls fail-closed.
+        assert!(matches!(
+            ring.destroy_version(
+                1,
+                &approval,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                None,
+                &authority,
+                2,
+                &HmacSignatureVerifier,
+                &FixedClock::new(TEST_ISSUED_AT + 1_000),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
         let good_versions = || {
             BTreeMap::from([
                 (1u64, RestoredKekVersion::Destroyed),
@@ -20344,7 +20530,8 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         )?;
         assert_eq!(rev2.object_revision(), 2);
         assert_eq!(
-            ring.unwrap_object(&TestAead, &rev2, 2)?.expose_bytes(),
+            ring.unwrap_object(&TestAead, &rev2, "obj-seq", PayloadClass::Unprotected, 2)?
+                .expose_bytes(),
             b"v2"
         );
         for bad_prior in [Some(0), Some(u64::MAX)] {
@@ -20412,7 +20599,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             true,
             &approver_sk,
         )?;
-        let destroy_clock = FixedClock::new(TEST_ISSUED_AT + 10);
+        let destroy_clock = FixedClock::new(TEST_ISSUED_AT);
 
         // A forged governance root bearing matching approver keys is rejected fail-closed without
         // mutating key state or consuming the approval ID.
@@ -23608,8 +23795,14 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             None,
         )?;
         assert_eq!(
-            ring.unwrap_object(&TestAead, &valid_envelope, 1)?
-                .expose_bytes(),
+            ring.unwrap_object(
+                &TestAead,
+                &valid_envelope,
+                "obj-pdig",
+                PayloadClass::Unprotected,
+                1,
+            )?
+            .expose_bytes(),
             b"envelope-bytes-v1"
         );
 
@@ -23660,12 +23853,24 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             None,
         )?;
         assert_eq!(
-            ring.unwrap_object(&TestAead, &protected_wrapped, 1)?
-                .expose_bytes(),
+            ring.unwrap_object(
+                &TestAead,
+                &protected_wrapped,
+                "obj-protected-check",
+                PayloadClass::EscrowSecret,
+                1,
+            )?
+            .expose_bytes(),
             verified_env.canonical_bytes()
         );
         assert!(matches!(
-            ring.unwrap_object(&TamperingProtectedAead, &protected_wrapped, 1),
+            ring.unwrap_object(
+                &TamperingProtectedAead,
+                &protected_wrapped,
+                "obj-protected-check",
+                PayloadClass::EscrowSecret,
+                1,
+            ),
             Err(SecretsError::StorageIntegrityFailure(
                 "unwrapped protected envelope plaintext does not match authenticated digest"
             ))
@@ -24667,7 +24872,6 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         assert_eq!(ring.version_activated_at_secs(1), Some(TEST_ISSUED_AT));
         assert_eq!(ring.version_activated_at_secs(99), None);
         assert!(!ring.is_rotation_due(&FixedClock::new(TEST_ISSUED_AT + period_secs - 1)));
-        assert!(ring.is_rotation_due(&FixedClock::new(TEST_ISSUED_AT + period_secs)));
 
         // Succeeds at exact due - 1 boundary.
         clock.set(TEST_ISSUED_AT + period_secs - 1);
@@ -24695,11 +24899,27 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             Err(SecretsError::StorageConfigurationError(msg)) if msg.contains("regressed")
         ));
         assert!(matches!(
-            ring.rewrap_dek(&TestAead, &entropy, &regressed, &obj_v1, 1),
+            ring.rewrap_dek(
+                &TestAead,
+                &entropy,
+                &regressed,
+                &obj_v1,
+                "obj-fresh",
+                PayloadClass::Unprotected,
+                1,
+            ),
             Err(SecretsError::StorageConfigurationError(msg)) if msg.contains("regressed")
         ));
         assert!(matches!(
-            ring.reencrypt_object(&TestAead, &entropy, &regressed, &obj_v1, 1),
+            ring.reencrypt_object(
+                &TestAead,
+                &entropy,
+                &regressed,
+                &obj_v1,
+                "obj-fresh",
+                PayloadClass::Unprotected,
+                1,
+            ),
             Err(SecretsError::StorageConfigurationError(msg)) if msg.contains("regressed")
         ));
         assert!(matches!(
@@ -24707,9 +24927,11 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             Err(SecretsError::StorageConfigurationError(msg)) if msg.contains("regressed")
         ));
 
-        // At exact rotation deadline (activated_at + period_secs), wrap / rewrap / reencrypt fail
-        // closed with KeyRotationRequired(1), while rotate succeeds and advances the deadline.
+        // At exact rotation deadline (activated_at + period_secs), is_rotation_due becomes true
+        // and wrap / rewrap / reencrypt fail closed with KeyRotationRequired(1), while rotate
+        // succeeds and advances the deadline.
         let due_clock = FixedClock::new(TEST_ISSUED_AT + period_secs);
+        assert!(ring.is_rotation_due(&due_clock));
         assert_eq!(
             ring.wrap_unprotected_object(
                 &TestAead,
@@ -24724,13 +24946,29 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             Some(SecretsError::KeyRotationRequired(1))
         );
         assert_eq!(
-            ring.rewrap_dek(&TestAead, &entropy, &due_clock, &obj_v1, 1)
-                .err(),
+            ring.rewrap_dek(
+                &TestAead,
+                &entropy,
+                &due_clock,
+                &obj_v1,
+                "obj-fresh",
+                PayloadClass::Unprotected,
+                1,
+            )
+            .err(),
             Some(SecretsError::KeyRotationRequired(1))
         );
         assert_eq!(
-            ring.reencrypt_object(&TestAead, &entropy, &due_clock, &obj_v1, 1)
-                .err(),
+            ring.reencrypt_object(
+                &TestAead,
+                &entropy,
+                &due_clock,
+                &obj_v1,
+                "obj-fresh",
+                PayloadClass::Unprotected,
+                1,
+            )
+            .err(),
             Some(SecretsError::KeyRotationRequired(1))
         );
         assert_eq!(
@@ -24750,7 +24988,15 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ring.version_activated_at_secs(2),
             Some(TEST_ISSUED_AT + period_secs)
         );
-        let obj_v2 = ring.rewrap_dek(&TestAead, &entropy, &due_clock, &obj_v1, 1)?;
+        let obj_v2 = ring.rewrap_dek(
+            &TestAead,
+            &entropy,
+            &due_clock,
+            &obj_v1,
+            "obj-fresh",
+            PayloadClass::Unprotected,
+            1,
+        )?;
         assert_eq!(obj_v2.kek_version(), 2);
 
         // 3. set_min_decryption_version rejects out-of-window authority nesting, wrong subject,
@@ -25796,6 +26042,326 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         assert_eq!(verified.issuing_ca_pem(), canonical_ca_pem);
         assert!(!verified.certificate_pem().contains('\r'));
         assert!(!verified.issuing_ca_pem().contains('\r'));
+        Ok(())
+    }
+
+    #[test]
+    fn pki_enforces_exact_algorithm_signature_lengths_for_csrs_and_certificates() -> TestResult {
+        assert_eq!(PkiSignatureAlgorithm::Ed25519.signature_len(), 64);
+        assert_eq!(PkiSignatureAlgorithm::MlDsa65.signature_len(), 3_309);
+        assert_eq!(PkiSignatureAlgorithm::MlDsa87.signature_len(), 4_627);
+
+        let exts = vec![
+            der_basic_constraints_ext(false, None),
+            der_key_usage_ext(0x80),
+            der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            der_san_ext(&["spiffe://munio.example/ns/core/sa/siglen"], None),
+        ];
+        let ca_exts = vec![
+            der_basic_constraints_ext(true, Some(0)),
+            der_key_usage_ext(0x04),
+        ];
+        let attrs = der_tlv(
+            0xA0,
+            &der_seq(&[der_oid(OID_EXTENSION_REQUEST), der_set(&[der_seq(&exts)])]),
+        );
+
+        for (alg, expected_len) in [
+            (PkiSignatureAlgorithm::Ed25519, 64_usize),
+            (PkiSignatureAlgorithm::MlDsa65, 3_309_usize),
+            (PkiSignatureAlgorithm::MlDsa87, 4_627_usize),
+        ] {
+            let pk = vec![0x5Au8; alg.public_key_len()];
+            let alg_der = der_alg(alg.oid_der());
+            let spki = der_spki_with_alg(alg.oid_der(), &pk);
+            let cri = der_seq(&[der_int(&[0x00]), der_seq(&[]), spki.clone(), attrs.clone()]);
+
+            let exact_csr = der_seq(&[
+                cri.clone(),
+                alg_der.clone(),
+                der_bit_string(0, &vec![0xA5u8; expected_len]),
+            ]);
+            assert!(parse_pkcs10_csr(&exact_csr).is_ok());
+            for bad_len in [expected_len - 1, expected_len + 1, 16] {
+                let bad_csr = der_seq(&[
+                    cri.clone(),
+                    alg_der.clone(),
+                    der_bit_string(0, &vec![0xA5u8; bad_len]),
+                ]);
+                assert!(matches!(
+                    parse_pkcs10_csr(&bad_csr),
+                    Err(SecretsError::PkiConstraintViolation(_))
+                ));
+            }
+
+            let tbs_leaf = der_seq(&[
+                der_tlv(0xA0, &der_int(&[0x02])),
+                der_int(&[0x01, 0x02]),
+                alg_der.clone(),
+                der_dn(TEST_ISSUER_CN),
+                der_seq(&[
+                    der_tlv(0x17, b"261201000000Z"),
+                    der_tlv(0x17, b"261201010000Z"),
+                ]),
+                der_seq(&[]),
+                spki.clone(),
+                der_tlv(0xA3, &der_seq(&exts)),
+            ]);
+            let exact_leaf = der_seq(&[
+                tbs_leaf.clone(),
+                alg_der.clone(),
+                der_bit_string(0, &vec![0x5Au8; expected_len]),
+            ]);
+            assert!(parse_x509_v3_cert(&exact_leaf).is_ok());
+            for bad_len in [expected_len - 1, expected_len + 1, 16] {
+                let bad_leaf = der_seq(&[
+                    tbs_leaf.clone(),
+                    alg_der.clone(),
+                    der_bit_string(0, &vec![0x5Au8; bad_len]),
+                ]);
+                assert!(matches!(
+                    parse_x509_v3_cert(&bad_leaf),
+                    Err(SecretsError::PkiConstraintViolation(_))
+                ));
+            }
+
+            let tbs_ca = der_seq(&[
+                der_tlv(0xA0, &der_int(&[0x02])),
+                der_int(&[0x01, 0x03]),
+                alg_der.clone(),
+                der_dn("munio-root"),
+                der_seq(&[
+                    der_tlv(0x17, b"261101000000Z"),
+                    der_tlv(0x17, b"271201000000Z"),
+                ]),
+                der_dn("munio-root"),
+                spki,
+                der_tlv(0xA3, &der_seq(&ca_exts)),
+            ]);
+            let exact_ca = der_seq(&[
+                tbs_ca.clone(),
+                alg_der.clone(),
+                der_bit_string(0, &vec![0x5Au8; expected_len]),
+            ]);
+            assert!(parse_x509_v3_ca_cert(&exact_ca).is_ok());
+            let truncated_ca = der_seq(&[
+                tbs_ca,
+                alg_der,
+                der_bit_string(0, &vec![0x5Au8; expected_len - 1]),
+            ]);
+            assert!(matches!(
+                parse_x509_v3_ca_cert(&truncated_ca),
+                Err(SecretsError::PkiConstraintViolation(_))
+            ));
+        }
+
+        // Explicitly reject a 64-byte signature when OID is ML-DSA-65 or ML-DSA-87.
+        for pq_alg in [
+            PkiSignatureAlgorithm::MlDsa65,
+            PkiSignatureAlgorithm::MlDsa87,
+        ] {
+            let pk = vec![0x6Bu8; pq_alg.public_key_len()];
+            let cri = der_seq(&[
+                der_int(&[0x00]),
+                der_seq(&[]),
+                der_spki_with_alg(pq_alg.oid_der(), &pk),
+                attrs.clone(),
+            ]);
+            let short_pq_csr = der_seq(&[
+                cri,
+                der_alg(pq_alg.oid_der()),
+                der_bit_string(0, &[0x33u8; 64]),
+            ]);
+            assert!(matches!(
+                parse_pkcs10_csr(&short_pq_csr),
+                Err(SecretsError::PkiConstraintViolation(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pki_verify_x509_chain_rejects_leaf_ancestor_and_non_adjacent_ca_spki_reuse() -> TestResult {
+        use crate::pki::{X509ChainError, verify_x509_chain};
+
+        let root_pk = [0xA1u8; 32];
+        let mid_pk = [0xA2u8; 32];
+        let inter_pk = [0xA3u8; 32];
+        let leaf_pk = [0xA4u8; 32];
+
+        let (root_pem, _) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &root_pk,
+            "munio-root-spki",
+            0x17,
+            b"261101000000Z",
+            0x17,
+            b"271201000000Z",
+            &[
+                der_basic_constraints_ext(true, Some(2)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let (inter_pem, _) = build_x509_v3_ca_cert_pem_signed(
+            PkiSignatureAlgorithm::Ed25519,
+            &inter_pk,
+            "munio-inter-spki",
+            PkiSignatureAlgorithm::Ed25519,
+            &root_pk,
+            "munio-root-spki",
+            0x17,
+            b"261101000000Z",
+            0x17,
+            b"271201000000Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+            false,
+        )?;
+        let leaf_exts = vec![
+            der_basic_constraints_ext(false, None),
+            der_key_usage_ext(0x80),
+            der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            der_san_ext(&["spiffe://munio.example/ns/core/sa/spki-chain"], None),
+        ];
+        let valid_leaf_pem = build_x509_v3_cert_pem_custom(
+            &[0x41, 0x01],
+            0x17,
+            b"261201000000Z",
+            0x17,
+            b"261201010000Z",
+            "munio-inter-spki",
+            PkiSignatureAlgorithm::Ed25519,
+            PkiSignatureAlgorithm::Ed25519,
+            &leaf_pk,
+            &inter_pk,
+            &leaf_exts,
+            false,
+        );
+        let root_der = decode_pem(&root_pem, "CERTIFICATE")?;
+        let inter_der = decode_pem(&inter_pem, "CERTIFICATE")?;
+        let valid_leaf_der = decode_pem(&valid_leaf_pem, "CERTIFICATE")?;
+        let parsed_root = parse_x509_v3_ca_cert(&root_der)?;
+        let parsed_inter = parse_x509_v3_ca_cert(&inter_der)?;
+        let parsed_valid_leaf = parse_x509_v3_cert(&valid_leaf_der)?;
+        let allowed = BTreeSet::from([PkiSignatureAlgorithm::Ed25519]);
+
+        // Baseline: distinct keys across root -> intermediate -> leaf succeeds.
+        assert!(
+            verify_x509_chain(
+                &parsed_valid_leaf,
+                &[parsed_inter.clone(), parsed_root.clone()],
+                &allowed,
+                true,
+                TEST_ISSUED_AT,
+                TEST_ISSUED_AT + 1_800,
+                &HmacSignatureVerifier,
+            )
+            .is_ok()
+        );
+
+        // Case 1: Leaf reuses non-adjacent root CA SPKI while intermediate CA has a distinct key.
+        let leaf_reusing_root_pem = build_x509_v3_cert_pem_custom(
+            &[0x41, 0x02],
+            0x17,
+            b"261201000000Z",
+            0x17,
+            b"261201010000Z",
+            "munio-inter-spki",
+            PkiSignatureAlgorithm::Ed25519,
+            PkiSignatureAlgorithm::Ed25519,
+            &root_pk,
+            &inter_pk,
+            &leaf_exts,
+            false,
+        );
+        let leaf_reusing_root_der = decode_pem(&leaf_reusing_root_pem, "CERTIFICATE")?;
+        let parsed_leaf_reusing_root = parse_x509_v3_cert(&leaf_reusing_root_der)?;
+        assert!(matches!(
+            verify_x509_chain(
+                &parsed_leaf_reusing_root,
+                &[parsed_inter, parsed_root.clone()],
+                &allowed,
+                true,
+                TEST_ISSUED_AT,
+                TEST_ISSUED_AT + 1_800,
+                &HmacSignatureVerifier,
+            ),
+            Err(X509ChainError::Invalid(
+                "leaf certificate must not reuse any CA public key in the chain"
+            ))
+        ));
+
+        // Case 2: Non-adjacent CA SPKI reuse (issuing CA reuses root CA SPKI across mid CA).
+        let (mid_pem, _) = build_x509_v3_ca_cert_pem_signed(
+            PkiSignatureAlgorithm::Ed25519,
+            &mid_pk,
+            "munio-mid-spki",
+            PkiSignatureAlgorithm::Ed25519,
+            &root_pk,
+            "munio-root-spki",
+            0x17,
+            b"261101000000Z",
+            0x17,
+            b"271201000000Z",
+            &[
+                der_basic_constraints_ext(true, Some(1)),
+                der_key_usage_ext(0x04),
+            ],
+            false,
+        )?;
+        let (issuing_reusing_root_pem, _) = build_x509_v3_ca_cert_pem_signed(
+            PkiSignatureAlgorithm::Ed25519,
+            &root_pk,
+            "munio-issuing-dup-root",
+            PkiSignatureAlgorithm::Ed25519,
+            &mid_pk,
+            "munio-mid-spki",
+            0x17,
+            b"261101000000Z",
+            0x17,
+            b"271201000000Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+            false,
+        )?;
+        let leaf_under_dup_pem = build_x509_v3_cert_pem_custom(
+            &[0x41, 0x03],
+            0x17,
+            b"261201000000Z",
+            0x17,
+            b"261201010000Z",
+            "munio-issuing-dup-root",
+            PkiSignatureAlgorithm::Ed25519,
+            PkiSignatureAlgorithm::Ed25519,
+            &leaf_pk,
+            &root_pk,
+            &leaf_exts,
+            false,
+        );
+        let mid_der = decode_pem(&mid_pem, "CERTIFICATE")?;
+        let issuing_dup_der = decode_pem(&issuing_reusing_root_pem, "CERTIFICATE")?;
+        let leaf_under_dup_der = decode_pem(&leaf_under_dup_pem, "CERTIFICATE")?;
+        let parsed_mid = parse_x509_v3_ca_cert(&mid_der)?;
+        let parsed_issuing_dup = parse_x509_v3_ca_cert(&issuing_dup_der)?;
+        let parsed_leaf_under_dup = parse_x509_v3_cert(&leaf_under_dup_der)?;
+        assert!(matches!(
+            verify_x509_chain(
+                &parsed_leaf_under_dup,
+                &[parsed_issuing_dup, parsed_mid, parsed_root],
+                &allowed,
+                true,
+                TEST_ISSUED_AT,
+                TEST_ISSUED_AT + 1_800,
+                &HmacSignatureVerifier,
+            ),
+            Err(X509ChainError::Invalid(
+                "CA chain certificates must not reuse identical SubjectPublicKeyInfo"
+            ))
+        ));
         Ok(())
     }
 }

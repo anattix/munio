@@ -294,9 +294,16 @@ pub fn encode_protected_envelope_attestation_subject(
 ///
 /// Unattested construction is rejected at compile time:
 ///
-/// ```compile_fail
-/// use munio_custody::protection::verify_sealed_protected_envelope;
-/// let _ = verify_sealed_protected_envelope::<munio_contracts::protection::RecoveryKeyMaterial>;
+/// ```compile_fail,E0451
+/// use munio_contracts::protection::EncryptedEnvelopeRef;
+/// use munio_custody::protection::VerifiedProtectedEnvelope;
+///
+/// fn forge(envelope_ref: EncryptedEnvelopeRef) -> VerifiedProtectedEnvelope {
+///     VerifiedProtectedEnvelope {
+///         envelope_ref,
+///         canonical_bytes: Vec::new(),
+///     }
+/// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProtectedEnvelope {
@@ -394,13 +401,13 @@ fn validate_sealed_envelope_structure(
     envelope: &EncryptedEnvelope,
     expected_sender_id: &str,
     expected_receiver_id: &str,
-    expected_public_header: &[u8],
+    expected_public_header: Option<&[u8]>,
 ) -> Result<(), ProtectedSealError> {
     let invalid = || ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity);
     if envelope.suite != EnvelopeSuite::Mne3X25519MlKem768Hqc3
         || envelope.sender_id != expected_sender_id
         || envelope.receiver_id != expected_receiver_id
-        || envelope.public_header.as_slice() != expected_public_header
+        || expected_public_header.is_some_and(|hdr| envelope.public_header.as_slice() != hdr)
         || envelope.sender_confirmation_mac.len() != SHA512_DIGEST_LEN
         || envelope.chunks.is_empty()
     {
@@ -584,7 +591,7 @@ fn seal_protected_payload_inner<C: ProtectedClass>(
         chunk_size,
     )?;
 
-    validate_sealed_envelope_structure(&envelope, sender_id, receiver_id, &effective_header)?;
+    validate_sealed_envelope_structure(&envelope, sender_id, receiver_id, Some(&effective_header))?;
 
     let envelope_digest = envelope
         .canonical_digest()
@@ -731,12 +738,7 @@ fn verify_sealed_protected_envelope<C: ProtectedClass>(
         expected_recipient_keyset_id,
         expected_epoch,
     )?;
-    validate_sealed_envelope_structure(
-        envelope,
-        expected_sender_id,
-        expected_receiver_id,
-        &envelope.public_header,
-    )?;
+    validate_sealed_envelope_structure(envelope, expected_sender_id, expected_receiver_id, None)?;
 
     let keyset = store
         .resolve_epoch(
@@ -1124,12 +1126,7 @@ pub fn verify_custody_attested_protected_envelope(
         expected_recipient_keyset_id,
         expected_recipient_keyset_epoch,
     )?;
-    validate_sealed_envelope_structure(
-        envelope,
-        expected_sender_id,
-        expected_receiver_id,
-        &envelope.public_header,
-    )?;
+    validate_sealed_envelope_structure(envelope, expected_sender_id, expected_receiver_id, None)?;
 
     let keyset = store
         .resolve_epoch(
@@ -2347,7 +2344,12 @@ mod tests {
             chunks: exact_chunks,
         };
         assert_eq!(
-            validate_sealed_envelope_structure(&env_exact_count, "agent-01", "server-01", b"hdr"),
+            validate_sealed_envelope_structure(
+                &env_exact_count,
+                "agent-01",
+                "server-01",
+                Some(b"hdr"),
+            ),
             Ok(())
         );
 
@@ -2363,7 +2365,12 @@ mod tests {
             tag: [0xBB; 16],
         });
         assert_eq!(
-            validate_sealed_envelope_structure(&env_over_count, "agent-01", "server-01", b"hdr"),
+            validate_sealed_envelope_structure(
+                &env_over_count,
+                "agent-01",
+                "server-01",
+                Some(b"hdr"),
+            ),
             Err(ProtectedSealError::Envelope(
                 CustodyEnvelopeError::Integrity
             ))
@@ -2386,7 +2393,12 @@ mod tests {
             }],
         };
         assert_eq!(
-            validate_sealed_envelope_structure(&env_exact_len, "agent-01", "server-01", b"hdr"),
+            validate_sealed_envelope_structure(
+                &env_exact_len,
+                "agent-01",
+                "server-01",
+                Some(b"hdr"),
+            ),
             Ok(())
         );
 
@@ -2394,7 +2406,12 @@ mod tests {
         env_over_len.chunks[0].plaintext_len = max_len_u64 + 1;
         env_over_len.chunks[0].ciphertext.push(0xCC);
         assert_eq!(
-            validate_sealed_envelope_structure(&env_over_len, "agent-01", "server-01", b"hdr"),
+            validate_sealed_envelope_structure(
+                &env_over_len,
+                "agent-01",
+                "server-01",
+                Some(b"hdr"),
+            ),
             Err(ProtectedSealError::Envelope(
                 CustodyEnvelopeError::Integrity
             ))

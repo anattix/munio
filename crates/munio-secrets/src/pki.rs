@@ -94,17 +94,22 @@ pub(crate) fn verify_x509_chain(
         }
     }
 
+    for i in 0..parsed_chain.len() {
+        for j in (i + 1)..parsed_chain.len() {
+            if parsed_chain[i].spki_der == parsed_chain[j].spki_der {
+                return Err(X509ChainError::Invalid(
+                    "CA chain certificates must not reuse identical SubjectPublicKeyInfo",
+                ));
+            }
+        }
+    }
+
     for i in 1..parsed_chain.len() {
         let child = &parsed_chain[i - 1];
         let issuer = &parsed_chain[i];
         if child.issuer_der != issuer.subject_der {
             return Err(X509ChainError::Invalid(
                 "CA chain certificate issuer DN does not match parent subject DN",
-            ));
-        }
-        if child.spki_der == issuer.spki_der {
-            return Err(X509ChainError::Invalid(
-                "CA chain link must not reuse identical SubjectPublicKeyInfo",
             ));
         }
         if !allowed_signature_algorithms.contains(&child.signature_algorithm) {
@@ -180,9 +185,9 @@ pub(crate) fn verify_x509_chain(
             "leaf certificate issuer DN does not match issuing CA subject DN",
         ));
     }
-    if leaf.spki_der == issuing_ca.spki_der {
+    if parsed_chain.iter().any(|ca| ca.spki_der == leaf.spki_der) {
         return Err(X509ChainError::Invalid(
-            "leaf certificate must not reuse the issuing CA public key",
+            "leaf certificate must not reuse any CA public key in the chain",
         ));
     }
     if !allowed_signature_algorithms.contains(&leaf.signature_algorithm) {
@@ -339,6 +344,16 @@ impl PkiSignatureAlgorithm {
             Self::Ed25519 => 32,
             Self::MlDsa65 => 1_952,
             Self::MlDsa87 => 2_592,
+        }
+    }
+
+    /// Canonical raw signature byte length for this signature algorithm (RFC 8410 / FIPS 204).
+    #[must_use]
+    pub const fn signature_len(self) -> usize {
+        match self {
+            Self::Ed25519 => 64,
+            Self::MlDsa65 => 3_309,
+            Self::MlDsa87 => 4_627,
         }
     }
 

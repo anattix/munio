@@ -15,16 +15,21 @@
 //! `(salt = dek_wrap_salt, ikm = object_seed)` using distinct domain separation labels. Each KEK
 //! wrap or DEK rewrap likewise draws a fresh 256-bit salt (rejecting degenerate outputs and
 //! identical salt reuse on rewrap) and derives a one-time wrapping key and 96-bit AEAD nonce via
-//! `HKDF-SHA-512` over `(kek, dek_wrap_salt)`. Because 256-bit CSPRNG salts provide negligible
-//! collision probability across both single-process and multi-process rings without unbounded
-//! in-memory tracking, [`StorageKekRing`] retains `O(versions)` memory. Multi-node or long-lived
-//! callers must reload authoritative KEK ring metadata (`min_decryption_version`, active/destroyed
-//! versions, and an independently persisted monotonic [`RestoredKekAnchor`] freshness and key
-//! fingerprint anchor) and pass the authoritative persisted `expected_revision` into
+//! `HKDF-SHA-512` over `(kek, dek_wrap_salt)`. Production callers MUST back
+//! [`StorageEntropySource`] with a non-repeating cryptographic RNG (platform CSPRNG or HSM RNG):
+//! structural degeneracy checks catch stuck/constant stubs, whereas per-seal DEK/nonce/salt
+//! uniqueness relies on the collision resistance of non-repeating 256-bit CSPRNG output rather
+//! than unbounded in-memory tracking so [`StorageKekRing`] retains `O(versions)` memory.
+//! Multi-node or long-lived callers must reload authoritative KEK ring metadata
+//! (`min_decryption_version`, active/destroyed versions, and an independently persisted monotonic
+//! [`RestoredKekAnchor`] freshness and key fingerprint anchor) and pass the authoritative
+//! persisted `(expected_object_id, expected_payload_class, expected_revision)` into
 //! [`StorageKekRing::unwrap_object`], [`StorageKekRing::rewrap_dek`], and
-//! [`StorageKekRing::reencrypt_object`] to prevent stale-ring decryption or object rollback.
+//! [`StorageKekRing::reencrypt_object`] to prevent stale-ring decryption, same-revision record
+//! substitution, or object rollback.
 
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::digest::{Sha256Digest, Sha512Digest};
@@ -89,9 +94,14 @@ const MAX_APPROVAL_RECORD_ID_LEN: usize = 256;
 /// Cryptographic randomness source required by [`StorageKekRing`] to generate per-object DEKs,
 /// per-object AEAD nonces, and per-wrap 256-bit HKDF salts.
 ///
-/// Production implementations must back this trait with the platform CSPRNG (or HSM RNG). All-zero
-/// outputs are rejected fail-closed; uniqueness of per-wrap salts relies on the collision
-/// resistance of 256-bit CSPRNG output rather than in-memory duplicate tracking.
+/// # Security contract
+///
+/// Production implementations MUST back this trait with a cryptographic, non-repeating entropy
+/// source (such as the platform CSPRNG or an HSM hardware RNG). [`StorageKekRing`] performs
+/// fail-closed structural sanity checks (rejecting all-zero, all-identical-byte, duplicate-half,
+/// and same-salt rewrap outputs) to catch broken stubs, but cannot detect a subtly repeating or
+/// deterministic PRNG across separate seals; per-object DEK, AEAD nonce, and 256-bit wrap-salt
+/// uniqueness relies on the non-repeating collision resistance of the backing CSPRNG/HSM RNG.
 pub trait StorageEntropySource {
     /// Fill `out` with fresh cryptographic random bytes.
     ///
@@ -102,8 +112,7 @@ pub trait StorageEntropySource {
     fn fill_random(&self, out: &mut [u8]) -> Result<(), SecretsError>;
 }
 
-/// Non-short-circuiting branchless accumulator check that rejects empty or all-identical-byte
-/// Non-short-circuiting branchless accumulator check for degenerate (all-identical-byte)
+/// Non-short-circuiting branchless accumulator check for empty or degenerate (all-identical-byte)
 /// entropy buffers (hardened with [`core::hint::black_box`] against short-circuiting).
 fn is_degenerate_entropy(bytes: &[u8]) -> bool {
     let Some(&first) = bytes.first() else {
@@ -1491,7 +1500,8 @@ impl fmt::Debug for RestoredKekVersion {
 ///
 /// Multi-node deployments must refresh ring state from persistent control-plane metadata so
 /// `min_decryption_version` advances and retired version destructions are observed promptly across
-/// processes, and must supply the authoritative persisted `expected_revision` to
+/// processes, and must supply the authoritative persisted
+/// `(expected_object_id, expected_payload_class, expected_revision)` to
 /// [`Self::unwrap_object`], [`Self::rewrap_dek`], and [`Self::reencrypt_object`].
 pub struct StorageKekRing {
     tenant_id: TenantId,
@@ -1504,6 +1514,7 @@ pub struct StorageKekRing {
     active_activated_at_secs: u64,
     min_authority_revocation_epoch: u64,
     monotonic_clock_floor_secs: u64,
+    observed_clock_high_water_secs: AtomicU64,
     versions: BTreeMap<u64, KekVersionEntry>,
     consumed_approval_ids: BTreeSet<String>,
 }
@@ -1692,6 +1703,7 @@ impl StorageKekRing {
             active_activated_at_secs: activated_at_secs,
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: activated_at_secs,
+            observed_clock_high_water_secs: AtomicU64::new(activated_at_secs),
             versions,
             consumed_approval_ids: BTreeSet::new(),
         })
@@ -1763,11 +1775,21 @@ impl StorageKekRing {
             .saturating_add(self.controls.auto_rotate_period_secs)
     }
 
-    /// Return `true` iff `clock.now_secs()` has reached or passed the active KEK's automatic
-    /// rotation deadline (`active_version_activated_at_secs + auto_rotate_period_secs`).
+    fn observe_clock_secs(&self, clock: &dyn TrustedClock) -> (u64, u64) {
+        let raw_now = clock.now_secs();
+        let prev = self
+            .observed_clock_high_water_secs
+            .fetch_max(raw_now, Ordering::AcqRel);
+        (raw_now, prev.max(raw_now))
+    }
+
+    /// Return `true` iff the ring's monotonic observed clock (ratcheted from `clock.now_secs()`)
+    /// has reached or passed the active KEK's automatic rotation deadline
+    /// (`active_version_activated_at_secs + auto_rotate_period_secs`).
     #[must_use]
     pub fn is_rotation_due(&self, clock: &dyn TrustedClock) -> bool {
-        clock.now_secs() >= self.active_version_rotation_due_at_secs()
+        let (_raw_now, high_water_now) = self.observe_clock_secs(clock);
+        high_water_now >= self.active_version_rotation_due_at_secs()
     }
 
     /// Activation timestamp (Unix seconds) of `version`, if present and not destroyed.
@@ -1785,11 +1807,13 @@ impl StorageKekRing {
         self.min_authority_revocation_epoch
     }
 
-    /// Persisted monotonic trusted-clock floor (Unix seconds) enforced across ceremonies,
-    /// rotations, and active-key freshness checks.
+    /// Monotonic trusted-clock floor (Unix seconds) combining the persisted floor and the highest
+    /// trusted-clock timestamp observed in process, enforced across ceremonies, rotations, and
+    /// active-key freshness checks so a clock rewind cannot revive an overdue KEK.
     #[must_use]
-    pub const fn monotonic_clock_floor_secs(&self) -> u64 {
+    pub fn monotonic_clock_floor_secs(&self) -> u64 {
         self.monotonic_clock_floor_secs
+            .max(self.observed_clock_high_water_secs.load(Ordering::Acquire))
     }
 
     /// Advance the ring's persisted monotonic minimum approver revocation epoch (`>= 1`) when
@@ -1848,7 +1872,7 @@ impl StorageKekRing {
             active_key_activated_at_secs: self.active_activated_at_secs,
             auto_rotate_period_secs: self.controls.auto_rotate_period_secs,
             min_authority_revocation_epoch: self.min_authority_revocation_epoch,
-            monotonic_clock_floor_secs: self.monotonic_clock_floor_secs,
+            monotonic_clock_floor_secs: self.monotonic_clock_floor_secs(),
             ring_genesis_fingerprint: self.ring_genesis_fingerprint,
             consumed_approval_ids_digest,
             destroyed_versions,
@@ -2078,6 +2102,7 @@ impl StorageKekRing {
             active_activated_at_secs,
             min_authority_revocation_epoch: anchor.min_authority_revocation_epoch,
             monotonic_clock_floor_secs: anchor.monotonic_clock_floor_secs,
+            observed_clock_high_water_secs: AtomicU64::new(anchor.monotonic_clock_floor_secs),
             versions: internal_versions,
             consumed_approval_ids,
         })
@@ -2128,8 +2153,9 @@ impl StorageKekRing {
                 "storage KEK ring has reached maximum supported version count (10000)",
             ));
         }
-        let now_secs = clock.now_secs();
-        if now_secs < self.active_activated_at_secs || now_secs < self.monotonic_clock_floor_secs {
+        let (now_secs, high_water_now) = self.observe_clock_secs(clock);
+        let effective_floor = self.monotonic_clock_floor_secs.max(high_water_now);
+        if now_secs < effective_floor {
             return Err(SecretsError::StorageConfigurationError(
                 "trusted clock regressed before persisted storage KEK monotonic floor",
             ));
@@ -2184,12 +2210,13 @@ impl StorageKekRing {
         min_authority_revocation_epoch: u64,
         clock: &dyn TrustedClock,
     ) -> Result<u64, SecretsError> {
-        let now_secs = clock.now_secs();
+        let (now_secs, high_water_now) = self.observe_clock_secs(clock);
+        let effective_floor = self.monotonic_clock_floor_secs.max(high_water_now);
         validate_ceremony_monotonic_floors(
             min_authority_revocation_epoch,
             self.min_authority_revocation_epoch,
             now_secs,
-            self.monotonic_clock_floor_secs,
+            effective_floor,
         )?;
         if !authority.is_valid_at(now_secs, min_authority_revocation_epoch) {
             return Err(SecretsError::KeyRetirementUnapproved(
@@ -2528,21 +2555,25 @@ impl StorageKekRing {
     }
 
     /// Unwrap the per-object DEK and decrypt a [`WrappedStorageObject`] after verifying that its
-    /// authenticated `object_revision` matches the caller's authoritative `expected_revision`.
+    /// authenticated `object_id`, `payload_class`, and `object_revision` match the caller's
+    /// authoritative `(expected_object_id, expected_payload_class, expected_revision)`.
     ///
     /// # Errors
     ///
     /// Returns [`SecretsError::TenantMismatch`], [`SecretsError::KeyVersionUnavailable`],
     /// [`SecretsError::KeyVersionDestroyed`], [`SecretsError::StorageRevisionConflict`], or
-    /// [`SecretsError::StorageIntegrityFailure`] if revision binding, KEK state, or AEAD
-    /// authentication fails.
+    /// [`SecretsError::StorageIntegrityFailure`] if object identity, payload-class, or revision
+    /// binding, KEK state, or AEAD authentication fails.
     pub fn unwrap_object(
         &self,
         aead: &dyn AeadCipher,
         object: &WrappedStorageObject,
+        expected_object_id: &str,
+        expected_payload_class: PayloadClass,
         expected_revision: u64,
     ) -> Result<SecretMaterial, SecretsError> {
         self.verify_object_binding(object)?;
+        verify_expected_object_binding(object, expected_object_id, expected_payload_class)?;
         verify_expected_revision(object, expected_revision)?;
         let dek = self.unwrap_dek_only(aead, object)?;
         let obj_aad = encode_object_aad(
@@ -2578,23 +2609,30 @@ impl StorageKekRing {
     }
 
     /// Rewrap an object's DEK under a fresh HKDF-derived subkey from the latest active KEK version
-    /// after verifying `expected_revision`, **without** modifying object ciphertext, object nonce,
-    /// object tag, or `object_revision`.
+    /// after verifying `(expected_object_id, expected_payload_class, expected_revision)`,
+    /// **without** modifying object ciphertext, object nonce, object tag, or `object_revision`.
     ///
     /// # Errors
     ///
     /// Returns [`SecretsError::TenantMismatch`], [`SecretsError::KeyVersionUnavailable`],
     /// [`SecretsError::KeyVersionDestroyed`], [`SecretsError::KeyRotationRequired`],
     /// [`SecretsError::StorageRevisionConflict`], or [`SecretsError::StorageIntegrityFailure`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "DEK rewrap explicitly binds AEAD cipher, CSPRNG entropy, trusted clock, wrapped object, and authoritative object identity/class/revision expectations"
+    )]
     pub fn rewrap_dek(
         &self,
         aead: &dyn AeadCipher,
         entropy: &dyn StorageEntropySource,
         clock: &dyn TrustedClock,
         object: &WrappedStorageObject,
+        expected_object_id: &str,
+        expected_payload_class: PayloadClass,
         expected_revision: u64,
     ) -> Result<WrappedStorageObject, SecretsError> {
         self.verify_object_binding(object)?;
+        verify_expected_object_binding(object, expected_object_id, expected_payload_class)?;
         verify_expected_revision(object, expected_revision)?;
         let dek = self.unwrap_dek_only(aead, object)?;
         let (active_version, active_kek) = self.active_encryption_key(clock)?;
@@ -2648,22 +2686,35 @@ impl StorageKekRing {
     }
 
     /// Re-encrypt an object under a fresh per-object DEK and latest KEK version after verifying
-    /// `expected_revision`, advancing `object_revision` by `1` and generating new ciphertext.
+    /// `(expected_object_id, expected_payload_class, expected_revision)`, advancing
+    /// `object_revision` by `1` and generating new ciphertext.
     ///
     /// # Errors
     ///
     /// Returns [`SecretsError::TenantMismatch`], [`SecretsError::KeyVersionUnavailable`],
     /// [`SecretsError::KeyVersionDestroyed`], [`SecretsError::KeyRotationRequired`],
     /// [`SecretsError::StorageRevisionConflict`], or [`SecretsError::StorageIntegrityFailure`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Object re-encryption explicitly binds AEAD cipher, CSPRNG entropy, trusted clock, wrapped object, and authoritative object identity/class/revision expectations"
+    )]
     pub fn reencrypt_object(
         &self,
         aead: &dyn AeadCipher,
         entropy: &dyn StorageEntropySource,
         clock: &dyn TrustedClock,
         object: &WrappedStorageObject,
+        expected_object_id: &str,
+        expected_payload_class: PayloadClass,
         expected_revision: u64,
     ) -> Result<WrappedStorageObject, SecretsError> {
-        let plaintext = self.unwrap_object(aead, object, expected_revision)?;
+        let plaintext = self.unwrap_object(
+            aead,
+            object,
+            expected_object_id,
+            expected_payload_class,
+            expected_revision,
+        )?;
         let next_revision =
             object
                 .object_revision
@@ -2709,6 +2760,9 @@ impl StorageKekRing {
             ));
         }
         let (kek_version, kek) = self.active_encryption_key(clock)?;
+        // Relies on `StorageEntropySource` being backed by a non-repeating CSPRNG/HSM RNG so every
+        // seal derives an independent `(DEK, object_nonce)` and KEK-wrap salt without unbounded
+        // in-memory nonce tracking; `derive_object_key_material` rejects degenerate/duplicate draws.
         let raw_entropy = SecretBytes::<64>::try_boxed_from_filled(|dst| entropy.fill_random(dst))?;
         let object_seed = SecretBytes::<32>::try_boxed_from_filled(|dst| {
             dst.copy_from_slice(&raw_entropy.as_slice()[..32]);
@@ -2794,14 +2848,20 @@ impl StorageKekRing {
         &self,
         clock: &dyn TrustedClock,
     ) -> Result<(u64, &SecretBytes<32>), SecretsError> {
-        let now_secs = clock.now_secs();
-        if now_secs < self.monotonic_clock_floor_secs {
+        let (raw_now, high_water_now) = self.observe_clock_secs(clock);
+        if raw_now < self.monotonic_clock_floor_secs {
             return Err(SecretsError::StorageConfigurationError(
                 "trusted clock regressed below persisted storage KEK monotonic clock floor",
             ));
         }
         validate_rotation_freshness(
-            now_secs,
+            raw_now,
+            self.active_activated_at_secs,
+            self.controls.auto_rotate_period_secs,
+            self.latest_version,
+        )?;
+        validate_rotation_freshness(
+            high_water_now,
             self.active_activated_at_secs,
             self.controls.auto_rotate_period_secs,
             self.latest_version,
@@ -2899,6 +2959,24 @@ const fn resolve_next_revision(prior_revision: Option<u64>) -> Result<u64, Secre
             )),
         },
     }
+}
+
+fn verify_expected_object_binding(
+    object: &WrappedStorageObject,
+    expected_object_id: &str,
+    expected_payload_class: PayloadClass,
+) -> Result<(), SecretsError> {
+    if expected_object_id.is_empty() || object.object_id != expected_object_id {
+        return Err(SecretsError::StorageIntegrityFailure(
+            "wrapped storage object_id does not match expected_object_id",
+        ));
+    }
+    if object.payload_class != expected_payload_class {
+        return Err(SecretsError::StorageIntegrityFailure(
+            "wrapped storage object payload_class does not match expected_payload_class",
+        ));
+    }
+    Ok(())
 }
 
 const fn verify_expected_revision(
@@ -3245,26 +3323,35 @@ mod tests {
     impl AeadCipher for FastStubAead {
         fn seal(
             &self,
-            _key: &SecretBytes<32>,
-            _nonce: &[u8; 12],
+            key: &SecretBytes<32>,
+            nonce: &[u8; 12],
             _aad: &[u8],
             plaintext: &[u8],
         ) -> Result<(Vec<u8>, [u8; AEAD_TAG_LEN]), munio_custody::mne::CustodyEnvelopeError>
         {
-            Ok((plaintext.to_vec(), [0xA5u8; AEAD_TAG_LEN]))
+            let key_bytes = key.as_bytes();
+            let ciphertext = plaintext
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ key_bytes[i % key_bytes.len()] ^ nonce[i % nonce.len()])
+                .collect();
+            Ok((ciphertext, [0xA5u8; AEAD_TAG_LEN]))
         }
 
         fn open(
             &self,
-            _key: &SecretBytes<32>,
-            _nonce: &[u8; 12],
+            key: &SecretBytes<32>,
+            nonce: &[u8; 12],
             _aad: &[u8],
             ciphertext: &[u8],
             _tag: &[u8; AEAD_TAG_LEN],
         ) -> Result<munio_custody::secret::SecretVec, munio_custody::mne::CustodyEnvelopeError>
         {
+            let key_bytes = key.as_bytes();
             munio_custody::secret::SecretVec::try_from_filled(ciphertext.len(), |dst| {
-                dst.copy_from_slice(ciphertext);
+                for (i, (out, &b)) in dst.iter_mut().zip(ciphertext.iter()).enumerate() {
+                    *out = b ^ key_bytes[i % key_bytes.len()] ^ nonce[i % nonce.len()];
+                }
                 Ok::<(), munio_custody::mne::CustodyEnvelopeError>(())
             })
         }
@@ -3865,26 +3952,120 @@ mod tests {
         )?;
         assert_eq!(overwritten.object_revision(), 2);
         assert_eq!(
-            ring.unwrap_object(&aead, &overwritten, 2)?.expose_bytes(),
+            ring.unwrap_object(&aead, &overwritten, &exact_id, PayloadClass::Unprotected, 2,)?
+                .expose_bytes(),
             b"ok-v2"
         );
         assert!(matches!(
-            ring.unwrap_object(&aead, &wrapped, 2),
+            ring.unwrap_object(&aead, &wrapped, &exact_id, PayloadClass::Unprotected, 2),
             Err(SecretsError::StorageRevisionConflict(_))
+        ));
+
+        // Same-revision record substitution (wrong object_id, empty object_id, or wrong
+        // payload_class) fails closed before DEK unwrap across unwrap, rewrap, and reencrypt.
+        assert!(matches!(
+            ring.unwrap_object(&aead, &wrapped, "obj/other", PayloadClass::Unprotected, 1),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        assert!(matches!(
+            ring.unwrap_object(&aead, &wrapped, "", PayloadClass::Unprotected, 1),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        let mut empty_id_obj = wrapped.clone();
+        empty_id_obj.object_id.clear();
+        assert!(matches!(
+            ring.unwrap_object(&aead, &empty_id_obj, "", PayloadClass::Unprotected, 1),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        assert!(matches!(
+            ring.unwrap_object(&aead, &wrapped, &exact_id, PayloadClass::EscrowSecret, 1),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        assert!(matches!(
+            ring.rewrap_dek(
+                &aead,
+                &entropy,
+                &clock,
+                &wrapped,
+                "obj/other",
+                PayloadClass::Unprotected,
+                1,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        assert!(matches!(
+            ring.rewrap_dek(
+                &aead,
+                &entropy,
+                &clock,
+                &wrapped,
+                &exact_id,
+                PayloadClass::EscrowSecret,
+                1,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        assert!(matches!(
+            ring.reencrypt_object(
+                &aead,
+                &entropy,
+                &clock,
+                &wrapped,
+                "obj/other",
+                PayloadClass::Unprotected,
+                1,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        assert!(matches!(
+            ring.reencrypt_object(
+                &aead,
+                &entropy,
+                &clock,
+                &wrapped,
+                &exact_id,
+                PayloadClass::EscrowSecret,
+                1,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
         ));
 
         // Rewrap rejects revision mismatch, degenerate salt, and identical salt reuse.
         assert!(matches!(
-            ring.rewrap_dek(&aead, &entropy, &clock, &wrapped, 0),
+            ring.rewrap_dek(
+                &aead,
+                &entropy,
+                &clock,
+                &wrapped,
+                &exact_id,
+                PayloadClass::Unprotected,
+                0,
+            ),
             Err(SecretsError::StorageRevisionConflict(_))
         ));
         assert!(matches!(
-            ring.rewrap_dek(&aead, &entropy, &clock, &wrapped, 2),
+            ring.rewrap_dek(
+                &aead,
+                &entropy,
+                &clock,
+                &wrapped,
+                &exact_id,
+                PayloadClass::Unprotected,
+                2,
+            ),
             Err(SecretsError::StorageRevisionConflict(_))
         ));
         assert!(
-            ring.rewrap_dek(&aead, &FixedNonZeroEntropy(0x55), &clock, &wrapped, 1)
-                .is_err()
+            ring.rewrap_dek(
+                &aead,
+                &FixedNonZeroEntropy(0x55),
+                &clock,
+                &wrapped,
+                &exact_id,
+                PayloadClass::Unprotected,
+                1,
+            )
+            .is_err()
         );
         struct ExactSaltEntropy([u8; 32]);
         impl StorageEntropySource for ExactSaltEntropy {
@@ -3899,6 +4080,8 @@ mod tests {
                 &ExactSaltEntropy(*wrapped.dek_wrap_salt()),
                 &clock,
                 &wrapped,
+                &exact_id,
+                PayloadClass::Unprotected,
                 1,
             )
             .is_err()
@@ -4933,15 +5116,38 @@ mod tests {
         let mut cross_rev = obj_rev2.clone();
         cross_rev.wrapped_dek = obj_rev1.wrapped_dek.clone();
         cross_rev.dek_wrap_tag = obj_rev1.dek_wrap_tag;
-        assert!(ring.unwrap_object(&aead, &cross_rev, 2).is_err());
+        assert!(
+            ring.unwrap_object(
+                &aead,
+                &cross_rev,
+                "obj/rev-bound-01",
+                PayloadClass::Unprotected,
+                2,
+            )
+            .is_err()
+        );
 
         // Original objects unseal cleanly.
         assert_eq!(
-            ring.unwrap_object(&aead, &obj_rev1, 1)?.expose_bytes(),
+            ring.unwrap_object(
+                &aead,
+                &obj_rev1,
+                "obj/rev-bound-01",
+                PayloadClass::Unprotected,
+                1,
+            )?
+            .expose_bytes(),
             b"same-plaintext-for-rev-binding"
         );
         assert_eq!(
-            ring.unwrap_object(&aead, &obj_rev2, 2)?.expose_bytes(),
+            ring.unwrap_object(
+                &aead,
+                &obj_rev2,
+                "obj/rev-bound-01",
+                PayloadClass::Unprotected,
+                2,
+            )?
+            .expose_bytes(),
             b"same-plaintext-for-rev-binding"
         );
         Ok(())
@@ -5467,6 +5673,215 @@ mod tests {
         mismatch_gen_anchor.ring_genesis_fingerprint = Sha256Digest::from_bytes([0xAB; 32]);
         assert!(mismatch_gen_anchor.validate().is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_seals_of_identical_plaintext_produce_distinct_salts_nonces_and_ciphertexts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let gov_binding = test_gov_root_binding(0x63)?;
+        let ring = StorageKekRing::new(
+            tenant,
+            "ring-inst-distinct",
+            "tenant/storage-key",
+            boxed_kek(0x45)?,
+            StorageEncryptionControls::standard(86_400),
+            gov_binding,
+            &FixedClock(1_000),
+        )?;
+        let aead = FastStubAead;
+        let entropy = StepEntropy::new(0x11);
+        let clock = FixedClock(1_000);
+
+        let seal_a = ring.wrap_unprotected_object(
+            &aead,
+            &entropy,
+            &clock,
+            "obj/identical",
+            PayloadClass::Unprotected,
+            b"identical-plaintext-payload",
+            None,
+        )?;
+        let seal_b = ring.wrap_unprotected_object(
+            &aead,
+            &entropy,
+            &clock,
+            "obj/identical",
+            PayloadClass::Unprotected,
+            b"identical-plaintext-payload",
+            None,
+        )?;
+        assert_ne!(seal_a.dek_wrap_salt(), seal_b.dek_wrap_salt());
+        assert_ne!(seal_a.object_nonce(), seal_b.object_nonce());
+        assert_ne!(seal_a.wrapped_dek, seal_b.wrapped_dek);
+        assert_ne!(seal_a.ciphertext(), seal_b.ciphertext());
+        assert_eq!(
+            ring.unwrap_object(
+                &aead,
+                &seal_a,
+                "obj/identical",
+                PayloadClass::Unprotected,
+                1,
+            )?
+            .expose_bytes(),
+            b"identical-plaintext-payload"
+        );
+        assert_eq!(
+            ring.unwrap_object(
+                &aead,
+                &seal_b,
+                "obj/identical",
+                PayloadClass::Unprotected,
+                1,
+            )?
+            .expose_bytes(),
+            b"identical-plaintext-payload"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overdue_kek_clock_rewind_cannot_revive_active_key_and_persists_in_restore_anchor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let gov_binding = test_gov_root_binding(0x64)?;
+        let mut ring = StorageKekRing::new(
+            tenant.clone(),
+            "ring-inst-rewind",
+            "tenant/storage-key",
+            boxed_kek(0x46)?,
+            StorageEncryptionControls::standard(600),
+            gov_binding,
+            &FixedClock(1_000),
+        )?;
+        let aead = FastStubAead;
+        let entropy = StepEntropy::new(0x21);
+
+        // Fresh before deadline (t = 1_599 < 1_600).
+        assert!(!ring.is_rotation_due(&FixedClock(1_599)));
+        let obj = ring.wrap_unprotected_object(
+            &aead,
+            &entropy,
+            &FixedClock(1_599),
+            "obj/rewind",
+            PayloadClass::Unprotected,
+            b"before-due",
+            None,
+        )?;
+        assert_eq!(ring.monotonic_clock_floor_secs(), 1_599);
+
+        // Observe overdue deadline (t = 1_600 >= 1_600): fails closed with KeyRotationRequired(1)
+        // and ratchets the in-process monotonic clock high-water mark.
+        assert_eq!(
+            ring.wrap_unprotected_object(
+                &aead,
+                &entropy,
+                &FixedClock(1_600),
+                "obj/overdue",
+                PayloadClass::Unprotected,
+                b"overdue",
+                None,
+            )
+            .err(),
+            Some(SecretsError::KeyRotationRequired(1))
+        );
+        assert_eq!(ring.monotonic_clock_floor_secs(), 1_600);
+
+        // Clock rewinds back to t = 1_200 (>= activated_at 1_000, < due_at 1_600):
+        // active KEK v1 MUST stay overdue across is_rotation_due, wrap, rewrap, and reencrypt,
+        // and rotate MUST reject the regressed clock.
+        let rewound = FixedClock(1_200);
+        assert!(ring.is_rotation_due(&rewound));
+        assert_eq!(
+            ring.wrap_unprotected_object(
+                &aead,
+                &entropy,
+                &rewound,
+                "obj/revived",
+                PayloadClass::Unprotected,
+                b"must-not-revive",
+                None,
+            )
+            .err(),
+            Some(SecretsError::KeyRotationRequired(1))
+        );
+        assert_eq!(
+            ring.rewrap_dek(
+                &aead,
+                &entropy,
+                &rewound,
+                &obj,
+                "obj/rewind",
+                PayloadClass::Unprotected,
+                1,
+            )
+            .err(),
+            Some(SecretsError::KeyRotationRequired(1))
+        );
+        assert_eq!(
+            ring.reencrypt_object(
+                &aead,
+                &entropy,
+                &rewound,
+                &obj,
+                "obj/rewind",
+                PayloadClass::Unprotected,
+                1,
+            )
+            .err(),
+            Some(SecretsError::KeyRotationRequired(1))
+        );
+        assert!(matches!(
+            ring.rotate(boxed_kek(0x47)?, &rewound),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+
+        // Exported restore anchor persists the ratcheted floor (1_600), blocking revival across restart.
+        let anchor = ring.export_restore_anchor()?;
+        assert_eq!(anchor.monotonic_clock_floor_secs, 1_600);
+        let restored = StorageKekRing::restore(
+            tenant,
+            "ring-inst-rewind",
+            "tenant/storage-key",
+            StorageEncryptionControls::standard(600),
+            gov_binding,
+            &anchor,
+            BTreeMap::from([(
+                1,
+                RestoredKekVersion::Active {
+                    key: boxed_kek(0x46)?,
+                    activated_at_secs: 1_000,
+                },
+            )]),
+            BTreeSet::new(),
+        )?;
+        assert!(restored.is_rotation_due(&rewound));
+        assert!(matches!(
+            restored.wrap_unprotected_object(
+                &aead,
+                &entropy,
+                &rewound,
+                "obj/post-restart",
+                PayloadClass::Unprotected,
+                b"blocked",
+                None,
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+
+        // Rotating at t = 1_600 (>= floor) activates v2 and unblocks encryption cleanly.
+        assert_eq!(ring.rotate(boxed_kek(0x47)?, &FixedClock(1_600))?, 2);
+        let rewrapped = ring.rewrap_dek(
+            &aead,
+            &entropy,
+            &FixedClock(1_600),
+            &obj,
+            "obj/rewind",
+            PayloadClass::Unprotected,
+            1,
+        )?;
+        assert_eq!(rewrapped.kek_version(), 2);
         Ok(())
     }
 }

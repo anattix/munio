@@ -1196,9 +1196,9 @@ pub(crate) fn parse_pkcs10_csr(der: &[u8]) -> Result<ParsedPkcs10Csr<'_>, Secret
 
     let signature_algorithm = parse_algorithm_identifier(sig_alg_tlv.value)?;
     let (sig_unused, signature_bytes) = decode_der_bit_string(sig_bits_tlv.value)?;
-    if sig_unused != 0 || signature_bytes.is_empty() {
+    if sig_unused != 0 || signature_bytes.len() != signature_algorithm.signature_len() {
         return Err(SecretsError::PkiConstraintViolation(
-            "CSR signature BIT STRING must be byte-aligned and non-empty",
+            "CSR signature BIT STRING must be byte-aligned and match signature algorithm length",
         ));
     }
 
@@ -1303,6 +1303,7 @@ pub(crate) struct ParsedX509Cert<'a> {
 
 /// Parsed X.509 v3 issuing or chain CA certificate fields used to cryptographically verify issued
 /// leaves and CA chains.
+#[derive(Clone)]
 pub(crate) struct ParsedX509CaCert<'a> {
     pub(crate) tbs_der: &'a [u8],
     pub(crate) signature_algorithm: PkiSignatureAlgorithm,
@@ -1352,9 +1353,9 @@ fn parse_x509_v3_base(der: &[u8]) -> Result<ParsedX509Base<'_>, SecretsError> {
 
     let signature_algorithm = parse_algorithm_identifier(outer_sig_alg_tlv.value)?;
     let (sig_unused, signature_bytes) = decode_der_bit_string(sig_val_tlv.value)?;
-    if sig_unused != 0 || signature_bytes.is_empty() {
+    if sig_unused != 0 || signature_bytes.len() != signature_algorithm.signature_len() {
         return Err(SecretsError::PkiConstraintViolation(
-            "X.509 certificate signature BIT STRING must be byte-aligned and non-empty",
+            "X.509 certificate signature BIT STRING must be byte-aligned and match signature algorithm length",
         ));
     }
 
@@ -3182,7 +3183,7 @@ mod tests {
         assert_eq!(
             parse_x509_v3_base(&outer_unused).err(),
             Some(SecretsError::PkiConstraintViolation(
-                "X.509 certificate signature BIT STRING must be byte-aligned and non-empty",
+                "X.509 certificate signature BIT STRING must be byte-aligned and match signature algorithm length",
             ))
         );
 
@@ -3195,7 +3196,7 @@ mod tests {
         assert_eq!(
             parse_x509_v3_base(&outer_empty).err(),
             Some(SecretsError::PkiConstraintViolation(
-                "X.509 certificate signature BIT STRING must be byte-aligned and non-empty",
+                "X.509 certificate signature BIT STRING must be byte-aligned and match signature algorithm length",
             ))
         );
 
