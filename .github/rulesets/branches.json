@@ -56,6 +56,10 @@
           {
             "context": "Bounded Kani Formal Verification",
             "integration_id": 15368
+          },
+          {
+            "context": "PostgreSQL RLS Conformance",
+            "integration_id": 15368
           }
         ]
       }

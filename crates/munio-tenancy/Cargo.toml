@@ -1,0 +1,24 @@
+[package]
+name = "munio-tenancy"
+description = "Tenancy bounded context: tenant lifecycle, organisation hierarchy, sites, principal bindings, scoped delegations, break-glass lifecycle, and repository ports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Non-default test-support feature enabling compile-time source fingerprinting for integration
+# compile-fail tests so ordinary library builds avoid embedding crate source bytes.
+compile-fail-fingerprint = []
+
+[dependencies]
+munio-contracts = { version = "=0.1.0", path = "../munio-contracts" }
+munio-kernel = { version = "=0.1.0", path = "../munio-kernel" }
+
+[dev-dependencies]
+munio-tenancy = { version = "=0.1.0", path = ".", features = ["compile-fail-fingerprint"] }
+
+[lints]
+workspace = true

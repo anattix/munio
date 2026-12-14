@@ -31,6 +31,69 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Multi-tenant domain contracts (`munio-contracts::tenancy`) and IO-free tenancy bounded context
+  crate (`munio-tenancy`, `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`, depending on
+  `munio-contracts` and `munio-kernel`) providing canonical lowercase hyphenated tenant UUID text
+  validation (version and variant bits not enforced; `TenantId`, `TenantIdError`), fixed
+  parameterized transaction-local PostgreSQL context GUC statements (`ContextGucStatement::ALL`
+  across all eight `munio.*` session settings `munio.tenant_id`, `munio.principal_id`,
+  `munio.principal_issuer`, `munio.principal_subject`, `munio.delegation_id`,
+  `munio.policy_revision`, `munio.request_id`, and `munio.recovery_generation`) and restrictive RLS
+  predicate (`RLS_RESTRICTIVE_TENANT_PREDICATE`), schema-qualified double-quoted tenant RLS DDL
+  (`TenantRlsDdl`), and self-contained pre-resolution read-only resolver RLS DDL with mode-scoped
+  tenant discovery, cross-bundle policy-name uniqueness validation, and runtime role-disjointness
+  posture SQL (`ResolverRlsDdl`, `ResolverContextGucStatement`, `ResolverLookupScope`,
+  `RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE`, `RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE`,
+  `RLS_RESOLVER_DELEGATION_PREDICATE`, `validate_table_policy_uniqueness`, and complete RLS
+  deployment posture queries `TenantRlsDdl::rls_posture_check_sql` /
+  `ResolverRlsDdl::rls_posture_check_sql`)
+  validated end-to-end against live PostgreSQL 15, 16, and 17 instances
+  (`crates/munio-tenancy/tests/pg_rls_conformance.rs` and the `postgres-rls-conformance` CI
+  matrix job) and backed by nine bounded Kani proof harnesses in `ci/gates.toml`
+  (`kani_pg_identifier_and_reserved_role_boundaries`, `kani_pg_identifier_length_boundaries`,
+  `kani_rls_statement_fixed`,
+  `kani_rls_uuid_canonical`, `kani_tenant_id_parse_display_roundtrip`,
+  `kani_alias_collapse_order_independent`, `kani_component_decision_fold_order_independent`,
+  `kani_review_decision_merge_semilattice`, and
+  `kani_ip_prefix_mapped_v4_equivalence`), tenant aggregate lifecycle with
+  validated persistence rehydration and persisted-transition validation (`TenantRecord`,
+  `Tenant::restore`, `Tenant::is_unmodified_rehydration`, `Tenant::validate_persisted_transition`),
+  data-residency lock
+  ratcheting, per-tenant fairness quotas, legal-hold/retention offboarding guards, and privacy
+  erasure precedence (`Tenant`, `TenantLifecycleState`, `DataResidencyPolicy`, `TenantQuotas`,
+  `ProcessingRecord`, `ErasurePrecedenceDecision`, `evaluate_erasure_precedence`), loop-free
+  bounded organisational hierarchies with GPO-class inheritance and validated longest-prefix CIDR
+  site location hints including IPv4-mapped IPv6 CIDR prefix rejection, symmetric IPv4-mapped
+  client address canonicalization, and strict lowercase `https://`/`tls://` relay URI validation
+  (`OrgHierarchy`, `OrgUnit`, `OrgUnitId`, `InheritanceMode`, `Site`, `SiteId`, `IpPrefix`),
+  hexagonal identity verification boundary, issuer/subject-bound principal bindings, and
+  cross-tenant MSP delegation resolution enforcing active grantee tenant and technician membership
+  (`IdentityVerifier`, `VerifiedClaims`, `VerifiedIdentity`, `verify_identity`, `OrgScope`,
+  `BreakGlassPermissions`, `BreakGlassPermissionChange`, `PrincipalBinding`, `Delegation`,
+  `DelegationContext`, `TenantResolutionRequest`, `ResolvedTenantContext`,
+  `ResolvedTenantContext::ensure_authorized_scope`, `resolve_tenant_context`), tenant-scoped
+  repository port traits enforcing persisted-transition and audited policy-change validation
+  (`TenantRepository`, `PrincipalBindingRepository`,
+  `DelegationRepository`, `OrgHierarchyRepository`, `SiteRepository`, `BreakGlassRepository`),
+  and human-only, strongly authenticated, tenant-entitled, organisational-scope-enforced,
+  time-bounded break-glass emergency access sessions with ongoing live re-authorization
+  (`BreakGlassSession::reauthorize_at`), validated persistence rehydration and externally pinned
+  committed/minimum review-policy verification (`BreakGlassSessionRecord`,
+  `BreakGlassReviewerRecord`, `BreakGlassSession::restore`,
+  `BreakGlassSession::restore_with_committed_policy`,
+  `BreakGlassSession::restore_with_minimum_policy`,
+  `BreakGlassSession::validate_persisted_transition`),
+  authenticated revocation, structured unsigned domain evidence emission committing both the
+  session's required review policy (`BreakGlassEvidenceRecord::required_review_policy`) and applied
+  review policy (`BreakGlassEvidenceKind::PostHocReviewed::applied_policy`), preserved
+  termination history, non-waivable device safety exclusions, and mandatory order-independent
+  post-hoc M-of-N (`>= 2`) tenant-authorized distinct-reviewer quorum governance with
+  connected-component alias collapse across shared `PrincipalId` or `(issuer, subject)`
+  (`BreakGlassSession`,
+  `BreakGlassSessionId`, `BreakGlassEntitlement`, `BreakGlassReviewPolicy`,
+  `AuthenticatedRevoker`, `AuthenticatedReviewer`, `BreakGlassEvidenceKind`,
+  `BreakGlassActorRecord`, `BreakGlassEvidenceRecord`, `BreakGlassTermination`,
+  `BreakGlassMandatoryControls`).
 - Pure `#![no_std]` positive-allow device safety predicate (`munio-kernel::device_safety`) with
   bounded Kani verification harnesses enforcing clinical and OT passive-only defaults, non-overridable
   `active-use`/`patient-in-care` vetoes, vendor path exclusions, redundancy/last-healthy-member

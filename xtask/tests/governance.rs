@@ -773,6 +773,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-contracts/src/mnb1_header.rs",
         "crates/munio-contracts/src/plan.rs",
         "crates/munio-contracts/src/protection.rs",
+        "crates/munio-contracts/src/tenancy.rs",
         "crates/munio-crypto/src/digest.rs",
         "crates/munio-crypto/src/registry.rs",
         "crates/munio-crypto/src/roles.rs",
@@ -815,6 +816,11 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-store-local/src/staging.rs",
         "crates/munio-support-profiles/src/register.rs",
         "crates/munio-support-profiles/src/resolver.rs",
+        "crates/munio-tenancy/src/break_glass.rs",
+        "crates/munio-tenancy/src/error.rs",
+        "crates/munio-tenancy/src/hierarchy.rs",
+        "crates/munio-tenancy/src/identity.rs",
+        "crates/munio-tenancy/src/tenant.rs",
     ];
     let make_segments = |count: u64, covered: u64| -> String {
         let mut segs = Vec::with_capacity((count as usize) * 2);
@@ -1029,6 +1035,11 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
             "kani -p munio-contracts --exact --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
+            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_pg_identifier_and_reserved_role_boundaries --solver cadical",
+            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_pg_identifier_length_boundaries --solver cadical",
+            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_rls_statement_fixed --solver cadical",
+            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_rls_uuid_canonical --solver cadical",
+            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_tenant_id_parse_display_roundtrip --solver cadical",
             "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_depth_bound_enforced --solver cadical",
             "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_one --solver cadical",
             "kani -p munio-contracts --exact --harness mcj1::kani_proofs::mcj1_parse_enforces_depth_limit_two --solver cadical",
@@ -1048,12 +1059,74 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             "kani -p munio-store-local --exact --harness staging::kani_proofs::kani_split_lf_lines_rejects_cr_and_unterminated --solver cadical",
             "kani -p munio-store-local --exact --harness staging::kani_proofs::kani_validate_confined_file_name_blocks_traversal_and_reserved --solver cadical",
             "kani -p munio-store-local --exact --harness staging::kani_proofs::kani_is_munio_orphan_temp_name_strict_syntax --solver cadical",
+            "kani -p munio-tenancy --exact --harness break_glass::kani_proofs::kani_alias_collapse_order_independent --solver cadical",
+            "kani -p munio-tenancy --exact --harness break_glass::kani_proofs::kani_component_decision_fold_order_independent --solver cadical",
+            "kani -p munio-tenancy --exact --harness break_glass::kani_proofs::kani_review_decision_merge_semilattice --solver cadical",
+            "kani -p munio-tenancy --exact --harness hierarchy::kani_proofs::kani_ip_prefix_mapped_v4_equivalence --solver cadical",
         ] {
             if !logged.contains(expected) {
                 return Err(format!(
                     "missing expected gate `{expected}` in log:\n{logged}"
                 ));
             }
+        }
+        // Derive the complete registered Kani harness set from `ci/gates.toml` and prove 1:1
+        // dispatch parity so no newly added harness can silently escape full-tier execution.
+        let gates_raw = fs::read_to_string(root.join("ci").join("gates.toml"))
+            .map_err(|e| format!("read ci/gates.toml: {e}"))?;
+        let mut in_kani_section = false;
+        let mut in_harnesses_array = false;
+        let mut expected_kani_cmds: Vec<String> = Vec::new();
+        for line in gates_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_kani_section = trimmed == "[gates.kani_proofs]";
+                in_harnesses_array = false;
+                continue;
+            }
+            if !in_kani_section {
+                continue;
+            }
+            if trimmed.starts_with("harnesses") && trimmed.contains('[') {
+                in_harnesses_array = true;
+                continue;
+            }
+            if in_harnesses_array {
+                if trimmed == "]" {
+                    in_harnesses_array = false;
+                    continue;
+                }
+                let entry = trimmed.trim_end_matches(',').trim();
+                if let Some(full_path) = entry.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    let Some((crate_ident, harness_path)) = full_path.split_once("::") else {
+                        return Err(format!("malformed Kani harness entry `{full_path}`"));
+                    };
+                    let pkg = crate_ident.replace('_', "-");
+                    expected_kani_cmds.push(format!(
+                        "kani -p {pkg} --exact --harness {harness_path} --solver cadical"
+                    ));
+                }
+            }
+        }
+        if expected_kani_cmds.is_empty() {
+            return Err("parsed zero Kani harnesses from ci/gates.toml".to_owned());
+        }
+        for cmd in &expected_kani_cmds {
+            if !logged.contains(cmd.as_str()) {
+                return Err(format!(
+                    "registered Kani harness missing from full-tier dispatch `{cmd}`:\n{logged}"
+                ));
+            }
+        }
+        let logged_kani_count = logged
+            .lines()
+            .filter(|line| line.starts_with("kani "))
+            .count();
+        if logged_kani_count != expected_kani_cmds.len() {
+            return Err(format!(
+                "logged Kani dispatch count ({logged_kani_count}) != registered harness count ({})",
+                expected_kani_cmds.len()
+            ));
         }
         for kani_line in logged.lines().filter(|line| line.starts_with("kani ")) {
             if !kani_line.contains("--output-format regular --log-file ") {
