@@ -1588,13 +1588,244 @@ fn validate_matrix_or_literal_image_ref(raw: &str, job: &WorkflowJob) -> Result<
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShellVarMutationSummary {
+    has_opaque_var_mutator: bool,
+    mutated_vars: BTreeSet<String>,
+}
+
+fn is_valid_shell_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn extract_shell_assignment_var_name(word: &str) -> Option<&str> {
+    let (raw_lhs, _) = word.split_once('=')?;
+    let lhs = raw_lhs.strip_suffix('+').unwrap_or(raw_lhs);
+    let base = if let Some((name, rest)) = lhs.split_once('[') {
+        if !rest.ends_with(']') {
+            return None;
+        }
+        name
+    } else {
+        lhs
+    };
+    is_valid_shell_var_name(base).then_some(base)
+}
+
+fn record_shell_var_target(raw: &str, summary: &mut ShellVarMutationSummary) {
+    let trimmed = strip_matching_shell_quotes(raw.trim());
+    if let Some(var) = extract_shell_assignment_var_name(trimmed) {
+        summary.mutated_vars.insert(var.to_owned());
+        return;
+    }
+    let base = if let Some((name, rest)) = trimmed.split_once('[') {
+        if rest.ends_with(']') { name } else { trimmed }
+    } else {
+        trimmed
+    };
+    if is_valid_shell_var_name(base) {
+        summary.mutated_vars.insert(base.to_owned());
+    } else if trimmed.contains('$') {
+        summary.has_opaque_var_mutator = true;
+    }
+}
+
+fn scan_raw_script_var_mutations(script: &str, summary: &mut ShellVarMutationSummary) {
+    // Detect `${VAR=...}` and `${VAR:=...}` parameter-expansion assignments.
+    for segment in script.split("${").skip(1) {
+        let name_len = segment
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let (candidate, rest) = segment.split_at(name_len);
+        if (rest.starts_with('=') || rest.starts_with(":=")) && is_valid_shell_var_name(candidate) {
+            summary.mutated_vars.insert(candidate.to_owned());
+        }
+    }
+
+    // Conservatively mark any shell variable referenced inside `(( ... ))` arithmetic contexts
+    // (including `$(( ... ))`) as mutated: container image references are never arithmetic values.
+    for segment in script.split("((").skip(1) {
+        let expr = segment.split("))").next().unwrap_or(segment);
+        for token in expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if is_valid_shell_var_name(token) {
+                summary.mutated_vars.insert(token.to_owned());
+            }
+        }
+    }
+}
+
+fn collect_shell_script_var_mutations(
+    script: &str,
+    commands: &[Vec<String>],
+) -> ShellVarMutationSummary {
+    let mut summary = ShellVarMutationSummary::default();
+    scan_raw_script_var_mutations(script, &mut summary);
+
+    for words in commands {
+        let mut iter = words.iter().peekable();
+        while let Some(&word) = iter.peek() {
+            let w = word.as_str();
+            if let Some(var) = extract_shell_assignment_var_name(w) {
+                summary.mutated_vars.insert(var.to_owned());
+                let _ = iter.next();
+                continue;
+            }
+            if matches!(
+                w,
+                "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time"
+            ) {
+                let _ = iter.next();
+                continue;
+            }
+            break;
+        }
+        let Some(head_raw) = iter.next() else {
+            continue;
+        };
+        let head = strip_matching_shell_quotes(head_raw.as_str())
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        match head {
+            "eval" | "source" | "." => {
+                summary.has_opaque_var_mutator = true;
+            }
+            "export" | "readonly" | "local" | "declare" | "typeset" | "unset" => {
+                let check_nameref = matches!(head, "declare" | "typeset" | "local");
+                let mut end_opts = false;
+                for arg in iter {
+                    let a = arg.as_str();
+                    if a == "--" {
+                        end_opts = true;
+                        continue;
+                    }
+                    if !end_opts && (a.starts_with('-') || a.starts_with('+')) {
+                        if check_nameref && a.contains('n') {
+                            summary.has_opaque_var_mutator = true;
+                        }
+                        continue;
+                    }
+                    record_shell_var_target(a, &mut summary);
+                }
+            }
+            "read" | "mapfile" | "readarray" => {
+                let is_read = head == "read";
+                let value_flags: &[&str] = if is_read {
+                    &["-d", "-i", "-n", "-N", "-p", "-t", "-u"]
+                } else {
+                    &["-d", "-n", "-O", "-s", "-u", "-C", "-c"]
+                };
+                let mut end_opts = false;
+                let mut saw_var = false;
+                while let Some(arg) = iter.next() {
+                    let a = arg.as_str();
+                    if a == "--" {
+                        end_opts = true;
+                        continue;
+                    }
+                    if !end_opts && a.starts_with('-') {
+                        if value_flags.contains(&a) {
+                            let _ = iter.next();
+                        }
+                        continue;
+                    }
+                    record_shell_var_target(a, &mut summary);
+                    saw_var = true;
+                }
+                if !saw_var {
+                    summary
+                        .mutated_vars
+                        .insert(if is_read { "REPLY" } else { "MAPFILE" }.to_owned());
+                }
+            }
+            "printf" => {
+                while let Some(arg) = iter.next() {
+                    let a = arg.as_str();
+                    if a == "--" {
+                        break;
+                    }
+                    if a == "-v" {
+                        if let Some(target) = iter.next() {
+                            record_shell_var_target(target, &mut summary);
+                        }
+                    } else if let Some(target) = a.strip_prefix("-v") {
+                        record_shell_var_target(target, &mut summary);
+                    } else if !a.starts_with('-') {
+                        break;
+                    }
+                }
+            }
+            "for" | "select" => {
+                if let Some(loop_var) = iter.next() {
+                    record_shell_var_target(loop_var, &mut summary);
+                }
+            }
+            "getopts" => {
+                let _ = iter.next(); // optstring
+                if let Some(opt_var) = iter.next() {
+                    record_shell_var_target(opt_var, &mut summary);
+                }
+            }
+            "env" => {
+                while let Some(arg) = iter.next() {
+                    let a = arg.as_str();
+                    if a == "--" {
+                        break;
+                    }
+                    if a == "-i" || a == "--ignore-environment" {
+                        summary.has_opaque_var_mutator = true;
+                        continue;
+                    }
+                    if a == "-u" || a == "--unset" {
+                        if let Some(target) = iter.next() {
+                            record_shell_var_target(target, &mut summary);
+                        }
+                        continue;
+                    }
+                    if let Some(target) = a.strip_prefix("--unset=") {
+                        record_shell_var_target(target, &mut summary);
+                        continue;
+                    }
+                    if ["-C", "--chdir", "-P"].contains(&a) {
+                        let _ = iter.next();
+                        continue;
+                    }
+                    if let Some(var) = extract_shell_assignment_var_name(a) {
+                        summary.mutated_vars.insert(var.to_owned());
+                        continue;
+                    }
+                    if !a.starts_with('-') {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    summary
+}
+
 fn resolve_and_validate_shell_image_token(
     token: &str,
     workflow_env: &BTreeMap<String, String>,
     job: &WorkflowJob,
     step_env: &BTreeMap<String, String>,
+    mutations: &ShellVarMutationSummary,
+    prior_step_writes_github_env: bool,
 ) -> Result<(), String> {
     if let Some(var_name) = extract_pure_shell_var_name(token) {
+        if mutations.has_opaque_var_mutator
+            || mutations.mutated_vars.contains(var_name)
+            || (prior_step_writes_github_env && !step_env.contains_key(var_name))
+        {
+            return Err("unpinned-workflow-container-image".to_owned());
+        }
         let resolved = step_env
             .get(var_name)
             .or_else(|| job.env.get(var_name))
@@ -1724,134 +1955,649 @@ fn split_shell_commands(script: &str) -> Vec<Vec<String>> {
     commands
 }
 
-fn is_shell_env_assignment(word: &str) -> bool {
-    let Some((lhs, _)) = word.split_once('=') else {
-        return false;
-    };
-    let mut bytes = lhs.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContainerFlagSpec {
+    Bool,
+    Value,
 }
 
-fn is_container_global_flag_with_arg(flag: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContainerImageSubcommand {
+    RunOrCreate,
+    Pull,
+}
+
+fn is_shell_env_assignment(word: &str) -> bool {
+    extract_shell_assignment_var_name(word).is_some()
+}
+
+fn is_container_tool_name(raw: &str) -> bool {
+    let base = strip_matching_shell_quotes(raw.trim())
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
     matches!(
-        flag,
-        "-H" | "--host"
-            | "-c"
-            | "--context"
-            | "--config"
-            | "-l"
-            | "--log-level"
-            | "--tlscacert"
-            | "--tlscert"
-            | "--tlskey"
-            | "--namespace"
-            | "-n"
+        base,
+        "docker" | "podman" | "nerdctl" | "docker-compose" | "podman-compose"
     )
 }
 
-fn is_container_run_flag_with_arg(flag: &str) -> bool {
+fn words_reference_container_tool(words: &[String], inspect_quoted_payloads: bool) -> bool {
+    for word in words {
+        let unquoted = strip_matching_shell_quotes(word.trim());
+        if is_container_tool_name(unquoted) {
+            return true;
+        }
+        if let Some((_, rhs)) = unquoted.split_once('=')
+            && is_container_tool_name(rhs)
+        {
+            return true;
+        }
+        if inspect_quoted_payloads
+            && unquoted
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/' | '.'))
+                .any(is_container_tool_name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn script_has_double_quoted_container_cmd_subst(script: &str) -> bool {
+    let mut chars = script.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut prev_sep = true;
+    while let Some(ch) = chars.next() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                prev_sep = true;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            prev_sep = false;
+            continue;
+        }
+        if ch == '\\' {
+            let _ = chars.next();
+            prev_sep = false;
+            continue;
+        }
+        if !in_double {
+            if ch == '#' && prev_sep {
+                in_comment = true;
+            } else if ch == '\'' {
+                in_single = true;
+            } else if ch == '"' {
+                in_double = true;
+            }
+            prev_sep = matches!(ch, ' ' | '\t' | '\n' | ';');
+            continue;
+        }
+        if ch == '"' {
+            in_double = false;
+            prev_sep = false;
+            continue;
+        }
+        let inner = if ch == '$' && chars.peek() == Some(&'(') {
+            let _ = chars.next();
+            let mut buf = String::new();
+            let mut depth = 1usize;
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        buf.push(esc);
+                    }
+                    continue;
+                }
+                if c == '(' {
+                    depth = depth.saturating_add(1);
+                } else if c == ')' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                buf.push(c);
+            }
+            Some(buf)
+        } else if ch == '`' {
+            let mut buf = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        buf.push(esc);
+                    }
+                    continue;
+                }
+                if c == '`' {
+                    break;
+                }
+                buf.push(c);
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        if let Some(subst) = inner
+            && split_shell_commands(&subst)
+                .iter()
+                .any(|nested| words_reference_container_tool(nested, true))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_container_global_long_flag(flag: &str) -> Option<ContainerFlagSpec> {
+    match flag {
+        "--debug" | "--tls" | "--tlsverify" => Some(ContainerFlagSpec::Bool),
+        "--host" | "--context" | "--config" | "--log-level" | "--tlscacert" | "--tlscert"
+        | "--tlskey" | "--namespace" | "--address" | "--cgroup-manager" | "--connection"
+        | "--events-backend" | "--hooks-dir" | "--identity" | "--network-cmd-path" | "--root"
+        | "--runroot" | "--runtime" | "--storage-driver" | "--storage-opt" | "--tmpdir"
+        | "--url" => Some(ContainerFlagSpec::Value),
+        _ => None,
+    }
+}
+
+fn classify_container_global_short_flag(ch: char) -> Option<ContainerFlagSpec> {
+    match ch {
+        'D' => Some(ContainerFlagSpec::Bool),
+        'H' | 'c' | 'l' | 'n' | 'r' => Some(ContainerFlagSpec::Value),
+        _ => None,
+    }
+}
+
+fn classify_container_run_long_flag(flag: &str) -> Option<ContainerFlagSpec> {
+    match flag {
+        "--detach"
+        | "--disable-content-trust"
+        | "--init"
+        | "--interactive"
+        | "--no-healthcheck"
+        | "--oom-kill-disable"
+        | "--privileged"
+        | "--publish-all"
+        | "--quiet"
+        | "--read-only"
+        | "--replace"
+        | "--rm"
+        | "--sig-proxy"
+        | "--tty" => Some(ContainerFlagSpec::Bool),
+        "--attach"
+        | "--add-host"
+        | "--annotation"
+        | "--blkio-weight"
+        | "--blkio-weight-device"
+        | "--cap-add"
+        | "--cap-drop"
+        | "--cgroup-parent"
+        | "--cgroupns"
+        | "--cidfile"
+        | "--cpu-period"
+        | "--cpu-quota"
+        | "--cpu-rt-period"
+        | "--cpu-rt-runtime"
+        | "--cpu-shares"
+        | "--cpus"
+        | "--cpuset-cpus"
+        | "--cpuset-mems"
+        | "--detach-keys"
+        | "--device"
+        | "--device-cgroup-rule"
+        | "--device-read-bps"
+        | "--device-read-iops"
+        | "--device-write-bps"
+        | "--device-write-iops"
+        | "--dns"
+        | "--dns-option"
+        | "--dns-opt"
+        | "--dns-search"
+        | "--domainname"
+        | "--entrypoint"
+        | "--env"
+        | "--env-file"
+        | "--expose"
+        | "--gpus"
+        | "--group-add"
+        | "--health-cmd"
+        | "--health-interval"
+        | "--health-retries"
+        | "--health-start-interval"
+        | "--health-start-period"
+        | "--health-timeout"
+        | "--hostname"
+        | "--ip"
+        | "--ip6"
+        | "--ipc"
+        | "--isolation"
+        | "--kernel-memory"
+        | "--label"
+        | "--label-file"
+        | "--link"
+        | "--link-local-ip"
+        | "--log-driver"
+        | "--log-opt"
+        | "--mac-address"
+        | "--memory"
+        | "--memory-reservation"
+        | "--memory-swap"
+        | "--memory-swappiness"
+        | "--mount"
+        | "--name"
+        | "--net"
+        | "--net-alias"
+        | "--network"
+        | "--network-alias"
+        | "--oom-score-adj"
+        | "--pid"
+        | "--pids-limit"
+        | "--platform"
+        | "--publish"
+        | "--pull"
+        | "--restart"
+        | "--runtime"
+        | "--security-opt"
+        | "--shm-size"
+        | "--stop-signal"
+        | "--stop-timeout"
+        | "--storage-opt"
+        | "--sysctl"
+        | "--tmpfs"
+        | "--ulimit"
+        | "--user"
+        | "--userns"
+        | "--uts"
+        | "--volume"
+        | "--volume-driver"
+        | "--volumes-from"
+        | "--workdir" => Some(ContainerFlagSpec::Value),
+        _ => None,
+    }
+}
+
+fn classify_container_run_short_flag(ch: char) -> Option<ContainerFlagSpec> {
+    match ch {
+        'd' | 'i' | 'P' | 'q' | 't' => Some(ContainerFlagSpec::Bool),
+        'a' | 'e' | 'h' | 'l' | 'm' | 'p' | 'u' | 'v' | 'w' => Some(ContainerFlagSpec::Value),
+        _ => None,
+    }
+}
+
+fn classify_container_pull_long_flag(flag: &str) -> Option<ContainerFlagSpec> {
+    match flag {
+        "--all-tags" | "--disable-content-trust" | "--quiet" | "--tls-verify" => {
+            Some(ContainerFlagSpec::Bool)
+        }
+        "--platform" | "--arch" | "--authfile" | "--cert-dir" | "--creds" | "--decryption-key"
+        | "--os" | "--policy" | "--variant" => Some(ContainerFlagSpec::Value),
+        _ => None,
+    }
+}
+
+fn classify_container_pull_short_flag(ch: char) -> Option<ContainerFlagSpec> {
+    match ch {
+        'a' | 'q' => Some(ContainerFlagSpec::Bool),
+        _ => None,
+    }
+}
+
+fn parse_container_option<'a>(
+    raw_word: &str,
+    iter: &mut std::iter::Peekable<std::slice::Iter<'a, String>>,
+    classify_long: fn(&str) -> Option<ContainerFlagSpec>,
+    classify_short: fn(char) -> Option<ContainerFlagSpec>,
+) -> Result<(), String> {
+    let w = strip_matching_shell_quotes(raw_word);
+    if w.starts_with("--") {
+        if let Some((flag_name, inline_val)) = w.split_once('=') {
+            return match classify_long(flag_name) {
+                Some(ContainerFlagSpec::Value) => Ok(()),
+                Some(ContainerFlagSpec::Bool)
+                    if matches!(inline_val, "true" | "false" | "1" | "0") =>
+                {
+                    Ok(())
+                }
+                _ => Err("unsupported-workflow-container-image-command".to_owned()),
+            };
+        }
+        return match classify_long(w) {
+            Some(ContainerFlagSpec::Bool) => Ok(()),
+            Some(ContainerFlagSpec::Value) => iter
+                .next()
+                .map(|_| ())
+                .ok_or_else(|| "unpinned-workflow-container-image".to_owned()),
+            None => Err("unsupported-workflow-container-image-command".to_owned()),
+        };
+    }
+    let shorts = w
+        .strip_prefix('-')
+        .ok_or_else(|| "unsupported-workflow-container-image-command".to_owned())?;
+    let mut chars = shorts.chars();
+    let first = chars
+        .next()
+        .ok_or_else(|| "unsupported-workflow-container-image-command".to_owned())?;
+    if chars.as_str().is_empty() {
+        return match classify_short(first) {
+            Some(ContainerFlagSpec::Bool) => Ok(()),
+            Some(ContainerFlagSpec::Value) => iter
+                .next()
+                .map(|_| ())
+                .ok_or_else(|| "unpinned-workflow-container-image".to_owned()),
+            None => Err("unsupported-workflow-container-image-command".to_owned()),
+        };
+    }
+    // Grouped short flags (e.g., `-it`, `-dit`) are accepted ONLY when every member is a known
+    // boolean flag; mixed or inline-argument clusters (`-de`, `-dv`, `-eFOO=1`, `-rm`) fail closed.
+    if shorts
+        .chars()
+        .all(|c| matches!(classify_short(c), Some(ContainerFlagSpec::Bool)))
+    {
+        Ok(())
+    } else {
+        Err("unsupported-workflow-container-image-command".to_owned())
+    }
+}
+
+enum WrapperStepOutcome {
+    Consumed,
+    QueryOnlyNoExec,
+    UnsupportedWrapper,
+    NotAWrapper,
+}
+
+struct WrapperOptionSpec {
+    bool_flags: &'static [&'static str],
+    value_flags: &'static [&'static str],
+    inline_prefixes: &'static [&'static str],
+    query_only_flags: &'static [&'static str],
+    allow_env_assignments: bool,
+    allow_numeric_dash: bool,
+    positional_args: usize,
+}
+
+fn wrapper_option_spec(wrapper_base: &str) -> Option<WrapperOptionSpec> {
+    Some(match wrapper_base {
+        "command" => WrapperOptionSpec {
+            bool_flags: &["-p"],
+            value_flags: &[],
+            inline_prefixes: &[],
+            query_only_flags: &["-v", "-V"],
+            allow_env_assignments: false,
+            allow_numeric_dash: false,
+            positional_args: 0,
+        },
+        "exec" => WrapperOptionSpec {
+            bool_flags: &["-c", "-l"],
+            value_flags: &["-a"],
+            inline_prefixes: &[],
+            query_only_flags: &[],
+            allow_env_assignments: false,
+            allow_numeric_dash: false,
+            positional_args: 0,
+        },
+        "time" => WrapperOptionSpec {
+            bool_flags: &["-p"],
+            value_flags: &[],
+            inline_prefixes: &[],
+            query_only_flags: &[],
+            allow_env_assignments: false,
+            allow_numeric_dash: false,
+            positional_args: 0,
+        },
+        "nohup" => WrapperOptionSpec {
+            bool_flags: &[],
+            value_flags: &[],
+            inline_prefixes: &[],
+            query_only_flags: &[],
+            allow_env_assignments: false,
+            allow_numeric_dash: false,
+            positional_args: 0,
+        },
+        "env" => WrapperOptionSpec {
+            bool_flags: &["-i", "--ignore-environment", "-0", "--null"],
+            value_flags: &["-u", "--unset", "-C", "--chdir", "-P"],
+            inline_prefixes: &["--unset=", "--chdir="],
+            query_only_flags: &[],
+            allow_env_assignments: true,
+            allow_numeric_dash: false,
+            positional_args: 0,
+        },
+        "sudo" => WrapperOptionSpec {
+            bool_flags: &[
+                "-A",
+                "-b",
+                "-E",
+                "-H",
+                "-k",
+                "-K",
+                "-n",
+                "-P",
+                "-S",
+                "--askpass",
+                "--background",
+                "--preserve-env",
+                "--set-home",
+                "--reset-timestamp",
+                "--remove-timestamp",
+                "--non-interactive",
+                "--preserve-groups",
+                "--stdin",
+            ],
+            value_flags: &[
+                "-u",
+                "--user",
+                "-g",
+                "--group",
+                "-C",
+                "--close-from",
+                "-D",
+                "--chdir",
+                "-h",
+                "--host",
+                "-p",
+                "--prompt",
+                "-r",
+                "--role",
+                "-t",
+                "--type",
+                "-T",
+                "--command-timeout",
+                "-U",
+                "--other-user",
+            ],
+            inline_prefixes: &[
+                "--preserve-env=",
+                "--user=",
+                "--group=",
+                "--chdir=",
+                "--host=",
+                "--prompt=",
+                "--role=",
+                "--type=",
+                "--command-timeout=",
+                "--other-user=",
+            ],
+            query_only_flags: &[],
+            allow_env_assignments: true,
+            allow_numeric_dash: false,
+            positional_args: 0,
+        },
+        "timeout" => WrapperOptionSpec {
+            bool_flags: &["--foreground", "--preserve-status", "-v", "--verbose"],
+            value_flags: &["-k", "--kill-after", "-s", "--signal"],
+            inline_prefixes: &["--kill-after=", "--signal="],
+            query_only_flags: &[],
+            allow_env_assignments: false,
+            allow_numeric_dash: false,
+            positional_args: 1,
+        },
+        "nice" => WrapperOptionSpec {
+            bool_flags: &[],
+            value_flags: &["-n", "--adjustment"],
+            inline_prefixes: &["--adjustment="],
+            query_only_flags: &[],
+            allow_env_assignments: false,
+            allow_numeric_dash: true,
+            positional_args: 0,
+        },
+        "setsid" => WrapperOptionSpec {
+            bool_flags: &["-c", "--ctty", "-f", "--fork", "-w", "--wait"],
+            value_flags: &[],
+            inline_prefixes: &[],
+            query_only_flags: &[],
+            allow_env_assignments: false,
+            allow_numeric_dash: false,
+            positional_args: 0,
+        },
+        "ionice" => WrapperOptionSpec {
+            bool_flags: &["-t", "--ignore"],
+            value_flags: &["-c", "--class", "-n", "--classdata"],
+            inline_prefixes: &["--class=", "--classdata="],
+            query_only_flags: &[],
+            allow_env_assignments: false,
+            allow_numeric_dash: false,
+            positional_args: 0,
+        },
+        "stdbuf" => WrapperOptionSpec {
+            bool_flags: &[],
+            value_flags: &["-i", "--input", "-o", "--output", "-e", "--error"],
+            inline_prefixes: &["--input=", "--output=", "--error="],
+            query_only_flags: &[],
+            allow_env_assignments: false,
+            allow_numeric_dash: false,
+            positional_args: 0,
+        },
+        _ => return None,
+    })
+}
+
+fn consume_command_wrapper<'a>(
+    wrapper_base: &str,
+    iter: &mut std::iter::Peekable<std::slice::Iter<'a, String>>,
+) -> WrapperStepOutcome {
+    let Some(spec) = wrapper_option_spec(wrapper_base) else {
+        return WrapperStepOutcome::NotAWrapper;
+    };
+    let _ = iter.next();
+    while let Some(&arg) = iter.peek() {
+        let a = strip_matching_shell_quotes(arg.as_str());
+        if a == "--" {
+            let _ = iter.next();
+            break;
+        }
+        if spec.query_only_flags.contains(&a) {
+            return WrapperStepOutcome::QueryOnlyNoExec;
+        }
+        if (spec.allow_env_assignments && is_shell_env_assignment(arg.as_str()))
+            || spec.bool_flags.contains(&a)
+            || spec.inline_prefixes.iter().any(|p| a.starts_with(p))
+            || (spec.allow_numeric_dash
+                && a.strip_prefix('-').is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                }))
+        {
+            let _ = iter.next();
+            continue;
+        }
+        if spec.value_flags.contains(&a) {
+            let _ = iter.next();
+            if iter.next().is_none() {
+                return WrapperStepOutcome::UnsupportedWrapper;
+            }
+            continue;
+        }
+        if a.starts_with('-') {
+            return WrapperStepOutcome::UnsupportedWrapper;
+        }
+        break;
+    }
+    for _ in 0..spec.positional_args {
+        if iter.next().is_none() {
+            return WrapperStepOutcome::UnsupportedWrapper;
+        }
+    }
+    WrapperStepOutcome::Consumed
+}
+
+fn is_shell_or_exec_interpreter(cmd_base: &str) -> bool {
     matches!(
-        flag,
-        "-a" | "--attach"
-            | "--add-host"
-            | "--annotation"
-            | "--blkio-weight"
-            | "--blkio-weight-device"
-            | "--cap-add"
-            | "--cap-drop"
-            | "--cgroup-parent"
-            | "--cgroupns"
-            | "--cidfile"
-            | "--cpu-period"
-            | "--cpu-quota"
-            | "--cpu-rt-period"
-            | "--cpu-rt-runtime"
-            | "--cpu-shares"
-            | "--cpus"
-            | "--cpuset-cpus"
-            | "--cpuset-mems"
-            | "--detach-keys"
-            | "--device"
-            | "--device-cgroup-rule"
-            | "--device-read-bps"
-            | "--device-read-iops"
-            | "--device-write-bps"
-            | "--device-write-iops"
-            | "--dns"
-            | "--dns-option"
-            | "--dns-opt"
-            | "--dns-search"
-            | "--domainname"
-            | "--entrypoint"
-            | "-e"
-            | "--env"
-            | "--env-file"
-            | "--expose"
-            | "--gpus"
-            | "--group-add"
-            | "--health-cmd"
-            | "--health-interval"
-            | "--health-retries"
-            | "--health-start-interval"
-            | "--health-start-period"
-            | "--health-timeout"
-            | "-h"
-            | "--hostname"
-            | "--ip"
-            | "--ip6"
-            | "--ipc"
-            | "--isolation"
-            | "--kernel-memory"
-            | "-l"
-            | "--label"
-            | "--label-file"
-            | "--link"
-            | "--link-local-ip"
-            | "--log-driver"
-            | "--log-opt"
-            | "--mac-address"
-            | "-m"
-            | "--memory"
-            | "--memory-reservation"
-            | "--memory-swap"
-            | "--memory-swappiness"
-            | "--mount"
-            | "--name"
-            | "--net"
-            | "--net-alias"
-            | "--network"
-            | "--network-alias"
-            | "--oom-score-adj"
-            | "--pid"
-            | "--pids-limit"
-            | "--platform"
-            | "-p"
-            | "--publish"
-            | "--pull"
-            | "--restart"
-            | "--runtime"
-            | "--security-opt"
-            | "--shm-size"
-            | "--stop-signal"
-            | "--stop-timeout"
-            | "--storage-opt"
-            | "--sysctl"
-            | "--tmpfs"
-            | "--ulimit"
-            | "-u"
-            | "--user"
-            | "--userns"
-            | "--uts"
-            | "-v"
-            | "--volume"
-            | "--volume-driver"
-            | "--volumes-from"
-            | "-w"
-            | "--workdir"
+        cmd_base,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "ash"
+            | "fish"
+            | "eval"
+            | "xargs"
+            | "parallel"
+            | "find"
+            | "su"
+            | "runuser"
+            | "chroot"
+            | "unshare"
+            | "nsenter"
+            | "strace"
+            | "ltrace"
+            | "watch"
+            | "script"
+            | "expect"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "awk"
+            | "gawk"
+            | "busybox"
+            | "toybox"
+    )
+}
+
+fn is_non_executing_text_utility(cmd_base: &str) -> bool {
+    matches!(
+        cmd_base,
+        "echo"
+            | "printf"
+            | "which"
+            | "type"
+            | "hash"
+            | "true"
+            | "false"
+            | ":"
+            | "test"
+            | "["
+            | "[["
+            | "grep"
+            | "rg"
+            | "sed"
+            | "cat"
+            | "head"
+            | "tail"
+            | "wc"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "tr"
+            | "basename"
+            | "dirname"
+            | "realpath"
+            | "readlink"
+            | "ls"
+            | "stat"
+            | "file"
+            | "git"
+            | "cargo"
     )
 }
 
@@ -1862,33 +2608,29 @@ fn extract_container_image_from_cmd(words: &[String]) -> Option<Result<&str, Str
         if is_shell_env_assignment(w)
             || matches!(
                 w,
-                "if" | "then"
-                    | "elif"
-                    | "else"
-                    | "do"
-                    | "while"
-                    | "until"
-                    | "!"
-                    | "command"
-                    | "exec"
-                    | "time"
+                "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!"
             )
         {
             let _ = iter.next();
             continue;
         }
-        if matches!(w, "env" | "sudo") {
-            let _ = iter.next();
-            while let Some(&flag_or_env) = iter.peek() {
-                if flag_or_env.starts_with('-') || is_shell_env_assignment(flag_or_env) {
-                    let _ = iter.next();
-                } else {
-                    break;
+        let base = strip_matching_shell_quotes(w)
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        match consume_command_wrapper(base, &mut iter) {
+            WrapperStepOutcome::Consumed => continue,
+            WrapperStepOutcome::QueryOnlyNoExec => return None,
+            WrapperStepOutcome::UnsupportedWrapper => {
+                if words_reference_container_tool(words, true) {
+                    return Some(Err(
+                        "unsupported-workflow-container-image-command".to_owned()
+                    ));
                 }
+                return None;
             }
-            continue;
+            WrapperStepOutcome::NotAWrapper => break,
         }
-        break;
     }
     let cmd_word = iter.next()?.as_str();
     let cmd_base = strip_matching_shell_quotes(cmd_word)
@@ -1901,26 +2643,48 @@ fn extract_container_image_from_cmd(words: &[String]) -> Option<Result<&str, Str
         ));
     }
     if !matches!(cmd_base, "docker" | "podman" | "nerdctl") {
+        let rest: Vec<String> = iter.cloned().collect();
+        if is_shell_or_exec_interpreter(cmd_base) {
+            if words_reference_container_tool(&rest, true) {
+                return Some(Err(
+                    "unsupported-workflow-container-image-command".to_owned()
+                ));
+            }
+            return None;
+        }
+        if !is_non_executing_text_utility(cmd_base) && words_reference_container_tool(&rest, false)
+        {
+            return Some(Err(
+                "unsupported-workflow-container-image-command".to_owned()
+            ));
+        }
         return None;
     }
-    // Skip global CLI flags before subcommand.
+
+    // Parse global CLI flags before subcommand strictly against the global flag allowlist.
     while let Some(&word) = iter.peek() {
-        let w = word.as_str();
+        let w = strip_matching_shell_quotes(word.as_str());
         if w == "--" {
             let _ = iter.next();
             break;
         }
-        if !w.starts_with('-') {
+        if !w.starts_with('-') || w == "-" {
             break;
         }
-        let _ = iter.next();
-        if is_container_global_flag_with_arg(w) {
-            let _ = iter.next();
+        let raw = iter.next()?;
+        if let Err(err) = parse_container_option(
+            raw.as_str(),
+            &mut iter,
+            classify_container_global_long_flag,
+            classify_container_global_short_flag,
+        ) {
+            return Some(Err(err));
         }
     }
     let subcmd = strip_matching_shell_quotes(iter.next()?.as_str());
-    match subcmd {
-        "run" | "create" | "pull" => {}
+    let subcmd_kind = match subcmd {
+        "run" | "create" => ContainerImageSubcommand::RunOrCreate,
+        "pull" => ContainerImageSubcommand::Pull,
         "container" => {
             let Some(nested) = iter.next().map(|w| strip_matching_shell_quotes(w.as_str())) else {
                 return Some(Err(
@@ -1928,7 +2692,7 @@ fn extract_container_image_from_cmd(words: &[String]) -> Option<Result<&str, Str
                 ));
             };
             match nested {
-                "run" | "create" => {}
+                "run" | "create" => ContainerImageSubcommand::RunOrCreate,
                 "exec" | "logs" | "rm" | "start" | "stop" | "kill" | "restart" | "wait"
                 | "inspect" | "ls" | "ps" | "list" | "stats" | "top" | "port" | "diff"
                 | "pause" | "unpause" | "attach" | "cp" | "rename" | "prune" | "exists"
@@ -1947,7 +2711,7 @@ fn extract_container_image_from_cmd(words: &[String]) -> Option<Result<&str, Str
                 ));
             };
             match nested {
-                "pull" => {}
+                "pull" => ContainerImageSubcommand::Pull,
                 "ls" | "list" | "rm" | "rmi" | "inspect" | "history" | "prune" | "exists"
                 | "tag" => return None,
                 _ => {
@@ -1957,25 +2721,46 @@ fn extract_container_image_from_cmd(words: &[String]) -> Option<Result<&str, Str
                 }
             }
         }
-        "build" | "buildx" | "builder" | "compose" | "service" | "stack" | "swarm" | "kube"
-        | "play" | "plugin" | "runlabel" | "import" | "load" | "pod" => {
+        "exec" | "logs" | "rm" | "rmi" | "ps" | "images" | "inspect" | "start" | "stop"
+        | "kill" | "restart" | "wait" | "stats" | "top" | "port" | "diff" | "pause" | "unpause"
+        | "attach" | "cp" | "rename" | "prune" | "info" | "version" | "login" | "logout"
+        | "network" | "volume" | "system" | "tag" | "push" | "save" | "history" | "events"
+        | "search" | "manifest" | "trust" | "context" | "update" | "commit" | "export" => {
+            return None;
+        }
+        _ => {
             return Some(Err(
                 "unsupported-workflow-container-image-command".to_owned()
             ));
         }
-        _ => return None,
-    }
+    };
+
+    type LongFlagClassifier = fn(&str) -> Option<ContainerFlagSpec>;
+    type ShortFlagClassifier = fn(char) -> Option<ContainerFlagSpec>;
+    let (classify_long, classify_short): (LongFlagClassifier, ShortFlagClassifier) =
+        match subcmd_kind {
+            ContainerImageSubcommand::RunOrCreate => (
+                classify_container_run_long_flag,
+                classify_container_run_short_flag,
+            ),
+            ContainerImageSubcommand::Pull => (
+                classify_container_pull_long_flag,
+                classify_container_pull_short_flag,
+            ),
+        };
 
     while let Some(word) = iter.next() {
-        let w = word.as_str();
+        let w = strip_matching_shell_quotes(word.as_str());
         if w == "--" {
             break;
         }
-        if !w.starts_with('-') {
-            return Some(Ok(w));
+        if !w.starts_with('-') || w == "-" {
+            return Some(Ok(word.as_str()));
         }
-        if is_container_run_flag_with_arg(w) {
-            let _ = iter.next();
+        if let Err(err) =
+            parse_container_option(word.as_str(), &mut iter, classify_long, classify_short)
+        {
+            return Some(Err(err));
         }
     }
     match iter.next() {
@@ -1997,6 +2782,7 @@ pub(crate) fn validate_workflow_container_image_pinning(yaml: &str) -> Result<()
         for image in &job.container_images {
             validate_matrix_or_literal_image_ref(image, &job)?;
         }
+        let mut prior_step_writes_github_env = false;
         for step in &job.steps {
             if let Some(uses) = step.uses.as_deref()
                 && let Some(docker_ref) = uses.strip_prefix("docker://")
@@ -2004,16 +2790,26 @@ pub(crate) fn validate_workflow_container_image_pinning(yaml: &str) -> Result<()
                 validate_matrix_or_literal_image_ref(docker_ref, &job)?;
             }
             if let Some(script) = step.run.as_deref() {
-                for cmd in split_shell_commands(script) {
-                    if let Some(extracted) = extract_container_image_from_cmd(&cmd) {
+                if script_has_double_quoted_container_cmd_subst(script) {
+                    return Err("unsupported-workflow-container-image-command".to_owned());
+                }
+                let commands = split_shell_commands(script);
+                let mutations = collect_shell_script_var_mutations(script, &commands);
+                for cmd in &commands {
+                    if let Some(extracted) = extract_container_image_from_cmd(cmd) {
                         let image_token = extracted?;
                         resolve_and_validate_shell_image_token(
                             image_token,
                             &workflow_env,
                             &job,
                             &step.env,
+                            &mutations,
+                            prior_step_writes_github_env,
                         )?;
                     }
+                }
+                if script.contains("GITHUB_ENV") {
+                    prior_step_writes_github_env = true;
                 }
             }
         }
@@ -7224,12 +8020,27 @@ jobs:
             .insert("OVERRIDE_IMG".to_owned(), "also-unpinned:1".to_owned());
         let step_env = BTreeMap::from([("OVERRIDE_IMG".to_owned(), pinned_a.clone())]);
 
+        let clean_mutations = ShellVarMutationSummary::default();
         assert_eq!(
-            resolve_and_validate_shell_image_token("$WF_IMG", &wf_env, &job_with_env, &step_env),
+            resolve_and_validate_shell_image_token(
+                "$WF_IMG",
+                &wf_env,
+                &job_with_env,
+                &step_env,
+                &clean_mutations,
+                false
+            ),
             Ok(())
         );
         assert_eq!(
-            resolve_and_validate_shell_image_token("$JOB_IMG", &wf_env, &job_with_env, &step_env),
+            resolve_and_validate_shell_image_token(
+                "$JOB_IMG",
+                &wf_env,
+                &job_with_env,
+                &step_env,
+                &clean_mutations,
+                false
+            ),
             Ok(())
         );
         assert_eq!(
@@ -7237,7 +8048,9 @@ jobs:
                 "\"${OVERRIDE_IMG}\"",
                 &wf_env,
                 &job_with_env,
-                &step_env
+                &step_env,
+                &clean_mutations,
+                false
             ),
             Ok(())
         );
@@ -7246,7 +8059,9 @@ jobs:
                 "$MISSING_IMG",
                 &wf_env,
                 &job_with_env,
-                &step_env
+                &step_env,
+                &clean_mutations,
+                false
             ),
             Err("unpinned-workflow-container-image".to_owned())
         );
@@ -7255,7 +8070,9 @@ jobs:
                 &format!("'{pinned_b}'"),
                 &wf_env,
                 &job_with_env,
-                &step_env
+                &step_env,
+                &clean_mutations,
+                false
             ),
             Ok(())
         );
@@ -7292,12 +8109,38 @@ jobs:
         assert!(!is_shell_env_assignment("A-B=bar"));
         assert!(!is_shell_env_assignment("NO_EQUALS"));
 
-        assert!(is_container_global_flag_with_arg("-H"));
-        assert!(is_container_global_flag_with_arg("--context"));
-        assert!(!is_container_global_flag_with_arg("--debug"));
-        assert!(is_container_run_flag_with_arg("--name"));
-        assert!(is_container_run_flag_with_arg("-v"));
-        assert!(!is_container_run_flag_with_arg("--rm"));
+        assert_eq!(
+            classify_container_global_short_flag('H'),
+            Some(ContainerFlagSpec::Value)
+        );
+        assert_eq!(
+            classify_container_global_long_flag("--context"),
+            Some(ContainerFlagSpec::Value)
+        );
+        assert_eq!(
+            classify_container_global_long_flag("--debug"),
+            Some(ContainerFlagSpec::Bool)
+        );
+        assert_eq!(
+            classify_container_run_long_flag("--name"),
+            Some(ContainerFlagSpec::Value)
+        );
+        assert_eq!(
+            classify_container_run_short_flag('v'),
+            Some(ContainerFlagSpec::Value)
+        );
+        assert_eq!(
+            classify_container_run_long_flag("--rm"),
+            Some(ContainerFlagSpec::Bool)
+        );
+        assert_eq!(
+            classify_container_pull_long_flag("--platform"),
+            Some(ContainerFlagSpec::Value)
+        );
+        assert_eq!(
+            classify_container_pull_short_flag('q'),
+            Some(ContainerFlagSpec::Bool)
+        );
 
         // extract_container_image_from_cmd: prefixes, paths, global/run flags, `--`, errors.
         let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
@@ -7507,5 +8350,231 @@ jobs:
                 vec!["echo".to_owned(), "ok\\".to_owned()],
             ]
         );
+
+        // Regression tests: shell variable rebinding/mutation tainting (`PG_IMAGE=...`, `export`,
+        // `declare`, `unset`, `read`, `printf -v`, `for`, `getopts`, `${VAR:=...}`, `((...))`,
+        // `eval`, `source`, `env -i`/`-u`, and prior-step `GITHUB_ENV`).
+        for mutated_script in [
+            "PG_IMAGE=postgres:16-alpine\ndocker run --rm \"$PG_IMAGE\"",
+            "PG_IMAGE+=:latest\ndocker run --rm \"$PG_IMAGE\"",
+            "export PG_IMAGE=postgres:16-alpine\ndocker run --rm \"$PG_IMAGE\"",
+            "declare PG_IMAGE=postgres:16-alpine\ndocker run --rm \"$PG_IMAGE\"",
+            "declare -n REF=PG_IMAGE\ndocker run --rm \"$PG_IMAGE\"",
+            "unset PG_IMAGE\ndocker run --rm \"$PG_IMAGE\"",
+            "read -r PG_IMAGE <<< postgres:16-alpine\ndocker run --rm \"$PG_IMAGE\"",
+            "read -a PG_IMAGE <<< postgres:16-alpine\ndocker run --rm \"$PG_IMAGE\"",
+            "mapfile -t PG_IMAGE <<< postgres:16-alpine\ndocker run --rm \"$PG_IMAGE\"",
+            "printf -v PG_IMAGE '%s' postgres:16-alpine\ndocker run --rm \"$PG_IMAGE\"",
+            "printf -vPG_IMAGE '%s' postgres:16-alpine\ndocker run --rm \"$PG_IMAGE\"",
+            "for PG_IMAGE in postgres:16-alpine; do docker run --rm \"$PG_IMAGE\"; done",
+            "getopts ab PG_IMAGE\ndocker run --rm \"$PG_IMAGE\"",
+            "echo \"${PG_IMAGE:=postgres:16-alpine}\"\ndocker run --rm \"$PG_IMAGE\"",
+            "echo \"${PG_IMAGE=postgres:16-alpine}\"\ndocker run --rm \"$PG_IMAGE\"",
+            "(( PG_IMAGE = 1 ))\ndocker run --rm \"$PG_IMAGE\"",
+            "(( ++PG_IMAGE ))\ndocker run --rm \"$PG_IMAGE\"",
+            "eval 'PG_IMAGE=postgres:16-alpine'\ndocker run --rm \"$PG_IMAGE\"",
+            "source ./override.sh\ndocker run --rm \"$PG_IMAGE\"",
+            ". ./override.sh\ndocker run --rm \"$PG_IMAGE\"",
+            "env -u PG_IMAGE docker run --rm \"$PG_IMAGE\"",
+            "env --unset=PG_IMAGE docker run --rm \"$PG_IMAGE\"",
+            "env -i docker run --rm \"$PG_IMAGE\"",
+            "PG_IMAGE=postgres:16-alpine docker run --rm \"$PG_IMAGE\"",
+        ] {
+            let indented = mutated_script.replace('\n', "\n          ");
+            let yaml = format!(
+                "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    env:\n      PG_IMAGE: \"{pinned_a}\"\n    steps:\n      - env:\n          PG_IMAGE: \"{pinned_a}\"\n        run: |\n          {indented}\n"
+            );
+            assert_eq!(
+                validate_workflow_container_image_pinning(&yaml),
+                Err("unpinned-workflow-container-image".to_owned()),
+                "expected shell variable mutation to fail closed:\n{mutated_script}"
+            );
+        }
+
+        // Cross-step `$GITHUB_ENV` mutation rejects job/workflow env vars not pinned in `step.env`,
+        // while still accepting vars explicitly bound in `step.env`.
+        let github_env_bypass_yaml = format!(
+            "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    env:\n      PG_IMAGE: \"{pinned_a}\"\n    steps:\n      - run: echo \"PG_IMAGE=postgres:16-alpine\" >> \"$GITHUB_ENV\"\n      - run: docker run --rm \"$PG_IMAGE\"\n"
+        );
+        assert_eq!(
+            validate_workflow_container_image_pinning(&github_env_bypass_yaml),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+        let github_env_step_override_yaml = format!(
+            "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo \"OTHER=1\" >> \"$GITHUB_ENV\"\n      - env:\n          PG_IMAGE: \"{pinned_a}\"\n        run: docker run --rm \"$PG_IMAGE\"\n"
+        );
+        assert_eq!(
+            validate_workflow_container_image_pinning(&github_env_step_override_yaml),
+            Ok(())
+        );
+
+        // Regression tests: strict option grammar rejects grouped non-boolean short flags,
+        // inline short-flag arguments, unknown flags, and invalid boolean assignments, while
+        // allowing valid grouped boolean flags (`-it`, `-dit`) and allowlisted options.
+        for ok_opt_cmd in [
+            format!("docker run -it --rm {pinned_a}"),
+            format!("docker -D run -dit --rm=true --name=pg -p 5432:5432 -e A=1 {pinned_a}"),
+            format!("docker pull --quiet --platform linux/amd64 {pinned_b}"),
+            format!("exec -a myproc docker run --rm {pinned_a}"),
+            format!("sudo -u root docker run --rm {pinned_a}"),
+            format!("timeout 30 docker run --rm {pinned_a}"),
+            format!("nice -10 docker run --rm {pinned_a}"),
+            format!("nice -n 5 docker run --rm {pinned_a}"),
+            format!("nohup docker run --rm {pinned_a}"),
+            format!("setsid -w docker run --rm {pinned_a}"),
+            format!("ionice -c 2 -n 4 docker run --rm {pinned_a}"),
+            format!("stdbuf -o L docker run --rm {pinned_a}"),
+            format!("env -u UNRELATED docker run --rm {pinned_a}"),
+            "command -v docker".to_owned(),
+            "echo \"docker logs look clean\"".to_owned(),
+        ] {
+            let yaml = format!(
+                "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: {ok_opt_cmd}\n"
+            );
+            assert_eq!(
+                validate_workflow_container_image_pinning(&yaml),
+                Ok(()),
+                "expected valid command to pass: {ok_opt_cmd}"
+            );
+        }
+
+        for bad_opt_or_wrapper_cmd in [
+            // Option-parsing bypasses (grouped non-bool short flags, inline short values, unknown flags).
+            "docker run -de FOO=1 postgres:16-alpine",
+            "docker run -dv /tmp:/tmp postgres:16-alpine",
+            "docker run -eFOO=1 postgres:16-alpine",
+            "docker run -v/tmp:/tmp postgres:16-alpine",
+            "docker run -rm postgres:16-alpine",
+            "docker run --unknown-flag val postgres:16-alpine",
+            "docker run --rm=maybe postgres:16-alpine",
+            "docker --unknown-global run postgres:16-alpine",
+            "docker pull --unknown-pull-flag postgres:16-alpine",
+            "docker run \"--unknown-flag\" val postgres:16-alpine",
+            // Wrapper bypasses with unpinned images.
+            "sudo -u root docker run --rm postgres:16-alpine",
+            "timeout 30 docker run --rm postgres:16-alpine",
+            "nice -n 10 docker run --rm postgres:16-alpine",
+            "nohup docker run --rm postgres:16-alpine",
+            "env -u FOO docker run --rm postgres:16-alpine",
+            "setsid docker run --rm postgres:16-alpine",
+            "ionice -c 3 docker run --rm postgres:16-alpine",
+            "stdbuf -o L docker run --rm postgres:16-alpine",
+            // Indirect / nested shell / interpreter / unknown wrapper fail-closed backstop.
+            "env -S \"docker run postgres:16-alpine\"",
+            "sudo --unknown-opt docker run postgres:16-alpine",
+            "sh -c \"docker run postgres:16-alpine\"",
+            "bash -lc 'podman pull postgres:16-alpine'",
+            "eval 'docker run postgres:16-alpine'",
+            "eval 'd=docker; \"$d\" run postgres:16-alpine'",
+            "xargs docker run postgres:16-alpine",
+            "python3 -c 'import os; os.system(\"docker run postgres:16-alpine\")'",
+            "docker -D run postgres:16-alpine",
+            "docker pull --quiet postgres:16-alpine",
+            "exec -a myproc docker run postgres:16-alpine",
+            "nice - docker run postgres@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "custom_wrapper docker run postgres:16-alpine",
+            "echo \"$(docker run postgres:16-alpine)\"",
+            "echo \"`podman pull postgres:16-alpine`\"",
+        ] {
+            let yaml = format!(
+                "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: {bad_opt_or_wrapper_cmd}\n"
+            );
+            assert!(
+                validate_workflow_container_image_pinning(&yaml).is_err(),
+                "expected fail-closed rejection for: {bad_opt_or_wrapper_cmd}"
+            );
+        }
+
+        // Direct unit coverage for shell variable mutation parsing and double-quoted command
+        // substitution edge cases.
+        assert_eq!(extract_shell_assignment_var_name("FOO[0=bar"), None);
+        assert_eq!(extract_shell_assignment_var_name("FOO[0]=bar"), Some("FOO"));
+
+        let summarize = |script: &str| {
+            let cmds = split_shell_commands(script);
+            collect_shell_script_var_mutations(script, &cmds)
+        };
+        assert!(summarize("declare -n PG_IMAGE").has_opaque_var_mutator);
+        assert!(summarize("declare +n PG_IMAGE").has_opaque_var_mutator);
+        let export_dash_n = summarize("export -n PG_IMAGE");
+        assert!(!export_dash_n.has_opaque_var_mutator);
+        assert!(export_dash_n.mutated_vars.contains("PG_IMAGE"));
+        let declare_end_opts = summarize("declare -- -n PG_IMAGE");
+        assert!(!declare_end_opts.has_opaque_var_mutator);
+        assert!(declare_end_opts.mutated_vars.contains("PG_IMAGE"));
+
+        let read_end_opts = summarize("read -- -n PG_IMAGE");
+        assert!(read_end_opts.mutated_vars.contains("PG_IMAGE"));
+        assert!(!read_end_opts.mutated_vars.contains("REPLY"));
+        let read_default = summarize("echo foo | read -r");
+        assert!(read_default.mutated_vars.contains("REPLY"));
+        let mapfile_default = summarize("echo foo | mapfile -t");
+        assert!(mapfile_default.mutated_vars.contains("MAPFILE"));
+        let mapfile_named = summarize("mapfile PG_IMAGE <<< foo");
+        assert!(mapfile_named.mutated_vars.contains("PG_IMAGE"));
+        assert!(!mapfile_named.mutated_vars.contains("MAPFILE"));
+
+        assert!(
+            !summarize("printf '%s' -v PG_IMAGE")
+                .mutated_vars
+                .contains("PG_IMAGE")
+        );
+        assert!(
+            summarize("printf -x -v PG_IMAGE '%s' foo")
+                .mutated_vars
+                .contains("PG_IMAGE")
+        );
+
+        assert!(summarize("env -i true").has_opaque_var_mutator);
+        assert!(summarize("env --ignore-environment true").has_opaque_var_mutator);
+        assert!(!summarize("env FOO=1 true").has_opaque_var_mutator);
+        for non_mutating_env in [
+            "env -C PG_IMAGE=foo true",
+            "env --chdir PG_IMAGE=foo true",
+            "env -P PG_IMAGE=foo true",
+            "env echo PG_IMAGE=foo",
+        ] {
+            assert!(
+                !summarize(non_mutating_env)
+                    .mutated_vars
+                    .contains("PG_IMAGE"),
+                "expected {non_mutating_env} not to mark PG_IMAGE mutated"
+            );
+        }
+        assert!(
+            summarize("env -C /tmp PG_IMAGE=foo true")
+                .mutated_vars
+                .contains("PG_IMAGE")
+        );
+        assert!(
+            summarize("env -0 PG_IMAGE=foo true")
+                .mutated_vars
+                .contains("PG_IMAGE")
+        );
+
+        assert!(script_has_double_quoted_container_cmd_subst(
+            "# comment\n\"$(docker run alpine)\""
+        ));
+        assert!(!script_has_double_quoted_container_cmd_subst(
+            "# \"$(docker run alpine)\""
+        ));
+        assert!(script_has_double_quoted_container_cmd_subst(
+            "'single' \"$(docker run alpine)\""
+        ));
+        assert!(!script_has_double_quoted_container_cmd_subst(
+            "'\"$(docker run alpine)\"'"
+        ));
+        assert!(!script_has_double_quoted_container_cmd_subst(
+            "'x\"$(docker run alpine)\"'"
+        ));
+        assert!(!script_has_double_quoted_container_cmd_subst(
+            "echo $(docker run alpine)"
+        ));
+        assert!(script_has_double_quoted_container_cmd_subst(
+            "echo \"$(echo (nested); docker run alpine)\""
+        ));
+        assert!(!script_has_double_quoted_container_cmd_subst(
+            "echo \"$(echo ok)\" && echo \"docker\""
+        ));
     }
 }

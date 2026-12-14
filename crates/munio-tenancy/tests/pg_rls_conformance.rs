@@ -1035,6 +1035,96 @@ fn verify_negative_posture_mutations(
         &[("resolver_posture", &res_posture)],
     )?;
 
+    // 9. Schema ownership and schema CREATE privilege escalations (direct, PUBLIC, inherited, and
+    //    NOINHERIT SET ROLE reachability).
+    assert_mutation_fails_posture(
+        conn,
+        "direct schema ownership by munio_app",
+        "ALTER SCHEMA munio OWNER TO munio_app;",
+        &[
+            ("app_posture", &app_posture),
+            ("resolver_disjointness", &c_res_disjoint),
+            ("resolver_posture", &res_posture),
+        ],
+    )?;
+    assert_mutation_fails_posture(
+        conn,
+        "direct schema ownership by munio_resolver",
+        "ALTER SCHEMA munio OWNER TO munio_resolver;",
+        &[
+            ("resolver_disjointness", &c_res_disjoint),
+            ("resolver_posture", &res_posture),
+        ],
+    )?;
+    assert_mutation_fails_posture(
+        conn,
+        "indirect schema ownership via member role for munio_app",
+        "CREATE ROLE test_schema_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; \
+         ALTER SCHEMA munio OWNER TO test_schema_owner; \
+         GRANT test_schema_owner TO munio_app;",
+        &[
+            ("app_posture", &app_posture),
+            ("resolver_disjointness", &c_res_disjoint),
+            ("resolver_posture", &res_posture),
+        ],
+    )?;
+    assert_mutation_fails_posture(
+        conn,
+        "indirect schema ownership via member role for munio_resolver",
+        "CREATE ROLE test_schema_owner_res NOLOGIN NOSUPERUSER NOBYPASSRLS; \
+         ALTER SCHEMA munio OWNER TO test_schema_owner_res; \
+         GRANT test_schema_owner_res TO munio_resolver;",
+        &[
+            ("resolver_disjointness", &c_res_disjoint),
+            ("resolver_posture", &res_posture),
+        ],
+    )?;
+    assert_mutation_fails_posture(
+        conn,
+        "direct schema CREATE granted to munio_app",
+        "GRANT CREATE ON SCHEMA munio TO munio_app;",
+        &[
+            ("app_posture", &app_posture),
+            ("resolver_posture", &res_posture),
+        ],
+    )?;
+    assert_mutation_fails_posture(
+        conn,
+        "direct schema CREATE granted to munio_resolver",
+        "GRANT CREATE ON SCHEMA munio TO munio_resolver;",
+        &[("resolver_posture", &res_posture)],
+    )?;
+    assert_mutation_fails_posture(
+        conn,
+        "PUBLIC schema CREATE granted on munio schema",
+        "GRANT CREATE ON SCHEMA munio TO PUBLIC;",
+        &[
+            ("app_posture", &app_posture),
+            ("resolver_posture", &res_posture),
+        ],
+    )?;
+    assert_mutation_fails_posture(
+        conn,
+        "inherited and NOINHERIT member schema CREATE for munio_app",
+        "ALTER ROLE munio_app NOINHERIT; \
+         CREATE ROLE test_schema_creator_app NOLOGIN NOSUPERUSER NOBYPASSRLS; \
+         GRANT CREATE ON SCHEMA munio TO test_schema_creator_app; \
+         GRANT test_schema_creator_app TO munio_app;",
+        &[
+            ("app_posture", &app_posture),
+            ("resolver_posture", &res_posture),
+        ],
+    )?;
+    assert_mutation_fails_posture(
+        conn,
+        "inherited and NOINHERIT member schema CREATE for munio_resolver",
+        "ALTER ROLE munio_resolver NOINHERIT; \
+         CREATE ROLE test_schema_creator_res NOLOGIN NOSUPERUSER NOBYPASSRLS; \
+         GRANT CREATE ON SCHEMA munio TO test_schema_creator_res; \
+         GRANT test_schema_creator_res TO munio_resolver;",
+        &[("resolver_posture", &res_posture)],
+    )?;
+
     Ok(())
 }
 
