@@ -414,8 +414,11 @@ jobs:
       matrix:
         include:
           - pg_version: "15"
+            pg_image: "postgres:15-alpine@sha256:d8b7ec839863b06e7767043b78fe457abac4a467d515669f33db72fa6a232f0d"
           - pg_version: "16"
+            pg_image: "postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6"
           - pg_version: "17"
+            pg_image: "postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -427,10 +430,12 @@ jobs:
       - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite
         env:
           PG_VERSION: ${{ matrix.pg_version }}
+          PG_IMAGE: ${{ matrix.pg_image }}
           MUNIO_TEST_PG_ADDR: "127.0.0.1:5432"
           MUNIO_TEST_PG_USER: "postgres"
           MUNIO_TEST_PG_DB: "munio_rls_test"
           MUNIO_REQUIRE_LIVE_PG: "1"
+          MUNIO_ALLOW_DESTRUCTIVE_PG_TEST: "1"
         run: |
           set -euo pipefail
           container_name="munio-pg-rls-${PG_VERSION}"
@@ -444,7 +449,7 @@ jobs:
             -e POSTGRES_HOST_AUTH_METHOD=trust \
             -e POSTGRES_USER="${MUNIO_TEST_PG_USER}" \
             -e POSTGRES_DB="${MUNIO_TEST_PG_DB}" \
-            "postgres:${PG_VERSION}-alpine"
+            "${PG_IMAGE}"
           ready=0
           for _ in $(seq 1 60); do
             if docker exec "${container_name}" pg_isready -U "${MUNIO_TEST_PG_USER}" -d "${MUNIO_TEST_PG_DB}" >/dev/null 2>&1; then
@@ -459,6 +464,7 @@ jobs:
             exit 1
           fi
           cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --nocapture
+          cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --ignored --nocapture
 
   postgres-rls-conformance:
     name: PostgreSQL RLS Conformance

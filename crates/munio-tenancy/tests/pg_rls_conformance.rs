@@ -2,13 +2,17 @@
 //! Live PostgreSQL 15/16/17 row-level security (RLS) conformance harness and offline wire-codec
 //! tests for [`munio_contracts::tenancy`] DDL bundles and posture queries.
 //!
-//! Offline environments (without `MUNIO_TEST_PG_ADDR`) execute the PostgreSQL v3.0 wire-codec and
-//! fail-closed configuration gate unit tests with zero network sockets. When `MUNIO_TEST_PG_ADDR`
-//! is set (or `MUNIO_REQUIRE_LIVE_PG=1` in CI), [`live_postgres_rls_conformance`] connects to a
-//! real PostgreSQL server, executes every generated [`TenantRlsDdl`] and [`ResolverRlsDdl`] script,
-//! asserts byte-for-byte `pg_catalog.pg_get_expr` equality against all four `*_PG_NORMALIZED`
-//! constants, validates live runtime row isolation under `SET LOCAL ROLE`, and verifies fail-closed
-//! rejection across all required negative posture mutations.
+//! Offline environments run the PostgreSQL v3.0 wire-codec and fail-closed configuration gate
+//! unit tests with zero network sockets, while [`live_postgres_rls_conformance`] is explicitly
+//! marked `#[ignore]` so ordinary `cargo test` runs report it as ignored rather than passing
+//! vacuously. When invoked with `-- --ignored` against a dedicated disposable PostgreSQL instance
+//! (`MUNIO_TEST_PG_ADDR`, a `munio_rls_test*` database name, and explicit
+//! `MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1` opt-in; with `MUNIO_REQUIRE_LIVE_PG=1` in CI),
+//! [`live_postgres_rls_conformance`] connects to a real PostgreSQL server, executes every
+//! generated [`TenantRlsDdl`] and [`ResolverRlsDdl`] script, asserts byte-for-byte
+//! `pg_catalog.pg_get_expr` equality against all four `*_PG_NORMALIZED` constants, validates live
+//! runtime row isolation under `SET LOCAL ROLE`, and verifies fail-closed rejection across all
+//! required negative posture mutations.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -34,6 +38,8 @@ const DEVICE_A: &str = "0193a8b2-7c4d-7e01-8a9b-012345678901";
 const DEVICE_B: &str = "0193a8b2-7c4d-7e01-8a9b-012345678902";
 const DEVICE_CROSS: &str = "0193a8b2-7c4d-7e01-8a9b-012345678903";
 
+const PG_TEST_DATABASE_PREFIX: &str = "munio_rls_test";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LivePgConfig {
     addr: String,
@@ -41,16 +47,25 @@ struct LivePgConfig {
     database: String,
 }
 
+fn is_truthy_flag(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1" | "true" | "TRUE"))
+}
+
+fn is_safe_test_database_name(database: &str) -> bool {
+    database.starts_with(PG_TEST_DATABASE_PREFIX)
+        && database
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn resolve_live_pg_config(
     addr: Option<String>,
     user: Option<String>,
     database: Option<String>,
     require_live: Option<String>,
+    allow_destructive: Option<String>,
 ) -> Result<Option<LivePgConfig>, String> {
-    let required = matches!(
-        require_live.as_deref().map(str::trim),
-        Some("1" | "true" | "TRUE")
-    );
+    let required = is_truthy_flag(require_live.as_deref());
     let normalized_addr = addr.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let Some(addr) = normalized_addr else {
         if required {
@@ -68,7 +83,22 @@ fn resolve_live_pg_config(
     let database = database
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "munio_rls_test".to_owned());
+        .unwrap_or_else(|| PG_TEST_DATABASE_PREFIX.to_owned());
+    if !is_safe_test_database_name(&database) {
+        return Err(format!(
+            "refusing destructive PostgreSQL RLS conformance setup on database `{database}`: \
+             database name must start with `{PG_TEST_DATABASE_PREFIX}` and contain only ASCII \
+             alphanumeric, `_`, or `-` characters"
+        ));
+    }
+    if !is_truthy_flag(allow_destructive.as_deref()) {
+        return Err(
+            "refusing destructive PostgreSQL RLS conformance setup (DROP SCHEMA/ROLE) without \
+             explicit MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1 confirming a dedicated disposable \
+             PostgreSQL instance"
+                .to_owned(),
+        );
+    }
     Ok(Some(LivePgConfig {
         addr,
         user,
@@ -1021,40 +1051,111 @@ fn pg_wire_data_row_and_error_response_decoding() -> TestResult {
 
 #[test]
 fn pg_conformance_env_gate_fails_closed_when_required_without_addr() -> TestResult {
-    assert_eq!(resolve_live_pg_config(None, None, None, None)?, None);
+    assert_eq!(resolve_live_pg_config(None, None, None, None, None)?, None);
     assert_eq!(
-        resolve_live_pg_config(Some("  ".to_owned()), None, None, Some("0".to_owned()))?,
+        resolve_live_pg_config(
+            Some("  ".to_owned()),
+            None,
+            None,
+            Some("0".to_owned()),
+            None,
+        )?,
         None
     );
-    assert!(resolve_live_pg_config(None, None, None, Some("1".to_owned())).is_err());
+    assert!(resolve_live_pg_config(None, None, None, Some("1".to_owned()), None).is_err());
     assert!(
-        resolve_live_pg_config(Some(String::new()), None, None, Some("true".to_owned())).is_err()
+        resolve_live_pg_config(
+            Some(String::new()),
+            None,
+            None,
+            Some("true".to_owned()),
+            None,
+        )
+        .is_err()
     );
+
+    // Destructive setup guard: reject missing/false opt-in even when addr and test DB are valid.
+    assert!(
+        resolve_live_pg_config(
+            Some("127.0.0.1:5432".to_owned()),
+            None,
+            Some("munio_rls_test".to_owned()),
+            Some("1".to_owned()),
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_live_pg_config(
+            Some("127.0.0.1:5432".to_owned()),
+            None,
+            Some("munio_rls_test".to_owned()),
+            Some("1".to_owned()),
+            Some("0".to_owned()),
+        )
+        .is_err()
+    );
+
+    // Destructive setup guard: reject non-test database names even when opt-in is enabled.
+    for bad_db in [
+        "postgres",
+        "munio",
+        "munio_prod",
+        "munio_rls_test;DROP",
+        "other_munio_rls_test",
+    ] {
+        assert!(
+            resolve_live_pg_config(
+                Some("127.0.0.1:5432".to_owned()),
+                None,
+                Some(bad_db.to_owned()),
+                Some("1".to_owned()),
+                Some("1".to_owned()),
+            )
+            .is_err(),
+            "non-test database `{bad_db}` must be rejected"
+        );
+    }
 
     let cfg = resolve_live_pg_config(
         Some("127.0.0.1:5432".to_owned()),
         None,
         None,
         Some("1".to_owned()),
+        Some("1".to_owned()),
     )?
     .ok_or_else(|| "expected Some(LivePgConfig)".to_owned())?;
     assert_eq!(cfg.addr, "127.0.0.1:5432");
     assert_eq!(cfg.user, "postgres");
     assert_eq!(cfg.database, "munio_rls_test");
+
+    let suffixed = resolve_live_pg_config(
+        Some("127.0.0.1:5432".to_owned()),
+        Some("pgtest".to_owned()),
+        Some("munio_rls_test_17".to_owned()),
+        None,
+        Some("true".to_owned()),
+    )?
+    .ok_or_else(|| "expected Some(LivePgConfig) for prefixed test db".to_owned())?;
+    assert_eq!(suffixed.user, "pgtest");
+    assert_eq!(suffixed.database, "munio_rls_test_17");
     Ok(())
 }
 
 #[test]
+#[ignore = "requires dedicated disposable PostgreSQL instance (MUNIO_TEST_PG_ADDR and MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1)"]
 fn live_postgres_rls_conformance() -> TestResult {
     let cfg = resolve_live_pg_config(
         std::env::var("MUNIO_TEST_PG_ADDR").ok(),
         std::env::var("MUNIO_TEST_PG_USER").ok(),
         std::env::var("MUNIO_TEST_PG_DB").ok(),
         std::env::var("MUNIO_REQUIRE_LIVE_PG").ok(),
-    )?;
-    let Some(cfg) = cfg else {
-        return Ok(());
-    };
+        std::env::var("MUNIO_ALLOW_DESTRUCTIVE_PG_TEST").ok(),
+    )?
+    .ok_or_else(|| {
+        "MUNIO_TEST_PG_ADDR must be set when running ignored live PostgreSQL conformance tests"
+            .to_owned()
+    })?;
 
     let mut conn = PgConn::connect(&cfg)?;
     let version = conn.query_scalar("SELECT version();")?;

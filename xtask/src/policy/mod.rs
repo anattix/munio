@@ -1354,6 +1354,34 @@ pub(crate) fn validate_kani_gate_policy(gates_toml: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Enforce digest-pinned container image references across every workflow file in
+/// `.github/workflows/`.
+fn validate_all_workflow_container_image_pinning(repo_root: &Path) -> Result<(), String> {
+    let workflows_dir = repo_root.join(".github/workflows");
+    let entries = fs::read_dir(&workflows_dir)
+        .map_err(|err| format!("read {}: {err}", workflows_dir.display()))?;
+    let mut workflow_paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("read workflow entry: {err}"))?;
+        let path = entry.path();
+        let is_yaml = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext, "yml" | "yaml"));
+        if is_yaml {
+            workflow_paths.push(path);
+        }
+    }
+    workflow_paths.sort();
+    for path in workflow_paths {
+        let content =
+            fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        workflow::validate_workflow_container_image_pinning(&content)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Execute all governance policy checks against `repo_root`.
 pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let root_cargo_toml = read_text(repo_root, "Cargo.toml")?;
@@ -1393,6 +1421,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     )?;
     validate_ci_workflow_bindings(&gates_toml, &ci_yml, &pr_metadata_yml)?;
     validate_scheduled_workflow_bindings(&gates_toml, &scheduled_yml)?;
+    validate_all_workflow_container_image_pinning(repo_root)?;
     validate_gatekeeper_ci_admission(
         &gatekeeper_toml,
         &ci_yml,

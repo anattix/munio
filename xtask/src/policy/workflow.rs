@@ -352,6 +352,7 @@ pub(super) struct WorkflowJob {
     pub(super) matrix_include: Vec<BTreeMap<String, String>>,
     pub(super) matrix_axes: BTreeMap<String, String>,
     pub(super) env: BTreeMap<String, String>,
+    pub(super) container_images: Vec<String>,
     pub(super) steps: Vec<WorkflowStep>,
 }
 
@@ -407,6 +408,8 @@ enum JobNestedSection {
     Strategy,
     StrategyMatrix,
     StrategyMatrixInclude,
+    Container,
+    Services,
     Steps,
 }
 
@@ -652,6 +655,23 @@ pub(super) fn parse_workflow_jobs_raw(
                         job_section = JobNestedSection::Strategy;
                     }
                 }
+                "container" if mode == JobParseMode::AllJobsEnvAudit => {
+                    if !val.is_empty() {
+                        match unquote_yaml_scalar_strict(val) {
+                            Ok(image) => current_job.container_images.push(image),
+                            Err(err) => record_err(&mut current_job_err, &err),
+                        }
+                    } else {
+                        job_section = JobNestedSection::Container;
+                    }
+                }
+                "services" if mode == JobParseMode::AllJobsEnvAudit => {
+                    if !val.is_empty() {
+                        record_err(&mut current_job_err, "malformed-workflow-yaml");
+                    } else {
+                        job_section = JobNestedSection::Services;
+                    }
+                }
                 "steps" => {
                     if !val.is_empty() {
                         record_err(&mut current_job_err, "malformed-workflow-yaml");
@@ -826,6 +846,32 @@ pub(super) fn parse_workflow_jobs_raw(
                     }
                 } else {
                     record_err(&mut current_job_err, "malformed-workflow-yaml");
+                }
+                continue;
+            }
+            JobNestedSection::Container => {
+                if indent == 6 {
+                    match parse_yaml_kv_strict(trimmed) {
+                        Ok(Some((k, v))) if k == "image" => match unquote_yaml_scalar_strict(v) {
+                            Ok(image) => current_job.container_images.push(image),
+                            Err(err) => record_err(&mut current_job_err, &err),
+                        },
+                        Ok(Some(_)) => {}
+                        Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    }
+                }
+                continue;
+            }
+            JobNestedSection::Services => {
+                if indent == 8
+                    && let Ok(Some((k, v))) = parse_yaml_kv_strict(trimmed)
+                    && k == "image"
+                {
+                    match unquote_yaml_scalar_strict(v) {
+                        Ok(image) => current_job.container_images.push(image),
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    }
                 }
                 continue;
             }
@@ -1403,6 +1449,534 @@ fn validate_workflow_jobs_env(yaml: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns `true` when `raw` is a literal OCI container image reference pinned to a 64-character
+/// lowercase `sha256` digest with no shell or GitHub Actions expression interpolations.
+fn is_digest_pinned_image_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((name, digest_part)) = trimmed.rsplit_once('@') else {
+        return false;
+    };
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.starts_with(':')
+        || name.ends_with(':')
+        || !name.bytes().any(|b| b.is_ascii_alphanumeric())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
+    {
+        return false;
+    }
+    let Some(hex) = digest_part.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_workflow_top_level_env(yaml: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    let mut in_env = false;
+    for raw_line in yaml.lines() {
+        reject_yaml_line_hazards(raw_line)?;
+        let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
+        let trimmed = strip_comment_outside_quotes(raw_line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if indent == 0 {
+            in_env = matches!(
+                parse_yaml_kv_strict(trimmed)?,
+                Some((ref key, val)) if key == "env" && val.is_empty()
+            );
+            continue;
+        }
+        if in_env && indent == 2 {
+            let Some((k, v)) = parse_yaml_kv_strict(trimmed)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            let val = unquote_yaml_scalar_strict(v)?;
+            env.insert(k, val);
+        }
+    }
+    Ok(env)
+}
+
+fn strip_matching_shell_quotes(token: &str) -> &str {
+    if let Some(inner) = token.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner
+    } else if let Some(inner) = token.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner
+    } else {
+        token
+    }
+}
+
+fn extract_pure_shell_var_name(token: &str) -> Option<&str> {
+    let unquoted = strip_matching_shell_quotes(token.trim());
+    let name = if let Some(rest) = unquoted.strip_prefix("${") {
+        rest.strip_suffix('}')?
+    } else {
+        unquoted.strip_prefix('$')?
+    };
+    let mut bytes = name.bytes();
+    let first = bytes.next()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    if bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn extract_matrix_expression_key(expr: &str) -> Option<&str> {
+    let inner = expr.trim().strip_prefix("${{")?.strip_suffix("}}")?.trim();
+    let key = inner.strip_prefix("matrix.")?;
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+fn validate_matrix_or_literal_image_ref(raw: &str, job: &WorkflowJob) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if let Some(matrix_key) = extract_matrix_expression_key(trimmed) {
+        let mut saw_any = false;
+        if job.has_matrix_include {
+            if job.matrix_include.is_empty() {
+                return Err("unpinned-workflow-container-image".to_owned());
+            }
+            for entry in &job.matrix_include {
+                let Some(val) = entry.get(matrix_key) else {
+                    return Err("unpinned-workflow-container-image".to_owned());
+                };
+                if !is_digest_pinned_image_ref(val) {
+                    return Err("unpinned-workflow-container-image".to_owned());
+                }
+                saw_any = true;
+            }
+        }
+        if let Some(axis_raw) = job.matrix_axes.get(matrix_key) {
+            let values = parse_yaml_flow_string_list(axis_raw)
+                .map_err(|_| "unpinned-workflow-container-image".to_owned())?;
+            if values.is_empty() {
+                return Err("unpinned-workflow-container-image".to_owned());
+            }
+            for val in values {
+                if !is_digest_pinned_image_ref(&val) {
+                    return Err("unpinned-workflow-container-image".to_owned());
+                }
+                saw_any = true;
+            }
+        }
+        if saw_any {
+            return Ok(());
+        }
+        return Err("unpinned-workflow-container-image".to_owned());
+    }
+    if is_digest_pinned_image_ref(trimmed) {
+        Ok(())
+    } else {
+        Err("unpinned-workflow-container-image".to_owned())
+    }
+}
+
+fn resolve_and_validate_shell_image_token(
+    token: &str,
+    workflow_env: &BTreeMap<String, String>,
+    job: &WorkflowJob,
+    step_env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if let Some(var_name) = extract_pure_shell_var_name(token) {
+        let resolved = step_env
+            .get(var_name)
+            .or_else(|| job.env.get(var_name))
+            .or_else(|| workflow_env.get(var_name))
+            .ok_or_else(|| "unpinned-workflow-container-image".to_owned())?;
+        return validate_matrix_or_literal_image_ref(resolved, job);
+    }
+    let unquoted = strip_matching_shell_quotes(token.trim());
+    validate_matrix_or_literal_image_ref(unquoted, job)
+}
+
+/// Split a shell script into individual command word vectors, honoring backslash line
+/// continuations, single/double quotes, comments outside quotes, and shell command separators.
+fn split_shell_commands(script: &str) -> Vec<Vec<String>> {
+    let mut joined = String::with_capacity(script.len());
+    let chars: Vec<char> = script.chars().collect();
+    let mut rest = chars.as_slice();
+    while let Some((first, tail)) = rest.split_first() {
+        if *first == '\\' {
+            if let Some(after) = tail.strip_prefix(&['\n']) {
+                rest = after;
+                continue;
+            }
+            if let Some(after) = tail.strip_prefix(&['\r', '\n']) {
+                rest = after;
+                continue;
+            }
+        }
+        joined.push(*first);
+        rest = tail;
+    }
+
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut current_cmd: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+
+    let push_word = |word: &mut String, cmd: &mut Vec<String>| {
+        if !word.is_empty() {
+            cmd.push(std::mem::take(word));
+        }
+    };
+    let push_cmd = |word: &mut String, cmd: &mut Vec<String>, out: &mut Vec<Vec<String>>| {
+        push_word(word, cmd);
+        if !cmd.is_empty() {
+            out.push(std::mem::take(cmd));
+        }
+    };
+
+    let mut chars = joined.chars();
+    while let Some(ch) = chars.next() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                push_cmd(&mut current_word, &mut current_cmd, &mut commands);
+            }
+            continue;
+        }
+        if in_single {
+            current_word.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            current_word.push(ch);
+            if ch == '\\' {
+                if let Some(next_ch) = chars.next() {
+                    current_word.push(next_ch);
+                }
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' if current_word.is_empty() => {
+                in_comment = true;
+            }
+            '\'' => {
+                in_single = true;
+                current_word.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                current_word.push(ch);
+            }
+            '\\' => {
+                if let Some(next_ch) = chars.next() {
+                    current_word.push(next_ch);
+                } else {
+                    current_word.push(ch);
+                }
+            }
+            ' ' | '\t' | '\r' => {
+                push_word(&mut current_word, &mut current_cmd);
+            }
+            '\n' | ';' | '|' | '&' | '(' | ')' | '{' | '}' | '`' => {
+                // Keep `${{ ... }}` intact inside a word when `{{` or `}}` follows `$`.
+                if ch == '{' && current_word.ends_with('$') {
+                    current_word.push(ch);
+                    let mut depth = 1usize;
+                    for inner in chars.by_ref() {
+                        if inner == '{' {
+                            depth += 1;
+                        } else if inner == '}' {
+                            depth -= 1;
+                        }
+                        current_word.push(inner);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                push_cmd(&mut current_word, &mut current_cmd, &mut commands);
+            }
+            _ => {
+                current_word.push(ch);
+            }
+        }
+    }
+    push_cmd(&mut current_word, &mut current_cmd, &mut commands);
+    commands
+}
+
+fn is_shell_env_assignment(word: &str) -> bool {
+    let Some((lhs, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut bytes = lhs.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_container_global_flag_with_arg(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-H" | "--host"
+            | "-c"
+            | "--context"
+            | "--config"
+            | "-l"
+            | "--log-level"
+            | "--tlscacert"
+            | "--tlscert"
+            | "--tlskey"
+            | "--namespace"
+            | "-n"
+    )
+}
+
+fn is_container_run_flag_with_arg(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-a" | "--attach"
+            | "--add-host"
+            | "--annotation"
+            | "--blkio-weight"
+            | "--blkio-weight-device"
+            | "--cap-add"
+            | "--cap-drop"
+            | "--cgroup-parent"
+            | "--cgroupns"
+            | "--cidfile"
+            | "--cpu-period"
+            | "--cpu-quota"
+            | "--cpu-rt-period"
+            | "--cpu-rt-runtime"
+            | "--cpu-shares"
+            | "--cpus"
+            | "--cpuset-cpus"
+            | "--cpuset-mems"
+            | "--detach-keys"
+            | "--device"
+            | "--device-cgroup-rule"
+            | "--device-read-bps"
+            | "--device-read-iops"
+            | "--device-write-bps"
+            | "--device-write-iops"
+            | "--dns"
+            | "--dns-option"
+            | "--dns-opt"
+            | "--dns-search"
+            | "--domainname"
+            | "--entrypoint"
+            | "-e"
+            | "--env"
+            | "--env-file"
+            | "--expose"
+            | "--gpus"
+            | "--group-add"
+            | "--health-cmd"
+            | "--health-interval"
+            | "--health-retries"
+            | "--health-start-interval"
+            | "--health-start-period"
+            | "--health-timeout"
+            | "-h"
+            | "--hostname"
+            | "--ip"
+            | "--ip6"
+            | "--ipc"
+            | "--isolation"
+            | "--kernel-memory"
+            | "-l"
+            | "--label"
+            | "--label-file"
+            | "--link"
+            | "--link-local-ip"
+            | "--log-driver"
+            | "--log-opt"
+            | "--mac-address"
+            | "-m"
+            | "--memory"
+            | "--memory-reservation"
+            | "--memory-swap"
+            | "--memory-swappiness"
+            | "--mount"
+            | "--name"
+            | "--net"
+            | "--net-alias"
+            | "--network"
+            | "--network-alias"
+            | "--oom-score-adj"
+            | "--pid"
+            | "--pids-limit"
+            | "--platform"
+            | "-p"
+            | "--publish"
+            | "--pull"
+            | "--restart"
+            | "--runtime"
+            | "--security-opt"
+            | "--shm-size"
+            | "--stop-signal"
+            | "--stop-timeout"
+            | "--storage-opt"
+            | "--sysctl"
+            | "--tmpfs"
+            | "--ulimit"
+            | "-u"
+            | "--user"
+            | "--userns"
+            | "--uts"
+            | "-v"
+            | "--volume"
+            | "--volume-driver"
+            | "--volumes-from"
+            | "-w"
+            | "--workdir"
+    )
+}
+
+fn extract_container_image_from_cmd(words: &[String]) -> Option<Result<&str, String>> {
+    let mut iter = words.iter().peekable();
+    while let Some(&word) = iter.peek() {
+        let w = word.as_str();
+        if is_shell_env_assignment(w)
+            || matches!(
+                w,
+                "if" | "then"
+                    | "elif"
+                    | "else"
+                    | "do"
+                    | "while"
+                    | "until"
+                    | "!"
+                    | "command"
+                    | "exec"
+                    | "time"
+            )
+        {
+            let _ = iter.next();
+            continue;
+        }
+        if matches!(w, "env" | "sudo") {
+            let _ = iter.next();
+            while let Some(&flag_or_env) = iter.peek() {
+                if flag_or_env.starts_with('-') || is_shell_env_assignment(flag_or_env) {
+                    let _ = iter.next();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    let cmd_word = iter.next()?.as_str();
+    let cmd_base = strip_matching_shell_quotes(cmd_word)
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    if !matches!(cmd_base, "docker" | "podman" | "nerdctl") {
+        return None;
+    }
+    // Skip global CLI flags before subcommand.
+    while let Some(&word) = iter.peek() {
+        let w = word.as_str();
+        if w == "--" {
+            let _ = iter.next();
+            break;
+        }
+        if !w.starts_with('-') {
+            break;
+        }
+        let _ = iter.next();
+        if is_container_global_flag_with_arg(w) {
+            let _ = iter.next();
+        }
+    }
+    let subcmd = iter.next()?.as_str();
+    if subcmd == "image" {
+        if iter.next().map(String::as_str) != Some("pull") {
+            return None;
+        }
+    } else if !matches!(subcmd, "run" | "create" | "pull") {
+        return None;
+    }
+
+    while let Some(word) = iter.next() {
+        let w = word.as_str();
+        if w == "--" {
+            break;
+        }
+        if !w.starts_with('-') {
+            return Some(Ok(w));
+        }
+        if is_container_run_flag_with_arg(w) {
+            let _ = iter.next();
+        }
+    }
+    match iter.next() {
+        Some(image) => Some(Ok(image.as_str())),
+        None => Some(Err("unpinned-workflow-container-image".to_owned())),
+    }
+}
+
+/// Enforce that every container image referenced in a GitHub Actions workflow (`container:`,
+/// `services:`, `uses: docker://...`, or `docker`/`podman`/`nerdctl` `run`/`create`/`pull` shell
+/// commands) resolves exclusively to immutable `@sha256:<64 lowercase hex>` digest-pinned image
+/// references.
+pub(crate) fn validate_workflow_container_image_pinning(yaml: &str) -> Result<(), String> {
+    let workflow_env = parse_workflow_top_level_env(yaml)?;
+    for (_, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::AllJobsEnvAudit)? {
+        if let Some(err) = job_err {
+            return Err(err);
+        }
+        for image in &job.container_images {
+            validate_matrix_or_literal_image_ref(image, &job)?;
+        }
+        for step in &job.steps {
+            if let Some(uses) = step.uses.as_deref()
+                && let Some(docker_ref) = uses.strip_prefix("docker://")
+            {
+                validate_matrix_or_literal_image_ref(docker_ref, &job)?;
+            }
+            if let Some(script) = step.run.as_deref() {
+                for cmd in split_shell_commands(script) {
+                    if let Some(extracted) = extract_container_image_from_cmd(&cmd) {
+                        let image_token = extracted?;
+                        resolve_and_validate_shell_image_token(
+                            image_token,
+                            &workflow_env,
+                            &job,
+                            &step.env,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn render_custody_seal_shell_invoke(
     command_template: &[String],
     binary_placeholder: &str,
@@ -1916,6 +2490,8 @@ pub(crate) fn validate_ci_workflow_bindings(
     }
     validate_workflow_jobs_env(ci_yml)?;
     validate_workflow_jobs_env(pr_metadata_yml)?;
+    validate_workflow_container_image_pinning(ci_yml)?;
+    validate_workflow_container_image_pinning(pr_metadata_yml)?;
     Ok(())
 }
 
@@ -2024,6 +2600,7 @@ pub(crate) fn validate_scheduled_workflow_bindings(
     if !saw_governance_job {
         return Err("missing-scheduled-governance-job".to_owned());
     }
+    validate_workflow_container_image_pinning(scheduled_yml)?;
     Ok(())
 }
 
@@ -2781,6 +3358,13 @@ jobs:
                 valid_ci.replace(
                     "    steps:\n",
                     "    container: alpine:3.20\n    steps:\n",
+                ),
+                "unsupported-hygiene-job-property",
+            ),
+            (
+                valid_ci.replace(
+                    "    steps:\n",
+                    "    services:\n      db:\n        image: alpine:3.20\n    steps:\n",
                 ),
                 "unsupported-hygiene-job-property",
             ),
@@ -6356,5 +6940,418 @@ jobs:
             "rust-governance-linux",
             "native-platform-tests"
         ));
+    }
+
+    #[test]
+    fn workflow_container_image_pinning_accepts_digest_pinned_and_rejects_mutable_refs() {
+        let digest = "38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6";
+        let pinned_ref = format!("postgres:16-alpine@sha256:{digest}");
+
+        let valid_matrix_docker = format!(
+            "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    strategy:\n      matrix:\n        include:\n          - pg_version: \"16\"\n            pg_image: \"{pinned_ref}\"\n    steps:\n      - name: Run container\n        env:\n          PG_IMAGE: ${{{{ matrix.pg_image }}}}\n        run: |\n          set -euo pipefail\n          docker run --rm -d \\\n            --name munio-pg \\\n            -p 127.0.0.1:5432:5432 \\\n            -e POSTGRES_USER=postgres \\\n            \"${{PG_IMAGE}}\"\n          docker exec munio-pg pg_isready\n          docker logs munio-pg\n          docker rm -f munio-pg\n"
+        );
+        assert_eq!(
+            validate_workflow_container_image_pinning(&valid_matrix_docker),
+            Ok(())
+        );
+
+        let valid_services_and_uses = format!(
+            "name: CI\non:\n  push:\njobs:\n  svc:\n    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_ref}\n    services:\n      db:\n        image: {pinned_ref}\n    steps:\n      - uses: docker://{pinned_ref}\n      - run: podman pull {pinned_ref}\n"
+        );
+        assert_eq!(
+            validate_workflow_container_image_pinning(&valid_services_and_uses),
+            Ok(())
+        );
+
+        // Mutable tag directly in docker run.
+        let mutable_tag = "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: docker run --rm -d postgres:16-alpine\n";
+        assert_eq!(
+            validate_workflow_container_image_pinning(mutable_tag),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+
+        // Dynamic shell interpolation with tag.
+        let interpolated = "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    steps:\n      - env:\n          PG_VERSION: \"16\"\n        run: docker run --rm -d \"postgres:${PG_VERSION}-alpine\"\n";
+        assert_eq!(
+            validate_workflow_container_image_pinning(interpolated),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+
+        // One unpinned entry inside matrix include.
+        let partial_matrix = format!(
+            "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    strategy:\n      matrix:\n        include:\n          - pg_image: \"{pinned_ref}\"\n          - pg_image: \"postgres:17-alpine\"\n    steps:\n      - env:\n          PG_IMAGE: ${{{{ matrix.pg_image }}}}\n        run: docker run -d \"${{PG_IMAGE}}\"\n"
+        );
+        assert_eq!(
+            validate_workflow_container_image_pinning(&partial_matrix),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+
+        // Unpinned service image, container shorthand, docker:// action, and podman pull.
+        for bad_yaml in [
+            "name: CI\non:\n  push:\njobs:\n  s:\n    runs-on: ubuntu-24.04\n    container: node:22-alpine\n    steps:\n      - run: echo ok\n",
+            "name: CI\non:\n  push:\njobs:\n  s:\n    runs-on: ubuntu-24.04\n    services:\n      db:\n        image: postgres:16-alpine\n    steps:\n      - run: echo ok\n",
+            "name: CI\non:\n  push:\njobs:\n  s:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: docker://alpine:3.20\n",
+            "name: CI\non:\n  push:\njobs:\n  s:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: docker image pull alpine:3.20\n",
+            "name: CI\non:\n  push:\njobs:\n  s:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: docker run -d \"postgres:16-alpine@sha256:ABCDEF0123456789012345678901234567890123456789012345678901234567\"\n",
+            "name: CI\non:\n  push:\njobs:\n  s:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: docker run -d \"postgres:16-alpine@sha256:deadbeef\"\n",
+        ] {
+            assert_eq!(
+                validate_workflow_container_image_pinning(bad_yaml),
+                Err("unpinned-workflow-container-image".to_owned()),
+                "expected rejection for workflow:\n{bad_yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_image_pinning_helpers_cover_digest_env_matrix_and_shell_edge_cases() {
+        let digest_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let digest_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let pinned_a = format!("ghcr.io/example-org/app_1.2:v1@sha256:{digest_a}");
+        let pinned_b = format!("postgres:17-alpine@sha256:{digest_b}");
+
+        // is_digest_pinned_image_ref: valid and invalid boundary cases.
+        assert!(is_digest_pinned_image_ref(&pinned_a));
+        assert!(is_digest_pinned_image_ref(&format!("  {pinned_b}  ")));
+        for bad_ref in [
+            "",
+            "   ",
+            &format!("repo/\x07img@sha256:{digest_a}"),
+            &format!("repo/img\nfoo@sha256:{digest_a}"),
+            &format!("repo img@sha256:{digest_a}"),
+            &format!("repo/$IMG@sha256:{digest_a}"),
+            &format!("repo/`id`@sha256:{digest_a}"),
+            &format!("repo/{{x}}@sha256:{digest_a}"),
+            &format!("repo/'x'@sha256:{digest_a}"),
+            &format!("repo/\"x\"@sha256:{digest_a}"),
+            "postgres:16-alpine",
+            &format!("@sha256:{digest_a}"),
+            &format!("a@b@sha256:{digest_a}"),
+            &format!("/repo/img@sha256:{digest_a}"),
+            &format!("repo/img/@sha256:{digest_a}"),
+            &format!(":repo/img@sha256:{digest_a}"),
+            &format!("repo/img:@sha256:{digest_a}"),
+            &format!("...---___@sha256:{digest_a}"),
+            &format!("repo!img@sha256:{digest_a}"),
+            &format!("repo/img@sha512:{digest_a}"),
+            &format!("repo/img@sha256:{}", &digest_a[..63]),
+            &format!("repo/img@sha256:{digest_a}0"),
+            &format!("repo/img@sha256:{}A", &digest_a[..63]),
+            &format!("repo/img@sha256:{}g", &digest_a[..63]),
+        ] {
+            assert!(
+                !is_digest_pinned_image_ref(bad_ref),
+                "expected rejection for image ref: {bad_ref:?}"
+            );
+        }
+
+        // strip_matching_shell_quotes, extract_pure_shell_var_name, extract_matrix_expression_key.
+        assert_eq!(strip_matching_shell_quotes("\"abc\""), "abc");
+        assert_eq!(strip_matching_shell_quotes("'abc'"), "abc");
+        assert_eq!(strip_matching_shell_quotes("\"abc'"), "\"abc'");
+        assert_eq!(strip_matching_shell_quotes("abc"), "abc");
+
+        assert_eq!(extract_pure_shell_var_name("$PG_IMAGE"), Some("PG_IMAGE"));
+        assert_eq!(extract_pure_shell_var_name("\"${_IMG_2}\""), Some("_IMG_2"));
+        assert_eq!(extract_pure_shell_var_name("'$IMG'"), Some("IMG"));
+        for bad_var in [
+            "",
+            "IMG",
+            "$",
+            "${}",
+            "$1IMG",
+            "${IMG",
+            "$IMG-1",
+            "${IMG:-x}",
+        ] {
+            assert_eq!(extract_pure_shell_var_name(bad_var), None, "{bad_var:?}");
+        }
+
+        assert_eq!(
+            extract_matrix_expression_key("${{ matrix.pg_image }}"),
+            Some("pg_image")
+        );
+        assert_eq!(
+            extract_matrix_expression_key("${{matrix.img-1}}"),
+            Some("img-1")
+        );
+        for bad_expr in [
+            "matrix.pg_image",
+            "${{ env.pg_image }}",
+            "${{ matrix. }}",
+            "${{ matrix.a.b }}",
+            "${{ matrix.pg_image",
+        ] {
+            assert_eq!(
+                extract_matrix_expression_key(bad_expr),
+                None,
+                "{bad_expr:?}"
+            );
+        }
+
+        // parse_workflow_top_level_env: valid, comments, non-env sections, and errors.
+        let top_env_yaml = format!(
+            "name: CI\n\n# comment\nenv:\n  IMG_A: \"{pinned_a}\"\n  IMG_B: '{pinned_b}'\n  nested:\n    ignored: true\njobs:\n  build:\n    runs-on: ubuntu-24.04\n"
+        );
+        let parsed_env = parse_workflow_top_level_env(&top_env_yaml);
+        assert_eq!(
+            parsed_env,
+            Ok(BTreeMap::from([
+                ("IMG_A".to_owned(), pinned_a.clone()),
+                ("IMG_B".to_owned(), pinned_b.clone()),
+                ("nested".to_owned(), String::new()),
+            ]))
+        );
+        assert_eq!(
+            parse_workflow_top_level_env("env: scalar-not-map\n  KEY: val\n"),
+            Ok(BTreeMap::new())
+        );
+        assert_eq!(
+            parse_workflow_top_level_env("env:\n  - not-a-kv\n"),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+        assert!(parse_workflow_top_level_env("env:\n  KEY: \"unclosed\n").is_err());
+        assert!(parse_workflow_top_level_env("env:\n\tKEY: val\n").is_err());
+
+        // validate_matrix_or_literal_image_ref: matrix_include, matrix_axes, and failure paths.
+        let mut job_empty_include = WorkflowJob {
+            has_matrix_include: true,
+            ..WorkflowJob::default()
+        };
+        assert_eq!(
+            validate_matrix_or_literal_image_ref("${{ matrix.img }}", &job_empty_include),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+        job_empty_include
+            .matrix_include
+            .push(BTreeMap::from([("other".to_owned(), pinned_a.clone())]));
+        assert_eq!(
+            validate_matrix_or_literal_image_ref("${{ matrix.img }}", &job_empty_include),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+
+        let mut job_axes = WorkflowJob::default();
+        assert_eq!(
+            validate_matrix_or_literal_image_ref("${{ matrix.img }}", &job_axes),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+        job_axes
+            .matrix_axes
+            .insert("img".to_owned(), "not-a-flow-list".to_owned());
+        assert_eq!(
+            validate_matrix_or_literal_image_ref("${{ matrix.img }}", &job_axes),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+        job_axes
+            .matrix_axes
+            .insert("img".to_owned(), "[]".to_owned());
+        assert_eq!(
+            validate_matrix_or_literal_image_ref("${{ matrix.img }}", &job_axes),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+        job_axes.matrix_axes.insert(
+            "img".to_owned(),
+            format!("[\"{pinned_a}\", \"postgres:16-alpine\"]"),
+        );
+        assert_eq!(
+            validate_matrix_or_literal_image_ref("${{ matrix.img }}", &job_axes),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+        job_axes.matrix_axes.insert(
+            "img".to_owned(),
+            format!("[\"{pinned_a}\", \"{pinned_b}\"]"),
+        );
+        assert_eq!(
+            validate_matrix_or_literal_image_ref("${{ matrix.img }}", &job_axes),
+            Ok(())
+        );
+
+        // resolve_and_validate_shell_image_token: step > job > workflow precedence & missing var.
+        let wf_env = BTreeMap::from([
+            ("WF_IMG".to_owned(), pinned_a.clone()),
+            ("OVERRIDE_IMG".to_owned(), "unpinned:latest".to_owned()),
+        ]);
+        let mut job_with_env = WorkflowJob::default();
+        job_with_env
+            .env
+            .insert("JOB_IMG".to_owned(), pinned_b.clone());
+        job_with_env
+            .env
+            .insert("OVERRIDE_IMG".to_owned(), "also-unpinned:1".to_owned());
+        let step_env = BTreeMap::from([("OVERRIDE_IMG".to_owned(), pinned_a.clone())]);
+
+        assert_eq!(
+            resolve_and_validate_shell_image_token("$WF_IMG", &wf_env, &job_with_env, &step_env),
+            Ok(())
+        );
+        assert_eq!(
+            resolve_and_validate_shell_image_token("$JOB_IMG", &wf_env, &job_with_env, &step_env),
+            Ok(())
+        );
+        assert_eq!(
+            resolve_and_validate_shell_image_token(
+                "\"${OVERRIDE_IMG}\"",
+                &wf_env,
+                &job_with_env,
+                &step_env
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            resolve_and_validate_shell_image_token(
+                "$MISSING_IMG",
+                &wf_env,
+                &job_with_env,
+                &step_env
+            ),
+            Err("unpinned-workflow-container-image".to_owned())
+        );
+        assert_eq!(
+            resolve_and_validate_shell_image_token(
+                &format!("'{pinned_b}'"),
+                &wf_env,
+                &job_with_env,
+                &step_env
+            ),
+            Ok(())
+        );
+
+        // split_shell_commands: continuations (LF + CRLF), quotes, escapes, comments, separators,
+        // and `${{ ... }}` preservation.
+        let cmds = split_shell_commands(
+            "echo a\\\nb \\\r\nc\n# full comment line\nFOO=1 docker run --name \"my \\\"box\\\"\" 'arg;with|sep' foo#bar a\\ b ${{ matrix.img }} ; { podman pull x; }\n",
+        );
+        assert_eq!(
+            cmds,
+            vec![
+                vec!["echo".to_owned(), "ab".to_owned(), "c".to_owned()],
+                vec![
+                    "FOO=1".to_owned(),
+                    "docker".to_owned(),
+                    "run".to_owned(),
+                    "--name".to_owned(),
+                    "\"my \\\"box\\\"\"".to_owned(),
+                    "'arg;with|sep'".to_owned(),
+                    "foo#bar".to_owned(),
+                    "a b".to_owned(),
+                    "${{ matrix.img }}".to_owned(),
+                ],
+                vec!["podman".to_owned(), "pull".to_owned(), "x".to_owned()],
+            ]
+        );
+
+        // is_shell_env_assignment and flag classifiers.
+        assert!(is_shell_env_assignment("FOO=bar"));
+        assert!(is_shell_env_assignment("_A1="));
+        assert!(!is_shell_env_assignment("=bar"));
+        assert!(!is_shell_env_assignment("1A=bar"));
+        assert!(!is_shell_env_assignment("A-B=bar"));
+        assert!(!is_shell_env_assignment("NO_EQUALS"));
+
+        assert!(is_container_global_flag_with_arg("-H"));
+        assert!(is_container_global_flag_with_arg("--context"));
+        assert!(!is_container_global_flag_with_arg("--debug"));
+        assert!(is_container_run_flag_with_arg("--name"));
+        assert!(is_container_run_flag_with_arg("-v"));
+        assert!(!is_container_run_flag_with_arg("--rm"));
+
+        // extract_container_image_from_cmd: prefixes, paths, global/run flags, `--`, errors.
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&["FOO=1", "if"])),
+            None
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&["echo", "hi"])),
+            None
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&[
+                "A=1",
+                "if",
+                "time",
+                "sudo",
+                "-E",
+                "B=2",
+                "env",
+                "-i",
+                "C=3",
+                "\"/usr/local/bin/nerdctl\"",
+                "--debug",
+                "--host=unix:///run/containerd.sock",
+                "-H",
+                "unix:///run/containerd.sock",
+                "--",
+                "create",
+                "--rm",
+                "--name=box",
+                "-v",
+                "/tmp:/tmp",
+                "--",
+                &pinned_a,
+            ])),
+            Some(Ok(pinned_a.as_str()))
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&["docker", "image", "pull", &pinned_b])),
+            Some(Ok(pinned_b.as_str()))
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&["docker", "image", "ls"])),
+            None
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&["docker", "-H", "unix:///tmp/d.sock"])),
+            None
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&["docker", "run", "--rm", "--name", "box"])),
+            Some(Err("unpinned-workflow-container-image".to_owned()))
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&["docker", "run", "--rm", "--"])),
+            Some(Err("unpinned-workflow-container-image".to_owned()))
+        );
+
+        // Full workflow validation covering container/services YAML parsing branches & errors.
+        let valid_complex_yaml = format!(
+            "name: CI\non:\n  push:\nenv:\n  WF_IMG: \"{pinned_a}\"\njobs:\n  svc:\n    runs-on: ubuntu-24.04\n    env:\n      JOB_IMG: \"{pinned_b}\"\n    strategy:\n      matrix:\n        pg_img: [\"{pinned_a}\", \"{pinned_b}\"]\n    container:\n      image: {pinned_a}\n      options: --cpus 1\n      env:\n        NESTED: ok\n    services:\n      db:\n        image: {pinned_b}\n        ports:\n          - 5432:5432\n    steps:\n      - run: |\n          sudo -E docker -H unix:///var/run/docker.sock run --rm --name db -- \"$WF_IMG\"\n          nerdctl create -- \"$JOB_IMG\"\n          podman pull ${{{{ matrix.pg_img }}}}\n"
+        );
+        assert_eq!(
+            validate_workflow_container_image_pinning(&valid_complex_yaml),
+            Ok(())
+        );
+
+        let valid_container_shorthand = format!(
+            "name: CI\non:\n  push:\njobs:\n  c:\n    runs-on: ubuntu-24.04\n    container: \"{pinned_a}\"\n    steps:\n      - run: echo ok\n"
+        );
+        assert_eq!(
+            validate_workflow_container_image_pinning(&valid_container_shorthand),
+            Ok(())
+        );
+
+        // Malformed container/services YAML must fail closed.
+        for malformed in [
+            "name: CI\non:\n  push:\njobs:\n  c:\n    runs-on: ubuntu-24.04\n    container: \"unclosed\n    steps:\n      - run: echo ok\n",
+            "name: CI\non:\n  push:\njobs:\n  c:\n    runs-on: ubuntu-24.04\n    container:\n      image: \"unclosed\n    steps:\n      - run: echo ok\n",
+            "name: CI\non:\n  push:\njobs:\n  c:\n    runs-on: ubuntu-24.04\n    container:\n      - not-a-kv\n    steps:\n      - run: echo ok\n",
+            "name: CI\non:\n  push:\njobs:\n  c:\n    runs-on: ubuntu-24.04\n    container:\n      \"unclosed_key: value\n    steps:\n      - run: echo ok\n",
+            "name: CI\non:\n  push:\njobs:\n  c:\n    runs-on: ubuntu-24.04\n    services: scalar-not-map\n    steps:\n      - run: echo ok\n",
+            "name: CI\non:\n  push:\njobs:\n  c:\n    runs-on: ubuntu-24.04\n    services:\n      db:\n        image: \"unclosed\n    steps:\n      - run: echo ok\n",
+        ] {
+            assert!(
+                validate_workflow_container_image_pinning(malformed).is_err(),
+                "expected malformed YAML error for:\n{malformed}"
+            );
+        }
+
+        // Line-continuation edge cases in `split_shell_commands` (CRLF and trailing backslash).
+        assert_eq!(
+            split_shell_commands("docker \\\r\n  pull alpine \\\n  && echo ok\\"),
+            vec![
+                vec!["docker".to_owned(), "pull".to_owned(), "alpine".to_owned()],
+                vec!["echo".to_owned(), "ok\\".to_owned()],
+            ]
+        );
     }
 }
