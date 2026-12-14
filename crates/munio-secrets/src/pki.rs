@@ -82,7 +82,9 @@ pub(crate) fn verify_x509_chain(
         .map_err(|_| X509ChainError::Invalid("verification window end exceeds signed range"))?;
 
     for ca in parsed_chain {
-        if window_start < ca.not_before_secs || window_end >= ca.not_after_secs {
+        // RFC 5280 §4.1.2.5: certificate validity intervals are inclusive at both `notBefore`
+        // and `notAfter`.
+        if window_start < ca.not_before_secs || window_end > ca.not_after_secs {
             return Err(X509ChainError::Expired(
                 "CA chain certificate is not valid across the verification window",
             ));
@@ -141,7 +143,15 @@ pub(crate) fn verify_x509_chain(
             ));
         }
         if let Some(max_intermediates) = issuer.path_len_constraint {
-            let intermediate_count = u32::try_from(i).unwrap_or(u32::MAX);
+            // RFC 5280 §4.2.1.9 / §6.1.4(l): `pathLenConstraint` bounds the number of
+            // non-self-issued intermediate CA certificates following `issuer` in the path
+            // (`parsed_chain[..i]`); self-issued CA rollover certificates do not consume depth.
+            let non_self_issued_intermediates = parsed_chain[..i]
+                .iter()
+                .filter(|intermediate| intermediate.issuer_der != intermediate.subject_der)
+                .count();
+            let intermediate_count =
+                u32::try_from(non_self_issued_intermediates).unwrap_or(u32::MAX);
             if intermediate_count > max_intermediates {
                 return Err(X509ChainError::Invalid(
                     "CA chain exceeds parent CA BasicConstraints pathLenConstraint",

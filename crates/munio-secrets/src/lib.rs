@@ -80,8 +80,8 @@ mod tests {
     };
 
     use crate::auth::{
-        AppRoleBootstrap, AppRoleCidrBreadthPolicy, AuthEntropySource, ClockJumpPolicy,
-        CryptographicWorkloadVerifier, DEFAULT_MAX_APPROLE_SECRET_IDS,
+        AppRoleBootstrap, AppRoleCidrBreadthPolicy, AuthEntropySource, AuthoritativeWrapStore,
+        ClockJumpPolicy, CryptographicWorkloadVerifier, DEFAULT_MAX_APPROLE_SECRET_IDS,
         DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS, DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS,
         DEFAULT_MAX_POP_CHALLENGES, DEFAULT_MAX_POP_CHALLENGES_PER_CHANNEL,
         DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE, DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHANNEL,
@@ -92,9 +92,10 @@ mod tests {
         MAX_SECRET_ID_USES, MAX_SPIFFE_POP_CHALLENGE_TTL_SECS, MAX_WORKLOAD_TOKEN_TTL_SECS,
         ObservedPeerIp, OidcIssuerTrustConfig, OidcReplayCacheOccupancy, OidcVerificationKey,
         RESPONSE_WRAP_TOKEN_BYTES, ResponseWrappedToken, SpiffePopChallenge,
-        SpiffeProofOfPossession, SpiffeTrustDomainConfig, TrustedBootstrapIssuer, TrustedClock,
-        VerifiedWorkloadAuth, WorkloadAuthClass, WorkloadAuthMethod, WorkloadCallerContext,
-        WorkloadIdentityBinding, WorkloadIdentityCredential, encode_spiffe_pop_preimage,
+        SpiffeProofOfPossession, SpiffeTransportSource, SpiffeTrustDomainConfig,
+        TrustedBootstrapIssuer, TrustedClock, VerifiedWorkloadAuth, WorkloadAuthClass,
+        WorkloadAuthMethod, WorkloadCallerContext, WorkloadIdentityBinding,
+        WorkloadIdentityCredential, encode_spiffe_pop_preimage,
     };
     use crate::codec::{
         MAX_OIDC_JWT_BYTES, MAX_PKI_DER_BYTES, MAX_PKI_PEM_BYTES, OID_BASIC_CONSTRAINTS,
@@ -128,12 +129,13 @@ mod tests {
         SecretProviderKind, SecretPurpose, SecretRef, reject_secret_in_surface,
     };
     use crate::storage::{
-        KeyDestructionApproval, KeyLifecycleState, MAX_KEK_VERSIONS,
-        MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS, MIN_AUTO_ROTATE_PERIOD_SECS,
+        AuthorityRevocationFloorApproval, KeyDestructionApproval, KeyLifecycleState,
+        MAX_KEK_VERSIONS, MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS, MIN_AUTO_ROTATE_PERIOD_SECS,
         MinDecryptionFloorApproval, RestoredKekAnchor, RestoredKekVersion, StorageAeadSuite,
         StorageEncryptionControls, StorageEntropySource, StorageKekRing,
         TenantKeyDestructionAuthority, WrappedStorageObject, compute_consumed_approval_ids_digest,
         compute_kek_material_fingerprint, compute_kek_version_fingerprint,
+        encode_authority_revocation_floor_approval_subject,
         encode_key_destruction_approval_subject, encode_min_decryption_floor_approval_subject,
         seal_escrow_secret,
     };
@@ -1662,9 +1664,14 @@ mod tests {
         )
     }
 
+    fn test_spiffe_source() -> Result<SpiffeTransportSource, SecretsError> {
+        SpiffeTransportSource::new([0x5A; 32])
+    }
+
     struct OwnedSpiffePop {
         challenge_nonce: [u8; 32],
         channel_binding: [u8; 32],
+        transport_source: SpiffeTransportSource,
         issued_at_secs: u64,
         expires_at_secs: u64,
         challenge_mac: [u8; 32],
@@ -1676,6 +1683,7 @@ mod tests {
             SpiffeProofOfPossession {
                 challenge_nonce: self.challenge_nonce,
                 channel_binding: self.channel_binding,
+                transport_source: self.transport_source,
                 issued_at_secs: self.issued_at_secs,
                 expires_at_secs: self.expires_at_secs,
                 challenge_mac: self.challenge_mac,
@@ -1684,12 +1692,13 @@ mod tests {
         }
     }
 
-    fn sign_spiffe_pop(
+    fn sign_spiffe_pop_from_source(
         verifier: &CryptographicWorkloadVerifier<'_>,
         entropy: &dyn AuthEntropySource,
         leaf_cert_pem: &str,
         _clock: &dyn TrustedClock,
         channel_binding: [u8; 32],
+        transport_source: SpiffeTransportSource,
     ) -> Result<(SpiffePopChallenge, OwnedSpiffePop), Box<dyn std::error::Error>> {
         let leaf_der = decode_pem(leaf_cert_pem, "CERTIFICATE")?;
         let leaf = parse_x509_v3_cert(&leaf_der)?;
@@ -1698,6 +1707,7 @@ mod tests {
         let challenge = verifier.issue_spiffe_pop_challenge(
             entropy,
             channel_binding,
+            transport_source,
             MAX_SPIFFE_POP_CHALLENGE_TTL_SECS,
         )?;
         let preimage = encode_spiffe_pop_preimage(
@@ -1717,6 +1727,7 @@ mod tests {
         let proof = OwnedSpiffePop {
             challenge_nonce: *challenge.challenge_nonce(),
             channel_binding: *challenge.channel_binding(),
+            transport_source: challenge.transport_source(),
             issued_at_secs: challenge.issued_at_secs(),
             expires_at_secs: challenge.expires_at_secs(),
             challenge_mac: *challenge.challenge_mac(),
@@ -1725,15 +1736,33 @@ mod tests {
         Ok((challenge, proof))
     }
 
-    fn dummy_spiffe_pop() -> OwnedSpiffePop {
-        OwnedSpiffePop {
+    fn sign_spiffe_pop(
+        verifier: &CryptographicWorkloadVerifier<'_>,
+        entropy: &dyn AuthEntropySource,
+        leaf_cert_pem: &str,
+        clock: &dyn TrustedClock,
+        channel_binding: [u8; 32],
+    ) -> Result<(SpiffePopChallenge, OwnedSpiffePop), Box<dyn std::error::Error>> {
+        sign_spiffe_pop_from_source(
+            verifier,
+            entropy,
+            leaf_cert_pem,
+            clock,
+            channel_binding,
+            test_spiffe_source()?,
+        )
+    }
+
+    fn dummy_spiffe_pop() -> Result<OwnedSpiffePop, SecretsError> {
+        Ok(OwnedSpiffePop {
             challenge_nonce: [0x11; 32],
             channel_binding: [0x22; 32],
+            transport_source: test_spiffe_source()?,
             issued_at_secs: TEST_ISSUED_AT,
             expires_at_secs: TEST_ISSUED_AT + 30,
             challenge_mac: [0x44; 32],
             signature: vec![0x33; 64],
-        }
+        })
     }
 
     fn valid_unverified_spiffe_pop(
@@ -1744,11 +1773,13 @@ mod tests {
         let challenge = verifier.issue_spiffe_pop_challenge(
             entropy,
             channel_binding,
+            test_spiffe_source()?,
             MAX_SPIFFE_POP_CHALLENGE_TTL_SECS,
         )?;
         Ok(OwnedSpiffePop {
             challenge_nonce: *challenge.challenge_nonce(),
             channel_binding: *challenge.channel_binding(),
+            transport_source: challenge.transport_source(),
             issued_at_secs: challenge.issued_at_secs(),
             expires_at_secs: challenge.expires_at_secs(),
             challenge_mac: *challenge.challenge_mac(),
@@ -1979,6 +2010,7 @@ mod tests {
                 ca_chain_pem: &chain,
                 proof_of_possession: pop_proof.as_proof(),
                 observed_channel_binding: pop_proof.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             tenant,
             principal_id,
@@ -9639,7 +9671,7 @@ mod tests {
         );
         let chain_2ca = vec![inter_pem, root_pem.clone()];
         let pop_entropy = CounterEntropy::new(801);
-        let dummy_pop = dummy_spiffe_pop();
+        let dummy_pop = dummy_spiffe_pop()?;
 
         // Nil tenant rejected.
         assert!(
@@ -9650,6 +9682,7 @@ mod tests {
                         ca_chain_pem: &chain_2ca,
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     TenantId::nil(),
                     workload.clone(),
@@ -9666,6 +9699,7 @@ mod tests {
                 ca_chain_pem: &chain_2ca,
                 proof_of_possession: svid_pop.as_proof(),
                 observed_channel_binding: svid_pop.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -9686,6 +9720,7 @@ mod tests {
                         ca_chain_pem: &[],
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -9701,6 +9736,7 @@ mod tests {
                         ca_chain_pem: &oversized_chain,
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -9715,6 +9751,7 @@ mod tests {
                         ca_chain_pem: &chain_2ca,
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -9747,6 +9784,7 @@ mod tests {
                             ca_chain_pem: &chain_2ca,
                             proof_of_possession: early_pop.as_proof(),
                             observed_channel_binding: early_pop.channel_binding,
+                            observed_transport_source: test_spiffe_source()?,
                         },
                         ta.clone(),
                         workload.clone(),
@@ -9765,6 +9803,7 @@ mod tests {
                             ca_chain_pem: &chain_2ca,
                             proof_of_possession: expired_pop.as_proof(),
                             observed_channel_binding: expired_pop.channel_binding,
+                            observed_transport_source: test_spiffe_source()?,
                         },
                         ta.clone(),
                         workload.clone(),
@@ -9800,6 +9839,7 @@ mod tests {
                         ca_chain_pem: &chain_2ca,
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -9833,6 +9873,7 @@ mod tests {
                         ca_chain_pem: &chain_2ca,
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -9861,6 +9902,7 @@ mod tests {
                         ca_chain_pem: &chain_2ca,
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -9902,6 +9944,7 @@ mod tests {
                         ca_chain_pem: &[rogue_root_pem],
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -10404,6 +10447,7 @@ mod tests {
                 ca_chain_pem: &ca_chain,
                 proof_of_possession: pop1.as_proof(),
                 observed_channel_binding: pop1.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -10419,6 +10463,7 @@ mod tests {
                 ca_chain_pem: &ca_chain,
                 proof_of_possession: pop2.as_proof(),
                 observed_channel_binding: pop2.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -10443,6 +10488,7 @@ mod tests {
                 ca_chain_pem: &ca_chain,
                 proof_of_possession: pop3.as_proof(),
                 observed_channel_binding: pop3.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -10466,6 +10512,7 @@ mod tests {
                 ca_chain_pem: &ca_chain,
                 proof_of_possession: pop4.as_proof(),
                 observed_channel_binding: pop4.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -11021,6 +11068,7 @@ mod tests {
                 ca_chain_pem: &[inter_pem.clone(), root_pem.clone()],
                 proof_of_possession: pop.as_proof(),
                 observed_channel_binding: pop.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -11043,6 +11091,7 @@ mod tests {
                     ca_chain_pem: std::slice::from_ref(&root_pem),
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11074,6 +11123,7 @@ mod tests {
                     ca_chain_pem: &[inter_pem.clone(), root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11091,6 +11141,7 @@ mod tests {
                     ca_chain_pem: &[String::from("not-pem")],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11106,6 +11157,7 @@ mod tests {
                     ca_chain_pem: &[String::from(garbage_pem), root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11142,6 +11194,7 @@ mod tests {
                     ca_chain_pem: &[ecdsa_ca_pem, root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11176,6 +11229,7 @@ mod tests {
                     ca_chain_pem: &[expired_ca_pem, root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11191,6 +11245,7 @@ mod tests {
                     ca_chain_pem: std::slice::from_ref(&root_pem),
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11239,6 +11294,7 @@ mod tests {
                     ca_chain_pem: &[inter2_pem, inter_pem.clone(), root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11273,6 +11329,7 @@ mod tests {
                     ca_chain_pem: &[bad_issuer_inter_pem, root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11307,6 +11364,7 @@ mod tests {
                     ca_chain_pem: &[bad_sig_inter_pem, root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11333,6 +11391,7 @@ mod tests {
                     ca_chain_pem: std::slice::from_ref(&inter_pem),
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11376,6 +11435,7 @@ mod tests {
                     ca_chain_pem: &[bad_self_root_pem],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11613,6 +11673,7 @@ mod tests {
                     ca_chain_pem: std::slice::from_ref(&root_pem),
                     proof_of_possession: before_ca_pop.as_proof(),
                     observed_channel_binding: before_ca_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -11629,6 +11690,7 @@ mod tests {
                 ca_chain_pem: std::slice::from_ref(&root_pem),
                 proof_of_possession: pop.as_proof(),
                 observed_channel_binding: pop.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -11642,6 +11704,7 @@ mod tests {
                 ca_chain_pem: &chain_8,
                 proof_of_possession: dummy_pop.as_proof(),
                 observed_channel_binding: dummy_pop.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -11661,6 +11724,7 @@ mod tests {
                         ca_chain_pem: &over_chain,
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -11989,6 +12053,7 @@ mod tests {
                     ca_chain_pem: std::slice::from_ref(&root_pem),
                     proof_of_possession: pop_unreg.as_proof(),
                     observed_channel_binding: pop_unreg.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -12016,6 +12081,7 @@ mod tests {
                         ca_chain_pem: std::slice::from_ref(&root_pem),
                         proof_of_possession: pop_tb.as_proof(),
                         observed_channel_binding: pop_tb.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     tb.clone(),
                     workload.clone(),
@@ -12033,6 +12099,7 @@ mod tests {
                     ca_chain_pem: std::slice::from_ref(&root_pem),
                     proof_of_possession: pop_other.as_proof(),
                     observed_channel_binding: pop_other.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 other_workload.clone(),
@@ -12049,6 +12116,7 @@ mod tests {
                 ca_chain_pem: std::slice::from_ref(&root_pem),
                 proof_of_possession: pop.as_proof(),
                 observed_channel_binding: pop.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -12406,12 +12474,12 @@ mod tests {
         // issue_spiffe_pop_challenge validation and entropy checks.
         assert!(
             verifier
-                .issue_spiffe_pop_challenge(&entropy, [0u8; 32], 10)
+                .issue_spiffe_pop_challenge(&entropy, [0u8; 32], test_spiffe_source()?, 10)
                 .is_err()
         );
         assert!(
             verifier
-                .issue_spiffe_pop_challenge(&entropy, [0x01; 32], 0)
+                .issue_spiffe_pop_challenge(&entropy, [0x01; 32], test_spiffe_source()?, 0)
                 .is_err()
         );
         assert!(
@@ -12419,6 +12487,7 @@ mod tests {
                 .issue_spiffe_pop_challenge(
                     &entropy,
                     [0x01; 32],
+                    test_spiffe_source()?,
                     MAX_SPIFFE_POP_CHALLENGE_TTL_SECS + 1,
                 )
                 .is_err()
@@ -12426,31 +12495,38 @@ mod tests {
         wrap_clock.set(u64::MAX);
         assert!(
             verifier
-                .issue_spiffe_pop_challenge(&entropy, [0x01; 32], 1)
+                .issue_spiffe_pop_challenge(&entropy, [0x01; 32], test_spiffe_source()?, 1)
                 .is_err()
         );
         wrap_clock.set(TEST_ISSUED_AT);
         assert!(
             verifier
-                .issue_spiffe_pop_challenge(&fail_entropy, [0x01; 32], 10)
+                .issue_spiffe_pop_challenge(&fail_entropy, [0x01; 32], test_spiffe_source()?, 10)
                 .is_err()
         );
         assert!(
             verifier
-                .issue_spiffe_pop_challenge(&zero_entropy, [0x01; 32], 10)
+                .issue_spiffe_pop_challenge(&zero_entropy, [0x01; 32], test_spiffe_source()?, 10)
                 .is_err()
         );
 
         // Stateless challenge issuance does not allocate verifier replay state until verified PoP
         // consumption.
-        let ch1 = verifier.issue_spiffe_pop_challenge(&fixed_entropy, [0x11; 32], 10)?;
+        let ch1 = verifier.issue_spiffe_pop_challenge(
+            &fixed_entropy,
+            [0x11; 32],
+            test_spiffe_source()?,
+            10,
+        )?;
         assert_eq!(ch1.challenge_nonce(), &[0x77; 32]);
         assert_eq!(ch1.channel_binding(), &[0x11; 32]);
         assert_eq!(ch1.issued_at_secs(), TEST_ISSUED_AT);
         assert_eq!(ch1.expires_at_secs(), TEST_ISSUED_AT + 10);
-        let ch2 = verifier.issue_spiffe_pop_challenge(&entropy, [0x22; 32], 20)?;
+        let ch2 =
+            verifier.issue_spiffe_pop_challenge(&entropy, [0x22; 32], test_spiffe_source()?, 20)?;
         wrap_clock.set(TEST_ISSUED_AT + 10);
-        let ch3 = verifier.issue_spiffe_pop_challenge(&entropy, [0x33; 32], 15)?;
+        let ch3 =
+            verifier.issue_spiffe_pop_challenge(&entropy, [0x33; 32], test_spiffe_source()?, 15)?;
         wrap_clock.set(TEST_ISSUED_AT);
         assert_eq!(verifier.pop_consumed_nonce_count()?, 0);
 
@@ -12485,12 +12561,14 @@ mod tests {
                     proof_of_possession: SpiffeProofOfPossession {
                         challenge_nonce: [0x99; 32],
                         channel_binding: *ch2.channel_binding(),
+                        transport_source: ch2.transport_source(),
                         issued_at_secs: ch2.issued_at_secs(),
                         expires_at_secs: ch2.expires_at_secs(),
                         challenge_mac: *ch2.challenge_mac(),
                         signature: &ch2_sig,
                     },
                     observed_channel_binding: *ch2.channel_binding(),
+                    observed_transport_source: ch2.transport_source(),
                 },
                 ta.clone(),
                 workload.clone(),
@@ -12508,12 +12586,14 @@ mod tests {
                     proof_of_possession: SpiffeProofOfPossession {
                         challenge_nonce: *ch2.challenge_nonce(),
                         channel_binding: [0xEE; 32],
+                        transport_source: test_spiffe_source()?,
                         issued_at_secs: ch2.issued_at_secs(),
                         expires_at_secs: ch2.expires_at_secs(),
                         challenge_mac: *ch2.challenge_mac(),
                         signature: &ch2_sig,
                     },
                     observed_channel_binding: [0xEE; 32],
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -12534,6 +12614,7 @@ mod tests {
                             &ch3, &ch2_sig,
                         ),
                         observed_channel_binding: *ch3.channel_binding(),
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -12563,6 +12644,7 @@ mod tests {
                                 &ch2, bad_sig,
                             ),
                             observed_channel_binding: *ch2.channel_binding(),
+                            observed_transport_source: test_spiffe_source()?,
                         },
                         ta.clone(),
                         workload.clone(),
@@ -12579,6 +12661,7 @@ mod tests {
                 ca_chain_pem: std::slice::from_ref(&root_pem),
                 proof_of_possession: SpiffeProofOfPossession::from_challenge(&ch2, &ch2_sig),
                 observed_channel_binding: *ch2.channel_binding(),
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -12591,6 +12674,7 @@ mod tests {
                     ca_chain_pem: std::slice::from_ref(&root_pem),
                     proof_of_possession: SpiffeProofOfPossession::from_challenge(&ch2, &ch2_sig),
                     observed_channel_binding: *ch2.channel_binding(),
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -12611,6 +12695,7 @@ mod tests {
                             &ch3, &ch2_sig,
                         ),
                         observed_channel_binding: *ch3.channel_binding(),
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta,
                     workload,
@@ -12857,6 +12942,7 @@ mod tests {
                     ca_chain_pem: &[inter_pem.clone(), root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -12888,6 +12974,7 @@ mod tests {
                     ca_chain_pem: &[inter_pem.clone(), root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -12923,6 +13010,7 @@ mod tests {
                         ca_chain_pem: &[inter_pem.clone(), root_pem.clone()],
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -12973,6 +13061,7 @@ mod tests {
                     ca_chain_pem: &[alg_mismatch_inter, root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -13021,6 +13110,7 @@ mod tests {
                     ca_chain_pem: &[dup_spki_inter, root_pem.clone()],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -13055,6 +13145,7 @@ mod tests {
                     ca_chain_pem: &[outside_inter, root_pem],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 workload.clone(),
@@ -13101,6 +13192,7 @@ mod tests {
                     ca_chain_pem: &[mismatched_root],
                     proof_of_possession: dummy_pop.as_proof(),
                     observed_channel_binding: dummy_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta,
                 workload,
@@ -13982,58 +14074,62 @@ mod tests {
         let wrap_store = InMemoryWrapStore::new(&clock);
         let pop_entropy = CounterEntropy::new(8_001);
 
-        let verify_spiffe_chain =
-            |chain: &[String], root_fp: Sha256Digest, leaf_pem: &str| -> Result<(), SecretsError> {
-                let mut verifier = CryptographicWorkloadVerifier::new(
-                    &HmacSignatureVerifier,
-                    &wrap_store,
-                    Arc::new(clock),
-                );
-                verifier.register_spiffe_trust_domain(
-                    "munio.example",
-                    SpiffeTrustDomainConfig::new(
-                        root_fp,
-                        PkiSignatureAlgorithm::default_allowed(),
-                        BTreeSet::from([String::from("/ns/core/sa")]),
-                        3_600,
-                    )?,
-                )?;
-                verifier.register_spiffe_identity(
-                    spiffe_id.clone(),
+        let verify_spiffe_chain = |chain: &[String],
+                                   root_fp: Sha256Digest,
+                                   leaf_pem: &str|
+         -> Result<(), SecretsError> {
+            let mut verifier = CryptographicWorkloadVerifier::new(
+                &HmacSignatureVerifier,
+                &wrap_store,
+                Arc::new(clock),
+            );
+            verifier.register_spiffe_trust_domain(
+                "munio.example",
+                SpiffeTrustDomainConfig::new(
+                    root_fp,
+                    PkiSignatureAlgorithm::default_allowed(),
+                    BTreeSet::from([String::from("/ns/core/sa")]),
+                    3_600,
+                )?,
+            )?;
+            verifier.register_spiffe_identity(
+                spiffe_id.clone(),
+                ta.clone(),
+                workload.clone(),
+                default_test_purposes(),
+                default_test_prefixes(),
+            )?;
+            let cb = [0x99; 32];
+            let ch =
+                verifier.issue_spiffe_pop_challenge(&pop_entropy, cb, test_spiffe_source()?, 60)?;
+            let leaf_der = decode_pem(leaf_pem, "CERTIFICATE")?;
+            let parsed_leaf = parse_x509_v3_cert(&leaf_der)?;
+            let fp = try_sha256(parsed_leaf.spki_der)
+                .map_err(|_| SecretsError::PkiConstraintViolation("sha256 failed"))?;
+            let preimage = encode_spiffe_pop_preimage(
+                ch.challenge_nonce(),
+                &cb,
+                &fp,
+                &spiffe_id,
+                ch.issued_at_secs(),
+                ch.expires_at_secs(),
+            )?;
+            let sig = HmacSignatureVerifier::sign("ed25519", &leaf_pk, &preimage, None);
+            let pop = SpiffeProofOfPossession::from_challenge(&ch, &sig);
+            verifier
+                .authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: leaf_pem,
+                        ca_chain_pem: chain,
+                        proof_of_possession: pop,
+                        observed_channel_binding: pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
+                    },
                     ta.clone(),
                     workload.clone(),
-                    default_test_purposes(),
-                    default_test_prefixes(),
-                )?;
-                let cb = [0x99; 32];
-                let ch = verifier.issue_spiffe_pop_challenge(&pop_entropy, cb, 60)?;
-                let leaf_der = decode_pem(leaf_pem, "CERTIFICATE")?;
-                let parsed_leaf = parse_x509_v3_cert(&leaf_der)?;
-                let fp = try_sha256(parsed_leaf.spki_der)
-                    .map_err(|_| SecretsError::PkiConstraintViolation("sha256 failed"))?;
-                let preimage = encode_spiffe_pop_preimage(
-                    ch.challenge_nonce(),
-                    &cb,
-                    &fp,
-                    &spiffe_id,
-                    ch.issued_at_secs(),
-                    ch.expires_at_secs(),
-                )?;
-                let sig = HmacSignatureVerifier::sign("ed25519", &leaf_pk, &preimage, None);
-                let pop = SpiffeProofOfPossession::from_challenge(&ch, &sig);
-                verifier
-                    .authenticate(
-                        WorkloadIdentityCredential::SpiffeX509Svid {
-                            leaf_cert_pem: leaf_pem,
-                            ca_chain_pem: chain,
-                            proof_of_possession: pop,
-                            observed_channel_binding: pop.channel_binding,
-                        },
-                        ta.clone(),
-                        workload.clone(),
-                    )
-                    .map(|_| ())
-            };
+                )
+                .map(|_| ())
+        };
 
         // 2. Restrictive intermediate CAs (non-critical serverAuth-only, critical clientAuth-only,
         //    unrelated codeSigning-only, empty EKU, duplicate EKU) MUST fail in BOTH PKI and SPIFFE.
@@ -15697,8 +15793,12 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         let channel_binding = [0x77; 32];
         let fixed_nonce_entropy = FixedBytesEntropy::new([0x42; 32]);
-        let challenge =
-            verifier.issue_spiffe_pop_challenge(&fixed_nonce_entropy, channel_binding, 60)?;
+        let challenge = verifier.issue_spiffe_pop_challenge(
+            &fixed_nonce_entropy,
+            channel_binding,
+            test_spiffe_source()?,
+            60,
+        )?;
         let pop_sig = decode_hex_bytes(OPENSSL_SPIFFE_POP_SIG_HEX)?;
 
         // Tampered PoP signature fails closed (without authenticating).
@@ -15707,6 +15807,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         let bad_challenge = verifier.issue_spiffe_pop_challenge(
             &FixedBytesEntropy::new([0x43; 32]),
             channel_binding,
+            test_spiffe_source()?,
             60,
         )?;
         assert!(
@@ -15720,6 +15821,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                             &bad_pop_sig,
                         ),
                         observed_channel_binding: *bad_challenge.channel_binding(),
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -15738,6 +15840,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                             &challenge, &pop_sig,
                         ),
                         observed_channel_binding: *challenge.channel_binding(),
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -15752,6 +15855,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &valid_chain,
                 proof_of_possession: SpiffeProofOfPossession::from_challenge(&challenge, &pop_sig),
                 observed_channel_binding: *challenge.channel_binding(),
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -17092,10 +17196,10 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         let ch_b = [0x22u8; 32];
         // Issuing stateless HMAC challenges allocates zero verifier replay state, so unauthenticated
         // callers cannot exhaust verifier memory or per-channel quotas by flooding challenge requests.
-        let c1 = verifier.issue_spiffe_pop_challenge(&entropy, ch_a, 20)?;
-        let c2 = verifier.issue_spiffe_pop_challenge(&entropy, ch_a, 60)?;
-        let c3 = verifier.issue_spiffe_pop_challenge(&entropy, ch_a, 20)?;
-        let cb = verifier.issue_spiffe_pop_challenge(&entropy, ch_b, 30)?;
+        let c1 = verifier.issue_spiffe_pop_challenge(&entropy, ch_a, test_spiffe_source()?, 20)?;
+        let c2 = verifier.issue_spiffe_pop_challenge(&entropy, ch_a, test_spiffe_source()?, 60)?;
+        let c3 = verifier.issue_spiffe_pop_challenge(&entropy, ch_a, test_spiffe_source()?, 20)?;
+        let cb = verifier.issue_spiffe_pop_challenge(&entropy, ch_b, test_spiffe_source()?, 30)?;
         assert_eq!(verifier.pop_consumed_nonce_count()?, 0);
 
         let leaf_pk = [0x5Au8; 32];
@@ -17135,6 +17239,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 Ok(OwnedSpiffePop {
                     challenge_nonce: *ch.challenge_nonce(),
                     channel_binding: *ch.channel_binding(),
+                    transport_source: ch.transport_source(),
                     issued_at_secs: ch.issued_at_secs(),
                     expires_at_secs: ch.expires_at_secs(),
                     challenge_mac: *ch.challenge_mac(),
@@ -17147,6 +17252,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         let bad_pop_c1 = OwnedSpiffePop {
             challenge_nonce: *c1.challenge_nonce(),
             channel_binding: *c1.channel_binding(),
+            transport_source: c1.transport_source(),
             issued_at_secs: c1.issued_at_secs(),
             expires_at_secs: c1.expires_at_secs(),
             challenge_mac: *c1.challenge_mac(),
@@ -17159,6 +17265,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: &ca_chain,
                     proof_of_possession: bad_pop_c1.as_proof(),
                     observed_channel_binding: bad_pop_c1.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 tenant.clone(),
                 role.clone(),
@@ -17178,6 +17285,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &ca_chain,
                 proof_of_possession: pop_c1.as_proof(),
                 observed_channel_binding: pop_c1.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             tenant.clone(),
             role.clone(),
@@ -17188,6 +17296,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &ca_chain,
                 proof_of_possession: pop_c2.as_proof(),
                 observed_channel_binding: pop_c2.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             tenant.clone(),
             role.clone(),
@@ -17202,6 +17311,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: &ca_chain,
                     proof_of_possession: pop_c3.as_proof(),
                     observed_channel_binding: pop_c3.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 tenant.clone(),
                 role.clone(),
@@ -17216,6 +17326,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &ca_chain,
                 proof_of_possession: pop_cb.as_proof(),
                 observed_channel_binding: pop_cb.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             tenant.clone(),
             role.clone(),
@@ -17230,6 +17341,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: &ca_chain,
                     proof_of_possession: pop_c1.as_proof(),
                     observed_channel_binding: pop_c1.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 tenant.clone(),
                 role.clone(),
@@ -17246,6 +17358,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: &ca_chain,
                     proof_of_possession: pop_c3.as_proof(),
                     observed_channel_binding: pop_c3.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 tenant.clone(),
                 role.clone(),
@@ -17254,7 +17367,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         ));
         // Once c1's replay entry expires at t+20, a fresh challenge c4 on channel A succeeds while
         // c2 (TTL 60) remains recorded.
-        let c4 = verifier.issue_spiffe_pop_challenge(&entropy, ch_a, 20)?;
+        let c4 = verifier.issue_spiffe_pop_challenge(&entropy, ch_a, test_spiffe_source()?, 20)?;
         let pop_c4 = sign_challenge(&c4)?;
         let _auth4 = verifier.authenticate(
             WorkloadIdentityCredential::SpiffeX509Svid {
@@ -17262,6 +17375,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &ca_chain,
                 proof_of_possession: pop_c4.as_proof(),
                 observed_channel_binding: pop_c4.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             tenant,
             role,
@@ -17923,6 +18037,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: std::slice::from_ref(&ca_pem),
                     proof_of_possession: pop.as_proof(),
                     observed_channel_binding: pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 tenant.clone(),
                 role.clone(),
@@ -18463,6 +18578,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: std::slice::from_ref(&ca_pem),
                     proof_of_possession: pop.as_proof(),
                     observed_channel_binding: pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 tenant.clone(),
                 role.clone(),
@@ -19523,7 +19639,8 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 der_san_ext(&[unreg_uri], None),
             ],
         );
-        let ch_unreg = verifier.issue_spiffe_pop_challenge(&entropy, [0x77; 32], 30)?;
+        let ch_unreg =
+            verifier.issue_spiffe_pop_challenge(&entropy, [0x77; 32], test_spiffe_source()?, 30)?;
         let forged_sig = [0xFFu8; 64];
         assert_eq!(
             verifier
@@ -19536,6 +19653,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                             &forged_sig,
                         ),
                         observed_channel_binding: *ch_unreg.channel_binding(),
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -19567,7 +19685,8 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ],
             false,
         );
-        let ch_mldsa = verifier.issue_spiffe_pop_challenge(&entropy, [0x78; 32], 30)?;
+        let ch_mldsa =
+            verifier.issue_spiffe_pop_challenge(&entropy, [0x78; 32], test_spiffe_source()?, 30)?;
         assert_eq!(
             verifier
                 .authenticate(
@@ -19579,6 +19698,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                             &forged_sig,
                         ),
                         observed_channel_binding: *ch_mldsa.channel_binding(),
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -19611,6 +19731,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop.as_proof(),
                 observed_channel_binding: pop.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             workload.clone(),
@@ -19638,6 +19759,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: pop_after.as_proof(),
                         observed_channel_binding: pop_after.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload,
@@ -19755,6 +19877,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: pop.as_proof(),
                         observed_channel_binding: pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta,
                     role,
@@ -20133,7 +20256,12 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         let zero_mac_entropy = SecondCallZeroEntropy(std::sync::atomic::AtomicUsize::new(0));
         assert_eq!(
             verifier
-                .issue_spiffe_pop_challenge(&zero_mac_entropy, [0x42; 32], 30)
+                .issue_spiffe_pop_challenge(
+                    &zero_mac_entropy,
+                    [0x42; 32],
+                    test_spiffe_source()?,
+                    30
+                )
                 .err(),
             Some(SecretsError::AuthPolicyViolation(
                 "SPIFFE proof-of-possession MAC key must not be all-zero"
@@ -20216,6 +20344,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: dummy_pop.as_proof(),
                         observed_channel_binding: dummy_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     issuer_role.clone(),
@@ -20232,6 +20361,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             let bad_pop = SpiffeProofOfPossession {
                 challenge_nonce: [0x12; 32],
                 channel_binding: [0x13; 32],
+                transport_source: test_spiffe_source()?,
                 issued_at_secs: TEST_ISSUED_AT,
                 expires_at_secs: bad_expires,
                 challenge_mac: [0x14; 32],
@@ -20245,6 +20375,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                             ca_chain_pem: std::slice::from_ref(&ca_pem),
                             proof_of_possession: bad_pop,
                             observed_channel_binding: bad_pop.channel_binding,
+                            observed_transport_source: test_spiffe_source()?,
                         },
                         ta.clone(),
                         issuer_role.clone(),
@@ -20264,6 +20395,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop1.as_proof(),
                 observed_channel_binding: pop1.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             issuer_role.clone(),
@@ -20285,6 +20417,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: pop2.as_proof(),
                         observed_channel_binding: pop2.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     issuer_role.clone(),
@@ -20326,6 +20459,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop3.as_proof(),
                 observed_channel_binding: pop3.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             issuer_role.clone(),
@@ -20357,6 +20491,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: pop3.as_proof(),
                         observed_channel_binding: pop3.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta,
                     issuer_role,
@@ -20977,6 +21112,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: pop.as_proof(),
                         observed_channel_binding: [0u8; 32],
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -20997,6 +21133,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: pop.as_proof(),
                         observed_channel_binding: [0x3Bu8; 32],
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -21017,6 +21154,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: pop.as_proof(),
                         observed_channel_binding: expected_cb,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -21035,6 +21173,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&unpinned_ca_pem),
                         proof_of_possession: pop.as_proof(),
                         observed_channel_binding: expected_cb,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     workload.clone(),
@@ -21053,6 +21192,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop.as_proof(),
                 observed_channel_binding: expected_cb,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta,
             workload,
@@ -21250,6 +21390,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop.as_proof(),
                 observed_channel_binding: cb,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             issuer_role.clone(),
@@ -21427,6 +21568,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop_a.as_proof(),
                 observed_channel_binding: cb_a,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             issuer_a.clone(),
@@ -21437,6 +21579,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop_b.as_proof(),
                 observed_channel_binding: cb_b,
+                observed_transport_source: test_spiffe_source()?,
             },
             tb.clone(),
             issuer_b.clone(),
@@ -22149,6 +22292,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             challenge_nonce: [0xEE; 32],
             challenge_mac: [0xDD; 32],
             channel_binding: [0x10; 32],
+            transport_source: test_spiffe_source()?,
             issued_at_secs: TEST_ISSUED_AT,
             expires_at_secs: TEST_ISSUED_AT + 60,
             signature: &[0xAA; 32],
@@ -22160,6 +22304,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: &[],
                     proof_of_possession: unissued_pop,
                     observed_channel_binding: [0x10; 32],
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 issuer_a.clone(),
@@ -22173,6 +22318,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: std::slice::from_ref(&ca_pem),
                     proof_of_possession: unissued_pop,
                     observed_channel_binding: [0x10; 32],
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 issuer_a.clone(),
@@ -22191,6 +22337,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop_a1_1.as_proof(),
                 observed_channel_binding: [0x11; 32],
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             issuer_a.clone(),
@@ -22203,6 +22350,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: std::slice::from_ref(&ca_pem),
                     proof_of_possession: pop_a1_2.as_proof(),
                     observed_channel_binding: [0x12; 32],
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 issuer_a.clone(),
@@ -22216,6 +22364,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop_a2_1.as_proof(),
                 observed_channel_binding: [0x13; 32],
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             consumer_a2.clone(),
@@ -22228,6 +22377,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: std::slice::from_ref(&ca_pem),
                     proof_of_possession: pop_a3_1.as_proof(),
                     observed_channel_binding: [0x15; 32],
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 consumer_a3.clone(),
@@ -22241,6 +22391,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop_b1_1.as_proof(),
                 observed_channel_binding: [0x14; 32],
+                observed_transport_source: test_spiffe_source()?,
             },
             tb.clone(),
             issuer_b.clone(),
@@ -22394,6 +22545,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pt_pop_a1.as_proof(),
                 observed_channel_binding: [0x21; 32],
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             issuer_a,
@@ -22404,6 +22556,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pt_pop_a2.as_proof(),
                 observed_channel_binding: [0x22; 32],
+                observed_transport_source: test_spiffe_source()?,
             },
             ta,
             consumer_a2,
@@ -23208,6 +23361,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         let forged_pop = SpiffeProofOfPossession {
             challenge_nonce: [0x11; 32],
             channel_binding: [0x22; 32],
+            transport_source: test_spiffe_source()?,
             issued_at_secs: TEST_ISSUED_AT,
             expires_at_secs: TEST_ISSUED_AT + 30,
             challenge_mac: [0x33; 32],
@@ -23221,6 +23375,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: forged_pop,
                         observed_channel_binding: forged_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     role.clone(),
@@ -23234,7 +23389,8 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         // 1b. After issuing a real challenge (initializing verifier MAC key), forged MAC fails
         //     before PEM/DER parsing or any signature verification.
-        let _init_ch = verifier.issue_spiffe_pop_challenge(&entropy, [0x21; 32], 30)?;
+        let _init_ch =
+            verifier.issue_spiffe_pop_challenge(&entropy, [0x21; 32], test_spiffe_source()?, 30)?;
         assert_eq!(
             verifier
                 .authenticate(
@@ -23243,6 +23399,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: forged_pop,
                         observed_channel_binding: forged_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     role.clone(),
@@ -23267,6 +23424,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: expired_pop.as_proof(),
                         observed_channel_binding: expired_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     role.clone(),
@@ -23282,6 +23440,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: forged_pop,
                         observed_channel_binding: forged_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     role.clone(),
@@ -23292,6 +23451,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         let future_forged_pop = SpiffeProofOfPossession {
             challenge_nonce: [0x12; 32],
             channel_binding: [0x22; 32],
+            transport_source: test_spiffe_source()?,
             issued_at_secs: TEST_ISSUED_AT + 350,
             expires_at_secs: TEST_ISSUED_AT + 380,
             challenge_mac: [0x33; 32],
@@ -23305,6 +23465,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: future_forged_pop,
                         observed_channel_binding: future_forged_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     role.clone(),
@@ -23323,6 +23484,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: valid_pop.as_proof(),
                 observed_channel_binding: valid_pop.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             role.clone(),
@@ -23338,6 +23500,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: valid_pop.as_proof(),
                         observed_channel_binding: valid_pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta,
                     role,
@@ -23806,6 +23969,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop.as_proof(),
                 observed_channel_binding: pop.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             role.clone(),
@@ -23857,6 +24021,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: std::slice::from_ref(&ca_pem),
                         proof_of_possession: pop.as_proof(),
                         observed_channel_binding: pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta,
                     role,
@@ -24610,6 +24775,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop_b1.as_proof(),
                 observed_channel_binding: pop_b1.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             tb.clone(),
             issuer_b.clone(),
@@ -24622,6 +24788,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: std::slice::from_ref(&ca_pem),
                     proof_of_possession: pop_b2.as_proof(),
                     observed_channel_binding: pop_b2.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 tb.clone(),
                 issuer_b.clone(),
@@ -24637,6 +24804,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop_a1.as_proof(),
                 observed_channel_binding: pop_a1.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             issuer_a.clone(),
@@ -24648,6 +24816,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: std::slice::from_ref(&ca_pem),
                 proof_of_possession: pop_a2.as_proof(),
                 observed_channel_binding: pop_a2.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             issuer_a.clone(),
@@ -25517,17 +25686,96 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         assert_eq!(ring.min_authority_revocation_epoch(), 1);
         assert_eq!(ring.monotonic_clock_floor_secs(), TEST_ISSUED_AT);
 
-        // `advance_min_authority_revocation_epoch` rejects 0, accepts equal/higher, rejects regression.
+        // `advance_min_authority_revocation_epoch` requires governance-signed approval: rejects 0,
+        // accepts equal/higher, rejects regression.
+        let sign_revocation_floor_approval =
+            |ring_genesis_fp: Sha256Digest,
+             next_min_epoch: u64,
+             issued_at_secs: u64,
+             expires_at_secs: u64|
+             -> Result<AuthorityRevocationFloorApproval, Box<dyn std::error::Error>> {
+                let subj = encode_authority_revocation_floor_approval_subject(
+                    &ta,
+                    TEST_RING_INSTANCE_ID,
+                    ring_genesis_fp,
+                    "storage/monotonic-floors",
+                    &gov_root_binding,
+                    next_min_epoch,
+                    issued_at_secs,
+                    expires_at_secs,
+                )?;
+                let sig = sign_cosignature_envelope(
+                    SignatureDomain::CustodyAuthorityRegistration,
+                    sig_suite,
+                    &subj,
+                    &gov_sign,
+                    &HmacSignatureVerifier,
+                )?;
+                Ok(AuthorityRevocationFloorApproval {
+                    issued_at_secs,
+                    expires_at_secs,
+                    governance_signature: sig,
+                })
+            };
+        let genesis_fp = ring.ring_genesis_fingerprint();
+        let app_epoch1 =
+            sign_revocation_floor_approval(genesis_fp, 1, TEST_ISSUED_AT, TEST_ISSUED_AT + 60)?;
         assert!(matches!(
-            ring.advance_min_authority_revocation_epoch(0),
+            ring.advance_min_authority_revocation_epoch(
+                0,
+                &app_epoch1,
+                gov_root,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &HmacSignatureVerifier,
+                &init_clock,
+            ),
             Err(SecretsError::KeyRetirementUnapproved(_))
         ));
-        ring.advance_min_authority_revocation_epoch(1)?;
+        ring.advance_min_authority_revocation_epoch(
+            1,
+            &app_epoch1,
+            gov_root,
+            CryptoProfile::HybridDefenseInDepth,
+            0,
+            None,
+            None,
+            None,
+            &HmacSignatureVerifier,
+            &init_clock,
+        )?;
         assert_eq!(ring.min_authority_revocation_epoch(), 1);
-        ring.advance_min_authority_revocation_epoch(2)?;
+        let app_epoch2 =
+            sign_revocation_floor_approval(genesis_fp, 2, TEST_ISSUED_AT, TEST_ISSUED_AT + 60)?;
+        ring.advance_min_authority_revocation_epoch(
+            2,
+            &app_epoch2,
+            gov_root,
+            CryptoProfile::HybridDefenseInDepth,
+            0,
+            None,
+            None,
+            None,
+            &HmacSignatureVerifier,
+            &init_clock,
+        )?;
         assert_eq!(ring.min_authority_revocation_epoch(), 2);
         assert!(matches!(
-            ring.advance_min_authority_revocation_epoch(1),
+            ring.advance_min_authority_revocation_epoch(
+                1,
+                &app_epoch1,
+                gov_root,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &HmacSignatureVerifier,
+                &init_clock,
+            ),
             Err(SecretsError::KeyRetirementUnapproved(_))
         ));
 
@@ -26559,6 +26807,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &svid_chain,
                 proof_of_possession: pop.as_proof(),
                 observed_channel_binding: pop.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             caller_principal,
@@ -27430,7 +27679,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         // 2. Unused expired SPIFFE X.509-SVID MUST be rejected (challenge issuance fails closed on
         //    clock rewind; authentication fails closed with LeaseExpired via high-water mark).
         assert!(matches!(
-            verifier.issue_spiffe_pop_challenge(&entropy, [0x6C; 32], 30),
+            verifier.issue_spiffe_pop_challenge(&entropy, [0x6C; 32], test_spiffe_source()?, 30),
             Err(SecretsError::AuthPolicyViolation(_))
         ));
         assert!(matches!(
@@ -27440,6 +27689,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: &svid_chain,
                     proof_of_possession: pre_issued_pop.as_proof(),
                     observed_channel_binding: pre_issued_pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta,
                 p_spiffe,
@@ -27591,6 +27841,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &svid_chain,
                 proof_of_possession: pop1.as_proof(),
                 observed_channel_binding: pop1.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             caller_principal.clone(),
@@ -27601,6 +27852,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &svid_chain,
                 proof_of_possession: pop2.as_proof(),
                 observed_channel_binding: pop2.channel_binding,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             caller_principal.clone(),
@@ -27631,6 +27883,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: &svid_chain,
                     proof_of_possession: pop3.as_proof(),
                     observed_channel_binding: pop3.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta,
                 caller_principal,
@@ -28068,6 +28321,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         let bad_pop_a = SpiffeProofOfPossession {
             challenge_nonce: good_pop_a.challenge_nonce,
             channel_binding: good_pop_a.channel_binding,
+            transport_source: good_pop_a.transport_source,
             issued_at_secs: good_pop_a.issued_at_secs,
             expires_at_secs: good_pop_a.expires_at_secs,
             challenge_mac: good_pop_a.challenge_mac,
@@ -28081,6 +28335,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                         ca_chain_pem: &svid_chain,
                         proof_of_possession: bad_pop_a,
                         observed_channel_binding: channel_a,
+                        observed_transport_source: test_spiffe_source()?,
                     },
                     ta.clone(),
                     caller.clone(),
@@ -28104,6 +28359,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &svid_chain,
                 proof_of_possession: good_pop_a.as_proof(),
                 observed_channel_binding: channel_a,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             caller.clone(),
@@ -28126,6 +28382,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             let bad_pop_n = SpiffeProofOfPossession {
                 challenge_nonce: good_n.challenge_nonce,
                 channel_binding: good_n.channel_binding,
+                transport_source: good_n.transport_source,
                 issued_at_secs: good_n.issued_at_secs,
                 expires_at_secs: good_n.expires_at_secs,
                 challenge_mac: good_n.challenge_mac,
@@ -28140,6 +28397,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                                 ca_chain_pem: &svid_chain,
                                 proof_of_possession: bad_pop_n,
                                 observed_channel_binding: channel_a,
+                                observed_transport_source: test_spiffe_source()?,
                             },
                             ta.clone(),
                             caller.clone(),
@@ -28159,6 +28417,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     ca_chain_pem: &svid_chain,
                     proof_of_possession: good_fresh_a.as_proof(),
                     observed_channel_binding: channel_a,
+                    observed_transport_source: test_spiffe_source()?,
                 },
                 ta.clone(),
                 caller.clone(),
@@ -28175,6 +28434,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 ca_chain_pem: &svid_chain,
                 proof_of_possession: good_fresh_b.as_proof(),
                 observed_channel_binding: channel_b,
+                observed_transport_source: test_spiffe_source()?,
             },
             ta.clone(),
             caller.clone(),
@@ -28200,6 +28460,1482 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             oidc_rej.internal_audit().error_code(),
             SecretsError::AuthPolicyViolation("").code()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn spiffe_pop_failed_attempt_source_isolation_and_reserved_headroom() -> TestResult {
+        // 1. SpiffeTransportSource validation & deterministic IP derivation.
+        assert!(matches!(
+            SpiffeTransportSource::new([0u8; 32]),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        let ip_a = ObservedPeerIp::from_transport_peer(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 10)))?;
+        let ip_b = ObservedPeerIp::from_transport_peer(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 11)))?;
+        let ip_v6 = ObservedPeerIp::from_transport_peer(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 0, 0, 0, 0, 1,
+        )))?;
+        let src_a = SpiffeTransportSource::from_peer_ip(ip_a)?;
+        let src_a_again = SpiffeTransportSource::from_peer_ip(ip_a)?;
+        let src_b = SpiffeTransportSource::from_peer_ip(ip_b)?;
+        let src_v6 = SpiffeTransportSource::from_peer_ip(ip_v6)?;
+        assert_eq!(src_a, src_a_again);
+        assert_eq!(src_a.as_bytes(), src_a_again.as_bytes());
+        assert_ne!(src_a, src_b);
+        assert_ne!(src_a, src_v6);
+        let src_reserved = SpiffeTransportSource::new([0x71; 32])?;
+        let src_unreserved_1 = SpiffeTransportSource::new([0x72; 32])?;
+        let src_unreserved_2 = SpiffeTransportSource::new([0x73; 32])?;
+
+        // 2. Builder bounds & reserved transport source capacity invariants.
+        let ta = tenant_a()?;
+        let caller = principal("workload:spiffe-source-iso")?;
+        let spiffe_id = "spiffe://munio.example/ns/core/sa/source-iso";
+        let parsed_spiffe = ParsedSpiffeId::parse(spiffe_id)?;
+        let clock = AtomicClock::new(TEST_ISSUED_AT);
+        let wrap_store = InMemoryWrapStore::new(&clock);
+
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &HmacSignatureVerifier,
+                &wrap_store,
+                Arc::new(clock.clone()),
+            )
+            .with_max_pop_failed_attempts_per_source(0)
+            .is_err()
+        );
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &HmacSignatureVerifier,
+                &wrap_store,
+                Arc::new(clock.clone()),
+            )
+            .with_max_pop_failed_attempts_per_source(4)?
+            .with_max_pop_failed_attempts_per_channel(5)
+            .is_err()
+        );
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &HmacSignatureVerifier,
+                &wrap_store,
+                Arc::new(clock.clone()),
+            )
+            .with_max_pop_tracked_failed_challenges(0)
+            .is_err()
+        );
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &HmacSignatureVerifier,
+                &wrap_store,
+                Arc::new(clock.clone()),
+            )
+            .with_max_pop_tracked_failed_challenges(4)?
+            .with_max_pop_tracked_failed_challenges_per_source(0)
+            .is_err()
+        );
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &HmacSignatureVerifier,
+                &wrap_store,
+                Arc::new(clock.clone()),
+            )
+            .with_max_pop_tracked_failed_challenges(4)?
+            .with_max_pop_tracked_failed_challenges_per_source(5)
+            .is_err()
+        );
+
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &HmacSignatureVerifier,
+                &wrap_store,
+                Arc::new(clock.clone()),
+            )
+            .with_max_pop_failed_attempts_per_source(4)?
+            .with_max_pop_failed_attempts_per_channel(4)
+            .is_ok()
+        );
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock.clone()),
+        )
+        .with_max_pop_failed_attempts_per_source(4)?
+        .with_max_pop_failed_attempts_per_channel(2)?
+        .with_max_pop_failed_attempts_per_challenge(2)?
+        .with_max_pop_tracked_failed_challenges(5)?
+        .with_max_pop_tracked_failed_challenges_per_source(2)?;
+
+        assert_eq!(verifier.reserved_spiffe_transport_source_count(), 0);
+        verifier.reserve_spiffe_transport_source(src_reserved)?;
+        // Idempotent re-reservation keeps count at 1.
+        verifier.reserve_spiffe_transport_source(src_reserved)?;
+        assert_eq!(verifier.reserved_spiffe_transport_source_count(), 1);
+        // Second reservation fills 2 * 2 = 4 aggregate tracker slots; third must fail closed.
+        verifier.reserve_spiffe_transport_source(src_a)?;
+        assert_eq!(verifier.reserved_spiffe_transport_source_count(), 2);
+        assert!(matches!(
+            verifier.reserve_spiffe_transport_source(src_b),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert!(verifier.unreserve_spiffe_transport_source(&src_a));
+        assert!(!verifier.unreserve_spiffe_transport_source(&src_a));
+        assert_eq!(verifier.reserved_spiffe_transport_source_count(), 1);
+
+        let (svid_ca_pem, svid_ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let svid_leaf_pem = build_x509_v3_cert_pem(
+            &[0x74, 0x01],
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[0x74u8; 32],
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_san_ext(&[spiffe_id], None),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            ],
+        );
+        verifier.register_spiffe_trust_domain(
+            parsed_spiffe.trust_domain(),
+            SpiffeTrustDomainConfig::new(
+                svid_ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from(parsed_spiffe.path())]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        verifier.register_spiffe_identity(
+            parsed_spiffe.clone(),
+            ta.clone(),
+            caller.clone(),
+            default_test_purposes(),
+            default_test_prefixes(),
+        )?;
+        let svid_chain = vec![svid_ca_pem];
+        let entropy = CounterEntropy::new(97_100);
+
+        // 3. Transport-source spoofing / mismatch fails closed before PoP verification.
+        let ch_spoof = [0x11; 32];
+        let (_c_spoof, good_spoof) = sign_spiffe_pop_from_source(
+            &verifier,
+            &entropy,
+            &svid_leaf_pem,
+            &clock,
+            ch_spoof,
+            src_unreserved_1,
+        )?;
+        // Mismatched observed_transport_source vs proof.transport_source.
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: good_spoof.as_proof(),
+                    observed_channel_binding: ch_spoof,
+                    observed_transport_source: src_unreserved_2,
+                },
+                ta.clone(),
+                caller.clone(),
+            ),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("transport source")
+        ));
+        // Forging proof.transport_source to match observed_transport_source fails MAC verification.
+        let forged_pop = SpiffeProofOfPossession {
+            transport_source: src_unreserved_2,
+            ..good_spoof.as_proof()
+        };
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: forged_pop,
+                    observed_channel_binding: ch_spoof,
+                    observed_transport_source: src_unreserved_2,
+                },
+                ta.clone(),
+                caller.clone(),
+            ),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("MAC")
+        ));
+
+        // 4. Noisy unreserved source 1 fills its per-source failed-challenge quota (2/2) across
+        //    distinct channels (ch1, ch2), also occupying both unreserved aggregate slots
+        //    (aggregate=4, reserved headroom=2 for src_reserved).
+        for ch_byte in [0x21u8, 0x22u8] {
+            let ch = [ch_byte; 32];
+            let (_c, good) = sign_spiffe_pop_from_source(
+                &verifier,
+                &entropy,
+                &svid_leaf_pem,
+                &clock,
+                ch,
+                src_unreserved_1,
+            )?;
+            let mut bad_sig = good.signature.clone();
+            bad_sig[0] ^= 0xFF;
+            let bad_pop = SpiffeProofOfPossession {
+                signature: &bad_sig,
+                ..good.as_proof()
+            };
+            assert!(
+                verifier
+                    .authenticate(
+                        WorkloadIdentityCredential::SpiffeX509Svid {
+                            leaf_cert_pem: &svid_leaf_pem,
+                            ca_chain_pem: &svid_chain,
+                            proof_of_possession: bad_pop,
+                            observed_channel_binding: ch,
+                            observed_transport_source: src_unreserved_1,
+                        },
+                        ta.clone(),
+                        caller.clone(),
+                    )
+                    .is_err()
+            );
+        }
+
+        // Third distinct challenge on src_unreserved_1 fails closed (per-source tracker limit)
+        // WITHOUT evicting the unexpired failed entries for ch1/ch2.
+        let ch3 = [0x23u8; 32];
+        let (_c3, good3) = sign_spiffe_pop_from_source(
+            &verifier,
+            &entropy,
+            &svid_leaf_pem,
+            &clock,
+            ch3,
+            src_unreserved_1,
+        )?;
+        let mut bad_sig3 = good3.signature.clone();
+        bad_sig3[0] ^= 0xFF;
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: SpiffeProofOfPossession {
+                        signature: &bad_sig3,
+                        ..good3.as_proof()
+                    },
+                    observed_channel_binding: ch3,
+                    observed_transport_source: src_unreserved_1,
+                },
+                ta.clone(),
+                caller.clone(),
+            ),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("per-source")
+        ));
+
+        // Valid authentication from src_unreserved_2 STILL succeeds despite src_unreserved_1
+        // exhausting its per-source tracker budget (2/3 unreserved slots taken).
+        let ch_u2 = [0x31u8; 32];
+        let (_cu2, good_u2) = sign_spiffe_pop_from_source(
+            &verifier,
+            &entropy,
+            &svid_leaf_pem,
+            &clock,
+            ch_u2,
+            src_unreserved_2,
+        )?;
+        assert!(
+            verifier
+                .authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &svid_leaf_pem,
+                        ca_chain_pem: &svid_chain,
+                        proof_of_possession: good_u2.as_proof(),
+                        observed_channel_binding: ch_u2,
+                        observed_transport_source: src_unreserved_2,
+                    },
+                    ta.clone(),
+                    caller.clone(),
+                )
+                .is_ok()
+        );
+
+        // src_unreserved_2 failing a challenge consumes the 3rd and final unreserved slot (3/3).
+        let ch_u2_bad = [0x32u8; 32];
+        let (_cu2_bad, good_u2_bad) = sign_spiffe_pop_from_source(
+            &verifier,
+            &entropy,
+            &svid_leaf_pem,
+            &clock,
+            ch_u2_bad,
+            src_unreserved_2,
+        )?;
+        let mut bad_u2 = good_u2_bad.signature.clone();
+        bad_u2[0] ^= 0xFF;
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: SpiffeProofOfPossession {
+                        signature: &bad_u2,
+                        ..good_u2_bad.as_proof()
+                    },
+                    observed_channel_binding: ch_u2_bad,
+                    observed_transport_source: src_unreserved_2,
+                },
+                ta.clone(),
+                caller.clone(),
+            ),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("signature")
+        ));
+
+        // A third unreserved source cannot encroach on src_reserved's guaranteed 2-slot headroom
+        // (all 3/3 unreserved slots occupied by src_unreserved_1 + src_unreserved_2).
+        let ch_u3 = [0x33u8; 32];
+        let (_cu3, good_u3) =
+            sign_spiffe_pop_from_source(&verifier, &entropy, &svid_leaf_pem, &clock, ch_u3, src_b)?;
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: good_u3.as_proof(),
+                    observed_channel_binding: ch_u3,
+                    observed_transport_source: src_b,
+                },
+                ta.clone(),
+                caller.clone(),
+            ),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("tracker capacity")
+        ));
+
+        // Reserved source can BOTH record failed challenges inside its guaranteed headroom AND
+        // authenticate validly despite unreserved exhaustion.
+        let ch_res = [0x41u8; 32];
+        let (_cr, good_res) = sign_spiffe_pop_from_source(
+            &verifier,
+            &entropy,
+            &svid_leaf_pem,
+            &clock,
+            ch_res,
+            src_reserved,
+        )?;
+        let mut bad_res = good_res.signature.clone();
+        bad_res[0] ^= 0xFF;
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: SpiffeProofOfPossession {
+                        signature: &bad_res,
+                        ..good_res.as_proof()
+                    },
+                    observed_channel_binding: ch_res,
+                    observed_transport_source: src_reserved,
+                },
+                ta.clone(),
+                caller.clone(),
+            ),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("signature")
+        ));
+        assert!(
+            verifier
+                .authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &svid_leaf_pem,
+                        ca_chain_pem: &svid_chain,
+                        proof_of_possession: good_res.as_proof(),
+                        observed_channel_binding: ch_res,
+                        observed_transport_source: src_reserved,
+                    },
+                    ta.clone(),
+                    caller.clone(),
+                )
+                .is_ok()
+        );
+
+        // Reserving a second transport source (`src_a`) while 3 unreserved failed entries are
+        // still live (5 total capacity, 2 already reserved for `src_reserved`, 3 live unreserved,
+        // 2 more needed for `src_a` -> 3 + 2 + 2 = 7 > 5) MUST fail closed while unexpired,
+        // including at `expires_at_secs - 1`, and MUST succeed at exact `expires_at_secs` once
+        // pruning releases the expired unreserved entries.
+        let unreserved_expiry = TEST_ISSUED_AT + MAX_SPIFFE_POP_CHALLENGE_TTL_SECS;
+        clock.set(unreserved_expiry - 1);
+        assert!(matches!(
+            verifier.reserve_spiffe_transport_source(src_a),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("reserved transport source capacity")
+        ));
+        // Even while `src_unreserved_1` holds 2 live entries and `src_unreserved_2` holds 1,
+        // reserving `src_unreserved_1` (which ALREADY occupies 2 slots, needing 0 additional slots)
+        // would leave total = 3 (live) + 2 (`src_reserved` remaining) = 5 <= 5 -> succeeds!
+        // Meanwhile, reserving `src_a` (0 live entries, needs 2 additional slots) failed above!
+        verifier.reserve_spiffe_transport_source(src_unreserved_1)?;
+        assert!(verifier.unreserve_spiffe_transport_source(&src_unreserved_1));
+        // Advancing clock to exact `unreserved_expiry` prunes the expired unreserved entries,
+        // allowing `src_a` to be reserved cleanly.
+        clock.set(unreserved_expiry);
+        verifier.reserve_spiffe_transport_source(src_a)?;
+        assert!(verifier.unreserve_spiffe_transport_source(&src_a));
+        clock.set(unreserved_expiry + 1);
+
+        // 5. Exhaust per-source failed-attempt count (4) across 2 channels (2 failures each) on
+        //    src_unreserved_1, then confirm a fresh valid challenge on a 3rd channel fails closed
+        //    with per-source throttle before signature work.
+        let mut verifier_attempts = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock.clone()),
+        )
+        .with_max_pop_failed_attempts_per_source(4)?
+        .with_max_pop_failed_attempts_per_channel(2)?
+        .with_max_pop_failed_attempts_per_challenge(2)?
+        .with_max_pop_tracked_failed_challenges(8)?
+        .with_max_pop_tracked_failed_challenges_per_source(8)?;
+        verifier_attempts.register_spiffe_trust_domain(
+            parsed_spiffe.trust_domain(),
+            SpiffeTrustDomainConfig::new(
+                svid_ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from(parsed_spiffe.path())]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        verifier_attempts.register_spiffe_identity(
+            parsed_spiffe,
+            ta.clone(),
+            caller.clone(),
+            default_test_purposes(),
+            default_test_prefixes(),
+        )?;
+        for ch_byte in [0x51u8, 0x52u8] {
+            let ch = [ch_byte; 32];
+            let (_c, good) = sign_spiffe_pop_from_source(
+                &verifier_attempts,
+                &entropy,
+                &svid_leaf_pem,
+                &clock,
+                ch,
+                src_unreserved_1,
+            )?;
+            let mut bad_sig = good.signature.clone();
+            bad_sig[0] ^= 0xFF;
+            let bad_pop = SpiffeProofOfPossession {
+                signature: &bad_sig,
+                ..good.as_proof()
+            };
+            for _ in 0..2 {
+                assert!(
+                    verifier_attempts
+                        .authenticate(
+                            WorkloadIdentityCredential::SpiffeX509Svid {
+                                leaf_cert_pem: &svid_leaf_pem,
+                                ca_chain_pem: &svid_chain,
+                                proof_of_possession: bad_pop,
+                                observed_channel_binding: ch,
+                                observed_transport_source: src_unreserved_1,
+                            },
+                            ta.clone(),
+                            caller.clone(),
+                        )
+                        .is_err()
+                );
+            }
+        }
+        let ch_fresh = [0x53u8; 32];
+        let (_cf, good_fresh) = sign_spiffe_pop_from_source(
+            &verifier_attempts,
+            &entropy,
+            &svid_leaf_pem,
+            &clock,
+            ch_fresh,
+            src_unreserved_1,
+        )?;
+        assert!(matches!(
+            verifier_attempts.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: good_fresh.as_proof(),
+                    observed_channel_binding: ch_fresh,
+                    observed_transport_source: src_unreserved_1,
+                },
+                ta,
+                caller,
+            ),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("per-source failed verification limit")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn authority_revocation_floor_advance_requires_governance_approval_and_supports_recovery()
+    -> TestResult {
+        let ta = tenant_a()?;
+        let tb = tenant_b()?;
+        let sig_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let (gov_sign, gov_keys) = test_cosign_keypair(sig_suite, "gov-floor", 0xA1);
+        let (other_gov_sign, other_gov_keys) = test_cosign_keypair(sig_suite, "gov-other", 0xA2);
+        let (app_e4_sign, app_e4_keys) = test_cosign_keypair(sig_suite, "app-rec-e4", 0xA3);
+        let (app_e10_sign, app_e10_keys) = test_cosign_keypair(sig_suite, "app-rec-e10", 0xA4);
+
+        let gov_register =
+            GovernanceTrustRootRegister::from_configured_entries(vec![GovernanceTrustRootEntry {
+                root_epoch: 1,
+                governance_suite: sig_suite,
+                trusted_keys: gov_keys,
+            }])?;
+        let gov_root = gov_register.active_root();
+        let gov_binding = gov_root.binding();
+
+        let other_gov_register =
+            GovernanceTrustRootRegister::from_configured_entries(vec![GovernanceTrustRootEntry {
+                root_epoch: 1,
+                governance_suite: sig_suite,
+                trusted_keys: other_gov_keys,
+            }])?;
+        let other_gov_root = other_gov_register.active_root();
+
+        let t0 = TEST_ISSUED_AT;
+        let mut ring = StorageKekRing::new(
+            ta.clone(),
+            TEST_RING_INSTANCE_ID,
+            "storage/gov-floor",
+            Box::new(SecretBytes::from_array([0x61; 32])),
+            StorageEncryptionControls::standard(86_400),
+            gov_binding,
+            &FixedClock::new(t0),
+        )?;
+        assert_eq!(
+            ring.rotate(
+                Box::new(SecretBytes::from_array([0x62; 32])),
+                &FixedClock::new(t0 + 10),
+            )?,
+            2
+        );
+        let genesis_fp = ring.ring_genesis_fingerprint();
+
+        // Subject encoding input validation boundaries.
+        assert!(
+            encode_authority_revocation_floor_approval_subject(
+                &TenantId::nil(),
+                TEST_RING_INSTANCE_ID,
+                genesis_fp,
+                "storage/gov-floor",
+                &gov_binding,
+                5,
+                t0,
+                t0 + 60,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_authority_revocation_floor_approval_subject(
+                &ta,
+                TEST_RING_INSTANCE_ID,
+                genesis_fp,
+                "storage/gov-floor",
+                &gov_binding,
+                0,
+                t0,
+                t0 + 60,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_authority_revocation_floor_approval_subject(
+                &ta,
+                TEST_RING_INSTANCE_ID,
+                Sha256Digest::from_bytes([0u8; 32]),
+                "storage/gov-floor",
+                &gov_binding,
+                5,
+                t0,
+                t0 + 60,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_authority_revocation_floor_approval_subject(
+                &ta,
+                "",
+                genesis_fp,
+                "storage/gov-floor",
+                &gov_binding,
+                5,
+                t0,
+                t0 + 60,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_authority_revocation_floor_approval_subject(
+                &ta,
+                TEST_RING_INSTANCE_ID,
+                genesis_fp,
+                "",
+                &gov_binding,
+                5,
+                t0,
+                t0 + 60,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_authority_revocation_floor_approval_subject(
+                &ta,
+                TEST_RING_INSTANCE_ID,
+                genesis_fp,
+                "storage/gov-floor",
+                &gov_binding,
+                5,
+                t0 + 60,
+                t0 + 60,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_authority_revocation_floor_approval_subject(
+                &ta,
+                TEST_RING_INSTANCE_ID,
+                genesis_fp,
+                "storage/gov-floor",
+                &gov_binding,
+                5,
+                t0,
+                t0 + MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS,
+            )
+            .is_ok()
+        );
+        assert!(
+            encode_authority_revocation_floor_approval_subject(
+                &ta,
+                TEST_RING_INSTANCE_ID,
+                genesis_fp,
+                "storage/gov-floor",
+                &gov_binding,
+                5,
+                t0,
+                t0 + MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS + 1,
+            )
+            .is_err()
+        );
+
+        let sign_floor =
+            |target_tenant: &TenantId,
+             target_epoch: u64,
+             issued_at: u64,
+             expires_at: u64,
+             signer: &[SigningComponentKey]|
+             -> Result<AuthorityRevocationFloorApproval, Box<dyn std::error::Error>> {
+                let subj = encode_authority_revocation_floor_approval_subject(
+                    target_tenant,
+                    TEST_RING_INSTANCE_ID,
+                    genesis_fp,
+                    "storage/gov-floor",
+                    &gov_binding,
+                    target_epoch,
+                    issued_at,
+                    expires_at,
+                )?;
+                let sig = sign_cosignature_envelope(
+                    SignatureDomain::CustodyAuthorityRegistration,
+                    sig_suite,
+                    &subj,
+                    signer,
+                    &HmacSignatureVerifier,
+                )?;
+                Ok(AuthorityRevocationFloorApproval {
+                    issued_at_secs: issued_at,
+                    expires_at_secs: expires_at,
+                    governance_signature: sig,
+                })
+            };
+
+        // Valid approval for epoch 5 signed by pinned root.
+        let app_e5 = sign_floor(&ta, 5, t0 + 20, t0 + 120, &gov_sign)?;
+
+        // Rejects: regressed clock, not-yet-valid, wrong/unpinned trust root, wrong tenant
+        // subject, target epoch mismatch, wrong signer, expired, and zero-duration window.
+        // Test clock advances monotonically across checks (except the explicit regression test).
+        let app_early = sign_floor(&ta, 5, t0, t0 + 120, &gov_sign)?;
+        assert!(matches!(
+            ring.advance_min_authority_revocation_epoch(
+                5,
+                &app_early,
+                gov_root,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &HmacSignatureVerifier,
+                &FixedClock::new(t0 + 5),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+        // Not yet valid (t0 + 19 < issued_at t0 + 20).
+        assert!(matches!(
+            ring.advance_min_authority_revocation_epoch(
+                5,
+                &app_e5,
+                gov_root,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &HmacSignatureVerifier,
+                &FixedClock::new(t0 + 19),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+        assert!(matches!(
+            ring.advance_min_authority_revocation_epoch(
+                5,
+                &app_e5,
+                other_gov_root,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &HmacSignatureVerifier,
+                &FixedClock::new(t0 + 30),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+        let wrong_tenant_app = sign_floor(&tb, 5, t0 + 20, t0 + 120, &gov_sign)?;
+        assert!(matches!(
+            ring.advance_min_authority_revocation_epoch(
+                5,
+                &wrong_tenant_app,
+                gov_root,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &HmacSignatureVerifier,
+                &FixedClock::new(t0 + 30),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+        // Subject signed for epoch 5 replayed against epoch 6 fails closed.
+        assert!(matches!(
+            ring.advance_min_authority_revocation_epoch(
+                6,
+                &app_e5,
+                gov_root,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &HmacSignatureVerifier,
+                &FixedClock::new(t0 + 30),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+        // Approval signed by wrong signer keys fails verification.
+        let bad_signer_app = sign_floor(&ta, 5, t0 + 20, t0 + 120, &other_gov_sign)?;
+        assert!(matches!(
+            ring.advance_min_authority_revocation_epoch(
+                5,
+                &bad_signer_app,
+                gov_root,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &HmacSignatureVerifier,
+                &FixedClock::new(t0 + 30),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+        // Expired (t0 + 120 >= expires_at t0 + 120).
+        assert!(matches!(
+            ring.advance_min_authority_revocation_epoch(
+                5,
+                &app_e5,
+                gov_root,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &HmacSignatureVerifier,
+                &FixedClock::new(t0 + 120),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+        // Approval window TTL boundary checks on `AuthorityRevocationFloorApproval::validate`:
+        // zero-duration and > MAX fail closed; exact MAX succeeds.
+        let mut zero_win_app = app_e5.clone();
+        zero_win_app.expires_at_secs = zero_win_app.issued_at_secs;
+        assert!(matches!(
+            zero_win_app.validate(),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+        let mut exact_max_win_app = app_e5.clone();
+        exact_max_win_app.expires_at_secs =
+            exact_max_win_app.issued_at_secs + MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS;
+        assert!(exact_max_win_app.validate().is_ok());
+        let mut over_max_win_app = app_e5.clone();
+        over_max_win_app.expires_at_secs =
+            over_max_win_app.issued_at_secs + MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS + 2;
+        assert!(matches!(
+            over_max_win_app.validate(),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+
+        // Valid governance approval advances BOTH min_authority_revocation_epoch (1 -> 10)
+        // AND monotonic_clock_floor_secs (t0 + 10 -> t0 + 130).
+        let app_e10 = sign_floor(&ta, 10, t0 + 20, t0 + 200, &gov_sign)?;
+        ring.advance_min_authority_revocation_epoch(
+            10,
+            &app_e10,
+            gov_root,
+            CryptoProfile::HybridDefenseInDepth,
+            0,
+            None,
+            None,
+            None,
+            &HmacSignatureVerifier,
+            &FixedClock::new(t0 + 130),
+        )?;
+        assert_eq!(ring.min_authority_revocation_epoch(), 10);
+        assert_eq!(ring.monotonic_clock_floor_secs(), t0 + 130);
+
+        // Recovery: pre-existing approver authority at epoch 4 is now blocked; registering a fresh
+        // TenantKeyDestructionAuthority at epoch 10 under the same pinned GovernanceTrustRoot
+        // restores retirement ceremonies cleanly.
+        let register_auth =
+            |keys: Vec<TrustedComponentKey>,
+             epoch: u64|
+             -> Result<TenantKeyDestructionAuthority, Box<dyn std::error::Error>> {
+                let subj = encode_custody_authority_registration_subject(
+                    &ta,
+                    CustodyAuthorityRole::TenantApprover,
+                    &keys,
+                    &gov_binding,
+                    t0,
+                    t0 + 86_400,
+                    epoch,
+                )?;
+                let att = sign_cosignature_envelope(
+                    SignatureDomain::CustodyAuthorityRegistration,
+                    sig_suite,
+                    &subj,
+                    &gov_sign,
+                    &HmacSignatureVerifier,
+                )?;
+                Ok(TenantKeyDestructionAuthority::from_governance_registration(
+                    ta.clone(),
+                    keys,
+                    t0,
+                    t0 + 86_400,
+                    epoch,
+                    t0,
+                    epoch,
+                    &att,
+                    gov_root,
+                    CryptoProfile::HybridDefenseInDepth,
+                    0,
+                    None,
+                    None,
+                    None,
+                    &HmacSignatureVerifier,
+                )?)
+            };
+        let auth_e4 = register_auth(app_e4_keys, 4)?;
+        let auth_e10 = register_auth(app_e10_keys, 10)?;
+
+        let make_floor_approval =
+            |id: &str,
+             signer: &[SigningComponentKey]|
+             -> Result<MinDecryptionFloorApproval, Box<dyn std::error::Error>> {
+                let subj = encode_min_decryption_floor_approval_subject(
+                    &ta,
+                    TEST_RING_INSTANCE_ID,
+                    genesis_fp,
+                    "storage/gov-floor",
+                    1,
+                    2,
+                    id,
+                    t0,
+                    t0 + 3_600,
+                )?;
+                let sig = sign_cosignature_envelope(
+                    SignatureDomain::TenantAuthorization,
+                    sig_suite,
+                    &subj,
+                    signer,
+                    &HmacSignatureVerifier,
+                )?;
+                Ok(MinDecryptionFloorApproval {
+                    approval_record_id: String::from(id),
+                    issued_at_secs: t0,
+                    expires_at_secs: t0 + 3_600,
+                    approval_signature: sig,
+                })
+            };
+        let floor_e4 = make_floor_approval("chg-rec-e4", &app_e4_sign)?;
+        assert!(matches!(
+            ring.set_min_decryption_version(
+                2,
+                &floor_e4,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                None,
+                &auth_e4,
+                10,
+                &HmacSignatureVerifier,
+                &FixedClock::new(t0 + 140),
+            ),
+            Err(SecretsError::KeyRetirementUnapproved(_))
+        ));
+        let floor_e10 = make_floor_approval("chg-rec-e10", &app_e10_sign)?;
+        ring.set_min_decryption_version(
+            2,
+            &floor_e10,
+            CryptoProfile::HybridDefenseInDepth,
+            sig_suite,
+            0,
+            None,
+            None,
+            None,
+            &auth_e10,
+            10,
+            &HmacSignatureVerifier,
+            &FixedClock::new(t0 + 140),
+        )?;
+        assert_eq!(ring.controls().min_decryption_version, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn spiffe_pop_clock_rewind_policy_and_recovery() -> TestResult {
+        let ta = tenant_a()?;
+        let caller = principal("workload:spiffe-rewind")?;
+        let spiffe_id = "spiffe://munio.example/ns/core/sa/rewind";
+        let parsed_spiffe = ParsedSpiffeId::parse(spiffe_id)?;
+        let t0 = TEST_ISSUED_AT;
+        let clock = AtomicClock::new(t0);
+        let wrap_store = InMemoryWrapStore::new(&clock);
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock.clone()),
+        );
+        let (svid_ca_pem, svid_ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let svid_leaf_pem = build_x509_v3_cert_pem(
+            &[0x75, 0x01],
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[0x75u8; 32],
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_san_ext(&[spiffe_id], None),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            ],
+        );
+        verifier.register_spiffe_trust_domain(
+            parsed_spiffe.trust_domain(),
+            SpiffeTrustDomainConfig::new(
+                svid_ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from(parsed_spiffe.path())]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        verifier.register_spiffe_identity(
+            parsed_spiffe,
+            ta.clone(),
+            caller.clone(),
+            default_test_purposes(),
+            default_test_prefixes(),
+        )?;
+        let svid_chain = vec![svid_ca_pem];
+        let entropy = CounterEntropy::new(97_200);
+        let src = test_spiffe_source()?;
+        let ch1 = [0x81; 32];
+        let ch2 = [0x82; 32];
+
+        // Issue two challenges at t0 (expires at t0 + 60).
+        let (_c1, pop1) =
+            sign_spiffe_pop_from_source(&verifier, &entropy, &svid_leaf_pem, &clock, ch1, src)?;
+        let (_c2, pop2) =
+            sign_spiffe_pop_from_source(&verifier, &entropy, &svid_leaf_pem, &clock, ch2, src)?;
+
+        // Advance clock to t0 + 10 (high-water becomes t0 + 10) via challenge issuance.
+        clock.set(t0 + 10);
+        let _ = verifier.issue_spiffe_pop_challenge(&entropy, [0x83; 32], src, 30)?;
+        assert_eq!(verifier.observed_clock_high_water_secs(), t0 + 10);
+
+        // Rewind wall clock to t0 + 5 (still inside [t0, t0 + 60) but below high-water t0 + 10):
+        // new challenge issuance MUST fail closed, while in-flight pop1 still verifies cleanly.
+        clock.set(t0 + 5);
+        assert!(matches!(
+            verifier.issue_spiffe_pop_challenge(&entropy, [0x84; 32], src, 30),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("regressed below observed high-water mark")
+        ));
+        assert!(
+            verifier
+                .authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &svid_leaf_pem,
+                        ca_chain_pem: &svid_chain,
+                        proof_of_possession: pop1.as_proof(),
+                        observed_channel_binding: ch1,
+                        observed_transport_source: src,
+                    },
+                    ta.clone(),
+                    caller.clone(),
+                )
+                .is_ok()
+        );
+
+        // Rewind wall clock before challenge issuance (t0 - 1): BOTH issuance and in-flight pop2
+        // fail closed.
+        clock.set(t0 - 1);
+        assert!(matches!(
+            verifier.issue_spiffe_pop_challenge(&entropy, [0x85; 32], src, 30),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("regressed below observed high-water mark")
+        ));
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: pop2.as_proof(),
+                    observed_channel_binding: ch2,
+                    observed_transport_source: src,
+                },
+                ta.clone(),
+                caller.clone(),
+            ),
+            Err(SecretsError::LeaseExpired)
+        ));
+
+        // Recovery: once wall clock catches up to high-water (t0 + 10), fresh challenge issuance
+        // and authentication succeed again.
+        clock.set(t0 + 10);
+        let (_c_rec, pop_rec) = sign_spiffe_pop_from_source(
+            &verifier,
+            &entropy,
+            &svid_leaf_pem,
+            &clock,
+            [0x86; 32],
+            src,
+        )?;
+        assert!(
+            verifier
+                .authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &svid_leaf_pem,
+                        ca_chain_pem: &svid_chain,
+                        proof_of_possession: pop_rec.as_proof(),
+                        observed_channel_binding: [0x86; 32],
+                        observed_transport_source: src,
+                    },
+                    ta,
+                    caller,
+                )
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approle_secret_id_response_wrap_ttl_error_diagnostic_bounds() -> TestResult {
+        let ta = tenant_a()?;
+        let issuer = principal("workload:approle-ttl-issuer")?;
+        let consumer = principal("workload:approle-ttl-consumer")?;
+        let clock = FixedClock::new(TEST_ISSUED_AT);
+        let wrap_store = InMemoryWrapStore::new(&clock);
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock),
+        );
+        let bootstrap = AppRoleBootstrap::new(
+            ta.clone(),
+            issuer.clone(),
+            consumer.clone(),
+            MAX_SECRET_ID_TTL_SECS,
+            1,
+            MAX_WORKLOAD_TOKEN_TTL_SECS,
+            BTreeSet::from([String::from("10.99.0.0/24")]),
+        )?;
+        verifier.register_approle_identity(
+            bootstrap,
+            BTreeSet::new(),
+            default_test_non_pki_purposes(),
+            default_test_prefixes(),
+        )?;
+        let trusted_issuer = authorize_test_bootstrap_issuer(
+            &mut verifier,
+            &ta,
+            &issuer,
+            &consumer,
+            &FixedClock::new(TEST_ISSUED_AT),
+        )?;
+        let entropy = CounterEntropy::new(97_300);
+
+        for bad_ttl in [0u64, MAX_RESPONSE_WRAP_TTL_SECS + 1] {
+            assert_eq!(
+                verifier
+                    .issue_approle_secret_id(&trusted_issuer, &consumer, &entropy, bad_ttl)
+                    .err(),
+                Some(SecretsError::AuthPolicyViolation(
+                    "response-wrapped token TTL must be within 1..=120 seconds"
+                ))
+            );
+        }
+        let ok_wrapped = verifier.issue_approle_secret_id(
+            &trusted_issuer,
+            &consumer,
+            &entropy,
+            MAX_RESPONSE_WRAP_TTL_SECS,
+        )?;
+        assert_eq!(
+            ok_wrapped.expose_bearer_token().len(),
+            RESPONSE_WRAP_TOKEN_BYTES
+        );
+        wrap_store.verify_wrap_live(ok_wrapped.expose_bearer_token(), &ta, &issuer, &consumer)?;
+        Ok(())
+    }
+
+    #[test]
+    fn wrap_store_samples_clock_outside_entries_lock() -> TestResult {
+        // Custom TrustedClock that acquires the wrap store's internal `entries` mutex via
+        // `entry_count()` on every `now_secs()` call. If any `InMemoryWrapStore` method samples
+        // the clock while holding `self.entries.lock()`, this immediately deadlocks (re-entrant
+        // non-recursive std::sync::Mutex).
+        struct ReentrantClock {
+            now: AtomicU64,
+            store: std::sync::OnceLock<Arc<InMemoryWrapStore<'static>>>,
+            reentries: AtomicU64,
+        }
+        impl TrustedClock for ReentrantClock {
+            fn now_secs(&self) -> u64 {
+                if let Some(store) = self.store.get()
+                    && store.entry_count().is_ok()
+                {
+                    self.reentries.fetch_add(1, Ordering::SeqCst);
+                }
+                self.now.load(Ordering::SeqCst)
+            }
+        }
+
+        let clock: &'static ReentrantClock = Box::leak(Box::new(ReentrantClock {
+            now: AtomicU64::new(TEST_ISSUED_AT),
+            store: std::sync::OnceLock::new(),
+            reentries: AtomicU64::new(0),
+        }));
+        let store = Arc::new(InMemoryWrapStore::with_max_entries(clock, 4)?);
+        let _ = clock.store.set(Arc::clone(&store));
+
+        // 1. with_max_entries_per_tenant & reserve_tenant paths complete cleanly with clock bound.
+        let mut reserved_store =
+            InMemoryWrapStore::with_max_entries(clock, 4)?.with_max_entries_per_tenant(2)?;
+        assert_eq!(reserved_store.max_entries_per_tenant(), 2);
+        let ta = tenant_a()?;
+        reserved_store.reserve_tenant(ta.clone())?;
+        assert_eq!(reserved_store.purge_expired()?, 0);
+
+        // 2. register_wrap, verify_wrap_live, redeem_wrap_once, and purge_expired on `store`
+        //    re-acquire `store`'s own `entries` mutex from inside `clock.now_secs()`.
+        let reentries_before = clock.reentries.load(Ordering::SeqCst);
+        let issuer = principal("workload:reentrant-issuer")?;
+        let consumer = principal("workload:reentrant-consumer")?;
+        let bootstrap = mint_standalone_bootstrap_issuer(&ta, &issuer, &consumer, TEST_ISSUED_AT)?;
+        let entropy = CounterEntropy::new(97_400);
+        let wrapped = bootstrap.issue_wrapped_token(
+            store.as_ref(),
+            &entropy,
+            consumer.clone(),
+            &FixedClock::new(TEST_ISSUED_AT),
+            30,
+            SecretMaterial::new(b"reentrant-secret".to_vec())?,
+        )?;
+        let raw_token = wrapped.expose_bearer_token();
+        store.verify_wrap_live(raw_token, &ta, &issuer, &consumer)?;
+        let redeemed = store.redeem_wrap_once(raw_token, &ta, &issuer, &consumer)?;
+        assert_eq!(redeemed.expose_bytes(), b"reentrant-secret");
+        clock.now.store(TEST_ISSUED_AT + 31, Ordering::SeqCst);
+        assert_eq!(store.purge_expired()?, 1);
+        assert!(clock.reentries.load(Ordering::SeqCst) >= reentries_before + 4);
+        Ok(())
+    }
+
+    #[test]
+    fn pki_rfc5280_ca_expiry_inclusive_boundary_and_self_issued_rollover_pathlen() -> TestResult {
+        let leaf_pk = [0x9Au8; 32];
+        let issuing_pk = [0x9Bu8; 32];
+        let rollover_pk = [0x9Cu8; 32];
+        let root_pk = [0x9Du8; 32];
+        let spiffe_uri = "spiffe://munio.example/ns/core/sa/rfc5280-chain";
+        let allowed_algs = PkiSignatureAlgorithm::default_allowed();
+
+        // CA notAfter = 2026-12-01T00:05:00Z = TEST_ISSUED_AT + 300.
+        let ca_not_after_secs = TEST_ISSUED_AT + 300;
+        let (root_pem, _) = build_x509_v3_ca_cert_pem_signed(
+            PkiSignatureAlgorithm::Ed25519,
+            &root_pk,
+            "munio-root-ca",
+            PkiSignatureAlgorithm::Ed25519,
+            &root_pk,
+            "munio-root-ca",
+            0x17,
+            b"261130000000Z",
+            0x17,
+            b"261201000500Z",
+            &[
+                der_basic_constraints_ext(true, Some(1)),
+                der_key_usage_ext(0x04),
+            ],
+            false,
+        )?;
+        // Self-issued rollover CA: issuer DN == subject DN == "munio-root-ca", distinct SPKI.
+        let (rollover_pem, _) = build_x509_v3_ca_cert_pem_signed(
+            PkiSignatureAlgorithm::Ed25519,
+            &rollover_pk,
+            "munio-root-ca",
+            PkiSignatureAlgorithm::Ed25519,
+            &root_pk,
+            "munio-root-ca",
+            0x17,
+            b"261130000000Z",
+            0x17,
+            b"261201000500Z",
+            &[
+                der_basic_constraints_ext(true, Some(1)),
+                der_key_usage_ext(0x04),
+            ],
+            false,
+        )?;
+        let (issuing_pem, _) = build_x509_v3_ca_cert_pem_signed(
+            PkiSignatureAlgorithm::Ed25519,
+            &issuing_pk,
+            "munio-issuing-ca",
+            PkiSignatureAlgorithm::Ed25519,
+            &rollover_pk,
+            "munio-root-ca",
+            0x17,
+            b"261130000000Z",
+            0x17,
+            b"261201000500Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+            false,
+        )?;
+        let leaf_pem = build_x509_v3_cert_pem_custom(
+            &[0x1A, 0x01],
+            0x17,
+            b"261201000000Z",
+            0x17,
+            b"261201000500Z",
+            "munio-issuing-ca",
+            PkiSignatureAlgorithm::Ed25519,
+            PkiSignatureAlgorithm::Ed25519,
+            &leaf_pk,
+            &issuing_pk,
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+                der_san_ext(&[spiffe_uri], None),
+            ],
+            false,
+        );
+
+        let leaf_der = decode_pem(&leaf_pem, "CERTIFICATE")?;
+        let leaf = parse_x509_v3_cert(&leaf_der)?;
+        let issuing_der = decode_pem(&issuing_pem, "CERTIFICATE")?;
+        let rollover_der = decode_pem(&rollover_pem, "CERTIFICATE")?;
+        let root_der = decode_pem(&root_pem, "CERTIFICATE")?;
+        let chain_rollover = vec![
+            parse_x509_v3_ca_cert(&issuing_der)?,
+            parse_x509_v3_ca_cert(&rollover_der)?,
+            parse_x509_v3_ca_cert(&root_der)?,
+        ];
+
+        // 1. Inclusive RFC 5280 §4.1.2.5 boundary: window_end == ca.not_after_secs MUST succeed,
+        //    and self-issued rollover CA does NOT consume root_ca's pathLenConstraint = 1!
+        assert!(
+            crate::pki::verify_x509_chain(
+                &leaf,
+                &chain_rollover,
+                &allowed_algs,
+                true,
+                TEST_ISSUED_AT,
+                ca_not_after_secs,
+                &HmacSignatureVerifier,
+            )
+            .is_ok()
+        );
+
+        // One second past notAfter fails closed as expired.
+        assert!(matches!(
+            crate::pki::verify_x509_chain(
+                &leaf,
+                &chain_rollover,
+                &allowed_algs,
+                true,
+                TEST_ISSUED_AT,
+                ca_not_after_secs + 1,
+                &HmacSignatureVerifier,
+            ),
+            Err(crate::pki::X509ChainError::Expired(_))
+        ));
+
+        // 2. Replacing the self-issued rollover CA with a non-self-issued intermediate CA
+        //    ("munio-mid-ca") exceeds root_ca's pathLenConstraint = 1 (2 non-self-issued
+        //    intermediates: issuing + mid) and MUST fail closed.
+        let (mid_pem, _) = build_x509_v3_ca_cert_pem_signed(
+            PkiSignatureAlgorithm::Ed25519,
+            &rollover_pk,
+            "munio-mid-ca",
+            PkiSignatureAlgorithm::Ed25519,
+            &root_pk,
+            "munio-root-ca",
+            0x17,
+            b"261130000000Z",
+            0x17,
+            b"261201000500Z",
+            &[
+                der_basic_constraints_ext(true, Some(1)),
+                der_key_usage_ext(0x04),
+            ],
+            false,
+        )?;
+        let (issuing_under_mid_pem, _) = build_x509_v3_ca_cert_pem_signed(
+            PkiSignatureAlgorithm::Ed25519,
+            &issuing_pk,
+            "munio-issuing-ca",
+            PkiSignatureAlgorithm::Ed25519,
+            &rollover_pk,
+            "munio-mid-ca",
+            0x17,
+            b"261130000000Z",
+            0x17,
+            b"261201000500Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+            false,
+        )?;
+        let mid_der = decode_pem(&mid_pem, "CERTIFICATE")?;
+        let issuing_under_mid_der = decode_pem(&issuing_under_mid_pem, "CERTIFICATE")?;
+        let chain_non_self_issued = vec![
+            parse_x509_v3_ca_cert(&issuing_under_mid_der)?,
+            parse_x509_v3_ca_cert(&mid_der)?,
+            parse_x509_v3_ca_cert(&root_der)?,
+        ];
+        assert!(matches!(
+            crate::pki::verify_x509_chain(
+                &leaf,
+                &chain_non_self_issued,
+                &allowed_algs,
+                true,
+                TEST_ISSUED_AT,
+                ca_not_after_secs,
+                &HmacSignatureVerifier,
+            ),
+            Err(crate::pki::X509ChainError::Invalid(msg)) if msg.contains("pathLenConstraint")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn x509_serial_excessive_leading_zeros_and_san_uri_control_chars_rejected() -> TestResult {
+        // 1. Exact 20-octet serial boundaries (40 plain hex / 59-byte delimited) succeed.
+        let plain_40 = format!("{}1", "0".repeat(39));
+        assert_eq!(normalize_serial_hex(&plain_40)?, "1");
+        let delimited_20 = vec!["00"; 19]
+            .into_iter()
+            .chain(core::iter::once("01"))
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(delimited_20.len(), 59);
+        assert_eq!(normalize_serial_hex(&delimited_20)?, "1");
+
+        // Excessive leading-zero padding (41 plain hex, 21 delimited octets = 62 bytes, 10 KB)
+        // must fail closed without allocating unbounded strings.
+        let plain_41 = format!("{}1", "0".repeat(40));
+        assert!(normalize_serial_hex(&plain_41).is_err());
+        let delimited_21 = vec!["00"; 20]
+            .into_iter()
+            .chain(core::iter::once("01"))
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(delimited_21.len(), 62);
+        assert!(normalize_serial_hex(&delimited_21).is_err());
+        let huge_padded = format!("{}1", "0".repeat(10_000));
+        assert!(normalize_serial_hex(&huge_padded).is_err());
+
+        // 2. SAN URI rejects empty string, control characters, whitespace, and DEL (0x7F).
+        for bad_uri in [
+            "",
+            "spiffe://munio.example/ns/core/sa/a\0b",
+            "spiffe://munio.example/ns/core/sa/a\rb",
+            "spiffe://munio.example/ns/core/sa/a\nb",
+            "spiffe://munio.example/ns/core/sa/a b",
+            "spiffe://munio.example/ns/core/sa/a\tb",
+            "spiffe://munio.example/ns/core/sa/a\x7fb",
+            "spiffe://munio.example/ns/core/sa/a\x01b",
+        ] {
+            let cert_pem = build_x509_v3_cert_pem(
+                &[0x1E, 0x01],
+                0x17,
+                b"700101000000Z",
+                0x17,
+                b"491231235959Z",
+                &[0x9Eu8; 32],
+                &[
+                    der_basic_constraints_ext(false, None),
+                    der_key_usage_ext(0x80),
+                    der_san_ext(&[bad_uri], None),
+                    der_eku_ext(&[CertEku::ClientAuth]),
+                ],
+            );
+            let cert_der = decode_pem(&cert_pem, "CERTIFICATE")?;
+            assert!(matches!(
+                parse_x509_v3_cert(&cert_der),
+                Err(SecretsError::PkiConstraintViolation(msg)) if msg.contains("printable non-whitespace ASCII")
+            ));
+        }
         Ok(())
     }
 }

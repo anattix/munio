@@ -200,6 +200,11 @@ const MAX_X509_SERIAL_OCTETS: usize = 20;
 /// Maximum hex digit length corresponding to [`MAX_X509_SERIAL_OCTETS`] (`20 * 2 = 40`).
 const MAX_X509_SERIAL_HEX_CHARS: usize = 40;
 
+/// Maximum raw external serial string length (`20` two-hex-digit octets plus `19` single-byte
+/// `:` or `-` delimiters = `59` bytes), enforced prior to allocation so padded inputs cannot trigger
+/// unbounded memory allocation.
+const MAX_X509_SERIAL_RAW_BYTES: usize = 59;
+
 /// Decode a single strict RFC 7468 PEM block matching `expected_label` into DER bytes, enforcing
 /// pre-allocation size ceilings, ASCII-only whitespace trimming, and strict 64-character base64
 /// body line wrapping (every non-final body line must be exactly 64 characters, with zero blank
@@ -1131,9 +1136,9 @@ fn parse_san_single_uri(extn_value: &[u8]) -> Result<String, SecretsError> {
                         "SubjectAlternativeName must contain exactly one URI SAN",
                     ));
                 }
-                if !gn.value.is_ascii() {
+                if gn.value.is_empty() || !gn.value.iter().all(|b| matches!(b, 0x21..=0x7E)) {
                     return Err(SecretsError::PkiConstraintViolation(
-                        "SubjectAlternativeName URI must be valid IA5String ASCII",
+                        "SubjectAlternativeName URI must contain only printable non-whitespace ASCII",
                     ));
                 }
                 let uri = core::str::from_utf8(gn.value).map_err(|_| {
@@ -1597,20 +1602,22 @@ fn parse_x509_v3_base(der: &[u8]) -> Result<ParsedX509Base<'_>, SecretsError> {
 
 /// Normalize an external hexadecimal certificate serial string into canonical lowercase
 /// unseparated hex without leading zeros (`1..=40` hex digits, corresponding to `1..=20` unsigned
-/// magnitude octets).
+/// magnitude octets per RFC 5280 §4.1.2.2).
 ///
-/// Accepts either plain hex (`"0a1b2c"`) or uniformly delimited 2-hex-digit octet pairs using a
-/// single separator character (`:` or `-`, e.g., `"0A:1B:2C"` or `"0a-1b-2c"`), rejecting leading,
-/// trailing, consecutive, mixed separators, or uneven delimited groups.
+/// Accepts either plain hex (`1..=40` ASCII hex digits, e.g. `"0a1b2c"`) or uniformly delimited
+/// 2-hex-digit octet pairs (`1..=20` pairs, at most `59` raw bytes) using a single separator
+/// character (`:` or `-`, e.g., `"0A:1B:2C"` or `"0a-1b-2c"`). Enforces the raw length ceiling
+/// prior to allocation and rejects excessive leading-zero padding, leading/trailing/consecutive/
+/// mixed separators, or uneven delimited groups.
 pub(crate) fn normalize_serial_hex(raw: &str) -> Result<String, SecretsError> {
     let invalid = || SecretsError::PkiConstraintViolation("malformed certificate serial number");
-    if raw.is_empty() {
+    if raw.len() > MAX_X509_SERIAL_RAW_BYTES {
         return Err(invalid());
     }
     let bytes = raw.as_bytes();
     let mut separator: Option<u8> = None;
     let mut group_len: usize = 0;
-    let mut hex = String::with_capacity(bytes.len());
+    let mut hex = String::with_capacity(bytes.len().min(MAX_X509_SERIAL_HEX_CHARS));
     for &b in bytes {
         if matches!(b, b':' | b'-') {
             if group_len != 2 {
@@ -1629,6 +1636,9 @@ pub(crate) fn normalize_serial_hex(raw: &str) -> Result<String, SecretsError> {
         if !b.is_ascii_hexdigit() {
             return Err(invalid());
         }
+        if hex.len() >= MAX_X509_SERIAL_HEX_CHARS {
+            return Err(invalid());
+        }
         group_len += 1;
         hex.push(char::from(b.to_ascii_lowercase()));
     }
@@ -1639,7 +1649,7 @@ pub(crate) fn normalize_serial_hex(raw: &str) -> Result<String, SecretsError> {
         return Err(invalid());
     }
     let trimmed = hex.trim_start_matches('0');
-    if trimmed.is_empty() || trimmed.len() > MAX_X509_SERIAL_HEX_CHARS {
+    if trimmed.is_empty() {
         return Err(invalid());
     }
     Ok(String::from(trimmed))

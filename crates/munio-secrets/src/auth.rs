@@ -137,9 +137,19 @@ pub const DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE: usize = 3;
 /// challenges bound to a single transport `channel_binding`.
 pub const DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHANNEL: usize = 16;
 
+/// Default maximum failed SPIFFE X.509-SVID verification attempts permitted across all unexpired
+/// challenges originating from a single trusted [`SpiffeTransportSource`].
+pub const DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_SOURCE: usize = 128;
+
 /// Default maximum number of unexpired MAC-authenticated SPIFFE proof-of-possession challenges
 /// tracked in the failed-attempt limiter before failing closed to bound memory.
 pub const DEFAULT_MAX_POP_TRACKED_FAILED_CHALLENGES: usize = 4_096;
+
+/// Default per-source maximum number of unexpired MAC-authenticated SPIFFE proof-of-possession
+/// challenges tracked in the failed-attempt limiter beneath
+/// [`DEFAULT_MAX_POP_TRACKED_FAILED_CHALLENGES`], preventing a single noisy or malicious transport
+/// source from starving unrelated workloads sharing the verifier.
+pub const DEFAULT_MAX_POP_TRACKED_FAILED_CHALLENGES_PER_SOURCE: usize = 64;
 
 /// Maximum admitted total credential lifetime (`exp - iat`) for an OIDC workload JWT (`24` hours).
 pub const MAX_OIDC_CREDENTIAL_LIFETIME_SECS: u64 = 86_400;
@@ -149,6 +159,10 @@ const SPIFFE_POP_DOMAIN_PREFIX: &[u8] = b"munio/secrets/spiffe-pop/01";
 
 /// Domain separation prefix for stateless SPIFFE proof-of-possession challenge MACs.
 const SPIFFE_POP_CHALLENGE_MAC_PREFIX: &[u8] = b"munio/secrets/spiffe-pop-challenge-mac/01";
+
+/// Domain separation prefix for deriving a [`SpiffeTransportSource`] partition from an
+/// [`ObservedPeerIp`].
+const SPIFFE_TRANSPORT_SOURCE_IP_PREFIX: &[u8] = b"munio/secrets/spiffe-transport-source/ip/01";
 
 /// Cryptographic randomness source used by [`CryptographicWorkloadVerifier`] to mint single-use
 /// SPIFFE X.509-SVID proof-of-possession challenges.
@@ -574,6 +588,67 @@ impl ObservedPeerIp {
     #[must_use]
     pub const fn as_ip_addr(self) -> IpAddr {
         self.0
+    }
+}
+
+/// Trusted transport-layer source partition bound into SPIFFE proof-of-possession challenges and
+/// failed-attempt accounting so unauthenticated traffic from one source cannot exhaust shared
+/// failed-attempt tracker capacity for unrelated workloads.
+///
+/// Transport listeners MUST derive this value exclusively from trusted connection metadata (such
+/// as peer socket address via [`Self::from_peer_ip`], mTLS ingress listener identity, or verified
+/// network segment partition) and NEVER from caller-supplied request headers or unauthenticated
+/// `tenant_id` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpiffeTransportSource([u8; 32]);
+
+impl SpiffeTransportSource {
+    /// Construct a validated non-zero transport source partition identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `partition` is all-zero.
+    pub fn new(partition: [u8; 32]) -> Result<Self, SecretsError> {
+        if is_all_zero_ct(&partition) {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE transport source partition must not be all-zero",
+            ));
+        }
+        Ok(Self(partition))
+    }
+
+    /// Derive a deterministic, domain-separated transport source partition from a validated
+    /// transport-observed peer IP address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if SHA-256 derivation fails or yields an
+    /// all-zero digest.
+    pub fn from_peer_ip(peer_ip: ObservedPeerIp) -> Result<Self, SecretsError> {
+        let mut input = Vec::with_capacity(SPIFFE_TRANSPORT_SOURCE_IP_PREFIX.len() + 1 + 16);
+        input.extend_from_slice(SPIFFE_TRANSPORT_SOURCE_IP_PREFIX);
+        match peer_ip.as_ip_addr() {
+            IpAddr::V4(v4) => {
+                input.push(4);
+                input.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                input.push(6);
+                input.extend_from_slice(&v6.octets());
+            }
+        }
+        let digest = try_sha256(&input).map_err(|_| {
+            SecretsError::AuthPolicyViolation(
+                "failed to derive SPIFFE transport source from peer IP",
+            )
+        })?;
+        Self::new(*digest.as_bytes())
+    }
+
+    /// Raw 32-byte transport source partition identifier.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 }
 
@@ -1255,19 +1330,19 @@ fn check_reserved_capacity_fit(
     Ok(())
 }
 
-fn check_reserved_occupancy_fit(
-    reserved_tenants: &BTreeSet<TenantId>,
+fn check_reserved_occupancy_fit<K: Ord>(
+    reserved_keys: &BTreeSet<K>,
     max_entries: usize,
-    max_per_tenant: usize,
+    max_per_key: usize,
     total_entries: usize,
-    count_for_tenant: impl Fn(&TenantId) -> usize,
+    count_for_key: impl Fn(&K) -> usize,
     err_msg: &'static str,
 ) -> Result<(), SecretsError> {
     let mut reserved_unfilled = 0usize;
-    for reserved_tenant in reserved_tenants {
-        let used = count_for_tenant(reserved_tenant);
+    for reserved_key in reserved_keys {
+        let used = count_for_key(reserved_key);
         reserved_unfilled = reserved_unfilled
-            .checked_add(max_per_tenant.saturating_sub(used))
+            .checked_add(max_per_key.saturating_sub(used))
             .ok_or(SecretsError::AuthPolicyViolation(err_msg))?;
     }
     let committed = total_entries
@@ -1279,21 +1354,21 @@ fn check_reserved_occupancy_fit(
     Ok(())
 }
 
-fn check_aggregate_with_reserved_headroom(
-    reserved_tenants: &BTreeSet<TenantId>,
-    candidate_tenant: &TenantId,
+fn check_aggregate_with_reserved_headroom<K: Ord>(
+    reserved_keys: &BTreeSet<K>,
+    candidate_key: &K,
     max_entries: usize,
-    max_per_tenant: usize,
+    max_per_key: usize,
     total_entries: usize,
-    count_for_tenant: impl Fn(&TenantId) -> usize,
+    count_for_key: impl Fn(&K) -> usize,
     err_msg: &'static str,
 ) -> Result<(), SecretsError> {
     let mut reserved_unfilled_others = 0usize;
-    for reserved_tenant in reserved_tenants {
-        if reserved_tenant != candidate_tenant {
-            let used = count_for_tenant(reserved_tenant);
+    for reserved_key in reserved_keys {
+        if reserved_key != candidate_key {
+            let used = count_for_key(reserved_key);
             reserved_unfilled_others =
-                reserved_unfilled_others.saturating_add(max_per_tenant.saturating_sub(used));
+                reserved_unfilled_others.saturating_add(max_per_key.saturating_sub(used));
         }
     }
     if total_entries.saturating_add(reserved_unfilled_others) >= max_entries {
@@ -1537,10 +1612,11 @@ impl<'a> InMemoryWrapStore<'a> {
             "authoritative wrap store reserved tenant capacity exceeds max_entries",
         )?;
         {
+            let sampled_now_secs = self.clock.now_secs();
             let mut guard = self.entries.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
             })?;
-            let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
+            let now_secs = guard.effective_now(sampled_now_secs, self.clock_jump_policy)?;
             let _ = Self::reclaim_expired_in_place(&mut guard.entries, now_secs);
             check_reserved_occupancy_fit(
                 &self.reserved_tenants,
@@ -1590,10 +1666,11 @@ impl<'a> InMemoryWrapStore<'a> {
             "authoritative wrap store reserved tenant capacity exceeds max_entries",
         )?;
         {
+            let sampled_now_secs = self.clock.now_secs();
             let mut guard = self.entries.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
             })?;
-            let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
+            let now_secs = guard.effective_now(sampled_now_secs, self.clock_jump_policy)?;
             let _ = Self::reclaim_expired_in_place(&mut guard.entries, now_secs);
             check_reserved_occupancy_fit(
                 &next_reserved_set,
@@ -1678,10 +1755,11 @@ impl<'a> InMemoryWrapStore<'a> {
     ///
     /// Returns [`SecretsError::AuthPolicyViolation`] if the internal store lock is poisoned.
     pub fn purge_expired(&self) -> Result<usize, SecretsError> {
+        let sampled_now_secs = self.clock.now_secs();
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
-        let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
+        let now_secs = guard.effective_now(sampled_now_secs, self.clock_jump_policy)?;
         Ok(Self::reclaim_expired_in_place(&mut guard.entries, now_secs))
     }
 
@@ -1741,10 +1819,11 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
             ));
         }
         let token_digest = hash_wrap_token(wrap_token_bytes)?;
+        let sampled_now_secs = self.clock.now_secs();
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
-        let store_now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
+        let store_now_secs = guard.effective_now(sampled_now_secs, self.clock_jump_policy)?;
         if expires_at_secs <= issued_at_secs
             || expires_at_secs.saturating_sub(issued_at_secs) > MAX_RESPONSE_WRAP_TTL_SECS
             || expires_at_secs <= store_now_secs
@@ -1829,10 +1908,11 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
         caller_id: &PrincipalId,
     ) -> Result<(), SecretsError> {
         let token_digest = hash_wrap_token(wrap_token_bytes)?;
+        let sampled_now_secs = self.clock.now_secs();
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
-        let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
+        let now_secs = guard.effective_now(sampled_now_secs, self.clock_jump_policy)?;
         let expired = {
             let entry =
                 guard
@@ -1877,10 +1957,11 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
         caller_id: &PrincipalId,
     ) -> Result<SecretMaterial, SecretsError> {
         let token_digest = hash_wrap_token(wrap_token_bytes)?;
+        let sampled_now_secs = self.clock.now_secs();
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
-        let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
+        let now_secs = guard.effective_now(sampled_now_secs, self.clock_jump_policy)?;
         let expired = {
             let entry =
                 guard
@@ -2621,6 +2702,7 @@ impl WorkloadIdentityBinding {
 pub struct SpiffePopChallenge {
     challenge_nonce: [u8; 32],
     channel_binding: [u8; 32],
+    transport_source: SpiffeTransportSource,
     issued_at_secs: u64,
     expires_at_secs: u64,
     challenge_mac: [u8; 32],
@@ -2637,6 +2719,12 @@ impl SpiffePopChallenge {
     #[must_use]
     pub const fn channel_binding(&self) -> &[u8; 32] {
         &self.channel_binding
+    }
+
+    /// Trusted transport source partition authenticated into this challenge.
+    #[must_use]
+    pub const fn transport_source(&self) -> SpiffeTransportSource {
+        self.transport_source
     }
 
     /// Unix timestamp at which the challenge was issued.
@@ -2667,6 +2755,8 @@ pub struct SpiffeProofOfPossession<'a> {
     pub challenge_nonce: [u8; 32],
     /// Transport channel binding (for example TLS exporter digest) bound to the challenge.
     pub channel_binding: [u8; 32],
+    /// Trusted transport source partition authenticated into the challenge MAC.
+    pub transport_source: SpiffeTransportSource,
     /// Unix timestamp at which the verifier issued the challenge.
     pub issued_at_secs: u64,
     /// Exclusive Unix expiry timestamp of the challenge.
@@ -2685,6 +2775,7 @@ impl<'a> SpiffeProofOfPossession<'a> {
         Self {
             challenge_nonce: challenge.challenge_nonce,
             channel_binding: challenge.channel_binding,
+            transport_source: challenge.transport_source,
             issued_at_secs: challenge.issued_at_secs,
             expires_at_secs: challenge.expires_at_secs,
             challenge_mac: challenge.challenge_mac,
@@ -2697,15 +2788,18 @@ fn compute_spiffe_pop_challenge_mac(
     mac_key: &SecretBytes<32>,
     challenge_nonce: &[u8; 32],
     channel_binding: &[u8; 32],
+    transport_source: SpiffeTransportSource,
     issued_at_secs: u64,
     expires_at_secs: u64,
 ) -> Result<[u8; 32], SecretsError> {
     let fail =
         |_| SecretsError::AuthPolicyViolation("failed to compute SPIFFE proof-of-possession MAC");
-    let mut msg = Vec::with_capacity(4 + SPIFFE_POP_CHALLENGE_MAC_PREFIX.len() + 32 + 32 + 8 + 8);
+    let mut msg =
+        Vec::with_capacity(4 + SPIFFE_POP_CHALLENGE_MAC_PREFIX.len() + 32 + 32 + 32 + 8 + 8);
     write_lp(&mut msg, SPIFFE_POP_CHALLENGE_MAC_PREFIX).map_err(fail)?;
     msg.extend_from_slice(challenge_nonce);
     msg.extend_from_slice(channel_binding);
+    msg.extend_from_slice(transport_source.as_bytes());
     msg.extend_from_slice(&issued_at_secs.to_be_bytes());
     msg.extend_from_slice(&expires_at_secs.to_be_bytes());
     let mac = hmac_sha512(mac_key.as_slice(), &msg).map_err(|_| {
@@ -2880,6 +2974,10 @@ impl OidcIssuerTrustConfig {
 
 /// Cryptographic credential submitted to [`CryptographicWorkloadVerifier::authenticate`] to mint
 /// or renew a workload lease.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "WorkloadIdentityCredential is a short-lived stack parameter passed by value to authenticate() and never stored in collections; SpiffeX509Svid is the primary runtime path and avoids heap allocation."
+)]
 pub enum WorkloadIdentityCredential<'a> {
     /// Runtime SPIFFE Workload API X.509-SVID leaf certificate PEM, CA chain PEM, observed
     /// transport channel binding, and fresh leaf-key proof-of-possession over a verifier-issued
@@ -2893,6 +2991,10 @@ pub enum WorkloadIdentityCredential<'a> {
         /// active authenticated connection and matched in constant time against
         /// `proof_of_possession.channel_binding`.
         observed_channel_binding: [u8; 32],
+        /// Transport-observed source partition taken from the active connection listener and
+        /// matched in constant time against `proof_of_possession.transport_source` to isolate
+        /// pre-authentication failed-attempt accounting across callers.
+        observed_transport_source: SpiffeTransportSource,
         /// Cryptographic proof-of-possession signed by the leaf X.509-SVID private key.
         proof_of_possession: SpiffeProofOfPossession<'a>,
     },
@@ -3036,6 +3138,7 @@ struct PopReplayTableState {
 struct PopChallengeFailureEntry {
     expires_at_secs: u64,
     channel_binding: [u8; 32],
+    transport_source: SpiffeTransportSource,
     failed_attempts: usize,
     in_flight: usize,
 }
@@ -3135,13 +3238,16 @@ pub struct CryptographicWorkloadVerifier<'a> {
     pop_mac_key: Mutex<PopMacKeyRing>,
     pop_consumed_nonces: Mutex<PopReplayTableState>,
     pop_failed_attempts: Mutex<PopFailedAttemptState>,
+    reserved_spiffe_transport_sources: BTreeSet<SpiffeTransportSource>,
     max_pop_challenges: usize,
     max_pop_challenges_per_tenant: usize,
     max_pop_challenges_per_principal: usize,
     max_pop_challenges_per_channel: usize,
     max_pop_failed_attempts_per_challenge: usize,
     max_pop_failed_attempts_per_channel: usize,
+    max_pop_failed_attempts_per_source: usize,
     max_pop_tracked_failed_challenges: usize,
+    max_pop_tracked_failed_challenges_per_source: usize,
     authority_state: Arc<VerifierAuthorityState>,
 }
 
@@ -3187,13 +3293,17 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             pop_mac_key: Mutex::new(PopMacKeyRing::default()),
             pop_consumed_nonces: Mutex::new(PopReplayTableState::default()),
             pop_failed_attempts: Mutex::new(PopFailedAttemptState::default()),
+            reserved_spiffe_transport_sources: BTreeSet::new(),
             max_pop_challenges: DEFAULT_MAX_POP_CHALLENGES,
             max_pop_challenges_per_tenant: DEFAULT_MAX_POP_CHALLENGES_PER_TENANT,
             max_pop_challenges_per_principal: DEFAULT_MAX_POP_CHALLENGES_PER_PRINCIPAL,
             max_pop_challenges_per_channel: DEFAULT_MAX_POP_CHALLENGES_PER_CHANNEL,
             max_pop_failed_attempts_per_challenge: DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE,
             max_pop_failed_attempts_per_channel: DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHANNEL,
+            max_pop_failed_attempts_per_source: DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_SOURCE,
             max_pop_tracked_failed_challenges: DEFAULT_MAX_POP_TRACKED_FAILED_CHALLENGES,
+            max_pop_tracked_failed_challenges_per_source:
+                DEFAULT_MAX_POP_TRACKED_FAILED_CHALLENGES_PER_SOURCE,
             authority_state,
         }
     }
@@ -3254,26 +3364,204 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     }
 
     /// Override the maximum failed SPIFFE X.509-SVID verification attempts permitted across all
-    /// unexpired MAC-authenticated challenges on a single transport channel binding (`>= 1`).
+    /// unexpired MAC-authenticated challenges on a single transport channel binding
+    /// (`1..=max_pop_failed_attempts_per_source`).
     ///
     /// If the per-challenge limit exceeds `max_attempts`, it is clamped to `max_attempts`.
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_attempts` is zero.
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_attempts` is zero or exceeds the
+    /// configured per-source failed-attempt limit.
     pub fn with_max_pop_failed_attempts_per_channel(
         mut self,
         max_attempts: usize,
     ) -> Result<Self, SecretsError> {
-        if max_attempts == 0 {
+        if max_attempts == 0 || max_attempts > self.max_pop_failed_attempts_per_source {
             return Err(SecretsError::AuthPolicyViolation(
-                "SPIFFE proof-of-possession per-channel failed-attempt limit must be >= 1",
+                "SPIFFE proof-of-possession per-channel failed-attempt limit must be within 1..=max_pop_failed_attempts_per_source",
             ));
         }
         self.max_pop_failed_attempts_per_channel = max_attempts;
         self.max_pop_failed_attempts_per_challenge =
             self.max_pop_failed_attempts_per_challenge.min(max_attempts);
         Ok(self)
+    }
+
+    /// Override the maximum failed SPIFFE X.509-SVID verification attempts permitted across all
+    /// unexpired MAC-authenticated challenges originating from a single trusted
+    /// [`SpiffeTransportSource`] (`>= 1`).
+    ///
+    /// Clamps per-channel and per-challenge limits downward if they exceed `max_attempts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_attempts` is zero.
+    pub fn with_max_pop_failed_attempts_per_source(
+        mut self,
+        max_attempts: usize,
+    ) -> Result<Self, SecretsError> {
+        if max_attempts == 0 {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession per-source failed-attempt limit must be >= 1",
+            ));
+        }
+        self.max_pop_failed_attempts_per_source = max_attempts;
+        self.max_pop_failed_attempts_per_channel =
+            self.max_pop_failed_attempts_per_channel.min(max_attempts);
+        self.max_pop_failed_attempts_per_challenge = self
+            .max_pop_failed_attempts_per_challenge
+            .min(self.max_pop_failed_attempts_per_channel);
+        Ok(self)
+    }
+
+    fn check_pop_failed_attempt_occupancy_fit(
+        &self,
+        reserved_sources: &BTreeSet<SpiffeTransportSource>,
+        max_challenges: usize,
+        max_per_source: usize,
+    ) -> Result<(), SecretsError> {
+        let (_, high_water_now_secs) = self.authority_state.observe_clock()?;
+        let mut guard = self.pop_failed_attempts.lock().map_err(|_| {
+            SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession failed-attempt tracker lock poisoned",
+            )
+        })?;
+        let prune_now = high_water_now_secs.max(guard.last_pruned_at_secs);
+        guard.last_pruned_at_secs = prune_now;
+        // Callers hold `&mut self` (or `self` by value), so no `authenticate(&self)` call can be
+        // in-flight concurrently; retain strictly unexpired entries without evicting them.
+        guard
+            .entries
+            .retain(|_, entry| prune_now < entry.expires_at_secs);
+        check_reserved_occupancy_fit(
+            reserved_sources,
+            max_challenges,
+            max_per_source,
+            guard.entries.len(),
+            |reserved| {
+                guard
+                    .entries
+                    .values()
+                    .filter(|entry| &entry.transport_source == reserved)
+                    .count()
+            },
+            "SPIFFE proof-of-possession reserved transport source capacity exceeds failed-attempt tracker capacity",
+        )
+    }
+
+    /// Override the aggregate maximum number of unexpired MAC-authenticated SPIFFE challenges
+    /// tracked in the failed-attempt limiter (`>= 1`), clamping the per-source limit if needed
+    /// while preserving reserved transport-source headroom.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_challenges` is zero, cannot fit
+    /// existing reserved transport-source guarantees, or if an internal lock is poisoned.
+    pub fn with_max_pop_tracked_failed_challenges(
+        mut self,
+        max_challenges: usize,
+    ) -> Result<Self, SecretsError> {
+        if max_challenges == 0 {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession failed-attempt tracker capacity must be >= 1",
+            ));
+        }
+        let next_per_source = self
+            .max_pop_tracked_failed_challenges_per_source
+            .min(max_challenges);
+        check_reserved_capacity_fit(
+            self.reserved_spiffe_transport_sources.len(),
+            max_challenges,
+            next_per_source,
+            "SPIFFE proof-of-possession reserved transport source capacity exceeds failed-attempt tracker capacity",
+        )?;
+        self.check_pop_failed_attempt_occupancy_fit(
+            &self.reserved_spiffe_transport_sources,
+            max_challenges,
+            next_per_source,
+        )?;
+        self.max_pop_tracked_failed_challenges = max_challenges;
+        self.max_pop_tracked_failed_challenges_per_source = next_per_source;
+        Ok(self)
+    }
+
+    /// Override the per-source maximum number of unexpired MAC-authenticated SPIFFE challenges
+    /// tracked in the failed-attempt limiter (`1..=max_pop_tracked_failed_challenges`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_per_source` is zero, exceeds the
+    /// aggregate failed-attempt tracker capacity, cannot fit reserved transport-source guarantees,
+    /// or if an internal lock is poisoned.
+    pub fn with_max_pop_tracked_failed_challenges_per_source(
+        mut self,
+        max_per_source: usize,
+    ) -> Result<Self, SecretsError> {
+        if max_per_source == 0 || max_per_source > self.max_pop_tracked_failed_challenges {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession per-source failed-attempt tracker limit must be within 1..=max_pop_tracked_failed_challenges",
+            ));
+        }
+        check_reserved_capacity_fit(
+            self.reserved_spiffe_transport_sources.len(),
+            self.max_pop_tracked_failed_challenges,
+            max_per_source,
+            "SPIFFE proof-of-possession reserved transport source capacity exceeds failed-attempt tracker capacity",
+        )?;
+        self.check_pop_failed_attempt_occupancy_fit(
+            &self.reserved_spiffe_transport_sources,
+            self.max_pop_tracked_failed_challenges,
+            max_per_source,
+        )?;
+        self.max_pop_tracked_failed_challenges_per_source = max_per_source;
+        Ok(self)
+    }
+
+    /// Reserve dedicated failed-attempt tracker headroom
+    /// (`max_pop_tracked_failed_challenges_per_source` slots) for a trusted
+    /// [`SpiffeTransportSource`] so distributed floods across unreserved sources can never starve
+    /// legitimate SPIFFE workloads arriving from `source`, without evicting unexpired failed
+    /// entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if reserving `source` would exceed
+    /// `max_pop_tracked_failed_challenges` given live occupancy or if an internal lock is poisoned.
+    pub fn reserve_spiffe_transport_source(
+        &mut self,
+        source: SpiffeTransportSource,
+    ) -> Result<(), SecretsError> {
+        if self.reserved_spiffe_transport_sources.contains(&source) {
+            return Ok(());
+        }
+        let mut next_reserved = self.reserved_spiffe_transport_sources.clone();
+        next_reserved.insert(source);
+        check_reserved_capacity_fit(
+            next_reserved.len(),
+            self.max_pop_tracked_failed_challenges,
+            self.max_pop_tracked_failed_challenges_per_source,
+            "SPIFFE proof-of-possession reserved transport source capacity exceeds failed-attempt tracker capacity",
+        )?;
+        self.check_pop_failed_attempt_occupancy_fit(
+            &next_reserved,
+            self.max_pop_tracked_failed_challenges,
+            self.max_pop_tracked_failed_challenges_per_source,
+        )?;
+        self.reserved_spiffe_transport_sources = next_reserved;
+        Ok(())
+    }
+
+    /// Remove a previously reserved [`SpiffeTransportSource`] headroom guarantee.
+    pub fn unreserve_spiffe_transport_source(&mut self, source: &SpiffeTransportSource) -> bool {
+        self.reserved_spiffe_transport_sources.remove(source)
+    }
+
+    /// Number of trusted [`SpiffeTransportSource`] partitions with dedicated reserved
+    /// failed-attempt tracker headroom.
+    #[must_use]
+    pub fn reserved_spiffe_transport_source_count(&self) -> usize {
+        self.reserved_spiffe_transport_sources.len()
     }
 
     /// Active [`ClockJumpPolicy`] governing verifier authoritative clock observations.
@@ -4708,7 +4996,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ) -> Result<ResponseWrappedToken, SecretsError> {
         if wrap_ttl_secs == 0 || wrap_ttl_secs > MAX_RESPONSE_WRAP_TTL_SECS {
             return Err(SecretsError::AuthPolicyViolation(
-                "response-wrapped token TTL must be within 1..=300 seconds",
+                "response-wrapped token TTL must be within 1..=120 seconds",
             ));
         }
         let registered = self.verify_bootstrap_issuer_for_consumer(issuer, consumer_role)?;
@@ -4870,22 +5158,34 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         Ok(wrapped)
     }
 
-    /// Issue a fresh, stateless, HMAC-SHA-512-authenticated, channel-bound proof-of-possession
-    /// challenge for SPIFFE X.509-SVID authentication.
+    /// Issue a fresh, stateless, HMAC-SHA-512-authenticated, channel- and transport-source-bound
+    /// proof-of-possession challenge for SPIFFE X.509-SVID authentication.
     ///
     /// Allocates zero per-challenge verifier replay state so unauthenticated callers cannot
     /// exhaust server memory; consumed nonces are recorded only after MAC and leaf-key signature
     /// verification succeed.
     ///
+    /// # Clock rewind availability policy (fail-closed)
+    ///
+    /// Challenge issuance fails closed whenever the raw authoritative clock regresses below the
+    /// verifier's observed monotonic high-water mark (`raw_now_secs < high_water_now_secs`). This
+    /// deliberately prioritizes cryptographic freshness over availability during backward wall-clock
+    /// steps so a rewound clock can never mint backdated challenges or stretch challenge lifetimes.
+    /// Production deployments MUST back [`TrustedClock`] with a slew-only / monotonic wall clock
+    /// (for example NTP slewing without backward steps); after a step-backward event, challenge
+    /// issuance recovers automatically once wall-clock time reaches the observed high-water mark
+    /// or after restarting the verifier with a verified persisted clock floor.
+    ///
     /// # Errors
     ///
     /// Returns [`SecretsError::AuthPolicyViolation`] if `channel_binding` is all-zero, `ttl_secs`
-    /// is outside `1..=60`, entropy generation fails or returns all-zero bytes, or expiry
-    /// overflows.
+    /// is outside `1..=60`, the authoritative clock regressed below the observed high-water mark,
+    /// entropy generation fails or returns all-zero bytes, or expiry overflows.
     pub fn issue_spiffe_pop_challenge(
         &self,
         entropy: &dyn AuthEntropySource,
         channel_binding: [u8; 32],
+        transport_source: SpiffeTransportSource,
         ttl_secs: u64,
     ) -> Result<SpiffePopChallenge, SecretsError> {
         if is_all_zero_ct(&channel_binding) {
@@ -4929,6 +5229,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                     mac_key,
                     &challenge_nonce,
                     &channel_binding,
+                    transport_source,
                     issued_at_secs,
                     expires_at_secs,
                 )?)
@@ -4957,6 +5258,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                     mac_key,
                     &challenge_nonce,
                     &channel_binding,
+                    transport_source,
                     issued_at_secs,
                     expires_at_secs,
                 )?
@@ -4965,6 +5267,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         Ok(SpiffePopChallenge {
             challenge_nonce,
             channel_binding,
+            transport_source,
             issued_at_secs,
             expires_at_secs,
             challenge_mac,
@@ -4978,6 +5281,16 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     /// access-controlled audit logs. External-facing RPC/HTTP authentication boundaries MUST use
     /// [`Self::authenticate_external`] (or map errors via [`ExternalAuthFailure::from_error`]) so
     /// callers cannot enumerate trust domains, issuers, roles, or policy rules.
+    ///
+    /// # Clock rewind availability policy (fail-closed)
+    ///
+    /// Credential lower bounds (`issued_at_secs`, `not_before_secs`) are evaluated against the raw
+    /// authoritative clock while upper bounds (`expires_at_secs`, `not_after_secs`) are evaluated
+    /// against the verifier's monotonic high-water mark (`high_water_now_secs`). Consequently, a
+    /// backward wall-clock step can never extend or revive an expired credential or allow a
+    /// challenge to verify before its `issued_at_secs`; paired with
+    /// [`Self::issue_spiffe_pop_challenge`], backward clock steps intentionally fail closed until
+    /// wall-clock time catches up to `high_water_now_secs`.
     ///
     /// # Errors
     ///
@@ -5001,11 +5314,13 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 leaf_cert_pem,
                 ca_chain_pem,
                 observed_channel_binding,
+                observed_transport_source,
                 proof_of_possession,
             } => self.verify_spiffe_svid(
                 leaf_cert_pem,
                 ca_chain_pem,
                 observed_channel_binding,
+                observed_transport_source,
                 proof_of_possession,
                 tenant_id,
                 principal_id,
@@ -5185,6 +5500,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     fn acquire_spiffe_pop_attempt_guard(
         &self,
         observed_channel_binding: &[u8; 32],
+        observed_transport_source: SpiffeTransportSource,
         proof: SpiffeProofOfPossession<'_>,
         high_water_now_secs: u64,
     ) -> Result<PopAttemptGuard<'_>, SecretsError> {
@@ -5213,6 +5529,20 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             ));
         }
 
+        let source_attempts: usize = guard
+            .entries
+            .values()
+            .filter(|entry| entry.transport_source == observed_transport_source)
+            .fold(0usize, |acc, entry| {
+                acc.saturating_add(entry.failed_attempts)
+                    .saturating_add(entry.in_flight)
+            });
+        if source_attempts >= self.max_pop_failed_attempts_per_source {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession per-source failed verification limit reached",
+            ));
+        }
+
         if let Some(entry) = guard.entries.get_mut(&proof.challenge_nonce) {
             if entry.failed_attempts.saturating_add(entry.in_flight)
                 >= self.max_pop_failed_attempts_per_challenge
@@ -5223,16 +5553,37 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             }
             entry.in_flight = entry.in_flight.saturating_add(1);
         } else {
-            if guard.entries.len() >= self.max_pop_tracked_failed_challenges {
+            let source_tracked = guard
+                .entries
+                .values()
+                .filter(|entry| entry.transport_source == observed_transport_source)
+                .count();
+            if source_tracked >= self.max_pop_tracked_failed_challenges_per_source {
                 return Err(SecretsError::AuthPolicyViolation(
-                    "SPIFFE proof-of-possession failed-attempt tracker capacity reached",
+                    "SPIFFE proof-of-possession per-source failed-attempt tracker limit reached",
                 ));
             }
+            check_aggregate_with_reserved_headroom(
+                &self.reserved_spiffe_transport_sources,
+                &observed_transport_source,
+                self.max_pop_tracked_failed_challenges,
+                self.max_pop_tracked_failed_challenges_per_source,
+                guard.entries.len(),
+                |reserved| {
+                    guard
+                        .entries
+                        .values()
+                        .filter(|entry| &entry.transport_source == reserved)
+                        .count()
+                },
+                "SPIFFE proof-of-possession failed-attempt tracker capacity reached",
+            )?;
             guard.entries.insert(
                 proof.challenge_nonce,
                 PopChallengeFailureEntry {
                     expires_at_secs: proof.expires_at_secs,
                     channel_binding: *observed_channel_binding,
+                    transport_source: observed_transport_source,
                     failed_attempts: 0,
                     in_flight: 1,
                 },
@@ -5284,13 +5635,14 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "SPIFFE X.509-SVID verification explicitly binds leaf PEM, CA chain, transport channel binding, PoP, tenant, principal, and clock bounds"
+        reason = "SPIFFE X.509-SVID verification explicitly binds leaf PEM, CA chain, transport channel binding, transport source partition, PoP, tenant, principal, and clock bounds"
     )]
     fn verify_spiffe_svid(
         &self,
         leaf_cert_pem: &str,
         ca_chain_pem: &[String],
         observed_channel_binding: [u8; 32],
+        observed_transport_source: SpiffeTransportSource,
         proof_of_possession: SpiffeProofOfPossession<'_>,
         tenant_id: TenantId,
         principal_id: PrincipalId,
@@ -5310,6 +5662,14 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 "SPIFFE X.509-SVID proof-of-possession channel_binding does not match observed transport channel",
             ));
         }
+        if !ct_eq_slices(
+            observed_transport_source.as_bytes(),
+            proof_of_possession.transport_source.as_bytes(),
+        ) {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE X.509-SVID proof-of-possession transport_source does not match observed transport source",
+            ));
+        }
         if proof_of_possession.signature.is_empty() {
             return Err(SecretsError::AuthPolicyViolation(
                 "SPIFFE X.509-SVID proof-of-possession signature must not be empty",
@@ -5320,15 +5680,18 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         // executing asymmetric X.509 chain verification.
         self.verify_spiffe_pop_challenge_precheck(
             &observed_channel_binding,
+            observed_transport_source,
             proof_of_possession,
             raw_now_secs,
             high_water_now_secs,
         )?;
-        // Enforce bounded per-challenge and per-channel failed-attempt budgets BEFORE decoding
-        // untrusted PEM/DER certificates or running asymmetric X.509/PoP signature checks so an
-        // attacker cannot repeatedly trigger expensive verification work on valid challenges.
+        // Enforce bounded per-challenge, per-channel, and per-transport-source failed-attempt
+        // budgets (with reserved source headroom and zero eviction of unexpired entries) BEFORE
+        // decoding untrusted PEM/DER certificates or running asymmetric X.509/PoP signature checks
+        // so one noisy caller cannot starve unrelated workloads sharing the verifier.
         let mut attempt_guard = self.acquire_spiffe_pop_attempt_guard(
             &observed_channel_binding,
+            observed_transport_source,
             proof_of_possession,
             high_water_now_secs,
         )?;
@@ -5490,6 +5853,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     fn verify_spiffe_pop_challenge_precheck(
         &self,
         observed_channel_binding: &[u8; 32],
+        observed_transport_source: SpiffeTransportSource,
         proof: SpiffeProofOfPossession<'_>,
         raw_now_secs: u64,
         high_water_now_secs: u64,
@@ -5505,7 +5869,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             return Err(SecretsError::LeaseExpired);
         }
         // Authenticate the stateless challenge MAC against the transport-observed channel binding
-        // before parsing untrusted X.509 chains or touching mutable replay state.
+        // and transport source before parsing untrusted X.509 chains or touching mutable replay
+        // state.
         let mac_matches = {
             let key_guard = self.pop_mac_key.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation(
@@ -5521,6 +5886,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 current_key,
                 &proof.challenge_nonce,
                 observed_channel_binding,
+                observed_transport_source,
                 proof.issued_at_secs,
                 proof.expires_at_secs,
             )?;
@@ -5531,6 +5897,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                         &previous.key,
                         &proof.challenge_nonce,
                         observed_channel_binding,
+                        observed_transport_source,
                         proof.issued_at_secs,
                         proof.expires_at_secs,
                     )?;
@@ -7897,8 +8264,9 @@ mod unit_tests {
             verifier: &verifier,
             calls: Mutex::new(0),
         };
-        let first = verifier.issue_spiffe_pop_challenge(&entropy, [0x22; 32], 30)?;
-        let second = verifier.issue_spiffe_pop_challenge(&entropy, [0x22; 32], 30)?;
+        let src = SpiffeTransportSource::new([0x21; 32])?;
+        let first = verifier.issue_spiffe_pop_challenge(&entropy, [0x22; 32], src, 30)?;
+        let second = verifier.issue_spiffe_pop_challenge(&entropy, [0x22; 32], src, 30)?;
         assert_ne!(first.challenge_nonce(), second.challenge_nonce());
         // First challenge calls entropy twice (nonce + initial MAC key), second calls once (nonce only).
         let total_calls = *entropy.calls.lock().map_err(|_| "calls lock poisoned")?;
@@ -8181,7 +8549,8 @@ mod unit_tests {
         ));
 
         // 8. verify_spiffe_svid malformed leaf PEM after valid PoP precheck & duplicate nonce consume
-        let challenge = verifier.issue_spiffe_pop_challenge(&entropy, [0x88; 32], 30)?;
+        let src_88 = SpiffeTransportSource::new([0x87; 32])?;
+        let challenge = verifier.issue_spiffe_pop_challenge(&entropy, [0x88; 32], src_88, 30)?;
         let pop = SpiffeProofOfPossession::from_challenge(&challenge, &[0x99; 64]);
         assert!(matches!(
             verifier.authenticate(
@@ -8191,6 +8560,7 @@ mod unit_tests {
                         "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----".to_owned()
                     ],
                     observed_channel_binding: [0x88; 32],
+                    observed_transport_source: src_88,
                     proof_of_possession: pop,
                 },
                 tenant_a.clone(),
@@ -8869,7 +9239,8 @@ mod unit_tests {
             CryptographicWorkloadVerifier::new(&sig_verifier, &wrap_store, Arc::new(clock.clone()));
         let entropy = SeqEntropy(AtomicU64::new(0x55));
 
-        let ch_a = verifier.issue_spiffe_pop_challenge(&entropy, [0xA1; 32], 30)?;
+        let src_a = SpiffeTransportSource::new([0xA0; 32])?;
+        let ch_a = verifier.issue_spiffe_pop_challenge(&entropy, [0xA1; 32], src_a, 30)?;
         let pop_a = SpiffeProofOfPossession::from_challenge(&ch_a, &[0x11; 64]);
 
         // (a) Simulate thread A reading stale `now_secs = 10_000` while real clock jumped to 10_030
@@ -8893,7 +9264,13 @@ mod unit_tests {
         //     both precheck and consume MUST still reject `pop_a` against the monotonic watermark.
         clock.set(10_000);
         assert_eq!(
-            verifier.verify_spiffe_pop_challenge_precheck(&[0xA1; 32], pop_a, 10_000, 10_000),
+            verifier.verify_spiffe_pop_challenge_precheck(
+                &[0xA1; 32],
+                src_a,
+                pop_a,
+                10_000,
+                10_000,
+            ),
             Err(SecretsError::LeaseExpired)
         );
         assert_eq!(
@@ -8913,7 +9290,8 @@ mod unit_tests {
         // (c) Advance clock to 10_040, issue a fresh challenge B (valid 10_040..10_070), then test
         //     leaf expiry under the replay lock (`leaf_not_after_secs == 10_050` when clock jumps to 10_050).
         clock.set(10_040);
-        let ch_b = verifier.issue_spiffe_pop_challenge(&entropy, [0xB2; 32], 30)?;
+        let src_b = SpiffeTransportSource::new([0xB1; 32])?;
+        let ch_b = verifier.issue_spiffe_pop_challenge(&entropy, [0xB2; 32], src_b, 30)?;
         let pop_b = SpiffeProofOfPossession::from_challenge(&ch_b, &[0x22; 64]);
         clock.set(10_050);
         assert_eq!(
@@ -8948,6 +9326,7 @@ mod unit_tests {
         // (e) Future challenge (`issued_at_secs > commit_now_secs`) rejected fail-closed.
         let future_pop = SpiffeProofOfPossession {
             channel_binding: [0xC3; 32],
+            transport_source: SpiffeTransportSource::new([0xC2; 32])?,
             challenge_nonce: [0xC3; 32],
             issued_at_secs: 10_500,
             expires_at_secs: 10_530,
@@ -9966,18 +10345,21 @@ mod unit_tests {
         }
         let nonce = [0x91; 32];
         let channel = [0x92; 32];
+        let src = SpiffeTransportSource::new([0x93; 32])?;
         let issued_at_secs = 10_000;
         let expires_at_secs = 10_060;
         let mac = compute_spiffe_pop_challenge_mac(
             &prev_key,
             &nonce,
             &channel,
+            src,
             issued_at_secs,
             expires_at_secs,
         )?;
         let proof = SpiffeProofOfPossession {
             challenge_nonce: nonce,
             channel_binding: channel,
+            transport_source: src,
             issued_at_secs,
             expires_at_secs,
             challenge_mac: mac,
@@ -9987,6 +10369,7 @@ mod unit_tests {
         clock.set(valid_until_secs - 1);
         verifier.verify_spiffe_pop_challenge_precheck(
             &channel,
+            src,
             proof,
             valid_until_secs - 1,
             valid_until_secs - 1,
@@ -9998,6 +10381,7 @@ mod unit_tests {
             verifier
                 .verify_spiffe_pop_challenge_precheck(
                     &channel,
+                    src,
                     proof,
                     valid_until_secs,
                     valid_until_secs,
@@ -10090,39 +10474,28 @@ mod unit_tests {
             .with_max_pop_failed_attempts_per_channel(0)
             .is_err()
         );
-        let mut verifier = CryptographicWorkloadVerifier::new(
+        let verifier = CryptographicWorkloadVerifier::new(
             &NoopSignatureVerifier,
             &wrap_store,
             Arc::new(clock.clone()),
-        );
-        verifier.max_pop_tracked_failed_challenges = 1;
+        )
+        .with_max_pop_tracked_failed_challenges(1)?
+        .with_max_pop_tracked_failed_challenges_per_source(1)?;
         let entropy = CounterEntropy(Mutex::new(0));
         let ch1 = [0x11; 32];
         let ch2 = [0x22; 32];
-        let c1 = verifier.issue_spiffe_pop_challenge(&entropy, ch1, 60)?;
-        let c2 = verifier.issue_spiffe_pop_challenge(&entropy, ch2, 60)?;
-        let p1 = SpiffeProofOfPossession {
-            challenge_nonce: *c1.challenge_nonce(),
-            channel_binding: *c1.channel_binding(),
-            issued_at_secs: c1.issued_at_secs(),
-            expires_at_secs: c1.expires_at_secs(),
-            challenge_mac: *c1.challenge_mac(),
-            signature: b"sig",
-        };
-        let p2 = SpiffeProofOfPossession {
-            challenge_nonce: *c2.challenge_nonce(),
-            channel_binding: *c2.channel_binding(),
-            issued_at_secs: c2.issued_at_secs(),
-            expires_at_secs: c2.expires_at_secs(),
-            challenge_mac: *c2.challenge_mac(),
-            signature: b"sig",
-        };
+        let src1 = SpiffeTransportSource::new([0x10; 32])?;
+        let src2 = SpiffeTransportSource::new([0x20; 32])?;
+        let c1 = verifier.issue_spiffe_pop_challenge(&entropy, ch1, src1, 60)?;
+        let c2 = verifier.issue_spiffe_pop_challenge(&entropy, ch2, src2, 60)?;
+        let p1 = SpiffeProofOfPossession::from_challenge(&c1, b"sig");
+        let p2 = SpiffeProofOfPossession::from_challenge(&c2, b"sig");
         // First challenge fails and occupies the single tracker slot.
-        let _g1 = verifier.acquire_spiffe_pop_attempt_guard(&ch1, p1, 100_000)?;
+        let _g1 = verifier.acquire_spiffe_pop_attempt_guard(&ch1, src1, p1, 100_000)?;
         drop(_g1);
-        // Second distinct challenge hits tracker capacity.
+        // Second distinct challenge from another transport source hits aggregate tracker capacity.
         let cap_err = verifier
-            .acquire_spiffe_pop_attempt_guard(&ch2, p2, 100_000)
+            .acquire_spiffe_pop_attempt_guard(&ch2, src2, p2, 100_000)
             .err();
         assert_eq!(
             cap_err,
@@ -10148,48 +10521,31 @@ mod unit_tests {
 
         // PopAttemptGuard lifecycle (success cleanup, failed-attempt retention, concurrent
         // in-flight guards, idempotent mark_succeeded) and pruning boundaries.
-        let mut verifier2 = CryptographicWorkloadVerifier::new(
+        let verifier2 = CryptographicWorkloadVerifier::new(
             &NoopSignatureVerifier,
             &wrap_store,
             Arc::new(clock.clone()),
         )
         .with_max_pop_failed_attempts_per_challenge(4)?
-        .with_max_pop_failed_attempts_per_channel(8)?;
-        verifier2.max_pop_tracked_failed_challenges = 4;
+        .with_max_pop_failed_attempts_per_channel(8)?
+        .with_max_pop_tracked_failed_challenges(4)?
+        .with_max_pop_tracked_failed_challenges_per_source(4)?;
 
         let ch_a = [0xA1; 32];
         let ch_b = [0xB2; 32];
         let ch_c = [0xC3; 32];
-        let ca = verifier2.issue_spiffe_pop_challenge(&entropy, ch_a, 30)?;
-        let cb = verifier2.issue_spiffe_pop_challenge(&entropy, ch_b, 30)?;
-        let cc = verifier2.issue_spiffe_pop_challenge(&entropy, ch_c, 60)?;
-        let pa = SpiffeProofOfPossession {
-            challenge_nonce: *ca.challenge_nonce(),
-            channel_binding: *ca.channel_binding(),
-            issued_at_secs: ca.issued_at_secs(),
-            expires_at_secs: ca.expires_at_secs(),
-            challenge_mac: *ca.challenge_mac(),
-            signature: b"sig",
-        };
-        let pb = SpiffeProofOfPossession {
-            challenge_nonce: *cb.challenge_nonce(),
-            channel_binding: *cb.channel_binding(),
-            issued_at_secs: cb.issued_at_secs(),
-            expires_at_secs: cb.expires_at_secs(),
-            challenge_mac: *cb.challenge_mac(),
-            signature: b"sig",
-        };
-        let pc = SpiffeProofOfPossession {
-            challenge_nonce: *cc.challenge_nonce(),
-            channel_binding: *cc.channel_binding(),
-            issued_at_secs: cc.issued_at_secs(),
-            expires_at_secs: cc.expires_at_secs(),
-            challenge_mac: *cc.challenge_mac(),
-            signature: b"sig",
-        };
+        let src_a = SpiffeTransportSource::new([0xA0; 32])?;
+        let src_b = SpiffeTransportSource::new([0xB0; 32])?;
+        let src_c = SpiffeTransportSource::new([0xC0; 32])?;
+        let ca = verifier2.issue_spiffe_pop_challenge(&entropy, ch_a, src_a, 30)?;
+        let cb = verifier2.issue_spiffe_pop_challenge(&entropy, ch_b, src_b, 30)?;
+        let cc = verifier2.issue_spiffe_pop_challenge(&entropy, ch_c, src_c, 60)?;
+        let pa = SpiffeProofOfPossession::from_challenge(&ca, b"sig");
+        let pb = SpiffeProofOfPossession::from_challenge(&cb, b"sig");
+        let pc = SpiffeProofOfPossession::from_challenge(&cc, b"sig");
 
         // 1. Clean single success removes the tracker entry completely.
-        let mut ga_clean = verifier2.acquire_spiffe_pop_attempt_guard(&ch_a, pa, 100_000)?;
+        let mut ga_clean = verifier2.acquire_spiffe_pop_attempt_guard(&ch_a, src_a, pa, 100_000)?;
         ga_clean.mark_succeeded();
         drop(ga_clean);
         {
@@ -10202,7 +10558,7 @@ mod unit_tests {
 
         // 2. One dropped (failed) guard records failed_attempts == 1, in_flight == 0;
         //    a subsequent succeeding guard must preserve that failed_attempts entry.
-        let ga_fail = verifier2.acquire_spiffe_pop_attempt_guard(&ch_a, pa, 100_000)?;
+        let ga_fail = verifier2.acquire_spiffe_pop_attempt_guard(&ch_a, src_a, pa, 100_000)?;
         drop(ga_fail);
         {
             let state = verifier2
@@ -10212,7 +10568,8 @@ mod unit_tests {
             let entry = state.entries.get(&pa.challenge_nonce);
             assert!(entry.is_some_and(|e| e.failed_attempts == 1 && e.in_flight == 0));
         }
-        let mut ga_after_fail = verifier2.acquire_spiffe_pop_attempt_guard(&ch_a, pa, 100_000)?;
+        let mut ga_after_fail =
+            verifier2.acquire_spiffe_pop_attempt_guard(&ch_a, src_a, pa, 100_000)?;
         ga_after_fail.mark_succeeded();
         drop(ga_after_fail);
         {
@@ -10226,8 +10583,8 @@ mod unit_tests {
 
         // 3. Two concurrent guards on `cb`: marking the first succeeded (twice, idempotently)
         //    and dropping it leaves the entry present with in_flight == 1 and failed_attempts == 0.
-        let mut gb1 = verifier2.acquire_spiffe_pop_attempt_guard(&ch_b, pb, 100_000)?;
-        let mut gb2 = verifier2.acquire_spiffe_pop_attempt_guard(&ch_b, pb, 100_000)?;
+        let mut gb1 = verifier2.acquire_spiffe_pop_attempt_guard(&ch_b, src_b, pb, 100_000)?;
+        let mut gb2 = verifier2.acquire_spiffe_pop_attempt_guard(&ch_b, src_b, pb, 100_000)?;
         gb1.mark_succeeded();
         gb1.mark_succeeded();
         drop(gb1);
@@ -10243,8 +10600,12 @@ mod unit_tests {
         // 4. Pruning boundary: at `ca.expires_at_secs() - 1`, idle failed `ca` is still retained;
         //    at exact `ca.expires_at_secs()`, idle failed `ca` is pruned while live in-flight `cb`
         //    (same expiry) is retained because `in_flight > 0`.
-        let mut gc_before =
-            verifier2.acquire_spiffe_pop_attempt_guard(&ch_c, pc, ca.expires_at_secs() - 1)?;
+        let mut gc_before = verifier2.acquire_spiffe_pop_attempt_guard(
+            &ch_c,
+            src_c,
+            pc,
+            ca.expires_at_secs() - 1,
+        )?;
         gc_before.mark_succeeded();
         drop(gc_before);
         {
@@ -10256,7 +10617,7 @@ mod unit_tests {
             assert!(state.entries.contains_key(&pb.challenge_nonce));
         }
         let mut gc_at_exp =
-            verifier2.acquire_spiffe_pop_attempt_guard(&ch_c, pc, ca.expires_at_secs())?;
+            verifier2.acquire_spiffe_pop_attempt_guard(&ch_c, src_c, pc, ca.expires_at_secs())?;
         gc_at_exp.mark_succeeded();
         drop(gc_at_exp);
         {

@@ -64,6 +64,8 @@ const STORAGE_OBJECT_AAD_PREFIX: &[u8] = b"munio/secrets/storage-obj/01";
 const KEY_DESTRUCTION_APPROVAL_PREFIX: &[u8] = b"munio/secrets/key-destruction-approval/01";
 const MIN_DECRYPTION_FLOOR_APPROVAL_PREFIX: &[u8] =
     b"munio/secrets/min-decryption-floor-approval/01";
+const AUTHORITY_REVOCATION_FLOOR_APPROVAL_PREFIX: &[u8] =
+    b"munio/secrets/authority-revocation-floor-approval/01";
 const KEK_FINGERPRINT_PREFIX: &[u8] = b"munio/secrets/kek-fingerprint/01";
 const KEK_MATERIAL_FINGERPRINT_PREFIX: &[u8] = b"munio/secrets/kek-material-fingerprint/01";
 const CONSUMED_APPROVAL_IDS_DIGEST_PREFIX: &[u8] = b"munio/secrets/consumed-approval-ids/01";
@@ -674,6 +676,118 @@ pub fn encode_min_decryption_floor_approval_subject(
     out.extend_from_slice(&issued_at_secs.to_be_bytes());
     out.extend_from_slice(&expires_at_secs.to_be_bytes());
     Ok(out)
+}
+
+/// Encode the canonical domain-separated subject signed in
+/// [`SignatureDomain::CustodyAuthorityRegistration`] by the ring's pinned [`GovernanceTrustRoot`]
+/// to authorize advancing `min_authority_revocation_epoch` on a specific ring incarnation
+/// (`ring_instance_id` + `ring_genesis_fingerprint`) within a bounded validity window.
+///
+/// Uses a dedicated prefix distinct from [`encode_custody_authority_registration_subject`],
+/// [`encode_key_destruction_approval_subject`], and
+/// [`encode_min_decryption_floor_approval_subject`] so approvals cannot be replayed across
+/// governance ceremonies.
+///
+/// # Errors
+///
+/// Returns [`SecretsError::KeyRetirementUnapproved`] if inputs are malformed,
+/// `ring_genesis_fingerprint` is all-zero, `target_min_epoch` is zero, the validity window is
+/// outside `1..=86400` seconds, or length-prefixed encoding overflows.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Canonical authority revocation floor approval subject explicitly binds tenant, ring instance, genesis fingerprint, key, pinned governance trust root, target epoch, and validity window"
+)]
+pub fn encode_authority_revocation_floor_approval_subject(
+    tenant_id: &TenantId,
+    ring_instance_id: &str,
+    ring_genesis_fingerprint: Sha256Digest,
+    key_name: &str,
+    governance_root_binding: &GovernanceTrustRootBinding,
+    target_min_epoch: u64,
+    issued_at_secs: u64,
+    expires_at_secs: u64,
+) -> Result<Vec<u8>, SecretsError> {
+    if tenant_id.is_nil() || target_min_epoch == 0 {
+        return Err(SecretsError::KeyRetirementUnapproved(
+            "authority revocation floor approval requires non-nil tenant and target_min_epoch >= 1",
+        ));
+    }
+    if is_all_zero_ct(ring_genesis_fingerprint.as_bytes()) {
+        return Err(SecretsError::KeyRetirementUnapproved(
+            "authority revocation floor approval requires non-zero ring_genesis_fingerprint",
+        ));
+    }
+    validate_secret_path(ring_instance_id).map_err(|_| {
+        SecretsError::KeyRetirementUnapproved(
+            "authority revocation floor approval ring_instance_id is invalid",
+        )
+    })?;
+    validate_secret_path(key_name).map_err(|_| {
+        SecretsError::KeyRetirementUnapproved(
+            "authority revocation floor approval key_name is invalid",
+        )
+    })?;
+    if expires_at_secs <= issued_at_secs
+        || expires_at_secs.saturating_sub(issued_at_secs) > MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS
+    {
+        return Err(SecretsError::KeyRetirementUnapproved(
+            "authority revocation floor approval validity window must be within 1..=86400 seconds",
+        ));
+    }
+    let err = |_| {
+        SecretsError::KeyRetirementUnapproved(
+            "failed to encode authority revocation floor approval subject",
+        )
+    };
+    let mut out = Vec::new();
+    write_lp(&mut out, AUTHORITY_REVOCATION_FLOOR_APPROVAL_PREFIX).map_err(err)?;
+    write_lp(&mut out, tenant_id.as_str().as_bytes()).map_err(err)?;
+    write_lp(&mut out, ring_instance_id.as_bytes()).map_err(err)?;
+    out.extend_from_slice(ring_genesis_fingerprint.as_bytes());
+    write_lp(&mut out, key_name.as_bytes()).map_err(err)?;
+    out.extend_from_slice(&governance_root_binding.root_epoch().to_be_bytes());
+    write_lp(&mut out, governance_root_binding.keyset_digest().as_bytes()).map_err(err)?;
+    out.extend_from_slice(&target_min_epoch.to_be_bytes());
+    out.extend_from_slice(&issued_at_secs.to_be_bytes());
+    out.extend_from_slice(&expires_at_secs.to_be_bytes());
+    Ok(out)
+}
+
+/// Governance-signed attestation required before advancing a ring's
+/// `min_authority_revocation_epoch` via [`StorageKekRing::advance_min_authority_revocation_epoch`].
+///
+/// Requiring an authenticated signature from the ring's pinned [`GovernanceTrustRoot`] prevents
+/// any non-governance caller holding `&mut StorageKekRing` from unilaterally ratcheting the
+/// revocation floor past active approver epochs and wedging key-retirement ceremonies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityRevocationFloorApproval {
+    /// Approval issuance timestamp (Unix seconds).
+    pub issued_at_secs: u64,
+    /// Approval expiration timestamp (Unix seconds, exclusive).
+    pub expires_at_secs: u64,
+    /// Governance-root co-signature over [`encode_authority_revocation_floor_approval_subject`] in
+    /// [`SignatureDomain::CustodyAuthorityRegistration`].
+    pub governance_signature: CoSignatureEnvelope,
+}
+
+impl AuthorityRevocationFloorApproval {
+    /// Validate that structural prerequisites for advancing the authority revocation floor are met.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::KeyRetirementUnapproved`] if the validity window is outside
+    /// `1..=86400` seconds.
+    pub fn validate(&self) -> Result<(), SecretsError> {
+        if self.expires_at_secs <= self.issued_at_secs
+            || self.expires_at_secs.saturating_sub(self.issued_at_secs)
+                > MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS
+        {
+            return Err(SecretsError::KeyRetirementUnapproved(
+                "authority revocation floor approval validity window must be within 1..=86400 seconds",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Governance-verified, tenant-bound approver authority admitted by
@@ -2117,26 +2231,110 @@ impl StorageKekRing {
             .max(self.observed_clock_high_water_secs.load(Ordering::Acquire))
     }
 
-    /// Advance the ring's persisted monotonic minimum approver revocation epoch (`>= 1`) when
-    /// governance revokes an older approver authority epoch.
+    /// Advance the ring's persisted monotonic minimum approver revocation epoch (`>= 1`) once a
+    /// non-expired, cryptographically verified [`AuthorityRevocationFloorApproval`] signed by the
+    /// ring's pinned [`GovernanceTrustRoot`] in [`SignatureDomain::CustodyAuthorityRegistration`]
+    /// authorizes `next_min_epoch`.
     ///
     /// Callers MUST persist the updated [`Self::export_restore_anchor`] after advancing this floor
     /// so restarts enforce the new minimum epoch fail-closed.
     ///
+    /// # Recovery after advancing past provisioned approver authorities
+    ///
+    /// If governance advances `min_authority_revocation_epoch` above every currently provisioned
+    /// [`TenantKeyDestructionAuthority`], all retirement ceremonies (`set_min_decryption_version`,
+    /// `destroy_version`) fail closed until governance signs and registers a fresh
+    /// [`TenantKeyDestructionAuthority`] with `revocation_epoch >= min_authority_revocation_epoch`
+    /// under the same pinned [`GovernanceTrustRoot`].
+    ///
     /// # Errors
     ///
     /// Returns [`SecretsError::KeyRetirementUnapproved`] if `next_min_epoch` is zero or strictly
-    /// below the ring's current [`Self::min_authority_revocation_epoch`].
+    /// below [`Self::min_authority_revocation_epoch`], `trust_root` does not match the ring's
+    /// pinned [`GovernanceTrustRootBinding`], the governance root suite is not admitted for
+    /// `profile`, the trusted clock regresses or falls outside `approval`'s validity window, or
+    /// governance signature verification fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit governance trust-root, crypto profile, approval attestation, verifier, and clock inputs authenticate monotonic authority revocation floor advances"
+    )]
     pub fn advance_min_authority_revocation_epoch(
         &mut self,
         next_min_epoch: u64,
+        approval: &AuthorityRevocationFloorApproval,
+        trust_root: &GovernanceTrustRoot,
+        profile: CryptoProfile,
+        profile_epoch: u64,
+        selection: Option<&VerifiedProfileSelection>,
+        exception: Option<&VerifiedProfileException>,
+        observed_assurance_label: Option<AssuranceLabel>,
+        verifier: &dyn SignatureVerifier,
+        clock: &dyn TrustedClock,
     ) -> Result<(), SecretsError> {
+        approval.validate()?;
         if next_min_epoch == 0 || next_min_epoch < self.min_authority_revocation_epoch {
             return Err(SecretsError::KeyRetirementUnapproved(
                 "minimum approver revocation epoch cannot regress below persisted ring floor",
             ));
         }
+        if trust_root.binding() != self.governance_trust_root {
+            return Err(SecretsError::KeyRetirementUnapproved(
+                "authority revocation floor trust root does not match pinned ring governance trust root",
+            ));
+        }
+        if !governance_suite_admits_profile(trust_root.governance_suite(), profile) {
+            return Err(SecretsError::KeyRetirementUnapproved(
+                "governance trust root suite is not admitted for target crypto profile",
+            ));
+        }
+        let (now_secs, high_water_now) = self.observe_clock_secs(clock)?;
+        let effective_floor = self.monotonic_clock_floor_secs.max(high_water_now);
+        validate_ceremony_monotonic_floors(
+            next_min_epoch,
+            self.min_authority_revocation_epoch,
+            now_secs,
+            effective_floor,
+        )?;
+        if now_secs < approval.issued_at_secs || now_secs >= approval.expires_at_secs {
+            return Err(SecretsError::KeyRetirementUnapproved(
+                "authority revocation floor approval is expired or not yet valid",
+            ));
+        }
+        let expected_subject = encode_authority_revocation_floor_approval_subject(
+            &self.tenant_id,
+            &self.ring_instance_id,
+            self.ring_genesis_fingerprint,
+            &self.key_name,
+            &self.governance_trust_root,
+            next_min_epoch,
+            approval.issued_at_secs,
+            approval.expires_at_secs,
+        )?;
+        if approval.governance_signature.canonical_subject != expected_subject {
+            return Err(SecretsError::KeyRetirementUnapproved(
+                "authority revocation floor approval signature subject does not match ring and target epoch",
+            ));
+        }
+        verify_cosignature_envelope_with_policy(
+            &approval.governance_signature,
+            profile,
+            SignatureDomain::CustodyAuthorityRegistration,
+            trust_root.governance_suite(),
+            profile_epoch,
+            selection,
+            exception,
+            Some(&self.governance_trust_root),
+            observed_assurance_label,
+            trust_root.trusted_keys(),
+            verifier,
+        )
+        .map_err(|_| {
+            SecretsError::KeyRetirementUnapproved(
+                "authority revocation floor governance signature verification failed",
+            )
+        })?;
         self.min_authority_revocation_epoch = next_min_epoch;
+        self.monotonic_clock_floor_secs = self.monotonic_clock_floor_secs.max(now_secs);
         Ok(())
     }
 
