@@ -1895,6 +1895,11 @@ fn extract_container_image_from_cmd(words: &[String]) -> Option<Result<&str, Str
         .rsplit('/')
         .next()
         .unwrap_or("");
+    if matches!(cmd_base, "docker-compose" | "podman-compose") {
+        return Some(Err(
+            "unsupported-workflow-container-image-command".to_owned()
+        ));
+    }
     if !matches!(cmd_base, "docker" | "podman" | "nerdctl") {
         return None;
     }
@@ -1913,13 +1918,52 @@ fn extract_container_image_from_cmd(words: &[String]) -> Option<Result<&str, Str
             let _ = iter.next();
         }
     }
-    let subcmd = iter.next()?.as_str();
-    if subcmd == "image" {
-        if iter.next().map(String::as_str) != Some("pull") {
-            return None;
+    let subcmd = strip_matching_shell_quotes(iter.next()?.as_str());
+    match subcmd {
+        "run" | "create" | "pull" => {}
+        "container" => {
+            let Some(nested) = iter.next().map(|w| strip_matching_shell_quotes(w.as_str())) else {
+                return Some(Err(
+                    "unsupported-workflow-container-image-command".to_owned()
+                ));
+            };
+            match nested {
+                "run" | "create" => {}
+                "exec" | "logs" | "rm" | "start" | "stop" | "kill" | "restart" | "wait"
+                | "inspect" | "ls" | "ps" | "list" | "stats" | "top" | "port" | "diff"
+                | "pause" | "unpause" | "attach" | "cp" | "rename" | "prune" | "exists"
+                | "cleanup" => return None,
+                _ => {
+                    return Some(Err(
+                        "unsupported-workflow-container-image-command".to_owned()
+                    ));
+                }
+            }
         }
-    } else if !matches!(subcmd, "run" | "create" | "pull") {
-        return None;
+        "image" => {
+            let Some(nested) = iter.next().map(|w| strip_matching_shell_quotes(w.as_str())) else {
+                return Some(Err(
+                    "unsupported-workflow-container-image-command".to_owned()
+                ));
+            };
+            match nested {
+                "pull" => {}
+                "ls" | "list" | "rm" | "rmi" | "inspect" | "history" | "prune" | "exists"
+                | "tag" => return None,
+                _ => {
+                    return Some(Err(
+                        "unsupported-workflow-container-image-command".to_owned()
+                    ));
+                }
+            }
+        }
+        "build" | "buildx" | "builder" | "compose" | "service" | "stack" | "swarm" | "kube"
+        | "play" | "plugin" | "runlabel" | "import" | "load" | "pod" => {
+            return Some(Err(
+                "unsupported-workflow-container-image-command".to_owned()
+            ));
+        }
+        _ => return None,
     }
 
     while let Some(word) = iter.next() {
@@ -7301,6 +7345,78 @@ jobs:
             None
         );
         assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&[
+                "docker",
+                "container",
+                "run",
+                "--rm",
+                "-d",
+                &pinned_a,
+            ])),
+            Some(Ok(pinned_a.as_str()))
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&[
+                "docker",
+                "\"container\"",
+                "\"create\"",
+                "--name",
+                "pg",
+                &pinned_b,
+            ])),
+            Some(Ok(pinned_b.as_str()))
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&[
+                "podman",
+                "container",
+                "run",
+                "--rm",
+                &pinned_a,
+            ])),
+            Some(Ok(pinned_a.as_str()))
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&[
+                "podman",
+                "container",
+                "create",
+                &pinned_b,
+            ])),
+            Some(Ok(pinned_b.as_str()))
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&["docker", "container", "ls"])),
+            None
+        );
+        assert_eq!(
+            extract_container_image_from_cmd(&to_vec(&["podman", "container", "rm", "-f", "pg"])),
+            None
+        );
+        for unsupported in [
+            &["docker", "container"][..],
+            &["docker", "container", "runlabel", "postgres:16"][..],
+            &["podman", "container", "runlabel", "postgres:16"][..],
+            &["docker", "image"][..],
+            &["docker", "image", "build", "."][..],
+            &["docker", "build", "."][..],
+            &["docker", "buildx", "build", "."][..],
+            &["docker", "compose", "up", "-d"][..],
+            &["docker-compose", "up", "-d"][..],
+            &["podman-compose", "up", "-d"][..],
+            &["docker", "service", "create", "postgres:16"][..],
+            &["podman", "kube", "play", "pod.yaml"][..],
+            &["podman", "pod", "create"][..],
+        ] {
+            assert_eq!(
+                extract_container_image_from_cmd(&to_vec(unsupported)),
+                Some(Err(
+                    "unsupported-workflow-container-image-command".to_owned()
+                )),
+                "expected fail-closed rejection for {unsupported:?}"
+            );
+        }
+        assert_eq!(
             extract_container_image_from_cmd(&to_vec(&["docker", "-H", "unix:///tmp/d.sock"])),
             None
         );
@@ -7312,6 +7428,44 @@ jobs:
             extract_container_image_from_cmd(&to_vec(&["docker", "run", "--rm", "--"])),
             Some(Err("unpinned-workflow-container-image".to_owned()))
         );
+
+        // Management aliases for Docker and Podman run/create must reject mutable tags and accept
+        // digest-pinned images while preserving top-level controls.
+        for alias_cmd in [
+            format!("docker container run --rm -d {pinned_a}"),
+            format!("docker container create --name db {pinned_b}"),
+            format!("podman container run --rm -d {pinned_a}"),
+            format!("podman container create --name db {pinned_b}"),
+            format!("nerdctl container run --rm -d {pinned_a}"),
+            format!("nerdctl container create --name db {pinned_b}"),
+        ] {
+            let ok_yaml = format!(
+                "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: {alias_cmd}\n"
+            );
+            assert_eq!(
+                validate_workflow_container_image_pinning(&ok_yaml),
+                Ok(()),
+                "expected digest-pinned management alias to pass: {alias_cmd}"
+            );
+        }
+        for unpinned_alias_cmd in [
+            "docker container run --rm -d postgres:16-alpine",
+            "docker container create --name db postgres:16-alpine",
+            "podman container run --rm -d postgres:16-alpine",
+            "podman container create --name db postgres:16-alpine",
+            "nerdctl container run --rm -d postgres:16-alpine",
+            "nerdctl container create --name db postgres:16-alpine",
+            "docker compose up -d",
+            "podman kube play manifest.yml",
+        ] {
+            let bad_yaml = format!(
+                "name: CI\non:\n  push:\njobs:\n  pg:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: {unpinned_alias_cmd}\n"
+            );
+            assert!(
+                validate_workflow_container_image_pinning(&bad_yaml).is_err(),
+                "expected unpinned/unsupported alias command to fail closed: {unpinned_alias_cmd}"
+            );
+        }
 
         // Full workflow validation covering container/services YAML parsing branches & errors.
         let valid_complex_yaml = format!(

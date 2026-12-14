@@ -716,7 +716,7 @@ fn verify_negative_posture_mutations(
     assert_mutation_fails_posture(
         conn,
         "inherited BYPASSRLS on munio_app",
-        "CREATE ROLE test_bypass_parent NOLOGIN NOSUPERUSER BYPASSRLS; \
+        "CREATE ROLE test_bypass_parent NOLOGIN NOSUPERUSER BYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
          GRANT test_bypass_parent TO munio_app;",
         &[
             ("app_posture", &app_posture),
@@ -727,13 +727,68 @@ fn verify_negative_posture_mutations(
     assert_mutation_fails_posture(
         conn,
         "inherited BYPASSRLS on munio_resolver",
-        "CREATE ROLE test_bypass_res NOLOGIN NOSUPERUSER BYPASSRLS; \
+        "CREATE ROLE test_bypass_res NOLOGIN NOSUPERUSER BYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
          GRANT test_bypass_res TO munio_resolver;",
         &[
             ("role_disjointness", &disjoint),
             ("resolver_posture", &res_posture),
         ],
     )?;
+
+    // 1b. CREATEROLE, REPLICATION, and CREATEDB (direct + MEMBER-reachable parent on both
+    // runtime roles).
+    for (attr, parent_prefix) in [
+        ("CREATEROLE", "test_createrole"),
+        ("REPLICATION", "test_replication"),
+        ("CREATEDB", "test_createdb"),
+    ] {
+        assert_mutation_fails_posture(
+            conn,
+            &format!("direct {attr} on munio_app"),
+            &format!("ALTER ROLE munio_app {attr};"),
+            &[
+                ("app_posture", &app_posture),
+                ("role_disjointness", &disjoint),
+                ("resolver_posture", &res_posture),
+            ],
+        )?;
+        assert_mutation_fails_posture(
+            conn,
+            &format!("direct {attr} on munio_resolver"),
+            &format!("ALTER ROLE munio_resolver {attr};"),
+            &[
+                ("role_disjointness", &disjoint),
+                ("resolver_posture", &res_posture),
+            ],
+        )?;
+        assert_mutation_fails_posture(
+            conn,
+            &format!("inherited {attr} on munio_app"),
+            &format!(
+                "CREATE ROLE {parent_prefix}_app NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
+                 ALTER ROLE {parent_prefix}_app {attr}; \
+                 GRANT {parent_prefix}_app TO munio_app;"
+            ),
+            &[
+                ("app_posture", &app_posture),
+                ("role_disjointness", &disjoint),
+                ("resolver_posture", &res_posture),
+            ],
+        )?;
+        assert_mutation_fails_posture(
+            conn,
+            &format!("inherited {attr} on munio_resolver"),
+            &format!(
+                "CREATE ROLE {parent_prefix}_res NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
+                 ALTER ROLE {parent_prefix}_res {attr}; \
+                 GRANT {parent_prefix}_res TO munio_resolver;"
+            ),
+            &[
+                ("role_disjointness", &disjoint),
+                ("resolver_posture", &res_posture),
+            ],
+        )?;
+    }
 
     // 2. Owner-role membership (direct ownership + inherited membership in schema owner).
     assert_mutation_fails_posture(
@@ -1170,9 +1225,9 @@ fn live_postgres_rls_conformance() -> TestResult {
          DROP ROLE IF EXISTS munio_app; \
          DROP ROLE IF EXISTS munio_resolver; \
          DROP ROLE IF EXISTS munio_schema_owner; \
-         CREATE ROLE munio_schema_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; \
-         CREATE ROLE munio_app NOLOGIN NOSUPERUSER NOBYPASSRLS; \
-         CREATE ROLE munio_resolver NOLOGIN NOSUPERUSER NOBYPASSRLS; \
+         CREATE ROLE munio_schema_owner NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
+         CREATE ROLE munio_app NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
+         CREATE ROLE munio_resolver NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
          CREATE SCHEMA munio AUTHORIZATION munio_schema_owner; \
          REVOKE ALL ON SCHEMA munio FROM PUBLIC; \
          GRANT USAGE ON SCHEMA munio TO munio_app, munio_resolver; \

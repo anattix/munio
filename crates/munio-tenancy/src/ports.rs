@@ -12,7 +12,8 @@
 //!   [`DelegationRepository::get_delegation`]): invoked *before* transaction-local
 //!   [`munio_contracts::tenancy::ContextGucStatement`] bindings exist in order to authenticate and
 //!   resolve [`crate::identity::ResolvedTenantContext`]. Adapters MUST execute these lookups under
-//!   a dedicated **non-owner** `NOSUPERUSER NOBYPASSRLS` read-only resolver database role
+//!   a dedicated **non-owner** `NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`
+//!   read-only resolver database role
 //!   provisioned via [`munio_contracts::tenancy::ResolverRlsDdl`]:
 //!   1. **Self-contained table RLS activation & role disjointness:** every pre-resolution table
 //!      MUST enable and force row-level security (`ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL
@@ -53,7 +54,8 @@
 //!      against accidental execution as the table owner (noting that `FORCE ROW LEVEL SECURITY`
 //!      does not constrain PostgreSQL superusers or roles granted `BYPASSRLS`).
 //!   3. Runtime queries execute under a dedicated **non-owner** application role provisioned with
-//!      `NOSUPERUSER NOBYPASSRLS` and strictly disjoint from any resolver role.
+//!      `NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION` and strictly disjoint from
+//!      any resolver role.
 //!   4. An `AS RESTRICTIVE FOR ALL` tenant policy targets that application role with both `USING`
 //!      and explicit `WITH CHECK` bound to
 //!      [`munio_contracts::tenancy::RLS_RESTRICTIVE_TENANT_PREDICATE`], matching the explicitly
@@ -62,7 +64,8 @@
 //!      (restrictive policies alone deny all access in PostgreSQL).
 //!   6. Adapters verify live PostgreSQL catalog posture (table RLS flags, expected restrictive and
 //!      permissive policies and their exact normalized `USING`/`WITH CHECK` predicates via
-//!      `pg_catalog.pg_get_expr`, non-owner `NOSUPERUSER NOBYPASSRLS` application role, and
+//!      `pg_catalog.pg_get_expr`, non-owner
+//!      `NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION` application role, and
 //!      absence of effective `TRUNCATE`, `REFERENCES` — table or column — and `TRIGGER` grants
 //!      including grants via `PUBLIC` and inherited roles) using
 //!      [`munio_contracts::tenancy::TenantRlsDdl::rls_posture_check_sql`].
@@ -236,7 +239,8 @@ pub trait DelegationRepository {
 ///
 /// All methods MUST execute within an RLS-bound transaction matching `tenant_id` /
 /// `unit.tenant_id()` under the full PostgreSQL RLS deployment contract
-/// ([`munio_contracts::tenancy::TenantRlsDdl`] and a non-owner `NOSUPERUSER NOBYPASSRLS`
+/// ([`munio_contracts::tenancy::TenantRlsDdl`] and a non-owner
+/// `NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`
 /// application role). Persisted rows MUST be rehydrated through [`OrgUnit::restore`] and
 /// validated via [`OrgHierarchy::from_units`].
 pub trait OrgHierarchyRepository {
@@ -296,7 +300,8 @@ pub trait OrgHierarchyRepository {
 /// derived exclusively from a verified [`crate::identity::ResolvedTenantContext`] (never from an
 /// unverified aggregate field) matching `tenant_id` / `site.tenant_id()`, under the full
 /// PostgreSQL RLS deployment contract ([`munio_contracts::tenancy::TenantRlsDdl`] and a non-owner
-/// `NOSUPERUSER NOBYPASSRLS` application role without effective `TRUNCATE`, `REFERENCES`, or
+/// `NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION` application role without
+/// effective `TRUNCATE`, `REFERENCES`, or
 /// `TRIGGER` grants). Persisted rows MUST be rehydrated through [`Site::restore`].
 pub trait SiteRepository {
     /// List all sites owned by `tenant_id`.
@@ -1815,7 +1820,12 @@ mod tests {
             assert!(posture_sql.ends_with("), false) AS role_posture_valid;"));
             assert!(posture_sql.contains("pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER')"));
             assert!(posture_sql.contains("pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER')"));
-            assert!(posture_sql.contains("(p.rolsuper OR p.rolbypassrls)"));
+            assert!(posture_sql.contains(
+                "NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication"
+            ));
+            assert!(posture_sql.contains(
+                "(p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication)"
+            ));
             assert!(posture_sql.contains("pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER')"));
             assert!(posture_sql.contains("pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')"));
             assert!(posture_sql.contains("c.relowner <> r.oid AND c.relowner <> a.oid"));
@@ -1824,6 +1834,12 @@ mod tests {
             assert!(posture_sql.contains(&format!("n.nspname = '{}'", ddl.schema())));
             assert!(posture_sql.contains(&format!("c.relname = '{}'", ddl.table())));
             let rls_posture_sql = ddl.rls_posture_check_sql();
+            assert!(rls_posture_sql.contains(
+                "NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication"
+            ));
+            assert!(rls_posture_sql.contains(
+                "(p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication)"
+            ));
             assert!(rls_posture_sql.contains("c.relrowsecurity"));
             assert!(rls_posture_sql.contains("c.relforcerowsecurity"));
             assert!(rls_posture_sql.contains(ddl.restrictive_policy_name()));
@@ -1852,6 +1868,12 @@ mod tests {
         }
         for app_ddl in [&tenants_app_ddl, &bindings_app_ddl, &delegations_app_ddl] {
             let app_posture_sql = app_ddl.rls_posture_check_sql();
+            assert!(app_posture_sql.contains(
+                "NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication"
+            ));
+            assert!(app_posture_sql.contains(
+                "(p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication)"
+            ));
             assert!(app_posture_sql.contains("c.relrowsecurity"));
             assert!(app_posture_sql.contains("c.relforcerowsecurity"));
             assert!(app_posture_sql.contains(app_ddl.restrictive_policy_name()));

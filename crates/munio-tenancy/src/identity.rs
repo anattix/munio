@@ -1594,8 +1594,21 @@ pub struct TenantResolutionRequest {
 /// Resolved, fail-closed tenant execution context ready to bind into transaction-local GUCs.
 ///
 /// Retains the issuer-and-subject-qualified identity (`principal_issuer`, `principal_subject`),
-/// optional `delegation_id`, AND the exact authorized `authorized_action` and
-/// `authorized_org_unit` evaluated during [`resolve_tenant_context`].
+/// optional `delegation_id`, [`ResolutionGrant`] provenance, and the request's bound
+/// `authorized_action` and `authorized_org_unit` evaluated during [`resolve_tenant_context`].
+///
+/// # Direct Binding vs Delegation Action Authorization
+///
+/// - When [`Self::grant`] is [`ResolutionGrant::Delegated`], [`resolve_tenant_context`] has
+///   already verified that `authorized_action` is permitted by the active [`Delegation`] (via
+///   [`Delegation::validate_for`]) in addition to tenant and organisational-unit scope.
+/// - When [`Self::grant`] is [`ResolutionGrant::DirectBinding`], [`resolve_tenant_context`]
+///   verifies identity, tenant lifecycle, direct tenant membership, and organisational-unit scope
+///   and binds `request.action` into `authorized_action` so the context cannot be silently reused
+///   for a different action, **without** checking RBAC/ABAC action entitlement for that directly
+///   bound principal. Downstream handlers MUST independently authorize `authorized_action` through
+///   the application authorization port whenever [`Self::grant`] is
+///   [`ResolutionGrant::DirectBinding`].
 ///
 /// # Tenant-Granular RLS vs Action / Organisational-Unit Enforcement
 ///
@@ -1604,8 +1617,9 @@ pub struct TenantResolutionRequest {
 /// Because PostgreSQL RLS rows are partitioned by `tenant_id` rather than per-request action or
 /// organisational unit, downstream handlers and repositories MUST enforce action-level and
 /// organisational-unit-level scope in the application layer using [`Self::authorized_action`],
-/// [`Self::authorized_org_unit`], and [`Self::ensure_authorized_scope`] and MUST NEVER reuse a
-/// [`ResolvedTenantContext`] across a different action or target organisational unit.
+/// [`Self::authorized_org_unit`], [`Self::grant`], and [`Self::ensure_authorized_scope`] and MUST
+/// NEVER reuse a [`ResolvedTenantContext`] across a different action or target organisational
+/// unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTenantContext {
     tenant_id: TenantId,
@@ -1652,7 +1666,12 @@ impl ResolvedTenantContext {
         self.delegation_id.as_ref()
     }
 
-    /// Return the exact [`ActionScope`] bound when this context was resolved.
+    /// Return the [`ActionScope`] bound to this context when [`resolve_tenant_context`] ran.
+    ///
+    /// For [`ResolutionGrant::Delegated`], this action was explicitly checked against the
+    /// delegation's granted actions. For [`ResolutionGrant::DirectBinding`], this records the
+    /// requested action bound to the context to prevent cross-action reuse, and callers MUST still
+    /// verify the principal's action entitlement through the application authorization port.
     #[must_use]
     pub const fn authorized_action(&self) -> &ActionScope {
         &self.authorized_action
@@ -1665,11 +1684,16 @@ impl ResolvedTenantContext {
     }
 
     /// Verify that a downstream operation targets the exact `(action, target_org_unit)` scope
-    /// authorized when this [`ResolvedTenantContext`] was resolved.
+    /// bound when this [`ResolvedTenantContext`] was resolved.
     ///
     /// Downstream handlers and repository adapters MUST invoke this guard before executing
-    /// action-scoped or organisational-unit-scoped queries so a delegated or OU-scoped context
-    /// cannot be reused across a different action or organisational unit within the same tenant.
+    /// action-scoped or organisational-unit-scoped queries so a context cannot be reused across a
+    /// different action or organisational unit within the same tenant.
+    ///
+    /// Note that for [`ResolutionGrant::DirectBinding`], this guard confirms scope consistency
+    /// against the bound request action rather than establishing RBAC/ABAC action entitlement;
+    /// callers MUST inspect [`Self::grant`] and enforce action authorization through the
+    /// application authorization port before executing privileged operations.
     ///
     /// # Errors
     ///
@@ -1705,7 +1729,13 @@ impl ResolvedTenantContext {
         self.recovery_generation
     }
 
-    /// Return the resolution grant metadata.
+    /// Return the [`ResolutionGrant`] provenance establishing how this context was authorized.
+    ///
+    /// Callers MUST inspect this value to distinguish [`ResolutionGrant::Delegated`] (where
+    /// action scope was validated against the delegation's allowlist) from
+    /// [`ResolutionGrant::DirectBinding`] (where tenant membership and organisational-unit scope
+    /// were validated, and application-layer action authorization must still be enforced via the
+    /// authorization port).
     #[must_use]
     pub const fn grant(&self) -> &ResolutionGrant {
         &self.grant
