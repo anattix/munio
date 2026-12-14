@@ -128,11 +128,13 @@ pub use repository::{
     MAX_CONSUMED_ADJUDICATIONS_PER_TENANT, MAX_CONSUMED_OVERRIDES_PER_TENANT,
     MAX_HISTORY_PER_ASSET, MAX_OBSERVATION_AGE_SECS, MAX_OUTBOX_EVENTS_PER_TENANT,
     MAX_QUERY_OUTBOX_EVENTS_PER_TENANT, MAX_RELATIONSHIPS_PER_TENANT,
-    MAX_SAFETY_ASSERTIONS_PER_ASSET, MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET,
-    MAX_SAFETY_AUTHORITY_HISTORY_PER_TENANT, MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS,
-    MergeAdjudicationRequest, MergeSafetyReconciliation, SafetyProfileAdjudication,
-    SafetyProfileUpdateRequest, SplitAdjudicationRequest, SystemTrustedClock,
-    TenantSafetyAuthoritiesUpdateRequest, TenantSafetyAuthorityHistoryEntry, TrustedInventoryClock,
+    MAX_SAFETY_ASSERTION_WATERMARKS_PER_ASSET,
+    MAX_SAFETY_ASSERTION_WATERMARKS_PER_ISSUER_PER_ASSET, MAX_SAFETY_ASSERTIONS_PER_ASSET,
+    MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET, MAX_SAFETY_AUTHORITY_HISTORY_PER_TENANT,
+    MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS, MergeAdjudicationRequest,
+    MergeSafetyReconciliation, SafetyProfileAdjudication, SafetyProfileUpdateRequest,
+    SplitAdjudicationRequest, SystemTrustedClock, TenantSafetyAuthoritiesUpdateRequest,
+    TenantSafetyAuthorityHistoryEntry, TrustedInventoryClock,
 };
 pub use safety::{
     AdditionalSourcePolicy, AuthenticatedRequester, DOMAIN_SAFETY_AUTHORITIES_SHA256,

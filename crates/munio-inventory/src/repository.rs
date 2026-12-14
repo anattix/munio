@@ -35,12 +35,13 @@ use crate::identity::{
     validate_canonical_token, validate_printable_bounded,
 };
 use crate::safety::{
-    AuthenticatedRequester, DeviceSafetyProfile, SafetyEvaluationRequest,
-    VerifiedMergeAdjudication, VerifiedQuarantineClearanceAdjudication, VerifiedSafetyAssertion,
-    VerifiedSafetyAssertionClearanceAdjudication, VerifiedSafetyProfileAdjudication,
-    VerifiedTenantSafetyAuthorityAdjudication, adjudication_window_valid,
-    canonical_safety_authorities_digest, evaluate_profile_safety_with_assertions,
-    safety_profile_update_requires_adjudication, safety_profile_update_requires_tenant_authority,
+    AuthenticatedRequester, DeviceSafetyProfile, MAX_SAFETY_ASSERTION_TTL_SECS, SafetyAssertion,
+    SafetyEvaluationRequest, VerifiedMergeAdjudication, VerifiedQuarantineClearanceAdjudication,
+    VerifiedSafetyAssertion, VerifiedSafetyAssertionClearanceAdjudication,
+    VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
+    adjudication_window_valid, canonical_safety_authorities_digest,
+    evaluate_profile_safety_with_assertions, safety_profile_update_requires_adjudication,
+    safety_profile_update_requires_tenant_authority,
 };
 pub use crate::safety::{
     MergeAdjudication, QuarantineClearanceAdjudication, SafetyAssertionClearanceAdjudication,
@@ -80,6 +81,12 @@ pub const MAX_SAFETY_ASSERTIONS_PER_ASSET: usize = 256;
 /// Maximum number of distinct `(property, issuer, source_id)` safety assertion keys retained per
 /// authorized issuer on a single asset so no single issuer can monopolize asset capacity.
 pub const MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET: usize = 32;
+/// Maximum number of per-asset `(property, issuer, source_id)` safety assertion supersession and
+/// clearance watermarks retained in memory.
+pub const MAX_SAFETY_ASSERTION_WATERMARKS_PER_ASSET: usize = 1_024;
+/// Maximum number of per-issuer `(property, issuer, source_id)` safety assertion supersession and
+/// clearance watermarks retained on a single asset.
+pub const MAX_SAFETY_ASSERTION_WATERMARKS_PER_ISSUER_PER_ASSET: usize = 128;
 /// Maximum number of consumed one-shot safety override identifiers retained per tenant for replay
 /// prevention.
 pub const MAX_CONSUMED_OVERRIDES_PER_TENANT: usize = 65_536;
@@ -88,6 +95,100 @@ pub const MAX_CONSUMED_OVERRIDES_PER_TENANT: usize = 65_536;
 pub const MAX_OBSERVATION_AGE_SECS: u64 = 86_400;
 
 type SafetyAssertionKey = (SafetyProperty, PrincipalId, String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SafetyAssertionWatermark {
+    latest_observed_at_unix: u64,
+    latest_strictness: u8,
+    latest_expires_at_unix: u64,
+    protect_against_replay: bool,
+    cleared_through_observed_at_unix: Option<u64>,
+    retain_until_unix: u64,
+}
+
+impl SafetyAssertionWatermark {
+    const fn retention_horizon(observed_at_unix: u64) -> u64 {
+        observed_at_unix.saturating_add(MAX_SAFETY_ASSERTION_TTL_SECS)
+    }
+
+    const fn from_assertion(assertion: &SafetyAssertion) -> Self {
+        Self {
+            latest_observed_at_unix: assertion.observed_at_unix,
+            latest_strictness: safety_value_strictness(assertion.value),
+            latest_expires_at_unix: assertion.expires_at_unix,
+            protect_against_replay: !matches!(assertion.value, SafetyValue::Safe),
+            cleared_through_observed_at_unix: None,
+            retain_until_unix: Self::retention_horizon(assertion.observed_at_unix),
+        }
+    }
+
+    fn check_candidate(
+        &self,
+        candidate: &VerifiedSafetyAssertion,
+        live_existing: Option<&VerifiedSafetyAssertion>,
+    ) -> Result<(), &'static str> {
+        let inner = candidate.assertion();
+        if self
+            .cleared_through_observed_at_unix
+            .is_some_and(|cleared_at| inner.observed_at_unix <= cleared_at)
+        {
+            return Err(
+                "safety assertion was retired by a cleared veto for the same property, issuer, and source",
+            );
+        }
+        if inner.observed_at_unix < self.latest_observed_at_unix {
+            return Err(
+                "safety assertion is older than the latest observed reading for the same property, issuer, and source",
+            );
+        }
+        if inner.observed_at_unix == self.latest_observed_at_unix {
+            if live_existing == Some(candidate) {
+                return Ok(());
+            }
+            let cand_strict = safety_value_strictness(inner.value);
+            if cand_strict < self.latest_strictness
+                || (cand_strict == self.latest_strictness
+                    && inner.expires_at_unix < self.latest_expires_at_unix)
+            {
+                return Err(
+                    "conflicting same-timestamp safety assertion cannot weaken or shorten an existing or retired reading",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn record_ingested(&mut self, assertion: &SafetyAssertion) {
+        let strictness = safety_value_strictness(assertion.value);
+        if assertion.observed_at_unix > self.latest_observed_at_unix {
+            self.latest_observed_at_unix = assertion.observed_at_unix;
+            self.latest_strictness = strictness;
+            self.latest_expires_at_unix = assertion.expires_at_unix;
+        } else if assertion.observed_at_unix == self.latest_observed_at_unix {
+            if strictness > self.latest_strictness {
+                self.latest_strictness = strictness;
+                self.latest_expires_at_unix = assertion.expires_at_unix;
+            } else if strictness == self.latest_strictness {
+                self.latest_expires_at_unix =
+                    self.latest_expires_at_unix.max(assertion.expires_at_unix);
+            }
+        }
+        if !matches!(assertion.value, SafetyValue::Safe) {
+            self.protect_against_replay = true;
+        }
+        self.retain_until_unix = self
+            .retain_until_unix
+            .max(Self::retention_horizon(assertion.observed_at_unix));
+    }
+
+    fn record_cleared(&mut self, observed_at_unix: u64) {
+        self.protect_against_replay = true;
+        self.cleared_through_observed_at_unix = Some(
+            self.cleared_through_observed_at_unix
+                .map_or(observed_at_unix, |prev| prev.max(observed_at_unix)),
+        );
+    }
+}
 
 const fn safety_value_strictness(value: SafetyValue) -> u8 {
     match value {
@@ -550,8 +651,8 @@ pub trait InventoryRepository {
         asset_id: &AssetId,
     ) -> Result<Option<Asset>, InventoryError>;
 
-    /// Fetch an unforgeable [`StoredAssetView`] proving the asset was retrieved from repository
-    /// storage for use in query evaluation and OCSF evidence projection.
+    /// Fetch a repository-constructed [`StoredAssetView`] proving the asset was retrieved from
+    /// repository storage for use in query evaluation and OCSF evidence projection.
     ///
     /// # Errors
     ///
@@ -764,17 +865,22 @@ pub trait InventoryRepository {
     /// [`MAX_SAFETY_ASSERTIONS_PER_ASSET`] overall. A strictly newer verified assertion from the
     /// exact same `(property, issuer, source_id)` supersedes the prior reading from that source;
     /// neither age pruning nor capacity pressure ever evicts an unexpired veto (`Unsafe` or
-    /// `Unknown`). During [`Self::evaluate_asset_safety`], all retained assertions for the asset
-    /// are automatically reconciled alongside any additive assertions supplied on the request so
-    /// callers cannot bypass active vetoes by omitting them.
+    /// `Unknown`). The repository also retains per-asset, per-`(property, issuer, source_id)`
+    /// supersession and clearance watermarks (bounded by
+    /// [`MAX_SAFETY_ASSERTION_WATERMARKS_PER_ISSUER_PER_ASSET`] and
+    /// [`MAX_SAFETY_ASSERTION_WATERMARKS_PER_ASSET`]) through the maximum validity horizon of any
+    /// retired reading so older or weaker witnesses cannot be re-ingested after veto expiry or
+    /// governed clearance. During [`Self::evaluate_asset_safety`], all retained assertions for the
+    /// asset are automatically reconciled alongside any additive assertions supplied on the
+    /// request, while retired request assertions are rejected fail-closed.
     ///
     /// # Errors
     ///
     /// Returns [`InventoryError`] if the asset is missing, quarantined, or inactive, if the
     /// issuer is unauthorized for the asset/property, if the assertion is expired, future-skewed,
-    /// older than the latest reading for the same `(property, issuer, source_id)`, attempts to
-    /// weaken a same-timestamp veto, or if per-issuer or asset-wide assertion capacity is
-    /// saturated with non-evictable vetoes.
+    /// retired by a newer or cleared reading for the same `(property, issuer, source_id)`,
+    /// attempts to weaken a same-timestamp reading, or if per-issuer or asset-wide assertion or
+    /// protected watermark capacity is saturated.
     fn ingest_safety_assertion(
         &mut self,
         assertion: VerifiedSafetyAssertion,
@@ -784,9 +890,12 @@ pub trait InventoryRepository {
     /// authorized, single-use governance adjudication bound to the tenant, asset, assertion key,
     /// observed timestamp, expected veto value, and hazard-resolved evidence reference.
     ///
-    /// Clearing removes only the matched retained veto and never fabricates a `Safe` reading;
-    /// the property remains unattested (`Unknown`) until fresh authorized `Safe` evidence is
-    /// ingested. Emits [`InventoryDomainEventKind::SafetyAssertionCleared`].
+    /// Clearing removes only the matched retained veto, advances the key's clearance watermark so
+    /// no reading at `observed_at_unix <= cleared_observed_at_unix` can be replayed via either
+    /// [`Self::ingest_safety_assertion`] or [`Self::evaluate_asset_safety`], and never fabricates
+    /// a `Safe` reading; the property remains unattested (`Unknown`) until strictly newer
+    /// authorized `Safe` evidence is provided. Emits
+    /// [`InventoryDomainEventKind::SafetyAssertionCleared`].
     ///
     /// # Errors
     ///
@@ -816,15 +925,21 @@ pub trait InventoryRepository {
     /// Unprofiled active assets fail closed as [`DeviceCriticality::Unknown`]. Persisted
     /// [`VerifiedSafetyAssertion`] records stored via [`Self::ingest_safety_assertion`] are
     /// merged automatically with `request.assertions` so omitted vetoes cannot be bypassed.
-    /// Any presented one-shot [`crate::safety::VerifiedSafetyOverride`] is checked against
-    /// per-tenant replay sets and atomically consumed (both `override_id` and
+    /// Every assertion in `request.assertions` targeting this asset is validated against both the
+    /// repository's per-`(property, issuer, source_id)` supersession/clearance watermarks and
+    /// intra-request supersession so previously superseded or cleared readings (including older
+    /// `Safe` witnesses still within their age and expiry bounds after veto clearance or expiry)
+    /// are rejected fail-closed with [`InventoryError::AdjudicationConflict`] without consuming
+    /// any presented override. Any presented one-shot [`crate::safety::VerifiedSafetyOverride`]
+    /// is checked against per-tenant replay sets and atomically consumed (both `override_id` and
     /// `auth_evidence_ref`) only when the override is actually required and used to authorize
     /// [`SafetyDecision::Allow`] (intrusive action on a passive-only-default criticality).
     ///
     /// # Errors
     ///
     /// Returns [`InventoryError`] if the asset is missing, quarantined, or inactive, if
-    /// requester tenant binding or request validation fails, if a presented override or its
+    /// requester tenant binding or request validation fails, if `request.assertions` contains a
+    /// superseded, weakened, or cleared reading for this asset, if a presented override or its
     /// authentication reference was already consumed, or if replay-tracking capacity is full.
     fn evaluate_asset_safety(
         &mut self,
@@ -973,6 +1088,8 @@ struct TenantInventoryState {
     safety_profiles: BTreeMap<AssetId, DeviceSafetyProfile>,
     safety_profile_revisions: BTreeMap<AssetId, u64>,
     safety_assertions: BTreeMap<AssetId, BTreeMap<SafetyAssertionKey, VerifiedSafetyAssertion>>,
+    safety_assertion_watermarks:
+        BTreeMap<AssetId, BTreeMap<SafetyAssertionKey, SafetyAssertionWatermark>>,
     consumed_adjudication_ids: BTreeMap<String, u64>,
     consumed_adjudication_auth_refs: BTreeMap<String, u64>,
     consumed_override_ids: BTreeMap<String, u64>,
@@ -1060,6 +1177,153 @@ impl TenantInventoryState {
                 assertion.expires_at_unix > trusted_now && assertion.value != SafetyValue::Safe
             })
         })
+    }
+
+    fn prune_expired_safety_state(&mut self, asset_id: &AssetId, trusted_now: u64) {
+        if let Some(entries) = self.safety_assertions.get_mut(asset_id) {
+            entries.retain(|_, stored| stored.assertion().expires_at_unix > trusted_now);
+        }
+        if let Some(watermarks) = self.safety_assertion_watermarks.get_mut(asset_id) {
+            watermarks.retain(|_, wm| wm.retain_until_unix > trusted_now);
+        }
+    }
+
+    fn plan_safety_watermark_eviction(
+        &self,
+        asset_id: &AssetId,
+        key: &SafetyAssertionKey,
+        issuer: &PrincipalId,
+    ) -> Result<Option<SafetyAssertionKey>, InventoryError> {
+        let live_entries = self.safety_assertions.get(asset_id);
+        let Some(watermarks) = self.safety_assertion_watermarks.get(asset_id) else {
+            return Ok(None);
+        };
+        if watermarks.contains_key(key) {
+            return Ok(None);
+        }
+
+        let issuer_count = watermarks
+            .keys()
+            .filter(|(_, existing_issuer, _)| existing_issuer == issuer)
+            .count();
+        if issuer_count >= MAX_SAFETY_ASSERTION_WATERMARKS_PER_ISSUER_PER_ASSET {
+            let evict_key = watermarks
+                .iter()
+                .filter(|(k, wm)| {
+                    &k.1 == issuer
+                        && !wm.protect_against_replay
+                        && !live_entries.is_some_and(|entries| entries.contains_key(*k))
+                })
+                .min_by_key(|(k, wm)| (wm.retain_until_unix, *k))
+                .map(|(k, _)| k.clone());
+            let Some(evict_key) = evict_key else {
+                return Err(InventoryError::LimitExceeded {
+                    limit: "asset.safety_assertion_watermarks_per_issuer",
+                    max: MAX_SAFETY_ASSERTION_WATERMARKS_PER_ISSUER_PER_ASSET,
+                    found: issuer_count.saturating_add(1),
+                });
+            };
+            return Ok(Some(evict_key));
+        }
+
+        if watermarks.len() >= MAX_SAFETY_ASSERTION_WATERMARKS_PER_ASSET {
+            let evict_key = watermarks
+                .iter()
+                .filter(|(k, wm)| {
+                    !wm.protect_against_replay
+                        && !live_entries.is_some_and(|entries| entries.contains_key(*k))
+                })
+                .min_by_key(|(k, wm)| (wm.retain_until_unix, *k))
+                .map(|(k, _)| k.clone());
+            let Some(evict_key) = evict_key else {
+                return Err(InventoryError::LimitExceeded {
+                    limit: "asset.safety_assertion_watermarks",
+                    max: MAX_SAFETY_ASSERTION_WATERMARKS_PER_ASSET,
+                    found: watermarks.len().saturating_add(1),
+                });
+            };
+            return Ok(Some(evict_key));
+        }
+        Ok(None)
+    }
+
+    fn record_ingested_safety_watermark(
+        &mut self,
+        asset_id: AssetId,
+        key: SafetyAssertionKey,
+        assertion: &SafetyAssertion,
+        evict_key: Option<SafetyAssertionKey>,
+    ) {
+        let watermarks = self
+            .safety_assertion_watermarks
+            .entry(asset_id)
+            .or_default();
+        if let Some(evict) = evict_key {
+            watermarks.remove(&evict);
+        }
+        watermarks
+            .entry(key)
+            .and_modify(|wm| wm.record_ingested(assertion))
+            .or_insert_with(|| SafetyAssertionWatermark::from_assertion(assertion));
+    }
+
+    fn record_cleared_safety_watermark(
+        &mut self,
+        asset_id: &AssetId,
+        key: &SafetyAssertionKey,
+        observed_at_unix: u64,
+    ) {
+        if let Some(wm) = self
+            .safety_assertion_watermarks
+            .get_mut(asset_id)
+            .and_then(|map| map.get_mut(key))
+        {
+            wm.record_cleared(observed_at_unix);
+        }
+    }
+
+    fn validate_request_safety_assertions(
+        &self,
+        tenant_id: &TenantId,
+        asset_id: &AssetId,
+        request_assertions: &[VerifiedSafetyAssertion],
+    ) -> Result<(), InventoryError> {
+        let live_entries = self.safety_assertions.get(asset_id);
+        let persisted_watermarks = self.safety_assertion_watermarks.get(asset_id);
+        let mut target_assertions: Vec<(SafetyAssertionKey, &VerifiedSafetyAssertion)> = Vec::new();
+        let mut request_watermarks: BTreeMap<SafetyAssertionKey, SafetyAssertionWatermark> =
+            BTreeMap::new();
+
+        for candidate in request_assertions {
+            let inner = candidate.assertion();
+            if &inner.tenant_id != tenant_id || &inner.asset_id != asset_id {
+                continue;
+            }
+            let key: SafetyAssertionKey = (
+                inner.property,
+                inner.issuer.clone(),
+                inner.source_id.clone(),
+            );
+            if let Some(wm) = persisted_watermarks.and_then(|map| map.get(&key)) {
+                let live_existing = live_entries.and_then(|map| map.get(&key));
+                wm.check_candidate(candidate, live_existing)
+                    .map_err(InventoryError::AdjudicationConflict)?;
+            }
+            request_watermarks
+                .entry(key.clone())
+                .and_modify(|wm| wm.record_ingested(inner))
+                .or_insert_with(|| SafetyAssertionWatermark::from_assertion(inner));
+            target_assertions.push((key, candidate));
+        }
+
+        for (key, candidate) in target_assertions {
+            if let Some(req_wm) = request_watermarks.get(&key) {
+                req_wm
+                    .check_candidate(candidate, None)
+                    .map_err(InventoryError::AdjudicationConflict)?;
+            }
+        }
+        Ok(())
     }
 
     fn check_query_outbox_capacity(&self, adding: usize) -> Result<(), InventoryError> {
@@ -4581,34 +4845,36 @@ impl InventoryRepository for InMemoryInventoryStore {
             .safety_profiles
             .get(&asset_id)
             .map(|profile| profile.max_assertion_age_secs);
-        let entries = state.safety_assertions.entry(asset_id).or_default();
-        entries.retain(|_, stored| stored.assertion().expires_at_unix > trusted_now);
+        state.prune_expired_safety_state(&asset_id, trusted_now);
 
-        if let Some(existing) = entries.get(&key) {
-            let ex = existing.assertion();
-            if inner.observed_at_unix < ex.observed_at_unix {
-                return Err(InventoryError::AdjudicationConflict(
-                    "safety assertion is older than the latest retained reading for the same property, issuer, and source",
-                ));
+        let existing_live = state
+            .safety_assertions
+            .get(&asset_id)
+            .and_then(|entries| entries.get(&key));
+        if let Some(wm) = state
+            .safety_assertion_watermarks
+            .get(&asset_id)
+            .and_then(|map| map.get(&key))
+        {
+            wm.check_candidate(&assertion, existing_live)
+                .map_err(InventoryError::AdjudicationConflict)?;
+        }
+
+        if let Some(existing) = existing_live {
+            if existing == &assertion {
+                return Ok(());
             }
-            if inner.observed_at_unix == ex.observed_at_unix {
-                if existing == &assertion {
-                    return Ok(());
-                }
-                let new_strict = safety_value_strictness(inner.value);
-                let ex_strict = safety_value_strictness(ex.value);
-                if new_strict < ex_strict
-                    || (new_strict == ex_strict && inner.expires_at_unix < ex.expires_at_unix)
-                {
-                    return Err(InventoryError::AdjudicationConflict(
-                        "conflicting same-timestamp safety assertion cannot weaken or shorten an existing retained assertion",
-                    ));
-                }
+            let assertion_inner = assertion.assertion().clone();
+            if let Some(entries) = state.safety_assertions.get_mut(&asset_id) {
+                entries.insert(key.clone(), assertion);
             }
-            entries.insert(key, assertion);
+            state.record_ingested_safety_watermark(asset_id, key, &assertion_inner, None);
             return Ok(());
         }
 
+        let watermark_evict_key = state.plan_safety_watermark_eviction(&asset_id, &key, &issuer)?;
+
+        let entries = state.safety_assertions.entry(asset_id.clone()).or_default();
         let issuer_count = entries
             .keys()
             .filter(|(_, existing_issuer, _)| existing_issuer == &issuer)
@@ -4672,7 +4938,14 @@ impl InventoryRepository for InMemoryInventoryStore {
             }
         }
 
-        entries.insert(key, assertion);
+        let assertion_inner = assertion.assertion().clone();
+        entries.insert(key.clone(), assertion);
+        state.record_ingested_safety_watermark(
+            asset_id,
+            key,
+            &assertion_inner,
+            watermark_evict_key,
+        );
         Ok(())
     }
 
@@ -4797,6 +5070,11 @@ impl InventoryRepository for InMemoryInventoryStore {
         if let Some(entries) = state.safety_assertions.get_mut(&request.asset_id) {
             entries.remove(&key);
         }
+        state.record_cleared_safety_watermark(
+            &request.asset_id,
+            &key,
+            removed.assertion().observed_at_unix,
+        );
         state.record_history(
             &request.asset_id,
             IdentityHistoryAction::SafetyAssertionCleared,
@@ -4867,6 +5145,12 @@ impl InventoryRepository for InMemoryInventoryStore {
         }
 
         state.prune_expired_overrides(trusted_now);
+        state.prune_expired_safety_state(request.asset_id, trusted_now);
+        state.validate_request_safety_assertions(
+            request.tenant_id,
+            request.asset_id,
+            request.assertions,
+        )?;
         let override_may_be_used = request.intrusion == ActionIntrusion::Intrusive
             && state
                 .safety_profiles

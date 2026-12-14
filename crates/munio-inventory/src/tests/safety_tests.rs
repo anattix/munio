@@ -7515,3 +7515,876 @@ fn assertion_is_fresh_core_enforces_strict_window_and_ttl_ceiling() {
         obs + 10,
     ));
 }
+
+#[test]
+fn superseded_safe_assertion_cannot_replay_after_veto_clearance() -> TestResult {
+    let t = tenant_a()?;
+    let a1 = asset_id(0xE9)?;
+    let owner = principal("owner-wm-clear@hospital.example")?;
+    let monitor = principal("monitor-wm-clear@hospital.example")?;
+    let board = principal("board-wm-clear@hospital.example")?;
+    let requester = principal("operator-wm-clear@hospital.example")?;
+    let now = 1_700_630_000;
+    let (clock, mut store) = clocked_store(now);
+
+    bootstrap_authorities(
+        &mut store,
+        &t,
+        BTreeSet::from([board.clone()]),
+        owner.clone(),
+        now,
+    )?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "clinical-infusion-pump".to_owned(),
+        hostname: Some("pump-wm.hospital.example".to_owned()),
+        aliases: vec![auth_alias_for(&t, "ek-wm-clear-01", now, None)?],
+        actor: owner.clone(),
+        observed_at_unix: now,
+    })?;
+
+    let mut profile = sample_profile(
+        t.clone(),
+        a1.clone(),
+        DeviceCriticality::ClinicalSupport,
+        owner.clone(),
+    );
+    profile.authorized_override_approvers.insert(board.clone());
+    profile.max_assertion_age_secs = 900;
+    profile
+        .authorized_service_health_issuers
+        .insert(monitor.clone());
+    profile
+        .authorized_redundancy_issuers
+        .insert(monitor.clone());
+    store.upsert_safety_profile(profile_update_request(
+        &store,
+        profile,
+        owner.clone(),
+        now,
+        Some(board.clone()),
+    )?)?;
+
+    // 1. Ingest initial Safe reading from (ActiveUse, owner, "clinical-owner").
+    let old_safe = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now,
+        expires_at_unix: now + 600,
+    })?;
+    store.ingest_safety_assertion(old_safe.clone())?;
+
+    // 2. Supersede with an Unsafe veto from the exact same (property, issuer, source_id).
+    clock.set(now + 5);
+    let veto = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unsafe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 5,
+        expires_at_unix: now + 600,
+    })?;
+    store.ingest_safety_assertion(veto.clone())?;
+
+    // Re-ingesting the older Safe witness while veto is live fails.
+    assert!(matches!(
+        store.ingest_safety_assertion(old_safe.clone()),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    // 3. Clear the veto through governed adjudication.
+    clock.set(now + 10);
+    let auth_req = auth_requester_principal(&t, requester.clone())?;
+    let clear_adj = verify_safety_assertion_clearance_adjudication(
+        &t,
+        &a1,
+        SafetyProperty::ActiveUse,
+        owner.clone(),
+        "clinical-owner",
+        now + 5,
+        SafetyValue::Unsafe,
+        requester.clone(),
+        board.clone(),
+        "clear active-use veto after patient discharge",
+        now + 10,
+    )?;
+    let removed = store.clear_safety_assertion(ClearSafetyAssertionRequest {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        actor: auth_req.clone(),
+        occurred_at_unix: now + 10,
+        reason: "patient discharged".to_owned(),
+        adjudication: clear_adj,
+    })?;
+    assert_eq!(removed, veto);
+    assert!(store.safety_assertions(&t, &a1)?.is_empty());
+
+    // 4. After clearance, the older Safe witness (still within age and expiry bounds) MUST be
+    //    rejected on both evaluation and re-ingestion, and MUST NOT consume an override grant.
+    let gates = valid_execution_gates(&t, &a1, &auth_req, "patch.apply", now + 10)?;
+    let resv = valid_redundancy_reservation(&t, &a1, "patch.apply", now + 10)?;
+    let make_override = || {
+        verify_test_override(SafetyOverride {
+            override_id: "ovr-wm-clear-01".to_owned(),
+            tenant_id: t.clone(),
+            asset_id: a1.clone(),
+            action_id: "patch.apply".to_owned(),
+            management_path: ManagementPath::Agent,
+            requester: requester.clone(),
+            approver: board.clone(),
+            reason: "post-discharge maintenance".to_owned(),
+            issued_at_unix: now + 10,
+            expires_at_unix: now + 300,
+        })
+    };
+    let mut replay_assertions = full_safe_assertions(&t, &a1, &owner, &monitor, now + 10)?;
+    // Replace the fresh ActiveUse assertion with the older superseded Safe reading.
+    replay_assertions[0] = old_safe.clone();
+    assert!(matches!(
+        store.evaluate_asset_safety(SafetyEvaluationRequest {
+            tenant_id: &t,
+            asset_id: &a1,
+            requester: &auth_req,
+            action_id: "patch.apply",
+            intrusion: ActionIntrusion::Intrusive,
+            target_selection: TargetSelection::NamedAsset,
+            management_path: ManagementPath::Agent,
+            assertions: &replay_assertions,
+            override_grant: Some(make_override()?),
+            redundancy_reservation: Some(&resv),
+            execution_gates: Some(&gates),
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    assert!(matches!(
+        store.ingest_safety_assertion(old_safe),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    // Replaying the exact cleared veto itself (observed_at_unix == cleared_at) is also rejected.
+    assert!(matches!(
+        store.ingest_safety_assertion(veto.clone()),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    replay_assertions[0] = veto;
+    assert!(matches!(
+        store.evaluate_asset_safety(SafetyEvaluationRequest {
+            tenant_id: &t,
+            asset_id: &a1,
+            requester: &auth_req,
+            action_id: "patch.apply",
+            intrusion: ActionIntrusion::Intrusive,
+            target_selection: TargetSelection::NamedAsset,
+            management_path: ManagementPath::Agent,
+            assertions: &replay_assertions,
+            override_grant: Some(make_override()?),
+            redundancy_reservation: Some(&resv),
+            execution_gates: Some(&gates),
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    // 5. A strictly newer authorized Safe reading succeeds and the previously unconsumed override
+    //    (same override_id) is now accepted and consumed cleanly.
+    let mut fresh_safe = full_safe_assertions(&t, &a1, &owner, &monitor, now + 10)?;
+    fresh_safe[0] = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 10,
+        expires_at_unix: now + 300,
+    })?;
+    assert_eq!(
+        store.evaluate_asset_safety(SafetyEvaluationRequest {
+            tenant_id: &t,
+            asset_id: &a1,
+            requester: &auth_req,
+            action_id: "patch.apply",
+            intrusion: ActionIntrusion::Intrusive,
+            target_selection: TargetSelection::NamedAsset,
+            management_path: ManagementPath::Agent,
+            assertions: &fresh_safe,
+            override_grant: Some(make_override()?),
+            redundancy_reservation: Some(&resv),
+            execution_gates: Some(&gates),
+        })?,
+        SafetyDecision::Allow
+    );
+
+    // 6. A second veto + clearance advances the clearance watermark monotonically.
+    clock.set(now + 20);
+    let second_veto = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unknown,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 20,
+        expires_at_unix: now + 600,
+    })?;
+    store.ingest_safety_assertion(second_veto.clone())?;
+    let clear_second = verify_safety_assertion_clearance_adjudication(
+        &t,
+        &a1,
+        SafetyProperty::ActiveUse,
+        owner,
+        "clinical-owner",
+        now + 20,
+        SafetyValue::Unknown,
+        requester,
+        board,
+        "clear second unknown veto",
+        now + 20,
+    )?;
+    store.clear_safety_assertion(ClearSafetyAssertionRequest {
+        tenant_id: t,
+        asset_id: a1,
+        actor: auth_req,
+        occurred_at_unix: now + 20,
+        reason: "sensor recalibrated".to_owned(),
+        adjudication: clear_second,
+    })?;
+    assert!(matches!(
+        store.ingest_safety_assertion(second_veto),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn superseded_safe_assertion_cannot_replay_after_veto_expiry_and_intra_request_conflicts()
+-> TestResult {
+    let t = tenant_a()?;
+    let a1 = asset_id(0xEA)?;
+    let other_asset = asset_id(0xEB)?;
+    let owner = principal("owner-wm-exp@hospital.example")?;
+    let monitor = principal("monitor-wm-exp@hospital.example")?;
+    let board = principal("board-wm-exp@hospital.example")?;
+    let requester = principal("operator-wm-exp@hospital.example")?;
+    let now = 1_700_640_000;
+    let (clock, mut store) = clocked_store(now);
+
+    bootstrap_authorities(
+        &mut store,
+        &t,
+        BTreeSet::from([board.clone()]),
+        owner.clone(),
+        now,
+    )?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "ot-plc-controller".to_owned(),
+        hostname: Some("plc-wm.hospital.example".to_owned()),
+        aliases: vec![auth_alias_for(&t, "ek-wm-exp-01", now, None)?],
+        actor: owner.clone(),
+        observed_at_unix: now,
+    })?;
+
+    let mut profile = sample_profile(
+        t.clone(),
+        a1.clone(),
+        DeviceCriticality::Standard,
+        owner.clone(),
+    );
+    profile.max_assertion_age_secs = 900;
+    profile
+        .authorized_service_health_issuers
+        .insert(monitor.clone());
+    profile
+        .authorized_redundancy_issuers
+        .insert(monitor.clone());
+    store.upsert_safety_profile(profile_update_request(
+        &store,
+        profile,
+        owner.clone(),
+        now,
+        Some(board),
+    )?)?;
+
+    // 1. Ingest Safe reading with long expiry, then supersede with a short-lived Unsafe veto.
+    let old_safe = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now,
+        expires_at_unix: now + 600,
+    })?;
+    store.ingest_safety_assertion(old_safe.clone())?;
+
+    clock.set(now + 5);
+    let short_veto = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unsafe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 5,
+        expires_at_unix: now + 30,
+    })?;
+    store.ingest_safety_assertion(short_veto.clone())?;
+
+    // Same-timestamp shorter expiry is rejected while longer expiry and exact duplicate succeed.
+    let shorter_same_ts = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unsafe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 5,
+        expires_at_unix: now + 20,
+    })?;
+    assert!(matches!(
+        store.ingest_safety_assertion(shorter_same_ts),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    let extended_same_ts = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unsafe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 5,
+        expires_at_unix: now + 40,
+    })?;
+    store.ingest_safety_assertion(extended_same_ts.clone())?;
+    store.ingest_safety_assertion(extended_same_ts)?;
+
+    // 2. Advance past the veto's natural expiry (now + 45): the live veto is pruned, while
+    //    old_safe (expires at now + 600) is still unexpired and within max_assertion_age_secs.
+    clock.set(now + 45);
+    assert!(store.safety_assertions(&t, &a1)?.is_empty());
+
+    let auth_req = auth_requester_principal(&t, requester)?;
+    let gates = valid_execution_gates(&t, &a1, &auth_req, "patch.apply", now + 45)?;
+    let resv = valid_redundancy_reservation(&t, &a1, "patch.apply", now + 45)?;
+    let mut replay_eval = full_safe_assertions(&t, &a1, &owner, &monitor, now + 45)?;
+    replay_eval[0] = old_safe.clone();
+
+    // Both evaluation and re-ingestion MUST reject old_safe after veto natural expiry.
+    assert!(matches!(
+        store.evaluate_asset_safety(SafetyEvaluationRequest {
+            tenant_id: &t,
+            asset_id: &a1,
+            requester: &auth_req,
+            action_id: "patch.apply",
+            intrusion: ActionIntrusion::Intrusive,
+            target_selection: TargetSelection::NamedAsset,
+            management_path: ManagementPath::Agent,
+            assertions: &replay_eval,
+            override_grant: None,
+            redundancy_reservation: Some(&resv),
+            execution_gates: Some(&gates),
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    assert!(matches!(
+        store.ingest_safety_assertion(old_safe),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    // Same-timestamp weakening (Unknown < Unsafe) after veto expiry is also rejected.
+    let weaker_same_ts = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unknown,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 5,
+        expires_at_unix: now + 600,
+    })?;
+    assert!(matches!(
+        store.ingest_safety_assertion(weaker_same_ts.clone()),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+    replay_eval[0] = weaker_same_ts;
+    assert!(matches!(
+        store.evaluate_asset_safety(SafetyEvaluationRequest {
+            tenant_id: &t,
+            asset_id: &a1,
+            requester: &auth_req,
+            action_id: "patch.apply",
+            intrusion: ActionIntrusion::Intrusive,
+            target_selection: TargetSelection::NamedAsset,
+            management_path: ManagementPath::Agent,
+            assertions: &replay_eval,
+            override_grant: None,
+            redundancy_reservation: Some(&resv),
+            execution_gates: Some(&gates),
+        }),
+        Err(InventoryError::AdjudicationConflict(_))
+    ));
+
+    // 3. Intra-request supersession conflicts on an unpersisted key fail closed regardless of order.
+    let mut req_base = full_safe_assertions(&t, &a1, &owner, &monitor, now + 45)?;
+    req_base[0] = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: owner.clone(),
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: now + 45,
+        expires_at_unix: now + 300,
+    })?;
+    let intra_old = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ServiceHealth,
+        value: SafetyValue::Safe,
+        issuer: monitor.clone(),
+        source_id: "intra-probe".to_owned(),
+        observed_at_unix: now + 40,
+        expires_at_unix: now + 300,
+    })?;
+    let intra_new_veto = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ServiceHealth,
+        value: SafetyValue::Unsafe,
+        issuer: monitor.clone(),
+        source_id: "intra-probe".to_owned(),
+        observed_at_unix: now + 45,
+        expires_at_unix: now + 300,
+    })?;
+    for pair in [
+        [intra_old.clone(), intra_new_veto.clone()],
+        [intra_new_veto, intra_old],
+    ] {
+        let mut combined = req_base.clone();
+        combined.extend(pair);
+        assert!(matches!(
+            store.evaluate_asset_safety(SafetyEvaluationRequest {
+                tenant_id: &t,
+                asset_id: &a1,
+                requester: &auth_req,
+                action_id: "patch.apply",
+                intrusion: ActionIntrusion::Intrusive,
+                target_selection: TargetSelection::NamedAsset,
+                management_path: ManagementPath::Agent,
+                assertions: &combined,
+                override_grant: None,
+                redundancy_reservation: Some(&resv),
+                execution_gates: Some(&gates),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+    }
+
+    // Same-timestamp intra-request strictness conflict (Safe vs Unsafe) and shorter expiry conflict
+    // must both fail closed regardless of input ordering.
+    let intra_ts_safe = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ServiceHealth,
+        value: SafetyValue::Safe,
+        issuer: monitor.clone(),
+        source_id: "intra-same-ts".to_owned(),
+        observed_at_unix: now + 45,
+        expires_at_unix: now + 300,
+    })?;
+    let intra_ts_unsafe = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ServiceHealth,
+        value: SafetyValue::Unsafe,
+        issuer: monitor.clone(),
+        source_id: "intra-same-ts".to_owned(),
+        observed_at_unix: now + 45,
+        expires_at_unix: now + 300,
+    })?;
+    for pair in [
+        [intra_ts_safe.clone(), intra_ts_unsafe.clone()],
+        [intra_ts_unsafe, intra_ts_safe.clone()],
+    ] {
+        let mut same_ts_conflict = req_base.clone();
+        same_ts_conflict.extend(pair);
+        assert!(matches!(
+            store.evaluate_asset_safety(SafetyEvaluationRequest {
+                tenant_id: &t,
+                asset_id: &a1,
+                requester: &auth_req,
+                action_id: "patch.apply",
+                intrusion: ActionIntrusion::Intrusive,
+                target_selection: TargetSelection::NamedAsset,
+                management_path: ManagementPath::Agent,
+                assertions: &same_ts_conflict,
+                override_grant: None,
+                redundancy_reservation: Some(&resv),
+                execution_gates: Some(&gates),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+    }
+
+    let intra_ts_longer = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ServiceHealth,
+        value: SafetyValue::Safe,
+        issuer: monitor.clone(),
+        source_id: "intra-same-ts".to_owned(),
+        observed_at_unix: now + 45,
+        expires_at_unix: now + 400,
+    })?;
+    for pair in [
+        [intra_ts_safe.clone(), intra_ts_longer.clone()],
+        [intra_ts_longer, intra_ts_safe],
+    ] {
+        let mut expiry_conflict = req_base.clone();
+        expiry_conflict.extend(pair);
+        assert!(matches!(
+            store.evaluate_asset_safety(SafetyEvaluationRequest {
+                tenant_id: &t,
+                asset_id: &a1,
+                requester: &auth_req,
+                action_id: "patch.apply",
+                intrusion: ActionIntrusion::Intrusive,
+                target_selection: TargetSelection::NamedAsset,
+                management_path: ManagementPath::Agent,
+                assertions: &expiry_conflict,
+                override_grant: None,
+                redundancy_reservation: Some(&resv),
+                execution_gates: Some(&gates),
+            }),
+            Err(InventoryError::AdjudicationConflict(_))
+        ));
+    }
+
+    // Unrelated asset (same tenant, different asset) AND unrelated tenant (different tenant, same
+    // asset) conflicting pairs in request.assertions do not interfere with a1's evaluation.
+    let other_tenant = tenant_b()?;
+    let unrelated_asset_a = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: other_asset.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: owner.clone(),
+        source_id: "other-sensor".to_owned(),
+        observed_at_unix: now,
+        expires_at_unix: now + 300,
+    })?;
+    let unrelated_asset_b = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: other_asset,
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unsafe,
+        issuer: owner.clone(),
+        source_id: "other-sensor".to_owned(),
+        observed_at_unix: now + 45,
+        expires_at_unix: now + 300,
+    })?;
+    let unrelated_tenant_a = verify_test_assertion(SafetyAssertion {
+        tenant_id: other_tenant.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: owner.clone(),
+        source_id: "other-tenant-sensor".to_owned(),
+        observed_at_unix: now,
+        expires_at_unix: now + 300,
+    })?;
+    let unrelated_tenant_b = verify_test_assertion(SafetyAssertion {
+        tenant_id: other_tenant,
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unsafe,
+        issuer: owner.clone(),
+        source_id: "other-tenant-sensor".to_owned(),
+        observed_at_unix: now + 45,
+        expires_at_unix: now + 300,
+    })?;
+    let mut with_unrelated = req_base;
+    with_unrelated.push(unrelated_asset_a);
+    with_unrelated.push(unrelated_asset_b);
+    with_unrelated.push(unrelated_tenant_a);
+    with_unrelated.push(unrelated_tenant_b);
+    assert_eq!(
+        store.evaluate_asset_safety(SafetyEvaluationRequest {
+            tenant_id: &t,
+            asset_id: &a1,
+            requester: &auth_req,
+            action_id: "patch.apply",
+            intrusion: ActionIntrusion::Intrusive,
+            target_selection: TargetSelection::NamedAsset,
+            management_path: ManagementPath::Agent,
+            assertions: &with_unrelated,
+            override_grant: None,
+            redundancy_reservation: Some(&resv),
+            execution_gates: Some(&gates),
+        })?,
+        SafetyDecision::Allow
+    );
+
+    // 4. Watermark prunes cleanly once trusted clock reaches the maximum TTL horizon.
+    let after_horizon = now + 5 + MAX_SAFETY_ASSERTION_TTL_SECS;
+    clock.set(after_horizon);
+    let post_horizon_safe = verify_test_assertion(SafetyAssertion {
+        tenant_id: t,
+        asset_id: a1,
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: owner,
+        source_id: "clinical-owner".to_owned(),
+        observed_at_unix: after_horizon,
+        expires_at_unix: after_horizon + 300,
+    })?;
+    store.ingest_safety_assertion(post_horizon_safe)?;
+    Ok(())
+}
+
+#[test]
+fn safety_watermark_capacity_protects_veto_watermarks_and_reclaims_expired_safe_watermarks()
+-> TestResult {
+    let t = tenant_a()?;
+    let a1 = asset_id(0xEC)?;
+    let owner = principal("owner-wm-cap@hospital.example")?;
+    let board = principal("board-wm-cap@hospital.example")?;
+    let safe_issuer = principal("safe-wm-cap@hospital.example")?;
+    let now = 1_700_650_000;
+    let (clock, mut store) = clocked_store(now);
+
+    let mut extra_issuers = Vec::new();
+    for idx in 0..9 {
+        extra_issuers.push(principal(&format!("issuer-wm-cap-{idx}@hospital.example"))?);
+    }
+    let mut authorities = BTreeSet::from([board.clone(), safe_issuer.clone()]);
+    for iss in &extra_issuers {
+        authorities.insert(iss.clone());
+    }
+    bootstrap_authorities(&mut store, &t, authorities, owner.clone(), now)?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "capacity-bounded-asset".to_owned(),
+        hostname: Some("cap-wm.hospital.example".to_owned()),
+        aliases: vec![auth_alias_for(&t, "ek-wm-cap-01", now, None)?],
+        actor: owner,
+        observed_at_unix: now,
+    })?;
+
+    // 1. Per-issuer protected watermark saturation: 128 expired Unsafe vetoes (including Safe->Unsafe
+    //    upgrades via record_ingested) cannot be evicted.
+    let mut t_cur = now;
+    for batch in 0..4 {
+        clock.set(t_cur);
+        for slot in 0..32 {
+            let idx = batch * 32 + slot;
+            if batch == 0 {
+                let initial_safe = verify_test_assertion(SafetyAssertion {
+                    tenant_id: t.clone(),
+                    asset_id: a1.clone(),
+                    property: SafetyProperty::ActiveUse,
+                    value: SafetyValue::Safe,
+                    issuer: extra_issuers[0].clone(),
+                    source_id: format!("veto-src-{idx:03}"),
+                    observed_at_unix: t_cur,
+                    expires_at_unix: t_cur + 5,
+                })?;
+                store.ingest_safety_assertion(initial_safe)?;
+            }
+            let veto = verify_test_assertion(SafetyAssertion {
+                tenant_id: t.clone(),
+                asset_id: a1.clone(),
+                property: SafetyProperty::ActiveUse,
+                value: SafetyValue::Unsafe,
+                issuer: extra_issuers[0].clone(),
+                source_id: format!("veto-src-{idx:03}"),
+                observed_at_unix: t_cur,
+                expires_at_unix: t_cur + 5,
+            })?;
+            store.ingest_safety_assertion(veto)?;
+        }
+        t_cur += 10;
+    }
+    clock.set(t_cur);
+    assert!(store.safety_assertions(&t, &a1)?.is_empty());
+
+    let overflow_issuer = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: extra_issuers[0].clone(),
+        source_id: "veto-src-128".to_owned(),
+        observed_at_unix: t_cur,
+        expires_at_unix: t_cur + 60,
+    })?;
+    assert!(matches!(
+        store.ingest_safety_assertion(overflow_issuer),
+        Err(InventoryError::LimitExceeded {
+            limit: "asset.safety_assertion_watermarks_per_issuer",
+            max: crate::MAX_SAFETY_ASSERTION_WATERMARKS_PER_ISSUER_PER_ASSET,
+            found: 129,
+        })
+    ));
+
+    // 2. Per-issuer unprotected Safe watermarks CAN be evicted once expired, even after receiving
+    //    multiple Safe updates through record_ingested.
+    for batch in 0..4 {
+        clock.set(t_cur);
+        for slot in 0..32 {
+            let idx = batch * 32 + slot;
+            let safe = verify_test_assertion(SafetyAssertion {
+                tenant_id: t.clone(),
+                asset_id: a1.clone(),
+                property: SafetyProperty::ServiceHealth,
+                value: SafetyValue::Safe,
+                issuer: safe_issuer.clone(),
+                source_id: format!("safe-src-{idx:03}"),
+                observed_at_unix: t_cur,
+                expires_at_unix: t_cur + 4,
+            })?;
+            store.ingest_safety_assertion(safe)?;
+            let safe_update = verify_test_assertion(SafetyAssertion {
+                tenant_id: t.clone(),
+                asset_id: a1.clone(),
+                property: SafetyProperty::ServiceHealth,
+                value: SafetyValue::Safe,
+                issuer: safe_issuer.clone(),
+                source_id: format!("safe-src-{idx:03}"),
+                observed_at_unix: t_cur,
+                expires_at_unix: t_cur + 5,
+            })?;
+            store.ingest_safety_assertion(safe_update)?;
+        }
+        t_cur += 10;
+    }
+    clock.set(t_cur);
+    let reclaimed_safe = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ServiceHealth,
+        value: SafetyValue::Safe,
+        issuer: safe_issuer.clone(),
+        source_id: "safe-src-128".to_owned(),
+        observed_at_unix: t_cur,
+        expires_at_unix: t_cur + 5,
+    })?;
+    store.ingest_safety_assertion(reclaimed_safe)?;
+    t_cur += 10;
+    clock.set(t_cur);
+
+    // 3. Asset-wide watermark capacity (1024): fill remaining 6 * 128 = 768 protected watermarks
+    //    (total = 128 from extra_issuers[0] + 128 from safe_issuer + 768 from extra_issuers[1..7] = 1024).
+    for iss in &extra_issuers[1..7] {
+        for batch in 0..4 {
+            clock.set(t_cur);
+            for slot in 0..32 {
+                let idx = batch * 32 + slot;
+                let veto = verify_test_assertion(SafetyAssertion {
+                    tenant_id: t.clone(),
+                    asset_id: a1.clone(),
+                    property: SafetyProperty::ActiveUse,
+                    value: SafetyValue::Unknown,
+                    issuer: iss.clone(),
+                    source_id: format!("veto-src-{idx:03}"),
+                    observed_at_unix: t_cur,
+                    expires_at_unix: t_cur + 5,
+                })?;
+                store.ingest_safety_assertion(veto)?;
+            }
+            t_cur += 10;
+        }
+    }
+    clock.set(t_cur);
+    // With expired unprotected Safe watermarks present on safe_issuer, an 8th issuer succeeds by
+    // reclaiming one unprotected watermark at asset-wide capacity.
+    let asset_reclaim = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a1.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Unsafe,
+        issuer: extra_issuers[7].clone(),
+        source_id: "reclaim-000".to_owned(),
+        observed_at_unix: t_cur,
+        expires_at_unix: t_cur + 5,
+    })?;
+    store.ingest_safety_assertion(asset_reclaim)?;
+
+    // Now test pure protected asset-wide saturation on a fresh asset (8 issuers * 128 protected = 1024),
+    // plus exact retention-horizon pruning boundary (retain_until_unix - 1 retained vs == pruned).
+    let a2 = asset_id(0xED)?;
+    let earliest_a2_obs = t_cur;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a2.clone(),
+        display_name: "protected-cap-asset".to_owned(),
+        hostname: Some("cap-wm-2.hospital.example".to_owned()),
+        aliases: vec![auth_alias_for(&t, "ek-wm-cap-02", t_cur, None)?],
+        actor: board,
+        observed_at_unix: t_cur,
+    })?;
+    for iss in &extra_issuers[0..8] {
+        for batch in 0..4 {
+            clock.set(t_cur);
+            for slot in 0..32 {
+                let idx = batch * 32 + slot;
+                let veto = verify_test_assertion(SafetyAssertion {
+                    tenant_id: t.clone(),
+                    asset_id: a2.clone(),
+                    property: SafetyProperty::ActiveUse,
+                    value: SafetyValue::Unsafe,
+                    issuer: iss.clone(),
+                    source_id: format!("prot-{idx:03}"),
+                    observed_at_unix: t_cur,
+                    expires_at_unix: t_cur + 5,
+                })?;
+                store.ingest_safety_assertion(veto)?;
+            }
+            t_cur += 10;
+        }
+    }
+    let a2_horizon = earliest_a2_obs + MAX_SAFETY_ASSERTION_TTL_SECS;
+    clock.set(a2_horizon - 1);
+    let overflow_asset = verify_test_assertion(SafetyAssertion {
+        tenant_id: t.clone(),
+        asset_id: a2.clone(),
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: extra_issuers[8].clone(),
+        source_id: "prot-overflow".to_owned(),
+        observed_at_unix: a2_horizon - 1,
+        expires_at_unix: a2_horizon + 60,
+    })?;
+    assert!(matches!(
+        store.ingest_safety_assertion(overflow_asset),
+        Err(InventoryError::LimitExceeded {
+            limit: "asset.safety_assertion_watermarks",
+            max: crate::MAX_SAFETY_ASSERTION_WATERMARKS_PER_ASSET,
+            found: 1_025,
+        })
+    ));
+
+    clock.set(a2_horizon);
+    let post_horizon_asset = verify_test_assertion(SafetyAssertion {
+        tenant_id: t,
+        asset_id: a2,
+        property: SafetyProperty::ActiveUse,
+        value: SafetyValue::Safe,
+        issuer: extra_issuers[8].clone(),
+        source_id: "prot-overflow".to_owned(),
+        observed_at_unix: a2_horizon,
+        expires_at_unix: a2_horizon + 60,
+    })?;
+    store.ingest_safety_assertion(post_horizon_asset)?;
+    Ok(())
+}

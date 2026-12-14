@@ -1335,8 +1335,11 @@ pub trait SafetyRequesterAuthenticator {
 /// Type-state witness proving that a requesting [`PrincipalId`] was cryptographically
 /// authenticated for a specific [`TenantId`] at the control-plane ingress boundary.
 ///
-/// Private fields prevent arbitrary callers from forging or swapping requester identities to
-/// bypass issuer-requester or approver-requester separation of duty.
+/// Private fields ensure construction passes through [`Self::authenticate`]; when the
+/// composition root wires a trusted cryptographic [`SafetyRequesterAuthenticator`] at startup
+/// (rather than exposing caller-selected adapters across untrusted boundaries), callers cannot
+/// forge or swap requester identities to bypass issuer-requester or approver-requester separation
+/// of duty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedRequester {
     tenant_id: TenantId,
@@ -1686,6 +1689,10 @@ pub struct SafetyAssertion {
 
 /// Type-state wrapper proving a [`SafetyAssertion`] passed [`SafetyAttestationVerifier`]
 /// cryptographic verification and structural validation at the admission boundary.
+///
+/// Private fields ensure construction passes through [`Self::verify`]; cryptographic
+/// authenticity depends on the composition root wiring a trusted [`SafetyAttestationVerifier`] at
+/// startup rather than accepting caller-selected verifiers across untrusted boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSafetyAssertion {
     assertion: SafetyAssertion,
@@ -1798,8 +1805,11 @@ pub struct SafetyOverride {
 /// Move-only type-state wrapper proving a [`SafetyOverride`] passed [`SafetyAttestationVerifier`]
 /// cryptographic verification and structural validation at the approval boundary.
 ///
-/// Intentionally omits `Clone` so one-shot override authorizations cannot be duplicated in memory
-/// and replayed across multiple evaluations.
+/// Private fields ensure construction passes through [`Self::verify`], and omitting `Clone`
+/// prevents one-shot override authorizations from being duplicated in memory and replayed across
+/// multiple evaluations. Cryptographic authenticity depends on the composition root wiring a
+/// trusted [`SafetyAttestationVerifier`] at startup rather than accepting caller-selected
+/// verifiers across untrusted boundaries.
 #[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedSafetyOverride {
     override_grant: SafetyOverride,

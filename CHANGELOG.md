@@ -38,7 +38,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   authority bootstrap, read-only `StoredAssetView` inspection, clone/reimage lifecycle
   reconciliation with `AuthorityInheritancePolicy::NeverInherit`, verifier-authenticated and
   issuer-authorized safety assertions with per-issuer and per-asset quotas, persisted
-  veto-preserving safety assertion retention (blocking merges across unexpired vetoes), and
+  veto-preserving safety assertion retention and per-`(property, issuer, source_id)` supersession
+  and clearance watermarks (blocking merges across unexpired vetoes and rejecting replayed
+  superseded or cleared witnesses on both ingestion and evaluation), and
   single-use separation-enforced emergency overrides (consumed only when an override actually
   permits an otherwise-blocked action) with authenticated requester, execution-gate, and
   redundancy-reservation witnesses (`SafetyAttestationVerifier`, `VerifiedSafetyAssertion`,

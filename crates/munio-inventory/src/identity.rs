@@ -412,7 +412,9 @@ pub trait AliasAttestationVerifier {
 /// Authoritative enrolled aliases can ONLY be constructed via
 /// [`VerifiedExternalIdAlias::verify_authoritative`] after passing an
 /// [`AliasAttestationVerifier`]; weak identifiers use [`VerifiedExternalIdAlias::weak`] and can
-/// never acquire authoritative correlation privileges.
+/// never acquire authoritative correlation privileges. Cryptographic authenticity of authoritative
+/// aliases depends on the composition root wiring a trusted [`AliasAttestationVerifier`] at
+/// startup rather than accepting caller-selected verifiers across untrusted boundaries.
 ///
 /// Direct struct construction is forbidden outside this module:
 ///
