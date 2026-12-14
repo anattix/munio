@@ -338,6 +338,7 @@ harnesses = [
     "munio_store_local::staging::kani_proofs::kani_split_lf_lines_rejects_cr_and_unterminated",
     "munio_store_local::staging::kani_proofs::kani_validate_confined_file_name_blocks_traversal_and_reserved",
     "munio_tenancy::break_glass::kani_proofs::kani_alias_collapse_order_independent",
+    "munio_tenancy::break_glass::kani_proofs::kani_component_decision_fold_order_independent",
     "munio_tenancy::break_glass::kani_proofs::kani_review_decision_merge_semilattice",
     "munio_tenancy::hierarchy::kani_proofs::kani_ip_prefix_mapped_v4_equivalence",
 ]

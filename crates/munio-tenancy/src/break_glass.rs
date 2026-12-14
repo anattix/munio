@@ -7943,7 +7943,6 @@ mod kani_proofs {
         principal_tag: u8,
         issuer_tag: u8,
         subject_tag: u8,
-        decision: BreakGlassReviewOutcome,
     }
 
     fn symbolic_share_identity(left: &SymbolicReviewer, right: &SymbolicReviewer) -> bool {
@@ -8037,6 +8036,17 @@ mod kani_proofs {
         kani::cover!(!all_approved);
     }
 
+    /// Bounded proof of the shared 4-reviewer DSU union core (`dsu_collapse_two_key_equivalence`):
+    /// proves exact partition soundness and completeness against an independent 4x4 Floyd-Warshall
+    /// transitive-closure oracle, and proves exact partition isomorphism under every adjacent
+    /// transposition (the Coxeter generators of `S_4`).
+    ///
+    /// Scope note: this harness verifies the bounded 4-reviewer union core using fixed-array
+    /// first-seen lookup callbacks; the full production `BTreeMap` grouping, canonical sorting,
+    /// and requester-exclusion path is verified by differential oracle tests in `mod tests`.
+    /// Per-component decision-fold invariance over isomorphic partitions is proved separately in
+    /// `kani_component_decision_fold_order_independent` so orthogonal decision booleans do not
+    /// multiply the DSU SAT formula.
     #[kani::proof]
     #[kani::unwind(6)]
     #[kani::solver(cadical)]
@@ -8067,25 +8077,21 @@ mod kani_proofs {
                 principal_tag: p0,
                 issuer_tag: is0 >> 1,
                 subject_tag: is0 & 0x01,
-                decision: any_outcome(),
             },
             SymbolicReviewer {
                 principal_tag: p1,
                 issuer_tag: is1 >> 1,
                 subject_tag: is1 & 0x01,
-                decision: any_outcome(),
             },
             SymbolicReviewer {
                 principal_tag: p2,
                 issuer_tag: is2 >> 1,
                 subject_tag: is2 & 0x01,
-                decision: any_outcome(),
             },
             SymbolicReviewer {
                 principal_tag: p3,
                 issuer_tag: is3 >> 1,
                 subject_tag: is3 & 0x01,
-                decision: any_outcome(),
             },
         ];
 
@@ -8154,22 +8160,76 @@ mod kani_proofs {
             }
         }
 
-        // Per-component merged decision equals FlaggedForIncident iff any member flagged,
-        // and global flag outcome is invariant under permutation.
+        // Cover distinct non-trivial partition cardinalities.
+        kani::cover!(count_orig == 1);
+        kani::cover!(count_orig == 2);
+        kani::cover!(count_orig == 4);
+    }
+
+    /// Bounded proof of per-component `merge_review_decision` folding across all canonical
+    /// 4-element equivalence partitions (`Bell(4) = 15`), all 4-element outcome vectors, and all
+    /// adjacent transpositions (generating `S_4`). Composes directly with
+    /// `kani_alias_collapse_order_independent` and `kani_review_decision_merge_semilattice`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    fn kani_component_decision_fold_order_independent() {
+        let c0 = 0usize;
+        let c1 = usize::from(kani::any::<u8>() & 0x01);
+        let c2 = usize::from(kani::any::<u8>() & 0x03);
+        kani::assume(c2 <= c1 + 1);
+        let c3 = usize::from(kani::any::<u8>() & 0x03);
+        let c_max = if c1 >= c2 { c1 } else { c2 };
+        kani::assume(c3 <= c_max + 1);
+
+        // Canonical min-member root labels for the original order.
+        let raw_orig = [c0, c1, c2, c3];
+        let mut labels_orig = [0usize; 4];
+        for i in 0..4 {
+            let mut min_idx = i;
+            for j in 0..i {
+                if raw_orig[j] == raw_orig[i] && j < min_idx {
+                    min_idx = j;
+                }
+            }
+            labels_orig[i] = min_idx;
+        }
+
+        let decisions = [any_outcome(), any_outcome(), any_outcome(), any_outcome()];
+
+        let a = kani::any::<usize>();
+        kani::assume(a < 3);
+        let b = a + 1;
+        let mut perm_raw = raw_orig;
+        perm_raw.swap(a, b);
+        let mut perm_decisions = decisions;
+        perm_decisions.swap(a, b);
+
+        // Canonical min-member root labels for the permuted order (isomorphic partition).
+        let mut labels_perm = [0usize; 4];
+        for i in 0..4 {
+            let mut min_idx = i;
+            for j in 0..i {
+                if perm_raw[j] == perm_raw[i] && j < min_idx {
+                    min_idx = j;
+                }
+            }
+            labels_perm[i] = min_idx;
+        }
+
+        let mut distinct_components = 0usize;
         let mut orig_any_flagged = false;
         for root in 0..4 {
             if labels_orig[root] != root {
                 continue;
             }
+            distinct_components += 1;
             let mut merged = BreakGlassReviewOutcome::Approved;
             let mut saw_flag = false;
             for idx in 0..4 {
                 if labels_orig[idx] == root {
-                    merged = merge_review_decision(merged, items[idx].decision);
-                    if matches!(
-                        items[idx].decision,
-                        BreakGlassReviewOutcome::FlaggedForIncident
-                    ) {
+                    merged = merge_review_decision(merged, decisions[idx]);
+                    if matches!(decisions[idx], BreakGlassReviewOutcome::FlaggedForIncident) {
                         saw_flag = true;
                     }
                 }
@@ -8187,20 +8247,29 @@ mod kani_proofs {
                 continue;
             }
             let mut merged = BreakGlassReviewOutcome::Approved;
+            let mut saw_flag = false;
             for idx in 0..4 {
                 if labels_perm[idx] == root {
-                    merged = merge_review_decision(merged, perm[idx].decision);
+                    merged = merge_review_decision(merged, perm_decisions[idx]);
+                    if matches!(
+                        perm_decisions[idx],
+                        BreakGlassReviewOutcome::FlaggedForIncident
+                    ) {
+                        saw_flag = true;
+                    }
                 }
             }
-            if matches!(merged, BreakGlassReviewOutcome::FlaggedForIncident) {
-                perm_any_flagged = true;
-            }
+            assert_eq!(
+                matches!(merged, BreakGlassReviewOutcome::FlaggedForIncident),
+                saw_flag
+            );
+            perm_any_flagged |= saw_flag;
         }
+
         assert_eq!(orig_any_flagged, perm_any_flagged);
 
-        // Cover distinct non-trivial partition cardinalities and flag/approve outcomes.
-        kani::cover!(count_orig == 1);
-        kani::cover!(count_orig == 2 && orig_any_flagged);
-        kani::cover!(count_orig == 4 && !orig_any_flagged);
+        kani::cover!(distinct_components == 1 && orig_any_flagged);
+        kani::cover!(distinct_components == 2 && orig_any_flagged);
+        kani::cover!(distinct_components == 4 && !orig_any_flagged);
     }
 }

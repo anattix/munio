@@ -379,7 +379,12 @@ impl TenantRlsDdl {
     /// - `"<schema>"."<table>"` (`relkind IN ('r', 'p')`) exists in `pg_catalog.pg_class` with
     ///   both `relrowsecurity = true` (`ENABLE ROW LEVEL SECURITY`) and `relforcerowsecurity = true`
     ///   (`FORCE ROW LEVEL SECURITY`),
-    /// - [`Self::app_role`] neither owns the table nor inherits membership in its owner role, and
+    /// - [`Self::app_role`] neither owns the table nor inherits membership in its owner role,
+    /// - [`Self::app_role`] holds no effective `TRUNCATE`, `REFERENCES`, or `TRIGGER` table
+    ///   privilege and no effective column-level `REFERENCES` privilege (covering direct grants,
+    ///   `PUBLIC`, and inherited role memberships via `pg_catalog.has_table_privilege` and
+    ///   `pg_catalog.has_any_column_privilege`), because PostgreSQL exempts `TRUNCATE` and
+    ///   `REFERENCES` from row-level security even when `FORCE ROW LEVEL SECURITY` is enabled, and
     /// - `pg_catalog.pg_policy` contains both the expected `AS RESTRICTIVE FOR ALL` policy
     ///   ([`Self::restrictive_policy_name`]) and the paired `AS PERMISSIVE FOR ALL` policy
     ///   ([`Self::permissive_policy_name`]) targeting exclusively [`Self::app_role`] whose
@@ -387,15 +392,16 @@ impl TenantRlsDdl {
     ///   (`pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid)`) predicates exactly equal
     ///   [`RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED`].
     ///
-    /// Live PostgreSQL execution of the generated DDL and this posture check belongs to the
-    /// PostgreSQL storage adapter conformance suite (`munio-store-pg`). Storage adapters SHOULD
-    /// execute this preflight at startup/migration and fail closed unless `rls_posture_valid`
-    /// evaluates to `true`.
+    /// Live PostgreSQL execution of the generated DDL and this posture check (including direct,
+    /// `PUBLIC`, and inherited grant negative cases plus CRUD-only positive controls on supported
+    /// PostgreSQL 15+ reference schemas) belongs to the PostgreSQL storage adapter conformance
+    /// suite (`munio-store-pg`). Storage adapters MUST execute this preflight at startup/migration
+    /// and fail closed unless `rls_posture_valid` evaluates to `true`.
     #[must_use]
     pub fn rls_posture_check_sql(&self) -> String {
         let expected_expr = sql_escape_single_quotes(self.expected_pg_normalized_predicate());
         format!(
-            "SELECT COALESCE((SELECT NOT a.rolsuper AND NOT a.rolbypassrls AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')) AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') FROM pg_catalog.pg_roles a JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE a.rolname = '{a}'), false) AS rls_posture_valid;",
+            "SELECT COALESCE((SELECT NOT a.rolsuper AND NOT a.rolbypassrls AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')) AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege(a.oid, c.oid, 'REFERENCES') AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') FROM pg_catalog.pg_roles a JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE a.rolname = '{a}'), false) AS rls_posture_valid;",
             a = self.app_role,
             s = self.schema,
             t = self.table,
@@ -819,8 +825,8 @@ impl ResolverRlsDdl {
     ///   `c.relforcerowsecurity = true` (`FORCE ROW LEVEL SECURITY`),
     /// - strictly read-only effective table AND column privileges for [`Self::resolver_role`]
     ///   (covering direct grants, `PUBLIC`, and inherited roles: table `SELECT` granted; table
-    ///   `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` denied; column-level `INSERT` and `UPDATE`
-    ///   denied via `pg_catalog.has_any_column_privilege`),
+    ///   `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER` denied; column-level
+    ///   `INSERT`, `UPDATE`, and `REFERENCES` denied via `pg_catalog.has_any_column_privilege`),
     /// - absence of any permissive write policy (`polcmd IN ('*', 'a', 'w', 'd')`) applicable to
     ///   [`Self::resolver_role`] directly, via `PUBLIC` (`ARRAY[0]::oid[]`), or via any inherited
     ///   role membership, and
@@ -831,15 +837,16 @@ impl ResolverRlsDdl {
     ///   (`pg_catalog.pg_get_expr(pol.polqual, pol.polrelid)`) equal to
     ///   [`Self::expected_pg_normalized_predicate`].
     ///
-    /// Live PostgreSQL execution of the generated DDL and this posture check belongs to the
-    /// PostgreSQL storage adapter conformance suite (`munio-store-pg`). Storage adapters MUST
-    /// execute this preflight at startup/migration and fail closed unless `rls_posture_valid`
-    /// evaluates to `true`.
+    /// Live PostgreSQL execution of the generated DDL and this posture check (including direct,
+    /// `PUBLIC`, and inherited grant negative cases on supported PostgreSQL 15+ reference schemas)
+    /// belongs to the PostgreSQL storage adapter conformance suite (`munio-store-pg`). Storage
+    /// adapters MUST execute this preflight at startup/migration and fail closed unless
+    /// `rls_posture_valid` evaluates to `true`.
     #[must_use]
     pub fn rls_posture_check_sql(&self) -> String {
         let expected_expr = sql_escape_single_quotes(self.expected_pg_normalized_predicate());
         format!(
-            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND pg_catalog.has_table_privilege(r.oid, c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'UPDATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy wpol WHERE wpol.polrelid = c.oid AND wpol.polpermissive AND wpol.polcmd IN ('*', 'a', 'w', 'd') AND (wpol.polroles = ARRAY[0]::oid[] OR EXISTS (SELECT 1 FROM unnest(wpol.polroles) AS pr(role_oid) WHERE pg_catalog.pg_has_role(r.oid, pr.role_oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE r.rolname = '{r}'), false) AS rls_posture_valid;",
+            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND pg_catalog.has_table_privilege(r.oid, c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'REFERENCES') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy wpol WHERE wpol.polrelid = c.oid AND wpol.polpermissive AND wpol.polcmd IN ('*', 'a', 'w', 'd') AND (wpol.polroles = ARRAY[0]::oid[] OR EXISTS (SELECT 1 FROM unnest(wpol.polroles) AS pr(role_oid) WHERE pg_catalog.pg_has_role(r.oid, pr.role_oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE r.rolname = '{r}'), false) AS rls_posture_valid;",
             r = self.resolver_role,
             a = self.app_role,
             s = self.schema,
@@ -1116,42 +1123,59 @@ mod kani_proofs {
         }
     }
 
+    fn str_eq_bytes(left: &str, right: &str) -> bool {
+        let lb = left.as_bytes();
+        let rb = right.as_bytes();
+        if lb.len() != rb.len() {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < lb.len() {
+            if lb[i] != rb[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn guc_register_entry(index: usize) -> (&'static str, &'static str) {
+        let app_len = ContextGucStatement::ALL.len();
+        if index < app_len {
+            let stmt = ContextGucStatement::ALL[index];
+            (stmt.guc_name(), stmt.sql())
+        } else {
+            let r_stmt = ResolverContextGucStatement::ALL[index - app_len];
+            (r_stmt.guc_name(), r_stmt.sql())
+        }
+    }
+
     #[kani::proof]
-    #[kani::unwind(68)]
+    #[kani::unwind(66)]
     #[kani::solver(cadical)]
     fn kani_rls_statement_fixed() {
-        let idx: usize = kani::any();
-        kani::assume(idx < ContextGucStatement::ALL.len());
-        let stmt = ContextGucStatement::ALL[idx];
-        assert_valid_munio_set_config(stmt.guc_name(), stmt.sql());
+        let total = ContextGucStatement::ALL.len() + ResolverContextGucStatement::ALL.len();
+        let app_len = ContextGucStatement::ALL.len();
 
-        // Pairwise distinctness across all application context statements.
-        let other_idx: usize = kani::any();
-        kani::assume(other_idx < ContextGucStatement::ALL.len());
-        let other = ContextGucStatement::ALL[other_idx];
-        assert_eq!(stmt == other, stmt.sql() == other.sql());
-        assert_eq!(stmt == other, stmt.guc_name() == other.guc_name());
+        // Single symbolic pair over the unified 15-entry register proves structural validity for
+        // every application and resolver statement, pairwise distinctness within each enum, AND
+        // strict cross-enum disjointness without a 4-way Cartesian product.
+        let a: usize = kani::any();
+        kani::assume(a < total);
+        let (guc_a, sql_a) = guc_register_entry(a);
+        assert_valid_munio_set_config(guc_a, sql_a);
 
-        // Structural validity and pairwise distinctness across all resolver lookup statements,
-        // plus strict cross-enum disjointness against application context GUCs.
-        let r_idx: usize = kani::any();
-        kani::assume(r_idx < ResolverContextGucStatement::ALL.len());
-        let r_stmt = ResolverContextGucStatement::ALL[r_idx];
-        assert_valid_munio_set_config(r_stmt.guc_name(), r_stmt.sql());
+        let b: usize = kani::any();
+        kani::assume(b < total);
+        let (guc_b, sql_b) = guc_register_entry(b);
+        assert_eq!(a == b, str_eq_bytes(guc_a, guc_b));
+        assert_eq!(a == b, str_eq_bytes(sql_a, sql_b));
 
-        let r_other_idx: usize = kani::any();
-        kani::assume(r_other_idx < ResolverContextGucStatement::ALL.len());
-        let r_other = ResolverContextGucStatement::ALL[r_other_idx];
-        assert_eq!(r_stmt == r_other, r_stmt.sql() == r_other.sql());
-        assert_eq!(r_stmt == r_other, r_stmt.guc_name() == r_other.guc_name());
-
-        assert_ne!(stmt.guc_name(), r_stmt.guc_name());
-        assert_ne!(stmt.sql(), r_stmt.sql());
-
-        kani::cover!(stmt == ContextGucStatement::TenantId);
-        kani::cover!(stmt == ContextGucStatement::RecoveryGeneration);
-        kani::cover!(r_stmt == ResolverContextGucStatement::LookupMode);
-        kani::cover!(r_stmt == ResolverContextGucStatement::DelegationId);
+        kani::cover!(a == 0);
+        kani::cover!(a == app_len - 1);
+        kani::cover!(a == app_len);
+        kani::cover!(a == total - 1);
+        kani::cover!(a < app_len && b >= app_len);
     }
 
     #[kani::proof]
@@ -1877,7 +1901,24 @@ mod tests {
         let tenant_posture = tenant_ddl.rls_posture_check_sql();
         assert!(tenant_posture.starts_with("SELECT COALESCE(("));
         assert!(tenant_posture.ends_with("), false) AS rls_posture_valid;"));
+        assert!(tenant_posture.contains("NOT a.rolsuper AND NOT a.rolbypassrls"));
+        assert!(tenant_posture.contains("c.relowner <> a.oid"));
+        assert!(tenant_posture.contains("NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER')"));
         assert!(tenant_posture.contains("c.relrowsecurity AND c.relforcerowsecurity"));
+        assert!(
+            tenant_posture.contains("NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'TRUNCATE')")
+        );
+        assert!(
+            tenant_posture
+                .contains("NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'REFERENCES')")
+        );
+        assert!(
+            tenant_posture.contains("NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'TRIGGER')")
+        );
+        assert!(
+            tenant_posture
+                .contains("NOT pg_catalog.has_any_column_privilege(a.oid, c.oid, 'REFERENCES')")
+        );
         assert!(tenant_posture.contains("pg_catalog.pg_policy pol"));
         assert!(tenant_posture.contains("pol.polname = 'org_units_tenant_restrictive'"));
         assert!(tenant_posture.contains("pol.polname = 'org_units_tenant_permissive'"));
@@ -1946,11 +1987,24 @@ mod tests {
             );
             assert!(
                 full_posture
+                    .contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'REFERENCES')")
+            );
+            assert!(
+                full_posture
+                    .contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRIGGER')")
+            );
+            assert!(
+                full_posture
                     .contains("NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT')")
             );
             assert!(
                 full_posture
                     .contains("NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'UPDATE')")
+            );
+            assert!(
+                full_posture.contains(
+                    "NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'REFERENCES')"
+                )
             );
             assert!(full_posture.contains(
                 "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy wpol WHERE wpol.polrelid = c.oid AND wpol.polpermissive AND wpol.polcmd IN ('*', 'a', 'w', 'd')"

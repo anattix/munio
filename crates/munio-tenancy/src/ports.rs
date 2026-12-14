@@ -62,7 +62,9 @@
 //!      (restrictive policies alone deny all access in PostgreSQL).
 //!   6. Adapters verify live PostgreSQL catalog posture (table RLS flags, expected restrictive and
 //!      permissive policies and their exact normalized `USING`/`WITH CHECK` predicates via
-//!      `pg_catalog.pg_get_expr`, non-owner `NOSUPERUSER NOBYPASSRLS` application role) using
+//!      `pg_catalog.pg_get_expr`, non-owner `NOSUPERUSER NOBYPASSRLS` application role, and
+//!      absence of effective `TRUNCATE`, `REFERENCES` — table or column — and `TRIGGER` grants
+//!      including grants via `PUBLIC` and inherited roles) using
 //!      [`munio_contracts::tenancy::TenantRlsDdl::rls_posture_check_sql`].
 
 use alloc::vec::Vec;
@@ -259,6 +261,11 @@ pub trait OrgHierarchyRepository {
     ///   (`actual_revision: 0`) or persisted at any other revision so concurrent edits are never
     ///   silently overwritten.
     ///
+    /// All methods MUST execute inside an RLS-bound transaction whose `munio.tenant_id` GUC is
+    /// derived exclusively from a verified [`crate::identity::ResolvedTenantContext`] (never from
+    /// an unverified caller input or unvalidated aggregate field) and verified to match
+    /// `unit.tenant_id()`.
+    ///
     /// # Atomic Hierarchy Validation & Serialization Contract
     ///
     /// Per-unit compare-and-swap alone does not protect multi-unit hierarchy invariants: two
@@ -285,10 +292,12 @@ pub trait OrgHierarchyRepository {
 
 /// Repository port for tenant network sites.
 ///
-/// All methods MUST execute within an RLS-bound transaction matching `tenant_id` /
-/// `site.tenant_id()` under the full PostgreSQL RLS deployment contract
-/// ([`munio_contracts::tenancy::TenantRlsDdl`] and a non-owner `NOSUPERUSER NOBYPASSRLS`
-/// application role). Persisted rows MUST be rehydrated through [`Site::restore`].
+/// All methods MUST execute within an RLS-bound transaction whose `munio.tenant_id` GUC is
+/// derived exclusively from a verified [`crate::identity::ResolvedTenantContext`] (never from an
+/// unverified aggregate field) matching `tenant_id` / `site.tenant_id()`, under the full
+/// PostgreSQL RLS deployment contract ([`munio_contracts::tenancy::TenantRlsDdl`] and a non-owner
+/// `NOSUPERUSER NOBYPASSRLS` application role without effective `TRUNCATE`, `REFERENCES`, or
+/// `TRIGGER` grants). Persisted rows MUST be rehydrated through [`Site::restore`].
 pub trait SiteRepository {
     /// List all sites owned by `tenant_id`.
     ///
@@ -419,6 +428,10 @@ mod tests {
         is_table_owner: bool,
         is_superuser: bool,
         bypass_rls: bool,
+        has_truncate_privilege: bool,
+        has_references_privilege: bool,
+        has_trigger_privilege: bool,
+        has_column_references_privilege: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -514,11 +527,20 @@ mod tests {
                 .tx
                 .lock()
                 .map_err(|_| TenancyError::Repository("tx mutex poisoned".to_owned()))?;
-            // Reject misconfigured runtime roles (superuser, BYPASSRLS, or table owner) and
-            // unhardened table deployment before executing tenant-scoped queries.
-            if tx.role.is_superuser || tx.role.bypass_rls || tx.role.is_table_owner {
+            // Reject misconfigured runtime roles (superuser, BYPASSRLS, table owner, or any
+            // effective RLS-exempt TRUNCATE/REFERENCES/TRIGGER privilege) and unhardened table
+            // deployment before executing tenant-scoped queries.
+            if tx.role.is_superuser
+                || tx.role.bypass_rls
+                || tx.role.is_table_owner
+                || tx.role.has_truncate_privilege
+                || tx.role.has_references_privilege
+                || tx.role.has_trigger_privilege
+                || tx.role.has_column_references_privilege
+            {
                 return Err(TenancyError::Repository(
-                    "execution role violates non-owner NOSUPERUSER NOBYPASSRLS contract".to_owned(),
+                    "execution role violates non-owner NOSUPERUSER NOBYPASSRLS CRUD-only contract"
+                        .to_owned(),
                 ));
             }
             if !self.deployment.rls_enabled
@@ -1097,6 +1119,10 @@ mod tests {
             is_table_owner: false,
             is_superuser: false,
             bypass_rls: false,
+            has_truncate_privilege: false,
+            has_references_privilege: false,
+            has_trigger_privilege: false,
+            has_column_references_privilege: false,
         }
     }
 
@@ -1189,7 +1215,8 @@ mod tests {
             Err(TenancyError::CrossTenantAccessDenied)
         );
 
-        // 4. Superuser, BYPASSRLS, and table-owner execution roles are rejected.
+        // 4. Superuser, BYPASSRLS, table-owner, and RLS-exempt TRUNCATE/REFERENCES/TRIGGER
+        //    effective privileges are rejected fail-closed.
         for bad_role in [
             ExecutionRole {
                 is_superuser: true,
@@ -1201,6 +1228,22 @@ mod tests {
             },
             ExecutionRole {
                 is_table_owner: true,
+                ..app_role()
+            },
+            ExecutionRole {
+                has_truncate_privilege: true,
+                ..app_role()
+            },
+            ExecutionRole {
+                has_references_privilege: true,
+                ..app_role()
+            },
+            ExecutionRole {
+                has_trigger_privilege: true,
+                ..app_role()
+            },
+            ExecutionRole {
+                has_column_references_privilege: true,
                 ..app_role()
             },
         ] {
