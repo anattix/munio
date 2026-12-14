@@ -17,8 +17,9 @@
 //!   1. **Self-contained table RLS activation & role disjointness:** every pre-resolution table
 //!      MUST enable and force row-level security (`ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL
 //!      SECURITY`), the resolver role MUST be distinct from the application role, neither role may
-//!      be granted membership in the other, and adapters MUST verify catalog posture via
-//!      [`munio_contracts::tenancy::ResolverRlsDdl::role_disjointness_check_sql`].
+//!      be granted membership in the other, and adapters MUST verify catalog role and RLS posture
+//!      via [`munio_contracts::tenancy::ResolverRlsDdl::role_disjointness_check_sql`] and
+//!      [`munio_contracts::tenancy::ResolverRlsDdl::rls_posture_check_sql`].
 //!   2. **Read-only privileges & RLS default-deny on writes:** revoke all table privileges and
 //!      grant `SELECT` only (`REVOKE ALL` + `GRANT SELECT`), attaching only `FOR SELECT` policies
 //!      (`AS RESTRICTIVE` + `AS PERMISSIVE`) so all writes fail closed, and verifying cross-bundle
@@ -55,6 +56,9 @@
 //!      passed owning `tenant_id`.
 //!   5. Paired `AS PERMISSIVE` policies grant the intended CRUD access to the application role
 //!      (restrictive policies alone deny all access in PostgreSQL).
+//!   6. Adapters verify live PostgreSQL catalog posture (table RLS flags, expected restrictive and
+//!      permissive policies, non-owner `NOSUPERUSER NOBYPASSRLS` application role) using
+//!      [`munio_contracts::tenancy::TenantRlsDdl::rls_posture_check_sql`].
 
 use alloc::vec::Vec;
 
@@ -63,15 +67,19 @@ use munio_contracts::tenancy::TenantId;
 use crate::break_glass::{BreakGlassSession, BreakGlassSessionId};
 use crate::error::TenancyError;
 use crate::hierarchy::{OrgHierarchy, OrgUnit, Site};
-use crate::identity::{Delegation, DelegationId, PrincipalBinding, PrincipalBindingKey};
-use crate::tenant::{CanonicalSlug, Tenant};
+use crate::identity::{
+    BreakGlassPermissionChange, Delegation, DelegationId, PrincipalBinding, PrincipalBindingKey,
+};
+use crate::tenant::{BreakGlassPolicyReductionAudit, CanonicalSlug, Tenant};
 
 /// Repository port for tenant aggregate persistence.
 ///
 /// Read methods may be called during pre-resolution discovery under a least-privilege resolver
 /// role and MUST rehydrate persisted rows through [`Tenant::restore`] so stored data satisfies all
 /// domain invariants; [`Self::create_tenant`] and [`Self::update_tenant`] require administrative
-/// authorization and optimistic-concurrency enforcement.
+/// authorization, persistence-rehydration rejection ([`Tenant::is_unmodified_rehydration`]),
+/// persisted transition validation ([`Tenant::validate_persisted_transition`]), and
+/// optimistic-concurrency enforcement.
 pub trait TenantRepository {
     /// Load a tenant by its canonical identifier.
     ///
@@ -91,19 +99,36 @@ pub trait TenantRepository {
 
     /// Persist a newly created tenant.
     ///
+    /// Adapters MUST reject unmodified rehydrated snapshots
+    /// (`tenant.is_unmodified_rehydration()`) and require `tenant.revision() == 1`.
+    ///
     /// # Errors
     ///
-    /// Returns [`TenancyError::TenantAlreadyExists`] if a duplicate ID or slug exists, or
-    /// [`TenancyError::Repository`] on adapter failure.
+    /// Returns [`TenancyError::TenantAlreadyExists`] if a duplicate ID or slug exists,
+    /// [`TenancyError::InvalidIdentifier`] / [`TenancyError::Conflict`] on forged or non-initial
+    /// writes, or [`TenancyError::Repository`] on adapter failure.
     fn create_tenant(&self, tenant: &Tenant) -> Result<(), TenancyError>;
 
-    /// Persist an updated tenant with optimistic concurrency checks.
+    /// Persist an updated tenant with optimistic concurrency, transition validation, and mandatory
+    /// break-glass policy reduction audit custody.
+    ///
+    /// Adapters MUST load the currently persisted tenant row within the same transaction, verify
+    /// `current.revision() == expected_revision`, call
+    /// `current.validate_persisted_transition(tenant, policy_reduction_audit)?`, and atomically
+    /// persist any required [`BreakGlassPolicyReductionAudit`] alongside the updated tenant row.
     ///
     /// # Errors
     ///
-    /// Returns [`TenancyError::TenantNotFound`], [`TenancyError::Conflict`], or
+    /// Returns [`TenancyError::TenantNotFound`], [`TenancyError::Conflict`],
+    /// [`TenancyError::BreakGlassPolicyDowngrade`], [`TenancyError::InvalidLifecycleTransition`],
+    /// [`TenancyError::ResidencyViolation`], [`TenancyError::InvalidIdentifier`], or
     /// [`TenancyError::Repository`].
-    fn update_tenant(&self, tenant: &Tenant, expected_revision: u64) -> Result<(), TenancyError>;
+    fn update_tenant(
+        &self,
+        tenant: &Tenant,
+        expected_revision: u64,
+        policy_reduction_audit: Option<&BreakGlassPolicyReductionAudit>,
+    ) -> Result<(), TenancyError>;
 }
 
 /// Repository port for tenant principal bindings.
@@ -125,24 +150,33 @@ pub trait PrincipalBindingRepository {
     ) -> Result<Option<PrincipalBinding>, TenancyError>;
 
     /// Create or update a direct principal binding keyed by [`PrincipalBinding::binding_key`]
-    /// with mandatory optimistic-concurrency compare-and-swap enforcement.
+    /// with mandatory optimistic-concurrency compare-and-swap, persistence-rehydration rejection,
+    /// and governed break-glass permission change verification.
     ///
-    /// - `expected_revision == None`: insert-only creation requiring `binding.revision() == 1`;
-    ///   MUST fail with [`TenancyError::Conflict`] (`expected_revision: 0`) if a binding already
-    ///   exists for `binding.binding_key()`.
+    /// - `expected_revision == None`: insert-only creation requiring
+    ///   `!binding.is_unmodified_rehydration()`, `binding.revision() == 1`, and
+    ///   `permission_change.is_none()`; MUST fail with [`TenancyError::Conflict`]
+    ///   (`expected_revision: 0`) if a binding already exists for `binding.binding_key()`.
     /// - `expected_revision == Some(expected)`: compare-and-swap update requiring an existing
-    ///   binding at `expected` and `binding.revision() > expected`; MUST fail with
-    ///   [`TenancyError::Conflict`] if the binding is missing (`actual_revision: 0`) or persisted
-    ///   at any other revision so concurrent deactivations or permission changes cannot be lost.
+    ///   binding at `expected`, `binding.revision() > expected`, and
+    ///   `current.validate_persisted_transition(binding, permission_change)?` (requiring a
+    ///   matching [`BreakGlassPermissionChange`] receipt from
+    ///   [`PrincipalBinding::update_break_glass_permissions`] whenever break-glass permissions
+    ///   change); MUST fail with [`TenancyError::Conflict`] if the binding is missing
+    ///   (`actual_revision: 0`) or persisted at any other revision so concurrent deactivations or
+    ///   permission changes cannot be lost.
     ///
     /// # Errors
     ///
-    /// Returns [`TenancyError::Conflict`] on stale-write or revision mismatch, or
-    /// [`TenancyError::Repository`] on adapter failure.
+    /// Returns [`TenancyError::Conflict`] on stale-write or revision mismatch,
+    /// [`TenancyError::CrossTenantAccessDenied`], [`TenancyError::InvalidIdentifier`] on forged
+    /// rehydrations or unreceipted permission changes, or [`TenancyError::Repository`] on adapter
+    /// failure.
     fn upsert_binding(
         &self,
         binding: &PrincipalBinding,
         expected_revision: Option<u64>,
+        permission_change: Option<&BreakGlassPermissionChange>,
     ) -> Result<(), TenancyError>;
 }
 
@@ -164,20 +198,24 @@ pub trait DelegationRepository {
     ) -> Result<Option<Delegation>, TenancyError>;
 
     /// Persist a created or updated delegation grant inside an RLS-bound grantor transaction with
-    /// mandatory optimistic-concurrency compare-and-swap enforcement.
+    /// mandatory optimistic-concurrency compare-and-swap, persistence-rehydration rejection, and
+    /// revocation-irreversibility enforcement.
     ///
-    /// - `expected_revision == None`: insert-only creation requiring `delegation.revision() == 1`;
-    ///   MUST fail with [`TenancyError::Conflict`] if a delegation already exists for
+    /// - `expected_revision == None`: insert-only creation requiring
+    ///   `!delegation.is_unmodified_rehydration()` and `delegation.revision() == 1`; MUST fail with
+    ///   [`TenancyError::Conflict`] if a delegation already exists for
     ///   `(grantor_tenant_id, delegation.id())`.
     /// - `expected_revision == Some(expected)`: compare-and-swap update requiring an existing
-    ///   delegation at `expected` and `delegation.revision() > expected`; MUST fail with
-    ///   [`TenancyError::Conflict`] if absent or persisted at any other revision so a stale save
-    ///   can never overwrite or resurrect a concurrent revocation.
+    ///   delegation at `expected`, `delegation.revision() > expected`, and
+    ///   `current.validate_persisted_transition(delegation)?`; MUST fail with
+    ///   [`TenancyError::Conflict`] if absent or persisted at any other revision so a stale or
+    ///   forged save can never overwrite or resurrect a concurrent revocation.
     ///
     /// # Errors
     ///
-    /// Returns [`TenancyError::Conflict`] on stale-write or revision mismatch, or
-    /// [`TenancyError::Repository`] on adapter failure.
+    /// Returns [`TenancyError::Conflict`] on stale-write or revision mismatch,
+    /// [`TenancyError::DelegationRevoked`] / [`TenancyError::InvalidIdentifier`] on illegal
+    /// transitions or forged rehydrations, or [`TenancyError::Repository`] on adapter failure.
     fn save_delegation(
         &self,
         delegation: &Delegation,
@@ -288,20 +326,25 @@ pub trait BreakGlassRepository {
     ) -> Result<Option<BreakGlassSession>, TenancyError>;
 
     /// Persist a break-glass session creation or state transition with mandatory
-    /// optimistic-concurrency compare-and-swap enforcement.
+    /// optimistic-concurrency compare-and-swap, persistence-rehydration rejection, and lifecycle
+    /// transition enforcement.
     ///
-    /// - `expected_revision == None`: insert-only creation requiring `session.revision() == 1`;
-    ///   MUST fail with [`TenancyError::Conflict`] if a session already exists for
+    /// - `expected_revision == None`: insert-only creation requiring
+    ///   `!session.is_unmodified_rehydration()` and `session.revision() == 1`; MUST fail with
+    ///   [`TenancyError::Conflict`] if a session already exists for
     ///   `(session.tenant_id(), session.id())`.
     /// - `expected_revision == Some(expected)`: compare-and-swap update requiring an existing
-    ///   session at `expected` and `session.revision() > expected`; MUST fail with
+    ///   session at `expected`, `session.revision() > expected`, and
+    ///   `current.validate_persisted_transition(session)?`; MUST fail with
     ///   [`TenancyError::Conflict`] if absent or persisted at any other revision so concurrent
-    ///   revocation, expiration, or post-hoc review transitions cannot be lost.
+    ///   revocation, expiration, or post-hoc review transitions cannot be lost or forged.
     ///
     /// # Errors
     ///
-    /// Returns [`TenancyError::Conflict`] on stale-write or revision mismatch, or
-    /// [`TenancyError::Repository`] on adapter failure.
+    /// Returns [`TenancyError::Conflict`] on stale-write or revision mismatch,
+    /// [`TenancyError::InvalidIdentifier`] / [`TenancyError::BreakGlassAlreadyReviewed`] /
+    /// [`TenancyError::BreakGlassAlreadyTerminated`] on illegal transitions or forged
+    /// rehydrations, or [`TenancyError::Repository`] on adapter failure.
     fn save_session(
         &self,
         session: &BreakGlassSession,
@@ -327,10 +370,12 @@ mod tests {
     };
 
     use super::*;
+    use crate::break_glass::BreakGlassSessionRecord;
     use crate::hierarchy::{
         InheritanceMode, IpPrefix, MAX_ORG_HIERARCHY_DEPTH, OrgUnitId, OrgUnitKind, OrgUnitRecord,
         SiteId, SiteRecord,
     };
+    use crate::tenant::TenantRecord;
 
     /// Models the PostgreSQL RLS deployment state and execution-role posture checked by storage
     /// adapter conformance suites.
@@ -365,7 +410,7 @@ mod tests {
                     ContextGucStatement::PrincipalIssuer => "oidc.hospital.invalid".to_owned(),
                     ContextGucStatement::PrincipalSubject => "alice".to_owned(),
                     ContextGucStatement::DelegationId => String::new(),
-                    ContextGucStatement::PolicyRevision => "0".repeat(64),
+                    ContextGucStatement::PolicyRevision => "1".repeat(64),
                     ContextGucStatement::RequestId => "req-conformance-1".to_owned(),
                     ContextGucStatement::RecoveryGeneration => "1".to_owned(),
                     _ => String::new(),
@@ -393,6 +438,11 @@ mod tests {
     struct InMemoryRlsStore {
         deployment: RlsTableDeployment,
         tx: Mutex<SimulatedTxContext>,
+        tenants: Mutex<BTreeMap<TenantId, TenantRecord>>,
+        policy_reduction_audits: Mutex<Vec<BreakGlassPolicyReductionAudit>>,
+        bindings: Mutex<BTreeMap<PrincipalBindingKey, PrincipalBinding>>,
+        delegations: Mutex<BTreeMap<(TenantId, DelegationId), Delegation>>,
+        sessions: Mutex<BTreeMap<(TenantId, BreakGlassSessionId), BreakGlassSessionRecord>>,
         org_units: Mutex<BTreeMap<(TenantId, OrgUnitId), OrgUnitRecord>>,
         sites: Mutex<BTreeMap<(TenantId, SiteId), SiteRecord>>,
     }
@@ -402,6 +452,11 @@ mod tests {
             Self {
                 deployment,
                 tx: Mutex::new(tx),
+                tenants: Mutex::new(BTreeMap::new()),
+                policy_reduction_audits: Mutex::new(Vec::new()),
+                bindings: Mutex::new(BTreeMap::new()),
+                delegations: Mutex::new(BTreeMap::new()),
+                sessions: Mutex::new(BTreeMap::new()),
                 org_units: Mutex::new(BTreeMap::new()),
                 sites: Mutex::new(BTreeMap::new()),
             }
@@ -600,6 +655,331 @@ mod tests {
                 }
             }
             guard.insert(key, site.to_record());
+            Ok(())
+        }
+    }
+
+    impl TenantRepository for InMemoryRlsStore {
+        fn get_tenant(&self, tenant_id: &TenantId) -> Result<Tenant, TenancyError> {
+            self.validate_rls_and_tenant(tenant_id)?;
+            let guard = self
+                .tenants
+                .lock()
+                .map_err(|_| TenancyError::Repository("tenants mutex poisoned".to_owned()))?;
+            let rec = guard.get(tenant_id).ok_or(TenancyError::TenantNotFound)?;
+            Tenant::restore(rec.clone())
+        }
+
+        fn get_tenant_by_slug(&self, slug: &CanonicalSlug) -> Result<Tenant, TenancyError> {
+            let guard = self
+                .tenants
+                .lock()
+                .map_err(|_| TenancyError::Repository("tenants mutex poisoned".to_owned()))?;
+            let rec = guard
+                .values()
+                .find(|rec| rec.slug == *slug)
+                .ok_or(TenancyError::TenantNotFound)?;
+            self.validate_rls_and_tenant(&rec.id)?;
+            Tenant::restore(rec.clone())
+        }
+
+        fn create_tenant(&self, tenant: &Tenant) -> Result<(), TenancyError> {
+            self.validate_rls_and_tenant(tenant.id())?;
+            if tenant.is_unmodified_rehydration() {
+                return Err(TenancyError::InvalidIdentifier {
+                    field: "tenant_transition",
+                });
+            }
+            if tenant.revision() != 1 {
+                return Err(TenancyError::Conflict {
+                    expected_revision: 1,
+                    actual_revision: tenant.revision(),
+                });
+            }
+            let mut guard = self
+                .tenants
+                .lock()
+                .map_err(|_| TenancyError::Repository("tenants mutex poisoned".to_owned()))?;
+            if guard.contains_key(tenant.id())
+                || guard.values().any(|rec| rec.slug == *tenant.slug())
+            {
+                return Err(TenancyError::TenantAlreadyExists);
+            }
+            guard.insert(tenant.id().clone(), tenant.to_record());
+            Ok(())
+        }
+
+        fn update_tenant(
+            &self,
+            tenant: &Tenant,
+            expected_revision: u64,
+            policy_reduction_audit: Option<&BreakGlassPolicyReductionAudit>,
+        ) -> Result<(), TenancyError> {
+            self.validate_rls_and_tenant(tenant.id())?;
+            let mut guard = self
+                .tenants
+                .lock()
+                .map_err(|_| TenancyError::Repository("tenants mutex poisoned".to_owned()))?;
+            let current_rec = guard
+                .get(tenant.id())
+                .ok_or(TenancyError::TenantNotFound)?
+                .clone();
+            if current_rec.revision != expected_revision {
+                return Err(TenancyError::Conflict {
+                    expected_revision,
+                    actual_revision: current_rec.revision,
+                });
+            }
+            let current = Tenant::restore(current_rec)?;
+            current.validate_persisted_transition(tenant, policy_reduction_audit)?;
+            if let Some(audit) = policy_reduction_audit {
+                let mut audits = self
+                    .policy_reduction_audits
+                    .lock()
+                    .map_err(|_| TenancyError::Repository("audits mutex poisoned".to_owned()))?;
+                audits.push(audit.clone());
+            }
+            guard.insert(tenant.id().clone(), tenant.to_record());
+            Ok(())
+        }
+    }
+
+    impl PrincipalBindingRepository for InMemoryRlsStore {
+        fn get_binding(
+            &self,
+            key: &PrincipalBindingKey,
+        ) -> Result<Option<PrincipalBinding>, TenancyError> {
+            self.validate_rls_and_tenant(key.tenant_id())?;
+            let guard = self
+                .bindings
+                .lock()
+                .map_err(|_| TenancyError::Repository("bindings mutex poisoned".to_owned()))?;
+            let Some(stored) = guard.get(key) else {
+                return Ok(None);
+            };
+            Ok(Some(PrincipalBinding::from_persisted(
+                stored.tenant_id().clone(),
+                stored.principal_id().clone(),
+                stored.kind(),
+                stored.issuer().clone(),
+                stored.subject().clone(),
+                stored.is_active(),
+                stored.org_scope().clone(),
+                stored.break_glass_permissions(),
+                stored.revision(),
+            )?))
+        }
+
+        fn upsert_binding(
+            &self,
+            binding: &PrincipalBinding,
+            expected_revision: Option<u64>,
+            permission_change: Option<&BreakGlassPermissionChange>,
+        ) -> Result<(), TenancyError> {
+            self.validate_rls_and_tenant(binding.tenant_id())?;
+            if binding.is_unmodified_rehydration() {
+                return Err(TenancyError::InvalidIdentifier {
+                    field: "binding_transition",
+                });
+            }
+            let mut guard = self
+                .bindings
+                .lock()
+                .map_err(|_| TenancyError::Repository("bindings mutex poisoned".to_owned()))?;
+            let key = binding.binding_key();
+            match expected_revision {
+                None => {
+                    if let Some(existing) = guard.get(&key) {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: 0,
+                            actual_revision: existing.revision(),
+                        });
+                    }
+                    if binding.revision() != 1 {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: 0,
+                            actual_revision: binding.revision(),
+                        });
+                    }
+                    if permission_change.is_some() {
+                        return Err(TenancyError::InvalidIdentifier {
+                            field: "break_glass_permission_change",
+                        });
+                    }
+                }
+                Some(expected) => {
+                    let Some(existing) = guard.get(&key) else {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: expected,
+                            actual_revision: 0,
+                        });
+                    };
+                    if existing.revision() != expected {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: expected,
+                            actual_revision: existing.revision(),
+                        });
+                    }
+                    existing.validate_persisted_transition(binding, permission_change)?;
+                }
+            }
+            guard.insert(key, binding.clone());
+            Ok(())
+        }
+    }
+
+    impl DelegationRepository for InMemoryRlsStore {
+        fn get_delegation(
+            &self,
+            grantor_tenant_id: &TenantId,
+            delegation_id: &DelegationId,
+        ) -> Result<Option<Delegation>, TenancyError> {
+            self.validate_rls_and_tenant(grantor_tenant_id)?;
+            let guard = self
+                .delegations
+                .lock()
+                .map_err(|_| TenancyError::Repository("delegations mutex poisoned".to_owned()))?;
+            let Some(stored) = guard.get(&(grantor_tenant_id.clone(), delegation_id.clone()))
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Delegation::from_persisted(
+                stored.id().clone(),
+                stored.grantor_tenant_id().clone(),
+                stored.grantee_tenant_id().clone(),
+                stored.grantee_principal_id().clone(),
+                stored.grantee_issuer().clone(),
+                stored.grantee_subject().clone(),
+                stored.allowed_actions().to_vec(),
+                stored.org_scope().clone(),
+                stored.issued_at_unix_secs(),
+                stored.expires_at_unix_secs(),
+                stored.is_revoked(),
+                stored.revision(),
+            )?))
+        }
+
+        fn save_delegation(
+            &self,
+            delegation: &Delegation,
+            expected_revision: Option<u64>,
+        ) -> Result<(), TenancyError> {
+            self.validate_rls_and_tenant(delegation.grantor_tenant_id())?;
+            if delegation.is_unmodified_rehydration() {
+                return Err(TenancyError::InvalidIdentifier {
+                    field: "delegation_transition",
+                });
+            }
+            let mut guard = self
+                .delegations
+                .lock()
+                .map_err(|_| TenancyError::Repository("delegations mutex poisoned".to_owned()))?;
+            let key = (
+                delegation.grantor_tenant_id().clone(),
+                delegation.id().clone(),
+            );
+            match expected_revision {
+                None => {
+                    if let Some(existing) = guard.get(&key) {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: 0,
+                            actual_revision: existing.revision(),
+                        });
+                    }
+                    if delegation.revision() != 1 {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: 0,
+                            actual_revision: delegation.revision(),
+                        });
+                    }
+                }
+                Some(expected) => {
+                    let Some(existing) = guard.get(&key) else {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: expected,
+                            actual_revision: 0,
+                        });
+                    };
+                    if existing.revision() != expected {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: expected,
+                            actual_revision: existing.revision(),
+                        });
+                    }
+                    existing.validate_persisted_transition(delegation)?;
+                }
+            }
+            guard.insert(key, delegation.clone());
+            Ok(())
+        }
+    }
+
+    impl BreakGlassRepository for InMemoryRlsStore {
+        fn get_session(
+            &self,
+            tenant_id: &TenantId,
+            session_id: &BreakGlassSessionId,
+        ) -> Result<Option<BreakGlassSession>, TenancyError> {
+            self.validate_rls_and_tenant(tenant_id)?;
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| TenancyError::Repository("sessions mutex poisoned".to_owned()))?;
+            match guard.get(&(tenant_id.clone(), session_id.clone())) {
+                Some(rec) => Ok(Some(BreakGlassSession::restore(rec.clone())?)),
+                None => Ok(None),
+            }
+        }
+
+        fn save_session(
+            &self,
+            session: &BreakGlassSession,
+            expected_revision: Option<u64>,
+        ) -> Result<(), TenancyError> {
+            self.validate_rls_and_tenant(session.tenant_id())?;
+            if session.is_unmodified_rehydration() {
+                return Err(TenancyError::InvalidIdentifier {
+                    field: "session_transition",
+                });
+            }
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| TenancyError::Repository("sessions mutex poisoned".to_owned()))?;
+            let key = (session.tenant_id().clone(), session.id().clone());
+            match expected_revision {
+                None => {
+                    if let Some(existing) = guard.get(&key) {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: 0,
+                            actual_revision: existing.revision,
+                        });
+                    }
+                    if session.revision() != 1 {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: 0,
+                            actual_revision: session.revision(),
+                        });
+                    }
+                }
+                Some(expected) => {
+                    let Some(existing_rec) = guard.get(&key) else {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: expected,
+                            actual_revision: 0,
+                        });
+                    };
+                    if existing_rec.revision != expected {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: expected,
+                            actual_revision: existing_rec.revision,
+                        });
+                    }
+                    let existing = BreakGlassSession::restore(existing_rec.clone())?;
+                    existing.validate_persisted_transition(session)?;
+                }
+            }
+            guard.insert(key, session.to_record());
             Ok(())
         }
     }
@@ -1101,6 +1481,7 @@ mod tests {
             &self,
             _tenant: &Tenant,
             _expected_revision: u64,
+            _policy_reduction_audit: Option<&BreakGlassPolicyReductionAudit>,
         ) -> Result<(), TenancyError> {
             Err(TenancyError::Repository(
                 "resolver role is strictly read-only (UPDATE denied)".to_owned(),
@@ -1126,6 +1507,7 @@ mod tests {
             &self,
             _binding: &PrincipalBinding,
             _expected_revision: Option<u64>,
+            _permission_change: Option<&BreakGlassPermissionChange>,
         ) -> Result<(), TenancyError> {
             Err(TenancyError::Repository(
                 "resolver role is strictly read-only (UPSERT denied)".to_owned(),
@@ -1276,10 +1658,22 @@ mod tests {
             assert!(posture_sql.contains("pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER')"));
             assert!(posture_sql.contains(&format!("n.nspname = '{}'", ddl.schema())));
             assert!(posture_sql.contains(&format!("c.relname = '{}'", ddl.table())));
+            let rls_posture_sql = ddl.rls_posture_check_sql();
+            assert!(rls_posture_sql.contains("c.relrowsecurity"));
+            assert!(rls_posture_sql.contains("c.relforcerowsecurity"));
+            assert!(rls_posture_sql.contains(ddl.restrictive_policy_name()));
+            assert!(rls_posture_sql.contains(ddl.permissive_policy_name()));
             assert!(!ddl.to_sql_script().contains("FOR ALL"));
             assert!(!ddl.to_sql_script().contains("FOR INSERT"));
             assert!(!ddl.to_sql_script().contains("FOR UPDATE"));
             assert!(!ddl.to_sql_script().contains("FOR DELETE"));
+        }
+        for app_ddl in [&tenants_app_ddl, &bindings_app_ddl, &delegations_app_ddl] {
+            let app_posture_sql = app_ddl.rls_posture_check_sql();
+            assert!(app_posture_sql.contains("c.relrowsecurity"));
+            assert!(app_posture_sql.contains("c.relforcerowsecurity"));
+            assert!(app_posture_sql.contains(app_ddl.restrictive_policy_name()));
+            assert!(app_posture_sql.contains(app_ddl.permissive_policy_name()));
         }
 
         let tenant_a_id = TenantId::from_bytes([0x31; 16]);
@@ -1518,11 +1912,11 @@ mod tests {
             Err(TenancyError::Repository(_))
         ));
         assert!(matches!(
-            store.update_tenant(&tenant_a, 2),
+            store.update_tenant(&tenant_a, 2, None),
             Err(TenancyError::Repository(_))
         ));
         assert!(matches!(
-            store.upsert_binding(&binding_a, None),
+            store.upsert_binding(&binding_a, None, None),
             Err(TenancyError::Repository(_))
         ));
         assert!(matches!(
@@ -1590,6 +1984,251 @@ mod tests {
                 Err(TenancyError::Repository(_))
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rls_repository_conformance_blocks_forged_rehydrations_and_enforces_audited_transitions()
+    -> Result<(), TenancyError> {
+        use munio_contracts::ids::PrincipalId;
+
+        use crate::break_glass::{
+            AuthenticatedRevoker, BreakGlassEntitlement, BreakGlassReviewPolicy,
+            BreakGlassSessionId,
+        };
+        use crate::identity::{
+            ActionScope, AuthAssurance, BreakGlassPermissions, IssuerId, OrgScope, PrincipalKind,
+            SubjectId, VerifiedIdentity,
+        };
+        use crate::tenant::{DataResidencyPolicy, RegionId, TenantQuotas};
+
+        let tenant_id = TenantId::from_bytes([0x61; 16]);
+        let msp_id = TenantId::from_bytes([0x62; 16]);
+        let store = InMemoryRlsStore::new(
+            compliant_deployment(),
+            SimulatedTxContext::bound_for_tenant(app_role(), &tenant_id),
+        );
+
+        let eu = RegionId::parse("eu-west-fr")?;
+        let residency = DataResidencyPolicy::new(eu.clone(), vec![eu], true)?;
+        let quotas = TenantQuotas::new(100, 100, 16, 10)?;
+
+        // 1. TenantRepository: rejects forged unmodified rehydration on create and update,
+        //    requires matching BreakGlassPolicyReductionAudit on quorum reduction.
+        let mut tenant = Tenant::new_provisioning(
+            tenant_id.clone(),
+            CanonicalSlug::parse("hospital-rls-guard")?,
+            "Hospital RLS Guard",
+            None,
+            residency,
+            quotas,
+        )?;
+        let forged_create = Tenant::restore(tenant.to_record())?;
+        assert_eq!(
+            store.create_tenant(&forged_create),
+            Err(TenancyError::InvalidIdentifier {
+                field: "tenant_transition",
+            })
+        );
+        store.create_tenant(&tenant)?;
+
+        tenant.activate()?;
+        store.update_tenant(&tenant, 1, None)?;
+
+        let policy_three = BreakGlassReviewPolicy::new(3)?;
+        let policy_two = BreakGlassReviewPolicy::default_policy();
+        tenant.update_break_glass_review_policy(policy_three)?;
+        store.update_tenant(&tenant, 2, None)?;
+
+        // Unmodified rehydration update fails closed even when revision was tampered in the record.
+        let mut forged_downgrade_rec = tenant.to_record();
+        forged_downgrade_rec.break_glass_review_policy = policy_two;
+        forged_downgrade_rec.revision = 4;
+        let forged_downgrade = Tenant::restore(forged_downgrade_rec)?;
+        assert_eq!(
+            store.update_tenant(&forged_downgrade, 3, None),
+            Err(TenancyError::InvalidIdentifier { field: "tenant" })
+        );
+
+        // Legitimate audited reduction requires verified governance approval and passing the
+        // matching audit record to the repository.
+        struct TestPolicyReductionVerifier;
+        impl crate::tenant::PolicyReductionApprovalVerifier for TestPolicyReductionVerifier {
+            type ApprovalEvidence = munio_contracts::digest::Sha256Digest;
+
+            fn verify_approval_evidence(
+                &self,
+                _tenant_id: &TenantId,
+                _expected_revision: u64,
+                _previous_policy: BreakGlassReviewPolicy,
+                _next_policy: BreakGlassReviewPolicy,
+                evidence: &Self::ApprovalEvidence,
+            ) -> Result<munio_contracts::digest::Sha256Digest, TenancyError> {
+                Ok(*evidence)
+            }
+        }
+        let mut reloaded_tenant = store.get_tenant(&tenant_id)?;
+        let approval = crate::tenant::verify_policy_reduction_approval(
+            &TestPolicyReductionVerifier,
+            &tenant_id,
+            3,
+            policy_three,
+            policy_two,
+            &munio_contracts::digest::Sha256Digest::from_bytes([0x5A; 32]),
+        )?;
+        let audit = reloaded_tenant.lower_break_glass_review_policy(
+            approval,
+            "Approved board governance policy reduction",
+        )?;
+        assert_eq!(
+            store.update_tenant(&reloaded_tenant, 3, None),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 3,
+                supplied: 2,
+            })
+        );
+        store.update_tenant(&reloaded_tenant, 3, Some(&audit))?;
+
+        // 2. PrincipalBindingRepository: blocks forged rehydration and unreceipted permission
+        //    escalations while committing receipted permission updates cleanly.
+        let principal_id = PrincipalId::parse("alice@hospital.invalid")
+            .map_err(|_| TenancyError::InvalidIdentifier { field: "principal" })?;
+        let issuer = IssuerId::parse("https://idp.hospital.invalid")?;
+        let subject = SubjectId::parse("sub-alice")?;
+        let binding = PrincipalBinding::new(
+            tenant_id.clone(),
+            principal_id.clone(),
+            PrincipalKind::Human,
+            issuer.clone(),
+            subject.clone(),
+            true,
+            OrgScope::whole_tenant(),
+        )?;
+        let forged_binding = PrincipalBinding::from_persisted(
+            tenant_id.clone(),
+            principal_id.clone(),
+            PrincipalKind::Human,
+            issuer.clone(),
+            subject.clone(),
+            true,
+            OrgScope::whole_tenant(),
+            BreakGlassPermissions::INITIATOR,
+            1,
+        )?;
+        assert_eq!(
+            store.upsert_binding(&forged_binding, None, None),
+            Err(TenancyError::InvalidIdentifier {
+                field: "binding_transition",
+            })
+        );
+        store.upsert_binding(&binding, None, None)?;
+
+        let mut loaded_binding = store
+            .get_binding(&binding.binding_key())?
+            .ok_or(TenancyError::TenantNotFound)?;
+        let receipt =
+            loaded_binding.update_break_glass_permissions(BreakGlassPermissions::INITIATOR)?;
+        assert_eq!(
+            store.upsert_binding(&loaded_binding, Some(1), None),
+            Err(TenancyError::InvalidIdentifier {
+                field: "break_glass_permissions",
+            })
+        );
+        store.upsert_binding(&loaded_binding, Some(1), Some(&receipt))?;
+
+        // 3. DelegationRepository: blocks forged resurrection of a revoked delegation.
+        let del_id = DelegationId::parse("del-rls-01")?;
+        let delegation = Delegation::new(
+            del_id.clone(),
+            tenant_id.clone(),
+            msp_id.clone(),
+            principal_id.clone(),
+            issuer.clone(),
+            subject.clone(),
+            vec![ActionScope::parse("inventory.read")?],
+            OrgScope::whole_tenant(),
+            10_000,
+            13_600,
+        )?;
+        store.save_delegation(&delegation, None)?;
+        let mut loaded_del = store
+            .get_delegation(&tenant_id, &del_id)?
+            .ok_or(TenancyError::TenantNotFound)?;
+        loaded_del.revoke()?;
+        store.save_delegation(&loaded_del, Some(1))?;
+
+        let forged_resurrection = Delegation::from_persisted(
+            del_id.clone(),
+            tenant_id.clone(),
+            msp_id,
+            principal_id.clone(),
+            issuer.clone(),
+            subject.clone(),
+            vec![ActionScope::parse("inventory.read")?],
+            OrgScope::whole_tenant(),
+            10_000,
+            13_600,
+            false,
+            3,
+        )?;
+        assert_eq!(
+            store.save_delegation(&forged_resurrection, Some(2)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "delegation_transition",
+            })
+        );
+
+        // 4. BreakGlassRepository: blocks forged unmodified rehydration and validates transitions.
+        let alice_id = VerifiedIdentity::new(
+            principal_id,
+            PrincipalKind::Human,
+            issuer,
+            subject,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let active_tenant = store.get_tenant(&tenant_id)?;
+        let active_binding = store
+            .get_binding(&binding.binding_key())?
+            .ok_or(TenancyError::TenantNotFound)?;
+        let (session, _) = BreakGlassSession::initiate(
+            BreakGlassSessionId::parse("bg-rls-guard-01")?,
+            &active_tenant,
+            &alice_id,
+            BreakGlassEntitlement::DirectBinding(&active_binding),
+            OrgScope::whole_tenant(),
+            None,
+            "RLS repository guard test",
+            20_000,
+            600,
+        )?;
+        let forged_session = BreakGlassSession::restore(session.to_record())?;
+        assert_eq!(
+            store.save_session(&forged_session, None),
+            Err(TenancyError::InvalidIdentifier {
+                field: "session_transition",
+            })
+        );
+        store.save_session(&session, None)?;
+
+        let mut loaded_session = store
+            .get_session(&tenant_id, session.id())?
+            .ok_or(TenancyError::TenantNotFound)?;
+        assert_eq!(
+            store.save_session(&loaded_session, Some(1)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "session_transition",
+            })
+        );
+        loaded_session.revoke(
+            AuthenticatedRevoker {
+                identity: &alice_id,
+                binding: &active_binding,
+            },
+            None,
+            "Verified revocation",
+            20_100,
+        )?;
+        store.save_session(&loaded_session, Some(1))?;
         Ok(())
     }
 }

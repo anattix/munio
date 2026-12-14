@@ -341,6 +341,36 @@ impl TenantRlsDdl {
             self.enable_rls, self.force_rls, self.restrictive_policy, self.permissive_policy
         )
     }
+
+    /// Return a fail-closed PostgreSQL catalog verification query checking complete tenant RLS
+    /// deployment posture on `"<schema>"."<table>"`:
+    /// - [`Self::app_role`] exists in `pg_catalog.pg_roles`, does not directly hold `SUPERUSER` or
+    ///   `BYPASSRLS`, and does not inherit membership in any role holding `rolsuper` or
+    ///   `rolbypassrls`,
+    /// - `"<schema>"."<table>"` (`relkind IN ('r', 'p')`) exists in `pg_catalog.pg_class` with
+    ///   both `relrowsecurity = true` (`ENABLE ROW LEVEL SECURITY`) and `relforcerowsecurity = true`
+    ///   (`FORCE ROW LEVEL SECURITY`),
+    /// - [`Self::app_role`] neither owns the table nor inherits membership in its owner role, and
+    /// - `pg_catalog.pg_policy` contains both the expected `AS RESTRICTIVE FOR ALL` policy
+    ///   ([`Self::restrictive_policy_name`]) and the paired `AS PERMISSIVE FOR ALL` policy
+    ///   ([`Self::permissive_policy_name`]) targeting exclusively [`Self::app_role`] with non-null
+    ///   `USING` (`polqual`) and `WITH CHECK` (`polwithcheck`) predicates.
+    ///
+    /// Live PostgreSQL execution of the generated DDL and this posture check belongs to the
+    /// PostgreSQL storage adapter conformance suite (`munio-store-pg`). Storage adapters SHOULD
+    /// execute this preflight at startup/migration and fail closed unless `rls_posture_valid`
+    /// evaluates to `true`.
+    #[must_use]
+    pub fn rls_posture_check_sql(&self) -> String {
+        format!(
+            "SELECT COALESCE((SELECT NOT a.rolsuper AND NOT a.rolbypassrls AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')) AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pol.polwithcheck IS NOT NULL) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pol.polwithcheck IS NOT NULL) FROM pg_catalog.pg_roles a JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE a.rolname = '{a}'), false) AS rls_posture_valid;",
+            a = self.app_role,
+            s = self.schema,
+            t = self.table,
+            rp = self.restrictive_policy_name,
+            pp = self.permissive_policy_name,
+        )
+    }
 }
 
 /// Fixed transaction-local PostgreSQL lookup GUC statements used exclusively by the
@@ -694,7 +724,8 @@ impl ResolverRlsDdl {
         &self.permissive_select_policy
     }
 
-    /// Return a fail-closed PostgreSQL catalog verification query confirming that:
+    /// Return a fail-closed PostgreSQL catalog verification query confirming **role and table
+    /// ownership posture only**:
     /// - both [`Self::resolver_role`] and [`Self::app_role`] exist in `pg_catalog.pg_roles`,
     /// - the schema-qualified protected table (`schema.table`, `relkind IN ('r', 'p')`) exists in
     ///   `pg_catalog.pg_class`,
@@ -704,10 +735,14 @@ impl ResolverRlsDdl {
     /// - neither role owns the protected table (`pg_class.relowner`) or holds direct or indirect
     ///   membership in the protected table's owner role.
     ///
+    /// **Important:** This query checks role disjointness and ownership ONLY; it does NOT check
+    /// `relrowsecurity`, `relforcerowsecurity`, table privilege restriction, or expected
+    /// `pg_policy` rows, and MUST NOT be used as the sole RLS deployment check. Use
+    /// [`Self::rls_posture_check_sql`] for complete deployment verification.
+    ///
     /// Role and relation OIDs are joined from `pg_catalog` and wrapped in `COALESCE(..., false)`
     /// so missing roles or tables evaluate deterministically to `false` rather than raising a
-    /// role-lookup error. Storage adapters should execute this startup/migration preflight and
-    /// fail closed unless `role_posture_valid` evaluates to `true`.
+    /// role-lookup error.
     #[must_use]
     pub fn role_disjointness_check_sql(&self) -> String {
         format!(
@@ -716,6 +751,36 @@ impl ResolverRlsDdl {
             a = self.app_role,
             s = self.schema,
             t = self.table,
+        )
+    }
+
+    /// Return a fail-closed PostgreSQL catalog verification query checking **complete resolver RLS
+    /// deployment posture** on `"<schema>"."<table>"`:
+    /// - every role disjointness, privilege, and non-owner invariant checked by
+    ///   [`Self::role_disjointness_check_sql`],
+    /// - `c.relrowsecurity = true` (`ENABLE ROW LEVEL SECURITY`) and
+    ///   `c.relforcerowsecurity = true` (`FORCE ROW LEVEL SECURITY`),
+    /// - strictly read-only table privileges for [`Self::resolver_role`] (`SELECT` granted;
+    ///   `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` denied), and
+    /// - `pg_catalog.pg_policy` rows for both [`Self::restrictive_policy_name`]
+    ///   (`NOT polpermissive`, `polcmd = 'r'`) and [`Self::permissive_policy_name`]
+    ///   (`polpermissive`, `polcmd = 'r'`) targeting exclusively [`Self::resolver_role`] with
+    ///   non-null `USING` (`polqual`) predicates.
+    ///
+    /// Live PostgreSQL execution of the generated DDL and this posture check belongs to the
+    /// PostgreSQL storage adapter conformance suite (`munio-store-pg`). Storage adapters MUST
+    /// execute this preflight at startup/migration and fail closed unless `rls_posture_valid`
+    /// evaluates to `true`.
+    #[must_use]
+    pub fn rls_posture_check_sql(&self) -> String {
+        format!(
+            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND pg_catalog.has_table_privilege(r.oid, c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE') AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL) FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE r.rolname = '{r}'), false) AS rls_posture_valid;",
+            r = self.resolver_role,
+            a = self.app_role,
+            s = self.schema,
+            t = self.table,
+            rp = self.restrictive_policy_name,
+            pp = self.permissive_policy_name,
         )
     }
 
@@ -823,11 +888,19 @@ pub enum ContextGucStatement {
     PrincipalSubject,
     /// Bind `munio.delegation_id` to the verified delegation grant identifier or empty string.
     DelegationId,
-    /// Bind `munio.policy_revision` to the verified policy revision digest.
+    /// Bind `munio.policy_revision` to the control-plane-supplied non-zero policy revision digest.
+    ///
+    /// Tenant context resolution rejects an all-zero placeholder digest but does not
+    /// cryptographically authenticate the policy revision; callers MUST source this value
+    /// exclusively from trusted control-plane policy state (never untrusted client input).
     PolicyRevision,
     /// Bind `munio.request_id` to the server-generated canonical request identifier.
     RequestId,
-    /// Bind `munio.recovery_generation` to the trusted canonical decimal recovery generation.
+    /// Bind `munio.recovery_generation` to the control-plane-supplied canonical decimal recovery
+    /// generation.
+    ///
+    /// Tenant context resolution copies this value verbatim without external verification; callers
+    /// MUST source it exclusively from trusted server/recovery state (never untrusted client input).
     RecoveryGeneration,
 }
 
@@ -1722,6 +1795,68 @@ mod tests {
             ),
             Err(RlsDdlError::DuplicatePolicyName)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_rls_posture_check_sql_verifies_flags_privileges_and_pg_policy_rows()
+    -> Result<(), RlsDdlError> {
+        let tenant_ddl = TenantRlsDdl::new(
+            "munio",
+            "org_units",
+            "munio_app",
+            "org_units_tenant_restrictive",
+            "org_units_tenant_permissive",
+        )?;
+        let tenant_posture = tenant_ddl.rls_posture_check_sql();
+        assert!(tenant_posture.starts_with("SELECT COALESCE(("));
+        assert!(tenant_posture.ends_with("), false) AS rls_posture_valid;"));
+        assert!(tenant_posture.contains("c.relrowsecurity AND c.relforcerowsecurity"));
+        assert!(tenant_posture.contains("pg_catalog.pg_policy pol"));
+        assert!(tenant_posture.contains("pol.polname = 'org_units_tenant_restrictive'"));
+        assert!(tenant_posture.contains("pol.polname = 'org_units_tenant_permissive'"));
+        assert!(tenant_posture.contains("pol.polcmd = '*'"));
+        assert!(tenant_posture.contains("pol.polroles = ARRAY[a.oid]::oid[]"));
+        assert!(
+            tenant_posture.contains("pol.polqual IS NOT NULL AND pol.polwithcheck IS NOT NULL")
+        );
+
+        let resolver_ddl = ResolverRlsDdl::new(
+            "munio",
+            "tenants",
+            "munio_resolver",
+            "munio_app",
+            "tenants_resolver_restrictive",
+            "tenants_resolver_permissive",
+            ResolverLookupScope::TenantDiscovery,
+        )?;
+        let role_only = resolver_ddl.role_disjointness_check_sql();
+        assert!(!role_only.contains("relrowsecurity"));
+        assert!(!role_only.contains("pg_policy"));
+        assert!(role_only.ends_with("AS role_posture_valid;"));
+
+        let full_posture = resolver_ddl.rls_posture_check_sql();
+        assert!(full_posture.starts_with("SELECT COALESCE(("));
+        assert!(full_posture.ends_with("), false) AS rls_posture_valid;"));
+        assert!(full_posture.contains("c.relrowsecurity AND c.relforcerowsecurity"));
+        assert!(full_posture.contains("has_table_privilege(r.oid, c.oid, 'SELECT')"));
+        assert!(
+            full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT')")
+        );
+        assert!(
+            full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE')")
+        );
+        assert!(
+            full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE')")
+        );
+        assert!(
+            full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE')")
+        );
+        assert!(full_posture.contains("pol.polname = 'tenants_resolver_restrictive'"));
+        assert!(full_posture.contains("pol.polname = 'tenants_resolver_permissive'"));
+        assert!(full_posture.contains("pol.polcmd = 'r'"));
+        assert!(full_posture.contains("pol.polroles = ARRAY[r.oid]::oid[]"));
+        assert!(full_posture.contains("pol.polqual IS NOT NULL"));
         Ok(())
     }
 }

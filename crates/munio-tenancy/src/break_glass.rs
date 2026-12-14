@@ -11,13 +11,17 @@
 //! - Never waive device or host safety exclusions (for example hospital life-safety exclusions).
 //! - Preserve terminal session history (`Expired`, `Revoked`, `EndedByEarlyReview`) across post-hoc
 //!   review transitions.
-//! - Require mandatory post-hoc M-of-N distinct-principal review (`>= 2` by policy) performed solely
-//!   by verified, strongly authenticated, tenant-authorized human reviewers where the requester
-//!   cannot count toward their own approval quorum. Connected-component alias collapse merges
-//!   reviewer records sharing a `PrincipalId` or `(issuer, subject)` pair; preventing one human
-//!   from approving across unrelated IdP accounts with distinct `(issuer, subject)` and
-//!   `PrincipalId` requires trusted upstream provisioning linkage (for example a stable person
-//!   identifier).
+//! - Require mandatory post-hoc review governed by a tenant-bound M-of-N distinct-principal policy
+//!   (`>= 2`) performed solely by verified, strongly authenticated, tenant-authorized human
+//!   reviewers where the requester cannot count toward their own approval quorum: transitioning to
+//!   [`BreakGlassStatus::ReviewedApproved`] requires at least M distinct approving reviewers and
+//!   zero incident flags, whereas any single authenticated qualifying reviewer raising
+//!   [`BreakGlassReviewOutcome::FlaggedForIncident`] immediately transitions the session to
+//!   [`BreakGlassStatus::ReviewedFlagged`] (fail-closed incident escalation). Connected-component
+//!   alias collapse merges reviewer records sharing a `PrincipalId` or `(issuer, subject)` pair;
+//!   preventing one human from approving across unrelated IdP accounts with distinct
+//!   `(issuer, subject)` and `PrincipalId` requires trusted upstream provisioning linkage (for
+//!   example a stable person identifier).
 
 use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -31,6 +35,7 @@ use munio_contracts::tenancy::TenantId;
 use munio_kernel::KernelError;
 use munio_kernel::quorum::{MAX_QUORUM_APPROVERS, QuorumDecision, evaluate_quorum};
 
+use crate::RehydrationMarker;
 use crate::error::TenancyError;
 use crate::hierarchy::OrgHierarchy;
 use crate::identity::{
@@ -273,12 +278,15 @@ pub enum BreakGlassEvidenceKind {
     Initiated,
     /// Active break-glass emergency session was explicitly revoked before expiration.
     Revoked,
-    /// Mandatory post-hoc M-of-N distinct-principal review completed for the session.
+    /// Mandatory post-hoc review completed for the session.
     PostHocReviewed {
         /// Final post-hoc review verdict.
         outcome: BreakGlassReviewOutcome,
         /// Number of distinct qualifying human reviewers recorded.
         distinct_reviewers: usize,
+        /// Validated post-hoc review quorum policy actually applied during review (always at least
+        /// as strong as [`BreakGlassEvidenceRecord::required_review_policy`]).
+        applied_policy: BreakGlassReviewPolicy,
     },
 }
 
@@ -461,6 +469,7 @@ pub struct BreakGlassSession {
     reviewer_records: Vec<BreakGlassReviewerRecord>,
     reviewers: Vec<PrincipalId>,
     revision: u64,
+    rehydration: RehydrationMarker,
 }
 
 fn verify_human_strong_auth(identity: &VerifiedIdentity) -> Result<(), TenancyError> {
@@ -901,6 +910,7 @@ impl BreakGlassSession {
             reviewer_records: Vec::new(),
             reviewers: Vec::new(),
             revision: 1,
+            rehydration: RehydrationMarker::DOMAIN,
         };
         Ok((session, evidence))
     }
@@ -910,14 +920,25 @@ impl BreakGlassSession {
     /// internal consistency against `record.required_review_policy`, termination metadata,
     /// revocation attribution, and post-hoc review quorum / incident-flag integrity.
     ///
+    /// # Persistence-Rehydration Trust Boundary
+    ///
+    /// This constructor is intended solely for storage adapters rehydrating authenticated rows
+    /// loaded from persistence. The returned value carries an internal rehydration marker
+    /// ([`Self::is_unmodified_rehydration`] returns `true`) until a validated domain lifecycle
+    /// transition runs on it; repository write paths MUST reject unmodified rehydrated values and
+    /// validate persisted updates through [`Self::validate_persisted_transition`].
+    ///
     /// Note that `restore` checks internal consistency of the supplied record; verifying storage
     /// authenticity (preventing tampered `required_review_policy` rows in a compromised store) is
-    /// a storage-adapter obligation. Callers holding an externally authenticated policy floor
-    /// (for example from an authenticated [`Tenant`] record or immutable custody evidence stream)
-    /// SHOULD prefer [`Self::restore_with_minimum_policy`].
+    /// a storage-adapter obligation. Callers holding the session's externally authenticated
+    /// committed policy from the immutable initiation [`BreakGlassEvidenceRecord`] SHOULD prefer
+    /// [`Self::restore_with_committed_policy`] (NOT the mutable current
+    /// [`Tenant::break_glass_review_policy`], which may legitimately change after a session is
+    /// initiated).
     ///
     /// Storage adapters implementing [`crate::ports::BreakGlassRepository`] MUST reconstruct
-    /// persisted sessions through this boundary (or [`Self::restore_with_minimum_policy`]).
+    /// persisted sessions through this boundary (or [`Self::restore_with_committed_policy`] /
+    /// [`Self::restore_with_minimum_policy`]).
     ///
     /// # Errors
     ///
@@ -1254,6 +1275,7 @@ impl BreakGlassSession {
             reviewer_records: record.reviewer_records,
             reviewers,
             revision: record.revision,
+            rehydration: RehydrationMarker::REHYDRATED,
         })
     }
 
@@ -1430,9 +1452,148 @@ impl BreakGlassSession {
         &self.reviewers
     }
 
+    /// Return `true` iff this value was freshly constructed by [`Self::restore`] (or
+    /// [`Self::restore_with_committed_policy`] / [`Self::restore_with_minimum_policy`]) and has
+    /// not yet undergone any validated domain lifecycle transition.
+    ///
+    /// Repository write paths MUST reject unmodified rehydrated sessions so callers cannot forge
+    /// arbitrary session transitions by constructing a [`BreakGlassSessionRecord`] and passing it
+    /// straight into [`crate::ports::BreakGlassRepository::save_session`].
+    #[must_use]
+    pub const fn is_unmodified_rehydration(&self) -> bool {
+        self.rehydration.is_rehydrated()
+    }
+
+    /// Validate that transitioning a persisted session from `self` to `next` obeys every
+    /// break-glass lifecycle, immutability, revision, and provenance invariant.
+    ///
+    /// Repository adapters implementing [`crate::ports::BreakGlassRepository::save_session`] MUST
+    /// call this method against the currently persisted session before committing any update.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`TenancyError::InvalidIdentifier`] (`field: "session_transition"`) if `next` is an
+    ///   unmodified rehydration snapshot or stays in [`BreakGlassStatus::Active`].
+    /// - [`TenancyError::CrossTenantAccessDenied`] if `next.tenant_id() != self.tenant_id()`.
+    /// - [`TenancyError::InvalidIdentifier`] (`field: "session_immutable_field"`) if any
+    ///   immutable session attribute (`id`, requester identity, `org_scope`, `reason`, start or
+    ///   expiration timestamps, `controls`, or `required_review_policy`) changed.
+    /// - [`TenancyError::Conflict`] if `next.revision() <= self.revision()`.
+    /// - [`TenancyError::BreakGlassAlreadyReviewed`] if `self` is already in a terminal reviewed
+    ///   state.
+    /// - [`TenancyError::BreakGlassAlreadyTerminated`] if `self` is already expired or revoked and
+    ///   `next` attempts to revert or re-terminate instead of completing post-hoc review.
+    /// - [`TenancyError::InvalidIdentifier`] (`field: "termination_metadata"`) if prior
+    ///   termination or revocation attribution changed across a post-hoc review transition.
+    pub fn validate_persisted_transition(&self, next: &Self) -> Result<(), TenancyError> {
+        if next.is_unmodified_rehydration() {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "session_transition",
+            });
+        }
+        if next.tenant_id != self.tenant_id {
+            return Err(TenancyError::CrossTenantAccessDenied);
+        }
+        if next.id != self.id
+            || next.requester_id != self.requester_id
+            || next.requester_issuer != self.requester_issuer
+            || next.requester_subject != self.requester_subject
+            || next.org_scope != self.org_scope
+            || next.reason != self.reason
+            || next.started_at_unix_secs != self.started_at_unix_secs
+            || next.expires_at_unix_secs != self.expires_at_unix_secs
+            || next.required_review_policy != self.required_review_policy
+        {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "session_immutable_field",
+            });
+        }
+        if next.revision <= self.revision {
+            return Err(TenancyError::Conflict {
+                expected_revision: self.revision,
+                actual_revision: next.revision,
+            });
+        }
+        if self.status.is_reviewed() {
+            return Err(TenancyError::BreakGlassAlreadyReviewed);
+        }
+        match self.status {
+            BreakGlassStatus::Active => {
+                if matches!(next.status, BreakGlassStatus::Active) {
+                    return Err(TenancyError::InvalidIdentifier {
+                        field: "session_transition",
+                    });
+                }
+            }
+            BreakGlassStatus::Expired | BreakGlassStatus::Revoked => {
+                if !next.status.is_reviewed() {
+                    return Err(TenancyError::BreakGlassAlreadyTerminated);
+                }
+                if next.termination != self.termination
+                    || next.terminated_at_unix_secs != self.terminated_at_unix_secs
+                    || next.revoked_by != self.revoked_by
+                    || next.revoked_by_issuer != self.revoked_by_issuer
+                    || next.revoked_by_subject != self.revoked_by_subject
+                    || next.revocation_reason != self.revocation_reason
+                {
+                    return Err(TenancyError::InvalidIdentifier {
+                        field: "termination_metadata",
+                    });
+                }
+            }
+            BreakGlassStatus::ReviewedApproved | BreakGlassStatus::ReviewedFlagged => {
+                return Err(TenancyError::BreakGlassAlreadyReviewed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rehydrate a persisted [`BreakGlassSession`] while asserting exact equality against the
+    /// session's externally authenticated initiation policy (`committed_required_policy`, sourced
+    /// from the immutable initiation [`BreakGlassEvidenceRecord`]).
+    ///
+    /// Unlike checking against a mutable live [`Tenant::break_glass_review_policy`], matching
+    /// against the session's immutable initiation evidence guarantees that a later tenant policy
+    /// increase cannot brick active-session revocation or expiration, while any downward or upward
+    /// tampering of the stored `required_review_policy` row fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`TenancyError::BreakGlassPolicyDowngrade`] if
+    ///   `record.required_review_policy.required_quorum() < committed_required_policy.required_quorum()`.
+    /// - [`TenancyError::InvalidIdentifier`] (`field: "required_review_policy"`) if
+    ///   `record.required_review_policy.required_quorum() > committed_required_policy.required_quorum()`.
+    /// - Any error returned by [`Self::restore`].
+    pub fn restore_with_committed_policy(
+        record: BreakGlassSessionRecord,
+        committed_required_policy: BreakGlassReviewPolicy,
+    ) -> Result<Self, TenancyError> {
+        let recorded = record.required_review_policy.required_quorum();
+        let committed = committed_required_policy.required_quorum();
+        if recorded < committed {
+            return Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: committed,
+                supplied: recorded,
+            });
+        }
+        if recorded > committed {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "required_review_policy",
+            });
+        }
+        Self::restore(record)
+    }
+
     /// Rehydrate a persisted [`BreakGlassSession`] while additionally enforcing an externally
     /// authenticated minimum post-hoc review policy floor (`min_required_policy`), preventing a
     /// tampered database row from silently downgrading `record.required_review_policy`.
+    ///
+    /// Callers that have access to the session's immutable initiation [`BreakGlassEvidenceRecord`]
+    /// SHOULD prefer [`Self::restore_with_committed_policy`]; do not pass a mutable current
+    /// [`Tenant::break_glass_review_policy`] here if the tenant policy may have been tightened
+    /// after session initiation.
     ///
     /// # Errors
     ///
@@ -1541,6 +1702,7 @@ impl BreakGlassSession {
             actual_revision: u64::MAX,
         })?;
         self.revision = next;
+        self.rehydration = RehydrationMarker::DOMAIN;
         Ok(())
     }
 
@@ -1949,6 +2111,7 @@ impl BreakGlassSession {
             kind: BreakGlassEvidenceKind::PostHocReviewed {
                 outcome,
                 distinct_reviewers,
+                applied_policy: policy,
             },
             actors: evidence_actors,
             reason: None,
@@ -2620,6 +2783,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::Approved,
                 distinct_reviewers: 2,
+                applied_policy: policy,
             }
         );
         assert_eq!(
@@ -2723,6 +2887,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::FlaggedForIncident,
                 distinct_reviewers: 2,
+                applied_policy: policy,
             }
         );
         assert_eq!(session2.status(), BreakGlassStatus::ReviewedFlagged);
@@ -3107,6 +3272,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::Approved,
                 distinct_reviewers: 2,
+                applied_policy: policy,
             }
         );
         assert_eq!(s_review.status(), BreakGlassStatus::ReviewedApproved);
@@ -3389,6 +3555,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::Approved,
                 distinct_reviewers: 2,
+                applied_policy: BreakGlassReviewPolicy::default_policy(),
             }
         );
         assert_eq!(session.status(), BreakGlassStatus::ReviewedApproved);
@@ -4568,6 +4735,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::Approved,
                 distinct_reviewers: 2,
+                applied_policy: BreakGlassReviewPolicy::default_policy(),
             }
         );
         assert_eq!(
@@ -4694,6 +4862,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::FlaggedForIncident,
                 distinct_reviewers: 1,
+                applied_policy: policy,
             }
         );
         assert_eq!(s_short_flag.status(), BreakGlassStatus::ReviewedFlagged);
@@ -4726,6 +4895,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::FlaggedForIncident,
                 distinct_reviewers: 2,
+                applied_policy: policy,
             }
         );
         assert_eq!(s_mixed_2.status(), BreakGlassStatus::ReviewedFlagged);
@@ -4767,6 +4937,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::FlaggedForIncident,
                 distinct_reviewers: 3,
+                applied_policy: policy,
             }
         );
         assert_eq!(s_mixed_3.status(), BreakGlassStatus::ReviewedFlagged);
@@ -5368,6 +5539,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::Approved,
                 distinct_reviewers: 2,
+                applied_policy: policy,
             }
         );
         assert_eq!(s_fwd.reviewer_records().len(), 2);
@@ -5629,6 +5801,7 @@ mod tests {
             BreakGlassEvidenceKind::PostHocReviewed {
                 outcome: BreakGlassReviewOutcome::FlaggedForIncident,
                 distinct_reviewers: 1,
+                applied_policy: strict_policy,
             }
         );
         let flagged_rec = flagged_session.to_record();
@@ -5781,10 +5954,15 @@ mod tests {
                 session: &BreakGlassSession,
                 expected_revision: Option<u64>,
             ) -> Result<(), TenancyError> {
+                if session.is_unmodified_rehydration() {
+                    return Err(TenancyError::InvalidIdentifier {
+                        field: "session_transition",
+                    });
+                }
                 let key = (session.tenant_id().clone(), session.id().clone());
                 let mut sessions = self.sessions.borrow_mut();
-                let current_rev = sessions.get(&key).map(|rec| rec.revision);
-                match (expected_revision, current_rev) {
+                let current_rec = sessions.get(&key).cloned();
+                match (expected_revision, current_rec) {
                     (None, None) => {
                         if session.revision() != 1 {
                             return Err(TenancyError::Conflict {
@@ -5793,19 +5971,21 @@ mod tests {
                             });
                         }
                     }
-                    (None, Some(actual)) => {
+                    (None, Some(existing)) => {
                         return Err(TenancyError::Conflict {
                             expected_revision: 0,
-                            actual_revision: actual,
+                            actual_revision: existing.revision,
                         });
                     }
-                    (Some(expected), Some(actual)) => {
-                        if actual != expected || session.revision() <= expected {
+                    (Some(expected), Some(existing)) => {
+                        if existing.revision != expected || session.revision() <= expected {
                             return Err(TenancyError::Conflict {
                                 expected_revision: expected,
-                                actual_revision: actual,
+                                actual_revision: existing.revision,
                             });
                         }
+                        let current = BreakGlassSession::restore(existing)?;
+                        current.validate_persisted_transition(session)?;
                     }
                     (Some(expected), None) => {
                         return Err(TenancyError::Conflict {
@@ -6906,6 +7086,433 @@ mod tests {
             2_600,
         )?;
         assert_eq!(review_evidence.required_review_policy(), policy_three);
+        assert_eq!(
+            review_evidence.kind(),
+            BreakGlassEvidenceKind::PostHocReviewed {
+                outcome: BreakGlassReviewOutcome::Approved,
+                distinct_reviewers: 3,
+                applied_policy: policy_three,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_with_committed_policy_survives_tenant_tightening_and_rejects_tampering()
+    -> Result<(), TenancyError> {
+        let mut tenant = active_tenant(0x7c, "hospital-committed-policy", None)?;
+        let policy_two = BreakGlassReviewPolicy::default_policy();
+        let policy_three = BreakGlassReviewPolicy::new(3)?;
+        let policy_four = BreakGlassReviewPolicy::new(4)?;
+
+        let alice = verified(
+            "alice@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let bob = verified(
+            "bob@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let carol = verified(
+            "carol@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::PhishingResistantMfa,
+        )?;
+        let dave = verified(
+            "dave@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::PhishingResistantMfa,
+        )?;
+        let alice_b = binding_for(tenant.id(), &alice, true, BreakGlassPermissions::INITIATOR)?;
+        let bob_b = binding_for(tenant.id(), &bob, true, BreakGlassPermissions::REVIEWER)?;
+        let carol_b = binding_for(tenant.id(), &carol, true, BreakGlassPermissions::REVIEWER)?;
+        let dave_b = binding_for(tenant.id(), &dave, true, BreakGlassPermissions::REVIEWER)?;
+
+        // Session initiated while tenant requires 2-of-N review.
+        let (session, init_ev) = BreakGlassSession::initiate(
+            BreakGlassSessionId::parse("bg-committed-01")?,
+            &tenant,
+            &alice,
+            BreakGlassEntitlement::DirectBinding(&alice_b),
+            OrgScope::whole_tenant(),
+            None,
+            "Initiated under 2-of-N",
+            3_000,
+            1_800,
+        )?;
+        assert_eq!(init_ev.required_review_policy(), policy_two);
+        assert!(!session.is_unmodified_rehydration());
+
+        // Later, tenant raises its quorum policy to 3-of-N.
+        tenant.update_break_glass_review_policy(policy_three)?;
+        assert_eq!(tenant.break_glass_review_policy(), policy_three);
+
+        // Restoring the older session against its immutable initiation evidence succeeds and allows
+        // immediate revocation even though the tenant's live policy is now stricter (3-of-N).
+        let record = session.to_record();
+        let mut restored = BreakGlassSession::restore_with_committed_policy(
+            record.clone(),
+            init_ev.required_review_policy(),
+        )?;
+        assert!(restored.is_unmodified_rehydration());
+        assert_eq!(restored.required_review_policy(), policy_two);
+
+        // Tampering with `required_review_policy` downward or upward fails closed.
+        let mut tampered_up = record.clone();
+        tampered_up.required_review_policy = policy_three;
+        assert_eq!(
+            BreakGlassSession::restore_with_committed_policy(tampered_up, policy_two),
+            Err(TenancyError::InvalidIdentifier {
+                field: "required_review_policy",
+            })
+        );
+        assert_eq!(
+            BreakGlassSession::restore_with_committed_policy(record, policy_three),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 3,
+                supplied: 2,
+            })
+        );
+
+        // Revocation clears the rehydration marker and advances revision.
+        restored.revoke(
+            AuthenticatedRevoker {
+                identity: &alice,
+                binding: &alice_b,
+            },
+            None,
+            "Containment complete after tenant policy change",
+            3_100,
+        )?;
+        assert!(!restored.is_unmodified_rehydration());
+
+        // Applying a stricter review policy (3-of-N) than the session's initiation floor (2-of-N)
+        // records both `required_review_policy` (2) and `applied_policy` (3) distinctly in evidence.
+        let review_ev = restored.record_post_hoc_review(
+            policy_three,
+            &[
+                AuthenticatedReviewer {
+                    identity: &bob,
+                    binding: &bob_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &carol,
+                    binding: &carol_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &dave,
+                    binding: &dave_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+            ],
+            None,
+            3_200,
+        )?;
+        assert_eq!(review_ev.required_review_policy(), policy_two);
+        assert_eq!(
+            review_ev.kind(),
+            BreakGlassEvidenceKind::PostHocReviewed {
+                outcome: BreakGlassReviewOutcome::Approved,
+                distinct_reviewers: 3,
+                applied_policy: policy_three,
+            }
+        );
+
+        // Ensure upward tamper against a higher committed policy (4-of-N) fails closed too.
+        let mut rec_rev = restored.to_record();
+        rec_rev.required_review_policy = policy_three;
+        assert_eq!(
+            BreakGlassSession::restore_with_committed_policy(rec_rev, policy_four),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 4,
+                supplied: 3,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn break_glass_validate_persisted_transition_blocks_forged_and_illegal_updates()
+    -> Result<(), TenancyError> {
+        let tenant = active_tenant(0x7d, "hospital-trans-check", None)?;
+        let other_tenant = active_tenant(0x7e, "hospital-trans-other", None)?;
+        let alice = verified(
+            "alice@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let bob = verified(
+            "bob@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let carol = verified(
+            "carol@hosp.invalid",
+            PrincipalKind::Human,
+            AuthAssurance::PhishingResistantMfa,
+        )?;
+        let alice_b = binding_for(tenant.id(), &alice, true, BreakGlassPermissions::INITIATOR)?;
+        let bob_b = binding_for(tenant.id(), &bob, true, BreakGlassPermissions::REVIEWER)?;
+        let carol_b = binding_for(tenant.id(), &carol, true, BreakGlassPermissions::REVIEWER)?;
+
+        let (session_v1, _) = BreakGlassSession::initiate(
+            BreakGlassSessionId::parse("bg-trans-01")?,
+            &tenant,
+            &alice,
+            BreakGlassEntitlement::DirectBinding(&alice_b),
+            OrgScope::whole_tenant(),
+            None,
+            "Transition validation test",
+            4_000,
+            600,
+        )?;
+
+        // Unmodified rehydration snapshot is rejected as a transition target.
+        let forged_same = BreakGlassSession::restore(session_v1.to_record())?;
+        assert_eq!(
+            session_v1.validate_persisted_transition(&forged_same),
+            Err(TenancyError::InvalidIdentifier {
+                field: "session_transition",
+            })
+        );
+
+        // Valid Active -> Revoked transition passes.
+        let mut revoked = BreakGlassSession::restore(session_v1.to_record())?;
+        revoked.revoke(
+            AuthenticatedRevoker {
+                identity: &alice,
+                binding: &alice_b,
+            },
+            None,
+            "Closed cleanly",
+            4_100,
+        )?;
+        session_v1.validate_persisted_transition(&revoked)?;
+
+        // Cross-tenant swap is rejected even after a domain transition on the target.
+        let (mut other_session, _) = BreakGlassSession::initiate(
+            BreakGlassSessionId::parse("bg-trans-01")?,
+            &other_tenant,
+            &alice,
+            BreakGlassEntitlement::DirectBinding(&binding_for(
+                other_tenant.id(),
+                &alice,
+                true,
+                BreakGlassPermissions::INITIATOR,
+            )?),
+            OrgScope::whole_tenant(),
+            None,
+            "Transition validation test",
+            4_000,
+            600,
+        )?;
+        other_session.expire_if_elapsed(4_700)?;
+        assert_eq!(
+            session_v1.validate_persisted_transition(&other_session),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+
+        // Immutable field mutation (`reason`, `required_review_policy`, `id`) is rejected.
+        let mut altered_reason_rec = session_v1.to_record();
+        altered_reason_rec.reason = "Altered justification".to_owned();
+        let mut altered_reason = BreakGlassSession::restore(altered_reason_rec)?;
+        altered_reason.expire_if_elapsed(4_700)?;
+        assert_eq!(
+            session_v1.validate_persisted_transition(&altered_reason),
+            Err(TenancyError::InvalidIdentifier {
+                field: "session_immutable_field",
+            })
+        );
+
+        let mut altered_policy_rec = session_v1.to_record();
+        altered_policy_rec.required_review_policy = BreakGlassReviewPolicy::new(3)?;
+        let mut altered_policy = BreakGlassSession::restore(altered_policy_rec)?;
+        altered_policy.expire_if_elapsed(4_700)?;
+        assert_eq!(
+            session_v1.validate_persisted_transition(&altered_policy),
+            Err(TenancyError::InvalidIdentifier {
+                field: "session_immutable_field",
+            })
+        );
+
+        // Non-advancing revision is rejected with Conflict.
+        let mut stale_rev_rec = session_v1.to_record();
+        stale_rev_rec.revision = 1;
+        let mut rev2_from_v1 = BreakGlassSession::restore(stale_rev_rec)?;
+        rev2_from_v1.expire_if_elapsed(4_700)?;
+        assert_eq!(
+            revoked.validate_persisted_transition(&rev2_from_v1),
+            Err(TenancyError::Conflict {
+                expected_revision: 2,
+                actual_revision: 2,
+            })
+        );
+
+        // Re-terminating an already-revoked session (Revoked -> Expired) is rejected.
+        let mut active_rev2_rec = session_v1.to_record();
+        active_rev2_rec.revision = 2;
+        let mut expired_rev3 = BreakGlassSession::restore(active_rev2_rec)?;
+        expired_rev3.expire_if_elapsed(4_700)?;
+        assert_eq!(
+            revoked.validate_persisted_transition(&expired_rev3),
+            Err(TenancyError::BreakGlassAlreadyTerminated)
+        );
+
+        // Mutating termination metadata across Revoked -> ReviewedApproved is rejected.
+        let mut active_for_early = session_v1.to_record();
+        active_for_early.revision = 2;
+        let mut early_reviewed_rev3 = BreakGlassSession::restore(active_for_early)?;
+        early_reviewed_rev3.record_post_hoc_review(
+            BreakGlassReviewPolicy::default_policy(),
+            &[
+                AuthenticatedReviewer {
+                    identity: &bob,
+                    binding: &bob_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &carol,
+                    binding: &carol_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+            ],
+            None,
+            4_200,
+        )?;
+        assert_eq!(
+            revoked.validate_persisted_transition(&early_reviewed_rev3),
+            Err(TenancyError::InvalidIdentifier {
+                field: "termination_metadata",
+            })
+        );
+
+        // Valid Revoked -> ReviewedApproved transition passes, and any further transition out of
+        // a terminal reviewed state is rejected with BreakGlassAlreadyReviewed.
+        let mut reviewed = BreakGlassSession::restore(revoked.to_record())?;
+        reviewed.record_post_hoc_review(
+            BreakGlassReviewPolicy::default_policy(),
+            &[
+                AuthenticatedReviewer {
+                    identity: &bob,
+                    binding: &bob_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &carol,
+                    binding: &carol_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+            ],
+            None,
+            4_200,
+        )?;
+        revoked.validate_persisted_transition(&reviewed)?;
+
+        let mut active_rev3_rec = session_v1.to_record();
+        active_rev3_rec.revision = 3;
+        let mut rev4_target = BreakGlassSession::restore(active_rev3_rec)?;
+        rev4_target.expire_if_elapsed(4_700)?;
+        assert_eq!(
+            reviewed.validate_persisted_transition(&rev4_target),
+            Err(TenancyError::BreakGlassAlreadyReviewed)
+        );
+
+        // Single-field immutable mutations on an otherwise-valid Active -> Revoked transition.
+        let base_revoked = revoked.clone();
+        let immutable_mutations: Vec<(&str, BreakGlassSession)> = vec![
+            ("id", {
+                let mut s = base_revoked.clone();
+                s.id = BreakGlassSessionId::parse("bg-trans-99")?;
+                s
+            }),
+            ("requester_id", {
+                let mut s = base_revoked.clone();
+                s.requester_id = bob.principal_id().clone();
+                s
+            }),
+            ("requester_issuer", {
+                let mut s = base_revoked.clone();
+                s.requester_issuer = IssuerId::parse("https://other.idp.invalid")?;
+                s
+            }),
+            ("requester_subject", {
+                let mut s = base_revoked.clone();
+                s.requester_subject = SubjectId::parse("other-subject")?;
+                s
+            }),
+            ("org_scope", {
+                let mut s = base_revoked.clone();
+                s.org_scope = OrgScope::org_units(vec![OrgUnitId::parse("ou-ward-1")?])?;
+                s
+            }),
+            ("started_at_unix_secs", {
+                let mut s = base_revoked.clone();
+                s.started_at_unix_secs += 1;
+                s
+            }),
+            ("expires_at_unix_secs", {
+                let mut s = base_revoked;
+                s.expires_at_unix_secs += 1;
+                s
+            }),
+        ];
+        for (label, mutated) in immutable_mutations {
+            assert_eq!(
+                session_v1.validate_persisted_transition(&mutated),
+                Err(TenancyError::InvalidIdentifier {
+                    field: "session_immutable_field",
+                }),
+                "expected single immutable field mutation `{label}` to fail"
+            );
+        }
+
+        // Single-field termination metadata mutations on an otherwise-valid Revoked -> ReviewedApproved transition.
+        let base_reviewed = reviewed.clone();
+        let term_mutations: Vec<(&str, BreakGlassSession)> = vec![
+            ("termination", {
+                let mut s = base_reviewed.clone();
+                s.termination = Some(BreakGlassTermination::Expired);
+                s
+            }),
+            ("terminated_at_unix_secs", {
+                let mut s = base_reviewed.clone();
+                s.terminated_at_unix_secs = Some(4_101);
+                s
+            }),
+            ("revoked_by", {
+                let mut s = base_reviewed.clone();
+                s.revoked_by = Some(bob.principal_id().clone());
+                s
+            }),
+            ("revoked_by_issuer", {
+                let mut s = base_reviewed.clone();
+                s.revoked_by_issuer = Some(IssuerId::parse("https://other.idp.invalid")?);
+                s
+            }),
+            ("revoked_by_subject", {
+                let mut s = base_reviewed.clone();
+                s.revoked_by_subject = Some(SubjectId::parse("other-revoker")?);
+                s
+            }),
+            ("revocation_reason", {
+                let mut s = base_reviewed;
+                s.revocation_reason = Some("Altered close reason".to_owned());
+                s
+            }),
+        ];
+        for (label, mutated) in term_mutations {
+            assert_eq!(
+                revoked.validate_persisted_transition(&mutated),
+                Err(TenancyError::InvalidIdentifier {
+                    field: "termination_metadata",
+                }),
+                "expected single termination metadata mutation `{label}` to fail"
+            );
+        }
         Ok(())
     }
 }
@@ -7089,21 +7696,52 @@ mod kani_proofs {
         let mut labels_perm = [0usize; 4];
         let count_perm = assign_symbolic_dsu_components(&perm, &mut labels_perm);
 
-        // Component count (distinct reviewer count) is invariant under arbitrary input reordering.
+        // Independent stack-only 4x4 Floyd-Warshall transitive closure oracle: proves both
+        // soundness (no over-collapse) and completeness (every transitive alias chain collapses)
+        // without relying on the DSU implementation under test.
+        let mut reach = [[false; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                reach[i][j] = i == j || symbolic_share_identity(&items[i], &items[j]);
+            }
+        }
+        for k in 0..4 {
+            for i in 0..4 {
+                for j in 0..4 {
+                    if reach[i][k] && reach[k][j] {
+                        reach[i][j] = true;
+                    }
+                }
+            }
+        }
+        let mut expected_components = 0usize;
+        for i in 0..4 {
+            let mut is_first_in_component = true;
+            for j in 0..i {
+                if reach[j][i] {
+                    is_first_in_component = false;
+                }
+            }
+            if is_first_in_component {
+                expected_components += 1;
+            }
+        }
+
+        // Component count (distinct reviewer count) matches the independent transitive closure
+        // oracle and is invariant under arbitrary input reordering.
+        assert_eq!(count_orig, expected_components);
         assert_eq!(count_orig, count_perm);
         assert!((1..=4).contains(&count_orig));
 
-        // Exact partition isomorphism across arbitrary reordering, and every pair sharing
-        // principal or (issuer, subject) collapses to the same equivalence component.
+        // Exact partition equality against the independent transitive closure oracle and exact
+        // partition isomorphism across arbitrary reordering.
         for i in 0..4 {
             for j in 0..4 {
+                assert_eq!(labels_orig[i] == labels_orig[j], reach[i][j]);
                 assert_eq!(
                     labels_orig[p[i]] == labels_orig[p[j]],
                     labels_perm[i] == labels_perm[j]
                 );
-                if symbolic_share_identity(&items[i], &items[j]) {
-                    assert_eq!(labels_orig[i], labels_orig[j]);
-                }
             }
         }
 

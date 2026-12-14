@@ -38,15 +38,19 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   (`TenantRlsDdl`), and self-contained pre-resolution read-only resolver RLS DDL with mode-scoped
   tenant discovery, cross-bundle policy-name uniqueness validation, and runtime role-disjointness
   posture SQL (`ResolverRlsDdl`, `ResolverContextGucStatement`, `ResolverLookupScope`,
-  `RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE`, `RLS_RESOLVER_BINDING_LOOKUP_PREDICATE`,
-  `RLS_RESOLVER_DELEGATION_LOOKUP_PREDICATE`, `validate_table_policy_uniqueness`)
+  `RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE`, `RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE`,
+  `RLS_RESOLVER_DELEGATION_PREDICATE`, `validate_table_policy_uniqueness`, and complete RLS
+  deployment posture queries `TenantRlsDdl::rls_posture_check_sql` /
+  `ResolverRlsDdl::rls_posture_check_sql`)
   backed by eight bounded Kani proof harnesses in `ci/gates.toml`
   (`kani_pg_identifier_and_reserved_role_boundaries`, `kani_pg_identifier_length_boundaries`,
   `kani_rls_statement_fixed`,
   `kani_rls_uuid_canonical`, `kani_tenant_id_parse_display_roundtrip`,
   `kani_alias_collapse_order_independent`, `kani_review_decision_merge_semilattice`, and
   `kani_ip_prefix_mapped_v4_equivalence`), tenant aggregate lifecycle with
-  validated persistence rehydration (`TenantRecord`, `Tenant::restore`), data-residency lock
+  validated persistence rehydration and persisted-transition validation (`TenantRecord`,
+  `Tenant::restore`, `Tenant::is_unmodified_rehydration`, `Tenant::validate_persisted_transition`),
+  data-residency lock
   ratcheting, per-tenant fairness quotas, legal-hold/retention offboarding guards, and privacy
   erasure precedence (`Tenant`, `TenantLifecycleState`, `DataResidencyPolicy`, `TenantQuotas`,
   `ProcessingRecord`, `ErasurePrecedenceDecision`, `evaluate_erasure_precedence`), loop-free
@@ -57,17 +61,23 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   hexagonal identity verification boundary, issuer/subject-bound principal bindings, and
   cross-tenant MSP delegation resolution enforcing active grantee tenant and technician membership
   (`IdentityVerifier`, `VerifiedClaims`, `VerifiedIdentity`, `verify_identity`, `OrgScope`,
-  `BreakGlassPermissions`, `PrincipalBinding`, `Delegation`, `DelegationContext`,
-  `TenantResolutionRequest`, `ResolvedTenantContext`, `resolve_tenant_context`), tenant-scoped
-  repository port traits (`TenantRepository`, `PrincipalBindingRepository`,
+  `BreakGlassPermissions`, `BreakGlassPermissionChange`, `PrincipalBinding`, `Delegation`,
+  `DelegationContext`, `TenantResolutionRequest`, `ResolvedTenantContext`,
+  `ResolvedTenantContext::ensure_authorized_scope`, `resolve_tenant_context`), tenant-scoped
+  repository port traits enforcing persisted-transition and audited policy-change validation
+  (`TenantRepository`, `PrincipalBindingRepository`,
   `DelegationRepository`, `OrgHierarchyRepository`, `SiteRepository`, `BreakGlassRepository`),
   and human-only, strongly authenticated, tenant-entitled, organisational-scope-enforced,
   time-bounded break-glass emergency access sessions with ongoing live re-authorization
   (`BreakGlassSession::reauthorize_at`), validated persistence rehydration and externally pinned
-  minimum review-policy floor verification (`BreakGlassSessionRecord`, `BreakGlassReviewerRecord`,
-  `BreakGlassSession::restore`, `BreakGlassSession::restore_with_minimum_policy`),
-  authenticated revocation, structured unsigned domain evidence emission committing the session's
-  required review policy (`BreakGlassEvidenceRecord::required_review_policy`), preserved
+  committed/minimum review-policy verification (`BreakGlassSessionRecord`,
+  `BreakGlassReviewerRecord`, `BreakGlassSession::restore`,
+  `BreakGlassSession::restore_with_committed_policy`,
+  `BreakGlassSession::restore_with_minimum_policy`,
+  `BreakGlassSession::validate_persisted_transition`),
+  authenticated revocation, structured unsigned domain evidence emission committing both the
+  session's required review policy (`BreakGlassEvidenceRecord::required_review_policy`) and applied
+  review policy (`BreakGlassEvidenceKind::PostHocReviewed::applied_policy`), preserved
   termination history, non-waivable device safety exclusions, and mandatory order-independent
   post-hoc M-of-N (`>= 2`) tenant-authorized distinct-reviewer quorum governance with
   connected-component alias collapse across shared `PrincipalId` or `(issuer, subject)`

@@ -14,6 +14,7 @@ use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, is_canonical_identifier};
 use munio_contracts::tenancy::{ContextGucStatement, TenantId};
 
+use crate::RehydrationMarker;
 use crate::error::TenancyError;
 use crate::hierarchy::{OrgHierarchy, OrgUnitId};
 use crate::tenant::Tenant;
@@ -573,6 +574,54 @@ impl PrincipalBindingKey {
     }
 }
 
+/// Domain-issued transition receipt returned by
+/// [`PrincipalBinding::update_break_glass_permissions`].
+///
+/// Private fields prevent external callers from fabricating a receipt outside the domain
+/// mutator so [`crate::ports::PrincipalBindingRepository::upsert_binding`] can verify that any
+/// change to `break_glass_permissions` passed through the governed domain transition rather than
+/// a rehydrated persistence snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakGlassPermissionChange {
+    binding_key: PrincipalBindingKey,
+    previous_permissions: BreakGlassPermissions,
+    next_permissions: BreakGlassPermissions,
+    previous_revision: u64,
+    new_revision: u64,
+}
+
+impl BreakGlassPermissionChange {
+    /// Return the composite binding key targeted by this permission change.
+    #[must_use]
+    pub const fn binding_key(&self) -> &PrincipalBindingKey {
+        &self.binding_key
+    }
+
+    /// Return the break-glass permissions active prior to this update.
+    #[must_use]
+    pub const fn previous_permissions(&self) -> BreakGlassPermissions {
+        self.previous_permissions
+    }
+
+    /// Return the break-glass permissions applied by this update.
+    #[must_use]
+    pub const fn next_permissions(&self) -> BreakGlassPermissions {
+        self.next_permissions
+    }
+
+    /// Return the binding revision prior to this update.
+    #[must_use]
+    pub const fn previous_revision(&self) -> u64 {
+        self.previous_revision
+    }
+
+    /// Return the new binding revision resulting from this update.
+    #[must_use]
+    pub const fn new_revision(&self) -> u64 {
+        self.new_revision
+    }
+}
+
 /// Direct binding between a verified principal (`principal_id`, `issuer`, `subject`, `kind`)
 /// and a tenant, explicitly scoped by [`OrgScope`] and optional [`BreakGlassPermissions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -586,6 +635,7 @@ pub struct PrincipalBinding {
     org_scope: OrgScope,
     break_glass_permissions: BreakGlassPermissions,
     revision: u64,
+    rehydration: RehydrationMarker,
 }
 
 impl PrincipalBinding {
@@ -616,6 +666,7 @@ impl PrincipalBinding {
             org_scope,
             break_glass_permissions: BreakGlassPermissions::NONE,
             revision: 1,
+            rehydration: RehydrationMarker::DOMAIN,
         })
     }
 
@@ -658,8 +709,18 @@ impl PrincipalBinding {
         .with_break_glass_permissions(break_glass_permissions)
     }
 
-    /// Reconstruct a persisted principal binding while enforcing every domain invariant, including
-    /// a non-zero monotonic revision (`revision >= 1`).
+    /// Reconstruct a persisted principal binding while enforcing every single-snapshot domain
+    /// invariant, including a non-zero monotonic revision (`revision >= 1`).
+    ///
+    /// # Persistence-Rehydration Trust Boundary
+    ///
+    /// This constructor is an explicit **persistence-rehydration boundary** intended exclusively
+    /// for trusted [`crate::ports::PrincipalBindingRepository`] adapters deserializing
+    /// authenticated database rows. Rehydrated bindings are marked as unmodified persistence
+    /// snapshots until a domain mutation method runs, and repository write paths MUST enforce
+    /// [`Self::validate_persisted_transition`] (plus unmodified-rehydration rejection on initial
+    /// creation) so forged `from_persisted` snapshots cannot bypass optimistic concurrency or
+    /// mutate `break_glass_permissions` without a [`BreakGlassPermissionChange`] receipt.
     ///
     /// # Errors
     ///
@@ -697,7 +758,90 @@ impl PrincipalBinding {
         )?
         .with_break_glass_permissions(break_glass_permissions)?;
         binding.revision = revision;
+        binding.rehydration = RehydrationMarker::REHYDRATED;
         Ok(binding)
+    }
+
+    /// Return `true` when this instance came directly from [`Self::from_persisted`] without
+    /// undergoing any domain mutation method.
+    #[must_use]
+    pub const fn is_unmodified_rehydration(&self) -> bool {
+        self.rehydration.is_rehydrated()
+    }
+
+    /// Validate that updating a persisted binding (`self`) to `next` obeys every immutability,
+    /// revision, and break-glass permission-change invariant.
+    ///
+    /// [`crate::ports::PrincipalBindingRepository::upsert_binding`] implementations MUST execute
+    /// this check against the stored row inside the compare-and-swap update transaction so forged
+    /// [`Self::from_persisted`] snapshots cannot overwrite bindings or alter
+    /// `break_glass_permissions` without a matching [`BreakGlassPermissionChange`] receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`TenancyError::InvalidIdentifier`] if `next` is an unmodified rehydrated snapshot,
+    ///   alters immutable identity fields (`principal_id`, `issuer`, `subject`, `kind`), changes
+    ///   `break_glass_permissions` without a matching [`BreakGlassPermissionChange`] receipt, or
+    ///   supplies a spurious receipt when permissions did not change.
+    /// - [`TenancyError::CrossTenantAccessDenied`] if `next.tenant_id` differs from
+    ///   `self.tenant_id`.
+    /// - [`TenancyError::Conflict`] if `next.revision <= self.revision` or the permission-change
+    ///   receipt revisions do not match `(self.revision, next.revision)`.
+    pub fn validate_persisted_transition(
+        &self,
+        next: &Self,
+        permission_change: Option<&BreakGlassPermissionChange>,
+    ) -> Result<(), TenancyError> {
+        if next.is_unmodified_rehydration() {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "principal_binding",
+            });
+        }
+        if next.tenant_id != self.tenant_id {
+            return Err(TenancyError::CrossTenantAccessDenied);
+        }
+        if next.binding_key() != self.binding_key() {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "binding_key",
+            });
+        }
+        if next.kind != self.kind {
+            return Err(TenancyError::InvalidIdentifier { field: "kind" });
+        }
+        if next.revision <= self.revision {
+            return Err(TenancyError::Conflict {
+                expected_revision: self.revision,
+                actual_revision: next.revision,
+            });
+        }
+        if next.break_glass_permissions != self.break_glass_permissions {
+            let Some(change) = permission_change else {
+                return Err(TenancyError::InvalidIdentifier {
+                    field: "break_glass_permissions",
+                });
+            };
+            if change.binding_key() != &self.binding_key()
+                || change.previous_permissions() != self.break_glass_permissions
+                || change.next_permissions() != next.break_glass_permissions
+            {
+                return Err(TenancyError::InvalidIdentifier {
+                    field: "break_glass_permissions",
+                });
+            }
+            if change.previous_revision() != self.revision || change.new_revision() != next.revision
+            {
+                return Err(TenancyError::Conflict {
+                    expected_revision: next.revision,
+                    actual_revision: change.new_revision(),
+                });
+            }
+        } else if permission_change.is_some() {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "break_glass_permissions",
+            });
+        }
+        Ok(())
     }
 
     fn bump_revision(&mut self) -> Result<(), TenancyError> {
@@ -706,14 +850,17 @@ impl PrincipalBinding {
             actual_revision: u64::MAX,
         })?;
         self.revision = next;
+        self.rehydration = RehydrationMarker::DOMAIN;
         Ok(())
     }
 
-    /// Attach explicit tenant-scoped break-glass permissions during initial construction or
-    /// persistence rehydration without advancing `revision`.
+    /// Attach explicit tenant-scoped break-glass permissions during initial construction
+    /// ([`Self::new_with_break_glass_permissions`]) or persistence rehydration
+    /// ([`Self::from_persisted`]) without advancing `revision`.
     ///
-    /// Restricted to crate-internal construction/rehydration paths so external callers modifying an
-    /// existing binding always go through [`Self::update_break_glass_permissions`].
+    /// Keeping this helper `pub(crate)` prevents direct in-place mutation without a revision bump;
+    /// repository write paths enforce [`Self::validate_persisted_transition`] and require a
+    /// [`BreakGlassPermissionChange`] receipt for updates to persisted bindings.
     pub(crate) fn with_break_glass_permissions(
         mut self,
         permissions: BreakGlassPermissions,
@@ -813,8 +960,9 @@ impl PrincipalBinding {
         Ok(())
     }
 
-    /// Update the break-glass permissions of this binding, validating human-only rules and
-    /// advancing its revision monotonically.
+    /// Update the break-glass permissions of this binding, validating human-only rules,
+    /// advancing its revision monotonically, and returning a [`BreakGlassPermissionChange`]
+    /// receipt for repository transition verification.
     ///
     /// # Errors
     ///
@@ -824,7 +972,7 @@ impl PrincipalBinding {
     pub fn update_break_glass_permissions(
         &mut self,
         permissions: BreakGlassPermissions,
-    ) -> Result<(), TenancyError> {
+    ) -> Result<BreakGlassPermissionChange, TenancyError> {
         if permissions.can_initiate() || permissions.can_review() {
             match self.kind {
                 PrincipalKind::AiAssistant => return Err(TenancyError::AiPrincipalForbidden),
@@ -834,9 +982,17 @@ impl PrincipalBinding {
                 PrincipalKind::Human => {}
             }
         }
+        let previous_permissions = self.break_glass_permissions;
+        let previous_revision = self.revision;
         self.bump_revision()?;
         self.break_glass_permissions = permissions;
-        Ok(())
+        Ok(BreakGlassPermissionChange {
+            binding_key: self.binding_key(),
+            previous_permissions,
+            next_permissions: permissions,
+            previous_revision,
+            new_revision: self.revision,
+        })
     }
 
     /// Return the composite [`PrincipalBindingKey`] uniquely identifying this binding within its
@@ -960,6 +1116,7 @@ pub struct Delegation {
     expires_at_unix_secs: i64,
     revoked: bool,
     revision: u64,
+    rehydration: RehydrationMarker,
 }
 
 impl Delegation {
@@ -1048,6 +1205,7 @@ impl Delegation {
             expires_at_unix_secs,
             revoked: false,
             revision: 1,
+            rehydration: RehydrationMarker::DOMAIN,
         })
     }
 
@@ -1057,6 +1215,15 @@ impl Delegation {
     /// [`MAX_DELEGATION_TTL_SECS`], checked duration arithmetic, and minimum reachable revision
     /// (`>= 1` for active grants, `>= 2` for revoked grants), before restoring the persisted
     /// revocation state and revision.
+    ///
+    /// # Persistence-Rehydration Trust Boundary
+    ///
+    /// This constructor is an explicit **persistence-rehydration boundary** intended exclusively
+    /// for trusted [`crate::ports::DelegationRepository`] adapters deserializing authenticated
+    /// database rows. Rehydrated grants are marked as unmodified persistence snapshots until
+    /// mutated through [`Self::revoke`], and repository write paths MUST enforce
+    /// [`Self::validate_persisted_transition`] (plus unmodified-rehydration rejection on initial
+    /// creation) so a revoked delegation can never be resurrected or widened by a forged snapshot.
     ///
     /// # Errors
     ///
@@ -1099,7 +1266,69 @@ impl Delegation {
         )?;
         grant.revoked = revoked;
         grant.revision = revision;
+        grant.rehydration = RehydrationMarker::REHYDRATED;
         Ok(grant)
+    }
+
+    /// Return `true` when this instance came directly from [`Self::from_persisted`] without
+    /// undergoing a domain mutation.
+    #[must_use]
+    pub const fn is_unmodified_rehydration(&self) -> bool {
+        self.rehydration.is_rehydrated()
+    }
+
+    /// Validate that updating a persisted delegation (`self`) to `next` obeys immutability,
+    /// monotonic revision, and irreversible-revocation invariants.
+    ///
+    /// [`crate::ports::DelegationRepository::save_delegation`] implementations MUST execute this
+    /// check against the stored row inside the compare-and-swap update transaction so forged
+    /// [`Self::from_persisted`] snapshots cannot widen scope or resurrect a revoked delegation.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`TenancyError::InvalidIdentifier`] if `next` is an unmodified rehydrated snapshot,
+    ///   mutates any immutable grant field, or does not transition an active grant to `revoked`.
+    /// - [`TenancyError::CrossTenantAccessDenied`] if `next.grantor_tenant_id` differs from
+    ///   `self.grantor_tenant_id`.
+    /// - [`TenancyError::Conflict`] if `next.revision <= self.revision`.
+    /// - [`TenancyError::DelegationRevoked`] if `self` is already revoked.
+    pub fn validate_persisted_transition(&self, next: &Self) -> Result<(), TenancyError> {
+        if next.is_unmodified_rehydration() {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "delegation",
+            });
+        }
+        if next.grantor_tenant_id != self.grantor_tenant_id {
+            return Err(TenancyError::CrossTenantAccessDenied);
+        }
+        if next.id != self.id
+            || next.grantee_tenant_id != self.grantee_tenant_id
+            || next.grantee_principal_id != self.grantee_principal_id
+            || next.grantee_issuer != self.grantee_issuer
+            || next.grantee_subject != self.grantee_subject
+            || next.allowed_actions != self.allowed_actions
+            || next.org_scope != self.org_scope
+            || next.issued_at_unix_secs != self.issued_at_unix_secs
+            || next.expires_at_unix_secs != self.expires_at_unix_secs
+        {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "delegation",
+            });
+        }
+        if next.revision <= self.revision {
+            return Err(TenancyError::Conflict {
+                expected_revision: self.revision,
+                actual_revision: next.revision,
+            });
+        }
+        if self.revoked {
+            return Err(TenancyError::DelegationRevoked);
+        }
+        if !next.revoked {
+            return Err(TenancyError::InvalidIdentifier { field: "revoked" });
+        }
+        Ok(())
     }
 
     /// Return the delegation identifier.
@@ -1196,6 +1425,7 @@ impl Delegation {
         })?;
         self.revision = next;
         self.revoked = true;
+        self.rehydration = RehydrationMarker::DOMAIN;
         Ok(())
     }
 
@@ -1307,6 +1537,14 @@ pub enum ResolutionGrant {
 }
 
 /// Request inputs for deterministic tenant context resolution.
+///
+/// # Trusted-Input Obligations
+///
+/// `policy_revision` and `recovery_generation` are caller-supplied execution-context inputs bound
+/// verbatim into the resulting [`ResolvedTenantContext`] and transaction-local PostgreSQL GUCs.
+/// Production composition roots MUST populate them from authoritative server-side policy-store
+/// and recovery-coordinator state rather than unverified request payloads; [`resolve_tenant_context`]
+/// additionally rejects the all-zero placeholder `policy_revision` digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantResolutionRequest {
     /// Caller identity produced by [`verify_identity`]; cryptographic authenticity relies on the
@@ -1318,9 +1556,10 @@ pub struct TenantResolutionRequest {
     pub target_org_unit: Option<OrgUnitId>,
     /// Server-generated canonical request identifier.
     pub request_id: RequestId,
-    /// Active policy revision digest to bind into transaction context.
+    /// Authoritative active policy revision digest (must be non-zero) to bind into transaction
+    /// context.
     pub policy_revision: Sha256Digest,
-    /// Current recovery generation counter.
+    /// Authoritative current recovery generation counter populated by the composition root.
     pub recovery_generation: u64,
     /// Evaluation wall-clock timestamp (Unix seconds).
     pub now_unix_secs: i64,
@@ -1330,10 +1569,19 @@ pub struct TenantResolutionRequest {
 
 /// Resolved, fail-closed tenant execution context ready to bind into transaction-local GUCs.
 ///
-/// Retains the issuer-and-subject-qualified identity (`principal_issuer`, `principal_subject`)
-/// alongside `principal_id` and optional `delegation_id` so downstream PostgreSQL RLS policies and
-/// audit triggers can never conflate colliding bare [`PrincipalId`] values across identity issuers
-/// or confuse direct tenant principals with delegated MSP technicians.
+/// Retains the issuer-and-subject-qualified identity (`principal_issuer`, `principal_subject`),
+/// optional `delegation_id`, AND the exact authorized `authorized_action` and
+/// `authorized_org_unit` evaluated during [`resolve_tenant_context`].
+///
+/// # Tenant-Granular RLS vs Action / Organisational-Unit Enforcement
+///
+/// Transaction-local PostgreSQL GUCs produced by [`Self::context_guc_bindings`] enforce
+/// **tenant-granular** row-level security isolation (plus principal/delegation attribution).
+/// Because PostgreSQL RLS rows are partitioned by `tenant_id` rather than per-request action or
+/// organisational unit, downstream handlers and repositories MUST enforce action-level and
+/// organisational-unit-level scope in the application layer using [`Self::authorized_action`],
+/// [`Self::authorized_org_unit`], and [`Self::ensure_authorized_scope`] and MUST NEVER reuse a
+/// [`ResolvedTenantContext`] across a different action or target organisational unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTenantContext {
     tenant_id: TenantId,
@@ -1341,6 +1589,8 @@ pub struct ResolvedTenantContext {
     principal_issuer: IssuerId,
     principal_subject: SubjectId,
     delegation_id: Option<DelegationId>,
+    authorized_action: ActionScope,
+    authorized_org_unit: Option<OrgUnitId>,
     policy_revision: Sha256Digest,
     request_id: RequestId,
     recovery_generation: u64,
@@ -1376,6 +1626,41 @@ impl ResolvedTenantContext {
     #[must_use]
     pub const fn delegation_id(&self) -> Option<&DelegationId> {
         self.delegation_id.as_ref()
+    }
+
+    /// Return the exact [`ActionScope`] bound when this context was resolved.
+    #[must_use]
+    pub const fn authorized_action(&self) -> &ActionScope {
+        &self.authorized_action
+    }
+
+    /// Return the exact target [`OrgUnitId`] (if any) bound when this context was resolved.
+    #[must_use]
+    pub const fn authorized_org_unit(&self) -> Option<&OrgUnitId> {
+        self.authorized_org_unit.as_ref()
+    }
+
+    /// Verify that a downstream operation targets the exact `(action, target_org_unit)` scope
+    /// authorized when this [`ResolvedTenantContext`] was resolved.
+    ///
+    /// Downstream handlers and repository adapters MUST invoke this guard before executing
+    /// action-scoped or organisational-unit-scoped queries so a delegated or OU-scoped context
+    /// cannot be reused across a different action or organisational unit within the same tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::DelegationScopeMismatch`] if `action` or `target_org_unit` differs
+    /// from the scope bound at resolution time.
+    pub fn ensure_authorized_scope(
+        &self,
+        action: &ActionScope,
+        target_org_unit: Option<&OrgUnitId>,
+    ) -> Result<(), TenancyError> {
+        if &self.authorized_action != action || self.authorized_org_unit.as_ref() != target_org_unit
+        {
+            return Err(TenancyError::DelegationScopeMismatch);
+        }
+        Ok(())
     }
 
     /// Return the bound policy revision digest.
@@ -1496,6 +1781,11 @@ pub fn resolve_tenant_context(
             field: "now_unix_secs",
         });
     }
+    if request.policy_revision == Sha256Digest::from_bytes([0u8; 32]) {
+        return Err(TenancyError::InvalidIdentifier {
+            field: "policy_revision",
+        });
+    }
     target_tenant.require_active()?;
 
     if request.identity.kind() == PrincipalKind::AiAssistant && !request.allow_ai_assistant {
@@ -1523,6 +1813,8 @@ pub fn resolve_tenant_context(
             principal_issuer: request.identity.issuer().clone(),
             principal_subject: request.identity.subject().clone(),
             delegation_id: None,
+            authorized_action: request.action.clone(),
+            authorized_org_unit: request.target_org_unit.clone(),
             policy_revision: request.policy_revision,
             request_id: request.request_id.clone(),
             recovery_generation: request.recovery_generation,
@@ -1565,6 +1857,8 @@ pub fn resolve_tenant_context(
             principal_issuer: request.identity.issuer().clone(),
             principal_subject: request.identity.subject().clone(),
             delegation_id: Some(ctx.delegation.id().clone()),
+            authorized_action: request.action.clone(),
+            authorized_org_unit: request.target_org_unit.clone(),
             policy_revision: request.policy_revision,
             request_id: request.request_id.clone(),
             recovery_generation: request.recovery_generation,
@@ -3136,34 +3430,41 @@ mod tests {
             &self,
             binding: &PrincipalBinding,
             expected_revision: Option<u64>,
+            permission_change: Option<&BreakGlassPermissionChange>,
         ) -> Result<(), TenancyError> {
             let mut map = self.bindings.borrow_mut();
             let key = binding.binding_key();
-            match (
-                expected_revision,
-                map.get(&key).map(PrincipalBinding::revision),
-            ) {
+            match (expected_revision, map.get(&key)) {
                 (None, None) if binding.revision() == 1 => {
+                    if binding.is_unmodified_rehydration() {
+                        return Err(TenancyError::InvalidIdentifier {
+                            field: "principal_binding",
+                        });
+                    }
+                    if permission_change.is_some() {
+                        return Err(TenancyError::InvalidIdentifier {
+                            field: "break_glass_permissions",
+                        });
+                    }
                     map.insert(key, binding.clone());
                     Ok(())
                 }
-                (None, Some(actual)) => Err(TenancyError::Conflict {
+                (None, Some(existing)) => Err(TenancyError::Conflict {
                     expected_revision: 0,
-                    actual_revision: actual,
+                    actual_revision: existing.revision(),
                 }),
                 (None, None) => Err(TenancyError::Conflict {
                     expected_revision: 1,
                     actual_revision: binding.revision(),
                 }),
-                (Some(expected), Some(actual))
-                    if actual == expected && binding.revision() > expected =>
-                {
+                (Some(expected), Some(existing)) if existing.revision() == expected => {
+                    existing.validate_persisted_transition(binding, permission_change)?;
                     map.insert(key, binding.clone());
                     Ok(())
                 }
-                (Some(expected), actual) => Err(TenancyError::Conflict {
+                (Some(expected), existing) => Err(TenancyError::Conflict {
                     expected_revision: expected,
-                    actual_revision: actual.unwrap_or(0),
+                    actual_revision: existing.map_or(0, PrincipalBinding::revision),
                 }),
             }
         }
@@ -3249,12 +3550,12 @@ mod tests {
         assert_eq!(key_a.subject(), &subject_a);
 
         let repo = InMemoryBindingRepo::new();
-        repo.upsert_binding(&binding_a, None)?;
-        repo.upsert_binding(&binding_b, None)?;
+        repo.upsert_binding(&binding_a, None, None)?;
+        repo.upsert_binding(&binding_b, None, None)?;
 
         // Duplicate create fails with Conflict; CAS update succeeds and rejects stale writes.
         assert_eq!(
-            repo.upsert_binding(&binding_a, None),
+            repo.upsert_binding(&binding_a, None, None),
             Err(TenancyError::Conflict {
                 expected_revision: 0,
                 actual_revision: 1,
@@ -3263,9 +3564,9 @@ mod tests {
         let mut binding_a_v2 = binding_a.clone();
         binding_a_v2.set_active(false)?;
         assert_eq!(binding_a_v2.revision(), 2);
-        repo.upsert_binding(&binding_a_v2, Some(1))?;
+        repo.upsert_binding(&binding_a_v2, Some(1), None)?;
         assert_eq!(
-            repo.upsert_binding(&binding_a, Some(1)),
+            repo.upsert_binding(&binding_a, Some(1), None),
             Err(TenancyError::Conflict {
                 expected_revision: 1,
                 actual_revision: 2,
@@ -3273,7 +3574,7 @@ mod tests {
         );
         let mut binding_a_v3 = binding_a_v2.clone();
         binding_a_v3.set_active(true)?;
-        repo.upsert_binding(&binding_a_v3, Some(2))?;
+        repo.upsert_binding(&binding_a_v3, Some(2), None)?;
         assert_eq!(binding_a_v3.revision(), 3);
 
         let fetched_a = repo.get_binding(&key_a)?;
@@ -3369,28 +3670,32 @@ mod tests {
                     delegation.grantor_tenant_id().clone(),
                     delegation.id().clone(),
                 );
-                match (expected_revision, map.get(&key).map(Delegation::revision)) {
+                match (expected_revision, map.get(&key)) {
                     (None, None) if delegation.revision() == 1 => {
+                        if delegation.is_unmodified_rehydration() {
+                            return Err(TenancyError::InvalidIdentifier {
+                                field: "delegation",
+                            });
+                        }
                         map.insert(key, delegation.clone());
                         Ok(())
                     }
-                    (None, Some(actual)) => Err(TenancyError::Conflict {
+                    (None, Some(existing)) => Err(TenancyError::Conflict {
                         expected_revision: 0,
-                        actual_revision: actual,
+                        actual_revision: existing.revision(),
                     }),
                     (None, None) => Err(TenancyError::Conflict {
                         expected_revision: 1,
                         actual_revision: delegation.revision(),
                     }),
-                    (Some(expected), Some(actual))
-                        if actual == expected && delegation.revision() > expected =>
-                    {
+                    (Some(expected), Some(existing)) if existing.revision() == expected => {
+                        existing.validate_persisted_transition(delegation)?;
                         map.insert(key, delegation.clone());
                         Ok(())
                     }
-                    (Some(expected), actual) => Err(TenancyError::Conflict {
+                    (Some(expected), existing) => Err(TenancyError::Conflict {
                         expected_revision: expected,
-                        actual_revision: actual.unwrap_or(0),
+                        actual_revision: existing.map_or(0, Delegation::revision),
                     }),
                 }
             }
@@ -3680,19 +3985,37 @@ mod tests {
         use crate::ports::PrincipalBindingRepository;
 
         let store = InMemoryBindingRepo::new();
-        store.upsert_binding(&binding, None)?;
+        store.upsert_binding(&binding, None, None)?;
 
         let stale_clone = binding.clone();
-        binding.update_break_glass_permissions(BreakGlassPermissions::new(true, true))?;
+        let perm_change =
+            binding.update_break_glass_permissions(BreakGlassPermissions::new(true, true))?;
         assert_eq!(binding.revision(), 2);
+        assert_eq!(perm_change.previous_revision(), 1);
+        assert_eq!(perm_change.new_revision(), 2);
         assert_eq!(
-            store.upsert_binding(&stale_clone, Some(1)),
+            perm_change.previous_permissions(),
+            BreakGlassPermissions::INITIATOR
+        );
+        assert_eq!(
+            perm_change.next_permissions(),
+            BreakGlassPermissions::new(true, true)
+        );
+        assert_eq!(
+            store.upsert_binding(&stale_clone, Some(1), None),
             Err(TenancyError::Conflict {
                 expected_revision: 1,
                 actual_revision: 1,
             })
         );
-        store.upsert_binding(&binding, Some(1))?;
+        // Changing break-glass permissions without the domain receipt is rejected fail-closed.
+        assert_eq!(
+            store.upsert_binding(&binding, Some(1), None),
+            Err(TenancyError::InvalidIdentifier {
+                field: "break_glass_permissions",
+            })
+        );
+        store.upsert_binding(&binding, Some(1), Some(&perm_change))?;
         let persisted = store.get_binding(&binding.binding_key())?;
         assert_eq!(persisted.as_ref().map(PrincipalBinding::revision), Some(2));
         assert_eq!(
@@ -3701,6 +4024,246 @@ mod tests {
                 .map(PrincipalBinding::break_glass_permissions),
             Some(BreakGlassPermissions::new(true, true))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_context_binds_action_and_org_unit_scope_and_rejects_zero_policy_revision()
+    -> Result<(), TenancyError> {
+        let customer = active_tenant(Some(msp_tenant_id()))?;
+        let msp = active_msp_tenant()?;
+        let operator = human_identity("msp-scope@msp.invalid", AuthAssurance::HardwareAttested)?;
+        let msp_binding = PrincipalBinding::new(
+            msp_tenant_id(),
+            operator.principal_id().clone(),
+            PrincipalKind::Human,
+            operator.issuer().clone(),
+            operator.subject().clone(),
+            true,
+            OrgScope::whole_tenant(),
+        )?;
+        let ou_a = OrgUnitId::parse("ou-ward-a")?;
+        let ou_b = OrgUnitId::parse("ou-ward-b")?;
+        let read_action = ActionScope::parse("fleet.read")?;
+        let write_action = ActionScope::parse("fleet.write")?;
+        let delegation = Delegation::new(
+            DelegationId::parse("del-scoped-01")?,
+            customer_tenant_id(),
+            msp_tenant_id(),
+            operator.principal_id().clone(),
+            operator.issuer().clone(),
+            operator.subject().clone(),
+            vec![read_action.clone()],
+            OrgScope::org_units(vec![ou_a.clone()])?,
+            1_700_000_000,
+            1_700_003_600,
+        )?;
+        let del_ctx = DelegationContext {
+            delegation: &delegation,
+            grantee_tenant: &msp,
+            grantee_binding: &msp_binding,
+        };
+
+        // Zero placeholder policy_revision digest is rejected fail-closed.
+        let mut zero_rev_req = make_request(
+            operator.clone(),
+            "fleet.read",
+            Some(ou_a.clone()),
+            1_700_000_100,
+            false,
+        )?;
+        zero_rev_req.policy_revision = Sha256Digest::from_bytes([0u8; 32]);
+        assert_eq!(
+            resolve_tenant_context(&zero_rev_req, &customer, None, Some(del_ctx), None),
+            Err(TenancyError::InvalidIdentifier {
+                field: "policy_revision",
+            })
+        );
+
+        // Valid request binds exact action & target org unit; reusing the context for another
+        // action or org unit within the same tenant fails closed.
+        let req = make_request(
+            operator,
+            "fleet.read",
+            Some(ou_a.clone()),
+            1_700_000_100,
+            false,
+        )?;
+        let resolved = resolve_tenant_context(&req, &customer, None, Some(del_ctx), None)?;
+        assert_eq!(resolved.authorized_action(), &read_action);
+        assert_eq!(resolved.authorized_org_unit(), Some(&ou_a));
+        resolved.ensure_authorized_scope(&read_action, Some(&ou_a))?;
+        assert_eq!(
+            resolved.ensure_authorized_scope(&write_action, Some(&ou_a)),
+            Err(TenancyError::DelegationScopeMismatch)
+        );
+        assert_eq!(
+            resolved.ensure_authorized_scope(&read_action, Some(&ou_b)),
+            Err(TenancyError::DelegationScopeMismatch)
+        );
+        assert_eq!(
+            resolved.ensure_authorized_scope(&read_action, None),
+            Err(TenancyError::DelegationScopeMismatch)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn principal_binding_and_delegation_persisted_transitions_reject_single_field_mutations()
+    -> Result<(), TenancyError> {
+        let operator = human_identity(
+            "persist-check@hosp.invalid",
+            AuthAssurance::HardwareAttested,
+        )?;
+        let mut binding = PrincipalBinding::new(
+            customer_tenant_id(),
+            operator.principal_id().clone(),
+            PrincipalKind::Human,
+            operator.issuer().clone(),
+            operator.subject().clone(),
+            true,
+            OrgScope::whole_tenant(),
+        )?;
+
+        // Update permissions twice so revision 2 -> 3 exercises non-1 previous_revision.
+        let change_1 = binding.update_break_glass_permissions(BreakGlassPermissions::INITIATOR)?;
+        assert_eq!(change_1.previous_revision(), 1);
+        assert_eq!(change_1.new_revision(), 2);
+
+        let before_second = binding.clone();
+        let change_2 = binding.update_break_glass_permissions(BreakGlassPermissions::REVIEWER)?;
+        assert_eq!(change_2.previous_revision(), 2);
+        assert_eq!(change_2.new_revision(), 3);
+        before_second.validate_persisted_transition(&binding, Some(&change_2))?;
+
+        // Single-field mismatches on BreakGlassPermissionChange.
+        let mut wrong_key = change_2.clone();
+        wrong_key.binding_key = PrincipalBindingKey::new(
+            customer_tenant_id(),
+            operator.principal_id().clone(),
+            IssuerId::parse("https://other.idp.invalid")?,
+            operator.subject().clone(),
+        )?;
+        assert_eq!(
+            before_second.validate_persisted_transition(&binding, Some(&wrong_key)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "break_glass_permissions",
+            })
+        );
+
+        let mut wrong_prev_perm = change_2.clone();
+        wrong_prev_perm.previous_permissions = BreakGlassPermissions::NONE;
+        assert_eq!(
+            before_second.validate_persisted_transition(&binding, Some(&wrong_prev_perm)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "break_glass_permissions",
+            })
+        );
+
+        let mut wrong_next_perm = change_2.clone();
+        wrong_next_perm.next_permissions = BreakGlassPermissions::INITIATOR_AND_REVIEWER;
+        assert_eq!(
+            before_second.validate_persisted_transition(&binding, Some(&wrong_next_perm)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "break_glass_permissions",
+            })
+        );
+
+        let mut wrong_prev_rev = change_2.clone();
+        wrong_prev_rev.previous_revision = 1;
+        assert_eq!(
+            before_second.validate_persisted_transition(&binding, Some(&wrong_prev_rev)),
+            Err(TenancyError::Conflict {
+                expected_revision: 3,
+                actual_revision: 3,
+            })
+        );
+
+        let mut wrong_new_rev = change_2;
+        wrong_new_rev.new_revision = 4;
+        assert_eq!(
+            before_second.validate_persisted_transition(&binding, Some(&wrong_new_rev)),
+            Err(TenancyError::Conflict {
+                expected_revision: 3,
+                actual_revision: 4,
+            })
+        );
+
+        // Single-field immutable mutations on Delegation::validate_persisted_transition.
+        let other_operator =
+            human_identity("other-msp@msp.invalid", AuthAssurance::HardwareAttested)?;
+        let delegation = Delegation::new(
+            DelegationId::parse("del-persist-01")?,
+            customer_tenant_id(),
+            msp_tenant_id(),
+            operator.principal_id().clone(),
+            operator.issuer().clone(),
+            operator.subject().clone(),
+            vec![ActionScope::parse("fleet.read")?],
+            OrgScope::whole_tenant(),
+            1_700_000_000,
+            1_700_003_600,
+        )?;
+        let mut revoked = delegation.clone();
+        revoked.revoke()?;
+        delegation.validate_persisted_transition(&revoked)?;
+
+        let delegation_mutations: Vec<(&str, Delegation)> = vec![
+            ("id", {
+                let mut d = revoked.clone();
+                d.id = DelegationId::parse("del-persist-99")?;
+                d
+            }),
+            ("grantee_tenant_id", {
+                let mut d = revoked.clone();
+                d.grantee_tenant_id = TenantId::from_bytes([0xEE; 16]);
+                d
+            }),
+            ("grantee_principal_id", {
+                let mut d = revoked.clone();
+                d.grantee_principal_id = other_operator.principal_id().clone();
+                d
+            }),
+            ("grantee_issuer", {
+                let mut d = revoked.clone();
+                d.grantee_issuer = IssuerId::parse("https://other.idp.invalid")?;
+                d
+            }),
+            ("grantee_subject", {
+                let mut d = revoked.clone();
+                d.grantee_subject = SubjectId::parse("other-sub")?;
+                d
+            }),
+            ("allowed_actions", {
+                let mut d = revoked.clone();
+                d.allowed_actions = vec![ActionScope::parse("fleet.write")?];
+                d
+            }),
+            ("org_scope", {
+                let mut d = revoked.clone();
+                d.org_scope = OrgScope::org_units(vec![OrgUnitId::parse("ou-1")?])?;
+                d
+            }),
+            ("issued_at_unix_secs", {
+                let mut d = revoked.clone();
+                d.issued_at_unix_secs += 1;
+                d
+            }),
+            ("expires_at_unix_secs", {
+                let mut d = revoked;
+                d.expires_at_unix_secs += 1;
+                d
+            }),
+        ];
+        for (label, mutated) in delegation_mutations {
+            assert_eq!(
+                delegation.validate_persisted_transition(&mutated),
+                Err(TenancyError::InvalidIdentifier {
+                    field: "delegation"
+                }),
+                "expected single immutable delegation field mutation `{label}` to fail"
+            );
+        }
         Ok(())
     }
 }

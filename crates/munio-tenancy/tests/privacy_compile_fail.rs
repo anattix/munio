@@ -5,21 +5,26 @@
 //! forbids `build.rs` build scripts on workspace crates. These integration tests therefore:
 //! 1. Resolve `rustc` deterministically from `RUSTC`, or else the sibling `rustc` beside Cargo's
 //!    `CARGO` binary (matching its toolchain directory rather than an ambient `PATH` lookup).
-//! 2. Compute an independent compile-time FNV-1a fingerprint over `munio-tenancy`'s crate sources
+//! 2. Compute an independent compile-time fingerprint over `munio-tenancy`'s crate sources
 //!    and verify every candidate `libmunio_tenancy` artifact against
 //!    `munio_tenancy::__MUNIO_TENANCY_SOURCE_FINGERPRINT` at compile time (never using file
 //!    modification times).
 
+use std::collections::BTreeSet;
+use std::collections::hash_map::RandomState;
 use std::env;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, DirBuilder};
+use std::hash::{BuildHasher, Hasher};
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+const fn source_fingerprint_update(mut hash: u64, bytes: &[u8]) -> u64 {
     let (blocks, mut tail) = bytes.as_chunks::<8>();
     let (mut quads, mut rem_blocks) = blocks.as_chunks::<4>();
     while let Some((q, rest)) = quads.split_first() {
@@ -46,30 +51,80 @@ const fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
 
 const EXPECTED_SOURCE_FINGERPRINT: u64 = {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    hash = fnv1a_64_update(hash, include_bytes!("../Cargo.toml"));
-    hash = fnv1a_64_update(hash, include_bytes!("../src/break_glass.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("../src/error.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("../src/hierarchy.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("../src/identity.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("../src/lib.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("../src/ports.rs"));
-    fnv1a_64_update(hash, include_bytes!("../src/tenant.rs"))
+    hash = source_fingerprint_update(hash, include_bytes!("../Cargo.toml"));
+    hash = source_fingerprint_update(hash, include_bytes!("../src/break_glass.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("../src/error.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("../src/hierarchy.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("../src/identity.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("../src/lib.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("../src/ports.rs"));
+    source_fingerprint_update(hash, include_bytes!("../src/tenant.rs"))
 };
 
 struct TempDirGuard {
     path: PathBuf,
 }
 
+fn create_private_dir_exclusive(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let result = {
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    };
+    #[cfg(not(unix))]
+    let result = DirBuilder::new().create(path);
+    result.map_err(|err| {
+        format!(
+            "failed to create private temp dir {}: {err}",
+            path.display()
+        )
+    })
+}
+
+fn temp_base_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = env::var_os("MUNIO_TEST_TMPDIR").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(dir);
+        fs::create_dir_all(&path).map_err(|err| {
+            format!(
+                "failed to prepare MUNIO_TEST_TMPDIR {}: {err}",
+                path.display()
+            )
+        })?;
+        return Ok(path);
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let private_parent = parent.join("munio-tenancy-test-tmp");
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            builder.mode(0o700);
+        }
+        if builder.create(&private_parent).is_ok() {
+            return Ok(private_parent);
+        }
+    }
+    Ok(env::temp_dir())
+}
+
+fn random_suffix() -> u64 {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed));
+    hasher.finish()
+}
+
 impl TempDirGuard {
     fn new(prefix: &str) -> Result<Self, String> {
-        let base = env::var_os("MUNIO_TEST_TMPDIR")
-            .filter(|v| !v.is_empty())
-            .map_or_else(env::temp_dir, PathBuf::from);
+        let base = temp_base_dir()?;
         let pid = std::process::id();
         let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!("{prefix}-{pid}-{seq}"));
-        fs::create_dir_all(&path)
-            .map_err(|err| format!("failed to create temp dir {}: {err}", path.display()))?;
+        let nonce = random_suffix();
+        let path = base.join(format!("{prefix}-{pid}-{seq}-{nonce:016x}"));
+        create_private_dir_exclusive(&path)?;
         Ok(Self { path })
     }
 
@@ -307,6 +362,27 @@ fn select_current_build_rlibs(
     Ok(matched)
 }
 
+fn extract_rustc_error_codes(stderr: &str) -> BTreeSet<String> {
+    let mut codes = BTreeSet::new();
+    let mut remaining = stderr;
+    while let Some(pos) = remaining.find("error[E") {
+        let after = &remaining[pos + "error[".len()..];
+        if let Some(end) = after.find(']') {
+            let code = &after[..end];
+            if code.len() == 5
+                && code.starts_with('E')
+                && code[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                codes.insert(code.to_owned());
+            }
+            remaining = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    codes
+}
+
 #[test]
 fn linked_crate_source_fingerprint_matches_current_tree() {
     assert_eq!(
@@ -314,6 +390,68 @@ fn linked_crate_source_fingerprint_matches_current_tree() {
         EXPECTED_SOURCE_FINGERPRINT,
         "linked munio_tenancy library must match current source tree fingerprint"
     );
+}
+
+#[test]
+fn source_fingerprint_covers_every_module_under_src() -> Result<(), String> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest_dir.join("src");
+    let mut actual_files = BTreeSet::new();
+    let entries = fs::read_dir(&src_dir)
+        .map_err(|err| format!("failed to read {}: {err}", src_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to inspect src entry: {err}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            return Err(format!(
+                "unexpected nested source directory {} not covered by flat fingerprint list",
+                path.display()
+            ));
+        }
+        if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            actual_files.insert(name.to_owned());
+        }
+    }
+
+    let declared_files: BTreeSet<String> = munio_tenancy::__MUNIO_TENANCY_FINGERPRINTED_MODULES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(
+        actual_files, declared_files,
+        "every .rs file under src/ must be listed in __MUNIO_TENANCY_FINGERPRINTED_MODULES"
+    );
+
+    let lib_src = fs::read_to_string(src_dir.join("lib.rs"))
+        .map_err(|err| format!("failed to read src/lib.rs: {err}"))?;
+    let this_test_src = fs::read_to_string(manifest_dir.join("tests/privacy_compile_fail.rs"))
+        .map_err(|err| format!("failed to read tests/privacy_compile_fail.rs: {err}"))?;
+    for file in &actual_files {
+        let lib_include = format!("include_bytes!(\"{file}\")");
+        assert!(
+            lib_src.contains(&lib_include),
+            "src/lib.rs source fingerprint must fold {lib_include}"
+        );
+        let test_include = format!("include_bytes!(\"../src/{file}\")");
+        assert!(
+            this_test_src.contains(&test_include),
+            "privacy_compile_fail.rs fingerprint must fold {test_include}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn private_temp_dir_creation_rejects_preexisting_directory() -> Result<(), String> {
+    let guard = TempDirGuard::new("munio-tenancy-exclusive-check")?;
+    let collision = create_private_dir_exclusive(guard.path());
+    assert!(
+        collision.is_err(),
+        "exclusive temp dir creation must fail closed when the target path already exists"
+    );
+    Ok(())
 }
 
 #[test]
@@ -495,9 +633,10 @@ pub fn construct_raw_prefix() {
             "direct IpPrefix tuple construction unexpectedly compiled against {}",
             rlib.display()
         );
-        assert!(
-            ctor_stderr.contains("error[E0423]"),
-            "expected rustc diagnostic E0423 for private tuple construction, got:\n{ctor_stderr}"
+        assert_eq!(
+            extract_rustc_error_codes(&ctor_stderr),
+            BTreeSet::from(["E0423".to_owned()]),
+            "expected ONLY rustc diagnostic E0423 for private tuple construction, got:\n{ctor_stderr}"
         );
         assert!(
             ctor_stderr.contains("IpPrefix"),
@@ -526,9 +665,10 @@ pub fn leak_private_field(prefix: IpPrefix) {
             "private IpPrefix.0 field access unexpectedly compiled against {}",
             rlib.display()
         );
-        assert!(
-            field_stderr.contains("error[E0616]"),
-            "expected rustc diagnostic E0616 for private field access, got:\n{field_stderr}"
+        assert_eq!(
+            extract_rustc_error_codes(&field_stderr),
+            BTreeSet::from(["E0616".to_owned()]),
+            "expected ONLY rustc diagnostic E0616 for private field access, got:\n{field_stderr}"
         );
         assert!(
             field_stderr.contains("IpPrefix"),
@@ -536,10 +676,9 @@ pub fn leak_private_field(prefix: IpPrefix) {
         );
 
         // Negative control 3: crate-internal `PrincipalBinding::with_break_glass_permissions` must
-        // fail specifically with E0624 outside `munio_tenancy`.
+        // fail specifically and exclusively with E0624 outside `munio_tenancy`.
         let builder_access_snippet = r#"
-use munio_tenancy::break_glass::BreakGlassPermissions;
-use munio_tenancy::identity::PrincipalBinding;
+use munio_tenancy::identity::{BreakGlassPermissions, PrincipalBinding};
 
 pub fn mutate_without_revision(binding: PrincipalBinding) {
     let _ = binding.with_break_glass_permissions(BreakGlassPermissions::INITIATOR);
@@ -559,9 +698,10 @@ pub fn mutate_without_revision(binding: PrincipalBinding) {
             "crate-internal PrincipalBinding::with_break_glass_permissions unexpectedly compiled against {}",
             rlib.display()
         );
-        assert!(
-            builder_stderr.contains("error[E0624]"),
-            "expected rustc diagnostic E0624 for crate-internal builder access, got:\n{builder_stderr}"
+        assert_eq!(
+            extract_rustc_error_codes(&builder_stderr),
+            BTreeSet::from(["E0624".to_owned()]),
+            "expected ONLY rustc diagnostic E0624 for crate-internal builder access, got:\n{builder_stderr}"
         );
         assert!(
             builder_stderr.contains("with_break_glass_permissions"),

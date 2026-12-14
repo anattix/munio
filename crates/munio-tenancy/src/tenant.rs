@@ -8,6 +8,7 @@ use core::fmt;
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::tenancy::TenantId;
 
+use crate::RehydrationMarker;
 use crate::break_glass::BreakGlassReviewPolicy;
 use crate::error::{OffboardingBlockReason, QuotaDimension, TenancyError};
 
@@ -425,14 +426,22 @@ impl TenantLifecycleState {
     }
 }
 
-/// Governance preconditions required before a tenant may complete offboarding to [`TenantLifecycleState::Purged`].
+/// Caller-attested governance preconditions evaluated before a tenant may complete offboarding
+/// to [`TenantLifecycleState::Purged`].
+///
+/// Because `munio-tenancy` is IO-free, this struct cannot itself query legal-hold registries,
+/// retention catalogs, or cryptographic signature verifiers. Production composition roots MUST
+/// populate `legal_hold_active`, `retention_obligation_active`, and `signed_evidence_bundle` from
+/// authoritative compliance services and a cryptographically verified offboarding evidence bundle
+/// rather than trusting caller-supplied request flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OffboardingGuards {
-    /// Digest of the signed offboarding evidence export bundle.
+    /// Digest of the cryptographically verified signed offboarding evidence export bundle.
     pub signed_evidence_bundle: Option<Sha256Digest>,
-    /// Whether an active legal hold applies to the tenant.
+    /// Whether an active legal hold applies to the tenant (queried from authoritative hold state).
     pub legal_hold_active: bool,
-    /// Whether an active compliance retention obligation applies to the tenant.
+    /// Whether an active compliance retention obligation applies to the tenant (queried from
+    /// authoritative retention policy state).
     pub retention_obligation_active: bool,
 }
 
@@ -478,6 +487,7 @@ pub struct Tenant {
     break_glass_review_policy: BreakGlassReviewPolicy,
     revision: u64,
     offboarding_evidence_digest: Option<Sha256Digest>,
+    rehydration: RehydrationMarker,
 }
 
 impl Tenant {
@@ -522,12 +532,25 @@ impl Tenant {
             break_glass_review_policy: BreakGlassReviewPolicy::default_policy(),
             revision: 1,
             offboarding_evidence_digest: None,
+            rehydration: RehydrationMarker::DOMAIN,
         })
     }
 
-    /// Rehydrate a [`Tenant`] aggregate from a persisted [`TenantRecord`], enforcing every domain
-    /// invariant (non-nil IDs, distinct MSP parent, display-name validation, minimum reachable
-    /// revision per lifecycle state, and bi-directional `Purged` / signed evidence coherence).
+    /// Rehydrate a [`Tenant`] aggregate from a persisted [`TenantRecord`], enforcing every
+    /// single-snapshot domain invariant (non-nil IDs, distinct MSP parent, display-name
+    /// validation, minimum reachable revision per lifecycle state, and bi-directional `Purged` /
+    /// signed evidence coherence).
+    ///
+    /// # Persistence-Rehydration Trust Boundary
+    ///
+    /// This constructor is an explicit **persistence-rehydration boundary** intended exclusively
+    /// for trusted [`crate::ports::TenantRepository`] adapters deserializing authenticated
+    /// database rows. It validates single-row coherence, not historical transition provenance.
+    /// Rehydrated instances are marked as unmodified persistence snapshots until a domain mutation
+    /// method runs, and repository write paths MUST enforce
+    /// [`Self::validate_persisted_transition`] (plus unmodified-rehydration rejection on
+    /// `create_tenant`) so forged `Tenant::restore` snapshots can never bypass residency lock
+    /// ratchets, lifecycle transitions, or governed break-glass policy reduction audits.
     ///
     /// # Errors
     ///
@@ -594,7 +617,129 @@ impl Tenant {
             break_glass_review_policy: record.break_glass_review_policy,
             revision: record.revision,
             offboarding_evidence_digest: record.offboarding_evidence_digest,
+            rehydration: RehydrationMarker::REHYDRATED,
         })
+    }
+
+    /// Return `true` when this instance came directly from [`Self::restore`] without undergoing
+    /// any domain mutation method.
+    #[must_use]
+    pub const fn is_unmodified_rehydration(&self) -> bool {
+        self.rehydration.is_rehydrated()
+    }
+
+    /// Validate that transitioning a persisted tenant aggregate (`self`) to `next` obeys every
+    /// domain state-machine, residency-lock, immutability, and break-glass policy-reduction
+    /// governance invariant.
+    ///
+    /// [`crate::ports::TenantRepository::update_tenant`] implementations MUST execute this check
+    /// against the stored row inside the compare-and-swap write transaction so forged
+    /// [`Self::restore`] snapshots cannot bypass domain transition rules or lower
+    /// `break_glass_review_policy` without a matching [`BreakGlassPolicyReductionAudit`] produced
+    /// by [`Self::lower_break_glass_review_policy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`TenancyError::InvalidIdentifier`] if `next` is an unmodified [`Self::restore`] snapshot,
+    ///   mutates immutable identity fields (`slug`, `display_name`, `msp_parent_id`), or supplies
+    ///   a spurious `policy_reduction_audit` when the policy did not decrease.
+    /// - [`TenancyError::CrossTenantAccessDenied`] if `next.id` or `policy_reduction_audit` does
+    ///   not match `self.id`.
+    /// - [`TenancyError::Conflict`] if `next.revision <= self.revision` or the reduction audit's
+    ///   `new_revision` does not equal `next.revision`.
+    /// - [`TenancyError::InvalidLifecycleTransition`] if `self` is already `Purged`, the lifecycle
+    ///   transition is disallowed, or `residency`/`quotas`/`break_glass_review_policy` mutate
+    ///   while `Offboarding`.
+    /// - [`TenancyError::ResidencyViolation`] if a locked data residency policy weakens.
+    /// - [`TenancyError::BreakGlassPolicyDowngrade`] if `break_glass_review_policy` decreases
+    ///   without a matching, non-placeholder [`BreakGlassPolicyReductionAudit`].
+    pub fn validate_persisted_transition(
+        &self,
+        next: &Self,
+        policy_reduction_audit: Option<&BreakGlassPolicyReductionAudit>,
+    ) -> Result<(), TenancyError> {
+        if next.is_unmodified_rehydration() {
+            return Err(TenancyError::InvalidIdentifier { field: "tenant" });
+        }
+        if next.id != self.id {
+            return Err(TenancyError::CrossTenantAccessDenied);
+        }
+        if next.slug != self.slug {
+            return Err(TenancyError::InvalidIdentifier { field: "slug" });
+        }
+        if next.display_name != self.display_name {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "display_name",
+            });
+        }
+        if next.msp_parent_id != self.msp_parent_id {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "msp_parent_id",
+            });
+        }
+        if next.revision <= self.revision {
+            return Err(TenancyError::Conflict {
+                expected_revision: self.revision,
+                actual_revision: next.revision,
+            });
+        }
+        if self.state == TenantLifecycleState::Purged {
+            return Err(TenancyError::InvalidLifecycleTransition {
+                from: self.state,
+                to: next.state,
+            });
+        }
+        if next.state != self.state && !self.state.can_transition_to(next.state) {
+            return Err(TenancyError::InvalidLifecycleTransition {
+                from: self.state,
+                to: next.state,
+            });
+        }
+        if self.state == TenantLifecycleState::Offboarding
+            && (next.residency != self.residency
+                || next.quotas != self.quotas
+                || next.break_glass_review_policy != self.break_glass_review_policy)
+        {
+            return Err(TenancyError::InvalidLifecycleTransition {
+                from: self.state,
+                to: next.state,
+            });
+        }
+        self.residency.check_transition_to(&next.residency)?;
+        let current_quorum = self.break_glass_review_policy.required_quorum();
+        let next_quorum = next.break_glass_review_policy.required_quorum();
+        if next_quorum < current_quorum {
+            let Some(audit) = policy_reduction_audit else {
+                return Err(TenancyError::BreakGlassPolicyDowngrade {
+                    required: current_quorum,
+                    supplied: next_quorum,
+                });
+            };
+            if audit.tenant_id() != &self.id {
+                return Err(TenancyError::CrossTenantAccessDenied);
+            }
+            if audit.new_revision() != next.revision {
+                return Err(TenancyError::Conflict {
+                    expected_revision: next.revision,
+                    actual_revision: audit.new_revision(),
+                });
+            }
+            if audit.previous_policy() != self.break_glass_review_policy
+                || audit.next_policy() != next.break_glass_review_policy
+                || is_placeholder_evidence_digest(audit.approval_evidence_digest())
+            {
+                return Err(TenancyError::BreakGlassPolicyDowngrade {
+                    required: current_quorum,
+                    supplied: next_quorum,
+                });
+            }
+        } else if policy_reduction_audit.is_some() {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "policy_reduction_audit",
+            });
+        }
+        Ok(())
     }
 
     /// Export this aggregate as a [`TenantRecord`] suitable for repository persistence.
@@ -693,6 +838,7 @@ impl Tenant {
             actual_revision: u64::MAX,
         })?;
         self.revision = next;
+        self.rehydration = RehydrationMarker::DOMAIN;
         Ok(())
     }
 
@@ -735,7 +881,12 @@ impl Tenant {
         self.transition_to(TenantLifecycleState::Offboarding)
     }
 
-    /// Complete offboarding into [`TenantLifecycleState::Purged`] after verifying all guards.
+    /// Complete offboarding into [`TenantLifecycleState::Purged`] after evaluating the
+    /// caller-attested [`OffboardingGuards`].
+    ///
+    /// Callers MUST obtain `guards` from authoritative legal-hold/retention services and a
+    /// cryptographically verified signed offboarding evidence bundle; this domain method checks
+    /// the supplied guard flags and rejects missing or all-zero placeholder evidence digests.
     ///
     /// # Errors
     ///
@@ -2242,6 +2393,254 @@ mod tests {
                 valid
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_persisted_transition_enforces_every_persistence_invariant()
+    -> Result<(), TenancyError> {
+        let eu_fr = RegionId::parse("eu-west-fr")?;
+        let eu_de = RegionId::parse("eu-central-de")?;
+        let residency = DataResidencyPolicy::new(eu_fr.clone(), vec![eu_fr.clone(), eu_de], true)?;
+        let quotas = TenantQuotas::new(1_000, 500, 128, 100)?;
+        let mut base = Tenant::new_provisioning(
+            sample_tenant_id(),
+            CanonicalSlug::parse("clinic-transition")?,
+            "Clinic Transition",
+            Some(sample_msp_id()),
+            residency.clone(),
+            quotas,
+        )?;
+        base.activate()?;
+        base.update_break_glass_review_policy(BreakGlassReviewPolicy::new(3)?)?;
+
+        // 1. Unmodified rehydrated snapshot is rejected.
+        let mut rehydrated_next = base.to_record();
+        rehydrated_next.revision += 1;
+        let rehydrated = Tenant::restore(rehydrated_next)?;
+        assert_eq!(
+            base.validate_persisted_transition(&rehydrated, None),
+            Err(TenancyError::InvalidIdentifier { field: "tenant" })
+        );
+
+        // Helper producing a mutated-marked copy at revision + 1.
+        let make_next = |from: &Tenant| -> Tenant {
+            let mut next = from.clone();
+            next.revision = from.revision + 1;
+            next.rehydration = RehydrationMarker::DOMAIN;
+            next
+        };
+
+        // 2. Cross-tenant mismatch.
+        let mut wrong_id = make_next(&base);
+        wrong_id.id = TenantId::from_bytes([0x99; 16]);
+        assert_eq!(
+            base.validate_persisted_transition(&wrong_id, None),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+
+        // 3. Immutable identity fields: slug, display_name, msp_parent_id.
+        let mut wrong_slug = make_next(&base);
+        wrong_slug.slug = CanonicalSlug::parse("other-slug")?;
+        assert_eq!(
+            base.validate_persisted_transition(&wrong_slug, None),
+            Err(TenancyError::InvalidIdentifier { field: "slug" })
+        );
+
+        let mut wrong_name = make_next(&base);
+        wrong_name.display_name = "Other Clinic".to_owned();
+        assert_eq!(
+            base.validate_persisted_transition(&wrong_name, None),
+            Err(TenancyError::InvalidIdentifier {
+                field: "display_name",
+            })
+        );
+
+        let mut wrong_parent = make_next(&base);
+        wrong_parent.msp_parent_id = None;
+        assert_eq!(
+            base.validate_persisted_transition(&wrong_parent, None),
+            Err(TenancyError::InvalidIdentifier {
+                field: "msp_parent_id",
+            })
+        );
+
+        // 4. Non-increasing revision (equal and strictly smaller).
+        let mut equal_rev = make_next(&base);
+        equal_rev.revision = base.revision();
+        assert_eq!(
+            base.validate_persisted_transition(&equal_rev, None),
+            Err(TenancyError::Conflict {
+                expected_revision: base.revision(),
+                actual_revision: base.revision(),
+            })
+        );
+        let mut lower_rev = make_next(&base);
+        lower_rev.revision = base.revision() - 1;
+        assert_eq!(
+            base.validate_persisted_transition(&lower_rev, None),
+            Err(TenancyError::Conflict {
+                expected_revision: base.revision(),
+                actual_revision: base.revision() - 1,
+            })
+        );
+
+        // 5. Disallowed lifecycle state transitions.
+        let mut back_to_prov = make_next(&base);
+        back_to_prov.state = TenantLifecycleState::Provisioning;
+        assert_eq!(
+            base.validate_persisted_transition(&back_to_prov, None),
+            Err(TenancyError::InvalidLifecycleTransition {
+                from: TenantLifecycleState::Active,
+                to: TenantLifecycleState::Provisioning,
+            })
+        );
+
+        // 6. Offboarding freezes residency, quotas, and break-glass policy, while allowing Purged.
+        let mut offboarding = base.clone();
+        offboarding.begin_offboarding()?;
+        let mut off_res = make_next(&offboarding);
+        off_res.residency = DataResidencyPolicy::new(eu_fr.clone(), vec![eu_fr.clone()], true)?;
+        assert_eq!(
+            offboarding.validate_persisted_transition(&off_res, None),
+            Err(TenancyError::InvalidLifecycleTransition {
+                from: TenantLifecycleState::Offboarding,
+                to: TenantLifecycleState::Offboarding,
+            })
+        );
+        let mut off_quotas = make_next(&offboarding);
+        off_quotas.quotas = TenantQuotas::new(2_000, 500, 128, 100)?;
+        assert_eq!(
+            offboarding.validate_persisted_transition(&off_quotas, None),
+            Err(TenancyError::InvalidLifecycleTransition {
+                from: TenantLifecycleState::Offboarding,
+                to: TenantLifecycleState::Offboarding,
+            })
+        );
+        let mut off_policy = make_next(&offboarding);
+        off_policy.break_glass_review_policy = BreakGlassReviewPolicy::new(4)?;
+        assert_eq!(
+            offboarding.validate_persisted_transition(&off_policy, None),
+            Err(TenancyError::InvalidLifecycleTransition {
+                from: TenantLifecycleState::Offboarding,
+                to: TenantLifecycleState::Offboarding,
+            })
+        );
+
+        let mut purged = offboarding.clone();
+        purged.complete_offboarding(&OffboardingGuards {
+            legal_hold_active: false,
+            retention_obligation_active: false,
+            signed_evidence_bundle: Some(Sha256Digest::from_bytes([0xAB; 32])),
+        })?;
+        offboarding.validate_persisted_transition(&purged, None)?;
+
+        // 7. Purged is strictly terminal even for same-state revision bumps.
+        let purged_next = make_next(&purged);
+        assert_eq!(
+            purged.validate_persisted_transition(&purged_next, None),
+            Err(TenancyError::InvalidLifecycleTransition {
+                from: TenantLifecycleState::Purged,
+                to: TenantLifecycleState::Purged,
+            })
+        );
+
+        // 8. Locked residency weakening is rejected.
+        let mut unlocked_res = make_next(&base);
+        unlocked_res.residency = DataResidencyPolicy::new(eu_fr.clone(), vec![eu_fr], false)?;
+        assert_eq!(
+            base.validate_persisted_transition(&unlocked_res, None),
+            Err(TenancyError::ResidencyViolation)
+        );
+
+        // 9. Break-glass review policy reduction audit invariants.
+        let lowered_policy = BreakGlassReviewPolicy::new(2)?;
+        let mut lowered = make_next(&base);
+        lowered.break_glass_review_policy = lowered_policy;
+
+        assert_eq!(
+            base.validate_persisted_transition(&lowered, None),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 3,
+                supplied: 2,
+            })
+        );
+
+        let valid_audit = BreakGlassPolicyReductionAudit {
+            tenant_id: base.id().clone(),
+            previous_policy: BreakGlassReviewPolicy::new(3)?,
+            next_policy: lowered_policy,
+            approval_evidence_digest: Sha256Digest::from_bytes([0x55; 32]),
+            reason: "board approved quorum reduction".to_owned(),
+            new_revision: lowered.revision(),
+        };
+        assert_eq!(valid_audit.reason(), "board approved quorum reduction");
+        base.validate_persisted_transition(&lowered, Some(&valid_audit))?;
+
+        let mut wrong_audit_tenant = valid_audit.clone();
+        wrong_audit_tenant.tenant_id = TenantId::from_bytes([0x77; 16]);
+        assert_eq!(
+            base.validate_persisted_transition(&lowered, Some(&wrong_audit_tenant)),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+
+        let mut wrong_audit_rev = valid_audit.clone();
+        wrong_audit_rev.new_revision = lowered.revision() + 1;
+        assert_eq!(
+            base.validate_persisted_transition(&lowered, Some(&wrong_audit_rev)),
+            Err(TenancyError::Conflict {
+                expected_revision: lowered.revision(),
+                actual_revision: lowered.revision() + 1,
+            })
+        );
+
+        let mut wrong_prev_policy = valid_audit.clone();
+        wrong_prev_policy.previous_policy = BreakGlassReviewPolicy::new(4)?;
+        assert_eq!(
+            base.validate_persisted_transition(&lowered, Some(&wrong_prev_policy)),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 3,
+                supplied: 2,
+            })
+        );
+
+        let mut wrong_next_policy = valid_audit.clone();
+        wrong_next_policy.next_policy = BreakGlassReviewPolicy::new(3)?;
+        assert_eq!(
+            base.validate_persisted_transition(&lowered, Some(&wrong_next_policy)),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 3,
+                supplied: 2,
+            })
+        );
+
+        let mut zero_digest_audit = valid_audit.clone();
+        zero_digest_audit.approval_evidence_digest = Sha256Digest::from_bytes([0u8; 32]);
+        assert_eq!(
+            base.validate_persisted_transition(&lowered, Some(&zero_digest_audit)),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 3,
+                supplied: 2,
+            })
+        );
+
+        // 10. Spurious audit when policy does not decrease (same or raised).
+        let same_policy_next = make_next(&base);
+        assert_eq!(
+            base.validate_persisted_transition(&same_policy_next, Some(&valid_audit)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "policy_reduction_audit",
+            })
+        );
+        let mut raised_policy_next = make_next(&base);
+        raised_policy_next.break_glass_review_policy = BreakGlassReviewPolicy::new(4)?;
+        assert_eq!(
+            base.validate_persisted_transition(&raised_policy_next, Some(&valid_audit)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "policy_reduction_audit",
+            })
+        );
+
         Ok(())
     }
 }

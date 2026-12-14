@@ -112,7 +112,36 @@ pub mod identity;
 pub mod ports;
 pub mod tenant;
 
-const fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+/// Tracks whether an aggregate value was produced directly by a persistence-rehydration
+/// constructor (`restore` / `from_persisted`) without passing through a domain creation or
+/// mutation method.
+///
+/// `PartialEq` and `Eq` intentionally ignore the provenance flag so round-tripping
+/// `Aggregate::restore(agg.to_record()) == agg` preserves domain-value equality while repository
+/// write paths reject unmutated rehydrated snapshots submitted as forged writes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RehydrationMarker(bool);
+
+impl RehydrationMarker {
+    pub(crate) const DOMAIN: Self = Self(false);
+    pub(crate) const REHYDRATED: Self = Self(true);
+
+    pub(crate) const fn is_rehydrated(self) -> bool {
+        self.0
+    }
+}
+
+impl PartialEq for RehydrationMarker {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RehydrationMarker {}
+
+// Fast deterministic chunked non-cryptographic mixer (distinct from byte-wise FNV-1a) used solely
+// to fold crate sources into `__MUNIO_TENANCY_SOURCE_FINGERPRINT` within const-eval step limits.
+const fn source_fingerprint_update(mut hash: u64, bytes: &[u8]) -> u64 {
     let (blocks, mut tail) = bytes.as_chunks::<8>();
     let (mut quads, mut rem_blocks) = blocks.as_chunks::<4>();
     while let Some((q, rest)) = quads.split_first() {
@@ -137,18 +166,31 @@ const fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash.wrapping_mul(0x0000_0100_0000_01b3)
 }
 
+/// Complete list of `src/*.rs` modules folded into [`__MUNIO_TENANCY_SOURCE_FINGERPRINT`],
+/// cross-checked by integration tests so adding a new module cannot silently drift out of sync.
+#[doc(hidden)]
+pub const __MUNIO_TENANCY_FINGERPRINTED_MODULES: &[&str] = &[
+    "break_glass.rs",
+    "error.rs",
+    "hierarchy.rs",
+    "identity.rs",
+    "lib.rs",
+    "ports.rs",
+    "tenant.rs",
+];
+
 /// Deterministic compile-time source fingerprint computed over `munio-tenancy` crate sources
 /// (without a `build.rs` build script, which workspace custody-seal policy forbids) so integration
 /// compile-fail tests bind exclusively to the current build's `munio_tenancy` artifact.
 #[doc(hidden)]
 pub const __MUNIO_TENANCY_SOURCE_FINGERPRINT: u64 = {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    hash = fnv1a_64_update(hash, include_bytes!("../Cargo.toml"));
-    hash = fnv1a_64_update(hash, include_bytes!("break_glass.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("error.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("hierarchy.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("identity.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("lib.rs"));
-    hash = fnv1a_64_update(hash, include_bytes!("ports.rs"));
-    fnv1a_64_update(hash, include_bytes!("tenant.rs"))
+    hash = source_fingerprint_update(hash, include_bytes!("../Cargo.toml"));
+    hash = source_fingerprint_update(hash, include_bytes!("break_glass.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("error.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("hierarchy.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("identity.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("lib.rs"));
+    hash = source_fingerprint_update(hash, include_bytes!("ports.rs"));
+    source_fingerprint_update(hash, include_bytes!("tenant.rs"))
 };
