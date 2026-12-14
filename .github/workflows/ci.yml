@@ -405,3 +405,74 @@ jobs:
           cargo kani setup
       - name: Execute bounded Kani proof harnesses
         run: cargo xtask verify-kani
+
+  postgres-rls-conformance-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg_version: "15"
+          - pg_version: "16"
+          - pg_version: "17"
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite
+        env:
+          PG_VERSION: ${{ matrix.pg_version }}
+          MUNIO_TEST_PG_ADDR: "127.0.0.1:5432"
+          MUNIO_TEST_PG_USER: "postgres"
+          MUNIO_TEST_PG_DB: "munio_rls_test"
+          MUNIO_REQUIRE_LIVE_PG: "1"
+        run: |
+          set -euo pipefail
+          container_name="munio-pg-rls-${PG_VERSION}"
+          cleanup() {
+            docker rm -f "${container_name}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run --rm -d \
+            --name "${container_name}" \
+            -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -e POSTGRES_USER="${MUNIO_TEST_PG_USER}" \
+            -e POSTGRES_DB="${MUNIO_TEST_PG_DB}" \
+            "postgres:${PG_VERSION}-alpine"
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker exec "${container_name}" pg_isready -U "${MUNIO_TEST_PG_USER}" -d "${MUNIO_TEST_PG_DB}" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${ready}" -ne 1 ]; then
+            echo "PostgreSQL ${PG_VERSION} failed to become ready in time" >&2
+            docker logs "${container_name}" >&2 || true
+            exit 1
+          fi
+          cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --nocapture
+
+  postgres-rls-conformance:
+    name: PostgreSQL RLS Conformance
+    if: always()
+    needs: [postgres-rls-conformance-matrix]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify PostgreSQL RLS conformance matrix results
+        env:
+          PG_MATRIX_RESULT: ${{ needs.postgres-rls-conformance-matrix.result }}
+        run: |
+          set -euo pipefail
+          if [ "${PG_MATRIX_RESULT}" != "success" ]; then
+            echo "PostgreSQL RLS conformance matrix failed (${PG_MATRIX_RESULT})" >&2
+            exit 1
+          fi

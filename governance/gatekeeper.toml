@@ -17,4 +17,5 @@ required_contexts = [
   "Supply-Chain Gates",
   "Coverage & Mutation Gates",
   "Bounded Kani Formal Verification",
+  "PostgreSQL RLS Conformance",
 ]

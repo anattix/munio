@@ -403,10 +403,10 @@ impl TenantRlsDdl {
     ///   [`RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED`].
     ///
     /// Live PostgreSQL execution of the generated DDL and this posture check (including direct,
-    /// `PUBLIC`, and inherited grant negative cases plus CRUD-only positive controls on supported
-    /// PostgreSQL 15+ reference schemas) belongs to the PostgreSQL storage adapter conformance
-    /// suite (`munio-store-pg`). Storage adapters MUST execute this preflight at startup/migration
-    /// and fail closed unless `rls_posture_valid` evaluates to `true`.
+    /// `PUBLIC`, and inherited grant negative cases plus CRUD-only positive controls across
+    /// PostgreSQL 15, 16, and 17) is exercised by the `munio-tenancy` live PostgreSQL conformance
+    /// suite (`pg_rls_conformance`) and MUST also be executed by storage adapters at
+    /// startup/migration, failing closed unless `rls_posture_valid` evaluates to `true`.
     #[must_use]
     pub fn rls_posture_check_sql(&self) -> String {
         let expected_expr = sql_escape_single_quotes(self.expected_pg_normalized_predicate());
@@ -793,8 +793,8 @@ impl ResolverRlsDdl {
     /// Return a fail-closed PostgreSQL catalog verification query confirming **role and table
     /// ownership posture only**:
     /// - both [`Self::resolver_role`] and [`Self::app_role`] exist in `pg_catalog.pg_roles`,
-    /// - the schema-qualified protected table (`schema.table`, `relkind IN ('r', 'p')`) exists in
-    ///   `pg_catalog.pg_class`,
+    /// - the schema-qualified protected table (`schema.table`, `c.relkind = 'r' AND NOT
+    ///   c.relispartition`) exists in `pg_catalog.pg_class`,
     /// - neither role directly holds `SUPERUSER` or `BYPASSRLS`,
     /// - neither role holds direct or indirect membership (`pg_catalog.pg_has_role(..., 'MEMBER')`)
     ///   in the other role or in any role holding `rolsuper` or `rolbypassrls`, and
@@ -857,9 +857,9 @@ impl ResolverRlsDdl {
     ///   [`Self::expected_pg_normalized_predicate`].
     ///
     /// Live PostgreSQL execution of the generated DDL and this posture check (including direct,
-    /// `PUBLIC`, and inherited grant negative cases on supported PostgreSQL 15+ reference schemas)
-    /// belongs to the PostgreSQL storage adapter conformance suite (`munio-store-pg`). Storage
-    /// adapters MUST execute this preflight at startup/migration and fail closed unless
+    /// `PUBLIC`, and inherited grant negative cases across PostgreSQL 15, 16, and 17) is exercised
+    /// by the `munio-tenancy` live PostgreSQL conformance suite (`pg_rls_conformance`) and MUST
+    /// also be executed by storage adapters at startup/migration, failing closed unless
     /// `rls_posture_valid` evaluates to `true`.
     #[must_use]
     pub fn rls_posture_check_sql(&self) -> String {
