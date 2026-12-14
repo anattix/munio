@@ -1031,7 +1031,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             "deny --locked --offline --all-features check",
             "vet --locked",
             "llvm-cov --workspace --locked --json",
-            "mutants --no-times --timeout 120 -o ",
+            "mutants --no-times --timeout 300 -o ",
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
             "kani -p munio-contracts --exact --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
@@ -1137,7 +1137,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         }
         let mutants_line = logged
             .lines()
-            .find(|line| line.starts_with("mutants --no-times --timeout 120"))
+            .find(|line| line.starts_with("mutants --no-times --timeout 300"))
             .ok_or_else(|| format!("missing mutants invocation in log:\n{logged}"))?;
         for required_target in all_core {
             let selector = format!("-f {required_target}");
@@ -3927,8 +3927,8 @@ fn verify_mutants_plan_and_ci_diff_scoping_fail_closed() -> Result<(), String> {
                 && full_json.contains(r#""mode":"full""#)
                 && full_json.contains(r#""reason":"full-workspace-requested""#)
                 && full_json.contains(r#""plan_digest":""#)
-                && full_json.contains(r#""0/24""#)
-                && full_json.contains(r#""23/24""#),
+                && full_json.contains(r#""0/48""#)
+                && full_json.contains(r#""47/48""#),
             "unexpected full plan JSON: {full_json}"
         );
     }
@@ -4076,7 +4076,7 @@ exit 2
         Ok(digest.to_owned())
     };
 
-    // 0. Hermetic full plan (no --diff-base) emits deterministic digest-bound 12-shard JSON.
+    // 0. Hermetic full plan (no --diff-base) emits deterministic digest-bound 48-shard JSON.
     let hermetic_full_out = Command::new(xtask_bin)
         .args(["verify-mutants", "--plan", "--root", repo_str])
         .env("PATH", &fake_path)
@@ -4097,8 +4097,8 @@ exit 2
             && hermetic_full_json.contains(r#""reason":"full-workspace-requested""#)
             && hermetic_full_json.contains(&format!(r#""head_oid":"{head_oid}""#))
             && hermetic_full_json.contains(r#""plan_digest":""#)
-            && hermetic_full_json.contains(r#""0/24""#)
-            && hermetic_full_json.contains(r#""23/24""#),
+            && hermetic_full_json.contains(r#""0/48""#)
+            && hermetic_full_json.contains(r#""47/48""#),
         "unexpected hermetic full plan JSON: {hermetic_full_json}"
     );
 
@@ -4209,7 +4209,7 @@ exit 2
     }
     let logged = fs::read_to_string(&cargo_log).map_err(|e| e.to_string())?;
     assert!(
-        logged.contains("mutants --no-times --timeout 120")
+        logged.contains("mutants --no-times --timeout 300")
             && logged.contains("--shard 0/2 --sharding round-robin")
             && logged.contains("-f crates/sample/src/a.rs -f crates/sample/src/b.rs")
             && !logged.contains("crates/other/src/c.rs")

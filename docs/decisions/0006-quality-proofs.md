@@ -118,6 +118,13 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   mutants still fail closed, and raised the `mutation-shards` job `timeout-minutes` in
   `.github/workflows/ci.yml` from `35` to `60`. No mutation targets, digest checks, or zero-missed
   / zero-timeout gates are relaxed.
+- **2026-12-14 (Multi-Crate Mutation Timeout & Full-Sweep Shard Scaling):** Raised
+  `DEFAULT_MUTANTS_TIMEOUT_SECONDS` in `xtask/src/mutants.rs` from `120` to `300` seconds and
+  raised `DEFAULT_FULL_MUTANT_SHARDS` in `xtask/src/cli.rs` from `24` to `48` (within
+  `MAX_MUTANT_SHARDS = 64`) so cold unmutated full-workspace baselines and full-workspace mutation
+  shards across the expanding workspace complete reliably within the 60-minute `mutation-shards`
+  job budget on standard 4-vCPU runners while infinite-loop mutants still fail closed. No mutation
+  targets, digest bindings, or zero-missed / zero-timeout gates are relaxed.
 - **2026-12-10 (Structured Kani Unreachable-Check Classification):** Replaced description-prefix
   exemptions in `xtask/src/evidence.rs` (`verify_kani_log_output`) with structured CBMC/Kani
   property-class classification (`<owner>.<class>.<index>`). Harness-owned assertions
