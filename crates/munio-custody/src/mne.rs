@@ -29,6 +29,10 @@ pub const MAX_CHUNK_PLAINTEXT_LEN: usize = 1_048_576;
 /// AEAD authentication tag length in bytes (`16` bytes for AES-256-GCM).
 pub const AEAD_TAG_LEN: usize = 16;
 
+/// Canonical AEAD suite identifier required for envelope and storage authenticated encryption
+/// (`"aes-256-gcm"`).
+pub const AEAD_SUITE_AES_256_GCM: &str = "aes-256-gcm";
+
 /// RFC 7748 X25519 public key byte length (`32` bytes).
 pub const X25519_PUBLIC_KEY_LEN: usize = 32;
 
@@ -250,6 +254,13 @@ pub trait KemComponent {
 
 /// Pure-Rust provider adapter trait for AES-256-GCM chunk encryption and authentication.
 pub trait AeadCipher {
+    /// Canonical authenticated-encryption suite identifier implemented by this provider
+    /// (for example [`AEAD_SUITE_AES_256_GCM`]).
+    ///
+    /// Callers bind this suite identifier into envelope and storage headers and AAD and fail
+    /// closed whenever the supplied provider does not match the expected suite.
+    fn suite_id(&self) -> &str;
+
     /// Encrypt and authenticate `plaintext` under `key`, `nonce`, and `aad`.
     ///
     /// # Errors
@@ -1074,6 +1085,9 @@ pub fn seal_envelope(
     if chunk_size == 0 || chunk_size > MAX_CHUNK_PLAINTEXT_LEN {
         return Err(CustodyEnvelopeError::Integrity);
     }
+    if aead.suite_id() != AEAD_SUITE_AES_256_GCM {
+        return Err(CustodyEnvelopeError::Integrity);
+    }
 
     let expected_algs = suite.component_algorithms();
     let key_algs: Vec<&str> = recipient_keys
@@ -1237,6 +1251,7 @@ pub fn open_envelope(
     if envelope.suite != expected_suite
         || envelope.sender_id != expected_sender_id
         || envelope.receiver_id != expected_receiver_id
+        || aead.suite_id() != AEAD_SUITE_AES_256_GCM
     {
         return Err(CustodyEnvelopeError::Integrity);
     }
@@ -1602,6 +1617,10 @@ pub(crate) mod test_adapters {
     }
 
     impl AeadCipher for DeterministicTestAead {
+        fn suite_id(&self) -> &str {
+            AEAD_SUITE_AES_256_GCM
+        }
+
         fn seal(
             &self,
             key: &SecretBytes<32>,
@@ -2991,6 +3010,10 @@ mod tests {
         // Uses a fast repeating-mask test AEAD so 1 MiB does not hit HKDF-Expand's 255*HashLen cap.
         struct FastLargeTestAead;
         impl AeadCipher for FastLargeTestAead {
+            fn suite_id(&self) -> &str {
+                AEAD_SUITE_AES_256_GCM
+            }
+
             fn seal(
                 &self,
                 key: &SecretBytes<32>,
@@ -4064,6 +4087,103 @@ mod tests {
         assert_eq!(decoded, good);
         assert_eq!(decoded.canonical_digest()?, good.canonical_digest()?);
         assert_eq!(decoded.validate_chunk_structure()?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn seal_and_open_reject_mismatched_aead_suite() -> Result<(), CustodyEnvelopeError> {
+        struct WrongSuiteAead(&'static str);
+        impl AeadCipher for WrongSuiteAead {
+            fn suite_id(&self) -> &str {
+                self.0
+            }
+
+            fn seal(
+                &self,
+                key: &SecretBytes<32>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                plaintext: &[u8],
+            ) -> Result<(Vec<u8>, [u8; AEAD_TAG_LEN]), CustodyEnvelopeError> {
+                DeterministicTestAead.seal(key, nonce, aad, plaintext)
+            }
+
+            fn open(
+                &self,
+                key: &SecretBytes<32>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                ciphertext: &[u8],
+                tag: &[u8; AEAD_TAG_LEN],
+            ) -> Result<SecretVec, CustodyEnvelopeError> {
+                DeterministicTestAead.open(key, nonce, aad, ciphertext, tag)
+            }
+        }
+
+        let x25519 = DeterministicTestKem::new("x25519", 1);
+        let mlkem768 = DeterministicTestKem::new("ml-kem-768", 2);
+        let (x25519_pk, x25519_sk) = DeterministicTestKem::keypair("x25519", 1);
+        let (mlkem_pk, mlkem_sk) = DeterministicTestKem::keypair("ml-kem-768", 2);
+        let pks = vec![x25519_pk, mlkem_pk];
+        let sks = vec![x25519_sk, mlkem_sk];
+        let providers: [&dyn KemComponent; 2] = [&x25519, &mlkem768];
+        let good_aead = DeterministicTestAead;
+
+        let sealed = seal_envelope(
+            EnvelopeSuite::Mne2X25519MlKem768,
+            "sender-a",
+            "receiver-b",
+            b"hdr",
+            &pks,
+            &providers,
+            &good_aead,
+            b"secret payload",
+            64,
+        )?;
+
+        for bad_suite in ["chacha20-poly1305", "", "AES-256-GCM"] {
+            let wrong_aead = WrongSuiteAead(bad_suite);
+            assert_eq!(
+                seal_envelope(
+                    EnvelopeSuite::Mne2X25519MlKem768,
+                    "sender-a",
+                    "receiver-b",
+                    b"hdr",
+                    &pks,
+                    &providers,
+                    &wrong_aead,
+                    b"secret payload",
+                    64,
+                ),
+                Err(CustodyEnvelopeError::Integrity)
+            );
+            assert_eq!(
+                open_envelope(
+                    &sealed,
+                    EnvelopeSuite::Mne2X25519MlKem768,
+                    "sender-a",
+                    "receiver-b",
+                    &pks,
+                    &sks,
+                    &providers,
+                    &wrong_aead,
+                )
+                .err(),
+                Some(CustodyEnvelopeError::Integrity)
+            );
+        }
+
+        let opened = open_envelope(
+            &sealed,
+            EnvelopeSuite::Mne2X25519MlKem768,
+            "sender-a",
+            "receiver-b",
+            &pks,
+            &sks,
+            &providers,
+            &good_aead,
+        )?;
+        assert_eq!(opened.as_slice(), b"secret payload");
         Ok(())
     }
 }

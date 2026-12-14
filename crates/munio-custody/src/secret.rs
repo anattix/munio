@@ -82,7 +82,12 @@ impl<const N: usize> SecretBytes<N> {
     }
 
     /// Construct a fixed-size secret buffer by filling a zero-initialized [`SecretBytes`] in
-    /// place via `fill`, avoiding unguarded stack arrays when deriving or importing secret keys.
+    /// place via `fill`, reducing separate intermediate plaintext buffers when deriving or
+    /// importing secret keys.
+    ///
+    /// Because this method returns `Self` by value, moving or returning the value may still leave
+    /// transient compiler stack or register copies under `#![forbid(unsafe_code)]`; callers that
+    /// require a stable heap allocation across moves should prefer [`Self::try_boxed_from_filled`].
     ///
     /// If `fill` returns an error, the partially populated buffer is scrubbed on drop before the
     /// error is returned.

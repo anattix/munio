@@ -48,14 +48,14 @@ use munio_crypto::verify::{
 };
 use munio_custody::kdf::{hkdf_expand_sha512, hkdf_extract_sha512};
 use munio_custody::keyset::RecipientCustodyStore;
-use munio_custody::mne::{AEAD_TAG_LEN, AeadCipher, EncryptedEnvelope};
+use munio_custody::mne::{AEAD_SUITE_AES_256_GCM, AEAD_TAG_LEN, AeadCipher, EncryptedEnvelope};
 use munio_custody::protection::{
     CustodyAuthorityRole, ProtectedEnvelopeBackend, VerifiedProtectedEnvelope,
     encode_custody_authority_registration_subject, seal_protected_payload,
 };
-use munio_custody::secret::{SecretBytes, ct_eq_slices, scrub_bytes};
+use munio_custody::secret::{SecretBytes, ct_eq_slices};
 
-use crate::auth::{ClockJumpPolicy, TrustedClock, is_all_zero_ct};
+use crate::auth::{ClockJumpPolicy, IdleClockAdvanceAudit, TrustedClock, is_all_zero_ct};
 use crate::error::SecretsError;
 use crate::reference::{SecretMaterial, validate_secret_path};
 
@@ -65,11 +65,14 @@ const KEY_DESTRUCTION_APPROVAL_PREFIX: &[u8] = b"munio/secrets/key-destruction-a
 const MIN_DECRYPTION_FLOOR_APPROVAL_PREFIX: &[u8] =
     b"munio/secrets/min-decryption-floor-approval/01";
 const KEK_FINGERPRINT_PREFIX: &[u8] = b"munio/secrets/kek-fingerprint/01";
+const KEK_MATERIAL_FINGERPRINT_PREFIX: &[u8] = b"munio/secrets/kek-material-fingerprint/01";
 const CONSUMED_APPROVAL_IDS_DIGEST_PREFIX: &[u8] = b"munio/secrets/consumed-approval-ids/01";
 const HKDF_WRAP_KEY_INFO: &[u8] = b"munio/secrets/kek-wrap-key/01";
 const HKDF_WRAP_NONCE_INFO: &[u8] = b"munio/secrets/kek-wrap-nonce/01";
 const HKDF_OBJECT_DEK_INFO: &[u8] = b"munio/secrets/object-dek/01";
 const HKDF_OBJECT_NONCE_INFO: &[u8] = b"munio/secrets/object-nonce/01";
+const HKDF_EFFECTIVE_WRAP_SALT_INFO: &[u8] = b"munio/secrets/effective-wrap-salt/01";
+const HKDF_REWRAP_SALT_INFO: &[u8] = b"munio/secrets/rewrap-salt/01";
 
 const WRAPPED_STORAGE_OBJECT_MAGIC: &[u8; 8] = b"MNWSO001";
 const WRAPPED_STORAGE_OBJECT_VERSION: u16 = 1;
@@ -86,10 +89,46 @@ pub const MAX_CONSUMED_APPROVAL_IDS: usize = MAX_KEK_VERSIONS * 2;
 /// Maximum admitted validity window for a signed [`KeyDestructionApproval`] or
 /// [`MinDecryptionFloorApproval`] (`24` hours).
 pub const MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS: u64 = 86_400;
+/// Minimum admitted automatic KEK rotation period (`3_600` seconds = 1 hour) so misconfigured
+/// short cadences cannot rapidly exhaust [`MAX_KEK_VERSIONS`] (`10_000` versions).
+pub const MIN_AUTO_ROTATE_PERIOD_SECS: u64 = 3_600;
 /// Maximum admitted automatic KEK rotation period (`365` days) so storage rings cannot effectively
 /// disable rotation or trigger near-`u64::MAX` deadline overflow.
 pub const MAX_AUTO_ROTATE_PERIOD_SECS: u64 = 365 * 86_400;
 const MAX_APPROVAL_RECORD_ID_LEN: usize = 256;
+
+/// Cryptographic AEAD suite pinned to a [`StorageKekRing`] and every [`WrappedStorageObject`] it
+/// seals, unwraps, rewraps, or re-encrypts.
+///
+/// The canonical suite identifier is encoded into the `MNWSO001` wire format and authenticated in
+/// both DEK-wrapping and object-payload AAD so callers can never mix incompatible AEAD
+/// implementations against the same ring or wrapped object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum StorageAeadSuite {
+    /// `AES-256-GCM` (`aes-256-gcm`), matching `munio-custody` envelope AEAD framing.
+    #[default]
+    Aes256Gcm,
+}
+
+impl StorageAeadSuite {
+    /// Canonical wire and AAD identifier for this storage AEAD suite.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => AEAD_SUITE_AES_256_GCM,
+        }
+    }
+
+    /// Parse a canonical storage AEAD suite identifier fail-closed.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            AEAD_SUITE_AES_256_GCM => Some(Self::Aes256Gcm),
+            _ => None,
+        }
+    }
+}
 
 /// Cryptographic randomness source required by [`StorageKekRing`] to generate per-object DEKs,
 /// per-object AEAD nonces, and per-wrap 256-bit HKDF salts.
@@ -126,17 +165,96 @@ fn is_degenerate_entropy(bytes: &[u8]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-fn generate_entropy_bytes<const N: usize>(
-    entropy: &dyn StorageEntropySource,
-    error_message: &'static str,
-) -> Result<[u8; N], SecretsError> {
-    let mut buf = [0u8; N];
-    entropy.fill_random(&mut buf)?;
-    if is_degenerate_entropy(&buf) {
-        scrub_bytes(&mut buf);
-        return Err(SecretsError::StorageIntegrityFailure(error_message));
+fn derive_effective_wrap_salt(
+    raw_entropy: &SecretBytes<64>,
+    tenant_id: &TenantId,
+    ring_instance_id: &str,
+    key_name: &str,
+    object_id: &str,
+    object_revision: u64,
+) -> Result<[u8; 32], SecretsError> {
+    let err = || {
+        SecretsError::StorageIntegrityFailure("HKDF-SHA-512 effective wrap salt derivation failed")
+    };
+    let ctx = encode_object_hkdf_info(
+        HKDF_EFFECTIVE_WRAP_SALT_INFO,
+        tenant_id,
+        ring_instance_id,
+        key_name,
+        object_id,
+        object_revision,
+    )?;
+    let ctx_salt = try_sha256(&ctx).map_err(|_| err())?;
+    let prk =
+        hkdf_extract_sha512(ctx_salt.as_bytes(), raw_entropy.as_slice()).map_err(|_| err())?;
+    let mut salt = [0u8; 32];
+    hkdf_expand_sha512(prk.as_slice(), HKDF_EFFECTIVE_WRAP_SALT_INFO, &mut salt)
+        .map_err(|_| err())?;
+    if is_degenerate_entropy(&salt) {
+        return Err(SecretsError::StorageIntegrityFailure(
+            "derived effective KEK wrap salt failed integrity check",
+        ));
     }
-    Ok(buf)
+    Ok(salt)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "DEK rewrap salt derivation explicitly binds fresh 64-byte entropy, prior wrap salt, tenant, ring instance, key name, active KEK version, object_id, and object_revision"
+)]
+fn derive_rewrap_salt(
+    raw_entropy: &SecretBytes<64>,
+    prior_wrap_salt: &[u8; 32],
+    tenant_id: &TenantId,
+    ring_instance_id: &str,
+    key_name: &str,
+    kek_version: u64,
+    object_id: &str,
+    object_revision: u64,
+) -> Result<[u8; 32], SecretsError> {
+    let half_a = &raw_entropy.as_slice()[..32];
+    let half_b = &raw_entropy.as_slice()[32..];
+    if is_degenerate_entropy(half_a)
+        || is_degenerate_entropy(half_b)
+        || ct_eq_slices(half_a, half_b)
+    {
+        return Err(SecretsError::StorageIntegrityFailure(
+            "entropy source produced degenerate or repeating KEK rewrap entropy",
+        ));
+    }
+    if ct_eq_slices(half_a, prior_wrap_salt) || ct_eq_slices(half_b, prior_wrap_salt) {
+        return Err(SecretsError::StorageIntegrityFailure(
+            "entropy source repeated existing KEK wrap salt during rewrap",
+        ));
+    }
+    let err =
+        || SecretsError::StorageIntegrityFailure("HKDF-SHA-512 rewrap salt derivation failed");
+    let info = encode_kek_wrap_hkdf_info(
+        HKDF_REWRAP_SALT_INFO,
+        tenant_id,
+        ring_instance_id,
+        key_name,
+        kek_version,
+        object_id,
+        object_revision,
+    )?;
+    let prk = hkdf_extract_sha512(prior_wrap_salt, raw_entropy.as_slice()).map_err(|_| err())?;
+    let mut new_salt = [0u8; 32];
+    hkdf_expand_sha512(prk.as_slice(), &info, &mut new_salt).map_err(|_| err())?;
+    validate_derived_rewrap_salt(&new_salt, prior_wrap_salt)?;
+    Ok(new_salt)
+}
+
+fn validate_derived_rewrap_salt(
+    new_salt: &[u8; 32],
+    prior_wrap_salt: &[u8; 32],
+) -> Result<(), SecretsError> {
+    if is_degenerate_entropy(new_salt) || ct_eq_slices(new_salt, prior_wrap_salt) {
+        return Err(SecretsError::StorageIntegrityFailure(
+            "derived KEK rewrap salt failed integrity check",
+        ));
+    }
+    Ok(())
 }
 
 fn encode_object_hkdf_info(
@@ -375,11 +493,11 @@ impl StorageEncryptionControls {
                 "min_encryption_version must be >= min_decryption_version",
             ));
         }
-        if self.auto_rotate_period_secs == 0
+        if self.auto_rotate_period_secs < MIN_AUTO_ROTATE_PERIOD_SECS
             || self.auto_rotate_period_secs > MAX_AUTO_ROTATE_PERIOD_SECS
         {
             return Err(SecretsError::StorageConfigurationError(
-                "auto_rotate_period_secs must be within 1..=31536000 seconds",
+                "auto_rotate_period_secs must be within 3600..=31536000 seconds",
             ));
         }
         Ok(())
@@ -884,6 +1002,7 @@ impl KekVersionEntry {
 /// one-time HKDF-derived KEK wrap subkey and nonce.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrappedStorageObject {
+    aead_suite: StorageAeadSuite,
     tenant_id: TenantId,
     key_name: String,
     object_id: String,
@@ -900,6 +1019,12 @@ pub struct WrappedStorageObject {
 }
 
 impl WrappedStorageObject {
+    /// Authenticated AEAD suite bound into this wrapped object's wire format and AAD.
+    #[must_use]
+    pub const fn aead_suite(&self) -> StorageAeadSuite {
+        self.aead_suite
+    }
+
     /// Owning tenant identifier.
     #[must_use]
     pub const fn tenant_id(&self) -> &TenantId {
@@ -982,6 +1107,7 @@ impl WrappedStorageObject {
         let mut out = Vec::new();
         out.extend_from_slice(WRAPPED_STORAGE_OBJECT_MAGIC);
         out.extend_from_slice(&WRAPPED_STORAGE_OBJECT_VERSION.to_be_bytes());
+        write_lp(&mut out, self.aead_suite.as_str().as_bytes()).map_err(|_| err())?;
         write_lp(&mut out, self.tenant_id.as_str().as_bytes()).map_err(|_| err())?;
         write_lp(&mut out, self.key_name.as_bytes()).map_err(|_| err())?;
         write_lp(&mut out, self.object_id.as_bytes()).map_err(|_| err())?;
@@ -1026,6 +1152,10 @@ impl WrappedStorageObject {
                 "unsupported wrapped storage object format version",
             ));
         }
+        let aead_suite_raw = reader.read_lp_str(64)?;
+        let aead_suite = StorageAeadSuite::parse(aead_suite_raw).ok_or(
+            SecretsError::StorageIntegrityFailure("wrapped storage object aead_suite is unknown"),
+        )?;
         let tenant_raw = reader.read_lp_str(128)?;
         let tenant_id = TenantId::parse(tenant_raw).map_err(|_| {
             SecretsError::StorageIntegrityFailure("wrapped storage object tenant_id is invalid")
@@ -1118,6 +1248,7 @@ impl WrappedStorageObject {
             ));
         }
         Ok(Self {
+            aead_suite,
             tenant_id,
             key_name,
             object_id,
@@ -1196,6 +1327,8 @@ impl<'a> CanonicalByteReader<'a> {
 /// substituting the pinned [`GovernanceTrustRootBinding`] used to authenticate key destruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredKekAnchor {
+    /// Cryptographic AEAD suite pinned to this KEK ring.
+    pub aead_suite: StorageAeadSuite,
     /// Pinned governance trust-root binding for [`StorageKekRing::set_min_decryption_version`]
     /// and [`StorageKekRing::destroy_version`].
     pub governance_trust_root: GovernanceTrustRootBinding,
@@ -1206,8 +1339,9 @@ pub struct RestoredKekAnchor {
     /// Activation timestamp (Unix seconds) of the current active `latest_version` KEK, anchored
     /// outside the snapshot so tampered restores cannot reset `auto_rotate_period_secs`.
     pub active_key_activated_at_secs: u64,
-    /// Configured automatic rotation cadence in seconds (`1..=MAX_AUTO_ROTATE_PERIOD_SECS`),
-    /// anchored outside the snapshot so tampered restores cannot widen the rotation deadline.
+    /// Configured automatic rotation cadence in seconds
+    /// (`MIN_AUTO_ROTATE_PERIOD_SECS..=MAX_AUTO_ROTATE_PERIOD_SECS`), anchored outside the
+    /// snapshot so tampered restores cannot widen or exhaust the rotation deadline.
     pub auto_rotate_period_secs: u64,
     /// Persisted monotonic minimum approver revocation epoch (`>= 1`) enforced across all
     /// [`StorageKekRing::set_min_decryption_version`] and [`StorageKekRing::destroy_version`]
@@ -1227,6 +1361,11 @@ pub struct RestoredKekAnchor {
     pub consumed_approval_ids_digest: Sha256Digest,
     /// Set of KEK versions previously irreversibly destroyed (`1 <= v < min_decryption_floor`).
     pub destroyed_versions: BTreeSet<u64>,
+    /// Non-secret, version-independent ring-scoped SHA-256 material fingerprints
+    /// ([`compute_kek_material_fingerprint`]) of every destroyed KEK version, persisted so
+    /// destroyed key bytes can never be silently reintroduced under a new version number during
+    /// rotation or restoration.
+    pub destroyed_key_fingerprints: BTreeSet<Sha256Digest>,
     /// Domain-separated SHA-256 fingerprints of all non-destroyed KEK versions in
     /// `1..=latest_version_floor`.
     pub key_fingerprints: BTreeMap<u64, Sha256Digest>,
@@ -1257,9 +1396,11 @@ pub(crate) const fn validate_restore_anchor_header(
             "restored storage KEK anchor latest_version_floor is out of bounds",
         ));
     }
-    if auto_rotate_period_secs == 0 || auto_rotate_period_secs > MAX_AUTO_ROTATE_PERIOD_SECS {
+    if auto_rotate_period_secs < MIN_AUTO_ROTATE_PERIOD_SECS
+        || auto_rotate_period_secs > MAX_AUTO_ROTATE_PERIOD_SECS
+    {
         return Err(SecretsError::StorageConfigurationError(
-            "restored storage KEK anchor auto_rotate_period_secs must be within 1..=31536000 seconds",
+            "restored storage KEK anchor auto_rotate_period_secs must be within 3600..=31536000 seconds",
         ));
     }
     if active_key_activated_at_secs
@@ -1363,6 +1504,18 @@ impl RestoredKekAnchor {
                 "restored storage KEK anchor must cover every version in 1..=latest_version_floor",
             ));
         }
+        if self.destroyed_key_fingerprints.len() != self.destroyed_versions.len() {
+            return Err(SecretsError::StorageConfigurationError(
+                "restored storage KEK anchor destroyed_key_fingerprints count must match destroyed_versions",
+            ));
+        }
+        for fp in &self.destroyed_key_fingerprints {
+            if is_all_zero_ct(fp.as_bytes()) {
+                return Err(SecretsError::StorageConfigurationError(
+                    "restored storage KEK anchor destroyed_key_fingerprints must not contain all-zero digests",
+                ));
+            }
+        }
         if is_all_zero_ct(self.ring_genesis_fingerprint.as_bytes()) {
             return Err(SecretsError::StorageConfigurationError(
                 "restored storage KEK anchor ring_genesis_fingerprint must not be all-zero",
@@ -1452,6 +1605,38 @@ pub fn compute_kek_version_fingerprint(
     Ok(Sha256Digest::from_bytes(out))
 }
 
+/// Compute the non-secret, version-independent, ring-scoped one-way SHA-256 material fingerprint
+/// of a KEK bound to `(tenant_id, ring_instance_id, key_name)` without copying secret material
+/// onto the heap.
+///
+/// Recorded when a retired version is destroyed in [`StorageKekRing::destroy_version`] and
+/// persisted in [`RestoredKekAnchor::destroyed_key_fingerprints`] so previously destroyed key
+/// bytes can never be reintroduced under a fresh version number during rotation or restoration.
+///
+/// # Errors
+///
+/// Returns [`SecretsError::StorageIntegrityFailure`] if domain framing or HKDF-SHA-512 fails.
+pub fn compute_kek_material_fingerprint(
+    tenant_id: &TenantId,
+    ring_instance_id: &str,
+    key_name: &str,
+    key: &SecretBytes<32>,
+) -> Result<Sha256Digest, SecretsError> {
+    let err =
+        || SecretsError::StorageIntegrityFailure("failed to compute KEK material fingerprint");
+    let mut ctx = Vec::new();
+    write_lp(&mut ctx, KEK_MATERIAL_FINGERPRINT_PREFIX).map_err(|_| err())?;
+    write_lp(&mut ctx, tenant_id.as_str().as_bytes()).map_err(|_| err())?;
+    write_lp(&mut ctx, ring_instance_id.as_bytes()).map_err(|_| err())?;
+    write_lp(&mut ctx, key_name.as_bytes()).map_err(|_| err())?;
+    let ctx_salt = try_sha256(&ctx).map_err(|_| err())?;
+    let prk = hkdf_extract_sha512(ctx_salt.as_bytes(), key.as_slice()).map_err(|_| err())?;
+    let mut out = [0u8; 32];
+    hkdf_expand_sha512(prk.as_slice(), KEK_MATERIAL_FINGERPRINT_PREFIX, &mut out)
+        .map_err(|_| err())?;
+    Ok(Sha256Digest::from_bytes(out))
+}
+
 /// Persisted per-version KEK material and lifecycle state supplied to [`StorageKekRing::restore`].
 ///
 /// KEK material is boxed on the heap (constructible directly in place via
@@ -1507,6 +1692,7 @@ impl fmt::Debug for RestoredKekVersion {
 /// `(expected_object_id, expected_payload_class, expected_revision)` to
 /// [`Self::unwrap_object`], [`Self::rewrap_dek`], and [`Self::reencrypt_object`].
 pub struct StorageKekRing {
+    aead_suite: StorageAeadSuite,
     tenant_id: TenantId,
     ring_instance_id: String,
     ring_genesis_fingerprint: Sha256Digest,
@@ -1520,6 +1706,7 @@ pub struct StorageKekRing {
     observed_clock_high_water_secs: AtomicU64,
     clock_jump_policy: ClockJumpPolicy,
     versions: BTreeMap<u64, KekVersionEntry>,
+    destroyed_key_fingerprints: BTreeSet<Sha256Digest>,
     consumed_approval_ids: BTreeSet<String>,
 }
 
@@ -1613,9 +1800,11 @@ pub(crate) const fn validate_rotation_freshness(
     auto_rotate_period_secs: u64,
     latest_version: u64,
 ) -> Result<(), SecretsError> {
-    if auto_rotate_period_secs == 0 || auto_rotate_period_secs > MAX_AUTO_ROTATE_PERIOD_SECS {
+    if auto_rotate_period_secs < MIN_AUTO_ROTATE_PERIOD_SECS
+        || auto_rotate_period_secs > MAX_AUTO_ROTATE_PERIOD_SECS
+    {
         return Err(SecretsError::StorageConfigurationError(
-            "auto_rotate_period_secs must be within 1..=31536000 seconds",
+            "auto_rotate_period_secs must be within 3600..=31536000 seconds",
         ));
     }
     let Some(due_at_secs) = activated_at_secs.checked_add(auto_rotate_period_secs) else {
@@ -1639,6 +1828,13 @@ impl StorageKekRing {
     /// an initial activation timestamp read from `clock`, and a pinned
     /// [`GovernanceTrustRootBinding`] used to authenticate all future
     /// [`Self::set_min_decryption_version`] and [`Self::destroy_version`] ceremonies.
+    ///
+    /// # Initial clock trust assumption
+    ///
+    /// `clock.now_secs()` at ring genesis establishes the initial `monotonic_clock_floor_secs`
+    /// and version-1 activation timestamp. Callers MUST supply an authenticated, synchronized
+    /// [`TrustedClock`] at ring creation; across process restarts, [`Self::restore`] enforces the
+    /// independently persisted [`RestoredKekAnchor::monotonic_clock_floor_secs`] fail-closed.
     ///
     /// Callers should construct `initial_key` directly on the heap via
     /// [`SecretBytes::try_boxed_from_filled`] so KEK bytes stay pinned at a single heap address
@@ -1697,6 +1893,7 @@ impl StorageKekRing {
         let mut versions = BTreeMap::new();
         versions.insert(1, KekVersionEntry::active(initial_key, activated_at_secs));
         Ok(Self {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             tenant_id,
             ring_instance_id,
             ring_genesis_fingerprint,
@@ -1710,8 +1907,32 @@ impl StorageKekRing {
             observed_clock_high_water_secs: AtomicU64::new(activated_at_secs),
             clock_jump_policy: ClockJumpPolicy::standard(),
             versions,
+            destroyed_key_fingerprints: BTreeSet::new(),
             consumed_approval_ids: BTreeSet::new(),
         })
+    }
+
+    /// Cryptographic AEAD suite pinned to this storage KEK ring.
+    #[must_use]
+    pub const fn aead_suite(&self) -> StorageAeadSuite {
+        self.aead_suite
+    }
+
+    /// Non-secret, version-independent material fingerprints of all KEK versions previously
+    /// destroyed on this ring, blocking reintroduction of destroyed key bytes.
+    #[must_use]
+    pub const fn destroyed_key_fingerprints(&self) -> &BTreeSet<Sha256Digest> {
+        &self.destroyed_key_fingerprints
+    }
+
+    /// Remaining KEK rotations available before this ring reaches [`MAX_KEK_VERSIONS`].
+    ///
+    /// When remaining capacity approaches zero, operators should provision a successor
+    /// [`StorageKekRing`] with a fresh `ring_instance_id` / `key_name`, migrate or re-encrypt
+    /// live objects onto the successor ring, and retire this ring once cutover completes.
+    #[must_use]
+    pub fn remaining_rotation_capacity(&self) -> usize {
+        MAX_KEK_VERSIONS.saturating_sub(self.versions.len())
     }
 
     /// Owning tenant identifier.
@@ -1795,19 +2016,22 @@ impl StorageKekRing {
     }
 
     /// Explicitly advance the ring's monotonic clock floor to `clock.now_secs()` after a deliberate
-    /// idle gap longer than [`ClockJumpPolicy::max_forward_jump_secs`].
+    /// idle gap longer than [`ClockJumpPolicy::max_forward_jump_secs`], returning an
+    /// [`IdleClockAdvanceAudit`] describing the admitted delta.
     ///
     /// Rejects any clock reading strictly below the current [`Self::monotonic_clock_floor_secs`]
-    /// so idle-advance calls can never rewind the monotonic floor or revive an overdue KEK.
+    /// or exceeding [`ClockJumpPolicy::max_idle_advance_secs`] without mutating ring state so
+    /// idle-advance calls can neither rewind the monotonic floor nor admit an unbounded far-future
+    /// jump.
     ///
     /// # Errors
     ///
     /// Returns [`SecretsError::StorageConfigurationError`] if `clock.now_secs()` is earlier than
-    /// the ring's current monotonic clock floor.
+    /// the ring's current monotonic clock floor or exceeds `max_idle_advance_secs`.
     pub fn acknowledge_idle_clock_advance(
         &mut self,
         clock: &dyn TrustedClock,
-    ) -> Result<u64, SecretsError> {
+    ) -> Result<IdleClockAdvanceAudit, SecretsError> {
         let now_secs = clock.now_secs();
         let current_floor = self.monotonic_clock_floor_secs();
         if now_secs < current_floor {
@@ -1815,10 +2039,18 @@ impl StorageKekRing {
                 "trusted clock regressed below persisted storage KEK monotonic clock floor",
             ));
         }
+        if !self
+            .clock_jump_policy
+            .admits_idle_advance(current_floor, now_secs)
+        {
+            return Err(SecretsError::StorageConfigurationError(
+                "trusted clock idle advance exceeds configured storage KEK max_idle_advance_secs",
+            ));
+        }
         self.observed_clock_high_water_secs
             .fetch_max(now_secs, Ordering::AcqRel);
         self.monotonic_clock_floor_secs = self.monotonic_clock_floor_secs.max(now_secs);
-        Ok(now_secs)
+        Ok(IdleClockAdvanceAudit::new(current_floor, now_secs))
     }
 
     fn observe_clock_secs(&self, clock: &dyn TrustedClock) -> Result<(u64, u64), SecretsError> {
@@ -1935,6 +2167,7 @@ impl StorageKekRing {
         let consumed_approval_ids_digest =
             compute_consumed_approval_ids_digest(&self.consumed_approval_ids)?;
         Ok(RestoredKekAnchor {
+            aead_suite: self.aead_suite,
             governance_trust_root: self.governance_trust_root,
             min_decryption_floor: self.controls.min_decryption_version,
             latest_version_floor: self.latest_version,
@@ -1945,6 +2178,7 @@ impl StorageKekRing {
             ring_genesis_fingerprint: self.ring_genesis_fingerprint,
             consumed_approval_ids_digest,
             destroyed_versions,
+            destroyed_key_fingerprints: self.destroyed_key_fingerprints.clone(),
             key_fingerprints,
         })
     }
@@ -2139,6 +2373,22 @@ impl StorageKekRing {
                         "restored storage KEK version fingerprint does not match persisted anchor",
                     ));
                 }
+                let candidate_material_fp = compute_kek_material_fingerprint(
+                    &tenant_id,
+                    &ring_instance_id,
+                    &key_name,
+                    candidate,
+                )?;
+                let mut matches_destroyed = false;
+                for destroyed_fp in &anchor.destroyed_key_fingerprints {
+                    matches_destroyed |=
+                        ct_eq_slices(destroyed_fp.as_bytes(), candidate_material_fp.as_bytes());
+                }
+                if matches_destroyed {
+                    return Err(SecretsError::StorageConfigurationError(
+                        "restored storage KEK must not reintroduce previously destroyed key material",
+                    ));
+                }
                 let mut duplicate = false;
                 for existing in internal_versions.values() {
                     if let Some(k) = existing.key() {
@@ -2161,6 +2411,7 @@ impl StorageKekRing {
         };
 
         Ok(Self {
+            aead_suite: anchor.aead_suite,
             tenant_id,
             ring_instance_id,
             ring_genesis_fingerprint: anchor.ring_genesis_fingerprint,
@@ -2174,6 +2425,7 @@ impl StorageKekRing {
             observed_clock_high_water_secs: AtomicU64::new(anchor.monotonic_clock_floor_secs),
             clock_jump_policy: ClockJumpPolicy::standard(),
             versions: internal_versions,
+            destroyed_key_fingerprints: anchor.destroyed_key_fingerprints.clone(),
             consumed_approval_ids,
         })
     }
@@ -2252,6 +2504,22 @@ impl StorageKekRing {
         if reused {
             return Err(SecretsError::StorageConfigurationError(
                 "rotated storage KEK must not reuse an active or retained KEK version",
+            ));
+        }
+        let candidate_material_fp = compute_kek_material_fingerprint(
+            &self.tenant_id,
+            &self.ring_instance_id,
+            &self.key_name,
+            &next_key,
+        )?;
+        let mut reused_destroyed = false;
+        for destroyed_fp in &self.destroyed_key_fingerprints {
+            reused_destroyed |=
+                ct_eq_slices(destroyed_fp.as_bytes(), candidate_material_fp.as_bytes());
+        }
+        if reused_destroyed {
+            return Err(SecretsError::StorageConfigurationError(
+                "rotated storage KEK must not reintroduce previously destroyed key material",
             ));
         }
         let next_version =
@@ -2426,6 +2694,16 @@ impl StorageKekRing {
     /// expires_at_secs)` is presented and authenticated against a governance-registered
     /// [`TenantKeyDestructionAuthority`].
     ///
+    /// # Local erasure vs. external custody copies
+    ///
+    /// Destruction zeroes and drops the key material held inside this in-memory [`StorageKekRing`]
+    /// and records its non-secret, version-independent [`compute_kek_material_fingerprint`] in
+    /// [`Self::destroyed_key_fingerprints`] so those key bytes cannot be reintroduced via
+    /// [`Self::rotate`] or [`Self::restore`]. Operators MUST also persist the updated
+    /// [`Self::export_restore_anchor`] and purge any external encrypted backups, HSM slots, or
+    /// key-custody replicas holding the retired version according to their external key-retirement
+    /// runbook.
+    ///
     /// # Errors
     ///
     /// Returns [`SecretsError::TenantMismatch`], [`SecretsError::KeyRetirementUnapproved`],
@@ -2514,11 +2792,25 @@ impl StorageKekRing {
         if is_destroyed {
             return Err(SecretsError::KeyVersionDestroyed(version));
         }
+        let destroyed_material_fp = {
+            let Some(existing_key) = self.versions.get(&version).and_then(KekVersionEntry::key)
+            else {
+                return Err(SecretsError::KeyVersionUnavailable(version));
+            };
+            compute_kek_material_fingerprint(
+                &self.tenant_id,
+                &self.ring_instance_id,
+                &self.key_name,
+                existing_key,
+            )?
+        };
         if let Some(entry) = self.versions.get_mut(&version) {
             entry.state = KeyLifecycleState::Destroyed;
             entry.key = None;
             entry.activated_at_secs = None;
         }
+        self.destroyed_key_fingerprints
+            .insert(destroyed_material_fp);
         self.min_authority_revocation_epoch = self
             .min_authority_revocation_epoch
             .max(min_authority_revocation_epoch);
@@ -2642,11 +2934,13 @@ impl StorageKekRing {
         expected_payload_class: PayloadClass,
         expected_revision: u64,
     ) -> Result<SecretMaterial, SecretsError> {
+        self.verify_aead_suite(aead)?;
         self.verify_object_binding(object)?;
         verify_expected_object_binding(object, expected_object_id, expected_payload_class)?;
         verify_expected_revision(object, expected_revision)?;
         let dek = self.unwrap_dek_only(aead, object)?;
         let obj_aad = encode_object_aad(
+            self.aead_suite,
             &self.tenant_id,
             &self.key_name,
             &object.object_id,
@@ -2701,20 +2995,24 @@ impl StorageKekRing {
         expected_payload_class: PayloadClass,
         expected_revision: u64,
     ) -> Result<WrappedStorageObject, SecretsError> {
+        self.verify_aead_suite(aead)?;
         self.verify_object_binding(object)?;
         verify_expected_object_binding(object, expected_object_id, expected_payload_class)?;
         verify_expected_revision(object, expected_revision)?;
         let dek = self.unwrap_dek_only(aead, object)?;
         let (active_version, active_kek) = self.active_encryption_key(clock)?;
-        let new_wrap_salt = generate_entropy_bytes::<32>(
-            entropy,
-            "entropy source produced a degenerate KEK wrap salt",
+        let raw_entropy = SecretBytes::<64>::try_boxed_from_filled(|dst| entropy.fill_random(dst))?;
+        let new_wrap_salt = derive_rewrap_salt(
+            &raw_entropy,
+            &object.dek_wrap_salt,
+            &self.tenant_id,
+            &self.ring_instance_id,
+            &self.key_name,
+            active_version,
+            &object.object_id,
+            object.object_revision,
         )?;
-        if ct_eq_slices(&new_wrap_salt, &object.dek_wrap_salt) {
-            return Err(SecretsError::StorageIntegrityFailure(
-                "entropy source repeated existing KEK wrap salt during rewrap",
-            ));
-        }
+        drop(raw_entropy);
         let (wrap_key, wrap_nonce) = derive_kek_wrap_material(
             active_kek,
             &new_wrap_salt,
@@ -2726,6 +3024,7 @@ impl StorageKekRing {
             object.object_revision,
         )?;
         let dek_aad = encode_dek_aad(
+            self.aead_suite,
             &self.tenant_id,
             &self.key_name,
             active_version,
@@ -2739,6 +3038,7 @@ impl StorageKekRing {
             .seal(&wrap_key, &wrap_nonce, &dek_aad, dek.as_slice())
             .map_err(|_| SecretsError::StorageIntegrityFailure("DEK rewrap AEAD seal failed"))?;
         Ok(WrappedStorageObject {
+            aead_suite: self.aead_suite,
             tenant_id: object.tenant_id.clone(),
             key_name: object.key_name.clone(),
             object_id: object.object_id.clone(),
@@ -2819,6 +3119,7 @@ impl StorageKekRing {
         plaintext: &[u8],
         protected_envelope_digest: Option<Sha512Digest>,
     ) -> Result<WrappedStorageObject, SecretsError> {
+        self.verify_aead_suite(aead)?;
         if object_id.is_empty() || object_id.len() > MAX_STORAGE_OBJECT_ID_LEN {
             return Err(SecretsError::StorageConfigurationError(
                 "storage object_id must be non-empty and within 512 bytes",
@@ -2832,18 +3133,27 @@ impl StorageKekRing {
         let (kek_version, kek) = self.active_encryption_key(clock)?;
         // Relies on `StorageEntropySource` being backed by a non-repeating CSPRNG/HSM RNG so every
         // seal derives an independent `(DEK, object_nonce)` and KEK-wrap salt without unbounded
-        // in-memory nonce tracking; `derive_object_key_material` rejects degenerate/duplicate draws.
+        // in-memory nonce tracking; `derive_object_key_material` rejects degenerate/duplicate draws
+        // and `derive_effective_wrap_salt` binds the full 64-byte draw into the stored wrap salt.
         let raw_entropy = SecretBytes::<64>::try_boxed_from_filled(|dst| entropy.fill_random(dst))?;
         let object_seed = SecretBytes::<32>::try_boxed_from_filled(|dst| {
             dst.copy_from_slice(&raw_entropy.as_slice()[..32]);
             Ok::<(), SecretsError>(())
         })?;
-        let mut dek_wrap_salt = [0u8; 32];
-        dek_wrap_salt.copy_from_slice(&raw_entropy.as_slice()[32..]);
-        drop(raw_entropy);
+        let raw_wrap_salt: &[u8; 32] = raw_entropy.as_slice()[32..].try_into().map_err(|_| {
+            SecretsError::StorageIntegrityFailure("storage entropy wrap-salt slice mismatch")
+        })?;
         let (dek, object_nonce) = derive_object_key_material(
             &object_seed,
-            &dek_wrap_salt,
+            raw_wrap_salt,
+            &self.tenant_id,
+            &self.ring_instance_id,
+            &self.key_name,
+            object_id,
+            object_revision,
+        )?;
+        let dek_wrap_salt = derive_effective_wrap_salt(
+            &raw_entropy,
             &self.tenant_id,
             &self.ring_instance_id,
             &self.key_name,
@@ -2851,6 +3161,8 @@ impl StorageKekRing {
             object_revision,
         )?;
         drop(object_seed);
+        drop(raw_entropy);
+        validate_derived_object_key_material(&dek, &object_nonce, &dek_wrap_salt)?;
         let (wrap_key, wrap_nonce) = derive_kek_wrap_material(
             kek,
             &dek_wrap_salt,
@@ -2862,6 +3174,7 @@ impl StorageKekRing {
             object_revision,
         )?;
         let dek_aad = encode_dek_aad(
+            self.aead_suite,
             &self.tenant_id,
             &self.key_name,
             kek_version,
@@ -2875,6 +3188,7 @@ impl StorageKekRing {
             .seal(&wrap_key, &wrap_nonce, &dek_aad, dek.as_slice())
             .map_err(|_| SecretsError::StorageIntegrityFailure("DEK wrap AEAD seal failed"))?;
         let obj_aad = encode_object_aad(
+            self.aead_suite,
             &self.tenant_id,
             &self.key_name,
             object_id,
@@ -2886,6 +3200,7 @@ impl StorageKekRing {
             .seal(&dek, &object_nonce, &obj_aad, plaintext)
             .map_err(|_| SecretsError::StorageIntegrityFailure("object AEAD seal failed"))?;
         Ok(WrappedStorageObject {
+            aead_suite: self.aead_suite,
             tenant_id: self.tenant_id.clone(),
             key_name: self.key_name.clone(),
             object_id: String::from(object_id),
@@ -2902,7 +3217,21 @@ impl StorageKekRing {
         })
     }
 
+    fn verify_aead_suite(&self, aead: &dyn AeadCipher) -> Result<(), SecretsError> {
+        if aead.suite_id() != self.aead_suite.as_str() {
+            return Err(SecretsError::StorageIntegrityFailure(
+                "supplied AEAD cipher suite does not match storage KEK ring suite",
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_object_binding(&self, object: &WrappedStorageObject) -> Result<(), SecretsError> {
+        if object.aead_suite != self.aead_suite {
+            return Err(SecretsError::StorageIntegrityFailure(
+                "wrapped object AEAD suite does not match KEK ring suite",
+            ));
+        }
         if object.tenant_id != self.tenant_id {
             return Err(SecretsError::TenantMismatch);
         }
@@ -2985,6 +3314,7 @@ impl StorageKekRing {
             object.object_revision,
         )?;
         let dek_aad = encode_dek_aad(
+            self.aead_suite,
             &self.tenant_id,
             &self.key_name,
             object.kek_version,
@@ -3063,9 +3393,10 @@ const fn verify_expected_revision(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "DEK AAD explicitly binds tenant, key name, KEK version, wrap salt, object_id, object_revision, payload class, and protected digest"
+    reason = "DEK AAD explicitly binds AEAD suite, tenant, key name, KEK version, wrap salt, object_id, object_revision, payload class, and protected digest"
 )]
 fn encode_dek_aad(
+    aead_suite: StorageAeadSuite,
     tenant_id: &TenantId,
     key_name: &str,
     kek_version: u64,
@@ -3078,6 +3409,7 @@ fn encode_dek_aad(
     let err = || SecretsError::StorageIntegrityFailure("failed to encode DEK AAD");
     let mut out = Vec::new();
     write_lp(&mut out, STORAGE_DEK_AAD_PREFIX).map_err(|_| err())?;
+    write_lp(&mut out, aead_suite.as_str().as_bytes()).map_err(|_| err())?;
     write_lp(&mut out, tenant_id.as_str().as_bytes()).map_err(|_| err())?;
     write_lp(&mut out, key_name.as_bytes()).map_err(|_| err())?;
     out.extend_from_slice(&kek_version.to_be_bytes());
@@ -3095,6 +3427,7 @@ fn encode_dek_aad(
 }
 
 fn encode_object_aad(
+    aead_suite: StorageAeadSuite,
     tenant_id: &TenantId,
     key_name: &str,
     object_id: &str,
@@ -3105,6 +3438,7 @@ fn encode_object_aad(
     let err = || SecretsError::StorageIntegrityFailure("failed to encode object AAD");
     let mut out = Vec::new();
     write_lp(&mut out, STORAGE_OBJECT_AAD_PREFIX).map_err(|_| err())?;
+    write_lp(&mut out, aead_suite.as_str().as_bytes()).map_err(|_| err())?;
     write_lp(&mut out, tenant_id.as_str().as_bytes()).map_err(|_| err())?;
     write_lp(&mut out, key_name.as_bytes()).map_err(|_| err())?;
     write_lp(&mut out, object_id.as_bytes()).map_err(|_| err())?;
@@ -3202,9 +3536,9 @@ mod tests {
             "137255b677c1c7ee85ce69801f66699fc63922b894ce7805c90fd6ae6eb1b947";
         const EXPECTED_OBJ_NONCE_HEX: &str = "a00d61c65cc27d9b344f68b4";
         const EXPECTED_DEK_AAD_SHA256: &str =
-            "bd76f75bddf94f9c0041dfea596bb4bc004db1a7dc529499845d85cd5f5307a4";
+            "0243e4b3ab580d779d5cddbbdf21980cc9a4ef220fcc6b04987d3a03232d575e";
         const EXPECTED_OBJ_AAD_SHA256: &str =
-            "766e132cc1192f2ee1b94f92fff89ce9ff98b6f5067d8e9ee7f9e885671afae5";
+            "da17b13b181b1237acbd235844b8b0c44809df864231152f58a4dfe89eb3ad37";
 
         let to_hex = |bytes: &[u8]| -> String {
             bytes
@@ -3328,6 +3662,7 @@ mod tests {
         assert_ne!(on_rev, obj_nonce);
 
         let dek_aad = encode_dek_aad(
+            StorageAeadSuite::Aes256Gcm,
             &tenant_id,
             "tenant/storage-primary",
             1,
@@ -3341,6 +3676,7 @@ mod tests {
         assert_eq!(dek_aad_digest.to_hex(), EXPECTED_DEK_AAD_SHA256);
 
         let dek_aad_rev2 = encode_dek_aad(
+            StorageAeadSuite::Aes256Gcm,
             &tenant_id,
             "tenant/storage-primary",
             1,
@@ -3353,6 +3689,7 @@ mod tests {
         assert_ne!(dek_aad_rev2, dek_aad);
 
         let obj_aad = encode_object_aad(
+            StorageAeadSuite::Aes256Gcm,
             &tenant_id,
             "tenant/storage-primary",
             "obj/compatibility-oracle-01",
@@ -3366,6 +3703,7 @@ mod tests {
         // Domain separation: changing protected_digest alters both DEK AAD and object AAD.
         let digest = Sha512Digest::from_bytes([0xAB; 64]);
         let dek_aad_protected = encode_dek_aad(
+            StorageAeadSuite::Aes256Gcm,
             &tenant_id,
             "tenant/storage-primary",
             1,
@@ -3377,6 +3715,7 @@ mod tests {
         )?;
         assert_ne!(dek_aad_protected, dek_aad);
         let obj_aad_protected = encode_object_aad(
+            StorageAeadSuite::Aes256Gcm,
             &tenant_id,
             "tenant/storage-primary",
             "obj/compatibility-oracle-01",
@@ -3391,6 +3730,10 @@ mod tests {
     struct FastStubAead;
 
     impl AeadCipher for FastStubAead {
+        fn suite_id(&self) -> &str {
+            AEAD_SUITE_AES_256_GCM
+        }
+
         fn seal(
             &self,
             key: &SecretBytes<32>,
@@ -3551,8 +3894,15 @@ mod tests {
             2,
             &SecretBytes::from_array([0x32u8; 32]),
         )?;
+        let mat_fp_v1 = compute_kek_material_fingerprint(
+            &tenant,
+            "ring-inst-test",
+            "tenant/storage-key",
+            &SecretBytes::from_array([0x31u8; 32]),
+        )?;
         let empty_ledger_digest = compute_consumed_approval_ids_digest(&BTreeSet::new())?;
         let anchor_v1 = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             governance_trust_root: gov_binding,
             ring_genesis_fingerprint: fp_v1,
             consumed_approval_ids_digest: empty_ledger_digest,
@@ -3563,6 +3913,7 @@ mod tests {
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
             destroyed_versions: BTreeSet::new(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_v1)]),
         };
 
@@ -3605,6 +3956,7 @@ mod tests {
         // Zero min_decryption_floor, floor regressions, latest_version regressions, resurrected
         // destroyed versions, and substituted key material are all rejected fail-closed.
         let zero_anchor = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             governance_trust_root: gov_binding,
             ring_genesis_fingerprint: fp_v1,
             consumed_approval_ids_digest: empty_ledger_digest,
@@ -3615,6 +3967,7 @@ mod tests {
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
             destroyed_versions: BTreeSet::new(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_v1)]),
         };
         assert!(
@@ -3637,6 +3990,7 @@ mod tests {
             .is_err()
         );
         let floor_v2_anchor = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             governance_trust_root: gov_binding,
             ring_genesis_fingerprint: fp_v1,
             consumed_approval_ids_digest: empty_ledger_digest,
@@ -3647,6 +4001,7 @@ mod tests {
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_100,
             destroyed_versions: BTreeSet::from([1u64]),
+            destroyed_key_fingerprints: BTreeSet::from([mat_fp_v1]),
             key_fingerprints: BTreeMap::from([(2u64, fp_v2)]),
         };
         assert!(
@@ -3731,6 +4086,7 @@ mod tests {
         );
         // Rolling back latest_version below anchor.latest_version_floor is rejected.
         let latest_v2_anchor = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             governance_trust_root: gov_binding,
             ring_genesis_fingerprint: fp_v1,
             consumed_approval_ids_digest: empty_ledger_digest,
@@ -3741,6 +4097,7 @@ mod tests {
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_100,
             destroyed_versions: BTreeSet::new(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_v1), (2u64, fp_v2)]),
         };
         assert!(
@@ -3765,6 +4122,7 @@ mod tests {
         // Incomplete or contradictory anchors fail validation.
         assert!(
             RestoredKekAnchor {
+                aead_suite: StorageAeadSuite::Aes256Gcm,
                 governance_trust_root: gov_binding,
                 ring_genesis_fingerprint: fp_v1,
                 consumed_approval_ids_digest: empty_ledger_digest,
@@ -3775,6 +4133,7 @@ mod tests {
                 min_authority_revocation_epoch: 1,
                 monotonic_clock_floor_secs: 1_100,
                 destroyed_versions: BTreeSet::from([1u64]),
+                destroyed_key_fingerprints: BTreeSet::from([mat_fp_v1]),
                 key_fingerprints: BTreeMap::from([(1u64, fp_v1), (2u64, fp_v2)]),
             }
             .validate()
@@ -3782,6 +4141,7 @@ mod tests {
         );
         assert!(
             RestoredKekAnchor {
+                aead_suite: StorageAeadSuite::Aes256Gcm,
                 governance_trust_root: gov_binding,
                 ring_genesis_fingerprint: fp_v1,
                 consumed_approval_ids_digest: empty_ledger_digest,
@@ -3792,6 +4152,7 @@ mod tests {
                 min_authority_revocation_epoch: 1,
                 monotonic_clock_floor_secs: 1_100,
                 destroyed_versions: BTreeSet::new(),
+                destroyed_key_fingerprints: BTreeSet::new(),
                 key_fingerprints: BTreeMap::from([(1u64, fp_v1)]),
             }
             .validate()
@@ -3848,9 +4209,14 @@ mod tests {
         let max_count = u64::try_from(MAX_KEK_VERSIONS)?;
         let mut max_versions = BTreeMap::new();
         let mut max_destroyed = BTreeSet::new();
+        let mut max_destroyed_fps = BTreeSet::new();
         for v in 1..max_count {
             max_versions.insert(v, RestoredKekVersion::Destroyed);
             max_destroyed.insert(v);
+            let mut fp_bytes = [0u8; 32];
+            fp_bytes[..8].copy_from_slice(&v.to_be_bytes());
+            fp_bytes[8] = 0xD1;
+            max_destroyed_fps.insert(Sha256Digest::from_bytes(fp_bytes));
         }
         let max_active_key = boxed_kek(0x32)?;
         let max_active_fp = compute_kek_version_fingerprint(
@@ -3868,6 +4234,7 @@ mod tests {
             },
         );
         let max_anchor = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             governance_trust_root: gov_binding,
             ring_genesis_fingerprint: fp_v1,
             consumed_approval_ids_digest: empty_ledger_digest,
@@ -3878,6 +4245,7 @@ mod tests {
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
             destroyed_versions: max_destroyed,
+            destroyed_key_fingerprints: max_destroyed_fps,
             key_fingerprints: BTreeMap::from([(max_count, max_active_fp)]),
         };
         let mut max_controls = base_controls;
@@ -4137,17 +4505,45 @@ mod tests {
             )
             .is_err()
         );
-        struct ExactSaltEntropy([u8; 32]);
+        struct ExactSaltEntropy {
+            salt: [u8; 32],
+            repeat_second_half: bool,
+        }
         impl StorageEntropySource for ExactSaltEntropy {
             fn fill_random(&self, out: &mut [u8]) -> Result<(), SecretsError> {
-                out.copy_from_slice(&self.0);
+                let distinct: [u8; 32] =
+                    core::array::from_fn(|i| 0xB0u8.wrapping_add(u8::try_from(i).unwrap_or(0)));
+                if self.repeat_second_half {
+                    out[..32].copy_from_slice(&distinct);
+                    out[32..].copy_from_slice(&self.salt);
+                } else {
+                    out[..32].copy_from_slice(&self.salt);
+                    out[32..].copy_from_slice(&distinct);
+                }
                 Ok(())
             }
+        }
+        for repeat_second_half in [false, true] {
+            assert!(
+                ring.rewrap_dek(
+                    &aead,
+                    &ExactSaltEntropy {
+                        salt: *wrapped.dek_wrap_salt(),
+                        repeat_second_half,
+                    },
+                    &clock,
+                    &wrapped,
+                    &exact_id,
+                    PayloadClass::Unprotected,
+                    1,
+                )
+                .is_err()
+            );
         }
         assert!(
             ring.rewrap_dek(
                 &aead,
-                &ExactSaltEntropy(*wrapped.dek_wrap_salt()),
+                &RepeatingHalfEntropy,
                 &clock,
                 &wrapped,
                 &exact_id,
@@ -4353,6 +4749,7 @@ mod tests {
             compute_kek_version_fingerprint(&tenant_id, "ring-01", "tenant/kek", 1, &key_11)?;
         let exact_consumed_digest = compute_consumed_approval_ids_digest(&exact_consumed)?;
         let anchor_11 = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             governance_trust_root: gov_root.binding(),
             ring_genesis_fingerprint: fp_11,
             consumed_approval_ids_digest: exact_consumed_digest,
@@ -4363,6 +4760,7 @@ mod tests {
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
             destroyed_versions: BTreeSet::new(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_11)]),
         };
         let mut versions = BTreeMap::new();
@@ -4394,6 +4792,7 @@ mod tests {
         let fp_22 =
             compute_kek_version_fingerprint(&tenant_id, "ring-01", "tenant/kek", 1, &key_22)?;
         let anchor_22 = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             governance_trust_root: gov_root.binding(),
             ring_genesis_fingerprint: fp_22,
             consumed_approval_ids_digest: exact_consumed_digest,
@@ -4404,6 +4803,7 @@ mod tests {
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
             destroyed_versions: BTreeSet::new(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_22)]),
         };
         let mut versions_over = BTreeMap::new();
@@ -5094,6 +5494,10 @@ mod tests {
             }
         }
         impl AeadCipher for KeyAndAadBindingTestAead {
+            fn suite_id(&self) -> &str {
+                AEAD_SUITE_AES_256_GCM
+            }
+
             fn seal(
                 &self,
                 key: &SecretBytes<32>,
@@ -5176,9 +5580,10 @@ mod tests {
             Some(1),
         )?;
         assert_eq!(obj_rev2.object_revision(), 2);
-        // Identical RNG output across revisions MUST still produce distinct wrapped DEK ciphertext
-        // and tag because `object_revision` is bound into both wrap HKDF info and DEK AAD.
-        assert_eq!(obj_rev1.dek_wrap_salt, obj_rev2.dek_wrap_salt);
+        // Identical RNG output across revisions MUST still produce distinct derived wrap salts,
+        // wrapped DEK ciphertexts, and tags because `object_revision` is bound into effective wrap
+        // salt derivation, wrap HKDF info, and DEK AAD.
+        assert_ne!(obj_rev1.dek_wrap_salt, obj_rev2.dek_wrap_salt);
         assert_ne!(obj_rev1.wrapped_dek, obj_rev2.wrapped_dek);
         assert_ne!(obj_rev1.dek_wrap_tag, obj_rev2.dek_wrap_tag);
 
@@ -5226,9 +5631,15 @@ mod tests {
     #[test]
     fn rotation_cadence_ceiling_restore_anchor_parity_and_deadline_overflow_enforced()
     -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(MIN_AUTO_ROTATE_PERIOD_SECS, 3_600);
         assert_eq!(MAX_AUTO_ROTATE_PERIOD_SECS, 31_536_000);
         assert!(StorageEncryptionControls::standard(0).validate().is_err());
-        StorageEncryptionControls::standard(1).validate()?;
+        assert!(
+            StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS - 1)
+                .validate()
+                .is_err()
+        );
+        StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS).validate()?;
         StorageEncryptionControls::standard(MAX_AUTO_ROTATE_PERIOD_SECS).validate()?;
         assert!(
             StorageEncryptionControls::standard(MAX_AUTO_ROTATE_PERIOD_SECS + 1)
@@ -5247,7 +5658,7 @@ mod tests {
                 "ring-cadence",
                 "tenant/kek-cadence",
                 boxed_kek(0x41)?,
-                StorageEncryptionControls::standard(10),
+                StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS),
                 gov_root,
                 &near_max_clock,
             ),
@@ -5260,18 +5671,23 @@ mod tests {
             "ring-cadence",
             "tenant/kek-cadence",
             boxed_kek(0x41)?,
-            StorageEncryptionControls::standard(10),
+            StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS),
             gov_root,
             &FixedClock(1_000),
         )?;
+        assert_eq!(ring.remaining_rotation_capacity(), MAX_KEK_VERSIONS - 1);
         assert!(matches!(
             ring.rotate(boxed_kek(0x42)?, &near_max_clock),
             Err(SecretsError::StorageConfigurationError(_))
         ));
 
-        // validate_rotation_freshness rejects zero, > MAX_AUTO_ROTATE_PERIOD_SECS, and u64 deadline overflow.
+        // validate_rotation_freshness rejects below minimum, > MAX_AUTO_ROTATE_PERIOD_SECS, and u64 deadline overflow.
         assert!(matches!(
             validate_rotation_freshness(1_000, 1_000, 0, 1),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert!(matches!(
+            validate_rotation_freshness(1_000, 1_000, MIN_AUTO_ROTATE_PERIOD_SECS - 1, 1),
             Err(SecretsError::StorageConfigurationError(_))
         ));
         assert!(matches!(
@@ -5279,7 +5695,7 @@ mod tests {
             Err(SecretsError::StorageConfigurationError(_))
         ));
         assert!(matches!(
-            validate_rotation_freshness(u64::MAX, u64::MAX - 5, 10, 1),
+            validate_rotation_freshness(u64::MAX, u64::MAX - 5, MIN_AUTO_ROTATE_PERIOD_SECS, 1),
             Err(SecretsError::StorageConfigurationError(_))
         ));
         assert!(validate_rotation_freshness(1_000, 1_000, MAX_AUTO_ROTATE_PERIOD_SECS, 1).is_ok());
@@ -5295,12 +5711,19 @@ mod tests {
 
         // RestoredKekAnchor binds auto_rotate_period_secs and rejects tampered controls or overflow.
         let exported = ring.export_restore_anchor()?;
-        assert_eq!(exported.auto_rotate_period_secs, 10);
+        assert_eq!(
+            exported.auto_rotate_period_secs,
+            MIN_AUTO_ROTATE_PERIOD_SECS
+        );
         exported.validate()?;
 
         let mut bad_zero = exported.clone();
         bad_zero.auto_rotate_period_secs = 0;
         assert!(bad_zero.validate().is_err());
+
+        let mut bad_below_min = exported.clone();
+        bad_below_min.auto_rotate_period_secs = MIN_AUTO_ROTATE_PERIOD_SECS - 1;
+        assert!(bad_below_min.validate().is_err());
 
         let mut ok_max = exported.clone();
         ok_max.auto_rotate_period_secs = MAX_AUTO_ROTATE_PERIOD_SECS;
@@ -5312,11 +5735,15 @@ mod tests {
 
         let mut bad_overflow = exported.clone();
         bad_overflow.active_key_activated_at_secs = u64::MAX - 5;
-        bad_overflow.auto_rotate_period_secs = 10;
+        bad_overflow.auto_rotate_period_secs = MIN_AUTO_ROTATE_PERIOD_SECS;
         assert!(bad_overflow.validate().is_err());
 
         // Attempting to widen or narrow controls.auto_rotate_period_secs against unchanged anchor fails closed.
-        for tampered_period in [5u64, 86_400u64, MAX_AUTO_ROTATE_PERIOD_SECS] {
+        for tampered_period in [
+            MIN_AUTO_ROTATE_PERIOD_SECS + 1,
+            86_400u64,
+            MAX_AUTO_ROTATE_PERIOD_SECS,
+        ] {
             let versions = BTreeMap::from([(
                 1u64,
                 RestoredKekVersion::Active {
@@ -5351,7 +5778,7 @@ mod tests {
             tenant,
             "ring-cadence",
             "tenant/kek-cadence",
-            StorageEncryptionControls::standard(10),
+            StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS),
             gov_root,
             &exported,
             versions,
@@ -5821,33 +6248,33 @@ mod tests {
             "ring-inst-rewind",
             "tenant/storage-key",
             boxed_kek(0x46)?,
-            StorageEncryptionControls::standard(600),
+            StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS),
             gov_binding,
             &FixedClock(1_000),
         )?;
         let aead = FastStubAead;
         let entropy = StepEntropy::new(0x21);
 
-        // Fresh before deadline (t = 1_599 < 1_600).
-        assert!(!ring.is_rotation_due(&FixedClock(1_599)));
+        // Fresh before deadline (t = 4_599 < 4_600).
+        assert!(!ring.is_rotation_due(&FixedClock(4_599)));
         let obj = ring.wrap_unprotected_object(
             &aead,
             &entropy,
-            &FixedClock(1_599),
+            &FixedClock(4_599),
             "obj/rewind",
             PayloadClass::Unprotected,
             b"before-due",
             None,
         )?;
-        assert_eq!(ring.monotonic_clock_floor_secs(), 1_599);
+        assert_eq!(ring.monotonic_clock_floor_secs(), 4_599);
 
-        // Observe overdue deadline (t = 1_600 >= 1_600): fails closed with KeyRotationRequired(1)
+        // Observe overdue deadline (t = 4_600 >= 4_600): fails closed with KeyRotationRequired(1)
         // and ratchets the in-process monotonic clock high-water mark.
         assert_eq!(
             ring.wrap_unprotected_object(
                 &aead,
                 &entropy,
-                &FixedClock(1_600),
+                &FixedClock(4_600),
                 "obj/overdue",
                 PayloadClass::Unprotected,
                 b"overdue",
@@ -5856,9 +6283,9 @@ mod tests {
             .err(),
             Some(SecretsError::KeyRotationRequired(1))
         );
-        assert_eq!(ring.monotonic_clock_floor_secs(), 1_600);
+        assert_eq!(ring.monotonic_clock_floor_secs(), 4_600);
 
-        // Clock rewinds back to t = 1_200 (>= activated_at 1_000, < due_at 1_600):
+        // Clock rewinds back to t = 1_200 (>= activated_at 1_000, < due_at 4_600):
         // active KEK v1 MUST stay overdue across is_rotation_due, wrap, rewrap, and reencrypt,
         // and rotate MUST reject the regressed clock.
         let rewound = FixedClock(1_200);
@@ -5907,14 +6334,14 @@ mod tests {
             Err(SecretsError::StorageConfigurationError(_))
         ));
 
-        // Exported restore anchor persists the ratcheted floor (1_600), blocking revival across restart.
+        // Exported restore anchor persists the ratcheted floor (4_600), blocking revival across restart.
         let anchor = ring.export_restore_anchor()?;
-        assert_eq!(anchor.monotonic_clock_floor_secs, 1_600);
+        assert_eq!(anchor.monotonic_clock_floor_secs, 4_600);
         let restored = StorageKekRing::restore(
             tenant,
             "ring-inst-rewind",
             "tenant/storage-key",
-            StorageEncryptionControls::standard(600),
+            StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS),
             gov_binding,
             &anchor,
             BTreeMap::from([(
@@ -5940,18 +6367,317 @@ mod tests {
             Err(SecretsError::StorageConfigurationError(_))
         ));
 
-        // Rotating at t = 1_600 (>= floor) activates v2 and unblocks encryption cleanly.
-        assert_eq!(ring.rotate(boxed_kek(0x47)?, &FixedClock(1_600))?, 2);
+        // Rotating at t = 4_600 (>= floor) activates v2 and unblocks encryption cleanly.
+        assert_eq!(ring.rotate(boxed_kek(0x47)?, &FixedClock(4_600))?, 2);
         let rewrapped = ring.rewrap_dek(
             &aead,
             &entropy,
-            &FixedClock(1_600),
+            &FixedClock(4_600),
             &obj,
             "obj/rewind",
             PayloadClass::Unprotected,
             1,
         )?;
         assert_eq!(rewrapped.kek_version(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn storage_aead_suite_full_entropy_salt_and_destroyed_material_fingerprint_guards()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            StorageAeadSuite::parse(AEAD_SUITE_AES_256_GCM),
+            Some(StorageAeadSuite::Aes256Gcm)
+        );
+        assert_eq!(StorageAeadSuite::parse("chacha20-poly1305"), None);
+        assert_eq!(StorageAeadSuite::parse(""), None);
+
+        struct WrongSuiteAead;
+        impl AeadCipher for WrongSuiteAead {
+            fn suite_id(&self) -> &str {
+                "chacha20-poly1305"
+            }
+            fn seal(
+                &self,
+                key: &SecretBytes<32>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                plaintext: &[u8],
+            ) -> Result<(Vec<u8>, [u8; AEAD_TAG_LEN]), munio_custody::mne::CustodyEnvelopeError>
+            {
+                FastStubAead.seal(key, nonce, aad, plaintext)
+            }
+            fn open(
+                &self,
+                key: &SecretBytes<32>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                ciphertext: &[u8],
+                tag: &[u8; AEAD_TAG_LEN],
+            ) -> Result<munio_custody::secret::SecretVec, munio_custody::mne::CustodyEnvelopeError>
+            {
+                FastStubAead.open(key, nonce, aad, ciphertext, tag)
+            }
+        }
+
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let gov_root = test_gov_root_binding(0x69)?;
+        let clock = FixedClock(10_000);
+        let ring = StorageKekRing::new(
+            tenant.clone(),
+            "ring-suite-guard",
+            "tenant/suite-guard",
+            boxed_kek(0x41)?,
+            StorageEncryptionControls::standard(86_400),
+            gov_root,
+            &clock,
+        )?;
+        assert_eq!(ring.aead_suite(), StorageAeadSuite::Aes256Gcm);
+        assert_eq!(ring.remaining_rotation_capacity(), MAX_KEK_VERSIONS - 1);
+        assert!(ring.destroyed_key_fingerprints().is_empty());
+
+        let entropy = StepEntropy::new(0x11);
+        let good_aead = FastStubAead;
+        let bad_aead = WrongSuiteAead;
+
+        // Wrong AEAD suite is rejected on wrap, unwrap, rewrap, and reencrypt.
+        assert!(
+            ring.wrap_unprotected_object(
+                &bad_aead,
+                &entropy,
+                &clock,
+                "obj/suite",
+                PayloadClass::Unprotected,
+                b"secret",
+                None,
+            )
+            .is_err()
+        );
+        let wrapped = ring.wrap_unprotected_object(
+            &good_aead,
+            &entropy,
+            &clock,
+            "obj/suite",
+            PayloadClass::Unprotected,
+            b"secret",
+            None,
+        )?;
+        assert_eq!(wrapped.aead_suite(), StorageAeadSuite::Aes256Gcm);
+        assert!(
+            ring.unwrap_object(
+                &bad_aead,
+                &wrapped,
+                "obj/suite",
+                PayloadClass::Unprotected,
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            ring.rewrap_dek(
+                &bad_aead,
+                &entropy,
+                &clock,
+                &wrapped,
+                "obj/suite",
+                PayloadClass::Unprotected,
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            ring.reencrypt_object(
+                &bad_aead,
+                &entropy,
+                &clock,
+                &wrapped,
+                "obj/suite",
+                PayloadClass::Unprotected,
+                1,
+            )
+            .is_err()
+        );
+
+        // Wire encoding includes aead_suite and rejects tampered suite strings fail-closed.
+        let mut wire = wrapped.encode_canonical()?;
+        let decoded = WrappedStorageObject::decode_canonical(&wire)?;
+        assert_eq!(decoded, wrapped);
+        // Bytes 0..8 = magic, 8..10 = version, 10..14 = lp_len(11), 14..25 = "aes-256-gcm".
+        wire[14] ^= 0x01;
+        assert!(WrappedStorageObject::decode_canonical(&wire).is_err());
+
+        // Full 64-byte entropy draw is bound into effective wrap salt: flipping any byte in
+        // either half changes dek_wrap_salt.
+        let mut raw_a = [0u8; 64];
+        for (i, b) in raw_a.iter_mut().enumerate() {
+            *b = 0x10u8.wrapping_add(u8::try_from(i).unwrap_or(0));
+        }
+        let mut raw_b = raw_a;
+        raw_b[0] ^= 0x80; // flip byte in first half (object_seed)
+        let mut raw_c = raw_a;
+        raw_c[63] ^= 0x80; // flip byte in second half (raw_wrap_salt)
+        let salt_a = derive_effective_wrap_salt(
+            &SecretBytes::from_array(raw_a),
+            &tenant,
+            "ring-suite-guard",
+            "tenant/suite-guard",
+            "obj/suite",
+            1,
+        )?;
+        let salt_b = derive_effective_wrap_salt(
+            &SecretBytes::from_array(raw_b),
+            &tenant,
+            "ring-suite-guard",
+            "tenant/suite-guard",
+            "obj/suite",
+            1,
+        )?;
+        let salt_c = derive_effective_wrap_salt(
+            &SecretBytes::from_array(raw_c),
+            &tenant,
+            "ring-suite-guard",
+            "tenant/suite-guard",
+            "obj/suite",
+            1,
+        )?;
+        assert_ne!(salt_a, salt_b);
+        assert_ne!(salt_a, salt_c);
+        assert_ne!(salt_b, salt_c);
+        assert_ne!(&salt_a[..], &raw_a[32..]);
+
+        // Anchor validation rejects mismatched destroyed_key_fingerprints count or all-zero digest.
+        let mut bad_anchor = ring.export_restore_anchor()?;
+        bad_anchor
+            .destroyed_key_fingerprints
+            .insert(Sha256Digest::from_bytes([0x55; 32]));
+        assert!(bad_anchor.validate().is_err());
+
+        let fp_v2 = compute_kek_version_fingerprint(
+            &tenant,
+            "ring-suite-guard",
+            "tenant/suite-guard",
+            2,
+            &SecretBytes::from_array([0x42; 32]),
+        )?;
+        let mut zero_destroyed_fp_anchor = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
+            governance_trust_root: gov_root,
+            min_decryption_floor: 2,
+            latest_version_floor: 2,
+            active_key_activated_at_secs: 10_000,
+            auto_rotate_period_secs: 86_400,
+            min_authority_revocation_epoch: 1,
+            monotonic_clock_floor_secs: 10_000,
+            ring_genesis_fingerprint: ring.ring_genesis_fingerprint(),
+            consumed_approval_ids_digest: compute_consumed_approval_ids_digest(&BTreeSet::new())?,
+            destroyed_versions: BTreeSet::from([1u64]),
+            destroyed_key_fingerprints: BTreeSet::from([Sha256Digest::from_bytes([0u8; 32])]),
+            key_fingerprints: BTreeMap::from([(2u64, fp_v2)]),
+        };
+        assert!(zero_destroyed_fp_anchor.validate().is_err());
+
+        // Attempting to restore v2 with key bytes whose material fingerprint matches destroyed v1
+        // is rejected fail-closed.
+        let mat_fp_reused = compute_kek_material_fingerprint(
+            &tenant,
+            "ring-suite-guard",
+            "tenant/suite-guard",
+            &SecretBytes::from_array([0x42; 32]),
+        )?;
+        zero_destroyed_fp_anchor.destroyed_key_fingerprints = BTreeSet::from([mat_fp_reused]);
+        zero_destroyed_fp_anchor.validate()?;
+        let mut ctrl_v2 = StorageEncryptionControls::standard(86_400);
+        ctrl_v2.min_decryption_version = 2;
+        ctrl_v2.min_encryption_version = 2;
+        assert!(matches!(
+            StorageKekRing::restore(
+                tenant,
+                "ring-suite-guard",
+                "tenant/suite-guard",
+                ctrl_v2,
+                gov_root,
+                &zero_destroyed_fp_anchor,
+                BTreeMap::from([
+                    (1u64, RestoredKekVersion::Destroyed),
+                    (
+                        2u64,
+                        RestoredKekVersion::Active {
+                            key: boxed_kek(0x42)?,
+                            activated_at_secs: 10_000,
+                        },
+                    ),
+                ]),
+                BTreeSet::new(),
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rewrap_salt_entropy_and_postcondition_guards_reject_degenerate_halves_and_repeats()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("0193b5a4-7c21-7d98-9c34-123456789abc")?;
+        let mut prior_salt = [0u8; 32];
+        let mut good_a = [0u8; 32];
+        let mut good_b = [0u8; 32];
+        for (idx, b) in prior_salt.iter_mut().enumerate() {
+            *b = u8::try_from(idx + 1)?;
+        }
+        for (idx, b) in good_a.iter_mut().enumerate() {
+            *b = u8::try_from(idx + 40)?;
+        }
+        for (idx, b) in good_b.iter_mut().enumerate() {
+            *b = u8::try_from(idx + 80)?;
+        }
+
+        // Half A degenerate with non-degenerate Half B must fail.
+        let mut half_a_bad = [0u8; 64];
+        half_a_bad[..32].fill(0x00);
+        half_a_bad[32..].copy_from_slice(&good_b);
+        assert!(matches!(
+            derive_rewrap_salt(
+                &SecretBytes::from_array(half_a_bad),
+                &prior_salt,
+                &tenant,
+                "ring-1",
+                "k1",
+                2,
+                "obj-1",
+                1,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+
+        // Non-degenerate Half A with degenerate Half B must fail.
+        let mut half_b_bad = [0u8; 64];
+        half_b_bad[..32].copy_from_slice(&good_a);
+        half_b_bad[32..].fill(0xAA);
+        assert!(matches!(
+            derive_rewrap_salt(
+                &SecretBytes::from_array(half_b_bad),
+                &prior_salt,
+                &tenant,
+                "ring-1",
+                "k1",
+                2,
+                "obj-1",
+                1,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+
+        // Postcondition helper rejects degenerate derived salt distinct from prior salt,
+        // rejects non-degenerate salt equal to prior salt, and accepts distinct non-degenerate salt.
+        assert!(matches!(
+            validate_derived_rewrap_salt(&[0x55; 32], &prior_salt),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        assert!(matches!(
+            validate_derived_rewrap_salt(&prior_salt, &prior_salt),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        validate_derived_rewrap_salt(&good_a, &prior_salt)?;
         Ok(())
     }
 }
@@ -6051,7 +6777,7 @@ mod kani_proofs {
 
         let res =
             validate_rotation_freshness(now_secs, activated_at_secs, period_secs, latest_version);
-        if period_secs == 0 || period_secs > MAX_AUTO_ROTATE_PERIOD_SECS {
+        if !(MIN_AUTO_ROTATE_PERIOD_SECS..=MAX_AUTO_ROTATE_PERIOD_SECS).contains(&period_secs) {
             assert!(matches!(
                 res,
                 Err(SecretsError::StorageConfigurationError(_))
@@ -6076,15 +6802,15 @@ mod kani_proofs {
             ));
         }
 
-        kani::cover!(period_secs == 0);
+        kani::cover!(period_secs < MIN_AUTO_ROTATE_PERIOD_SECS);
         kani::cover!(period_secs > MAX_AUTO_ROTATE_PERIOD_SECS);
         kani::cover!(
-            period_secs >= 1
+            period_secs >= MIN_AUTO_ROTATE_PERIOD_SECS
                 && period_secs <= MAX_AUTO_ROTATE_PERIOD_SECS
                 && activated_at_secs.checked_add(period_secs).is_none()
         );
         kani::cover!(
-            period_secs >= 1
+            period_secs >= MIN_AUTO_ROTATE_PERIOD_SECS
                 && period_secs <= MAX_AUTO_ROTATE_PERIOD_SECS
                 && now_secs < activated_at_secs
         );
@@ -6111,7 +6837,7 @@ mod kani_proofs {
             && !plaintext_backup
             && min_dec >= 1
             && min_enc >= min_dec
-            && period >= 1
+            && period >= MIN_AUTO_ROTATE_PERIOD_SECS
             && period <= MAX_AUTO_ROTATE_PERIOD_SECS;
         assert_eq!(controls.validate().is_ok(), expected_controls_ok);
 
@@ -6137,7 +6863,7 @@ mod kani_proofs {
         let expected_header_ok = anchor_min_dec >= 1
             && anchor_latest >= anchor_min_dec
             && anchor_latest <= MAX_KEK_VERSIONS as u64
-            && anchor_period >= 1
+            && anchor_period >= MIN_AUTO_ROTATE_PERIOD_SECS
             && anchor_period <= MAX_AUTO_ROTATE_PERIOD_SECS
             && anchor_activated.checked_add(anchor_period).is_some()
             && anchor_min_rev_epoch >= 1

@@ -128,6 +128,19 @@ pub const DEFAULT_MAX_POP_CHALLENGES_PER_PRINCIPAL: usize = 128;
 /// for a single transport `channel_binding`.
 pub const DEFAULT_MAX_POP_CHALLENGES_PER_CHANNEL: usize = 16;
 
+/// Default maximum failed SPIFFE X.509-SVID verification attempts permitted against a single
+/// MAC-authenticated proof-of-possession challenge before rejecting further asymmetric verification
+/// work on that challenge.
+pub const DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE: usize = 3;
+
+/// Default maximum failed SPIFFE X.509-SVID verification attempts permitted across all unexpired
+/// challenges bound to a single transport `channel_binding`.
+pub const DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHANNEL: usize = 16;
+
+/// Default maximum number of unexpired MAC-authenticated SPIFFE proof-of-possession challenges
+/// tracked in the failed-attempt limiter before failing closed to bound memory.
+pub const DEFAULT_MAX_POP_TRACKED_FAILED_CHALLENGES: usize = 4_096;
+
 /// Maximum admitted total credential lifetime (`exp - iat`) for an OIDC workload JWT (`24` hours).
 pub const MAX_OIDC_CREDENTIAL_LIFETIME_SECS: u64 = 86_400;
 
@@ -170,28 +183,81 @@ pub const DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS: u64 = 86_400;
 /// Absolute maximum configurable forward clock jump (`365` days) for [`ClockJumpPolicy`].
 pub const MAX_FORWARD_CLOCK_JUMP_SECS: u64 = 365 * 86_400;
 
+/// Default maximum explicit idle clock advance (`30` days) admitted by
+/// `acknowledge_idle_clock_advance` without requiring a fresh restart/recovery anchor.
+pub const DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS: u64 = 30 * 86_400;
+
+/// Absolute maximum configurable explicit idle clock advance (`365` days) for [`ClockJumpPolicy`].
+pub const MAX_IDLE_CLOCK_ADVANCE_SECS: u64 = 365 * 86_400;
+
+/// Structured audit record returned when an explicit idle clock advance is admitted.
+///
+/// Records the previous monotonic high-water mark, the newly committed high-water mark, and the
+/// admitted jump delta so operators and audit logs can inspect every explicit idle clock jump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleClockAdvanceAudit {
+    previous_high_water_secs: u64,
+    new_high_water_secs: u64,
+    jump_delta_secs: u64,
+}
+
+impl IdleClockAdvanceAudit {
+    /// Construct an idle-advance audit record from monotonic before/after timestamps.
+    #[must_use]
+    pub(crate) const fn new(previous_high_water_secs: u64, new_high_water_secs: u64) -> Self {
+        Self {
+            previous_high_water_secs,
+            new_high_water_secs,
+            jump_delta_secs: new_high_water_secs.saturating_sub(previous_high_water_secs),
+        }
+    }
+
+    /// Monotonic high-water mark immediately before the idle advance (Unix seconds).
+    #[must_use]
+    pub const fn previous_high_water_secs(self) -> u64 {
+        self.previous_high_water_secs
+    }
+
+    /// Monotonic high-water mark committed by the idle advance (Unix seconds).
+    #[must_use]
+    pub const fn new_high_water_secs(self) -> u64 {
+        self.new_high_water_secs
+    }
+
+    /// Forward delta admitted by the idle advance (`new_high_water_secs - previous_high_water_secs`).
+    #[must_use]
+    pub const fn jump_delta_secs(self) -> u64 {
+        self.jump_delta_secs
+    }
+}
+
 /// Bounded forward-jump admission policy for monotonic clock ratchets.
 ///
 /// Rejects single-step forward clock jumps exceeding `max_forward_jump_secs` **without** mutating
 /// the underlying monotonic high-water mark, preventing a transient far-future NTP/VM clock fault
 /// from permanently wedging live leases, wrap stores, authentication caches, or storage KEK rings.
 /// Legitimate long idle periods exceeding `max_forward_jump_secs` are admitted explicitly via the
-/// component's `acknowledge_idle_clock_advance` operation without ever allowing clock rollback.
+/// component's `acknowledge_idle_clock_advance` operation up to `max_idle_advance_secs`, returning
+/// an [`IdleClockAdvanceAudit`] without ever allowing clock rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockJumpPolicy {
     max_forward_jump_secs: u64,
+    max_idle_advance_secs: u64,
 }
 
 impl ClockJumpPolicy {
-    /// Standard bounded forward-jump policy (`24` hours per observation).
+    /// Standard bounded forward-jump policy (`24` hours per regular observation, `30` days per
+    /// explicit idle advance).
     #[must_use]
     pub const fn standard() -> Self {
         Self {
             max_forward_jump_secs: DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS,
+            max_idle_advance_secs: DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS,
         }
     }
 
-    /// Construct a bounded forward-jump policy within `1..=MAX_FORWARD_CLOCK_JUMP_SECS`.
+    /// Construct a bounded forward-jump policy within `1..=MAX_FORWARD_CLOCK_JUMP_SECS`, setting
+    /// `max_idle_advance_secs` to `max(DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS, max_forward_jump_secs)`.
     ///
     /// # Errors
     ///
@@ -203,15 +269,50 @@ impl ClockJumpPolicy {
                 "clock jump policy max_forward_jump_secs must be within 1..=31536000 seconds",
             ));
         }
+        let max_idle_advance_secs = if max_forward_jump_secs > DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS {
+            max_forward_jump_secs
+        } else {
+            DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS
+        };
         Ok(Self {
             max_forward_jump_secs,
+            max_idle_advance_secs,
         })
     }
 
-    /// Maximum admitted forward jump (seconds) in a single clock observation.
+    /// Override the maximum forward delta admitted by explicit `acknowledge_idle_clock_advance`
+    /// calls within `self.max_forward_jump_secs..=MAX_IDLE_CLOCK_ADVANCE_SECS`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_idle_advance_secs` is smaller than
+    /// [`Self::max_forward_jump_secs`] or exceeds [`MAX_IDLE_CLOCK_ADVANCE_SECS`].
+    pub fn with_max_idle_advance_secs(
+        mut self,
+        max_idle_advance_secs: u64,
+    ) -> Result<Self, SecretsError> {
+        if max_idle_advance_secs < self.max_forward_jump_secs
+            || max_idle_advance_secs > MAX_IDLE_CLOCK_ADVANCE_SECS
+        {
+            return Err(SecretsError::AuthPolicyViolation(
+                "clock jump policy max_idle_advance_secs must be within max_forward_jump_secs..=31536000 seconds",
+            ));
+        }
+        self.max_idle_advance_secs = max_idle_advance_secs;
+        Ok(self)
+    }
+
+    /// Maximum admitted forward jump (seconds) in a single regular clock observation.
     #[must_use]
     pub const fn max_forward_jump_secs(self) -> u64 {
         self.max_forward_jump_secs
+    }
+
+    /// Maximum admitted forward jump (seconds) in an explicit `acknowledge_idle_clock_advance`
+    /// call.
+    #[must_use]
+    pub const fn max_idle_advance_secs(self) -> u64 {
+        self.max_idle_advance_secs
     }
 
     /// Return `true` iff `candidate_secs` does not exceed `baseline_secs + max_forward_jump_secs`.
@@ -219,7 +320,113 @@ impl ClockJumpPolicy {
     pub(crate) const fn admits_forward_step(self, baseline_secs: u64, candidate_secs: u64) -> bool {
         candidate_secs <= baseline_secs.saturating_add(self.max_forward_jump_secs)
     }
+
+    /// Return `true` iff `candidate_secs` does not exceed `baseline_secs + max_idle_advance_secs`.
+    #[must_use]
+    pub(crate) const fn admits_idle_advance(self, baseline_secs: u64, candidate_secs: u64) -> bool {
+        candidate_secs <= baseline_secs.saturating_add(self.max_idle_advance_secs)
+    }
 }
+
+/// Uniform, externally visible workload authentication failure returned on untrusted network or
+/// RPC boundaries so callers cannot distinguish between unregistered trust domains, unknown
+/// issuers, missing roles, expired credentials, or policy mismatches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalAuthFailure {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl ExternalAuthFailure {
+    /// Canonical uniform rejection surfaced to external authentication callers.
+    #[must_use]
+    pub const fn rejected() -> Self {
+        Self {
+            code: "authentication_failed",
+            message: "workload authentication failed",
+        }
+    }
+
+    /// Collapse any internal [`SecretsError`] produced during workload authentication into the
+    /// uniform external rejection.
+    #[must_use]
+    pub const fn from_error(_err: &SecretsError) -> Self {
+        Self::rejected()
+    }
+
+    /// Stable machine-readable external error code (`"authentication_failed"`).
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        self.code
+    }
+
+    /// Stable human-readable external error message (`"workload authentication failed"`).
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        self.message
+    }
+}
+
+impl fmt::Display for ExternalAuthFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for ExternalAuthFailure {}
+
+/// Structured internal authentication diagnostic intended exclusively for access-controlled
+/// operator audit logs. Carries only typed [`SecretsError`] taxonomy variants without raw
+/// credentials, JWT payloads, certificates, or bearer tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalAuthFailureAudit {
+    error: SecretsError,
+}
+
+impl InternalAuthFailureAudit {
+    /// Underlying internal [`SecretsError`] for access-controlled audit logging.
+    #[must_use]
+    pub const fn error(&self) -> &SecretsError {
+        &self.error
+    }
+
+    /// Machine-readable internal error taxonomy code.
+    #[must_use]
+    pub const fn error_code(&self) -> &'static str {
+        self.error.code()
+    }
+}
+
+/// Combined result returned by [`CryptographicWorkloadVerifier::authenticate_external`], pairing
+/// the uniform externally visible [`ExternalAuthFailure`] with the structured
+/// [`InternalAuthFailureAudit`] for internal access-controlled logging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAuthRejection {
+    external: ExternalAuthFailure,
+    internal_audit: InternalAuthFailureAudit,
+}
+
+impl ExternalAuthRejection {
+    /// Uniform failure safe to return to untrusted callers without leaking policy internals.
+    #[must_use]
+    pub const fn external(&self) -> ExternalAuthFailure {
+        self.external
+    }
+
+    /// Detailed internal diagnostic for access-controlled audit logs only.
+    #[must_use]
+    pub const fn internal_audit(&self) -> &InternalAuthFailureAudit {
+        &self.internal_audit
+    }
+}
+
+impl fmt::Display for ExternalAuthRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.external, f)
+    }
+}
+
+impl std::error::Error for ExternalAuthRejection {}
 
 impl Default for ClockJumpPolicy {
     fn default() -> Self {
@@ -1157,6 +1364,14 @@ impl<'a> InMemoryWrapStore<'a> {
     /// Create an empty authoritative wrap store bound to `clock` with the default capacity limits
     /// ([`DEFAULT_MAX_WRAP_ENTRIES`], [`DEFAULT_MAX_WRAP_ENTRIES_PER_TENANT`], and
     /// [`DEFAULT_MAX_WRAP_ENTRIES_PER_PRINCIPAL`]).
+    ///
+    /// # Initial clock trust assumption
+    ///
+    /// Without a persisted monotonic clock floor, the first clock observation establishes the
+    /// in-memory high-water mark from `clock.now_secs()`. Callers restoring or restarting a node
+    /// with a persisted monotonic clock floor should chain [`Self::with_persisted_clock_floor`]
+    /// so startup clock rollback or far-future clock skew is rejected before any wrap token is
+    /// issued or redeemed.
     #[must_use]
     pub const fn new(clock: &'a dyn TrustedClock) -> Self {
         Self {
@@ -1224,27 +1439,78 @@ impl<'a> InMemoryWrapStore<'a> {
         Ok(guard.last_now_secs)
     }
 
-    /// Explicitly admit a legitimate forward clock advance exceeding [`Self::clock_jump_policy`]
-    /// (for example after prolonged idle downtime) without permitting backward clock rollback.
+    /// Seed and validate this wrap store's initial monotonic clock high-water mark against an
+    /// externally persisted monotonic clock floor (`persisted_floor_secs`).
+    ///
+    /// Rejects startup clock rollback (`clock.now_secs() < persisted_floor_secs`) and unbounded
+    /// startup forward clock faults exceeding [`Self::clock_jump_policy`].
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::AuthPolicyViolation`] if the internal store lock is poisoned or if
-    /// the current clock reading is earlier than the previously observed high-water mark.
-    pub fn acknowledge_idle_clock_advance(&self) -> Result<u64, SecretsError> {
+    /// Returns [`SecretsError::AuthPolicyViolation`] if the current clock reading precedes
+    /// `persisted_floor_secs`, exceeds `persisted_floor_secs + max_forward_jump_secs`, or the
+    /// internal store lock is poisoned.
+    pub fn with_persisted_clock_floor(
+        self,
+        persisted_floor_secs: u64,
+    ) -> Result<Self, SecretsError> {
+        let sampled_now = self.clock.now_secs();
+        if sampled_now < persisted_floor_secs {
+            return Err(SecretsError::AuthPolicyViolation(
+                "authoritative wrap store initial clock precedes persisted monotonic floor",
+            ));
+        }
+        if !self
+            .clock_jump_policy
+            .admits_forward_step(persisted_floor_secs, sampled_now)
+        {
+            return Err(SecretsError::AuthPolicyViolation(
+                "authoritative wrap store initial clock forward jump exceeds configured ClockJumpPolicy ceiling",
+            ));
+        }
+        {
+            let mut guard = self.entries.lock().map_err(|_| {
+                SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
+            })?;
+            guard.last_now_secs = Some(sampled_now);
+        }
+        Ok(self)
+    }
+
+    /// Explicitly admit a legitimate forward clock advance exceeding
+    /// [`ClockJumpPolicy::max_forward_jump_secs`] (for example after prolonged idle downtime) up
+    /// to [`ClockJumpPolicy::max_idle_advance_secs`] without permitting backward clock rollback.
+    ///
+    /// Returns an [`IdleClockAdvanceAudit`] recording the previous high-water mark, the committed
+    /// high-water mark, and the admitted jump delta. Forward jumps exceeding
+    /// [`ClockJumpPolicy::max_idle_advance_secs`] fail closed without mutating state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if the internal store lock is poisoned, if
+    /// the current clock reading is earlier than the previously observed high-water mark, or if
+    /// the jump exceeds [`ClockJumpPolicy::max_idle_advance_secs`].
+    pub fn acknowledge_idle_clock_advance(&self) -> Result<IdleClockAdvanceAudit, SecretsError> {
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
         let sampled_now = self.clock.now_secs();
-        if let Some(last_now) = guard.last_now_secs
-            && sampled_now < last_now
-        {
+        let baseline = guard.last_now_secs.unwrap_or(sampled_now);
+        if sampled_now < baseline {
             return Err(SecretsError::AuthPolicyViolation(
                 "authoritative wrap store idle clock advance cannot move backward",
             ));
         }
+        if !self
+            .clock_jump_policy
+            .admits_idle_advance(baseline, sampled_now)
+        {
+            return Err(SecretsError::AuthPolicyViolation(
+                "authoritative wrap store idle clock advance exceeds configured ClockJumpPolicy max_idle_advance_secs ceiling",
+            ));
+        }
         guard.last_now_secs = Some(sampled_now);
-        Ok(sampled_now)
+        Ok(IdleClockAdvanceAudit::new(baseline, sampled_now))
     }
 
     /// Override the per-tenant maximum unexpired wrap entries within `1..=max_entries`.
@@ -1675,6 +1941,7 @@ struct VerifierAuthorityState {
     clock: Arc<dyn TrustedClock>,
     observed_clock_high_water_secs: AtomicU64,
     max_forward_clock_jump_secs: AtomicU64,
+    max_idle_clock_advance_secs: AtomicU64,
     edit_generation: AtomicU64,
     tenant_generations: Mutex<BTreeMap<TenantId, u64>>,
     spiffe_trust_domains: Mutex<BTreeMap<String, BTreeSet<String>>>,
@@ -1692,6 +1959,10 @@ impl fmt::Debug for VerifierAuthorityState {
                 "max_forward_clock_jump_secs",
                 &self.max_forward_clock_jump_secs,
             )
+            .field(
+                "max_idle_clock_advance_secs",
+                &self.max_idle_clock_advance_secs,
+            )
             .field("edit_generation", &self.edit_generation)
             .field("tenant_generations", &self.tenant_generations)
             .field("spiffe_trust_domains", &self.spiffe_trust_domains)
@@ -1703,13 +1974,13 @@ impl VerifierAuthorityState {
     fn new(clock: Arc<dyn TrustedClock>) -> Self {
         let authority_id = NEXT_VERIFIER_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed);
         let initial_now_secs = clock.now_secs();
+        let default_policy = ClockJumpPolicy::standard();
         Self {
             authority_id,
             clock,
             observed_clock_high_water_secs: AtomicU64::new(initial_now_secs),
-            max_forward_clock_jump_secs: AtomicU64::new(
-                ClockJumpPolicy::standard().max_forward_jump_secs(),
-            ),
+            max_forward_clock_jump_secs: AtomicU64::new(default_policy.max_forward_jump_secs()),
+            max_idle_clock_advance_secs: AtomicU64::new(default_policy.max_idle_advance_secs()),
             edit_generation: AtomicU64::new(1),
             tenant_generations: Mutex::new(BTreeMap::new()),
             spiffe_trust_domains: Mutex::new(BTreeMap::new()),
@@ -1717,14 +1988,38 @@ impl VerifierAuthorityState {
     }
 
     fn clock_jump_policy(&self) -> ClockJumpPolicy {
+        let max_forward = self.max_forward_clock_jump_secs.load(Ordering::Acquire);
+        let max_idle = self
+            .max_idle_clock_advance_secs
+            .load(Ordering::Acquire)
+            .max(max_forward);
         ClockJumpPolicy {
-            max_forward_jump_secs: self.max_forward_clock_jump_secs.load(Ordering::Acquire),
+            max_forward_jump_secs: max_forward,
+            max_idle_advance_secs: max_idle,
         }
     }
 
     fn set_clock_jump_policy(&self, policy: ClockJumpPolicy) {
         self.max_forward_clock_jump_secs
             .store(policy.max_forward_jump_secs(), Ordering::Release);
+        self.max_idle_clock_advance_secs
+            .store(policy.max_idle_advance_secs(), Ordering::Release);
+    }
+
+    fn apply_persisted_clock_floor(&self, persisted_floor_secs: u64) -> Result<(), SecretsError> {
+        let initial_now = self.observed_clock_high_water_secs.load(Ordering::Acquire);
+        let policy = self.clock_jump_policy();
+        if initial_now < persisted_floor_secs {
+            return Err(SecretsError::AuthPolicyViolation(
+                "verifier initial clock precedes persisted monotonic floor",
+            ));
+        }
+        if !policy.admits_forward_step(persisted_floor_secs, initial_now) {
+            return Err(SecretsError::AuthPolicyViolation(
+                "verifier initial clock forward jump exceeds configured ClockJumpPolicy ceiling",
+            ));
+        }
+        Ok(())
     }
 
     fn current_clock_high_water_secs(&self) -> u64 {
@@ -1764,8 +2059,9 @@ impl VerifierAuthorityState {
         }
     }
 
-    fn acknowledge_idle_clock_advance(&self) -> Result<u64, SecretsError> {
+    fn acknowledge_idle_clock_advance(&self) -> Result<IdleClockAdvanceAudit, SecretsError> {
         let raw_now = self.clock.now_secs();
+        let policy = self.clock_jump_policy();
         loop {
             let current_hw = self.observed_clock_high_water_secs.load(Ordering::Acquire);
             if raw_now < current_hw {
@@ -1773,15 +2069,20 @@ impl VerifierAuthorityState {
                     "verifier idle clock advance cannot move backward below observed high-water mark",
                 ));
             }
+            if !policy.admits_idle_advance(current_hw, raw_now) {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "verifier idle clock advance exceeds configured ClockJumpPolicy max_idle_advance_secs ceiling",
+                ));
+            }
             if raw_now == current_hw {
-                return Ok(raw_now);
+                return Ok(IdleClockAdvanceAudit::new(current_hw, raw_now));
             }
             if self
                 .observed_clock_high_water_secs
                 .compare_exchange(current_hw, raw_now, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return Ok(raw_now);
+                return Ok(IdleClockAdvanceAudit::new(current_hw, raw_now));
             }
         }
     }
@@ -2732,6 +3033,61 @@ struct PopReplayTableState {
     last_pruned_at_secs: u64,
 }
 
+struct PopChallengeFailureEntry {
+    expires_at_secs: u64,
+    channel_binding: [u8; 32],
+    failed_attempts: usize,
+    in_flight: usize,
+}
+
+#[derive(Default)]
+struct PopFailedAttemptState {
+    entries: BTreeMap<[u8; 32], PopChallengeFailureEntry>,
+    last_pruned_at_secs: u64,
+}
+
+/// RAII guard tracking an in-flight SPIFFE X.509-SVID verification attempt against a
+/// MAC-authenticated proof-of-possession challenge. Converts the in-flight slot into a failed
+/// attempt on drop unless [`Self::mark_succeeded`] is invoked after full authentication succeeds.
+struct PopAttemptGuard<'g> {
+    state: &'g Mutex<PopFailedAttemptState>,
+    challenge_nonce: [u8; 32],
+    succeeded: bool,
+}
+
+impl PopAttemptGuard<'_> {
+    fn mark_succeeded(&mut self) {
+        if !self.succeeded {
+            self.succeeded = true;
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.entries.get_mut(&self.challenge_nonce) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+                if entry.in_flight == 0 && entry.failed_attempts == 0 {
+                    let _ = guard.entries.remove(&self.challenge_nonce);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PopAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.succeeded {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.entries.get_mut(&self.challenge_nonce) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+                entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+            }
+        }
+    }
+}
+
 struct OidcConsumedJtiEntry {
     expires_at_secs: u64,
     tenant_id: TenantId,
@@ -2778,10 +3134,14 @@ pub struct CryptographicWorkloadVerifier<'a> {
     max_approle_secret_ids_per_principal: usize,
     pop_mac_key: Mutex<PopMacKeyRing>,
     pop_consumed_nonces: Mutex<PopReplayTableState>,
+    pop_failed_attempts: Mutex<PopFailedAttemptState>,
     max_pop_challenges: usize,
     max_pop_challenges_per_tenant: usize,
     max_pop_challenges_per_principal: usize,
     max_pop_challenges_per_channel: usize,
+    max_pop_failed_attempts_per_challenge: usize,
+    max_pop_failed_attempts_per_channel: usize,
+    max_pop_tracked_failed_challenges: usize,
     authority_state: Arc<VerifierAuthorityState>,
 }
 
@@ -2793,6 +3153,13 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     /// [`IssuedLease`], [`WorkloadCallerContext`], and [`TrustedBootstrapIssuer`] enforces
     /// expiration against the verifier's authoritative clock even if a downstream caller supplies
     /// a skewed or rewound clock.
+    ///
+    /// # Initial clock trust assumption
+    ///
+    /// Without a persisted monotonic clock floor, `new` initializes the verifier's monotonic
+    /// high-water mark from the initial `clock.now_secs()` reading. Callers restarting with a
+    /// persisted monotonic clock floor should chain [`Self::with_persisted_clock_floor`] so
+    /// startup clock rollback or excessive startup skew is rejected fail-closed.
     #[must_use]
     pub fn new(
         signature_verifier: &'a (dyn SignatureVerifier + Send + Sync),
@@ -2819,10 +3186,14 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             max_approle_secret_ids_per_principal: DEFAULT_MAX_APPROLE_SECRET_IDS_PER_PRINCIPAL,
             pop_mac_key: Mutex::new(PopMacKeyRing::default()),
             pop_consumed_nonces: Mutex::new(PopReplayTableState::default()),
+            pop_failed_attempts: Mutex::new(PopFailedAttemptState::default()),
             max_pop_challenges: DEFAULT_MAX_POP_CHALLENGES,
             max_pop_challenges_per_tenant: DEFAULT_MAX_POP_CHALLENGES_PER_TENANT,
             max_pop_challenges_per_principal: DEFAULT_MAX_POP_CHALLENGES_PER_PRINCIPAL,
             max_pop_challenges_per_channel: DEFAULT_MAX_POP_CHALLENGES_PER_CHANNEL,
+            max_pop_failed_attempts_per_challenge: DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE,
+            max_pop_failed_attempts_per_channel: DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHANNEL,
+            max_pop_tracked_failed_challenges: DEFAULT_MAX_POP_TRACKED_FAILED_CHALLENGES,
             authority_state,
         }
     }
@@ -2833,6 +3204,76 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     pub fn with_clock_jump_policy(self, policy: ClockJumpPolicy) -> Self {
         self.authority_state.set_clock_jump_policy(policy);
         self
+    }
+
+    /// Validate the verifier's initial authoritative clock reading against an externally
+    /// persisted monotonic clock floor (`persisted_floor_secs`) and seed the AppRole SecretID
+    /// monotonic watermark.
+    ///
+    /// Rejects startup clock rollback (`initial_now < persisted_floor_secs`) and startup forward
+    /// jumps exceeding [`Self::clock_jump_policy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if the initial clock reading violates
+    /// `persisted_floor_secs` or [`Self::clock_jump_policy`], or if an internal lock is poisoned.
+    pub fn with_persisted_clock_floor(
+        self,
+        persisted_floor_secs: u64,
+    ) -> Result<Self, SecretsError> {
+        self.authority_state
+            .apply_persisted_clock_floor(persisted_floor_secs)?;
+        let hw = self.authority_state.current_clock_high_water_secs();
+        {
+            let mut approle_guard = self.approle_secret_ids.lock().map_err(|_| {
+                SecretsError::AuthPolicyViolation("AppRole SecretID registry lock poisoned")
+            })?;
+            approle_guard.last_now_secs = Some(hw);
+        }
+        Ok(self)
+    }
+
+    /// Override the maximum failed SPIFFE X.509-SVID verification attempts permitted against a
+    /// single MAC-authenticated proof-of-possession challenge (`1..=max_pop_failed_attempts_per_channel`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_attempts` is zero or exceeds the
+    /// configured per-channel failed-attempt limit.
+    pub fn with_max_pop_failed_attempts_per_challenge(
+        mut self,
+        max_attempts: usize,
+    ) -> Result<Self, SecretsError> {
+        if max_attempts == 0 || max_attempts > self.max_pop_failed_attempts_per_channel {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession per-challenge failed-attempt limit must be within 1..=max_pop_failed_attempts_per_channel",
+            ));
+        }
+        self.max_pop_failed_attempts_per_challenge = max_attempts;
+        Ok(self)
+    }
+
+    /// Override the maximum failed SPIFFE X.509-SVID verification attempts permitted across all
+    /// unexpired MAC-authenticated challenges on a single transport channel binding (`>= 1`).
+    ///
+    /// If the per-challenge limit exceeds `max_attempts`, it is clamped to `max_attempts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_attempts` is zero.
+    pub fn with_max_pop_failed_attempts_per_channel(
+        mut self,
+        max_attempts: usize,
+    ) -> Result<Self, SecretsError> {
+        if max_attempts == 0 {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession per-channel failed-attempt limit must be >= 1",
+            ));
+        }
+        self.max_pop_failed_attempts_per_channel = max_attempts;
+        self.max_pop_failed_attempts_per_challenge =
+            self.max_pop_failed_attempts_per_challenge.min(max_attempts);
+        Ok(self)
     }
 
     /// Active [`ClockJumpPolicy`] governing verifier authoritative clock observations.
@@ -2847,18 +3288,23 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         self.authority_state.current_clock_high_water_secs()
     }
 
-    /// Explicitly admit a legitimate forward clock advance exceeding [`Self::clock_jump_policy`]
-    /// (for example after prolonged idle downtime) without permitting clock rollback.
+    /// Explicitly admit a legitimate forward clock advance exceeding
+    /// [`ClockJumpPolicy::max_forward_jump_secs`] (for example after prolonged idle downtime) up
+    /// to [`ClockJumpPolicy::max_idle_advance_secs`] without permitting clock rollback.
     ///
     /// Advances both the verifier-wide authority high-water mark and the AppRole SecretID
-    /// monotonic clock watermark to the current authoritative clock reading.
+    /// monotonic clock watermark to the current authoritative clock reading and returns an
+    /// [`IdleClockAdvanceAudit`] describing the admitted delta. Forward jumps exceeding
+    /// [`ClockJumpPolicy::max_idle_advance_secs`] fail closed without mutating state.
     ///
     /// # Errors
     ///
     /// Returns [`SecretsError::AuthPolicyViolation`] if the current authoritative clock reading
-    /// is earlier than the previously observed high-water mark or if an internal lock is poisoned.
-    pub fn acknowledge_idle_clock_advance(&self) -> Result<u64, SecretsError> {
-        let advanced_secs = self.authority_state.acknowledge_idle_clock_advance()?;
+    /// is earlier than the previously observed high-water mark, exceeds
+    /// [`ClockJumpPolicy::max_idle_advance_secs`], or if an internal lock is poisoned.
+    pub fn acknowledge_idle_clock_advance(&self) -> Result<IdleClockAdvanceAudit, SecretsError> {
+        let audit = self.authority_state.acknowledge_idle_clock_advance()?;
+        let advanced_secs = audit.new_high_water_secs();
         let mut approle_guard = self.approle_secret_ids.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("AppRole SecretID registry lock poisoned")
         })?;
@@ -2867,7 +3313,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 .last_now_secs
                 .map_or(advanced_secs, |last| last.max(advanced_secs)),
         );
-        Ok(advanced_secs)
+        Ok(audit)
     }
 
     /// Explicitly initialize the verifier's stateless SPIFFE proof-of-possession HMAC key from
@@ -4260,6 +4706,11 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         entropy: &dyn AuthEntropySource,
         wrap_ttl_secs: u64,
     ) -> Result<ResponseWrappedToken, SecretsError> {
+        if wrap_ttl_secs == 0 || wrap_ttl_secs > MAX_RESPONSE_WRAP_TTL_SECS {
+            return Err(SecretsError::AuthPolicyViolation(
+                "response-wrapped token TTL must be within 1..=300 seconds",
+            ));
+        }
         let registered = self.verify_bootstrap_issuer_for_consumer(issuer, consumer_role)?;
         let tenant_id = registered.policy.tenant_id();
         let issuer_role = registered.policy.issuer_role();
@@ -4523,6 +4974,11 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     /// Cryptographically authenticate a workload credential against verifier-owned tenant and
     /// principal bindings and mint a single-use, non-`Clone` [`VerifiedWorkloadAuth`] witness.
     ///
+    /// Returns detailed internal [`SecretsError`] variants intended for in-process callers and
+    /// access-controlled audit logs. External-facing RPC/HTTP authentication boundaries MUST use
+    /// [`Self::authenticate_external`] (or map errors via [`ExternalAuthFailure::from_error`]) so
+    /// callers cannot enumerate trust domains, issuers, roles, or policy rules.
+    ///
     /// # Errors
     ///
     /// Returns [`SecretsError::TenantMismatch`], [`SecretsError::AuthPolicyViolation`],
@@ -4701,6 +5157,95 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         }
     }
 
+    /// Authenticate a workload credential at an untrusted external boundary, normalizing every
+    /// failure branch into a single uniform [`ExternalAuthFailure`] while preserving a structured
+    /// [`InternalAuthFailureAudit`] for access-controlled operator logs.
+    ///
+    /// Prevents unauthenticated or partially authenticated callers from distinguishing between
+    /// unregistered trust domains, unknown OIDC issuers, invalid audiences, missing bindings,
+    /// expired credentials, or policy violations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExternalAuthRejection`] containing the uniform external failure and the
+    /// internal audit diagnostic whenever authentication fails.
+    pub fn authenticate_external(
+        &self,
+        credential: WorkloadIdentityCredential<'_>,
+        tenant_id: TenantId,
+        principal_id: PrincipalId,
+    ) -> Result<VerifiedWorkloadAuth, ExternalAuthRejection> {
+        self.authenticate(credential, tenant_id, principal_id)
+            .map_err(|error| ExternalAuthRejection {
+                external: ExternalAuthFailure::from_error(&error),
+                internal_audit: InternalAuthFailureAudit { error },
+            })
+    }
+
+    fn acquire_spiffe_pop_attempt_guard(
+        &self,
+        observed_channel_binding: &[u8; 32],
+        proof: SpiffeProofOfPossession<'_>,
+        high_water_now_secs: u64,
+    ) -> Result<PopAttemptGuard<'_>, SecretsError> {
+        let mut guard = self.pop_failed_attempts.lock().map_err(|_| {
+            SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession failed-attempt tracker lock poisoned",
+            )
+        })?;
+        let prune_now = high_water_now_secs.max(guard.last_pruned_at_secs);
+        guard.last_pruned_at_secs = prune_now;
+        guard
+            .entries
+            .retain(|_, entry| entry.in_flight > 0 || prune_now < entry.expires_at_secs);
+
+        let channel_attempts: usize = guard
+            .entries
+            .values()
+            .filter(|entry| ct_eq_slices(&entry.channel_binding, observed_channel_binding))
+            .fold(0usize, |acc, entry| {
+                acc.saturating_add(entry.failed_attempts)
+                    .saturating_add(entry.in_flight)
+            });
+        if channel_attempts >= self.max_pop_failed_attempts_per_channel {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession per-channel failed verification limit reached",
+            ));
+        }
+
+        if let Some(entry) = guard.entries.get_mut(&proof.challenge_nonce) {
+            if entry.failed_attempts.saturating_add(entry.in_flight)
+                >= self.max_pop_failed_attempts_per_challenge
+            {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "SPIFFE proof-of-possession per-challenge failed verification limit reached",
+                ));
+            }
+            entry.in_flight = entry.in_flight.saturating_add(1);
+        } else {
+            if guard.entries.len() >= self.max_pop_tracked_failed_challenges {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "SPIFFE proof-of-possession failed-attempt tracker capacity reached",
+                ));
+            }
+            guard.entries.insert(
+                proof.challenge_nonce,
+                PopChallengeFailureEntry {
+                    expires_at_secs: proof.expires_at_secs,
+                    channel_binding: *observed_channel_binding,
+                    failed_attempts: 0,
+                    in_flight: 1,
+                },
+            );
+        }
+
+        Ok(PopAttemptGuard {
+            state: &self.pop_failed_attempts,
+            challenge_nonce: proof.challenge_nonce,
+            succeeded: false,
+        })
+    }
+
     fn validate_approle_secret_id_record(
         record: &IssuedAppRoleSecretIdRecord,
         tenant_id: &TenantId,
@@ -4777,6 +5322,14 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             &observed_channel_binding,
             proof_of_possession,
             raw_now_secs,
+            high_water_now_secs,
+        )?;
+        // Enforce bounded per-challenge and per-channel failed-attempt budgets BEFORE decoding
+        // untrusted PEM/DER certificates or running asymmetric X.509/PoP signature checks so an
+        // attacker cannot repeatedly trigger expensive verification work on valid challenges.
+        let mut attempt_guard = self.acquire_spiffe_pop_attempt_guard(
+            &observed_channel_binding,
+            proof_of_possession,
             high_water_now_secs,
         )?;
         if ca_chain_pem.is_empty() || ca_chain_pem.len() > MAX_SVID_CA_CHAIN_LEN {
@@ -4918,6 +5471,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         let max_token_ttl_secs = domain_cfg.max_token_ttl_secs.min(remaining_svid_secs);
 
         let trust_policy_generation = self.tenant_trust_policy_generation(&tenant_id)?;
+        attempt_guard.mark_succeeded();
         Ok(VerifiedWorkloadAuth {
             tenant_id,
             principal_id,
@@ -9453,6 +10007,275 @@ mod unit_tests {
                 "SPIFFE X.509-SVID proof-of-possession challenge MAC verification failed"
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn clock_jump_floor_external_rejection_debug_and_pop_tracker_capacity_edges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // ClockJumpPolicy::new when max_forward_jump_secs > DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS.
+        let large_forward = DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS + 100;
+        let large_policy = ClockJumpPolicy::new(large_forward)?;
+        assert_eq!(large_policy.max_forward_jump_secs(), large_forward);
+        assert_eq!(large_policy.max_idle_advance_secs(), large_forward);
+        assert_eq!(ClockJumpPolicy::default(), ClockJumpPolicy::standard());
+
+        // ExternalAuthFailure & ExternalAuthRejection Display formatting.
+        let ext = ExternalAuthFailure::rejected();
+        assert_eq!(ext.to_string(), "workload authentication failed");
+        let rej = ExternalAuthRejection {
+            external: ext,
+            internal_audit: InternalAuthFailureAudit {
+                error: SecretsError::LeaseExpired,
+            },
+        };
+        assert_eq!(rej.to_string(), "workload authentication failed");
+        assert_eq!(rej.external(), ext);
+        assert_eq!(rej.internal_audit().error(), &SecretsError::LeaseExpired);
+        assert_eq!(
+            rej.internal_audit().error_code(),
+            SecretsError::LeaseExpired.code()
+        );
+
+        // VerifierAuthorityState Debug formatting and persisted clock floor rejections.
+        let clock = AtomicClock::new(100_000);
+        let state = VerifierAuthorityState::new(Arc::new(clock.clone()));
+        let dbg = format!("{state:?}");
+        assert!(dbg.contains("VerifierAuthorityState"));
+        assert!(dbg.contains("max_idle_clock_advance_secs"));
+        assert_eq!(
+            state.apply_persisted_clock_floor(100_001).err(),
+            Some(SecretsError::AuthPolicyViolation(
+                "verifier initial clock precedes persisted monotonic floor"
+            ))
+        );
+        assert_eq!(
+            state
+                .apply_persisted_clock_floor(100_000 - DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS - 1)
+                .err(),
+            Some(SecretsError::AuthPolicyViolation(
+                "verifier initial clock forward jump exceeds configured ClockJumpPolicy ceiling"
+            ))
+        );
+        state.apply_persisted_clock_floor(99_990)?;
+
+        // InMemoryWrapStore persisted clock floor jump-ceiling rejection.
+        let wrap_jump_err = InMemoryWrapStore::new(&clock)
+            .with_persisted_clock_floor(100_000 - DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS - 1)
+            .err();
+        assert_eq!(
+            wrap_jump_err,
+            Some(SecretsError::AuthPolicyViolation(
+                "authoritative wrap store initial clock forward jump exceeds configured ClockJumpPolicy ceiling"
+            ))
+        );
+
+        // CryptographicWorkloadVerifier PoP failed-attempt configuration validation and tracker capacity.
+        let wrap_store = InMemoryWrapStore::new(&clock);
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &NoopSignatureVerifier,
+                &wrap_store,
+                Arc::new(clock.clone())
+            )
+            .with_max_pop_failed_attempts_per_challenge(0)
+            .is_err()
+        );
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &NoopSignatureVerifier,
+                &wrap_store,
+                Arc::new(clock.clone())
+            )
+            .with_max_pop_failed_attempts_per_channel(0)
+            .is_err()
+        );
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &NoopSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock.clone()),
+        );
+        verifier.max_pop_tracked_failed_challenges = 1;
+        let entropy = CounterEntropy(Mutex::new(0));
+        let ch1 = [0x11; 32];
+        let ch2 = [0x22; 32];
+        let c1 = verifier.issue_spiffe_pop_challenge(&entropy, ch1, 60)?;
+        let c2 = verifier.issue_spiffe_pop_challenge(&entropy, ch2, 60)?;
+        let p1 = SpiffeProofOfPossession {
+            challenge_nonce: *c1.challenge_nonce(),
+            channel_binding: *c1.channel_binding(),
+            issued_at_secs: c1.issued_at_secs(),
+            expires_at_secs: c1.expires_at_secs(),
+            challenge_mac: *c1.challenge_mac(),
+            signature: b"sig",
+        };
+        let p2 = SpiffeProofOfPossession {
+            challenge_nonce: *c2.challenge_nonce(),
+            channel_binding: *c2.channel_binding(),
+            issued_at_secs: c2.issued_at_secs(),
+            expires_at_secs: c2.expires_at_secs(),
+            challenge_mac: *c2.challenge_mac(),
+            signature: b"sig",
+        };
+        // First challenge fails and occupies the single tracker slot.
+        let _g1 = verifier.acquire_spiffe_pop_attempt_guard(&ch1, p1, 100_000)?;
+        drop(_g1);
+        // Second distinct challenge hits tracker capacity.
+        let cap_err = verifier
+            .acquire_spiffe_pop_attempt_guard(&ch2, p2, 100_000)
+            .err();
+        assert_eq!(
+            cap_err,
+            Some(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession failed-attempt tracker capacity reached"
+            ))
+        );
+
+        // ClockJumpPolicy upper/lower boundary invariants and MAX_IDLE_CLOCK_ADVANCE_SECS exact value.
+        assert_eq!(MAX_IDLE_CLOCK_ADVANCE_SECS, 31_536_000);
+        assert_eq!(
+            ClockJumpPolicy::new(10)?
+                .with_max_idle_advance_secs(10)?
+                .max_idle_advance_secs(),
+            10
+        );
+        assert_eq!(
+            ClockJumpPolicy::new(10)?
+                .with_max_idle_advance_secs(MAX_IDLE_CLOCK_ADVANCE_SECS)?
+                .max_idle_advance_secs(),
+            31_536_000
+        );
+
+        // PopAttemptGuard lifecycle (success cleanup, failed-attempt retention, concurrent
+        // in-flight guards, idempotent mark_succeeded) and pruning boundaries.
+        let mut verifier2 = CryptographicWorkloadVerifier::new(
+            &NoopSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock.clone()),
+        )
+        .with_max_pop_failed_attempts_per_challenge(4)?
+        .with_max_pop_failed_attempts_per_channel(8)?;
+        verifier2.max_pop_tracked_failed_challenges = 4;
+
+        let ch_a = [0xA1; 32];
+        let ch_b = [0xB2; 32];
+        let ch_c = [0xC3; 32];
+        let ca = verifier2.issue_spiffe_pop_challenge(&entropy, ch_a, 30)?;
+        let cb = verifier2.issue_spiffe_pop_challenge(&entropy, ch_b, 30)?;
+        let cc = verifier2.issue_spiffe_pop_challenge(&entropy, ch_c, 60)?;
+        let pa = SpiffeProofOfPossession {
+            challenge_nonce: *ca.challenge_nonce(),
+            channel_binding: *ca.channel_binding(),
+            issued_at_secs: ca.issued_at_secs(),
+            expires_at_secs: ca.expires_at_secs(),
+            challenge_mac: *ca.challenge_mac(),
+            signature: b"sig",
+        };
+        let pb = SpiffeProofOfPossession {
+            challenge_nonce: *cb.challenge_nonce(),
+            channel_binding: *cb.channel_binding(),
+            issued_at_secs: cb.issued_at_secs(),
+            expires_at_secs: cb.expires_at_secs(),
+            challenge_mac: *cb.challenge_mac(),
+            signature: b"sig",
+        };
+        let pc = SpiffeProofOfPossession {
+            challenge_nonce: *cc.challenge_nonce(),
+            channel_binding: *cc.channel_binding(),
+            issued_at_secs: cc.issued_at_secs(),
+            expires_at_secs: cc.expires_at_secs(),
+            challenge_mac: *cc.challenge_mac(),
+            signature: b"sig",
+        };
+
+        // 1. Clean single success removes the tracker entry completely.
+        let mut ga_clean = verifier2.acquire_spiffe_pop_attempt_guard(&ch_a, pa, 100_000)?;
+        ga_clean.mark_succeeded();
+        drop(ga_clean);
+        {
+            let state = verifier2
+                .pop_failed_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!state.entries.contains_key(&pa.challenge_nonce));
+        }
+
+        // 2. One dropped (failed) guard records failed_attempts == 1, in_flight == 0;
+        //    a subsequent succeeding guard must preserve that failed_attempts entry.
+        let ga_fail = verifier2.acquire_spiffe_pop_attempt_guard(&ch_a, pa, 100_000)?;
+        drop(ga_fail);
+        {
+            let state = verifier2
+                .pop_failed_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = state.entries.get(&pa.challenge_nonce);
+            assert!(entry.is_some_and(|e| e.failed_attempts == 1 && e.in_flight == 0));
+        }
+        let mut ga_after_fail = verifier2.acquire_spiffe_pop_attempt_guard(&ch_a, pa, 100_000)?;
+        ga_after_fail.mark_succeeded();
+        drop(ga_after_fail);
+        {
+            let state = verifier2
+                .pop_failed_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = state.entries.get(&pa.challenge_nonce);
+            assert!(entry.is_some_and(|e| e.failed_attempts == 1 && e.in_flight == 0));
+        }
+
+        // 3. Two concurrent guards on `cb`: marking the first succeeded (twice, idempotently)
+        //    and dropping it leaves the entry present with in_flight == 1 and failed_attempts == 0.
+        let mut gb1 = verifier2.acquire_spiffe_pop_attempt_guard(&ch_b, pb, 100_000)?;
+        let mut gb2 = verifier2.acquire_spiffe_pop_attempt_guard(&ch_b, pb, 100_000)?;
+        gb1.mark_succeeded();
+        gb1.mark_succeeded();
+        drop(gb1);
+        {
+            let state = verifier2
+                .pop_failed_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = state.entries.get(&pb.challenge_nonce);
+            assert!(entry.is_some_and(|e| e.failed_attempts == 0 && e.in_flight == 1));
+        }
+
+        // 4. Pruning boundary: at `ca.expires_at_secs() - 1`, idle failed `ca` is still retained;
+        //    at exact `ca.expires_at_secs()`, idle failed `ca` is pruned while live in-flight `cb`
+        //    (same expiry) is retained because `in_flight > 0`.
+        let mut gc_before =
+            verifier2.acquire_spiffe_pop_attempt_guard(&ch_c, pc, ca.expires_at_secs() - 1)?;
+        gc_before.mark_succeeded();
+        drop(gc_before);
+        {
+            let state = verifier2
+                .pop_failed_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(state.entries.contains_key(&pa.challenge_nonce));
+            assert!(state.entries.contains_key(&pb.challenge_nonce));
+        }
+        let mut gc_at_exp =
+            verifier2.acquire_spiffe_pop_attempt_guard(&ch_c, pc, ca.expires_at_secs())?;
+        gc_at_exp.mark_succeeded();
+        drop(gc_at_exp);
+        {
+            let state = verifier2
+                .pop_failed_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!state.entries.contains_key(&pa.challenge_nonce));
+            assert!(state.entries.contains_key(&pb.challenge_nonce));
+        }
+        gb2.mark_succeeded();
+        drop(gb2);
+        {
+            let state = verifier2
+                .pop_failed_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!state.entries.contains_key(&pb.challenge_nonce));
+        }
         Ok(())
     }
 }

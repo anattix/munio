@@ -580,12 +580,20 @@ fn parse_csr_extensions(extensions_seq_value: &[u8]) -> Result<ParsedPkixExtensi
             uri_san = Some(parse_san_single_uri(extn_value)?);
         } else if oid == OID_EXT_KEY_USAGE {
             ekus = Some(parse_eku_extension(extn_value)?);
-        } else if oid == OID_SUBJECT_KEY_IDENTIFIER || oid == OID_AUTHORITY_KEY_IDENTIFIER {
+        } else if oid == OID_SUBJECT_KEY_IDENTIFIER {
             if critical {
                 return Err(SecretsError::PkiConstraintViolation(
-                    "SubjectKeyIdentifier/AuthorityKeyIdentifier extension must be non-critical",
+                    "SubjectKeyIdentifier extension must be non-critical",
                 ));
             }
+            parse_subject_key_identifier(extn_value)?;
+        } else if oid == OID_AUTHORITY_KEY_IDENTIFIER {
+            if critical {
+                return Err(SecretsError::PkiConstraintViolation(
+                    "AuthorityKeyIdentifier extension must be non-critical",
+                ));
+            }
+            parse_authority_key_identifier(extn_value)?;
         } else if oid == OID_NAME_CONSTRAINTS
             || oid == OID_POLICY_CONSTRAINTS
             || oid == OID_INHIBIT_ANY_POLICY
@@ -665,12 +673,20 @@ fn parse_issued_leaf_extensions(
                 ));
             }
             ekus = Some(parsed_ekus);
-        } else if oid == OID_SUBJECT_KEY_IDENTIFIER || oid == OID_AUTHORITY_KEY_IDENTIFIER {
+        } else if oid == OID_SUBJECT_KEY_IDENTIFIER {
             if critical {
                 return Err(SecretsError::PkiConstraintViolation(
-                    "SubjectKeyIdentifier/AuthorityKeyIdentifier extension must be non-critical",
+                    "SubjectKeyIdentifier extension must be non-critical",
                 ));
             }
+            parse_subject_key_identifier(extn_value)?;
+        } else if oid == OID_AUTHORITY_KEY_IDENTIFIER {
+            if critical {
+                return Err(SecretsError::PkiConstraintViolation(
+                    "AuthorityKeyIdentifier extension must be non-critical",
+                ));
+            }
+            parse_authority_key_identifier(extn_value)?;
         } else if oid == OID_NAME_CONSTRAINTS
             || oid == OID_POLICY_CONSTRAINTS
             || oid == OID_INHIBIT_ANY_POLICY
@@ -759,6 +775,20 @@ fn parse_ca_extensions(
             saw_key_cert_sign = true;
         } else if oid == OID_EXT_KEY_USAGE {
             eku_constraint = Some(parse_ca_eku_extension(extn_value)?);
+        } else if oid == OID_SUBJECT_KEY_IDENTIFIER {
+            if critical {
+                return Err(SecretsError::PkiConstraintViolation(
+                    "SubjectKeyIdentifier extension must be non-critical",
+                ));
+            }
+            parse_subject_key_identifier(extn_value)?;
+        } else if oid == OID_AUTHORITY_KEY_IDENTIFIER {
+            if critical {
+                return Err(SecretsError::PkiConstraintViolation(
+                    "AuthorityKeyIdentifier extension must be non-critical",
+                ));
+            }
+            parse_authority_key_identifier(extn_value)?;
         } else if oid == OID_NAME_CONSTRAINTS
             || oid == OID_POLICY_CONSTRAINTS
             || oid == OID_INHIBIT_ANY_POLICY
@@ -787,6 +817,134 @@ fn parse_ca_extensions(
         path_len_constraint,
         eku_constraint.unwrap_or(CaEkuConstraint::Unrestricted),
     ))
+}
+
+fn parse_subject_key_identifier(extn_value: &[u8]) -> Result<(), SecretsError> {
+    let mut reader = DerReader::new(extn_value);
+    let key_id = reader.expect_tag(0x04)?;
+    reader.finish()?;
+    if key_id.value.is_empty() {
+        return Err(SecretsError::PkiConstraintViolation(
+            "SubjectKeyIdentifier OCTET STRING must be non-empty",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_authority_key_identifier(extn_value: &[u8]) -> Result<(), SecretsError> {
+    let mut outer = DerReader::new(extn_value);
+    let seq = outer.expect_tag(0x30)?;
+    outer.finish()?;
+
+    let mut inner = DerReader::new(seq.value);
+    let mut saw_key_id = false;
+    let mut saw_issuer = false;
+    let mut saw_serial = false;
+
+    while !inner.is_eof() {
+        let field = inner.read_tlv()?;
+        match field.tag {
+            0x80 => {
+                if saw_key_id || saw_issuer || saw_serial {
+                    return Err(SecretsError::PkiConstraintViolation(
+                        "duplicate or out-of-order AuthorityKeyIdentifier keyIdentifier field",
+                    ));
+                }
+                if field.value.is_empty() {
+                    return Err(SecretsError::PkiConstraintViolation(
+                        "AuthorityKeyIdentifier keyIdentifier must be non-empty",
+                    ));
+                }
+                saw_key_id = true;
+            }
+            0xA1 => {
+                if saw_issuer || saw_serial {
+                    return Err(SecretsError::PkiConstraintViolation(
+                        "duplicate or out-of-order AuthorityKeyIdentifier authorityCertIssuer field",
+                    ));
+                }
+                if field.value.is_empty() {
+                    return Err(SecretsError::PkiConstraintViolation(
+                        "AuthorityKeyIdentifier authorityCertIssuer GeneralNames must be non-empty",
+                    ));
+                }
+                let mut names = DerReader::new(field.value);
+                let mut count = 0usize;
+                while !names.is_eof() {
+                    let gn = names.read_tlv()?;
+                    if !matches!(
+                        gn.tag,
+                        0xA0 | 0x81 | 0x82 | 0xA3 | 0xA4 | 0xA5 | 0x86 | 0x87 | 0x88
+                    ) || gn.value.is_empty()
+                    {
+                        return Err(SecretsError::PkiConstraintViolation(
+                            "malformed GeneralName in AuthorityKeyIdentifier authorityCertIssuer",
+                        ));
+                    }
+                    count += 1;
+                }
+                names.finish()?;
+                if count == 0 {
+                    return Err(SecretsError::PkiConstraintViolation(
+                        "AuthorityKeyIdentifier authorityCertIssuer GeneralNames must be non-empty",
+                    ));
+                }
+                saw_issuer = true;
+            }
+            0x82 => {
+                if saw_serial {
+                    return Err(SecretsError::PkiConstraintViolation(
+                        "duplicate AuthorityKeyIdentifier authorityCertSerialNumber field",
+                    ));
+                }
+                validate_der_positive_serial_integer(field.value)?;
+                saw_serial = true;
+            }
+            _ => {
+                return Err(SecretsError::PkiConstraintViolation(
+                    "unexpected DER tag inside AuthorityKeyIdentifier extension",
+                ));
+            }
+        }
+    }
+    inner.finish()?;
+
+    if !saw_key_id && !saw_issuer && !saw_serial {
+        return Err(SecretsError::PkiConstraintViolation(
+            "AuthorityKeyIdentifier SEQUENCE must contain at least one field",
+        ));
+    }
+    if saw_issuer != saw_serial {
+        return Err(SecretsError::PkiConstraintViolation(
+            "AuthorityKeyIdentifier authorityCertIssuer and authorityCertSerialNumber must both be present when either is used",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_der_positive_serial_integer(value: &[u8]) -> Result<(), SecretsError> {
+    if value.is_empty() {
+        return Err(SecretsError::PkiConstraintViolation(
+            "AuthorityKeyIdentifier serial number must be non-empty",
+        ));
+    }
+    if (value[0] & 0x80) != 0 {
+        return Err(SecretsError::PkiConstraintViolation(
+            "AuthorityKeyIdentifier serial number must be positive",
+        ));
+    }
+    if value.len() > 1 && value[0] == 0x00 && (value[1] & 0x80) == 0 {
+        return Err(SecretsError::PkiConstraintViolation(
+            "non-canonical leading zero in AuthorityKeyIdentifier serial number",
+        ));
+    }
+    let magnitude = if value[0] == 0x00 { &value[1..] } else { value };
+    if magnitude.is_empty() || magnitude.len() > 20 || magnitude.iter().all(|&b| b == 0) {
+        return Err(SecretsError::PkiConstraintViolation(
+            "AuthorityKeyIdentifier serial number magnitude must be 1..=20 non-zero octets",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_ca_eku_extension(extn_value: &[u8]) -> Result<CaEkuConstraint, SecretsError> {
@@ -1441,9 +1599,9 @@ fn parse_x509_v3_base(der: &[u8]) -> Result<ParsedX509Base<'_>, SecretsError> {
 /// unseparated hex without leading zeros (`1..=40` hex digits, corresponding to `1..=20` unsigned
 /// magnitude octets).
 ///
-/// Accepts either plain hex (`"0a1b2c"`) or uniformly delimited octet/group pairs using a single
-/// separator character (`:` or `-`, e.g., `"0A:1B:2C"` or `"0a-1b-2c"`), rejecting leading,
-/// trailing, consecutive, or mixed separators.
+/// Accepts either plain hex (`"0a1b2c"`) or uniformly delimited 2-hex-digit octet pairs using a
+/// single separator character (`:` or `-`, e.g., `"0A:1B:2C"` or `"0a-1b-2c"`), rejecting leading,
+/// trailing, consecutive, mixed separators, or uneven delimited groups.
 pub(crate) fn normalize_serial_hex(raw: &str) -> Result<String, SecretsError> {
     let invalid = || SecretsError::PkiConstraintViolation("malformed certificate serial number");
     if raw.is_empty() {
@@ -1451,11 +1609,11 @@ pub(crate) fn normalize_serial_hex(raw: &str) -> Result<String, SecretsError> {
     }
     let bytes = raw.as_bytes();
     let mut separator: Option<u8> = None;
-    let mut prev_was_sep = false;
+    let mut group_len: usize = 0;
     let mut hex = String::with_capacity(bytes.len());
-    for (idx, &b) in bytes.iter().enumerate() {
+    for &b in bytes {
         if matches!(b, b':' | b'-') {
-            if idx == 0 || idx + 1 == bytes.len() || prev_was_sep {
+            if group_len != 2 {
                 return Err(invalid());
             }
             if let Some(existing) = separator {
@@ -1465,14 +1623,17 @@ pub(crate) fn normalize_serial_hex(raw: &str) -> Result<String, SecretsError> {
             } else {
                 separator = Some(b);
             }
-            prev_was_sep = true;
+            group_len = 0;
             continue;
         }
         if !b.is_ascii_hexdigit() {
             return Err(invalid());
         }
-        prev_was_sep = false;
+        group_len += 1;
         hex.push(char::from(b.to_ascii_lowercase()));
+    }
+    if separator.is_some() && group_len != 2 {
+        return Err(invalid());
     }
     if hex.is_empty() {
         return Err(invalid());
@@ -3314,7 +3475,11 @@ mod tests {
         // Allowlisted non-critical SKI (2.5.29.14) and AKI (2.5.29.35) must be accepted by both
         // CSR and issued leaf extension parsers, and rejected when marked critical.
         let ski_ext = der_ext(OID_SUBJECT_KEY_IDENTIFIER, false, &[0x04, 0x02, 0xAA, 0xBB])?;
-        let aki_ext = der_ext(OID_AUTHORITY_KEY_IDENTIFIER, false, &[0x30, 0x00])?;
+        let aki_ext = der_ext(
+            OID_AUTHORITY_KEY_IDENTIFIER,
+            false,
+            &[0x30, 0x04, 0x80, 0x02, 0xCC, 0xDD],
+        )?;
 
         let mut csr_ok = Vec::new();
         csr_ok.extend_from_slice(&ku_ext);
@@ -3664,6 +3829,231 @@ mod tests {
         let (corrupt_calls, corrupt_bytes) = scrub_observer_stats();
         assert!(corrupt_calls >= 1);
         assert!(corrupt_bytes >= b"secret-prefix-material".len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn nested_ski_aki_der_validation_and_strict_delimited_serial_pairs() -> TestResult {
+        fn der_tlv(tag: u8, value: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let mut out = Vec::with_capacity(value.len() + 5);
+            out.push(tag);
+            if value.len() < 128 {
+                out.push(u8::try_from(value.len())?);
+            } else if value.len() <= 0xFF {
+                out.push(0x81);
+                out.push(u8::try_from(value.len())?);
+            } else {
+                let len = u16::try_from(value.len())?;
+                out.push(0x82);
+                out.extend_from_slice(&len.to_be_bytes());
+            }
+            out.extend_from_slice(value);
+            Ok(out)
+        }
+        fn der_ext(
+            oid: &[u8],
+            critical: bool,
+            value: &[u8],
+        ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&der_tlv(0x06, oid)?);
+            if critical {
+                body.extend_from_slice(&[0x01, 0x01, 0xFF]);
+            }
+            body.extend_from_slice(&der_tlv(0x04, value)?);
+            der_tlv(0x30, &body)
+        }
+        // 1. Valid SKI and AKI forms (keyIdentifier only, issuer+serial pair, and all three fields).
+        parse_subject_key_identifier(&[0x04, 0x04, 0xDE, 0xAD, 0xBE, 0xEF])?;
+        parse_authority_key_identifier(&[0x30, 0x04, 0x80, 0x02, 0xAA, 0xBB])?;
+        // [1] GeneralNames containing dNSName "ca.example", [2] serial 0x0102
+        let issuer_gn = der_tlv(0xA1, &der_tlv(0x82, b"ca.example")?)?;
+        let serial_field = der_tlv(0x82, &[0x01, 0x02])?;
+        let mut pair_body = Vec::new();
+        pair_body.extend_from_slice(&issuer_gn);
+        pair_body.extend_from_slice(&serial_field);
+        parse_authority_key_identifier(&der_tlv(0x30, &pair_body)?)?;
+
+        let mut all_three = Vec::new();
+        all_three.extend_from_slice(&der_tlv(0x80, &[0x11, 0x22])?);
+        all_three.extend_from_slice(&issuer_gn);
+        all_three.extend_from_slice(&der_tlv(0x82, &[0x00, 0x80])?);
+        parse_authority_key_identifier(&der_tlv(0x30, &all_three)?)?;
+
+        // 2. Malformed SKI payloads rejected (empty, wrong tag, trailing garbage, truncated).
+        for bad_ski in [
+            &[0x04, 0x00][..],
+            &[0x30, 0x02, 0xAA, 0xBB][..],
+            &[0x04, 0x02, 0xAA, 0xBB, 0x00][..],
+            &[0x04, 0x03, 0xAA, 0xBB][..],
+            &[][..],
+        ] {
+            assert!(
+                parse_subject_key_identifier(bad_ski).is_err(),
+                "malformed SKI {bad_ski:02x?} must be rejected"
+            );
+        }
+
+        // 3. Malformed AKI payloads rejected (empty sequence, trailing garbage, wrong tag,
+        //    empty keyIdentifier, duplicate/out-of-order fields, unpaired issuer/serial,
+        //    bad GeneralName tag, negative/non-canonical/zero/oversized serial).
+        let bad_aki_cases: Vec<Vec<u8>> = vec![
+            vec![0x30, 0x00],                                                 // empty SEQUENCE
+            vec![0x04, 0x02, 0xAA, 0xBB],                                     // not a SEQUENCE
+            vec![0x30, 0x04, 0x80, 0x02, 0xAA, 0xBB, 0x00],                   // trailing garbage
+            vec![0x30, 0x02, 0x80, 0x00],                                     // empty keyIdentifier
+            vec![0x30, 0x04, 0x83, 0x02, 0xAA, 0xBB],                         // unknown tag [3]
+            vec![0x30, 0x08, 0x80, 0x02, 0xAA, 0xBB, 0x80, 0x02, 0xCC, 0xDD], // duplicate [0]
+            der_tlv(0x30, &issuer_gn)?,    // issuer without serial
+            der_tlv(0x30, &serial_field)?, // serial without issuer
+            {
+                // Out-of-order: [1] + [2] followed by [0]
+                let mut ooo = pair_body.clone();
+                ooo.extend_from_slice(&der_tlv(0x80, &[0x11])?);
+                der_tlv(0x30, &ooo)?
+            },
+            {
+                // Out-of-order: [1], [0], [2] (issuer seen before key_id, serial present at end)
+                let mut ooo_102 = issuer_gn.clone();
+                ooo_102.extend_from_slice(&der_tlv(0x80, &[0x11])?);
+                ooo_102.extend_from_slice(&serial_field);
+                der_tlv(0x30, &ooo_102)?
+            },
+            {
+                // Out-of-order: [2], [0], [1] (serial seen before key_id, issuer present at end)
+                let mut ooo_201 = serial_field.clone();
+                ooo_201.extend_from_slice(&der_tlv(0x80, &[0x11])?);
+                ooo_201.extend_from_slice(&issuer_gn);
+                der_tlv(0x30, &ooo_201)?
+            },
+            {
+                // Out-of-order: [2] followed by [1] (serial before issuer)
+                let mut ooo_21 = serial_field.clone();
+                ooo_21.extend_from_slice(&issuer_gn);
+                der_tlv(0x30, &ooo_21)?
+            },
+            {
+                // Duplicate [1] issuer with valid [2] serial
+                let mut dup_iss = issuer_gn.clone();
+                dup_iss.extend_from_slice(&issuer_gn);
+                dup_iss.extend_from_slice(&serial_field);
+                der_tlv(0x30, &dup_iss)?
+            },
+            {
+                // Duplicate [2] serial
+                let mut dup_ser = pair_body.clone();
+                dup_ser.extend_from_slice(&serial_field);
+                der_tlv(0x30, &dup_ser)?
+            },
+            {
+                // Empty GeneralNames [1]
+                let mut empty_gn = der_tlv(0xA1, &[])?;
+                empty_gn.extend_from_slice(&serial_field);
+                der_tlv(0x30, &empty_gn)?
+            },
+            {
+                // Unknown GeneralName tag 0x04 inside [1]
+                let mut bad_gn = der_tlv(0xA1, &der_tlv(0x04, b"bad")?)?;
+                bad_gn.extend_from_slice(&serial_field);
+                der_tlv(0x30, &bad_gn)?
+            },
+            {
+                // Negative serial (MSB set without leading 0x00)
+                let mut neg = issuer_gn.clone();
+                neg.extend_from_slice(&der_tlv(0x82, &[0x80])?);
+                der_tlv(0x30, &neg)?
+            },
+            {
+                // Non-canonical leading zero on positive serial
+                let mut noncanon = issuer_gn.clone();
+                noncanon.extend_from_slice(&der_tlv(0x82, &[0x00, 0x7F])?);
+                der_tlv(0x30, &noncanon)?
+            },
+            {
+                // Zero serial
+                let mut zero = issuer_gn.clone();
+                zero.extend_from_slice(&der_tlv(0x82, &[0x00])?);
+                der_tlv(0x30, &zero)?
+            },
+            {
+                // Oversized serial (21 magnitude octets)
+                let mut big = issuer_gn.clone();
+                big.extend_from_slice(&der_tlv(0x82, &[0x01; 21])?);
+                der_tlv(0x30, &big)?
+            },
+        ];
+        for bad_aki in &bad_aki_cases {
+            assert!(
+                parse_authority_key_identifier(bad_aki).is_err(),
+                "malformed AKI {bad_aki:02x?} must be rejected"
+            );
+        }
+        // Valid 20-byte positive serial boundary (with canonical 0x00 sign-padding octet -> 21 bytes total, 20 magnitude bytes).
+        let mut max_serial_bytes = vec![0x00, 0x80];
+        max_serial_bytes.extend_from_slice(&[0x55; 19]);
+        let mut max_serial_aki = issuer_gn;
+        max_serial_aki.extend_from_slice(&der_tlv(0x82, &max_serial_bytes)?);
+        parse_authority_key_identifier(&der_tlv(0x30, &max_serial_aki)?)?;
+
+        // 4. Malformed SKI/AKI rejected across CSR, issued leaf, and issuing CA parsers.
+        let ku_ext = der_ext(OID_KEY_USAGE, true, &[0x03, 0x02, 0x07, 0x80])?;
+        let ca_ku_ext = der_ext(OID_KEY_USAGE, true, &[0x03, 0x02, 0x02, 0x04])?;
+        let ca_bc_ext = der_ext(
+            OID_BASIC_CONSTRAINTS,
+            true,
+            &der_tlv(0x30, &[0x01, 0x01, 0xFF])?,
+        )?;
+        let san_ext = der_ext(
+            OID_SUBJECT_ALT_NAME,
+            false,
+            &der_tlv(
+                0x30,
+                &der_tlv(0x86, b"spiffe://munio.example/ns/prod/sa/api")?,
+            )?,
+        )?;
+        let mut eku_inner = Vec::new();
+        eku_inner.extend_from_slice(&der_tlv(0x06, OID_EKU_SERVER_AUTH)?);
+        eku_inner.extend_from_slice(&der_tlv(0x06, OID_EKU_CLIENT_AUTH)?);
+        let eku_ext = der_ext(OID_EXT_KEY_USAGE, false, &der_tlv(0x30, &eku_inner)?)?;
+
+        let bad_ski_ext = der_ext(OID_SUBJECT_KEY_IDENTIFIER, false, &[0x05, 0x00])?;
+        let bad_aki_ext = der_ext(OID_AUTHORITY_KEY_IDENTIFIER, false, &[0x30, 0x00])?;
+        let crit_aki_ext = der_ext(
+            OID_AUTHORITY_KEY_IDENTIFIER,
+            true,
+            &[0x30, 0x04, 0x80, 0x02, 0xAA, 0xBB],
+        )?;
+        for bad_ext in [&bad_ski_ext, &bad_aki_ext, &crit_aki_ext] {
+            let mut leaf_exts = Vec::new();
+            leaf_exts.extend_from_slice(&ku_ext);
+            leaf_exts.extend_from_slice(&san_ext);
+            leaf_exts.extend_from_slice(&eku_ext);
+            leaf_exts.extend_from_slice(bad_ext);
+            assert!(parse_csr_extensions(&leaf_exts).is_err());
+            assert!(parse_issued_leaf_extensions(&leaf_exts, false).is_err());
+
+            let mut ca_exts = Vec::new();
+            ca_exts.extend_from_slice(&ca_bc_ext);
+            ca_exts.extend_from_slice(&ca_ku_ext);
+            ca_exts.extend_from_slice(bad_ext);
+            assert!(parse_ca_extensions(&ca_exts).is_err());
+        }
+
+        // 5. normalize_serial_hex rejects uneven separated groups while allowing 2-digit octet pairs
+        //    and plain hex strings.
+        for bad in [
+            "a:1b2:c", "0a:1", "0a1:bc", "a-bc", "ab-c", "001:02", "01:02:3",
+        ] {
+            assert!(
+                normalize_serial_hex(bad).is_err(),
+                "uneven delimited serial `{bad}` must be rejected"
+            );
+        }
+        assert_eq!(normalize_serial_hex("0A:1B:2C")?, "a1b2c");
+        assert_eq!(normalize_serial_hex("0a-1b-2c")?, "a1b2c");
+        assert_eq!(normalize_serial_hex("a")?, "a");
+        assert_eq!(normalize_serial_hex("000a1b2c")?, "a1b2c");
 
         Ok(())
     }

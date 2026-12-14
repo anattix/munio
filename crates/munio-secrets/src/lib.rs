@@ -62,9 +62,10 @@ mod tests {
     use munio_custody::kdf::hmac_sha512;
     use munio_custody::keyset::{InMemoryCustodyStore, RecipientKeySet};
     use munio_custody::mne::{
-        AEAD_TAG_LEN, AeadCipher, CustodyEnvelopeError, EncryptedEnvelope, KemComponent,
-        KemEncapsulationOutput, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_ENCAPSULATION_KEY_LEN,
-        RecipientPublicComponent, X25519_PUBLIC_KEY_LEN, seal_envelope,
+        AEAD_SUITE_AES_256_GCM, AEAD_TAG_LEN, AeadCipher, CustodyEnvelopeError, EncryptedEnvelope,
+        KemComponent, KemEncapsulationOutput, ML_KEM_768_CIPHERTEXT_LEN,
+        ML_KEM_768_ENCAPSULATION_KEY_LEN, RecipientPublicComponent, X25519_PUBLIC_KEY_LEN,
+        seal_envelope,
     };
     use munio_custody::protection::{
         CustodyAttestationAuthority, CustodyAuthorityRole, ProductionHqcStopGate,
@@ -81,10 +82,12 @@ mod tests {
     use crate::auth::{
         AppRoleBootstrap, AppRoleCidrBreadthPolicy, AuthEntropySource, ClockJumpPolicy,
         CryptographicWorkloadVerifier, DEFAULT_MAX_APPROLE_SECRET_IDS,
-        DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS, DEFAULT_MAX_POP_CHALLENGES,
-        DEFAULT_MAX_POP_CHALLENGES_PER_CHANNEL, DEFAULT_MAX_WRAP_ENTRIES, InMemoryWrapStore,
-        IssuedLease, LeaseRenewalPolicy, LeaseRevocationHandle, LeaseState,
-        MAX_FORWARD_CLOCK_JUMP_SECS, MAX_LEASE_TOTAL_LIFETIME_SECS,
+        DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS, DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS,
+        DEFAULT_MAX_POP_CHALLENGES, DEFAULT_MAX_POP_CHALLENGES_PER_CHANNEL,
+        DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE, DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHANNEL,
+        DEFAULT_MAX_WRAP_ENTRIES, ExternalAuthFailure, InMemoryWrapStore, IssuedLease,
+        LeaseRenewalPolicy, LeaseRevocationHandle, LeaseState, MAX_FORWARD_CLOCK_JUMP_SECS,
+        MAX_IDLE_CLOCK_ADVANCE_SECS, MAX_LEASE_TOTAL_LIFETIME_SECS,
         MAX_OIDC_CREDENTIAL_LIFETIME_SECS, MAX_RESPONSE_WRAP_TTL_SECS, MAX_SECRET_ID_TTL_SECS,
         MAX_SECRET_ID_USES, MAX_SPIFFE_POP_CHALLENGE_TTL_SECS, MAX_WORKLOAD_TOKEN_TTL_SECS,
         ObservedPeerIp, OidcIssuerTrustConfig, OidcReplayCacheOccupancy, OidcVerificationKey,
@@ -126,11 +129,13 @@ mod tests {
     };
     use crate::storage::{
         KeyDestructionApproval, KeyLifecycleState, MAX_KEK_VERSIONS,
-        MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS, MinDecryptionFloorApproval, RestoredKekAnchor,
-        RestoredKekVersion, StorageEncryptionControls, StorageEntropySource, StorageKekRing,
+        MAX_KEY_DESTRUCTION_APPROVAL_TTL_SECS, MIN_AUTO_ROTATE_PERIOD_SECS,
+        MinDecryptionFloorApproval, RestoredKekAnchor, RestoredKekVersion, StorageAeadSuite,
+        StorageEncryptionControls, StorageEntropySource, StorageKekRing,
         TenantKeyDestructionAuthority, WrappedStorageObject, compute_consumed_approval_ids_digest,
-        compute_kek_version_fingerprint, encode_key_destruction_approval_subject,
-        encode_min_decryption_floor_approval_subject, seal_escrow_secret,
+        compute_kek_material_fingerprint, compute_kek_version_fingerprint,
+        encode_key_destruction_approval_subject, encode_min_decryption_floor_approval_subject,
+        seal_escrow_secret,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -198,6 +203,10 @@ mod tests {
     }
 
     impl AeadCipher for TestAead {
+        fn suite_id(&self) -> &str {
+            AEAD_SUITE_AES_256_GCM
+        }
+
         fn seal(
             &self,
             key: &SecretBytes<32>,
@@ -887,12 +896,19 @@ mod tests {
                 }
             }
         }
+        let mut destroyed_key_fingerprints = BTreeSet::new();
+        for &v in &destroyed_versions {
+            let mut bytes = [0xD0u8; 32];
+            bytes[..8].copy_from_slice(&v.to_be_bytes());
+            destroyed_key_fingerprints.insert(Sha256Digest::from_bytes(bytes));
+        }
         let ring_genesis_fingerprint = key_fingerprints
             .get(&1)
             .copied()
             .unwrap_or_else(|| Sha256Digest::from_bytes([0x6E; 32]));
         let consumed_approval_ids_digest = compute_consumed_approval_ids_digest(&BTreeSet::new())?;
         Ok(RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             min_decryption_floor,
             latest_version_floor,
             active_key_activated_at_secs,
@@ -902,6 +918,7 @@ mod tests {
             ring_genesis_fingerprint,
             consumed_approval_ids_digest,
             destroyed_versions,
+            destroyed_key_fingerprints,
             key_fingerprints,
             governance_trust_root: test_governance_trust_root("gov-k", 0x51)?,
         })
@@ -4028,6 +4045,10 @@ mod tests {
     }
 
     impl AeadCipher for FailingAead {
+        fn suite_id(&self) -> &str {
+            AEAD_SUITE_AES_256_GCM
+        }
+
         fn seal(
             &self,
             key: &SecretBytes<32>,
@@ -7562,7 +7583,11 @@ mod tests {
             der_basic_constraints_ext(true, Some(1)),
             der_key_usage_ext(0x04),
             der_ext(&[0x55, 0x1D, 0x0E], false, &[0x04, 0x02, 0x11, 0x22]), // non-critical SKI
-            der_ext(&[0x55, 0x1D, 0x23], false, &der_seq(&[])),             // non-critical AKI
+            der_ext(
+                &[0x55, 0x1D, 0x23],
+                false,
+                &[0x30, 0x04, 0x80, 0x02, 0xCC, 0xDD],
+            ), // non-critical AKI
             der_ext(
                 OID_SUBJECT_ALT_NAME,
                 false,
@@ -10920,7 +10945,9 @@ mod tests {
             &HmacSignatureVerifier,
             &wrap_store,
             Arc::new(clock),
-        );
+        )
+        .with_max_pop_failed_attempts_per_channel(64)?
+        .with_max_pop_failed_attempts_per_challenge(64)?;
         verifier.register_spiffe_trust_domain(
             "munio.example",
             SpiffeTrustDomainConfig::new(
@@ -12786,7 +12813,9 @@ mod tests {
             &HmacSignatureVerifier,
             &wrap_store,
             Arc::new(wrap_clock.clone()),
-        );
+        )
+        .with_max_pop_failed_attempts_per_channel(64)?
+        .with_max_pop_failed_attempts_per_challenge(64)?;
         verifier.register_spiffe_trust_domain(
             "munio.example",
             SpiffeTrustDomainConfig::new(
@@ -15838,6 +15867,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             let mut out = Vec::new();
             out.extend_from_slice(b"MNWSO001");
             out.extend_from_slice(&1u16.to_be_bytes());
+            push_lp(&mut out, b"aes-256-gcm")?;
             push_lp(&mut out, tenant_bytes)?;
             push_lp(&mut out, key_name)?;
             push_lp(&mut out, object_id)?;
@@ -20347,6 +20377,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         // 1. latest_version_floor > MAX_KEK_VERSIONS fails with out-of-bounds error.
         let over_latest = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             min_decryption_floor: 1,
             latest_version_floor: max_v + 1,
             active_key_activated_at_secs: TEST_ISSUED_AT,
@@ -20356,6 +20387,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ring_genesis_fingerprint: fp,
             consumed_approval_ids_digest: empty_ledger_digest,
             destroyed_versions: BTreeSet::new(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1, fp)]),
             governance_trust_root: gov_root,
         };
@@ -20369,6 +20401,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         // 2. key_fingerprints.len() == MAX_KEK_VERSIONS succeeds; MAX_KEK_VERSIONS + 1 fails with metadata ceiling error.
         let mut full_fps: BTreeMap<u64, Sha256Digest> = (1..=max_v).map(|v| (v, fp)).collect();
         let at_cap_fps = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             min_decryption_floor: 1,
             latest_version_floor: max_v,
             active_key_activated_at_secs: TEST_ISSUED_AT,
@@ -20378,6 +20411,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ring_genesis_fingerprint: fp,
             consumed_approval_ids_digest: empty_ledger_digest,
             destroyed_versions: BTreeSet::new(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: full_fps.clone(),
             governance_trust_root: gov_root,
         };
@@ -20385,6 +20419,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         full_fps.insert(max_v + 1, fp);
         let over_cap_fps = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             min_decryption_floor: 1,
             latest_version_floor: max_v,
             active_key_activated_at_secs: TEST_ISSUED_AT,
@@ -20394,6 +20429,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ring_genesis_fingerprint: fp,
             consumed_approval_ids_digest: empty_ledger_digest,
             destroyed_versions: BTreeSet::new(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: full_fps,
             governance_trust_root: gov_root,
         };
@@ -20408,6 +20444,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         //    destroyed_versions.len() == MAX_KEK_VERSIONS + 1 hits metadata ceiling error directly.
         let mut full_destroyed: BTreeSet<u64> = (1..=max_v).collect();
         let at_cap_destroyed = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             min_decryption_floor: 1,
             latest_version_floor: max_v,
             active_key_activated_at_secs: TEST_ISSUED_AT,
@@ -20417,6 +20454,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ring_genesis_fingerprint: fp,
             consumed_approval_ids_digest: empty_ledger_digest,
             destroyed_versions: full_destroyed.clone(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::new(),
             governance_trust_root: gov_root,
         };
@@ -20429,6 +20467,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         full_destroyed.insert(max_v + 1);
         let over_cap_destroyed = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             min_decryption_floor: 1,
             latest_version_floor: max_v,
             active_key_activated_at_secs: TEST_ISSUED_AT,
@@ -20438,6 +20477,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ring_genesis_fingerprint: fp,
             consumed_approval_ids_digest: empty_ledger_digest,
             destroyed_versions: full_destroyed,
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::new(),
             governance_trust_root: gov_root,
         };
@@ -20450,6 +20490,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         // 4. Version 0 in destroyed_versions (with matching total count) is rejected.
         let zero_destroyed = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             min_decryption_floor: 2,
             latest_version_floor: 2,
             active_key_activated_at_secs: TEST_ISSUED_AT,
@@ -20459,6 +20500,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ring_genesis_fingerprint: fp,
             consumed_approval_ids_digest: empty_ledger_digest,
             destroyed_versions: BTreeSet::from([0]),
+            destroyed_key_fingerprints: BTreeSet::from([fp]),
             key_fingerprints: BTreeMap::from([(2, fp)]),
             governance_trust_root: gov_root,
         };
@@ -20471,6 +20513,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         // 5. Version 0 in key_fingerprints (with matching total count) is rejected.
         let zero_fp = RestoredKekAnchor {
+            aead_suite: StorageAeadSuite::Aes256Gcm,
             min_decryption_floor: 1,
             latest_version_floor: 2,
             active_key_activated_at_secs: TEST_ISSUED_AT,
@@ -20480,6 +20523,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ring_genesis_fingerprint: fp,
             consumed_approval_ids_digest: empty_ledger_digest,
             destroyed_versions: BTreeSet::new(),
+            destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(0, fp), (1, fp)]),
             governance_trust_root: gov_root,
         };
@@ -23864,6 +23908,9 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         // enforces SHA-512(plaintext) == protected_envelope_digest.
         struct TamperingProtectedAead;
         impl AeadCipher for TamperingProtectedAead {
+            fn suite_id(&self) -> &str {
+                AEAD_SUITE_AES_256_GCM
+            }
             fn seal(
                 &self,
                 key: &SecretBytes<32>,
@@ -24907,7 +24954,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         ));
 
         // 2. Rotation freshness accessors and fail-closed enforcement on wrap / rewrap / reencrypt / rotate.
-        let period_secs = 1_000u64;
+        let period_secs = MIN_AUTO_ROTATE_PERIOD_SECS;
         let mut ring = StorageKekRing::new(
             ta.clone(),
             TEST_RING_INSTANCE_ID,
@@ -25065,7 +25112,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             2,
             "chg-fl-out-window",
             authority.issued_at_unix_secs() - 1,
-            authority.issued_at_unix_secs() + 3_600,
+            authority.issued_at_unix_secs() + 7_200,
             &approver_sk,
         )?;
         assert!(matches!(
@@ -25094,7 +25141,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             2,
             "chg-fl-wrong-sub",
             TEST_ISSUED_AT,
-            TEST_ISSUED_AT + 3_600,
+            TEST_ISSUED_AT + 7_200,
             &approver_sk,
         )?;
         assert!(matches!(
@@ -25124,7 +25171,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             2,
             "chg-fl-bad-sig",
             TEST_ISSUED_AT,
-            TEST_ISSUED_AT + 3_600,
+            TEST_ISSUED_AT + 7_200,
             &wrong_approver_sk,
         )?;
         // Direct MinDecryptionFloorApproval::validate boundary checks.
@@ -27000,26 +27047,32 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         // Legitimate long idle gap (+50_000s): explicit idle advance updates floors, is idempotent
         // at the same timestamp, and rejects rollback.
         wrap_clock.set(TEST_ISSUED_AT + 50_000);
+        let ws_adv = wrap_store.acknowledge_idle_clock_advance()?;
+        assert_eq!(ws_adv.previous_high_water_secs(), TEST_ISSUED_AT + 10);
+        assert_eq!(ws_adv.new_high_water_secs(), TEST_ISSUED_AT + 50_000);
+        assert_eq!(ws_adv.jump_delta_secs(), 49_990);
+        let ws_adv_idem = wrap_store.acknowledge_idle_clock_advance()?;
         assert_eq!(
-            wrap_store.acknowledge_idle_clock_advance()?,
+            ws_adv_idem.previous_high_water_secs(),
             TEST_ISSUED_AT + 50_000
         );
-        assert_eq!(
-            wrap_store.acknowledge_idle_clock_advance()?,
-            TEST_ISSUED_AT + 50_000
-        );
-        assert_eq!(
-            verifier_wrap.acknowledge_idle_clock_advance()?,
-            TEST_ISSUED_AT + 50_000
-        );
+        assert_eq!(ws_adv_idem.new_high_water_secs(), TEST_ISSUED_AT + 50_000);
+        assert_eq!(ws_adv_idem.jump_delta_secs(), 0);
+        let v_adv = verifier_wrap.acknowledge_idle_clock_advance()?;
+        assert_eq!(v_adv.previous_high_water_secs(), TEST_ISSUED_AT + 10);
+        assert_eq!(v_adv.new_high_water_secs(), TEST_ISSUED_AT + 50_000);
+        assert_eq!(v_adv.jump_delta_secs(), 49_990);
         assert_eq!(
             verifier_wrap.observed_clock_high_water_secs(),
             TEST_ISSUED_AT + 50_000
         );
+        let v_adv_idem = verifier_wrap.acknowledge_idle_clock_advance()?;
         assert_eq!(
-            verifier_wrap.acknowledge_idle_clock_advance()?,
+            v_adv_idem.previous_high_water_secs(),
             TEST_ISSUED_AT + 50_000
         );
+        assert_eq!(v_adv_idem.new_high_water_secs(), TEST_ISSUED_AT + 50_000);
+        assert_eq!(v_adv_idem.jump_delta_secs(), 0);
         wrap_clock.set(TEST_ISSUED_AT + 40_000);
         assert!(matches!(
             wrap_store.acknowledge_idle_clock_advance(),
@@ -27107,14 +27160,20 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         // explicit idle advance commits the floor, is idempotent at the same timestamp, rejects
         // rollback, keeps overdue key blocked from encrypting (no rollback revival), persists
         // across anchor restore, and allows rotate.
+        let ring_adv = ring.acknowledge_idle_clock_advance(&far_future)?;
+        assert_eq!(ring_adv.previous_high_water_secs(), TEST_ISSUED_AT + 30);
+        assert_eq!(ring_adv.new_high_water_secs(), TEST_ISSUED_AT + 200_000);
+        assert_eq!(ring_adv.jump_delta_secs(), 199_970);
+        let ring_adv_idem = ring.acknowledge_idle_clock_advance(&far_future)?;
         assert_eq!(
-            ring.acknowledge_idle_clock_advance(&far_future)?,
+            ring_adv_idem.previous_high_water_secs(),
             TEST_ISSUED_AT + 200_000
         );
         assert_eq!(
-            ring.acknowledge_idle_clock_advance(&far_future)?,
+            ring_adv_idem.new_high_water_secs(),
             TEST_ISSUED_AT + 200_000
         );
+        assert_eq!(ring_adv_idem.jump_delta_secs(), 0);
         assert!(matches!(
             ring.acknowledge_idle_clock_advance(&normal_clock),
             Err(SecretsError::StorageConfigurationError(_))
@@ -27578,6 +27637,569 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             ),
             Err(SecretsError::AuthPolicyViolation(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn storage_aead_suite_mismatch_and_destroyed_key_reintroduction_integration() -> TestResult {
+        struct WrongSuiteAead;
+        impl AeadCipher for WrongSuiteAead {
+            fn suite_id(&self) -> &str {
+                "chacha20-poly1305"
+            }
+            fn seal(
+                &self,
+                key: &SecretBytes<32>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                plaintext: &[u8],
+            ) -> Result<(Vec<u8>, [u8; AEAD_TAG_LEN]), CustodyEnvelopeError> {
+                TestAead.seal(key, nonce, aad, plaintext)
+            }
+            fn open(
+                &self,
+                key: &SecretBytes<32>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                ciphertext: &[u8],
+                tag: &[u8; AEAD_TAG_LEN],
+            ) -> Result<SecretVec, CustodyEnvelopeError> {
+                TestAead.open(key, nonce, aad, ciphertext, tag)
+            }
+        }
+
+        let ta = tenant_a()?;
+        let entropy = CounterEntropy::new(94_001);
+        let clock = AtomicClock::new(TEST_ISSUED_AT);
+        let sig_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let (approver_sk, approver_pk) = test_cosign_keypair(sig_suite, "suite-app", 0x62);
+        let authority = build_destruction_authority(ta.clone(), sig_suite, approver_pk, 0x63)?;
+
+        // Minimum auto-rotate period floor enforced.
+        assert!(
+            StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS - 1)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS)
+                .validate()
+                .is_ok()
+        );
+
+        let mut ring = StorageKekRing::new(
+            ta.clone(),
+            TEST_RING_INSTANCE_ID,
+            "storage/suite-bound",
+            Box::new(SecretBytes::from_array([0x11; 32])),
+            StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS),
+            authority.trust_root_binding(),
+            &clock,
+        )?;
+        assert_eq!(ring.aead_suite(), StorageAeadSuite::Aes256Gcm);
+        assert_eq!(ring.remaining_rotation_capacity(), MAX_KEK_VERSIONS - 1);
+
+        // Mismatched AEAD suite is rejected fail-closed on wrap, protected wrap, unwrap, rewrap, and reencrypt.
+        assert!(matches!(
+            ring.wrap_unprotected_object(
+                &WrongSuiteAead,
+                &entropy,
+                &clock,
+                "obj-wrong-suite",
+                PayloadClass::Unprotected,
+                b"hello",
+                None,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        let verified_env = build_verified_protected_envelope(
+            ta.clone(),
+            PayloadClass::EscrowSecret,
+            b"escrow-secret",
+        )?;
+        assert!(matches!(
+            ring.wrap_protected_envelope(
+                &WrongSuiteAead,
+                &entropy,
+                &clock,
+                "obj-wrong-suite-prot",
+                &verified_env,
+                None,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+
+        let wrapped = ring.wrap_unprotected_object(
+            &TestAead,
+            &entropy,
+            &clock,
+            "obj-good-suite",
+            PayloadClass::Unprotected,
+            b"suite-bound-payload",
+            None,
+        )?;
+        assert_eq!(wrapped.aead_suite(), StorageAeadSuite::Aes256Gcm);
+        assert!(matches!(
+            ring.unwrap_object(
+                &WrongSuiteAead,
+                &wrapped,
+                "obj-good-suite",
+                PayloadClass::Unprotected,
+                1,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+
+        // Corrupting the wire AEAD suite identifier in MNWSO001 fails closed during decode.
+        let mut wire = wrapped.encode_canonical()?;
+        assert!(wire.len() > 14);
+        let suite_len =
+            usize::try_from(u32::from_be_bytes([wire[10], wire[11], wire[12], wire[13]]))?;
+        assert_eq!(suite_len, AEAD_SUITE_AES_256_GCM.len());
+        wire[14] ^= 0x01;
+        assert!(matches!(
+            WrappedStorageObject::decode_canonical(&wire),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+
+        // Rotate v1 -> v2, advance floor to 2, destroy v1, and prove v1 raw key material cannot be
+        // reintroduced in rotate or after restore.
+        let v1_fp = compute_kek_material_fingerprint(
+            &ta,
+            TEST_RING_INSTANCE_ID,
+            "storage/suite-bound",
+            &SecretBytes::from_array([0x11; 32]),
+        )?;
+        assert_eq!(
+            ring.rotate(Box::new(SecretBytes::from_array([0x22; 32])), &clock)?,
+            2
+        );
+        assert_eq!(ring.remaining_rotation_capacity(), MAX_KEK_VERSIONS - 2);
+        assert!(matches!(
+            ring.rewrap_dek(
+                &WrongSuiteAead,
+                &entropy,
+                &clock,
+                &wrapped,
+                "obj-good-suite",
+                PayloadClass::Unprotected,
+                1,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        assert!(matches!(
+            ring.reencrypt_object(
+                &WrongSuiteAead,
+                &entropy,
+                &clock,
+                &wrapped,
+                "obj-good-suite",
+                PayloadClass::Unprotected,
+                1,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+
+        let floor_approval = sign_min_decryption_floor_approval(
+            &ta,
+            TEST_RING_INSTANCE_ID,
+            ring.ring_genesis_fingerprint(),
+            "storage/suite-bound",
+            1,
+            2,
+            "chg-floor-destroy-v1",
+            TEST_ISSUED_AT,
+            TEST_ISSUED_AT + 3_600,
+            &approver_sk,
+        )?;
+        ring.set_min_decryption_version(
+            2,
+            &floor_approval,
+            CryptoProfile::HybridDefenseInDepth,
+            sig_suite,
+            0,
+            None,
+            None,
+            None,
+            &authority,
+            1,
+            &HmacSignatureVerifier,
+            &clock,
+        )?;
+        let destroy_approval = sign_destruction_approval_full(
+            &ta,
+            TEST_RING_INSTANCE_ID,
+            ring.ring_genesis_fingerprint(),
+            "storage/suite-bound",
+            1,
+            2,
+            "chg-destroy-v1",
+            TEST_ISSUED_AT,
+            TEST_ISSUED_AT + 3_600,
+            true,
+            true,
+            &approver_sk,
+        )?;
+        ring.destroy_version(
+            1,
+            &destroy_approval,
+            CryptoProfile::HybridDefenseInDepth,
+            sig_suite,
+            0,
+            None,
+            None,
+            None,
+            &authority,
+            1,
+            &HmacSignatureVerifier,
+            &clock,
+        )?;
+        assert!(ring.destroyed_key_fingerprints().contains(&v1_fp));
+        assert!(matches!(
+            ring.rotate(Box::new(SecretBytes::from_array([0x11; 32])), &clock),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+
+        // Persisted anchor preserves destroyed_key_fingerprints across restore and blocks v1 reuse.
+        let anchor = ring.export_restore_anchor()?;
+        assert_eq!(anchor.aead_suite, StorageAeadSuite::Aes256Gcm);
+        assert!(anchor.destroyed_key_fingerprints.contains(&v1_fp));
+        let mut restored = StorageKekRing::restore(
+            ta,
+            TEST_RING_INSTANCE_ID,
+            "storage/suite-bound",
+            ring.controls(),
+            anchor.governance_trust_root,
+            &anchor,
+            BTreeMap::from([
+                (1, RestoredKekVersion::Destroyed),
+                (
+                    2,
+                    RestoredKekVersion::Active {
+                        key: Box::new(SecretBytes::from_array([0x22; 32])),
+                        activated_at_secs: TEST_ISSUED_AT,
+                    },
+                ),
+            ]),
+            ring.consumed_approval_ids().clone(),
+        )?;
+        assert!(matches!(
+            restored.rotate(Box::new(SecretBytes::from_array([0x11; 32])), &clock),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn external_auth_uniform_rejection_pop_failed_attempt_bounds_and_approle_prevalidation()
+    -> TestResult {
+        struct CountingEntropy {
+            draws: AtomicU64,
+            inner: CounterEntropy,
+        }
+        impl CountingEntropy {
+            fn new(seed: u64) -> Self {
+                Self {
+                    draws: AtomicU64::new(0),
+                    inner: CounterEntropy::new(seed),
+                }
+            }
+            fn draws(&self) -> u64 {
+                self.draws.load(Ordering::Relaxed)
+            }
+        }
+        impl AuthEntropySource for CountingEntropy {
+            fn fill_random(&self, out: &mut [u8]) -> Result<(), SecretsError> {
+                self.draws.fetch_add(1, Ordering::Relaxed);
+                AuthEntropySource::fill_random(&self.inner, out)
+            }
+        }
+
+        let ta = tenant_a()?;
+        let caller = principal("workload:ext-auth-check")?;
+        let issuer = principal("workload:approle-issuer-preval")?;
+        let spiffe_id = "spiffe://munio.example/ns/core/sa/ext-auth-check";
+        let parsed_spiffe = ParsedSpiffeId::parse(spiffe_id)?;
+        let auth_clock = AtomicClock::new(TEST_ISSUED_AT);
+
+        // Persisted clock floor + bounded idle clock advance enforcement.
+        let bounded_policy = ClockJumpPolicy::new(600)?.with_max_idle_advance_secs(7_200)?;
+        assert_eq!(
+            ClockJumpPolicy::default().max_idle_advance_secs(),
+            DEFAULT_MAX_IDLE_CLOCK_ADVANCE_SECS
+        );
+        assert!(
+            ClockJumpPolicy::new(600)?
+                .with_max_idle_advance_secs(599)
+                .is_err()
+        );
+        assert!(
+            ClockJumpPolicy::new(600)?
+                .with_max_idle_advance_secs(MAX_IDLE_CLOCK_ADVANCE_SECS + 1)
+                .is_err()
+        );
+
+        // Clock below persisted floor fails closed on startup initialization.
+        assert!(
+            InMemoryWrapStore::new(&auth_clock)
+                .with_clock_jump_policy(bounded_policy)
+                .with_persisted_clock_floor(TEST_ISSUED_AT + 100)
+                .is_err()
+        );
+        auth_clock.set(TEST_ISSUED_AT + 100);
+        let wrap_store = InMemoryWrapStore::new(&auth_clock)
+            .with_clock_jump_policy(bounded_policy)
+            .with_persisted_clock_floor(TEST_ISSUED_AT + 100)?;
+
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(auth_clock.clone()),
+        )
+        .with_clock_jump_policy(bounded_policy)
+        .with_persisted_clock_floor(TEST_ISSUED_AT + 100)?
+        .with_max_pop_failed_attempts_per_challenge(DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE)?
+        .with_max_pop_failed_attempts_per_channel(DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHANNEL)?;
+        assert_eq!(
+            verifier.observed_clock_high_water_secs(),
+            TEST_ISSUED_AT + 100
+        );
+
+        // Idle jump beyond configured max_idle_advance_secs (7_200s) fails closed without moving floor.
+        auth_clock.set(TEST_ISSUED_AT + 100 + 7_201);
+        assert!(wrap_store.acknowledge_idle_clock_advance().is_err());
+        assert!(verifier.acknowledge_idle_clock_advance().is_err());
+        assert_eq!(
+            verifier.observed_clock_high_water_secs(),
+            TEST_ISSUED_AT + 100
+        );
+        // Idle jump within bound succeeds and returns structured audit record.
+        auth_clock.set(TEST_ISSUED_AT + 100 + 3_600);
+        let ws_audit = wrap_store.acknowledge_idle_clock_advance()?;
+        assert_eq!(ws_audit.jump_delta_secs(), 3_600);
+        let v_audit = verifier.acknowledge_idle_clock_advance()?;
+        assert_eq!(v_audit.jump_delta_secs(), 3_600);
+
+        // AppRole issue_approle_secret_id validates wrap_ttl_secs BEFORE drawing entropy or mutating state.
+        let bootstrap = AppRoleBootstrap::new(
+            ta.clone(),
+            issuer.clone(),
+            caller.clone(),
+            MAX_SECRET_ID_TTL_SECS,
+            1,
+            MAX_WORKLOAD_TOKEN_TTL_SECS,
+            BTreeSet::from([String::from("10.20.1.0/24")]),
+        )?;
+        verifier.register_approle_identity(
+            bootstrap,
+            BTreeSet::new(),
+            default_test_non_pki_purposes(),
+            default_test_prefixes(),
+        )?;
+        let trusted_issuer =
+            authorize_test_bootstrap_issuer(&mut verifier, &ta, &issuer, &caller, &auth_clock)?;
+        let counting_entropy = CountingEntropy::new(95_001);
+        for bad_ttl in [0u64, MAX_RESPONSE_WRAP_TTL_SECS + 1] {
+            let err = verifier.issue_approle_secret_id(
+                &trusted_issuer,
+                &caller,
+                &counting_entropy,
+                bad_ttl,
+            );
+            assert!(matches!(err, Err(SecretsError::AuthPolicyViolation(_))));
+            assert_eq!(counting_entropy.draws(), 0);
+            assert_eq!(wrap_store.entry_count()?, 0);
+        }
+
+        // SPIFFE PoP failed-attempt bounds (per-challenge = 3, per-channel = 16) + authenticate_external.
+        let (svid_ca_pem, svid_ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let svid_leaf_pem = build_x509_v3_cert_pem(
+            &[0x65, 0x01],
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[0x65u8; 32],
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_san_ext(&[spiffe_id], None),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            ],
+        );
+        verifier.register_spiffe_trust_domain(
+            parsed_spiffe.trust_domain(),
+            SpiffeTrustDomainConfig::new(
+                svid_ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from(parsed_spiffe.path())]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        verifier.register_spiffe_identity(
+            parsed_spiffe,
+            ta.clone(),
+            caller.clone(),
+            default_test_purposes(),
+            default_test_prefixes(),
+        )?;
+        let svid_chain = vec![svid_ca_pem];
+        let entropy = CounterEntropy::new(96_001);
+
+        // Exhaust per-challenge failed-attempt cap (3 failed PoP signatures -> 4th attempt blocked
+        // even with a valid signature on the same challenge).
+        let channel_a = [0xA1; 32];
+        let (_chal_a, good_pop_a) =
+            sign_spiffe_pop(&verifier, &entropy, &svid_leaf_pem, &auth_clock, channel_a)?;
+        let mut bad_sig = good_pop_a.signature.clone();
+        bad_sig[0] ^= 0xFF;
+        let bad_pop_a = SpiffeProofOfPossession {
+            challenge_nonce: good_pop_a.challenge_nonce,
+            channel_binding: good_pop_a.channel_binding,
+            issued_at_secs: good_pop_a.issued_at_secs,
+            expires_at_secs: good_pop_a.expires_at_secs,
+            challenge_mac: good_pop_a.challenge_mac,
+            signature: &bad_sig,
+        };
+        for _ in 0..DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE {
+            let rej = verifier
+                .authenticate_external(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &svid_leaf_pem,
+                        ca_chain_pem: &svid_chain,
+                        proof_of_possession: bad_pop_a,
+                        observed_channel_binding: channel_a,
+                    },
+                    ta.clone(),
+                    caller.clone(),
+                )
+                .err();
+            let Some(rej) = rej else {
+                return Err("expected external auth rejection for bad PoP".into());
+            };
+            assert_eq!(rej.external(), ExternalAuthFailure::rejected());
+            assert_eq!(rej.external().code(), "authentication_failed");
+            assert_eq!(rej.external().message(), "workload authentication failed");
+            assert!(matches!(
+                rej.internal_audit().error(),
+                SecretsError::AuthPolicyViolation(_)
+            ));
+        }
+        // Even with the valid signature, chal_a is now locked out by per-challenge cap.
+        let locked_err = verifier.authenticate(
+            WorkloadIdentityCredential::SpiffeX509Svid {
+                leaf_cert_pem: &svid_leaf_pem,
+                ca_chain_pem: &svid_chain,
+                proof_of_possession: good_pop_a.as_proof(),
+                observed_channel_binding: channel_a,
+            },
+            ta.clone(),
+            caller.clone(),
+        );
+        assert!(matches!(
+            locked_err,
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("per-challenge failed verification limit")
+        ));
+
+        // Exhaust per-channel failed-attempt cap (16 total failures across challenges on channel_a).
+        // Already recorded 3 failures on channel_a; burn 13 more across fresh challenges.
+        let mut remaining = DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHANNEL
+            - DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE;
+        while remaining > 0 {
+            let batch = remaining.min(DEFAULT_MAX_POP_FAILED_ATTEMPTS_PER_CHALLENGE);
+            let (_chal_n, good_n) =
+                sign_spiffe_pop(&verifier, &entropy, &svid_leaf_pem, &auth_clock, channel_a)?;
+            let mut bad_n = good_n.signature.clone();
+            bad_n[0] ^= 0xFF;
+            let bad_pop_n = SpiffeProofOfPossession {
+                challenge_nonce: good_n.challenge_nonce,
+                channel_binding: good_n.channel_binding,
+                issued_at_secs: good_n.issued_at_secs,
+                expires_at_secs: good_n.expires_at_secs,
+                challenge_mac: good_n.challenge_mac,
+                signature: &bad_n,
+            };
+            for _ in 0..batch {
+                assert!(
+                    verifier
+                        .authenticate(
+                            WorkloadIdentityCredential::SpiffeX509Svid {
+                                leaf_cert_pem: &svid_leaf_pem,
+                                ca_chain_pem: &svid_chain,
+                                proof_of_possession: bad_pop_n,
+                                observed_channel_binding: channel_a,
+                            },
+                            ta.clone(),
+                            caller.clone(),
+                        )
+                        .is_err()
+                );
+            }
+            remaining -= batch;
+        }
+        // Fresh valid challenge on exhausted channel_a is rejected before expensive verification.
+        let (_fresh_a, good_fresh_a) =
+            sign_spiffe_pop(&verifier, &entropy, &svid_leaf_pem, &auth_clock, channel_a)?;
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: good_fresh_a.as_proof(),
+                    observed_channel_binding: channel_a,
+                },
+                ta.clone(),
+                caller.clone(),
+            ),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("per-channel failed verification limit")
+        ));
+        // Distinct channel_b remains unaffected and succeeds via authenticate_external.
+        let channel_b = [0xB2; 32];
+        let (_fresh_b, good_fresh_b) =
+            sign_spiffe_pop(&verifier, &entropy, &svid_leaf_pem, &auth_clock, channel_b)?;
+        let verified_ext = verifier.authenticate_external(
+            WorkloadIdentityCredential::SpiffeX509Svid {
+                leaf_cert_pem: &svid_leaf_pem,
+                ca_chain_pem: &svid_chain,
+                proof_of_possession: good_fresh_b.as_proof(),
+                observed_channel_binding: channel_b,
+            },
+            ta.clone(),
+            caller.clone(),
+        );
+        assert!(verified_ext.is_ok());
+
+        // Malformed OIDC produces the exact same ExternalAuthFailure while retaining internal audit.
+        let oidc_rej = verifier
+            .authenticate_external(
+                WorkloadIdentityCredential::OidcJwt {
+                    compact_jws: "not-a-jwt",
+                    expected_audience: TEST_OIDC_AUDIENCE,
+                },
+                ta,
+                caller,
+            )
+            .err();
+        let Some(oidc_rej) = oidc_rej else {
+            return Err("expected external rejection for malformed OIDC".into());
+        };
+        assert_eq!(oidc_rej.external(), ExternalAuthFailure::rejected());
+        assert_eq!(
+            oidc_rej.internal_audit().error_code(),
+            SecretsError::AuthPolicyViolation("").code()
+        );
         Ok(())
     }
 }
