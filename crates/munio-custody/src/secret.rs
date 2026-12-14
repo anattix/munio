@@ -8,16 +8,32 @@
 //! [`SecretBytes`]). See `docs/decisions/0005-supply-chain.md` for the recorded interim risk
 //! acceptance and `RFC-0002` review deadline.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 use core::hint::black_box;
 
 use munio_contracts::envelope_frame::MAX_LP_LEN;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "scrub-observer"))]
 std::thread_local! {
     static TEST_SCRUB_STATS: core::cell::Cell<(usize, usize)> =
         const { core::cell::Cell::new((0, 0)) };
+}
+
+/// Reset thread-local scrub observer counters `(calls, total_bytes)` for cross-crate tests.
+#[cfg(any(test, feature = "scrub-observer"))]
+#[doc(hidden)]
+pub fn reset_scrub_observer() {
+    TEST_SCRUB_STATS.with(|stats| stats.set((0, 0)));
+}
+
+/// Read thread-local scrub observer counters `(calls, total_bytes)` for cross-crate tests.
+#[cfg(any(test, feature = "scrub-observer"))]
+#[doc(hidden)]
+#[must_use]
+pub fn scrub_observer_stats() -> (usize, usize) {
+    TEST_SCRUB_STATS.with(core::cell::Cell::get)
 }
 
 /// Best-effort overwrite of every byte in `bytes` with zero, observed through
@@ -27,7 +43,7 @@ pub fn scrub_bytes(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
         *byte = 0;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "scrub-observer"))]
     TEST_SCRUB_STATS.with(|stats| {
         let (calls, total_bytes) = stats.get();
         stats.set((calls + 1, total_bytes + bytes.len()));
@@ -63,6 +79,39 @@ impl<const N: usize> SecretBytes<N> {
     #[must_use]
     pub const fn from_array(bytes: [u8; N]) -> Self {
         Self { bytes }
+    }
+
+    /// Construct a fixed-size secret buffer by filling a zero-initialized [`SecretBytes`] in
+    /// place via `fill`, avoiding unguarded stack arrays when deriving or importing secret keys.
+    ///
+    /// If `fill` returns an error, the partially populated buffer is scrubbed on drop before the
+    /// error is returned.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `fill`.
+    pub fn try_from_filled<E>(fill: impl FnOnce(&mut [u8; N]) -> Result<(), E>) -> Result<Self, E> {
+        let mut secret = Self { bytes: [0u8; N] };
+        fill(&mut secret.bytes)?;
+        Ok(secret)
+    }
+
+    /// Construct a fixed-size secret buffer directly in a stable heap allocation (`Box`) and
+    /// populate it in place via `fill`, reducing value relocation copies across moves or
+    /// container reindexing (erasure remains best-effort under `#![forbid(unsafe_code)]`).
+    ///
+    /// If `fill` returns an error, the partially populated heap buffer is scrubbed on drop before
+    /// the error is returned.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `fill`.
+    pub fn try_boxed_from_filled<E>(
+        fill: impl FnOnce(&mut [u8; N]) -> Result<(), E>,
+    ) -> Result<Box<Self>, E> {
+        let mut secret = Box::new(Self { bytes: [0u8; N] });
+        fill(&mut secret.bytes)?;
+        Ok(secret)
     }
 
     /// Borrow the underlying secret bytes.
@@ -120,6 +169,19 @@ pub struct SecretVec {
     written: usize,
 }
 
+/// Error returned when appending to a fixed-capacity [`SecretVec`] would exceed its backing
+/// allocation without reallocating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretCapacityExceeded;
+
+impl fmt::Display for SecretCapacityExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("fixed-capacity secret buffer exceeded")
+    }
+}
+
+impl core::error::Error for SecretCapacityExceeded {}
+
 impl SecretVec {
     /// Wrap a variable-length secret byte vector.
     ///
@@ -137,7 +199,7 @@ impl SecretVec {
     /// up to `capacity` bytes without ever reallocating and stranding prior secret bytes on the
     /// heap.
     #[must_use]
-    pub(crate) fn with_exact_capacity(capacity: usize) -> Self {
+    pub fn with_exact_capacity(capacity: usize) -> Self {
         Self {
             bytes: alloc::vec![0u8; capacity],
             written: 0,
@@ -150,26 +212,64 @@ impl SecretVec {
         &self.bytes[..self.written]
     }
 
+    /// Return the fixed backing capacity in bytes allocated for this secret buffer.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Append `data` into the pre-allocated backing buffer without reallocating.
     ///
-    /// Returns `Err(())` if appending `data` would exceed the pre-allocated capacity.
-    pub(crate) fn try_extend_from_slice(&mut self, data: &[u8]) -> Result<(), ()> {
-        let end = self.written.checked_add(data.len()).ok_or(())?;
+    /// # Errors
+    ///
+    /// Returns [`SecretCapacityExceeded`] without modifying the buffer if appending `data` would
+    /// exceed [`Self::capacity`].
+    pub fn try_extend_from_slice(&mut self, data: &[u8]) -> Result<(), SecretCapacityExceeded> {
+        let end = self
+            .written
+            .checked_add(data.len())
+            .ok_or(SecretCapacityExceeded)?;
         if end > self.bytes.len() {
-            return Err(());
+            return Err(SecretCapacityExceeded);
         }
         self.bytes[self.written..end].copy_from_slice(data);
         self.written = end;
         Ok(())
     }
 
+    /// Populate unwritten backing capacity in place via `fill`, avoiding intermediate stack buffers
+    /// and heap reallocations.
+    ///
+    /// `fill` receives the remaining unwritten slice `&mut [u8]` and returns the number of bytes
+    /// written (`<= dst.len()`). If `fill` fails or reports more bytes than `dst.len()`, any bytes
+    /// already written into the backing buffer remain owned by `SecretVec` and are scrubbed in full
+    /// on drop.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any `E` returned by `fill`. A reported byte count strictly greater than
+    /// `dst.len()` returns `Ok(Err(SecretCapacityExceeded))`.
+    pub fn try_append_with<E>(
+        &mut self,
+        fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+    ) -> Result<Result<usize, SecretCapacityExceeded>, E> {
+        let dst = &mut self.bytes[self.written..];
+        let max_len = dst.len();
+        let written_now = fill(dst)?;
+        if written_now > max_len {
+            return Ok(Err(SecretCapacityExceeded));
+        }
+        self.written += written_now;
+        Ok(Ok(written_now))
+    }
+
     /// Append a 4-byte big-endian length prefix (`MAX_LP_LEN`-bounded) followed by `data` into
     /// the pre-allocated backing buffer without reallocating.
-    pub(crate) fn try_push_lp(&mut self, data: &[u8]) -> Result<(), ()> {
+    pub(crate) fn try_push_lp(&mut self, data: &[u8]) -> Result<(), SecretCapacityExceeded> {
         if data.len() > MAX_LP_LEN {
-            return Err(());
+            return Err(SecretCapacityExceeded);
         }
-        let len_u32 = u32::try_from(data.len()).map_err(|_| ())?;
+        let len_u32 = u32::try_from(data.len()).map_err(|_| SecretCapacityExceeded)?;
         self.try_extend_from_slice(&len_u32.to_be_bytes())?;
         self.try_extend_from_slice(data)
     }
@@ -329,7 +429,10 @@ mod tests {
         assert_eq!(buf.bytes.as_ptr(), initial_ptr);
 
         // Overflowing exact capacity fails closed without growing or moving the allocation.
-        assert_eq!(buf.try_extend_from_slice(b"12345"), Err(()));
+        assert_eq!(
+            buf.try_extend_from_slice(b"12345"),
+            Err(SecretCapacityExceeded)
+        );
         assert_eq!(buf.len(), 8);
         assert_eq!(buf.bytes.as_ptr(), initial_ptr);
 
@@ -367,6 +470,47 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 7));
 
+        TEST_SCRUB_STATS.with(|stats| stats.set((0, 0)));
+        let fixed_ok = SecretBytes::<8>::try_from_filled::<u8>(|slot| {
+            slot.copy_from_slice(b"12345678");
+            Ok(())
+        });
+        assert!(fixed_ok.is_ok());
+        if let Ok(secret) = fixed_ok {
+            assert_eq!(secret.as_bytes(), b"12345678");
+            drop(secret);
+        }
+        assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 8));
+
+        TEST_SCRUB_STATS.with(|stats| stats.set((0, 0)));
+        let fixed_err = SecretBytes::<8>::try_from_filled::<u8>(|slot| {
+            slot[0] = 0xFE;
+            Err(9)
+        });
+        assert!(fixed_err.is_err());
+        assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 8));
+
+        TEST_SCRUB_STATS.with(|stats| stats.set((0, 0)));
+        let boxed_ok = SecretBytes::<8>::try_boxed_from_filled::<u8>(|slot| {
+            slot.copy_from_slice(b"87654321");
+            Ok(())
+        });
+        assert!(boxed_ok.is_ok());
+        if let Ok(secret) = boxed_ok {
+            assert_eq!(secret.as_bytes(), b"87654321");
+            assert_eq!(format!("{secret:?}"), "SecretBytes([REDACTED; 8])");
+            drop(secret);
+        }
+        assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 8));
+
+        TEST_SCRUB_STATS.with(|stats| stats.set((0, 0)));
+        let boxed_err = SecretBytes::<8>::try_boxed_from_filled::<u8>(|slot| {
+            slot[0] = 0xAB;
+            Err(7)
+        });
+        assert_eq!(boxed_err.err(), Some(7));
+        assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 8));
+
         // Exact MAX_LP_LEN boundary succeeds while MAX_LP_LEN + 1 fails closed in try_push_lp.
         let exact_max = vec![0x2Au8; MAX_LP_LEN];
         let mut exact_buf = SecretVec::with_exact_capacity(MAX_LP_LEN + 4);
@@ -377,7 +521,7 @@ mod tests {
 
         let oversized = vec![0u8; MAX_LP_LEN + 1];
         let mut small = SecretVec::with_exact_capacity(16);
-        assert_eq!(small.try_push_lp(&oversized), Err(()));
+        assert_eq!(small.try_push_lp(&oversized), Err(SecretCapacityExceeded));
         assert_eq!(small.len(), 0);
     }
 
@@ -424,5 +568,95 @@ mod tests {
             TEST_SCRUB_STATS.with(core::cell::Cell::get),
             (1, cleared_cap)
         );
+    }
+
+    #[test]
+    fn secret_vec_fixed_capacity_preserves_allocation_pointer_and_scrubs_full_backing() {
+        let mut buf = SecretVec::with_exact_capacity(16);
+        let initial_ptr = buf.bytes.as_ptr();
+        assert_eq!(buf.capacity(), 16);
+        assert_eq!(buf.len(), 0);
+        assert!(buf.is_empty());
+
+        assert_eq!(buf.try_extend_from_slice(b"hello-"), Ok(()));
+        assert_eq!(buf.bytes.as_ptr(), initial_ptr);
+        assert_eq!(buf.capacity(), 16);
+        assert_eq!(buf.len(), 6);
+
+        assert_eq!(buf.try_extend_from_slice(b"0123456789"), Ok(()));
+        assert_eq!(buf.bytes.as_ptr(), initial_ptr);
+        assert_eq!(buf.capacity(), 16);
+        assert_eq!(buf.len(), 16);
+        assert_eq!(buf.as_slice(), b"hello-0123456789");
+
+        // Overflow fails closed without growing or moving the allocation.
+        let overflow_err = buf.try_extend_from_slice(b"!").err();
+        assert_eq!(overflow_err, Some(SecretCapacityExceeded));
+        assert_eq!(
+            format!("{SecretCapacityExceeded}"),
+            "fixed-capacity secret buffer exceeded"
+        );
+        assert_eq!(buf.bytes.as_ptr(), initial_ptr);
+        assert_eq!(buf.capacity(), 16);
+        assert_eq!(buf.len(), 16);
+
+        reset_scrub_observer();
+        assert_eq!(scrub_observer_stats(), (0, 0));
+        drop(buf);
+        assert_eq!(scrub_observer_stats(), (1, 16));
+
+        // `try_append_with` fills in place without reallocating, enforces `written_now <= dst.len()`,
+        // and scrubs full backing capacity even when the callback errors after partial writes.
+        let mut streamed = SecretVec::with_exact_capacity(12);
+        let streamed_ptr = streamed.bytes.as_ptr();
+        assert_eq!(
+            streamed.try_append_with::<&str>(|dst| {
+                assert_eq!(dst.len(), 12);
+                dst[..4].copy_from_slice(b"head");
+                Ok(4)
+            }),
+            Ok(Ok(4))
+        );
+        assert_eq!(streamed.as_slice(), b"head");
+        assert_eq!(streamed.bytes.as_ptr(), streamed_ptr);
+
+        // Exact remaining-capacity boundary (`written_now == dst.len()`) succeeds.
+        assert_eq!(
+            streamed.try_append_with::<&str>(|dst| {
+                assert_eq!(dst.len(), 8);
+                dst.copy_from_slice(b"-tail-ok");
+                Ok(8)
+            }),
+            Ok(Ok(8))
+        );
+        assert_eq!(streamed.as_slice(), b"head-tail-ok");
+        assert_eq!(streamed.bytes.as_ptr(), streamed_ptr);
+
+        // Reported write length exceeding remaining capacity fails closed without advancing `written`.
+        let mut bounded = SecretVec::with_exact_capacity(4);
+        assert_eq!(
+            bounded.try_append_with::<&str>(|dst| {
+                dst[0] = 0xAA;
+                Ok(dst.len() + 1)
+            }),
+            Ok(Err(SecretCapacityExceeded))
+        );
+        assert_eq!(bounded.len(), 0);
+        assert_eq!(
+            bounded.try_append_with::<&str>(|dst| {
+                dst[0] = 0xBB;
+                Err("io-boom")
+            }),
+            Err("io-boom")
+        );
+        assert_eq!(bounded.len(), 0);
+        reset_scrub_observer();
+        assert_eq!(scrub_observer_stats(), (0, 0));
+        drop(streamed);
+        assert_eq!(scrub_observer_stats(), (1, 12));
+        drop(bounded);
+        assert_eq!(scrub_observer_stats(), (2, 16));
+        reset_scrub_observer();
+        assert_eq!(scrub_observer_stats(), (0, 0));
     }
 }

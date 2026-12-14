@@ -12,7 +12,7 @@ use core::fmt;
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::envelope_frame::{
     ChunkKind, EnvelopeNoncePrefix, MAX_CHUNKS, MAX_LP_LEN, StreamCompletionTracker,
-    check_component_order, chunk_nonce, direction_label, write_lp,
+    check_component_order, chunk_nonce, direction_label, read_lp_at, write_lp,
 };
 use munio_crypto::digest::{Sha512StreamHasher, sha3_512_into, try_sha384, try_sha512};
 use munio_crypto::registry::EnvelopeSuite;
@@ -127,6 +127,10 @@ pub const CONFIRM_ROLE_RECEIVER: &str = "receiver";
 
 /// Canonical domain prefix for [`EncryptedEnvelope::canonical_digest`].
 const ENVELOPE_DIGEST_PREFIX: &[u8] = b"munio/mne/envelope/01";
+
+/// Maximum number of KEM ciphertext components permitted in canonical envelope encoding, decoding,
+/// and digest calculation.
+pub const MAX_ENVELOPE_KEM_COMPONENTS: usize = 16;
 
 /// Uniform error returned by MNE-01 and CNSA 2.0 envelope custody operations.
 ///
@@ -402,6 +406,9 @@ impl EncryptedEnvelope {
         hash_lp(&mut hasher, self.receiver_id.as_bytes())?;
         hash_lp(&mut hasher, &self.public_header)?;
 
+        if self.kem_components.len() > MAX_ENVELOPE_KEM_COMPONENTS {
+            return Err(CustodyEnvelopeError::Integrity);
+        }
         let kem_count = u32::try_from(self.kem_components.len())
             .map_err(|_| CustodyEnvelopeError::Integrity)?;
         hash_bytes(&mut hasher, &kem_count.to_be_bytes())?;
@@ -410,8 +417,13 @@ impl EncryptedEnvelope {
             hash_lp(&mut hasher, &comp.ciphertext)?;
         }
 
+        let chunk_count_u64 =
+            u64::try_from(self.chunks.len()).map_err(|_| CustodyEnvelopeError::Integrity)?;
+        if chunk_count_u64 > MAX_CHUNKS {
+            return Err(CustodyEnvelopeError::Integrity);
+        }
         let chunk_count =
-            u32::try_from(self.chunks.len()).map_err(|_| CustodyEnvelopeError::Integrity)?;
+            u32::try_from(chunk_count_u64).map_err(|_| CustodyEnvelopeError::Integrity)?;
         hash_bytes(&mut hasher, &chunk_count.to_be_bytes())?;
         for chunk in &self.chunks {
             hash_bytes(&mut hasher, &chunk.index.to_be_bytes())?;
@@ -426,6 +438,178 @@ impl EncryptedEnvelope {
             .try_finalize()
             .map_err(|_| CustodyEnvelopeError::Integrity)
     }
+
+    /// Encode this envelope into its exact canonical wire byte representation whose SHA-512
+    /// digest equals [`Self::canonical_digest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CustodyEnvelopeError::Integrity`] if any field exceeds LP framing or count bounds.
+    pub fn encode_canonical_bytes(&self) -> Result<Vec<u8>, CustodyEnvelopeError> {
+        let mut out = Vec::new();
+        push_lp(&mut out, ENVELOPE_DIGEST_PREFIX)?;
+        push_lp(&mut out, self.suite.as_str().as_bytes())?;
+        push_lp(&mut out, self.sender_id.as_bytes())?;
+        push_lp(&mut out, self.receiver_id.as_bytes())?;
+        push_lp(&mut out, &self.public_header)?;
+
+        if self.kem_components.len() > MAX_ENVELOPE_KEM_COMPONENTS {
+            return Err(CustodyEnvelopeError::Integrity);
+        }
+        let kem_count = u32::try_from(self.kem_components.len())
+            .map_err(|_| CustodyEnvelopeError::Integrity)?;
+        out.extend_from_slice(&kem_count.to_be_bytes());
+        for comp in &self.kem_components {
+            push_lp(&mut out, comp.algorithm.as_bytes())?;
+            push_lp(&mut out, &comp.ciphertext)?;
+        }
+
+        let chunk_count_u64 =
+            u64::try_from(self.chunks.len()).map_err(|_| CustodyEnvelopeError::Integrity)?;
+        if chunk_count_u64 > MAX_CHUNKS {
+            return Err(CustodyEnvelopeError::Integrity);
+        }
+        let chunk_count =
+            u32::try_from(chunk_count_u64).map_err(|_| CustodyEnvelopeError::Integrity)?;
+        out.extend_from_slice(&chunk_count.to_be_bytes());
+        for chunk in &self.chunks {
+            out.extend_from_slice(&chunk.index.to_be_bytes());
+            out.push(u8::from(chunk.kind == ChunkKind::Final));
+            out.extend_from_slice(&chunk.plaintext_len.to_be_bytes());
+            push_lp(&mut out, &chunk.ciphertext)?;
+            out.extend_from_slice(&chunk.tag);
+        }
+
+        push_lp(&mut out, &self.sender_confirmation_mac)?;
+        Ok(out)
+    }
+
+    /// Decode an [`EncryptedEnvelope`] from its exact canonical wire byte representation produced
+    /// by [`Self::encode_canonical_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CustodyEnvelopeError::Integrity`] on any framing, suite, UTF-8, count-bound,
+    /// chunk-kind, or trailing-byte defect.
+    pub fn decode_canonical_bytes(bytes: &[u8]) -> Result<Self, CustodyEnvelopeError> {
+        let mut offset = 0usize;
+        let prefix = read_lp_slice(bytes, &mut offset)?;
+        if prefix != ENVELOPE_DIGEST_PREFIX {
+            return Err(CustodyEnvelopeError::Integrity);
+        }
+
+        let suite_raw = read_lp_str(bytes, &mut offset)?;
+        let suite = match suite_raw {
+            s if s == EnvelopeSuite::Mne3X25519MlKem768Hqc3.as_str() => {
+                EnvelopeSuite::Mne3X25519MlKem768Hqc3
+            }
+            s if s == EnvelopeSuite::Mne2X25519MlKem768.as_str() => {
+                EnvelopeSuite::Mne2X25519MlKem768
+            }
+            s if s == EnvelopeSuite::Cnsa2MlKem1024Aes256Gcm.as_str() => {
+                EnvelopeSuite::Cnsa2MlKem1024Aes256Gcm
+            }
+            _ => return Err(CustodyEnvelopeError::Integrity),
+        };
+
+        let sender_id = String::from(read_lp_str(bytes, &mut offset)?);
+        let receiver_id = String::from(read_lp_str(bytes, &mut offset)?);
+        let public_header = read_lp_slice(bytes, &mut offset)?.to_vec();
+
+        let kem_count = usize::try_from(read_u32_be(bytes, &mut offset)?)
+            .map_err(|_| CustodyEnvelopeError::Integrity)?;
+        if kem_count > MAX_ENVELOPE_KEM_COMPONENTS {
+            return Err(CustodyEnvelopeError::Integrity);
+        }
+        let mut kem_components = Vec::with_capacity(kem_count);
+        for _ in 0..kem_count {
+            let algorithm = String::from(read_lp_str(bytes, &mut offset)?);
+            let ciphertext = read_lp_slice(bytes, &mut offset)?.to_vec();
+            kem_components.push(KemCiphertextComponent {
+                algorithm,
+                ciphertext,
+            });
+        }
+
+        let chunk_count_u32 = read_u32_be(bytes, &mut offset)?;
+        if u64::from(chunk_count_u32) > MAX_CHUNKS {
+            return Err(CustodyEnvelopeError::Integrity);
+        }
+        let chunk_count =
+            usize::try_from(chunk_count_u32).map_err(|_| CustodyEnvelopeError::Integrity)?;
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for _ in 0..chunk_count {
+            let index = read_u64_be(bytes, &mut offset)?;
+            let kind_byte = read_exact_array::<1>(bytes, &mut offset)?[0];
+            let kind = match kind_byte {
+                0 => ChunkKind::Intermediate,
+                1 => ChunkKind::Final,
+                _ => return Err(CustodyEnvelopeError::Integrity),
+            };
+            let plaintext_len = read_u64_be(bytes, &mut offset)?;
+            let ciphertext = read_lp_slice(bytes, &mut offset)?.to_vec();
+            let tag = read_exact_array::<AEAD_TAG_LEN>(bytes, &mut offset)?;
+            chunks.push(EncryptedChunk {
+                index,
+                kind,
+                plaintext_len,
+                ciphertext,
+                tag,
+            });
+        }
+
+        let sender_confirmation_mac = read_lp_slice(bytes, &mut offset)?.to_vec();
+        if offset != bytes.len() {
+            return Err(CustodyEnvelopeError::Integrity);
+        }
+
+        Ok(Self {
+            suite,
+            sender_id,
+            receiver_id,
+            public_header,
+            kem_components,
+            chunks,
+            sender_confirmation_mac,
+        })
+    }
+}
+
+fn read_exact_array<const N: usize>(
+    input: &[u8],
+    offset: &mut usize,
+) -> Result<[u8; N], CustodyEnvelopeError> {
+    let end = offset
+        .checked_add(N)
+        .ok_or(CustodyEnvelopeError::Integrity)?;
+    let slice = input
+        .get(*offset..end)
+        .ok_or(CustodyEnvelopeError::Integrity)?;
+    let arr: [u8; N] = slice
+        .try_into()
+        .map_err(|_| CustodyEnvelopeError::Integrity)?;
+    *offset = end;
+    Ok(arr)
+}
+
+fn read_u32_be(input: &[u8], offset: &mut usize) -> Result<u32, CustodyEnvelopeError> {
+    Ok(u32::from_be_bytes(read_exact_array::<4>(input, offset)?))
+}
+
+fn read_u64_be(input: &[u8], offset: &mut usize) -> Result<u64, CustodyEnvelopeError> {
+    Ok(u64::from_be_bytes(read_exact_array::<8>(input, offset)?))
+}
+
+fn read_lp_slice<'a>(
+    input: &'a [u8],
+    offset: &mut usize,
+) -> Result<&'a [u8], CustodyEnvelopeError> {
+    read_lp_at(input, offset).map_err(|_| CustodyEnvelopeError::Integrity)
+}
+
+fn read_lp_str<'a>(input: &'a [u8], offset: &mut usize) -> Result<&'a str, CustodyEnvelopeError> {
+    let bytes = read_lp_slice(input, offset)?;
+    core::str::from_utf8(bytes).map_err(|_| CustodyEnvelopeError::Integrity)
 }
 
 /// Validate a single shared secret for `algorithm`, rejecting empty secrets, standardized length
@@ -523,38 +707,38 @@ pub(crate) fn combine_mne01_shared_secret(
     let mut secret_buf = SecretVec::with_exact_capacity(total_len);
     secret_buf
         .try_push_lp(MNE_COMBINER_DOMAIN)
-        .map_err(|()| CustodyEnvelopeError::Integrity)?;
+        .map_err(|_| CustodyEnvelopeError::Integrity)?;
 
     secret_buf
         .try_extend_from_slice(&count_be)
-        .map_err(|()| CustodyEnvelopeError::Integrity)?;
+        .map_err(|_| CustodyEnvelopeError::Integrity)?;
     for ss in shared_secrets {
         secret_buf
             .try_push_lp(ss)
-            .map_err(|()| CustodyEnvelopeError::Integrity)?;
+            .map_err(|_| CustodyEnvelopeError::Integrity)?;
     }
 
     secret_buf
         .try_extend_from_slice(&count_be)
-        .map_err(|()| CustodyEnvelopeError::Integrity)?;
+        .map_err(|_| CustodyEnvelopeError::Integrity)?;
     for ct in ciphertexts {
         secret_buf
             .try_push_lp(ct)
-            .map_err(|()| CustodyEnvelopeError::Integrity)?;
+            .map_err(|_| CustodyEnvelopeError::Integrity)?;
     }
 
     secret_buf
         .try_extend_from_slice(&count_be)
-        .map_err(|()| CustodyEnvelopeError::Integrity)?;
+        .map_err(|_| CustodyEnvelopeError::Integrity)?;
     for ek in encapsulation_keys {
         secret_buf
             .try_push_lp(ek)
-            .map_err(|()| CustodyEnvelopeError::Integrity)?;
+            .map_err(|_| CustodyEnvelopeError::Integrity)?;
     }
 
     secret_buf
         .try_push_lp(context_transcript)
-        .map_err(|()| CustodyEnvelopeError::Integrity)?;
+        .map_err(|_| CustodyEnvelopeError::Integrity)?;
 
     let mut combined = SecretBytes::from_array([0u8; 64]);
     sha3_512_into(secret_buf.as_slice(), combined.as_mut_array());
@@ -1132,7 +1316,7 @@ pub fn open_envelope(
         }
         plaintext
             .try_extend_from_slice(chunk_plain.as_slice())
-            .map_err(|()| CustodyEnvelopeError::Integrity)?;
+            .map_err(|_| CustodyEnvelopeError::Integrity)?;
     }
     let _chunk_count = tracker
         .finish()
@@ -3508,6 +3692,246 @@ mod tests {
             Some(CustodyEnvelopeError::Integrity)
         );
         assert_eq!(bad_cnsa_decap_ss.decap_calls(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_envelope_encode_decode_matches_digest_and_rejects_corruption()
+    -> Result<(), CustodyEnvelopeError> {
+        let aead = DeterministicTestAead;
+        for suite in EnvelopeSuite::ALL {
+            let (pks, _sks, kems) = suite_setup(suite);
+            let kem_refs: Vec<&dyn KemComponent> =
+                kems.iter().map(|k| k as &dyn KemComponent).collect();
+            let env = seal_envelope(
+                suite,
+                "sender-canonical",
+                "receiver-canonical",
+                b"public-hdr-bytes",
+                &pks,
+                &kem_refs,
+                &aead,
+                b"multi-chunk canonical serialization payload",
+                16,
+            )?;
+            let encoded = env.encode_canonical_bytes()?;
+            let digest_from_stream = env.canonical_digest()?;
+            let digest_from_bytes =
+                try_sha512(&encoded).map_err(|_| CustodyEnvelopeError::Integrity)?;
+            assert_eq!(digest_from_stream, digest_from_bytes);
+
+            let decoded = EncryptedEnvelope::decode_canonical_bytes(&encoded)?;
+            assert_eq!(decoded, env);
+            assert_eq!(decoded.canonical_digest()?, digest_from_stream);
+
+            // Trailing byte rejected.
+            let mut trailing = encoded.clone();
+            trailing.push(0x00);
+            assert_eq!(
+                EncryptedEnvelope::decode_canonical_bytes(&trailing),
+                Err(CustodyEnvelopeError::Integrity)
+            );
+            // Truncated buffer rejected.
+            assert_eq!(
+                EncryptedEnvelope::decode_canonical_bytes(&encoded[..encoded.len() - 1]),
+                Err(CustodyEnvelopeError::Integrity)
+            );
+        }
+
+        // Corrupted prefix, unknown suite, invalid chunk kind, invalid UTF-8, and over-limit KEM count rejected.
+        let (pks, _sks, kems) = suite_setup(EnvelopeSuite::Mne3X25519MlKem768Hqc3);
+        let kem_refs: Vec<&dyn KemComponent> =
+            kems.iter().map(|k| k as &dyn KemComponent).collect();
+        let env = seal_envelope(
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+            "s",
+            "r",
+            b"h",
+            &pks,
+            &kem_refs,
+            &aead,
+            b"p",
+            16,
+        )?;
+        let mut bad_prefix = env.encode_canonical_bytes()?;
+        bad_prefix[5] ^= 0xFF;
+        assert_eq!(
+            EncryptedEnvelope::decode_canonical_bytes(&bad_prefix),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+
+        let mut bad_suite = Vec::new();
+        push_lp(&mut bad_suite, ENVELOPE_DIGEST_PREFIX)?;
+        push_lp(&mut bad_suite, b"unknown-suite")?;
+        assert_eq!(
+            EncryptedEnvelope::decode_canonical_bytes(&bad_suite),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+
+        let mut bad_utf8 = Vec::new();
+        push_lp(&mut bad_utf8, ENVELOPE_DIGEST_PREFIX)?;
+        push_lp(&mut bad_utf8, &[0xFF, 0xFE])?;
+        assert_eq!(
+            EncryptedEnvelope::decode_canonical_bytes(&bad_utf8),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+
+        let mut too_many_kems = Vec::new();
+        push_lp(&mut too_many_kems, ENVELOPE_DIGEST_PREFIX)?;
+        push_lp(
+            &mut too_many_kems,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3.as_str().as_bytes(),
+        )?;
+        push_lp(&mut too_many_kems, b"s")?;
+        push_lp(&mut too_many_kems, b"r")?;
+        push_lp(&mut too_many_kems, b"h")?;
+        too_many_kems.extend_from_slice(&17_u32.to_be_bytes());
+        assert_eq!(
+            EncryptedEnvelope::decode_canonical_bytes(&too_many_kems),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+
+        let mut bad_chunk_kind = Vec::new();
+        push_lp(&mut bad_chunk_kind, ENVELOPE_DIGEST_PREFIX)?;
+        push_lp(
+            &mut bad_chunk_kind,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3.as_str().as_bytes(),
+        )?;
+        push_lp(&mut bad_chunk_kind, b"s")?;
+        push_lp(&mut bad_chunk_kind, b"r")?;
+        push_lp(&mut bad_chunk_kind, b"h")?;
+        bad_chunk_kind.extend_from_slice(&0_u32.to_be_bytes());
+        bad_chunk_kind.extend_from_slice(&1_u32.to_be_bytes());
+        bad_chunk_kind.extend_from_slice(&0_u64.to_be_bytes());
+        bad_chunk_kind.push(2);
+        assert_eq!(
+            EncryptedEnvelope::decode_canonical_bytes(&bad_chunk_kind),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+
+        let mut too_many_chunks = Vec::new();
+        push_lp(&mut too_many_chunks, ENVELOPE_DIGEST_PREFIX)?;
+        push_lp(
+            &mut too_many_chunks,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3.as_str().as_bytes(),
+        )?;
+        push_lp(&mut too_many_chunks, b"s")?;
+        push_lp(&mut too_many_chunks, b"r")?;
+        push_lp(&mut too_many_chunks, b"h")?;
+        too_many_chunks.extend_from_slice(&0_u32.to_be_bytes());
+        let over_chunks =
+            u32::try_from(MAX_CHUNKS + 1).map_err(|_| CustodyEnvelopeError::Integrity)?;
+        too_many_chunks.extend_from_slice(&over_chunks.to_be_bytes());
+        assert_eq!(
+            EncryptedEnvelope::decode_canonical_bytes(&too_many_chunks),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+
+        let mut over_lp = Vec::new();
+        let over_len =
+            u32::try_from(MAX_LP_LEN + 1).map_err(|_| CustodyEnvelopeError::Integrity)?;
+        over_lp.extend_from_slice(&over_len.to_be_bytes());
+        assert_eq!(
+            EncryptedEnvelope::decode_canonical_bytes(&over_lp),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+
+        // Exact boundary counts (16 KEM components, `MAX_CHUNKS`, `MAX_LP_LEN`) are accepted.
+        let mut exact_kems = Vec::new();
+        push_lp(&mut exact_kems, ENVELOPE_DIGEST_PREFIX)?;
+        push_lp(
+            &mut exact_kems,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3.as_str().as_bytes(),
+        )?;
+        push_lp(&mut exact_kems, b"s")?;
+        push_lp(&mut exact_kems, b"r")?;
+        push_lp(&mut exact_kems, b"h")?;
+        exact_kems.extend_from_slice(&16_u32.to_be_bytes());
+        for _ in 0..16usize {
+            push_lp(&mut exact_kems, b"alg")?;
+            push_lp(&mut exact_kems, b"ct")?;
+        }
+        exact_kems.extend_from_slice(&0_u32.to_be_bytes());
+        push_lp(&mut exact_kems, b"mac")?;
+        let decoded_exact_kems = EncryptedEnvelope::decode_canonical_bytes(&exact_kems)?;
+        assert_eq!(
+            decoded_exact_kems.kem_components.len(),
+            MAX_ENVELOPE_KEM_COMPONENTS
+        );
+        // Exact boundary passes both canonical encoding and digest; exceeding the cap fails closed
+        // identically across canonical encoding and digest.
+        assert_eq!(decoded_exact_kems.encode_canonical_bytes()?, exact_kems);
+        let _ = decoded_exact_kems.canonical_digest()?;
+        let mut over_kems_env = decoded_exact_kems;
+        over_kems_env.kem_components.push(KemCiphertextComponent {
+            algorithm: String::from("alg"),
+            ciphertext: b"ct".to_vec(),
+        });
+        assert_eq!(
+            over_kems_env.encode_canonical_bytes(),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+        assert_eq!(
+            over_kems_env.canonical_digest(),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+
+        let mut exact_chunks = Vec::new();
+        push_lp(&mut exact_chunks, ENVELOPE_DIGEST_PREFIX)?;
+        push_lp(
+            &mut exact_chunks,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3.as_str().as_bytes(),
+        )?;
+        push_lp(&mut exact_chunks, b"s")?;
+        push_lp(&mut exact_chunks, b"r")?;
+        push_lp(&mut exact_chunks, b"h")?;
+        exact_chunks.extend_from_slice(&0_u32.to_be_bytes());
+        let exact_chunk_count =
+            u32::try_from(MAX_CHUNKS).map_err(|_| CustodyEnvelopeError::Integrity)?;
+        exact_chunks.extend_from_slice(&exact_chunk_count.to_be_bytes());
+        for idx in 0..MAX_CHUNKS {
+            exact_chunks.extend_from_slice(&idx.to_be_bytes());
+            exact_chunks.push(u8::from(idx + 1 == MAX_CHUNKS));
+            exact_chunks.extend_from_slice(&0_u64.to_be_bytes());
+            push_lp(&mut exact_chunks, b"")?;
+            exact_chunks.extend_from_slice(&[0u8; AEAD_TAG_LEN]);
+        }
+        push_lp(&mut exact_chunks, b"mac")?;
+        let decoded_exact_chunks = EncryptedEnvelope::decode_canonical_bytes(&exact_chunks)?;
+        assert_eq!(
+            u64::try_from(decoded_exact_chunks.chunks.len())
+                .map_err(|_| CustodyEnvelopeError::Integrity)?,
+            MAX_CHUNKS
+        );
+        assert_eq!(decoded_exact_chunks.encode_canonical_bytes()?, exact_chunks);
+        let _ = decoded_exact_chunks.canonical_digest()?;
+        let mut over_chunks_env = decoded_exact_chunks;
+        over_chunks_env.chunks.push(EncryptedChunk {
+            index: MAX_CHUNKS,
+            kind: ChunkKind::Final,
+            plaintext_len: 0,
+            ciphertext: Vec::new(),
+            tag: [0u8; AEAD_TAG_LEN],
+        });
+        assert_eq!(
+            over_chunks_env.encode_canonical_bytes(),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+        assert_eq!(
+            over_chunks_env.canonical_digest(),
+            Err(CustodyEnvelopeError::Integrity)
+        );
+
+        let mut exact_lp_buf = Vec::with_capacity(4 + MAX_LP_LEN);
+        let exact_lp_len =
+            u32::try_from(MAX_LP_LEN).map_err(|_| CustodyEnvelopeError::Integrity)?;
+        exact_lp_buf.extend_from_slice(&exact_lp_len.to_be_bytes());
+        exact_lp_buf.resize(4 + MAX_LP_LEN, 0x5A);
+        let mut lp_offset = 0usize;
+        let exact_lp_slice = read_lp_slice(&exact_lp_buf, &mut lp_offset)?;
+        assert_eq!(exact_lp_slice.len(), MAX_LP_LEN);
+        assert_eq!(lp_offset, 4 + MAX_LP_LEN);
 
         Ok(())
     }
