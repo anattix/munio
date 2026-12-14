@@ -111,3 +111,44 @@ pub mod hierarchy;
 pub mod identity;
 pub mod ports;
 pub mod tenant;
+
+const fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    let (blocks, mut tail) = bytes.as_chunks::<8>();
+    let (mut quads, mut rem_blocks) = blocks.as_chunks::<4>();
+    while let Some((q, rest)) = quads.split_first() {
+        hash ^= u64::from_le_bytes(q[0])
+            ^ u64::from_le_bytes(q[1]).rotate_left(13)
+            ^ u64::from_le_bytes(q[2]).rotate_left(29)
+            ^ u64::from_le_bytes(q[3]).rotate_left(47);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        quads = rest;
+    }
+    while let Some((b, rest)) = rem_blocks.split_first() {
+        hash ^= u64::from_le_bytes(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        rem_blocks = rest;
+    }
+    while let Some((&b, rest)) = tail.split_first() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        tail = rest;
+    }
+    hash ^= 0xff;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+/// Deterministic compile-time source fingerprint computed over `munio-tenancy` crate sources
+/// (without a `build.rs` build script, which workspace custody-seal policy forbids) so integration
+/// compile-fail tests bind exclusively to the current build's `munio_tenancy` artifact.
+#[doc(hidden)]
+pub const __MUNIO_TENANCY_SOURCE_FINGERPRINT: u64 = {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    hash = fnv1a_64_update(hash, include_bytes!("../Cargo.toml"));
+    hash = fnv1a_64_update(hash, include_bytes!("break_glass.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("error.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("hierarchy.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("identity.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("lib.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("ports.rs"));
+    fnv1a_64_update(hash, include_bytes!("tenant.rs"))
+};

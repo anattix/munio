@@ -1,10 +1,14 @@
-//! Diagnostic-checked compile-fail verification for private type representations on stable Rust.
+//! Diagnostic-checked compile-fail verification for private type representations and crate-only
+//! constructors on stable Rust.
 //!
-//! Rustdoc `compile_fail` error-code checking is nightly-gated, so these integration tests invoke
-//! `rustc --emit=metadata` directly against the compiled `munio_tenancy` artifact in the Cargo
-//! `deps/` directory: first verifying a positive control compiles cleanly, then asserting the exact
-//! compiler diagnostic codes (`E0423` for private tuple construction and `E0616` for private field
-//! access).
+//! Rustdoc `compile_fail` error-code checking is nightly-gated, and workspace custody-seal policy
+//! forbids `build.rs` build scripts on workspace crates. These integration tests therefore:
+//! 1. Resolve `rustc` deterministically from `RUSTC`, or else the sibling `rustc` beside Cargo's
+//!    `CARGO` binary (matching its toolchain directory rather than an ambient `PATH` lookup).
+//! 2. Compute an independent compile-time FNV-1a fingerprint over `munio-tenancy`'s crate sources
+//!    and verify every candidate `libmunio_tenancy` artifact against
+//!    `munio_tenancy::__MUNIO_TENANCY_SOURCE_FINGERPRINT` at compile time (never using file
+//!    modification times).
 
 use std::env;
 use std::ffi::OsString;
@@ -12,9 +16,45 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    let (blocks, mut tail) = bytes.as_chunks::<8>();
+    let (mut quads, mut rem_blocks) = blocks.as_chunks::<4>();
+    while let Some((q, rest)) = quads.split_first() {
+        hash ^= u64::from_le_bytes(q[0])
+            ^ u64::from_le_bytes(q[1]).rotate_left(13)
+            ^ u64::from_le_bytes(q[2]).rotate_left(29)
+            ^ u64::from_le_bytes(q[3]).rotate_left(47);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        quads = rest;
+    }
+    while let Some((b, rest)) = rem_blocks.split_first() {
+        hash ^= u64::from_le_bytes(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        rem_blocks = rest;
+    }
+    while let Some((&b, rest)) = tail.split_first() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        tail = rest;
+    }
+    hash ^= 0xff;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+const EXPECTED_SOURCE_FINGERPRINT: u64 = {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    hash = fnv1a_64_update(hash, include_bytes!("../Cargo.toml"));
+    hash = fnv1a_64_update(hash, include_bytes!("../src/break_glass.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("../src/error.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("../src/hierarchy.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("../src/identity.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("../src/lib.rs"));
+    hash = fnv1a_64_update(hash, include_bytes!("../src/ports.rs"));
+    fnv1a_64_update(hash, include_bytes!("../src/tenant.rs"))
+};
 
 struct TempDirGuard {
     path: PathBuf,
@@ -44,13 +84,33 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn rustc_bin() -> OsString {
-    env::var_os("RUSTC")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| OsString::from("rustc"))
+fn sibling_rustc_for_cargo(cargo_path: &Path) -> Option<PathBuf> {
+    let bin_dir = cargo_path.parent()?;
+    let rustc_name = match cargo_path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("rustc.{ext}"),
+        _ => "rustc".to_owned(),
+    };
+    let candidate = bin_dir.join(rustc_name);
+    candidate.is_file().then_some(candidate)
 }
 
-fn collect_rlibs_in_dir(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
+fn resolve_rustc_bin(env_rustc: Option<OsString>, env_cargo: Option<OsString>) -> OsString {
+    if let Some(path) = env_rustc.filter(|v| !v.is_empty()) {
+        return path;
+    }
+    if let Some(cargo_path) = env_cargo.filter(|v| !v.is_empty())
+        && let Some(sibling) = sibling_rustc_for_cargo(Path::new(&cargo_path))
+    {
+        return sibling.into_os_string();
+    }
+    OsString::from("rustc")
+}
+
+fn rustc_bin() -> OsString {
+    resolve_rustc_bin(env::var_os("RUSTC"), env::var_os("CARGO"))
+}
+
+fn collect_rlibs_in_dir(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
@@ -64,11 +124,7 @@ fn collect_rlibs_in_dir(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
             || file_name == "libmunio_tenancy.rlib")
             && file_name.ends_with(".rlib");
         if is_tenancy_rlib {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            out.push((mtime, path));
+            out.push(path);
         }
     }
 }
@@ -110,9 +166,8 @@ fn candidate_rlibs() -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
         let mut rlibs = Vec::new();
         collect_rlibs_in_dir(&dir, &mut rlibs);
         if !rlibs.is_empty() {
-            rlibs.sort_by_key(|left| std::cmp::Reverse(left.0));
-            let paths = rlibs.into_iter().map(|(_, path)| path).collect();
-            return Ok((vec![dir], paths));
+            rlibs.sort();
+            return Ok((vec![dir], rlibs));
         }
     }
 
@@ -149,9 +204,9 @@ fn candidate_rlibs() -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
             }
         }
         if !rlibs.is_empty() {
-            rlibs.sort_by_key(|left| std::cmp::Reverse(left.0));
-            let paths = rlibs.into_iter().map(|(_, path)| path).collect();
-            return Ok((deps_dirs, paths));
+            deps_dirs.sort();
+            rlibs.sort();
+            return Ok((deps_dirs, rlibs));
         }
     }
 
@@ -162,6 +217,7 @@ fn candidate_rlibs() -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
 }
 
 fn compile_metadata_snippet(
+    rustc: &OsString,
     deps_dirs: &[PathBuf],
     rlib: &Path,
     tmp_dir: &Path,
@@ -175,7 +231,7 @@ fn compile_metadata_snippet(
     let mut extern_arg = OsString::from("munio_tenancy=");
     extern_arg.push(rlib.as_os_str());
 
-    let mut cmd = Command::new(rustc_bin());
+    let mut cmd = Command::new(rustc);
     cmd.arg("--crate-type")
         .arg("lib")
         .arg("--crate-name")
@@ -198,101 +254,320 @@ fn compile_metadata_snippet(
         .map_err(|err| format!("failed to invoke rustc: {err}"))
 }
 
-#[test]
-fn ip_prefix_privacy_is_enforced_with_expected_rustc_diagnostics() -> Result<(), String> {
-    let (deps_dirs, rlibs) = candidate_rlibs()?;
-    let tmp = TempDirGuard::new("munio-tenancy-privacy")?;
-
-    let positive_control = r#"
+fn fingerprint_positive_control_snippet(expected_fingerprint: u64) -> String {
+    format!(
+        r#"
 use munio_tenancy::error::TenancyError;
 use munio_tenancy::hierarchy::IpPrefix;
 
-pub fn parse_valid_prefix() -> Result<IpPrefix, TenancyError> {
-    IpPrefix::parse("10.20.0.0/16")
-}
-"#;
+const _: () = assert!(
+    munio_tenancy::__MUNIO_TENANCY_SOURCE_FINGERPRINT == {expected_fingerprint}_u64,
+    "stale munio_tenancy rlib source fingerprint mismatch",
+);
 
-    let mut verified_rlib: Option<PathBuf> = None;
-    let mut last_positive_stderr = String::new();
-    for rlib in &rlibs {
+pub fn parse_valid_prefix() -> Result<IpPrefix, TenancyError> {{
+    IpPrefix::parse("10.20.0.0/16")
+}}
+"#
+    )
+}
+
+fn select_current_build_rlibs(
+    rustc: &OsString,
+    deps_dirs: &[PathBuf],
+    candidates: &[PathBuf],
+    tmp_dir: &Path,
+    expected_fingerprint: u64,
+) -> Result<Vec<PathBuf>, String> {
+    let positive_control = fingerprint_positive_control_snippet(expected_fingerprint);
+    let mut matched = Vec::new();
+    let mut last_stderr = String::new();
+    for (idx, rlib) in candidates.iter().enumerate() {
         let out = compile_metadata_snippet(
-            &deps_dirs,
+            rustc,
+            deps_dirs,
             rlib,
-            tmp.path(),
-            "ip_prefix_positive_control",
-            positive_control,
+            tmp_dir,
+            &format!("munio_tenancy_probe_{idx}"),
+            &positive_control,
         )?;
         if out.status.success() {
-            verified_rlib = Some(rlib.clone());
-            break;
+            matched.push(rlib.clone());
+        } else {
+            last_stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         }
-        last_positive_stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     }
 
-    let rlib = verified_rlib.ok_or_else(|| {
-        format!(
-            "positive control failed to compile against any libmunio_tenancy rlib ({} tried); last stderr:\n{last_positive_stderr}",
-            rlibs.len()
-        )
-    })?;
+    if matched.is_empty() {
+        return Err(format!(
+            "positive control with source fingerprint {expected_fingerprint:#018x} failed against all {} candidate rlib(s); last stderr:\n{last_stderr}",
+            candidates.len()
+        ));
+    }
+    Ok(matched)
+}
 
-    // Negative control 1: direct tuple construction must fail specifically with E0423.
-    let tuple_ctor_snippet = r#"
+#[test]
+fn linked_crate_source_fingerprint_matches_current_tree() {
+    assert_eq!(
+        munio_tenancy::__MUNIO_TENANCY_SOURCE_FINGERPRINT,
+        EXPECTED_SOURCE_FINGERPRINT,
+        "linked munio_tenancy library must match current source tree fingerprint"
+    );
+}
+
+#[test]
+fn resolve_rustc_bin_prefers_explicit_env_then_cargo_sibling_toolchain() -> Result<(), String> {
+    let tmp = TempDirGuard::new("munio-tenancy-rustc-resolve")?;
+    let unix_dir = tmp.path().join("unix-bin");
+    let win_dir = tmp.path().join("win-bin");
+    let orphan_dir = tmp.path().join("orphan-bin");
+    fs::create_dir_all(&unix_dir).map_err(|err| format!("mkdir unix-bin failed: {err}"))?;
+    fs::create_dir_all(&win_dir).map_err(|err| format!("mkdir win-bin failed: {err}"))?;
+    fs::create_dir_all(&orphan_dir).map_err(|err| format!("mkdir orphan-bin failed: {err}"))?;
+
+    let unix_cargo = unix_dir.join("cargo");
+    let unix_rustc = unix_dir.join("rustc");
+    fs::write(&unix_cargo, b"").map_err(|err| format!("write unix cargo failed: {err}"))?;
+    fs::write(&unix_rustc, b"").map_err(|err| format!("write unix rustc failed: {err}"))?;
+
+    let win_cargo = win_dir.join("cargo.exe");
+    let win_rustc = win_dir.join("rustc.exe");
+    fs::write(&win_cargo, b"").map_err(|err| format!("write win cargo failed: {err}"))?;
+    fs::write(&win_rustc, b"").map_err(|err| format!("write win rustc failed: {err}"))?;
+
+    let orphan_cargo = orphan_dir.join("cargo");
+    fs::write(&orphan_cargo, b"").map_err(|err| format!("write orphan cargo failed: {err}"))?;
+
+    // Explicit RUSTC takes precedence over CARGO sibling.
+    assert_eq!(
+        resolve_rustc_bin(
+            Some(OsString::from("/explicit/toolchain/rustc")),
+            Some(unix_cargo.clone().into_os_string()),
+        ),
+        OsString::from("/explicit/toolchain/rustc")
+    );
+    // Empty RUSTC falls through to sibling rustc beside CARGO.
+    assert_eq!(
+        resolve_rustc_bin(Some(OsString::new()), Some(unix_cargo.into_os_string())),
+        unix_rustc.into_os_string()
+    );
+    // Windows `.exe` extension is preserved when resolving sibling rustc.
+    assert_eq!(
+        resolve_rustc_bin(None, Some(win_cargo.into_os_string())),
+        win_rustc.into_os_string()
+    );
+    // Missing sibling rustc falls back to `"rustc"`.
+    assert_eq!(
+        resolve_rustc_bin(None, Some(orphan_cargo.into_os_string())),
+        OsString::from("rustc")
+    );
+    assert_eq!(
+        resolve_rustc_bin(None, Some(OsString::new())),
+        OsString::from("rustc")
+    );
+    assert_eq!(resolve_rustc_bin(None, None), OsString::from("rustc"));
+    Ok(())
+}
+
+#[test]
+fn stale_artifact_with_mismatched_source_fingerprint_is_rejected_regardless_of_order()
+-> Result<(), String> {
+    let rustc = rustc_bin();
+    let (deps_dirs, real_rlibs) = candidate_rlibs()?;
+    let tmp = TempDirGuard::new("munio-tenancy-stale-rlib")?;
+    let stale_fingerprint = EXPECTED_SOURCE_FINGERPRINT.wrapping_add(1);
+
+    // Synthesize a stale `libmunio_tenancy` rlib compiled by the SAME compiler version (so no
+    // E0514 occurs), exposing the same public module shape but an older source fingerprint.
+    let stale_src = tmp.path().join("stale_munio_tenancy.rs");
+    let stale_rlib = tmp.path().join("libmunio_tenancy-0000000000000000.rlib");
+    fs::write(
+        &stale_src,
+        format!(
+            r#"
+pub const __MUNIO_TENANCY_SOURCE_FINGERPRINT: u64 = {stale_fingerprint}_u64;
+pub mod error {{
+    pub struct TenancyError;
+}}
+pub mod hierarchy {{
+    use crate::error::TenancyError;
+    pub struct IpPrefix;
+    impl IpPrefix {{
+        pub fn parse(_: &str) -> Result<Self, TenancyError> {{
+            Ok(Self)
+        }}
+    }}
+}}
+"#
+        ),
+    )
+    .map_err(|err| format!("failed to write stale fixture: {err}"))?;
+
+    let build_stale = Command::new(&rustc)
+        .arg("--crate-type")
+        .arg("rlib")
+        .arg("--crate-name")
+        .arg("munio_tenancy")
+        .arg("--edition")
+        .arg("2024")
+        .arg("-o")
+        .arg(&stale_rlib)
+        .arg(&stale_src)
+        .output()
+        .map_err(|err| format!("failed to compile stale fixture rlib: {err}"))?;
+    if !build_stale.status.success() {
+        return Err(format!(
+            "failed to compile stale fixture rlib:\n{}",
+            String::from_utf8_lossy(&build_stale.stderr)
+        ));
+    }
+
+    // Even if the stale artifact is newer and listed FIRST, selection MUST reject it and choose
+    // only real artifacts matching `EXPECTED_SOURCE_FINGERPRINT`.
+    let mut candidates = vec![stale_rlib.clone()];
+    candidates.extend(real_rlibs);
+    let selected = select_current_build_rlibs(
+        &rustc,
+        &deps_dirs,
+        &candidates,
+        tmp.path(),
+        EXPECTED_SOURCE_FINGERPRINT,
+    )?;
+    assert!(
+        !selected.is_empty(),
+        "selector must find at least one current-build rlib"
+    );
+    assert!(
+        !selected.contains(&stale_rlib),
+        "selector must never accept a stale rlib with a mismatched source fingerprint"
+    );
+
+    // If ONLY the stale artifact is present, selection MUST fail closed.
+    let stale_only = select_current_build_rlibs(
+        &rustc,
+        &deps_dirs,
+        std::slice::from_ref(&stale_rlib),
+        tmp.path(),
+        EXPECTED_SOURCE_FINGERPRINT,
+    );
+    assert!(
+        stale_only.is_err(),
+        "stale-only candidate set must fail closed on source fingerprint mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+fn ip_prefix_and_binding_builder_privacy_enforced_with_expected_rustc_diagnostics()
+-> Result<(), String> {
+    let rustc = rustc_bin();
+    let (deps_dirs, rlibs) = candidate_rlibs()?;
+    let tmp = TempDirGuard::new("munio-tenancy-privacy")?;
+    let matched_rlibs = select_current_build_rlibs(
+        &rustc,
+        &deps_dirs,
+        &rlibs,
+        tmp.path(),
+        EXPECTED_SOURCE_FINGERPRINT,
+    )?;
+
+    for (idx, rlib) in matched_rlibs.iter().enumerate() {
+        // Negative control 1: direct tuple construction must fail specifically with E0423.
+        let tuple_ctor_snippet = r#"
 use munio_tenancy::hierarchy::IpPrefix;
 
 pub fn construct_raw_prefix() {
     let _ = IpPrefix(loop {});
 }
 "#;
-    let ctor_out = compile_metadata_snippet(
-        &deps_dirs,
-        &rlib,
-        tmp.path(),
-        "ip_prefix_private_ctor",
-        tuple_ctor_snippet,
-    )?;
-    let ctor_stderr = String::from_utf8_lossy(&ctor_out.stderr);
-    assert!(
-        !ctor_out.status.success(),
-        "direct IpPrefix tuple construction unexpectedly compiled"
-    );
-    assert!(
-        ctor_stderr.contains("error[E0423]"),
-        "expected rustc diagnostic E0423 for private tuple construction, got:\n{ctor_stderr}"
-    );
-    assert!(
-        ctor_stderr.contains("IpPrefix"),
-        "expected E0423 diagnostic to reference IpPrefix, got:\n{ctor_stderr}"
-    );
+        let ctor_out = compile_metadata_snippet(
+            &rustc,
+            &deps_dirs,
+            rlib,
+            tmp.path(),
+            &format!("ip_prefix_private_ctor_{idx}"),
+            tuple_ctor_snippet,
+        )?;
+        let ctor_stderr = String::from_utf8_lossy(&ctor_out.stderr);
+        assert!(
+            !ctor_out.status.success(),
+            "direct IpPrefix tuple construction unexpectedly compiled against {}",
+            rlib.display()
+        );
+        assert!(
+            ctor_stderr.contains("error[E0423]"),
+            "expected rustc diagnostic E0423 for private tuple construction, got:\n{ctor_stderr}"
+        );
+        assert!(
+            ctor_stderr.contains("IpPrefix"),
+            "expected E0423 diagnostic to reference IpPrefix, got:\n{ctor_stderr}"
+        );
 
-    // Negative control 2: private field `.0` access must fail specifically with E0616.
-    let field_access_snippet = r#"
+        // Negative control 2: private field `.0` access must fail specifically with E0616.
+        let field_access_snippet = r#"
 use munio_tenancy::hierarchy::IpPrefix;
 
 pub fn leak_private_field(prefix: IpPrefix) {
     let _ = prefix.0;
 }
 "#;
-    let field_out = compile_metadata_snippet(
-        &deps_dirs,
-        &rlib,
-        tmp.path(),
-        "ip_prefix_private_field",
-        field_access_snippet,
-    )?;
-    let field_stderr = String::from_utf8_lossy(&field_out.stderr);
-    assert!(
-        !field_out.status.success(),
-        "private IpPrefix.0 field access unexpectedly compiled"
-    );
-    assert!(
-        field_stderr.contains("error[E0616]"),
-        "expected rustc diagnostic E0616 for private field access, got:\n{field_stderr}"
-    );
-    assert!(
-        field_stderr.contains("IpPrefix"),
-        "expected E0616 diagnostic to reference IpPrefix, got:\n{field_stderr}"
-    );
+        let field_out = compile_metadata_snippet(
+            &rustc,
+            &deps_dirs,
+            rlib,
+            tmp.path(),
+            &format!("ip_prefix_private_field_{idx}"),
+            field_access_snippet,
+        )?;
+        let field_stderr = String::from_utf8_lossy(&field_out.stderr);
+        assert!(
+            !field_out.status.success(),
+            "private IpPrefix.0 field access unexpectedly compiled against {}",
+            rlib.display()
+        );
+        assert!(
+            field_stderr.contains("error[E0616]"),
+            "expected rustc diagnostic E0616 for private field access, got:\n{field_stderr}"
+        );
+        assert!(
+            field_stderr.contains("IpPrefix"),
+            "expected E0616 diagnostic to reference IpPrefix, got:\n{field_stderr}"
+        );
+
+        // Negative control 3: crate-internal `PrincipalBinding::with_break_glass_permissions` must
+        // fail specifically with E0624 outside `munio_tenancy`.
+        let builder_access_snippet = r#"
+use munio_tenancy::break_glass::BreakGlassPermissions;
+use munio_tenancy::identity::PrincipalBinding;
+
+pub fn mutate_without_revision(binding: PrincipalBinding) {
+    let _ = binding.with_break_glass_permissions(BreakGlassPermissions::INITIATOR);
+}
+"#;
+        let builder_out = compile_metadata_snippet(
+            &rustc,
+            &deps_dirs,
+            rlib,
+            tmp.path(),
+            &format!("principal_binding_private_builder_{idx}"),
+            builder_access_snippet,
+        )?;
+        let builder_stderr = String::from_utf8_lossy(&builder_out.stderr);
+        assert!(
+            !builder_out.status.success(),
+            "crate-internal PrincipalBinding::with_break_glass_permissions unexpectedly compiled against {}",
+            rlib.display()
+        );
+        assert!(
+            builder_stderr.contains("error[E0624]"),
+            "expected rustc diagnostic E0624 for crate-internal builder access, got:\n{builder_stderr}"
+        );
+        assert!(
+            builder_stderr.contains("with_break_glass_permissions"),
+            "expected E0624 diagnostic to reference with_break_glass_permissions, got:\n{builder_stderr}"
+        );
+    }
 
     Ok(())
 }

@@ -694,19 +694,28 @@ impl ResolverRlsDdl {
         &self.permissive_select_policy
     }
 
-    /// Return a fail-closed PostgreSQL catalog verification query confirming that both
-    /// [`Self::resolver_role`] and [`Self::app_role`] exist in `pg_catalog.pg_roles`, neither
-    /// holds `SUPERUSER` or `BYPASSRLS`, and neither inherits membership in the other via
-    /// `pg_has_role(..., 'MEMBER')`.
+    /// Return a fail-closed PostgreSQL catalog verification query confirming that:
+    /// - both [`Self::resolver_role`] and [`Self::app_role`] exist in `pg_catalog.pg_roles`,
+    /// - the schema-qualified protected table (`schema.table`, `relkind IN ('r', 'p')`) exists in
+    ///   `pg_catalog.pg_class`,
+    /// - neither role directly holds `SUPERUSER` or `BYPASSRLS`,
+    /// - neither role holds direct or indirect membership (`pg_catalog.pg_has_role(..., 'MEMBER')`)
+    ///   in the other role or in any role holding `rolsuper` or `rolbypassrls`, and
+    /// - neither role owns the protected table (`pg_class.relowner`) or holds direct or indirect
+    ///   membership in the protected table's owner role.
     ///
-    /// Storage adapters should execute this startup/migration preflight and fail closed unless
-    /// `role_posture_valid` evaluates to `true`.
+    /// Role and relation OIDs are joined from `pg_catalog` and wrapped in `COALESCE(..., false)`
+    /// so missing roles or tables evaluate deterministically to `false` rather than raising a
+    /// role-lookup error. Storage adapters should execute this startup/migration preflight and
+    /// fail closed unless `role_posture_valid` evaluates to `true`.
     #[must_use]
     pub fn role_disjointness_check_sql(&self) -> String {
         format!(
-            "SELECT (COUNT(*) = 2 AND BOOL_AND(NOT rolsuper AND NOT rolbypassrls) AND NOT pg_has_role('{r}', '{a}', 'MEMBER') AND NOT pg_has_role('{a}', '{r}', 'MEMBER')) AS role_posture_valid FROM pg_catalog.pg_roles WHERE rolname IN ('{r}', '{a}');",
+            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE r.rolname = '{r}'), false) AS role_posture_valid;",
             r = self.resolver_role,
-            a = self.app_role
+            a = self.app_role,
+            s = self.schema,
+            t = self.table,
         )
     }
 
@@ -1026,7 +1035,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(20)]
     #[kani::solver(cadical)]
-    fn kani_pg_identifier_and_resolver_guc_boundaries() {
+    fn kani_pg_identifier_and_reserved_role_boundaries() {
         let raw: [u8; 8] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= raw.len());
@@ -1488,7 +1497,7 @@ mod tests {
             );
             assert_eq!(
                 ddl.role_disjointness_check_sql(),
-                "SELECT (COUNT(*) = 2 AND BOOL_AND(NOT rolsuper AND NOT rolbypassrls) AND NOT pg_has_role('munio_resolver', 'munio_app', 'MEMBER') AND NOT pg_has_role('munio_app', 'munio_resolver', 'MEMBER')) AS role_posture_valid FROM pg_catalog.pg_roles WHERE rolname IN ('munio_resolver', 'munio_app');"
+                "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = 'munio_app' JOIN pg_catalog.pg_namespace n ON n.nspname = 'munio' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = 'tenants' AND c.relkind IN ('r', 'p') WHERE r.rolname = 'munio_resolver'), false) AS role_posture_valid;"
             );
             assert_eq!(
                 ddl.statements(),

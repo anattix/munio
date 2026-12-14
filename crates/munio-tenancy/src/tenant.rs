@@ -935,10 +935,12 @@ impl Tenant {
 /// Hexagonal boundary for cryptographically verifying multi-party administrative approval
 /// evidence authorizing a break-glass review quorum reduction on a specific tenant revision.
 ///
-/// Production composition roots MUST implement this trait using audited cryptographic verification
-/// (for example threshold-signed governance approval bundles bound to `tenant_id`,
-/// `expected_revision`, `previous_policy`, and `next_policy`) and MUST return the verified
-/// SHA-256 digest of the canonical approval evidence payload.
+/// Production composition roots MUST wire a trusted, audited cryptographic implementation (for
+/// example threshold-signed governance approval bundles bound to `tenant_id`, `expected_revision`,
+/// `previous_policy`, and `next_policy`) and MUST return the verified SHA-256 digest of the
+/// canonical approval evidence payload. Because this trait is an open hexagonal port, authenticity
+/// of any [`VerifiedPolicyReductionApproval`] witness depends on the composition root selecting a
+/// trusted implementation rather than caller-supplied stubs.
 pub trait PolicyReductionApprovalVerifier {
     /// Opaque signed approval evidence payload verified at the boundary.
     type ApprovalEvidence;
@@ -961,11 +963,15 @@ pub trait PolicyReductionApprovalVerifier {
     ) -> Result<Sha256Digest, TenancyError>;
 }
 
-/// Sealed, single-use witness proving that an external [`PolicyReductionApprovalVerifier`]
-/// verified administrative approval for a specific tenant's break-glass policy reduction.
+/// Adapter-attested, single-use witness recording that the application composition root's
+/// [`PolicyReductionApprovalVerifier`] verified administrative approval for a specific tenant's
+/// break-glass policy reduction.
 ///
-/// Intentionally does not implement `Clone` so a verified approval token is consumed once by
-/// [`Tenant::lower_break_glass_review_policy`].
+/// Private fields prevent direct construction outside [`verify_policy_reduction_approval`], and
+/// the type intentionally does not implement `Clone` so each witness is consumed once by
+/// [`Tenant::lower_break_glass_review_policy`]. Cryptographic authenticity of this witness depends
+/// on the composition root binding a trusted [`PolicyReductionApprovalVerifier`] implementation
+/// rather than accepting untrusted caller-provided verifiers.
 #[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedPolicyReductionApproval {
     tenant_id: TenantId,
@@ -1007,9 +1013,12 @@ impl VerifiedPolicyReductionApproval {
     }
 }
 
-/// Verify multi-party administrative approval evidence via `verifier` and mint a sealed,
-/// single-use [`VerifiedPolicyReductionApproval`] token bound to `(tenant_id, expected_revision,
-/// previous_policy, next_policy)`.
+/// Verify multi-party administrative approval evidence via `verifier` and mint an
+/// adapter-attested, single-use [`VerifiedPolicyReductionApproval`] witness bound to
+/// `(tenant_id, expected_revision, previous_policy, next_policy)`.
+///
+/// Authenticity of the returned witness depends on the composition root supplying a trusted
+/// cryptographic [`PolicyReductionApprovalVerifier`].
 ///
 /// # Errors
 ///

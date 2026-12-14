@@ -1028,7 +1028,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_byte_hex_roundtrip --solver cadical",
             "kani -p munio-contracts --exact --harness digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex --solver cadical",
             "kani -p munio-contracts --exact --harness ids::kani_proofs::principal_id_parse_admits_only_canonical_ascii --solver cadical",
-            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_pg_identifier_and_resolver_guc_boundaries --solver cadical",
+            "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_pg_identifier_and_reserved_role_boundaries --solver cadical",
             "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_rls_statement_fixed --solver cadical",
             "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_rls_uuid_canonical --solver cadical",
             "kani -p munio-contracts --exact --harness tenancy::kani_proofs::kani_tenant_id_parse_display_roundtrip --solver cadical",

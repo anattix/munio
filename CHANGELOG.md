@@ -41,7 +41,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE`, `RLS_RESOLVER_BINDING_LOOKUP_PREDICATE`,
   `RLS_RESOLVER_DELEGATION_LOOKUP_PREDICATE`, `validate_table_policy_uniqueness`)
   backed by eight bounded Kani proof harnesses in `ci/gates.toml`
-  (`kani_pg_identifier_and_resolver_guc_boundaries`, `kani_pg_identifier_length_boundaries`,
+  (`kani_pg_identifier_and_reserved_role_boundaries`, `kani_pg_identifier_length_boundaries`,
   `kani_rls_statement_fixed`,
   `kani_rls_uuid_canonical`, `kani_tenant_id_parse_display_roundtrip`,
   `kani_alias_collapse_order_independent`, `kani_review_decision_merge_semilattice`, and

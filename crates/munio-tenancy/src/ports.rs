@@ -919,9 +919,14 @@ mod tests {
 
     #[derive(Debug, Clone, Copy)]
     struct ResolverRolePosture {
+        roles_present: bool,
+        table_present: bool,
         is_table_owner: bool,
+        member_of_table_owner: bool,
+        app_role_owns_or_inherits_owner: bool,
         is_superuser: bool,
         bypass_rls: bool,
+        member_of_privileged_role: bool,
         member_of_app_role: bool,
         has_select_policy: bool,
     }
@@ -1009,9 +1014,14 @@ mod tests {
                 .lock()
                 .map_err(|_| TenancyError::Repository("resolver tx mutex poisoned".to_owned()))?
                 .clone();
-            if tx.role.is_table_owner
+            if !tx.role.roles_present
+                || !tx.role.table_present
+                || tx.role.is_table_owner
+                || tx.role.member_of_table_owner
+                || tx.role.app_role_owns_or_inherits_owner
                 || tx.role.is_superuser
                 || tx.role.bypass_rls
+                || tx.role.member_of_privileged_role
                 || tx.role.member_of_app_role
             {
                 return Err(TenancyError::Repository(
@@ -1253,10 +1263,19 @@ mod tests {
                 ddl.permissive_select_policy()
                     .contains("AS PERMISSIVE FOR SELECT TO \"munio_resolver\"")
             );
-            assert!(
-                ddl.role_disjointness_check_sql()
-                    .contains("pg_has_role('munio_resolver', 'munio_app', 'MEMBER')")
-            );
+            let posture_sql = ddl.role_disjointness_check_sql();
+            assert!(posture_sql.starts_with("SELECT COALESCE(("));
+            assert!(posture_sql.ends_with("), false) AS role_posture_valid;"));
+            assert!(posture_sql.contains("pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER')"));
+            assert!(posture_sql.contains("pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER')"));
+            assert!(posture_sql.contains("(p.rolsuper OR p.rolbypassrls)"));
+            assert!(posture_sql.contains("pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER')"));
+            assert!(posture_sql.contains("pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')"));
+            assert!(posture_sql.contains("c.relowner <> r.oid AND c.relowner <> a.oid"));
+            assert!(posture_sql.contains("pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER')"));
+            assert!(posture_sql.contains("pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER')"));
+            assert!(posture_sql.contains(&format!("n.nspname = '{}'", ddl.schema())));
+            assert!(posture_sql.contains(&format!("c.relname = '{}'", ddl.table())));
             assert!(!ddl.to_sql_script().contains("FOR ALL"));
             assert!(!ddl.to_sql_script().contains("FOR INSERT"));
             assert!(!ddl.to_sql_script().contains("FOR UPDATE"));
@@ -1324,9 +1343,14 @@ mod tests {
         )?;
 
         let compliant_resolver = ResolverRolePosture {
+            roles_present: true,
+            table_present: true,
             is_table_owner: false,
+            member_of_table_owner: false,
+            app_role_owns_or_inherits_owner: false,
             is_superuser: false,
             bypass_rls: false,
+            member_of_privileged_role: false,
             member_of_app_role: false,
             has_select_policy: true,
         };
@@ -1521,6 +1545,14 @@ mod tests {
         );
         for bad_role in [
             ResolverRolePosture {
+                roles_present: false,
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
+                table_present: false,
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
                 is_superuser: true,
                 ..compliant_resolver
             },
@@ -1529,7 +1561,19 @@ mod tests {
                 ..compliant_resolver
             },
             ResolverRolePosture {
+                member_of_privileged_role: true,
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
                 is_table_owner: true,
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
+                member_of_table_owner: true,
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
+                app_role_owns_or_inherits_owner: true,
                 ..compliant_resolver
             },
             ResolverRolePosture {

@@ -619,6 +619,45 @@ impl PrincipalBinding {
         })
     }
 
+    /// Create a new direct principal binding at initial `revision == 1` with explicit
+    /// tenant-scoped break-glass permissions validated against [`PrincipalKind`].
+    ///
+    /// Use this constructor only when creating a new binding; updates to an existing binding's
+    /// break-glass permissions MUST go through [`Self::update_break_glass_permissions`] so the
+    /// optimistic-concurrency revision advances monotonically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::NilTenantForbidden`] if `tenant_id` is nil,
+    /// [`TenancyError::AiPrincipalForbidden`] if an AI assistant binding is granted any
+    /// break-glass permission, or [`TenancyError::HumanPrincipalRequired`] if a non-human binding
+    /// is granted any break-glass permission.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Initial principal binding construction validates all immutable identity fields and initial break-glass permissions atomically"
+    )]
+    pub fn new_with_break_glass_permissions(
+        tenant_id: TenantId,
+        principal_id: PrincipalId,
+        kind: PrincipalKind,
+        issuer: IssuerId,
+        subject: SubjectId,
+        active: bool,
+        org_scope: OrgScope,
+        break_glass_permissions: BreakGlassPermissions,
+    ) -> Result<Self, TenancyError> {
+        Self::new(
+            tenant_id,
+            principal_id,
+            kind,
+            issuer,
+            subject,
+            active,
+            org_scope,
+        )?
+        .with_break_glass_permissions(break_glass_permissions)
+    }
+
     /// Reconstruct a persisted principal binding while enforcing every domain invariant, including
     /// a non-zero monotonic revision (`revision >= 1`).
     ///
@@ -670,14 +709,12 @@ impl PrincipalBinding {
         Ok(())
     }
 
-    /// Attach explicit tenant-scoped break-glass permissions to a human principal binding.
+    /// Attach explicit tenant-scoped break-glass permissions during initial construction or
+    /// persistence rehydration without advancing `revision`.
     ///
-    /// # Errors
-    ///
-    /// Returns [`TenancyError::AiPrincipalForbidden`] if an AI assistant binding is granted any
-    /// break-glass permission, or [`TenancyError::HumanPrincipalRequired`] if a non-human binding
-    /// is granted any break-glass permission.
-    pub fn with_break_glass_permissions(
+    /// Restricted to crate-internal construction/rehydration paths so external callers modifying an
+    /// existing binding always go through [`Self::update_break_glass_permissions`].
+    pub(crate) fn with_break_glass_permissions(
         mut self,
         permissions: BreakGlassPermissions,
     ) -> Result<Self, TenancyError> {
@@ -3073,62 +3110,69 @@ mod tests {
         Ok(())
     }
 
+    struct InMemoryBindingRepo {
+        bindings: core::cell::RefCell<
+            alloc::collections::BTreeMap<PrincipalBindingKey, PrincipalBinding>,
+        >,
+    }
+
+    impl InMemoryBindingRepo {
+        fn new() -> Self {
+            Self {
+                bindings: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
+            }
+        }
+    }
+
+    impl crate::ports::PrincipalBindingRepository for InMemoryBindingRepo {
+        fn get_binding(
+            &self,
+            key: &PrincipalBindingKey,
+        ) -> Result<Option<PrincipalBinding>, TenancyError> {
+            Ok(self.bindings.borrow().get(key).cloned())
+        }
+
+        fn upsert_binding(
+            &self,
+            binding: &PrincipalBinding,
+            expected_revision: Option<u64>,
+        ) -> Result<(), TenancyError> {
+            let mut map = self.bindings.borrow_mut();
+            let key = binding.binding_key();
+            match (
+                expected_revision,
+                map.get(&key).map(PrincipalBinding::revision),
+            ) {
+                (None, None) if binding.revision() == 1 => {
+                    map.insert(key, binding.clone());
+                    Ok(())
+                }
+                (None, Some(actual)) => Err(TenancyError::Conflict {
+                    expected_revision: 0,
+                    actual_revision: actual,
+                }),
+                (None, None) => Err(TenancyError::Conflict {
+                    expected_revision: 1,
+                    actual_revision: binding.revision(),
+                }),
+                (Some(expected), Some(actual))
+                    if actual == expected && binding.revision() > expected =>
+                {
+                    map.insert(key, binding.clone());
+                    Ok(())
+                }
+                (Some(expected), actual) => Err(TenancyError::Conflict {
+                    expected_revision: expected,
+                    actual_revision: actual.unwrap_or(0),
+                }),
+            }
+        }
+    }
+
     #[test]
     fn principal_binding_repository_distinguishes_same_tenant_bindings_across_issuers()
     -> Result<(), TenancyError> {
-        use alloc::collections::BTreeMap;
-        use core::cell::RefCell;
-
         use crate::ports::PrincipalBindingRepository;
-
-        struct InMemoryBindingRepo {
-            bindings: RefCell<BTreeMap<PrincipalBindingKey, PrincipalBinding>>,
-        }
-
-        impl PrincipalBindingRepository for InMemoryBindingRepo {
-            fn get_binding(
-                &self,
-                key: &PrincipalBindingKey,
-            ) -> Result<Option<PrincipalBinding>, TenancyError> {
-                Ok(self.bindings.borrow().get(key).cloned())
-            }
-
-            fn upsert_binding(
-                &self,
-                binding: &PrincipalBinding,
-                expected_revision: Option<u64>,
-            ) -> Result<(), TenancyError> {
-                let mut map = self.bindings.borrow_mut();
-                let key = binding.binding_key();
-                match (
-                    expected_revision,
-                    map.get(&key).map(PrincipalBinding::revision),
-                ) {
-                    (None, None) if binding.revision() == 1 => {
-                        map.insert(key, binding.clone());
-                        Ok(())
-                    }
-                    (None, Some(actual)) => Err(TenancyError::Conflict {
-                        expected_revision: 0,
-                        actual_revision: actual,
-                    }),
-                    (None, None) => Err(TenancyError::Conflict {
-                        expected_revision: 1,
-                        actual_revision: binding.revision(),
-                    }),
-                    (Some(expected), Some(actual))
-                        if actual == expected && binding.revision() > expected =>
-                    {
-                        map.insert(key, binding.clone());
-                        Ok(())
-                    }
-                    (Some(expected), actual) => Err(TenancyError::Conflict {
-                        expected_revision: expected,
-                        actual_revision: actual.unwrap_or(0),
-                    }),
-                }
-            }
-        }
 
         let tenant = active_tenant_with(
             customer_tenant_id(),
@@ -3204,9 +3248,7 @@ mod tests {
         assert_eq!(key_a.issuer(), &issuer_a);
         assert_eq!(key_a.subject(), &subject_a);
 
-        let repo = InMemoryBindingRepo {
-            bindings: RefCell::new(BTreeMap::new()),
-        };
+        let repo = InMemoryBindingRepo::new();
         repo.upsert_binding(&binding_a, None)?;
         repo.upsert_binding(&binding_b, None)?;
 
@@ -3575,6 +3617,89 @@ mod tests {
         assert_eq!(
             resolved_del.delegation_id(),
             Some(&DelegationId::parse("del-epoch-zero")?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn principal_binding_initial_permissions_vs_revisioned_updates_enforce_cas()
+    -> Result<(), TenancyError> {
+        let tenant_id = customer_tenant_id();
+        let human = PrincipalId::parse("breakglass-ops@hospital.invalid")
+            .map_err(|_| TenancyError::InvalidIdentifier { field: "principal" })?;
+        let issuer = IssuerId::parse("https://idp.hospital.invalid")?;
+        let subject = SubjectId::parse("sub-breakglass-ops")?;
+
+        // Initial construction with explicit break-glass permissions starts at revision 1.
+        let mut binding = PrincipalBinding::new_with_break_glass_permissions(
+            tenant_id.clone(),
+            human.clone(),
+            PrincipalKind::Human,
+            issuer.clone(),
+            subject.clone(),
+            true,
+            OrgScope::whole_tenant(),
+            BreakGlassPermissions::INITIATOR,
+        )?;
+        assert_eq!(binding.revision(), 1);
+        assert_eq!(
+            binding.break_glass_permissions(),
+            BreakGlassPermissions::INITIATOR
+        );
+
+        // Non-human principals are rejected at initial construction as well.
+        assert_eq!(
+            PrincipalBinding::new_with_break_glass_permissions(
+                tenant_id.clone(),
+                human.clone(),
+                PrincipalKind::AiAssistant,
+                issuer.clone(),
+                subject.clone(),
+                true,
+                OrgScope::whole_tenant(),
+                BreakGlassPermissions::INITIATOR,
+            ),
+            Err(TenancyError::AiPrincipalForbidden)
+        );
+        assert_eq!(
+            PrincipalBinding::new_with_break_glass_permissions(
+                tenant_id,
+                human,
+                PrincipalKind::Service,
+                issuer,
+                subject,
+                true,
+                OrgScope::whole_tenant(),
+                BreakGlassPermissions::REVIEWER,
+            ),
+            Err(TenancyError::HumanPrincipalRequired)
+        );
+
+        // Persisting the initial binding requires revision == 1, and modifying an existing binding
+        // advances revision via `update_break_glass_permissions` for compare-and-swap updates.
+        use crate::ports::PrincipalBindingRepository;
+
+        let store = InMemoryBindingRepo::new();
+        store.upsert_binding(&binding, None)?;
+
+        let stale_clone = binding.clone();
+        binding.update_break_glass_permissions(BreakGlassPermissions::new(true, true))?;
+        assert_eq!(binding.revision(), 2);
+        assert_eq!(
+            store.upsert_binding(&stale_clone, Some(1)),
+            Err(TenancyError::Conflict {
+                expected_revision: 1,
+                actual_revision: 1,
+            })
+        );
+        store.upsert_binding(&binding, Some(1))?;
+        let persisted = store.get_binding(&binding.binding_key())?;
+        assert_eq!(persisted.as_ref().map(PrincipalBinding::revision), Some(2));
+        assert_eq!(
+            persisted
+                .as_ref()
+                .map(PrincipalBinding::break_glass_permissions),
+            Some(BreakGlassPermissions::new(true, true))
         );
         Ok(())
     }
