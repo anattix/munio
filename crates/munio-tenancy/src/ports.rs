@@ -1839,7 +1839,12 @@ mod tests {
                     .contains("NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'UPDATE')")
             );
             assert!(rls_posture_sql.contains("NOT EXISTS ("));
-            assert!(rls_posture_sql.contains("wpol.polcmd IN ('*', 'a', 'w', 'd')"));
+            assert!(rls_posture_sql.contains("c.relkind = 'r' AND NOT c.relispartition"));
+            assert!(
+                rls_posture_sql
+                    .contains("NOT pg_catalog.has_table_privilege('public', c.oid, 'SELECT')")
+            );
+            assert!(rls_posture_sql.contains("pg_catalog.pg_policy xpol"));
             assert!(!ddl.to_sql_script().contains("FOR ALL"));
             assert!(!ddl.to_sql_script().contains("FOR INSERT"));
             assert!(!ddl.to_sql_script().contains("FOR UPDATE"));
@@ -1855,6 +1860,12 @@ mod tests {
             assert!(
                 app_posture_sql.contains("pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid)")
             );
+            assert!(app_posture_sql.contains("c.relkind = 'r' AND NOT c.relispartition"));
+            assert!(
+                app_posture_sql
+                    .contains("NOT pg_catalog.has_table_privilege('public', c.oid, 'SELECT')")
+            );
+            assert!(app_posture_sql.contains("pg_catalog.pg_policy xpol"));
         }
 
         let tenant_a_id = TenantId::from_bytes([0x31; 16]);
@@ -2346,6 +2357,21 @@ mod tests {
             })
         );
         store.upsert_binding(&loaded_binding, Some(1), Some(&receipt))?;
+
+        // Re-affirming identical break-glass permissions via `update_break_glass_permissions`
+        // persists cleanly with the returned receipt, while replaying a stale receipt fails closed.
+        let mut reloaded_binding = store
+            .get_binding(&binding.binding_key())?
+            .ok_or(TenancyError::TenantNotFound)?;
+        let same_receipt =
+            reloaded_binding.update_break_glass_permissions(BreakGlassPermissions::INITIATOR)?;
+        assert_eq!(
+            store.upsert_binding(&reloaded_binding, Some(2), Some(&receipt)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "break_glass_permissions",
+            })
+        );
+        store.upsert_binding(&reloaded_binding, Some(2), Some(&same_receipt))?;
 
         // 3. DelegationRepository: blocks forged resurrection of a revoked delegation.
         let del_id = DelegationId::parse("del-rls-01")?;

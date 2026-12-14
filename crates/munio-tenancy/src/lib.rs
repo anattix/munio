@@ -91,7 +91,7 @@
 //!     allow_ai_assistant: false,
 //! };
 //! let ctx = resolve_tenant_context(&req, &tenant, Some(&binding), None, None)?;
-//! let gucs = ctx.context_guc_bindings();
+//! let gucs = ctx.context_guc_bindings(&req.action, req.target_org_unit.as_ref())?;
 //! assert_eq!(gucs[0].0, ContextGucStatement::TenantId);
 //! assert_eq!(gucs[0].1, "0193a8b2-7c4d-7e01-8a9b-0123456789ab");
 //! # Ok(())
@@ -141,6 +141,7 @@ impl Eq for RehydrationMarker {}
 
 // Fast deterministic chunked non-cryptographic mixer (distinct from byte-wise FNV-1a) used solely
 // to fold crate sources into `__MUNIO_TENANCY_SOURCE_FINGERPRINT` within const-eval step limits.
+#[cfg(feature = "compile-fail-fingerprint")]
 const fn source_fingerprint_update(mut hash: u64, bytes: &[u8]) -> u64 {
     let (blocks, mut tail) = bytes.as_chunks::<8>();
     let (mut quads, mut rem_blocks) = blocks.as_chunks::<4>();
@@ -172,6 +173,7 @@ const fn source_fingerprint_update(mut hash: u64, bytes: &[u8]) -> u64 {
 /// This item is hidden from documentation and is **not** part of the SemVer-stable public API of
 /// `munio-tenancy`; it exists solely so integration compile-fail tests detect missing modules
 /// without relying on a `build.rs` script.
+#[cfg(feature = "compile-fail-fingerprint")]
 #[doc(hidden)]
 pub const __MUNIO_TENANCY_FINGERPRINTED_MODULES: &[&str] = &[
     "break_glass.rs",
@@ -190,6 +192,7 @@ pub const __MUNIO_TENANCY_FINGERPRINTED_MODULES: &[&str] = &[
 /// This item is **not** part of the SemVer-stable public API and is **not** a cryptographic or
 /// tamper-evident authenticator; it exists solely so integration compile-fail harnesses detect
 /// stale cached rlib artifacts within the same local build.
+#[cfg(feature = "compile-fail-fingerprint")]
 #[doc(hidden)]
 pub const __MUNIO_TENANCY_SOURCE_FINGERPRINT: u64 = {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;

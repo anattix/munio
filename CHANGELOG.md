@@ -42,11 +42,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `RLS_RESOLVER_DELEGATION_PREDICATE`, `validate_table_policy_uniqueness`, and complete RLS
   deployment posture queries `TenantRlsDdl::rls_posture_check_sql` /
   `ResolverRlsDdl::rls_posture_check_sql`)
-  backed by eight bounded Kani proof harnesses in `ci/gates.toml`
+  backed by nine bounded Kani proof harnesses in `ci/gates.toml`
   (`kani_pg_identifier_and_reserved_role_boundaries`, `kani_pg_identifier_length_boundaries`,
   `kani_rls_statement_fixed`,
   `kani_rls_uuid_canonical`, `kani_tenant_id_parse_display_roundtrip`,
-  `kani_alias_collapse_order_independent`, `kani_review_decision_merge_semilattice`, and
+  `kani_alias_collapse_order_independent`, `kani_component_decision_fold_order_independent`,
+  `kani_review_decision_merge_semilattice`, and
   `kani_ip_prefix_mapped_v4_equivalence`), tenant aggregate lifecycle with
   validated persistence rehydration and persisted-transition validation (`TenantRecord`,
   `Tenant::restore`, `Tenant::is_unmodified_rehydration`, `Tenant::validate_persisted_transition`),

@@ -832,12 +832,7 @@ impl PrincipalBinding {
                 actual_revision: next.revision,
             });
         }
-        if next.break_glass_permissions != self.break_glass_permissions {
-            let Some(change) = permission_change else {
-                return Err(TenancyError::InvalidIdentifier {
-                    field: "break_glass_permissions",
-                });
-            };
+        if let Some(change) = permission_change {
             if change.binding_key() != &self.binding_key()
                 || change.previous_permissions() != self.break_glass_permissions
                 || change.next_permissions() != next.break_glass_permissions
@@ -854,7 +849,7 @@ impl PrincipalBinding {
                     actual_revision: change.new_revision(),
                 });
             }
-        } else if permission_change.is_some() {
+        } else if next.break_glass_permissions != self.break_glass_permissions {
             return Err(TenancyError::InvalidIdentifier {
                 field: "break_glass_permissions",
             });
@@ -1717,7 +1712,12 @@ impl ResolvedTenantContext {
     }
 
     /// Materialize the fixed transaction-local PostgreSQL context GUC bindings in canonical
-    /// order matching [`ContextGucStatement::all`].
+    /// order matching [`ContextGucStatement::all`] after enforcing [`Self::ensure_authorized_scope`]
+    /// for the exact `(action, target_org_unit)` being executed.
+    ///
+    /// Requiring callers to pass `(action, target_org_unit)` here prevents storage adapters from
+    /// materializing PostgreSQL session bindings while forgetting to check the bound action or
+    /// organisational-unit scope.
     ///
     /// Returns a variable-length [`Vec`] rather than a fixed-size array so extending
     /// `#[non_exhaustive]` [`ContextGucStatement`] with future context dimensions remains a
@@ -1730,9 +1730,18 @@ impl ResolvedTenantContext {
     /// identity (`munio.principal_issuer` + `munio.principal_subject`), and policies restricted to
     /// direct local tenant principals MUST explicitly exclude delegated sessions by requiring
     /// `munio.delegation_id = ''`.
-    #[must_use]
-    pub fn context_guc_bindings(&self) -> Vec<(ContextGucStatement, String)> {
-        vec![
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError::DelegationScopeMismatch`] if `action` or `target_org_unit` does not
+    /// exactly match the scope bound at resolution time.
+    pub fn context_guc_bindings(
+        &self,
+        action: &ActionScope,
+        target_org_unit: Option<&OrgUnitId>,
+    ) -> Result<Vec<(ContextGucStatement, String)>, TenancyError> {
+        self.ensure_authorized_scope(action, target_org_unit)?;
+        Ok(vec![
             (
                 ContextGucStatement::TenantId,
                 self.tenant_id.as_str().to_owned(),
@@ -1767,7 +1776,7 @@ impl ResolvedTenantContext {
                 ContextGucStatement::RecoveryGeneration,
                 self.recovery_generation.to_string(),
             ),
-        ]
+        ])
     }
 }
 
@@ -2249,7 +2258,19 @@ mod tests {
         assert_eq!(resolved.recovery_generation(), 7);
         assert_eq!(resolved.grant(), &ResolutionGrant::DirectBinding);
 
-        let gucs = resolved.context_guc_bindings();
+        let gucs = resolved.context_guc_bindings(&req.action, req.target_org_unit.as_ref())?;
+        // Mismatched action or target OU MUST fail closed when materializing PostgreSQL GUCs.
+        assert_eq!(
+            resolved.context_guc_bindings(
+                &ActionScope::parse("fleet.read")?,
+                req.target_org_unit.as_ref()
+            ),
+            Err(TenancyError::DelegationScopeMismatch)
+        );
+        assert_eq!(
+            resolved.context_guc_bindings(&req.action, None),
+            Err(TenancyError::DelegationScopeMismatch)
+        );
         assert_eq!(resolved.principal_issuer(), alice.issuer());
         assert_eq!(resolved.principal_subject(), alice.subject());
         assert_eq!(
@@ -2554,22 +2575,27 @@ mod tests {
                 grantee_tenant_id: msp_tenant_id(),
             }
         );
+        let delegated_gucs = resolved.context_guc_bindings(&req_ok.action, None)?;
         assert_eq!(
-            resolved.context_guc_bindings()[2],
+            resolved.context_guc_bindings(&ActionScope::parse("fleet.write")?, None),
+            Err(TenancyError::DelegationScopeMismatch)
+        );
+        assert_eq!(
+            delegated_gucs[2],
             (
                 ContextGucStatement::PrincipalIssuer,
                 operator.issuer().as_str().to_owned()
             )
         );
         assert_eq!(
-            resolved.context_guc_bindings()[3],
+            delegated_gucs[3],
             (
                 ContextGucStatement::PrincipalSubject,
                 operator.subject().as_str().to_owned()
             )
         );
         assert_eq!(
-            resolved.context_guc_bindings()[4],
+            delegated_gucs[4],
             (ContextGucStatement::DelegationId, "del-001".to_owned())
         );
 
@@ -3187,8 +3213,8 @@ mod tests {
             None,
         )?;
 
-        let direct_gucs = direct_ctx.context_guc_bindings();
-        let delegated_gucs = delegated_ctx.context_guc_bindings();
+        let direct_gucs = direct_ctx.context_guc_bindings(&direct_req.action, None)?;
+        let delegated_gucs = delegated_ctx.context_guc_bindings(&delegated_req.action, None)?;
 
         // Both resolve to the same tenant and bare principal_id, yet their issuer, subject,
         // and delegation context GUCs remain strictly distinct.
@@ -4241,6 +4267,42 @@ mod tests {
         assert_eq!(change_2.previous_revision(), 2);
         assert_eq!(change_2.new_revision(), 3);
         before_second.validate_persisted_transition(&binding, Some(&change_2))?;
+
+        // Re-affirming identical break-glass permissions via `update_break_glass_permissions`
+        // produces a valid receipt (previous_permissions == next_permissions, revision + 1) that
+        // MUST pass `validate_persisted_transition` when supplied, while forged/stale receipts on
+        // unchanged permissions MUST still fail closed.
+        let before_same = binding.clone();
+        let mut binding_same = binding.clone();
+        let change_same =
+            binding_same.update_break_glass_permissions(BreakGlassPermissions::REVIEWER)?;
+        assert_eq!(
+            change_same.previous_permissions(),
+            BreakGlassPermissions::REVIEWER
+        );
+        assert_eq!(
+            change_same.next_permissions(),
+            BreakGlassPermissions::REVIEWER
+        );
+        assert_eq!(change_same.previous_revision(), 3);
+        assert_eq!(change_same.new_revision(), 4);
+        before_same.validate_persisted_transition(&binding_same, Some(&change_same))?;
+        // Stale prior receipt on unchanged-permissions transition fails closed.
+        assert_eq!(
+            before_same.validate_persisted_transition(&binding_same, Some(&change_2)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "break_glass_permissions",
+            })
+        );
+        let mut forged_same_rev = change_same.clone();
+        forged_same_rev.previous_revision = 2;
+        assert_eq!(
+            before_same.validate_persisted_transition(&binding_same, Some(&forged_same_rev)),
+            Err(TenancyError::Conflict {
+                expected_revision: 4,
+                actual_revision: 4,
+            })
+        );
 
         // Single-field mismatches on BreakGlassPermissionChange.
         let mut wrong_key = change_2.clone();
