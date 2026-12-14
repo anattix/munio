@@ -16,6 +16,7 @@ members = [
     "crates/munio-secrets",
     "crates/munio-store-local",
     "crates/munio-support-profiles",
+    "crates/munio-tenancy",
     "crates/munio-test-support",
     "xtask",
 ]
