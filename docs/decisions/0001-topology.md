@@ -77,3 +77,31 @@ cannot be extracted and that PIN/touch cannot be bypassed without physical human
 the attested hardware token/HSM firmware and manufacturer/HSM attestation PKI; software-only host
 compromise outside the hardware boundary cannot forge hardware activation assertions or
 co-signatures without violating the hardware device boundary.
+
+### Asset Inventory, Identity Correlation, and Device Safety Bounded Context (`munio-inventory`)
+
+`munio-inventory` is added as an `L3` bounded-context library crate (`std`, `#![forbid(unsafe_code)]`)
+owning tenant-scoped asset identity correlation, quarantine and merge/split adjudication,
+device safety profiles and assertion reconciliation, bounded asset relationship graphs, saved
+read-only queries, deterministic inventory snapshots, and OCSF 5001 evidence projection:
+
+- **Layer & Dependency Discipline:** `munio-inventory` sits strictly at `L3` and depends only
+  downward on `L0` (`munio-contracts`), `L1` (`munio-evidence`, `munio-kernel`), and `L2`
+  (`munio-crypto`). It carries zero inter-context `L3` edges, zero storage/network/runtime
+  adapter dependencies (`L4`/`L5`/`L6`), and zero custody or signing-ceremony dependencies
+  (`munio-custody`, `munio-approver`).
+- **Standard Library Boundary:** `munio-inventory` uses `std` (for `std::net::IpAddr` canonical
+  normalization and host-side collection utilities) while delegating pure, `#![no_std]` safety
+  decision predicates to `munio-kernel`.
+- **Trusted Verifier-Port Composition Contract:** Cryptographic admission traits
+  (`AliasAttestationVerifier`, `SnapshotAuthenticator`, `SafetyAttestationVerifier`,
+  `SafetyGateAttestationVerifier`, `SafetyProfileAdjudicationVerifier`,
+  `TenantSafetyAuthorityAdjudicationVerifier`, `QuarantineClearanceAdjudicationVerifier`,
+  `SafetyAssertionClearanceAdjudicationVerifier`, `MergeAdjudicationVerifier`, and
+  `SafetyRequesterAuthenticator`) and `TrustedInventoryClock` are trusted composition-root ports
+  bound once at `L6` startup to real cryptographic trust roots and trusted clocks; they MUST NEVER
+  be caller-selectable across untrusted API or network boundaries.
+- **Persistence & Composition Ownership:** `munio-inventory` defines the `InventoryRepository` port
+  and provides an in-memory reference store (`InMemoryInventoryStore`) for deterministic
+  verification and offline workflows; durable multi-tenant PostgreSQL RLS persistence adapters live
+  in `L5` storage adapter crates.
