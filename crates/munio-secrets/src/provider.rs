@@ -195,6 +195,10 @@ impl SecretTransportPayload {
     /// Takes ownership and immediately binds `bytes` inside [`SecretVec`] before validating bounds
     /// so even rejected (oversized) buffers are drop-scrubbed on error return.
     ///
+    /// Callers reading from network or untrusted I/O streams MUST prefer
+    /// [`Self::from_bounded_reader`] so oversized responses fail closed before buffering unbounded
+    /// memory; reserve [`Self::new`] for already-bounded in-memory buffers.
+    ///
     /// # Errors
     ///
     /// Returns [`SecretsError::TransportFailure`] if `bytes` is empty or exceeds
@@ -1032,7 +1036,14 @@ fn resolve_via_transport<T: OpenBaoTransport>(
         api_path.push_str(&format!("?version={version}"));
     }
     verify_pinned_transport(transport, expected_endpoint)?;
+    // Re-enforce caller lease, revocation, and trust-policy generation immediately before
+    // fetching secret material in case authorization changed during backend health I/O.
+    caller.enforce_access(secret_ref, clock)?;
     let payload = transport.get_secret_payload(&api_path)?;
+    // Re-enforce caller authorization immediately before exposing secret material so any
+    // expiry, revocation, or trust-policy invalidation during transport I/O drops and scrubs
+    // `payload` without returning plaintext.
+    caller.enforce_access(secret_ref, clock)?;
     let (authority_raw_now_secs, authority_high_water_now_secs) =
         caller.observe_authoritative_time()?;
     if authority_raw_now_secs < authority_high_water_now_secs {
@@ -1109,6 +1120,11 @@ fn issue_leaf_via_transport<T: OpenBaoTransport>(
 
     let api_path = format!("/v1/{}/sign/{}", mounts.pki_mount(), mounts.pki_role());
     verify_pinned_transport(transport, expected_endpoint)?;
+    // Re-enforce caller authorization and SPIFFE identity scope immediately before dispatching
+    // the signing request in case lease state, revocation, or trust-policy generation changed
+    // during CSR validation or backend health I/O.
+    caller.enforce_access(&pki_ref, clock)?;
+    caller.enforce_svid_issuance(&request.tenant_id, validated_csr.spiffe_id(), clock)?;
     let (auth_sent_raw_secs, auth_sent_high_water_secs) = caller.observe_authoritative_time()?;
     if auth_sent_raw_secs < auth_sent_high_water_secs {
         return Err(SecretsError::AuthPolicyViolation(
@@ -1124,6 +1140,11 @@ fn issue_leaf_via_transport<T: OpenBaoTransport>(
         ));
     }
     let caller_recv_at_secs = clock.now_secs();
+    // Re-enforce caller authorization and SPIFFE identity scope immediately after signing I/O
+    // returns so expiry, revocation, or trust-policy invalidation during the backend call fails
+    // closed before accepting or returning the issued certificate.
+    caller.enforce_access(&pki_ref, clock)?;
+    caller.enforce_svid_issuance(&request.tenant_id, validated_csr.spiffe_id(), clock)?;
     let authority_timing = IssuanceTimingWindow::new(auth_sent_raw_secs, auth_recv_raw_secs)?;
     let caller_timing = IssuanceTimingWindow::new(caller_sent_at_secs, caller_recv_at_secs)?;
 

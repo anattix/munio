@@ -10756,6 +10756,8 @@ mod tests {
             TEST_ISSUED_AT,
             TEST_ISSUED_AT,
             TEST_ISSUED_AT,
+            TEST_ISSUED_AT,
+            TEST_ISSUED_AT,
             TEST_ISSUED_AT + 30,
         ]);
         assert!(
@@ -10770,6 +10772,8 @@ mod tests {
                 .is_ok()
         );
         let slow_step_clock = SteppingClock::new(&[
+            TEST_ISSUED_AT,
+            TEST_ISSUED_AT,
             TEST_ISSUED_AT,
             TEST_ISSUED_AT,
             TEST_ISSUED_AT,
@@ -25798,7 +25802,8 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         assert_eq!(ring.monotonic_clock_floor_secs(), TEST_ISSUED_AT + 20);
 
         // Advance min_decryption_version 1 -> 2 at t0 + 100 with revocation epoch 4;
-        // both floors MUST ratchet to (epoch=4, clock=t0+100).
+        // clock floor MUST ratchet to t0+100 while the persisted governance revocation floor
+        // MUST remain unchanged at 2 (tenant ceremonies never advance governance revocation state).
         let floor_subj = encode_min_decryption_floor_approval_subject(
             &ta,
             TEST_RING_INSTANCE_ID,
@@ -25834,6 +25839,32 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             None,
             &auth_e4,
             4,
+            &HmacSignatureVerifier,
+            &FixedClock::new(TEST_ISSUED_AT + 100),
+        )?;
+        assert_eq!(ring.min_authority_revocation_epoch(), 2);
+        assert_eq!(
+            ring.export_restore_anchor()?.min_authority_revocation_epoch,
+            2
+        );
+        assert_eq!(ring.monotonic_clock_floor_secs(), TEST_ISSUED_AT + 100);
+
+        // Governance-approved advancement raises the persisted revocation floor to 4.
+        let app_epoch4 = sign_revocation_floor_approval(
+            genesis_fp,
+            4,
+            TEST_ISSUED_AT + 100,
+            TEST_ISSUED_AT + 160,
+        )?;
+        ring.advance_min_authority_revocation_epoch(
+            4,
+            &app_epoch4,
+            gov_root,
+            CryptoProfile::HybridDefenseInDepth,
+            0,
+            None,
+            None,
+            None,
             &HmacSignatureVerifier,
             &FixedClock::new(TEST_ISSUED_AT + 100),
         )?;
@@ -26008,7 +26039,9 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             Err(SecretsError::KeyRetirementUnapproved(_))
         ));
 
-        // Monotonic clock (t0 + 150) and epoch 6 succeed and ratchet both floors again.
+        // Monotonic clock (t0 + 150) and epoch 6 succeed, ratcheting only the clock floor while
+        // leaving the persisted governance revocation floor unchanged at 4 until governance signs
+        // an explicit revocation-floor advancement.
         restored.destroy_version(
             1,
             &destroy_app_e6,
@@ -26023,8 +26056,39 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             &HmacSignatureVerifier,
             &FixedClock::new(TEST_ISSUED_AT + 150),
         )?;
-        assert_eq!(restored.min_authority_revocation_epoch(), 6);
+        assert_eq!(restored.min_authority_revocation_epoch(), 4);
+        assert_eq!(
+            restored
+                .export_restore_anchor()?
+                .min_authority_revocation_epoch,
+            4
+        );
         assert_eq!(restored.monotonic_clock_floor_secs(), TEST_ISSUED_AT + 150);
+        let app_epoch6 = sign_revocation_floor_approval(
+            genesis_fp,
+            6,
+            TEST_ISSUED_AT + 150,
+            TEST_ISSUED_AT + 210,
+        )?;
+        restored.advance_min_authority_revocation_epoch(
+            6,
+            &app_epoch6,
+            gov_root,
+            CryptoProfile::HybridDefenseInDepth,
+            0,
+            None,
+            None,
+            None,
+            &HmacSignatureVerifier,
+            &FixedClock::new(TEST_ISSUED_AT + 150),
+        )?;
+        assert_eq!(restored.min_authority_revocation_epoch(), 6);
+        assert_eq!(
+            restored
+                .export_restore_anchor()?
+                .min_authority_revocation_epoch,
+            6
+        );
         // Encryption at exact persisted floor (t0 + 150) succeeds; at t0 + 149 fails closed.
         let _wrapped = restored.wrap_unprotected_object(
             &TestAead,
@@ -29936,6 +30000,638 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 Err(SecretsError::PkiConstraintViolation(msg)) if msg.contains("printable non-whitespace ASCII")
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn provider_revalidates_caller_authorization_at_secret_and_pki_transport_boundaries()
+    -> TestResult {
+        #[derive(Clone, Copy)]
+        enum InvalidationPoint {
+            DuringHealth,
+            DuringSensitiveOp,
+        }
+        #[derive(Clone, Copy)]
+        enum InvalidationKind {
+            LeaseExpiry,
+            RevocationHandle,
+            TrustPolicyUpdate,
+        }
+
+        struct HookedTransport<'a> {
+            inner: StubTransport,
+            on_health: Option<Box<dyn Fn() + 'a>>,
+            on_secret: Option<Box<dyn Fn() + 'a>>,
+            on_post: Option<Box<dyn Fn() + 'a>>,
+            secret_calls: &'a Cell<usize>,
+            post_calls: &'a Cell<usize>,
+        }
+
+        impl OpenBaoTransport for HookedTransport<'_> {
+            fn pinned_endpoint(&self) -> &PinnedTransportEndpoint {
+                self.inner.pinned_endpoint()
+            }
+
+            fn get_json(&self, path: &str) -> Result<JsonValue, SecretsError> {
+                if let Some(hook) = &self.on_health {
+                    hook();
+                }
+                self.inner.get_json(path)
+            }
+
+            fn get_secret_payload(
+                &self,
+                path: &str,
+            ) -> Result<SecretTransportPayload, SecretsError> {
+                self.secret_calls.set(self.secret_calls.get() + 1);
+                if let Some(hook) = &self.on_secret {
+                    hook();
+                }
+                self.inner.get_secret_payload(path)
+            }
+
+            fn post_json(&self, path: &str, body: &JsonValue) -> Result<JsonValue, SecretsError> {
+                self.post_calls.set(self.post_calls.get() + 1);
+                if let Some(hook) = &self.on_post {
+                    hook();
+                }
+                self.inner.post_json(path, body)
+            }
+        }
+
+        let ta = tenant_a()?;
+        let caller_principal = principal("workload:boundary-recheck")?;
+        let spiffe_id = "spiffe://munio.example/ns/core/sa/boundary-recheck";
+        let parsed_spiffe = ParsedSpiffeId::parse(spiffe_id)?;
+        let (svid_ca_pem, svid_ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let svid_leaf_pem = build_x509_v3_cert_pem(
+            &[0x6A, 0x01],
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[0x6Au8; 32],
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_san_ext(&[spiffe_id], None),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            ],
+        );
+        let svid_chain = vec![svid_ca_pem];
+
+        let secret_ref = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::DatabaseCredential,
+            "db/boundary",
+            Some(1),
+        )?;
+        let secret_path = format!(
+            "/v1/secret/data/tenants/{}/{}/db/boundary?version=1",
+            ta,
+            SecretPurpose::DatabaseCredential
+        );
+        let secret_body = br#"{"data":{"data":{"value":"boundary-secret"},"metadata":{"version":1,"destroyed":false,"deletion_time":""}}}"#;
+
+        let (ca_pem, _ca_fp) = test_issuing_ca()?;
+        let leaf_pk = [0x6Bu8; 32];
+        let csr_exts = vec![
+            der_basic_constraints_ext(false, None),
+            der_key_usage_ext(0x80),
+            der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            der_san_ext(&[spiffe_id], None),
+        ];
+        let (csr_der, csr_fp) = build_pkcs10_csr_der(&leaf_pk, &csr_exts, false)?;
+        let csr_req = PkiCsrRequest {
+            tenant_id: ta.clone(),
+            requested_ttl_secs: 600,
+            public_key_fingerprint: csr_fp,
+            csr_der_bytes: csr_der,
+        };
+        let pki_policy = PkiIssuancePolicy::new(
+            "munio.example",
+            BTreeSet::from([String::from("/ns/core/sa")]),
+            BTreeSet::from([CertEku::ClientAuth, CertEku::ServerAuth]),
+            PkiSignatureAlgorithm::default_allowed(),
+            1_800,
+        )?;
+        let pki_path = String::from("/v1/pki/sign/munio-workload-leaf");
+        let valid_leaf_pem = build_x509_v3_cert_pem(
+            &[0x6B, 0x01],
+            0x17,
+            b"261201000000Z",
+            0x17,
+            b"261201001000Z",
+            &leaf_pk,
+            &csr_exts,
+        );
+        let mut pki_data = BTreeMap::new();
+        pki_data.insert(
+            String::from("certificate"),
+            JsonValue::String(valid_leaf_pem),
+        );
+        pki_data.insert(
+            String::from("issuing_ca"),
+            JsonValue::String(ca_pem.clone()),
+        );
+        pki_data.insert(
+            String::from("ca_chain"),
+            JsonValue::Array(vec![JsonValue::String(ca_pem)]),
+        );
+        pki_data.insert(
+            String::from("serial_number"),
+            JsonValue::String(String::from("6b:01")),
+        );
+        pki_data.insert(
+            String::from("expiration"),
+            JsonValue::Int(i64::try_from(TEST_ISSUED_AT + 600)?),
+        );
+        let mut pki_root = BTreeMap::new();
+        pki_root.insert(String::from("data"), JsonValue::Object(pki_data));
+        let pki_resp = JsonValue::Object(pki_root);
+
+        for point in [
+            InvalidationPoint::DuringHealth,
+            InvalidationPoint::DuringSensitiveOp,
+        ] {
+            for kind in [
+                InvalidationKind::LeaseExpiry,
+                InvalidationKind::RevocationHandle,
+                InvalidationKind::TrustPolicyUpdate,
+            ] {
+                let auth_clock = AtomicClock::new(TEST_ISSUED_AT);
+                let wrap_store = InMemoryWrapStore::new(&auth_clock);
+                let mut verifier_inner = CryptographicWorkloadVerifier::new(
+                    &HmacSignatureVerifier,
+                    &wrap_store,
+                    Arc::new(auth_clock.clone()),
+                );
+                verifier_inner.register_spiffe_trust_domain(
+                    parsed_spiffe.trust_domain(),
+                    SpiffeTrustDomainConfig::new(
+                        svid_ca_fp,
+                        PkiSignatureAlgorithm::default_allowed(),
+                        BTreeSet::from([String::from(parsed_spiffe.path())]),
+                        MAX_WORKLOAD_TOKEN_TTL_SECS,
+                    )?,
+                )?;
+                verifier_inner.register_spiffe_identity(
+                    parsed_spiffe.clone(),
+                    ta.clone(),
+                    caller_principal.clone(),
+                    default_test_purposes(),
+                    default_test_prefixes(),
+                )?;
+                let entropy = CounterEntropy::new(99_100);
+                let (_chal, pop) = sign_spiffe_pop(
+                    &verifier_inner,
+                    &entropy,
+                    &svid_leaf_pem,
+                    &auth_clock,
+                    [0x6C; 32],
+                )?;
+                let auth = verifier_inner.authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &svid_leaf_pem,
+                        ca_chain_pem: &svid_chain,
+                        proof_of_possession: pop.as_proof(),
+                        observed_channel_binding: pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
+                    },
+                    ta.clone(),
+                    caller_principal.clone(),
+                )?;
+                let lease = IssuedLease::issue(auth, "lease-boundary-1", 300)?;
+                let rev_handle = lease.revocation_handle();
+                let caller = WorkloadCallerContext::from_lease(
+                    lease,
+                    BTreeSet::from([
+                        SecretPurpose::DatabaseCredential,
+                        SecretPurpose::TransportPki,
+                    ]),
+                    BTreeSet::from([String::from("db"), String::from("pki")]),
+                )?;
+                let verifier_cell = RefCell::new(verifier_inner);
+                let call_clock = AtomicClock::new(TEST_ISSUED_AT + 295);
+
+                // Secret resolution path.
+                let mut secret_stub = StubTransport::healthy_openbao();
+                secret_stub
+                    .secret_payload_responses
+                    .insert(secret_path.clone(), Ok(secret_body.to_vec()));
+                let trigger_secret = || match kind {
+                    InvalidationKind::LeaseExpiry => {
+                        call_clock.set(TEST_ISSUED_AT + 300);
+                    }
+                    InvalidationKind::RevocationHandle => {
+                        rev_handle.revoke();
+                    }
+                    InvalidationKind::TrustPolicyUpdate => {
+                        let _ = verifier_cell
+                            .borrow_mut()
+                            .remove_spiffe_trust_domain("munio.example");
+                    }
+                };
+                let secret_calls = Cell::new(0);
+                let post_calls = Cell::new(0);
+                type TransportHook<'a> = Option<Box<dyn Fn() + 'a>>;
+                let (on_health, on_secret): (TransportHook<'_>, TransportHook<'_>) = match point {
+                    InvalidationPoint::DuringHealth => (Some(Box::new(trigger_secret)), None),
+                    InvalidationPoint::DuringSensitiveOp => (None, Some(Box::new(trigger_secret))),
+                };
+                let secret_transport = HookedTransport {
+                    inner: secret_stub,
+                    on_health,
+                    on_secret,
+                    on_post: None,
+                    secret_calls: &secret_calls,
+                    post_calls: &post_calls,
+                };
+                let secret_provider =
+                    OpenBaoProvider::new(secret_transport, standard_openbao_qualification(2)?)?;
+                let secret_res = secret_provider.resolve_secret(&caller, &secret_ref, &call_clock);
+                match kind {
+                    InvalidationKind::LeaseExpiry => {
+                        assert!(matches!(secret_res, Err(SecretsError::LeaseExpired)));
+                    }
+                    InvalidationKind::RevocationHandle => {
+                        assert!(matches!(secret_res, Err(SecretsError::LeaseRevoked)));
+                    }
+                    InvalidationKind::TrustPolicyUpdate => {
+                        assert!(matches!(
+                            secret_res,
+                            Err(SecretsError::AuthPolicyViolation(_))
+                        ));
+                    }
+                }
+                match point {
+                    InvalidationPoint::DuringHealth => {
+                        assert_eq!(secret_calls.get(), 0);
+                    }
+                    InvalidationPoint::DuringSensitiveOp => {
+                        assert_eq!(secret_calls.get(), 1);
+                    }
+                }
+            }
+        }
+
+        // Repeat the exact matrix for PKI leaf signing.
+        for point in [
+            InvalidationPoint::DuringHealth,
+            InvalidationPoint::DuringSensitiveOp,
+        ] {
+            for kind in [
+                InvalidationKind::LeaseExpiry,
+                InvalidationKind::RevocationHandle,
+                InvalidationKind::TrustPolicyUpdate,
+            ] {
+                let auth_clock = AtomicClock::new(TEST_ISSUED_AT);
+                let wrap_store = InMemoryWrapStore::new(&auth_clock);
+                let mut verifier_inner = CryptographicWorkloadVerifier::new(
+                    &HmacSignatureVerifier,
+                    &wrap_store,
+                    Arc::new(auth_clock.clone()),
+                );
+                verifier_inner.register_spiffe_trust_domain(
+                    parsed_spiffe.trust_domain(),
+                    SpiffeTrustDomainConfig::new(
+                        svid_ca_fp,
+                        PkiSignatureAlgorithm::default_allowed(),
+                        BTreeSet::from([String::from(parsed_spiffe.path())]),
+                        MAX_WORKLOAD_TOKEN_TTL_SECS,
+                    )?,
+                )?;
+                verifier_inner.register_spiffe_identity(
+                    parsed_spiffe.clone(),
+                    ta.clone(),
+                    caller_principal.clone(),
+                    default_test_purposes(),
+                    default_test_prefixes(),
+                )?;
+                let entropy = CounterEntropy::new(99_200);
+                let (_chal, pop) = sign_spiffe_pop(
+                    &verifier_inner,
+                    &entropy,
+                    &svid_leaf_pem,
+                    &auth_clock,
+                    [0x6D; 32],
+                )?;
+                let auth = verifier_inner.authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &svid_leaf_pem,
+                        ca_chain_pem: &svid_chain,
+                        proof_of_possession: pop.as_proof(),
+                        observed_channel_binding: pop.channel_binding,
+                        observed_transport_source: test_spiffe_source()?,
+                    },
+                    ta.clone(),
+                    caller_principal.clone(),
+                )?;
+                let lease = IssuedLease::issue(auth, "lease-boundary-pki-1", 300)?;
+                let rev_handle = lease.revocation_handle();
+                let caller = WorkloadCallerContext::from_lease(
+                    lease,
+                    BTreeSet::from([
+                        SecretPurpose::DatabaseCredential,
+                        SecretPurpose::TransportPki,
+                    ]),
+                    BTreeSet::from([String::from("db"), String::from("pki")]),
+                )?;
+                let verifier_cell = RefCell::new(verifier_inner);
+                let call_clock = AtomicClock::new(TEST_ISSUED_AT + 295);
+
+                let mut pki_stub = StubTransport::healthy_openbao();
+                pki_stub
+                    .post_json_responses
+                    .insert(pki_path.clone(), Ok(pki_resp.clone()));
+                let trigger_pki = || match kind {
+                    InvalidationKind::LeaseExpiry => {
+                        call_clock.set(TEST_ISSUED_AT + 300);
+                    }
+                    InvalidationKind::RevocationHandle => {
+                        rev_handle.revoke();
+                    }
+                    InvalidationKind::TrustPolicyUpdate => {
+                        let _ = verifier_cell
+                            .borrow_mut()
+                            .remove_spiffe_trust_domain("munio.example");
+                    }
+                };
+                let secret_calls = Cell::new(0);
+                let post_calls = Cell::new(0);
+                type TransportHook<'a> = Option<Box<dyn Fn() + 'a>>;
+                let (on_health, on_post): (TransportHook<'_>, TransportHook<'_>) = match point {
+                    InvalidationPoint::DuringHealth => (Some(Box::new(trigger_pki)), None),
+                    InvalidationPoint::DuringSensitiveOp => (None, Some(Box::new(trigger_pki))),
+                };
+                let pki_transport = HookedTransport {
+                    inner: pki_stub,
+                    on_health,
+                    on_secret: None,
+                    on_post,
+                    secret_calls: &secret_calls,
+                    post_calls: &post_calls,
+                };
+                let pki_provider =
+                    OpenBaoProvider::new(pki_transport, standard_openbao_qualification(2)?)?;
+                let pki_res = pki_provider.issue_leaf_certificate(
+                    &caller,
+                    &pki_policy,
+                    &csr_req,
+                    &HmacSignatureVerifier,
+                    &call_clock,
+                );
+                match kind {
+                    InvalidationKind::LeaseExpiry => {
+                        assert!(matches!(pki_res, Err(SecretsError::LeaseExpired)));
+                    }
+                    InvalidationKind::RevocationHandle => {
+                        assert!(matches!(pki_res, Err(SecretsError::LeaseRevoked)));
+                    }
+                    InvalidationKind::TrustPolicyUpdate => {
+                        assert!(matches!(pki_res, Err(SecretsError::AuthPolicyViolation(_))));
+                    }
+                }
+                match point {
+                    InvalidationPoint::DuringHealth => {
+                        assert_eq!(post_calls.get(), 0);
+                    }
+                    InvalidationPoint::DuringSensitiveOp => {
+                        assert_eq!(post_calls.get(), 1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spiffe_transport_source_ipv6_prefix_aggregation_prevents_subnet_budget_exhaustion()
+    -> TestResult {
+        let ipv4_peer =
+            ObservedPeerIp::from_transport_peer(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))?;
+        let v6_a1 = ObservedPeerIp::from_transport_peer(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 1, 0, 0, 0, 1,
+        )))?;
+        let v6_a2 = ObservedPeerIp::from_transport_peer(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 1, 0x1234, 0x5678, 0x9abc, 0xdef0,
+        )))?;
+        let v6_a3 = ObservedPeerIp::from_transport_peer(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 1, 0xffff, 0xffff, 0xffff, 0xfffe,
+        )))?;
+        let v6_other_subnet = ObservedPeerIp::from_transport_peer(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 2, 0, 0, 0, 1,
+        )))?;
+        let v6_zero_host = ObservedPeerIp::from_transport_peer(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 0, 0, 0, 0, 0,
+        )))?;
+
+        // Invalid prefix bounds fail closed even for IPv4 peers.
+        for bad_prefix in [0u8, 16, 31, 129, 255] {
+            assert!(matches!(
+                SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(v6_a1, bad_prefix),
+                Err(SecretsError::AuthPolicyViolation(_))
+            ));
+            assert!(matches!(
+                SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(ipv4_peer, bad_prefix),
+                Err(SecretsError::AuthPolicyViolation(_))
+            ));
+        }
+
+        // IPv4 stays exact regardless of IPv6 prefix setting.
+        assert_eq!(
+            SpiffeTransportSource::from_peer_ip(ipv4_peer)?,
+            SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(ipv4_peer, 32)?
+        );
+        assert_eq!(
+            SpiffeTransportSource::from_peer_ip(ipv4_peer)?,
+            SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(ipv4_peer, 128)?
+        );
+
+        // Default /64 aggregates distinct hosts within the same /64 while separating different /64s.
+        let src_a1 = SpiffeTransportSource::from_peer_ip(v6_a1)?;
+        let src_a2 = SpiffeTransportSource::from_peer_ip(v6_a2)?;
+        let src_a3 = SpiffeTransportSource::from_peer_ip(v6_a3)?;
+        let src_other = SpiffeTransportSource::from_peer_ip(v6_other_subnet)?;
+        assert_eq!(src_a1, src_a2);
+        assert_eq!(src_a1, src_a3);
+        assert_ne!(src_a1, src_other);
+
+        // /48 aggregates both /64s; /128 isolates individual host addresses; prefix lengths are
+        // domain-separated even when masked network bits are identical.
+        assert_eq!(
+            SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(v6_a1, 48)?,
+            SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(v6_other_subnet, 48)?
+        );
+        assert_ne!(
+            SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(v6_a1, 128)?,
+            SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(v6_a2, 128)?
+        );
+        assert_ne!(
+            SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(v6_zero_host, 48)?,
+            SpiffeTransportSource::from_peer_ip_with_ipv6_prefix(v6_zero_host, 64)?
+        );
+
+        // End-to-end verifier failed-attempt accounting: attacker rotating host addresses inside
+        // 2001:db8:0:1::/64 shares ONE per-source budget and cannot starve an unrelated /64.
+        let ta = tenant_a()?;
+        let caller = principal("workload:v6-agg-iso")?;
+        let spiffe_id = "spiffe://munio.example/ns/core/sa/v6-agg-iso";
+        let parsed_spiffe = ParsedSpiffeId::parse(spiffe_id)?;
+        let clock = AtomicClock::new(TEST_ISSUED_AT);
+        let wrap_store = InMemoryWrapStore::new(&clock);
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock.clone()),
+        )
+        .with_max_pop_failed_attempts_per_source(4)?
+        .with_max_pop_failed_attempts_per_channel(2)?
+        .with_max_pop_failed_attempts_per_challenge(2)?
+        .with_max_pop_tracked_failed_challenges(4)?
+        .with_max_pop_tracked_failed_challenges_per_source(2)?;
+
+        let (svid_ca_pem, svid_ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let svid_leaf_pem = build_x509_v3_cert_pem(
+            &[0x79, 0x01],
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[0x79u8; 32],
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_san_ext(&[spiffe_id], None),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            ],
+        );
+        verifier.register_spiffe_trust_domain(
+            parsed_spiffe.trust_domain(),
+            SpiffeTrustDomainConfig::new(
+                svid_ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from(parsed_spiffe.path())]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        verifier.register_spiffe_identity(
+            parsed_spiffe,
+            ta.clone(),
+            caller.clone(),
+            default_test_purposes(),
+            default_test_prefixes(),
+        )?;
+        let svid_chain = vec![svid_ca_pem];
+        let entropy = CounterEntropy::new(98_500);
+
+        // Two failed attempts from two different hosts in the same /64 fill the 2-challenge
+        // per-source tracker budget; a third distinct host in the same /64 is immediately blocked
+        // by the per-source tracker limit without touching the remaining 2 global slots.
+        for (idx, host_src) in [src_a1, src_a2].into_iter().enumerate() {
+            let ch = [0x30u8 + u8::try_from(idx)?; 32];
+            let (_c, good) = sign_spiffe_pop_from_source(
+                &verifier,
+                &entropy,
+                &svid_leaf_pem,
+                &clock,
+                ch,
+                host_src,
+            )?;
+            let mut bad_sig = good.signature.clone();
+            bad_sig[0] ^= 0xFF;
+            let bad_pop = SpiffeProofOfPossession {
+                signature: &bad_sig,
+                ..good.as_proof()
+            };
+            assert!(
+                verifier
+                    .authenticate(
+                        WorkloadIdentityCredential::SpiffeX509Svid {
+                            leaf_cert_pem: &svid_leaf_pem,
+                            ca_chain_pem: &svid_chain,
+                            proof_of_possession: bad_pop,
+                            observed_channel_binding: ch,
+                            observed_transport_source: host_src,
+                        },
+                        ta.clone(),
+                        caller.clone(),
+                    )
+                    .is_err()
+            );
+        }
+
+        let ch_third = [0x39u8; 32];
+        let (_c3, good_third) = sign_spiffe_pop_from_source(
+            &verifier,
+            &entropy,
+            &svid_leaf_pem,
+            &clock,
+            ch_third,
+            src_a3,
+        )?;
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: good_third.as_proof(),
+                    observed_channel_binding: ch_third,
+                    observed_transport_source: src_a3,
+                },
+                ta.clone(),
+                caller.clone(),
+            ),
+            Err(SecretsError::AuthPolicyViolation(msg)) if msg.contains("per-source failed-attempt tracker limit")
+        ));
+
+        // Meanwhile, an unrelated /64 subnet still has full capacity and authenticates cleanly.
+        let ch_other = [0x41u8; 32];
+        let (_co, good_other) = sign_spiffe_pop_from_source(
+            &verifier,
+            &entropy,
+            &svid_leaf_pem,
+            &clock,
+            ch_other,
+            src_other,
+        )?;
+        let verified = verifier.authenticate(
+            WorkloadIdentityCredential::SpiffeX509Svid {
+                leaf_cert_pem: &svid_leaf_pem,
+                ca_chain_pem: &svid_chain,
+                proof_of_possession: good_other.as_proof(),
+                observed_channel_binding: ch_other,
+                observed_transport_source: src_other,
+            },
+            ta,
+            caller,
+        )?;
+        assert_eq!(verified.auth_class(), WorkloadAuthClass::SpiffeWorkloadApi);
         Ok(())
     }
 }

@@ -617,15 +617,57 @@ impl SpiffeTransportSource {
         Ok(Self(partition))
     }
 
+    /// Default IPv6 prefix aggregation length (`/64`) used by [`Self::from_peer_ip`] so an actor
+    /// controlling multiple host addresses within one IPv6 subnet shares a single per-source
+    /// failed-attempt budget.
+    pub const DEFAULT_IPV6_PREFIX_LEN: u8 = 64;
+
+    /// Minimum supported IPv6 prefix length for [`Self::from_peer_ip_with_ipv6_prefix`] (`/32`).
+    pub const MIN_IPV6_PREFIX_LEN: u8 = 32;
+
+    /// Maximum supported IPv6 prefix length for [`Self::from_peer_ip_with_ipv6_prefix`] (`/128`).
+    pub const MAX_IPV6_PREFIX_LEN: u8 = 128;
+
     /// Derive a deterministic, domain-separated transport source partition from a validated
     /// transport-observed peer IP address.
+    ///
+    /// IPv4 peers (including canonicalized IPv4-mapped IPv6 peers) are hashed at exact `/32`
+    /// granularity. IPv6 peers are aggregated at [`Self::DEFAULT_IPV6_PREFIX_LEN`] (`/64`) so
+    /// multiple host addresses inside one IPv6 allocation share a single failed-attempt budget
+    /// instead of exhausting global unreserved tracker capacity. Use
+    /// [`Self::from_peer_ip_with_ipv6_prefix`] when deployment topology requires a different
+    /// validated IPv6 prefix aggregation length (`32..=128`).
     ///
     /// # Errors
     ///
     /// Returns [`SecretsError::AuthPolicyViolation`] if SHA-256 derivation fails or yields an
     /// all-zero digest.
     pub fn from_peer_ip(peer_ip: ObservedPeerIp) -> Result<Self, SecretsError> {
-        let mut input = Vec::with_capacity(SPIFFE_TRANSPORT_SOURCE_IP_PREFIX.len() + 1 + 16);
+        Self::from_peer_ip_with_ipv6_prefix(peer_ip, Self::DEFAULT_IPV6_PREFIX_LEN)
+    }
+
+    /// Derive a deterministic, domain-separated transport source partition from a validated
+    /// transport-observed peer IP address using an explicit IPv6 prefix aggregation length in
+    /// `32..=128`.
+    ///
+    /// IPv4 peers (including canonicalized IPv4-mapped IPv6 peers) always hash their exact 32-bit
+    /// address; IPv6 peers zero host bits below `ipv6_prefix_len` and domain-separate the digest
+    /// by `ipv6_prefix_len` so addresses in the same prefix share one per-source budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `ipv6_prefix_len` is outside `32..=128`,
+    /// or if SHA-256 derivation fails or yields an all-zero digest.
+    pub fn from_peer_ip_with_ipv6_prefix(
+        peer_ip: ObservedPeerIp,
+        ipv6_prefix_len: u8,
+    ) -> Result<Self, SecretsError> {
+        if !(Self::MIN_IPV6_PREFIX_LEN..=Self::MAX_IPV6_PREFIX_LEN).contains(&ipv6_prefix_len) {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE transport source IPv6 prefix length must be within 32..=128",
+            ));
+        }
+        let mut input = Vec::with_capacity(SPIFFE_TRANSPORT_SOURCE_IP_PREFIX.len() + 2 + 16);
         input.extend_from_slice(SPIFFE_TRANSPORT_SOURCE_IP_PREFIX);
         match peer_ip.as_ip_addr() {
             IpAddr::V4(v4) => {
@@ -633,8 +675,10 @@ impl SpiffeTransportSource {
                 input.extend_from_slice(&v4.octets());
             }
             IpAddr::V6(v6) => {
+                let masked = u128::from(v6) & ipv6_network_mask(ipv6_prefix_len);
                 input.push(6);
-                input.extend_from_slice(&v6.octets());
+                input.push(ipv6_prefix_len);
+                input.extend_from_slice(&masked.to_be_bytes());
             }
         }
         let digest = try_sha256(&input).map_err(|_| {
@@ -3007,6 +3051,10 @@ pub enum WorkloadIdentityCredential<'a> {
         /// remains the caller's responsibility.
         compact_jws: &'a str,
         /// Audience required to be present in the JWT `aud` claim and trusted issuer config.
+        ///
+        /// Integrations MUST populate `expected_audience` strictly from server-side endpoint or
+        /// verifier configuration (never from caller-supplied headers, parameters, or unverified
+        /// JWT claims).
         expected_audience: &'a str,
     },
     /// Constrained fallback AppRole bootstrap enforcing verifier-owned tenant/role/CIDR/TTL

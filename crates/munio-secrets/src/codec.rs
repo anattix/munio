@@ -1537,7 +1537,10 @@ fn parse_x509_v3_base(der: &[u8]) -> Result<ParsedX509Base<'_>, SecretsError> {
     let serial_tlv = tbs.expect_tag(0x02)?;
     let serial_bytes = decode_der_non_negative_integer(serial_tlv.value)?;
     // RFC 5280 §4.1.2.2 bounds the positive integer value to at most 20 octets of unsigned
-    // magnitude (excluding the DER sign-disambiguation leading 0x00 octet when MSB is set).
+    // magnitude (excluding the DER sign-disambiguation leading 0x00 octet when MSB is set);
+    // `bytes_to_trimmed_lower_hex` -> `normalize_serial_hex` also rejects all-zero serials,
+    // matching `validate_authority_key_identifier_extension` so both certificate and AKI serials
+    // strictly require 1..=20 non-zero unsigned octets.
     let serial_mag = serial_bytes.strip_prefix(&[0x00]).unwrap_or(serial_bytes);
     if serial_mag.len() > MAX_X509_SERIAL_OCTETS {
         return Err(SecretsError::PkiConstraintViolation(

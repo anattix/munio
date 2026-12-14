@@ -759,6 +759,13 @@ pub fn encode_authority_revocation_floor_approval_subject(
 /// Requiring an authenticated signature from the ring's pinned [`GovernanceTrustRoot`] prevents
 /// any non-governance caller holding `&mut StorageKekRing` from unilaterally ratcheting the
 /// revocation floor past active approver epochs and wedging key-retirement ceremonies.
+///
+/// # Verifier Trust Boundary
+///
+/// Cryptographic authenticity of this governance signature depends on passing a real,
+/// fail-closed production [`SignatureVerifier`] implementation to
+/// [`StorageKekRing::advance_min_authority_revocation_epoch`]. Integrations MUST NEVER wire a
+/// permissive or stub verifier outside isolated unit tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorityRevocationFloorApproval {
     /// Approval issuance timestamp (Unix seconds).
@@ -2804,6 +2811,12 @@ impl StorageKekRing {
     /// as [`Self::destroy_version`], separated by a dedicated subject prefix to prevent
     /// cross-ceremony replay.
     ///
+    /// The caller-supplied `min_authority_revocation_epoch` is validated against the ring's
+    /// persisted governance revocation floor (and applied to `authority`), but this tenant
+    /// ceremony does NOT mutate the ring's persisted `min_authority_revocation_epoch`. Only a
+    /// governance-signed [`Self::advance_min_authority_revocation_epoch`] call advances the
+    /// persisted governance revocation floor.
+    ///
     /// # Errors
     ///
     /// Returns [`SecretsError::TenantMismatch`], [`SecretsError::KeyRetirementUnapproved`], or
@@ -2876,9 +2889,6 @@ impl StorageKekRing {
         })?;
         self.controls.min_decryption_version = version;
         self.controls.min_encryption_version = self.controls.min_encryption_version.max(version);
-        self.min_authority_revocation_epoch = self
-            .min_authority_revocation_epoch
-            .max(min_authority_revocation_epoch);
         self.monotonic_clock_floor_secs = self.monotonic_clock_floor_secs.max(ceremony_now_secs);
         self.consumed_approval_ids
             .insert(approval.approval_record_id.clone());
@@ -2901,6 +2911,11 @@ impl StorageKekRing {
     /// [`Self::export_restore_anchor`] and purge any external encrypted backups, HSM slots, or
     /// key-custody replicas holding the retired version according to their external key-retirement
     /// runbook.
+    ///
+    /// As in [`Self::set_min_decryption_version`], `min_authority_revocation_epoch` is checked
+    /// against the ring's persisted governance revocation floor without advancing it; only
+    /// governance-signed [`Self::advance_min_authority_revocation_epoch`] may raise the persisted
+    /// floor.
     ///
     /// # Errors
     ///
@@ -3009,9 +3024,6 @@ impl StorageKekRing {
         }
         self.destroyed_key_fingerprints
             .insert(destroyed_material_fp);
-        self.min_authority_revocation_epoch = self
-            .min_authority_revocation_epoch
-            .max(min_authority_revocation_epoch);
         self.monotonic_clock_floor_secs = self.monotonic_clock_floor_secs.max(ceremony_now_secs);
         self.consumed_approval_ids
             .insert(approval.approval_record_id.clone());
