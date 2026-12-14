@@ -574,13 +574,19 @@ impl PrincipalBindingKey {
     }
 }
 
-/// Domain-issued transition receipt returned by
-/// [`PrincipalBinding::update_break_glass_permissions`].
+/// Domain-issued mutation receipt returned by [`PrincipalBinding::update_break_glass_permissions`].
 ///
-/// Private fields prevent external callers from fabricating a receipt outside the domain
-/// mutator so [`crate::ports::PrincipalBindingRepository::upsert_binding`] can verify that any
-/// change to `break_glass_permissions` passed through the governed domain transition rather than
-/// a rehydrated persistence snapshot.
+/// Private fields prevent external callers from fabricating a receipt outside the domain mutator
+/// so [`crate::ports::PrincipalBindingRepository::upsert_binding`] can verify that any change to
+/// `break_glass_permissions` ran through the domain mutator (enforcing the human-only rule and
+/// checked `+1` revision advance) rather than an unmodified persistence rehydration snapshot.
+///
+/// # Authorization Boundary
+///
+/// This receipt establishes **domain-mutator provenance only** — it does **not** carry or prove
+/// external administrative approval. Application and service layers MUST enforce administrative
+/// RBAC and approval policy before calling [`PrincipalBinding::update_break_glass_permissions`],
+/// [`PrincipalBinding::set_active`], or [`PrincipalBinding::update_org_scope`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BreakGlassPermissionChange {
     binding_key: PrincipalBindingKey,
@@ -717,10 +723,13 @@ impl PrincipalBinding {
     /// This constructor is an explicit **persistence-rehydration boundary** intended exclusively
     /// for trusted [`crate::ports::PrincipalBindingRepository`] adapters deserializing
     /// authenticated database rows. Rehydrated bindings are marked as unmodified persistence
-    /// snapshots until a domain mutation method runs, and repository write paths MUST enforce
+    /// snapshots until a domain mutation method (`set_active`, `update_org_scope`, or
+    /// `update_break_glass_permissions`) runs, and repository write paths MUST enforce
     /// [`Self::validate_persisted_transition`] (plus unmodified-rehydration rejection on initial
     /// creation) so forged `from_persisted` snapshots cannot bypass optimistic concurrency or
-    /// mutate `break_glass_permissions` without a [`BreakGlassPermissionChange`] receipt.
+    /// mutate `break_glass_permissions` without a [`BreakGlassPermissionChange`] mutation receipt.
+    /// Administrative authorization for calling those domain mutators remains the responsibility
+    /// of the enclosing service/authorization boundary.
     ///
     /// # Errors
     ///
@@ -774,8 +783,10 @@ impl PrincipalBinding {
     ///
     /// [`crate::ports::PrincipalBindingRepository::upsert_binding`] implementations MUST execute
     /// this check against the stored row inside the compare-and-swap update transaction so forged
-    /// [`Self::from_persisted`] snapshots cannot overwrite bindings or alter
-    /// `break_glass_permissions` without a matching [`BreakGlassPermissionChange`] receipt.
+    /// [`Self::from_persisted`] snapshots cannot overwrite bindings, skip revisions, or alter
+    /// `break_glass_permissions` without a matching [`BreakGlassPermissionChange`] mutation
+    /// receipt. (Authorizing the caller to perform the mutation is enforced upstream before
+    /// invoking domain mutators.)
     ///
     /// # Errors
     ///
@@ -786,8 +797,9 @@ impl PrincipalBinding {
     ///   supplies a spurious receipt when permissions did not change.
     /// - [`TenancyError::CrossTenantAccessDenied`] if `next.tenant_id` differs from
     ///   `self.tenant_id`.
-    /// - [`TenancyError::Conflict`] if `next.revision <= self.revision` or the permission-change
-    ///   receipt revisions do not match `(self.revision, next.revision)`.
+    /// - [`TenancyError::Conflict`] if `self.revision` overflows, `next.revision` does not equal
+    ///   the checked successor `self.revision + 1`, or the permission-change receipt revisions do
+    ///   not match `(self.revision, self.revision + 1)`.
     pub fn validate_persisted_transition(
         &self,
         next: &Self,
@@ -809,9 +821,14 @@ impl PrincipalBinding {
         if next.kind != self.kind {
             return Err(TenancyError::InvalidIdentifier { field: "kind" });
         }
-        if next.revision <= self.revision {
-            return Err(TenancyError::Conflict {
+        let expected_next_revision =
+            self.revision.checked_add(1).ok_or(TenancyError::Conflict {
                 expected_revision: self.revision,
+                actual_revision: u64::MAX,
+            })?;
+        if next.revision != expected_next_revision {
+            return Err(TenancyError::Conflict {
+                expected_revision: expected_next_revision,
                 actual_revision: next.revision,
             });
         }
@@ -829,10 +846,11 @@ impl PrincipalBinding {
                     field: "break_glass_permissions",
                 });
             }
-            if change.previous_revision() != self.revision || change.new_revision() != next.revision
+            if change.previous_revision() != self.revision
+                || change.new_revision() != expected_next_revision
             {
                 return Err(TenancyError::Conflict {
-                    expected_revision: next.revision,
+                    expected_revision: expected_next_revision,
                     actual_revision: change.new_revision(),
                 });
             }
@@ -961,8 +979,12 @@ impl PrincipalBinding {
     }
 
     /// Update the break-glass permissions of this binding, validating human-only rules,
-    /// advancing its revision monotonically, and returning a [`BreakGlassPermissionChange`]
+    /// advancing its revision by `+1`, and returning a [`BreakGlassPermissionChange`] mutation
     /// receipt for repository transition verification.
+    ///
+    /// Callers MUST verify administrative authorization before calling this mutator; the
+    /// returned receipt proves domain-mutator execution and human-only enforcement, not external
+    /// approver consent.
     ///
     /// # Errors
     ///
@@ -1068,31 +1090,33 @@ fn check_org_unit_scope(
     hierarchy: Option<&OrgHierarchy>,
     target_tenant: &TenantId,
 ) -> Result<(), TenancyError> {
-    if let Some(tree) = hierarchy {
-        if tree.tenant_id() != target_tenant {
-            return Err(TenancyError::CrossTenantAccessDenied);
-        }
-        if let Some(target_ou) = target_org_unit
-            && tree.get(target_ou).is_none()
-        {
-            return Err(TenancyError::OrgUnitNotFound);
-        }
+    if let Some(tree) = hierarchy
+        && tree.tenant_id() != target_tenant
+    {
+        return Err(TenancyError::CrossTenantAccessDenied);
+    }
+    let Some(target_ou) = target_org_unit else {
+        return match &org_scope.0 {
+            OrgScopeRepr::WholeTenant => Ok(()),
+            OrgScopeRepr::OrgUnits(_) => Err(TenancyError::DelegationScopeMismatch),
+        };
+    };
+    let Some(tree) = hierarchy else {
+        return Err(TenancyError::OrgUnitNotFound);
+    };
+    if tree.get(target_ou).is_none() {
+        return Err(TenancyError::OrgUnitNotFound);
     }
     let allowed_org_units = match &org_scope.0 {
         OrgScopeRepr::WholeTenant => return Ok(()),
         OrgScopeRepr::OrgUnits(units) => units.as_slice(),
     };
-    let Some(target_ou) = target_org_unit else {
-        return Err(TenancyError::DelegationScopeMismatch);
-    };
     if allowed_org_units.contains(target_ou) {
         return Ok(());
     }
-    if let Some(tree) = hierarchy {
-        for ancestor in allowed_org_units {
-            if tree.get(ancestor).is_some() && tree.is_descendant_or_self(target_ou, ancestor)? {
-                return Ok(());
-            }
+    for ancestor in allowed_org_units {
+        if tree.get(ancestor).is_some() && tree.is_descendant_or_self(target_ou, ancestor)? {
+            return Ok(());
         }
     }
     Err(TenancyError::DelegationScopeMismatch)
@@ -1316,9 +1340,14 @@ impl Delegation {
                 field: "delegation",
             });
         }
-        if next.revision <= self.revision {
-            return Err(TenancyError::Conflict {
+        let expected_next_revision =
+            self.revision.checked_add(1).ok_or(TenancyError::Conflict {
                 expected_revision: self.revision,
+                actual_revision: u64::MAX,
+            })?;
+        if next.revision != expected_next_revision {
+            return Err(TenancyError::Conflict {
+                expected_revision: expected_next_revision,
                 actual_revision: next.revision,
             });
         }
@@ -1745,13 +1774,25 @@ impl ResolvedTenantContext {
 /// Resolve a fail-closed [`ResolvedTenantContext`] from a verified identity, active tenant, and
 /// either a direct [`PrincipalBinding`] or a verified cross-tenant [`DelegationContext`].
 ///
-/// # Action-Authorization Boundary
+/// # Action-Authorization & MSP Parent Policy
 ///
 /// Direct-binding resolution establishes verified tenant membership and [`OrgScope`] containment;
 /// fine-grained per-action authorization for direct tenant principals is evaluated downstream by
 /// the authorization policy decision point (`munio-authz`). Cross-tenant [`DelegationContext`]
 /// resolution additionally enforces the grant's explicit `allowed_actions` list as a ceiling on
-/// delegated MSP access.
+/// delegated access.
+///
+/// When `target_tenant.msp_parent_id()` is `Some(parent)`, cross-tenant delegations are strictly
+/// restricted to `grantee_tenant_id == parent`. When `target_tenant.msp_parent_id()` is `None`
+/// (a standalone tenant without a configured MSP parent), an explicit, active, time-bounded,
+/// scope-restricted peer delegation granted by `target_tenant` is permitted provided all identity,
+/// strong human authentication, active grantee tenant, active grantee principal binding,
+/// revocation, expiry, action, and org-unit checks pass.
+///
+/// Whenever `request.target_org_unit` is `Some(_)`, callers MUST supply `hierarchy: Some(...)`
+/// belonging to `target_tenant`; omitting the hierarchy fails closed with
+/// [`TenancyError::OrgUnitNotFound`] even when the principal or delegation holds
+/// [`OrgScope::whole_tenant`].
 ///
 /// # Errors
 ///
@@ -2944,6 +2985,13 @@ mod tests {
             Err(TenancyError::OrgUnitNotFound)
         );
 
+        // Missing hierarchy with an explicit target OU fails closed with OrgUnitNotFound even for
+        // WholeTenant scope (never accept an unvalidated organizational-unit identifier).
+        assert_eq!(
+            resolve_tenant_context(&ok_req, &tenant, Some(&whole_binding), None, None),
+            Err(TenancyError::OrgUnitNotFound)
+        );
+
         // Foreign hierarchy fails closed even with WholeTenant binding (with or without target OU).
         assert_eq!(
             resolve_tenant_context(
@@ -3588,6 +3636,27 @@ mod tests {
         assert_eq!(repo.get_binding(&mismatched_key)?, None);
 
         // Each fetched binding resolves ONLY for its matching VerifiedIdentity.
+        let hierarchy = OrgHierarchy::from_units(
+            customer_tenant_id(),
+            vec![
+                OrgUnit::new(
+                    ou_cardio.clone(),
+                    customer_tenant_id(),
+                    None,
+                    OrgUnitKind::Department,
+                    "Cardiology",
+                    InheritanceMode::Inherit,
+                )?,
+                OrgUnit::new(
+                    ou_icu.clone(),
+                    customer_tenant_id(),
+                    None,
+                    OrgUnitKind::Department,
+                    "ICU",
+                    InheritanceMode::Inherit,
+                )?,
+            ],
+        )?;
         let req_a = TenantResolutionRequest {
             identity: id_a,
             action: ActionScope::parse("fleet.read")?,
@@ -3609,26 +3678,34 @@ mod tests {
             allow_ai_assistant: false,
         };
 
-        let ctx_a = resolve_tenant_context(&req_a, &tenant, fetched_a.as_ref(), None, None)?;
+        let ctx_a =
+            resolve_tenant_context(&req_a, &tenant, fetched_a.as_ref(), None, Some(&hierarchy))?;
         assert_eq!(ctx_a.principal_issuer().as_str(), "oidc-a.hospital.invalid");
         assert_eq!(ctx_a.principal_subject().as_str(), "sub-alpha");
-        let ctx_b = resolve_tenant_context(&req_b, &tenant, fetched_b.as_ref(), None, None)?;
+        let ctx_b =
+            resolve_tenant_context(&req_b, &tenant, fetched_b.as_ref(), None, Some(&hierarchy))?;
         assert_eq!(ctx_b.principal_issuer().as_str(), "oidc-b.hospital.invalid");
         assert_eq!(ctx_b.principal_subject().as_str(), "sub-beta");
 
         assert_eq!(
-            resolve_tenant_context(&req_a, &tenant, fetched_b.as_ref(), None, None),
+            resolve_tenant_context(&req_a, &tenant, fetched_b.as_ref(), None, Some(&hierarchy)),
             Err(TenancyError::TenantResolutionDenied)
         );
         assert_eq!(
-            resolve_tenant_context(&req_b, &tenant, fetched_a.as_ref(), None, None),
+            resolve_tenant_context(&req_b, &tenant, fetched_a.as_ref(), None, Some(&hierarchy)),
             Err(TenancyError::TenantResolutionDenied)
         );
         // Negative request timestamp fails closed on resolve_tenant_context.
         let mut neg_req = req_a;
         neg_req.now_unix_secs = -1;
         assert_eq!(
-            resolve_tenant_context(&neg_req, &tenant, fetched_a.as_ref(), None, None),
+            resolve_tenant_context(
+                &neg_req,
+                &tenant,
+                fetched_a.as_ref(),
+                None,
+                Some(&hierarchy)
+            ),
             Err(TenancyError::InvalidIdentifier {
                 field: "now_unix_secs",
             })
@@ -4004,7 +4081,7 @@ mod tests {
         assert_eq!(
             store.upsert_binding(&stale_clone, Some(1), None),
             Err(TenancyError::Conflict {
-                expected_revision: 1,
+                expected_revision: 2,
                 actual_revision: 1,
             })
         );
@@ -4064,6 +4141,28 @@ mod tests {
             grantee_binding: &msp_binding,
         };
 
+        let hierarchy = OrgHierarchy::from_units(
+            customer_tenant_id(),
+            vec![
+                OrgUnit::new(
+                    ou_a.clone(),
+                    customer_tenant_id(),
+                    None,
+                    OrgUnitKind::Unit,
+                    "Ward A",
+                    InheritanceMode::Inherit,
+                )?,
+                OrgUnit::new(
+                    ou_b.clone(),
+                    customer_tenant_id(),
+                    None,
+                    OrgUnitKind::Unit,
+                    "Ward B",
+                    InheritanceMode::Inherit,
+                )?,
+            ],
+        )?;
+
         // Zero placeholder policy_revision digest is rejected fail-closed.
         let mut zero_rev_req = make_request(
             operator.clone(),
@@ -4074,7 +4173,13 @@ mod tests {
         )?;
         zero_rev_req.policy_revision = Sha256Digest::from_bytes([0u8; 32]);
         assert_eq!(
-            resolve_tenant_context(&zero_rev_req, &customer, None, Some(del_ctx), None),
+            resolve_tenant_context(
+                &zero_rev_req,
+                &customer,
+                None,
+                Some(del_ctx),
+                Some(&hierarchy)
+            ),
             Err(TenancyError::InvalidIdentifier {
                 field: "policy_revision",
             })
@@ -4089,7 +4194,8 @@ mod tests {
             1_700_000_100,
             false,
         )?;
-        let resolved = resolve_tenant_context(&req, &customer, None, Some(del_ctx), None)?;
+        let resolved =
+            resolve_tenant_context(&req, &customer, None, Some(del_ctx), Some(&hierarchy))?;
         assert_eq!(resolved.authorized_action(), &read_action);
         assert_eq!(resolved.authorized_org_unit(), Some(&ou_a));
         resolved.ensure_authorized_scope(&read_action, Some(&ou_a))?;
@@ -4189,6 +4295,28 @@ mod tests {
             })
         );
 
+        // Skipped revision (+2) and u64::MAX overflow boundary rejected on PrincipalBinding.
+        let mut skipped_binding = binding.clone();
+        skipped_binding.revision = 4;
+        assert_eq!(
+            before_second.validate_persisted_transition(&skipped_binding, Some(&wrong_new_rev)),
+            Err(TenancyError::Conflict {
+                expected_revision: 3,
+                actual_revision: 4,
+            })
+        );
+        let mut max_binding = before_second.clone();
+        max_binding.revision = u64::MAX;
+        let mut max_binding_next = binding.clone();
+        max_binding_next.revision = u64::MAX;
+        assert_eq!(
+            max_binding.validate_persisted_transition(&max_binding_next, None),
+            Err(TenancyError::Conflict {
+                expected_revision: u64::MAX,
+                actual_revision: u64::MAX,
+            })
+        );
+
         // Single-field immutable mutations on Delegation::validate_persisted_transition.
         let other_operator =
             human_identity("other-msp@msp.invalid", AuthAssurance::HardwareAttested)?;
@@ -4207,6 +4335,28 @@ mod tests {
         let mut revoked = delegation.clone();
         revoked.revoke()?;
         delegation.validate_persisted_transition(&revoked)?;
+
+        // Skipped revision (+2) and u64::MAX overflow boundary rejected on Delegation.
+        let mut skipped_revoked = revoked.clone();
+        skipped_revoked.revision = 3;
+        assert_eq!(
+            delegation.validate_persisted_transition(&skipped_revoked),
+            Err(TenancyError::Conflict {
+                expected_revision: 2,
+                actual_revision: 3,
+            })
+        );
+        let mut max_delegation = delegation.clone();
+        max_delegation.revision = u64::MAX;
+        let mut max_delegation_next = revoked.clone();
+        max_delegation_next.revision = u64::MAX;
+        assert_eq!(
+            max_delegation.validate_persisted_transition(&max_delegation_next),
+            Err(TenancyError::Conflict {
+                expected_revision: u64::MAX,
+                actual_revision: u64::MAX,
+            })
+        );
 
         let delegation_mutations: Vec<(&str, Delegation)> = vec![
             ("id", {

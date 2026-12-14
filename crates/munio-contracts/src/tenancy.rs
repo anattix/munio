@@ -55,6 +55,11 @@ pub const MAX_PG_IDENTIFIER_LEN: usize = 63;
 pub const RLS_RESTRICTIVE_TENANT_PREDICATE: &str =
     "tenant_id = NULLIF(current_setting('munio.tenant_id', true), '')::uuid";
 
+/// Canonical PostgreSQL `pg_catalog.pg_get_expr(expr, relid)` (non-pretty) representation of
+/// [`RLS_RESTRICTIVE_TENANT_PREDICATE`] attested by [`TenantRlsDdl::rls_posture_check_sql`].
+pub const RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED: &str =
+    "(tenant_id = (NULLIF(current_setting('munio.tenant_id'::text, true), ''::text))::uuid)";
+
 /// Normative PostgreSQL restrictive RLS predicate for pre-resolution tenant discovery by either
 /// canonical tenant UUID or canonical slug, strictly discriminated by `munio.resolver_lookup_mode`.
 ///
@@ -66,6 +71,10 @@ pub const RLS_RESTRICTIVE_TENANT_PREDICATE: &str =
 /// so stale transaction-local values fail closed.
 pub const RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE: &str = "(NULLIF(current_setting('munio.resolver_lookup_mode', true), '') = 'tenant_by_id' AND tenant_id = NULLIF(current_setting('munio.resolver_tenant_id', true), '')::uuid AND NULLIF(current_setting('munio.resolver_tenant_slug', true), '') IS NULL) OR (NULLIF(current_setting('munio.resolver_lookup_mode', true), '') = 'tenant_by_slug' AND slug = NULLIF(current_setting('munio.resolver_tenant_slug', true), '') AND NULLIF(current_setting('munio.resolver_tenant_id', true), '') IS NULL)";
 
+/// Canonical PostgreSQL `pg_catalog.pg_get_expr(polqual, polrelid)` (non-pretty) representation of
+/// [`RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE`] attested by [`ResolverRlsDdl::rls_posture_check_sql`].
+pub const RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED: &str = "(((NULLIF(current_setting('munio.resolver_lookup_mode'::text, true), ''::text) = 'tenant_by_id'::text) AND (tenant_id = (NULLIF(current_setting('munio.resolver_tenant_id'::text, true), ''::text))::uuid) AND (NULLIF(current_setting('munio.resolver_tenant_slug'::text, true), ''::text) IS NULL)) OR ((NULLIF(current_setting('munio.resolver_lookup_mode'::text, true), ''::text) = 'tenant_by_slug'::text) AND (slug = NULLIF(current_setting('munio.resolver_tenant_slug'::text, true), ''::text)) AND (NULLIF(current_setting('munio.resolver_tenant_id'::text, true), ''::text) IS NULL)))";
+
 /// Mode discriminator value for `munio.resolver_lookup_mode` when resolving a tenant by UUID.
 pub const RESOLVER_LOOKUP_MODE_TENANT_BY_ID: &str = "tenant_by_id";
 
@@ -76,9 +85,18 @@ pub const RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG: &str = "tenant_by_slug";
 /// Normative PostgreSQL restrictive RLS predicate for pre-resolution principal-binding lookup.
 pub const RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE: &str = "tenant_id = NULLIF(current_setting('munio.resolver_tenant_id', true), '')::uuid AND principal_id = NULLIF(current_setting('munio.resolver_principal_id', true), '') AND issuer = NULLIF(current_setting('munio.resolver_principal_issuer', true), '') AND subject = NULLIF(current_setting('munio.resolver_principal_subject', true), '')";
 
+/// Canonical PostgreSQL `pg_catalog.pg_get_expr(polqual, polrelid)` (non-pretty) representation of
+/// [`RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE`] attested by
+/// [`ResolverRlsDdl::rls_posture_check_sql`].
+pub const RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE_PG_NORMALIZED: &str = "((tenant_id = (NULLIF(current_setting('munio.resolver_tenant_id'::text, true), ''::text))::uuid) AND (principal_id = NULLIF(current_setting('munio.resolver_principal_id'::text, true), ''::text)) AND (issuer = NULLIF(current_setting('munio.resolver_principal_issuer'::text, true), ''::text)) AND (subject = NULLIF(current_setting('munio.resolver_principal_subject'::text, true), ''::text)))";
+
 /// Normative PostgreSQL restrictive RLS predicate for pre-resolution delegation lookup scoped by
 /// grantor tenant and delegation identifier.
 pub const RLS_RESOLVER_DELEGATION_PREDICATE: &str = "grantor_tenant_id = NULLIF(current_setting('munio.resolver_tenant_id', true), '')::uuid AND delegation_id = NULLIF(current_setting('munio.resolver_delegation_id', true), '')";
+
+/// Canonical PostgreSQL `pg_catalog.pg_get_expr(polqual, polrelid)` (non-pretty) representation of
+/// [`RLS_RESOLVER_DELEGATION_PREDICATE`] attested by [`ResolverRlsDdl::rls_posture_check_sql`].
+pub const RLS_RESOLVER_DELEGATION_PREDICATE_PG_NORMALIZED: &str = "((grantor_tenant_id = (NULLIF(current_setting('munio.resolver_tenant_id'::text, true), ''::text))::uuid) AND (delegation_id = NULLIF(current_setting('munio.resolver_delegation_id'::text, true), ''::text)))";
 
 /// Error returned when constructing a [`TenantRlsDdl`] or [`ResolverRlsDdl`] bundle from invalid
 /// parameters.
@@ -158,6 +176,10 @@ pub fn is_reserved_pg_role_name(raw: &str) -> bool {
         raw,
         "public" | "current_user" | "current_role" | "session_user" | "none"
     ) || raw.starts_with("pg_")
+}
+
+fn sql_escape_single_quotes(raw: &str) -> String {
+    raw.replace('\'', "''")
 }
 
 /// Validated, normative PostgreSQL row-level security DDL statements for a schema-qualified
@@ -342,6 +364,13 @@ impl TenantRlsDdl {
         )
     }
 
+    /// Return the expected PostgreSQL `pg_catalog.pg_get_expr(expr, relid)` normalized predicate
+    /// attested by [`Self::rls_posture_check_sql`].
+    #[must_use]
+    pub const fn expected_pg_normalized_predicate(&self) -> &'static str {
+        RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED
+    }
+
     /// Return a fail-closed PostgreSQL catalog verification query checking complete tenant RLS
     /// deployment posture on `"<schema>"."<table>"`:
     /// - [`Self::app_role`] exists in `pg_catalog.pg_roles`, does not directly hold `SUPERUSER` or
@@ -353,8 +382,10 @@ impl TenantRlsDdl {
     /// - [`Self::app_role`] neither owns the table nor inherits membership in its owner role, and
     /// - `pg_catalog.pg_policy` contains both the expected `AS RESTRICTIVE FOR ALL` policy
     ///   ([`Self::restrictive_policy_name`]) and the paired `AS PERMISSIVE FOR ALL` policy
-    ///   ([`Self::permissive_policy_name`]) targeting exclusively [`Self::app_role`] with non-null
-    ///   `USING` (`polqual`) and `WITH CHECK` (`polwithcheck`) predicates.
+    ///   ([`Self::permissive_policy_name`]) targeting exclusively [`Self::app_role`] whose
+    ///   deparsed `USING` (`pg_catalog.pg_get_expr(pol.polqual, pol.polrelid)`) and `WITH CHECK`
+    ///   (`pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid)`) predicates exactly equal
+    ///   [`RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED`].
     ///
     /// Live PostgreSQL execution of the generated DDL and this posture check belongs to the
     /// PostgreSQL storage adapter conformance suite (`munio-store-pg`). Storage adapters SHOULD
@@ -362,13 +393,15 @@ impl TenantRlsDdl {
     /// evaluates to `true`.
     #[must_use]
     pub fn rls_posture_check_sql(&self) -> String {
+        let expected_expr = sql_escape_single_quotes(self.expected_pg_normalized_predicate());
         format!(
-            "SELECT COALESCE((SELECT NOT a.rolsuper AND NOT a.rolbypassrls AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')) AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pol.polwithcheck IS NOT NULL) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pol.polwithcheck IS NOT NULL) FROM pg_catalog.pg_roles a JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE a.rolname = '{a}'), false) AS rls_posture_valid;",
+            "SELECT COALESCE((SELECT NOT a.rolsuper AND NOT a.rolbypassrls AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')) AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') FROM pg_catalog.pg_roles a JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE a.rolname = '{a}'), false) AS rls_posture_valid;",
             a = self.app_role,
             s = self.schema,
             t = self.table,
             rp = self.restrictive_policy_name,
             pp = self.permissive_policy_name,
+            expr = expected_expr,
         )
     }
 }
@@ -476,6 +509,18 @@ impl ResolverLookupScope {
         }
     }
 
+    /// Return the canonical PostgreSQL `pg_catalog.pg_get_expr(polqual, polrelid)` (non-pretty)
+    /// representation of [`Self::predicate`] attested by
+    /// [`ResolverRlsDdl::rls_posture_check_sql`].
+    #[must_use]
+    pub const fn pg_normalized_predicate(self) -> &'static str {
+        match self {
+            Self::TenantDiscovery => RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED,
+            Self::PrincipalBinding => RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE_PG_NORMALIZED,
+            Self::DelegationByGrantorAndId => RLS_RESOLVER_DELEGATION_PREDICATE_PG_NORMALIZED,
+        }
+    }
+
     /// Return the exact set of transaction-local [`ResolverContextGucStatement`] bindings that
     /// adapters MUST explicitly set before executing a query under this discovery scope.
     ///
@@ -532,10 +577,15 @@ impl ResolverLookupScope {
 /// 3. Install at most one [`ResolverRlsDdl`] bundle per `(schema, table, resolver_role)` (using
 ///    [`ResolverLookupScope::TenantDiscovery`] for the tenants table) and verify cross-bundle
 ///    policy-name uniqueness with [`validate_table_policy_uniqueness`].
-/// 4. Grants are strictly read-only (`REVOKE ALL` followed by `GRANT SELECT`), and generated RLS
-///    policies apply exclusively to `FOR SELECT` bound to verified transaction-local lookup GUCs
-///    ([`ResolverContextGucStatement`]), so unrelated rows and all writes (`INSERT`, `UPDATE`,
-///    `DELETE`) fail closed by PostgreSQL default-deny semantics.
+/// 4. Direct table and column grants on `<resolver_role>` are stripped by `REVOKE ALL` followed by
+///    read-only `GRANT SELECT`, while generated RLS policies apply exclusively to `FOR SELECT`
+///    bound to verified transaction-local lookup GUCs ([`ResolverContextGucStatement`]). Because
+///    `REVOKE ALL ... FROM "<resolver_role>"` does not remove effective privileges inherited via
+///    `PUBLIC` or another role, [`Self::rls_posture_check_sql`] additionally verifies effective
+///    table privileges (`SELECT` only; no `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`), effective
+///    column-level write privileges (`has_any_column_privilege` for `INSERT` and `UPDATE`), absence
+///    of any permissive write policy applicable to `<resolver_role>`, and exact deparsed `USING`
+///    expressions via `pg_catalog.pg_get_expr`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolverRlsDdl {
     schema: String,
@@ -754,18 +804,32 @@ impl ResolverRlsDdl {
         )
     }
 
+    /// Return the expected PostgreSQL `pg_catalog.pg_get_expr(polqual, polrelid)` normalized
+    /// predicate for [`Self::lookup_scope`] attested by [`Self::rls_posture_check_sql`].
+    #[must_use]
+    pub const fn expected_pg_normalized_predicate(&self) -> &'static str {
+        self.lookup_scope.pg_normalized_predicate()
+    }
+
     /// Return a fail-closed PostgreSQL catalog verification query checking **complete resolver RLS
     /// deployment posture** on `"<schema>"."<table>"`:
     /// - every role disjointness, privilege, and non-owner invariant checked by
     ///   [`Self::role_disjointness_check_sql`],
     /// - `c.relrowsecurity = true` (`ENABLE ROW LEVEL SECURITY`) and
     ///   `c.relforcerowsecurity = true` (`FORCE ROW LEVEL SECURITY`),
-    /// - strictly read-only table privileges for [`Self::resolver_role`] (`SELECT` granted;
-    ///   `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` denied), and
+    /// - strictly read-only effective table AND column privileges for [`Self::resolver_role`]
+    ///   (covering direct grants, `PUBLIC`, and inherited roles: table `SELECT` granted; table
+    ///   `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` denied; column-level `INSERT` and `UPDATE`
+    ///   denied via `pg_catalog.has_any_column_privilege`),
+    /// - absence of any permissive write policy (`polcmd IN ('*', 'a', 'w', 'd')`) applicable to
+    ///   [`Self::resolver_role`] directly, via `PUBLIC` (`ARRAY[0]::oid[]`), or via any inherited
+    ///   role membership, and
     /// - `pg_catalog.pg_policy` rows for both [`Self::restrictive_policy_name`]
     ///   (`NOT polpermissive`, `polcmd = 'r'`) and [`Self::permissive_policy_name`]
     ///   (`polpermissive`, `polcmd = 'r'`) targeting exclusively [`Self::resolver_role`] with
-    ///   non-null `USING` (`polqual`) predicates.
+    ///   `polwithcheck IS NULL` and deparsed `USING` predicate
+    ///   (`pg_catalog.pg_get_expr(pol.polqual, pol.polrelid)`) equal to
+    ///   [`Self::expected_pg_normalized_predicate`].
     ///
     /// Live PostgreSQL execution of the generated DDL and this posture check belongs to the
     /// PostgreSQL storage adapter conformance suite (`munio-store-pg`). Storage adapters MUST
@@ -773,14 +837,16 @@ impl ResolverRlsDdl {
     /// evaluates to `true`.
     #[must_use]
     pub fn rls_posture_check_sql(&self) -> String {
+        let expected_expr = sql_escape_single_quotes(self.expected_pg_normalized_predicate());
         format!(
-            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND pg_catalog.has_table_privilege(r.oid, c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE') AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL) FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE r.rolname = '{r}'), false) AS rls_posture_valid;",
+            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND c.relrowsecurity AND c.relforcerowsecurity AND pg_catalog.has_table_privilege(r.oid, c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'UPDATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy wpol WHERE wpol.polrelid = c.oid AND wpol.polpermissive AND wpol.polcmd IN ('*', 'a', 'w', 'd') AND (wpol.polroles = ARRAY[0]::oid[] OR EXISTS (SELECT 1 FROM unnest(wpol.polroles) AS pr(role_oid) WHERE pg_catalog.pg_has_role(r.oid, pr.role_oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind IN ('r', 'p') WHERE r.rolname = '{r}'), false) AS rls_posture_valid;",
             r = self.resolver_role,
             a = self.app_role,
             s = self.schema,
             t = self.table,
             rp = self.restrictive_policy_name,
             pp = self.permissive_policy_name,
+            expr = expected_expr,
         )
     }
 
@@ -1817,46 +1883,87 @@ mod tests {
         assert!(tenant_posture.contains("pol.polname = 'org_units_tenant_permissive'"));
         assert!(tenant_posture.contains("pol.polcmd = '*'"));
         assert!(tenant_posture.contains("pol.polroles = ARRAY[a.oid]::oid[]"));
-        assert!(
-            tenant_posture.contains("pol.polqual IS NOT NULL AND pol.polwithcheck IS NOT NULL")
+        assert_eq!(
+            tenant_ddl.expected_pg_normalized_predicate(),
+            RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED
         );
+        let escaped_tenant_expr =
+            sql_escape_single_quotes(RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED);
+        assert!(tenant_posture.contains(&format!(
+            "pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{escaped_tenant_expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{escaped_tenant_expr}'"
+        )));
 
-        let resolver_ddl = ResolverRlsDdl::new(
-            "munio",
-            "tenants",
-            "munio_resolver",
-            "munio_app",
-            "tenants_resolver_restrictive",
-            "tenants_resolver_permissive",
-            ResolverLookupScope::TenantDiscovery,
-        )?;
-        let role_only = resolver_ddl.role_disjointness_check_sql();
-        assert!(!role_only.contains("relrowsecurity"));
-        assert!(!role_only.contains("pg_policy"));
-        assert!(role_only.ends_with("AS role_posture_valid;"));
+        for (scope, expected_norm) in [
+            (
+                ResolverLookupScope::TenantDiscovery,
+                RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED,
+            ),
+            (
+                ResolverLookupScope::PrincipalBinding,
+                RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE_PG_NORMALIZED,
+            ),
+            (
+                ResolverLookupScope::DelegationByGrantorAndId,
+                RLS_RESOLVER_DELEGATION_PREDICATE_PG_NORMALIZED,
+            ),
+        ] {
+            let resolver_ddl = ResolverRlsDdl::new(
+                "munio",
+                "tenants",
+                "munio_resolver",
+                "munio_app",
+                "tenants_resolver_restrictive",
+                "tenants_resolver_permissive",
+                scope,
+            )?;
+            assert_eq!(
+                resolver_ddl.expected_pg_normalized_predicate(),
+                expected_norm
+            );
+            assert_eq!(scope.pg_normalized_predicate(), expected_norm);
+            let role_only = resolver_ddl.role_disjointness_check_sql();
+            assert!(!role_only.contains("relrowsecurity"));
+            assert!(!role_only.contains("pg_policy"));
+            assert!(role_only.ends_with("AS role_posture_valid;"));
 
-        let full_posture = resolver_ddl.rls_posture_check_sql();
-        assert!(full_posture.starts_with("SELECT COALESCE(("));
-        assert!(full_posture.ends_with("), false) AS rls_posture_valid;"));
-        assert!(full_posture.contains("c.relrowsecurity AND c.relforcerowsecurity"));
-        assert!(full_posture.contains("has_table_privilege(r.oid, c.oid, 'SELECT')"));
-        assert!(
-            full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT')")
-        );
-        assert!(
-            full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE')")
-        );
-        assert!(
-            full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE')")
-        );
-        assert!(
-            full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE')")
-        );
-        assert!(full_posture.contains("pol.polname = 'tenants_resolver_restrictive'"));
-        assert!(full_posture.contains("pol.polname = 'tenants_resolver_permissive'"));
-        assert!(full_posture.contains("pol.polcmd = 'r'"));
-        assert!(full_posture.contains("pol.polroles = ARRAY[r.oid]::oid[]"));
-        assert!(full_posture.contains("pol.polqual IS NOT NULL"));
+            let full_posture = resolver_ddl.rls_posture_check_sql();
+            assert!(full_posture.starts_with("SELECT COALESCE(("));
+            assert!(full_posture.ends_with("), false) AS rls_posture_valid;"));
+            assert!(full_posture.contains("c.relrowsecurity AND c.relforcerowsecurity"));
+            assert!(full_posture.contains("has_table_privilege(r.oid, c.oid, 'SELECT')"));
+            assert!(
+                full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT')")
+            );
+            assert!(
+                full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE')")
+            );
+            assert!(
+                full_posture.contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE')")
+            );
+            assert!(
+                full_posture
+                    .contains("NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE')")
+            );
+            assert!(
+                full_posture
+                    .contains("NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT')")
+            );
+            assert!(
+                full_posture
+                    .contains("NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'UPDATE')")
+            );
+            assert!(full_posture.contains(
+                "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy wpol WHERE wpol.polrelid = c.oid AND wpol.polpermissive AND wpol.polcmd IN ('*', 'a', 'w', 'd')"
+            ));
+            assert!(full_posture.contains("pol.polname = 'tenants_resolver_restrictive'"));
+            assert!(full_posture.contains("pol.polname = 'tenants_resolver_permissive'"));
+            assert!(full_posture.contains("pol.polcmd = 'r'"));
+            assert!(full_posture.contains("pol.polroles = ARRAY[r.oid]::oid[]"));
+            let escaped_resolver_expr = sql_escape_single_quotes(expected_norm);
+            assert!(full_posture.contains(&format!(
+                "pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{escaped_resolver_expr}' AND pol.polwithcheck IS NULL"
+            )));
+        }
         Ok(())
     }
 }

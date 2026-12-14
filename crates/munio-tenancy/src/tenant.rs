@@ -646,8 +646,9 @@ impl Tenant {
     ///   a spurious `policy_reduction_audit` when the policy did not decrease.
     /// - [`TenancyError::CrossTenantAccessDenied`] if `next.id` or `policy_reduction_audit` does
     ///   not match `self.id`.
-    /// - [`TenancyError::Conflict`] if `next.revision <= self.revision` or the reduction audit's
-    ///   `new_revision` does not equal `next.revision`.
+    /// - [`TenancyError::Conflict`] if `self.revision` overflows, `next.revision` does not equal
+    ///   the checked successor `self.revision + 1`, or the reduction audit's `new_revision` does
+    ///   not equal `self.revision + 1`.
     /// - [`TenancyError::InvalidLifecycleTransition`] if `self` is already `Purged`, the lifecycle
     ///   transition is disallowed, or `residency`/`quotas`/`break_glass_review_policy` mutate
     ///   while `Offboarding`.
@@ -678,9 +679,14 @@ impl Tenant {
                 field: "msp_parent_id",
             });
         }
-        if next.revision <= self.revision {
-            return Err(TenancyError::Conflict {
+        let expected_next_revision =
+            self.revision.checked_add(1).ok_or(TenancyError::Conflict {
                 expected_revision: self.revision,
+                actual_revision: u64::MAX,
+            })?;
+        if next.revision != expected_next_revision {
+            return Err(TenancyError::Conflict {
+                expected_revision: expected_next_revision,
                 actual_revision: next.revision,
             });
         }
@@ -719,9 +725,9 @@ impl Tenant {
             if audit.tenant_id() != &self.id {
                 return Err(TenancyError::CrossTenantAccessDenied);
             }
-            if audit.new_revision() != next.revision {
+            if audit.new_revision() != expected_next_revision {
                 return Err(TenancyError::Conflict {
-                    expected_revision: next.revision,
+                    expected_revision: expected_next_revision,
                     actual_revision: audit.new_revision(),
                 });
             }
@@ -2465,13 +2471,14 @@ mod tests {
             })
         );
 
-        // 4. Non-increasing revision (equal and strictly smaller).
+        // 4. Non-successor revision (equal, strictly smaller, forward gap, and overflow boundary).
+        let expected_next = base.revision() + 1;
         let mut equal_rev = make_next(&base);
         equal_rev.revision = base.revision();
         assert_eq!(
             base.validate_persisted_transition(&equal_rev, None),
             Err(TenancyError::Conflict {
-                expected_revision: base.revision(),
+                expected_revision: expected_next,
                 actual_revision: base.revision(),
             })
         );
@@ -2480,8 +2487,28 @@ mod tests {
         assert_eq!(
             base.validate_persisted_transition(&lower_rev, None),
             Err(TenancyError::Conflict {
-                expected_revision: base.revision(),
+                expected_revision: expected_next,
                 actual_revision: base.revision() - 1,
+            })
+        );
+        let mut skipped_rev = make_next(&base);
+        skipped_rev.revision = base.revision() + 2;
+        assert_eq!(
+            base.validate_persisted_transition(&skipped_rev, None),
+            Err(TenancyError::Conflict {
+                expected_revision: expected_next,
+                actual_revision: base.revision() + 2,
+            })
+        );
+        let mut max_rev_base = base.clone();
+        max_rev_base.revision = u64::MAX;
+        let mut max_rev_next = make_next(&base);
+        max_rev_next.revision = u64::MAX;
+        assert_eq!(
+            max_rev_base.validate_persisted_transition(&max_rev_next, None),
+            Err(TenancyError::Conflict {
+                expected_revision: u64::MAX,
+                actual_revision: u64::MAX,
             })
         );
 
@@ -2591,6 +2618,18 @@ mod tests {
             Err(TenancyError::Conflict {
                 expected_revision: lowered.revision(),
                 actual_revision: lowered.revision() + 1,
+            })
+        );
+
+        // Even when a policy-reduction audit matches a skipped target revision, the transition
+        // fails closed because both target and audit must bind to `self.revision + 1`.
+        let mut skipped_lowered = lowered.clone();
+        skipped_lowered.revision = base.revision() + 2;
+        assert_eq!(
+            base.validate_persisted_transition(&skipped_lowered, Some(&wrong_audit_rev)),
+            Err(TenancyError::Conflict {
+                expected_revision: base.revision() + 1,
+                actual_revision: base.revision() + 2,
             })
         );
 

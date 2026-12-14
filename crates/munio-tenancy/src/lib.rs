@@ -166,8 +166,12 @@ const fn source_fingerprint_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash.wrapping_mul(0x0000_0100_0000_01b3)
 }
 
-/// Complete list of `src/*.rs` modules folded into [`__MUNIO_TENANCY_SOURCE_FINGERPRINT`],
-/// cross-checked by integration tests so adding a new module cannot silently drift out of sync.
+/// Internal, non-public test-support list of `src/*.rs` modules folded into
+/// [`__MUNIO_TENANCY_SOURCE_FINGERPRINT`].
+///
+/// This item is hidden from documentation and is **not** part of the SemVer-stable public API of
+/// `munio-tenancy`; it exists solely so integration compile-fail tests detect missing modules
+/// without relying on a `build.rs` script.
 #[doc(hidden)]
 pub const __MUNIO_TENANCY_FINGERPRINTED_MODULES: &[&str] = &[
     "break_glass.rs",
@@ -179,9 +183,13 @@ pub const __MUNIO_TENANCY_FINGERPRINTED_MODULES: &[&str] = &[
     "tenant.rs",
 ];
 
-/// Deterministic compile-time source fingerprint computed over `munio-tenancy` crate sources
-/// (without a `build.rs` build script, which workspace custody-seal policy forbids) so integration
-/// compile-fail tests bind exclusively to the current build's `munio_tenancy` artifact.
+/// Internal, non-public, non-cryptographic compile-time build-staleness fingerprint over
+/// `munio-tenancy` crate sources (computed without a `build.rs` script, which workspace policy
+/// forbids).
+///
+/// This item is **not** part of the SemVer-stable public API and is **not** a cryptographic or
+/// tamper-evident authenticator; it exists solely so integration compile-fail harnesses detect
+/// stale cached rlib artifacts within the same local build.
 #[doc(hidden)]
 pub const __MUNIO_TENANCY_SOURCE_FINGERPRINT: u64 = {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;

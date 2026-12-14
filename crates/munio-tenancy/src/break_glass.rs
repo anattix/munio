@@ -192,6 +192,11 @@ pub enum BreakGlassEntitlement<'a> {
     DirectBinding(&'a PrincipalBinding),
     /// Verified cross-tenant MSP delegation scoped to [`BREAK_GLASS_INITIATE_ACTION`] paired with
     /// an active grantee (MSP) tenant and active initiator binding.
+    ///
+    /// Follows the same parent-tenant policy as [`crate::identity::resolve_tenant_context`]: when
+    /// `target_tenant.msp_parent_id()` is `Some(parent_id)`, the grantee tenant MUST match
+    /// `parent_id`; when `target_tenant.msp_parent_id()` is `None`, explicit active delegations
+    /// granted by the standalone tenant to any active external grantee tenant are permitted.
     Delegated {
         /// Complete verified MSP delegation context.
         context: DelegationContext<'a>,
@@ -1470,6 +1475,21 @@ impl BreakGlassSession {
     /// Repository adapters implementing [`crate::ports::BreakGlassRepository::save_session`] MUST
     /// call this method against the currently persisted session before committing any update.
     ///
+    /// # Allowed Revision Deltas & Termination Provenance
+    ///
+    /// - Single-step transitions (`Active -> Expired`, `Active -> Revoked`,
+    ///   `Active -> Reviewed*` via direct early review with `EndedByEarlyReview`,
+    ///   `Active -> Reviewed*` via direct post-expiry review with `Expired`, and
+    ///   `Expired | Revoked -> Reviewed*`) require the exact checked successor `self.revision + 1`.
+    /// - The explicitly supported combined `Active -> Expired -> Reviewed*` sequence
+    ///   ([`Self::expire_if_elapsed`] followed by [`Self::record_post_hoc_review`] without an
+    ///   intermediate save) requires `next.termination == Some(BreakGlassTermination::Expired)`,
+    ///   `next.terminated_at_unix_secs == Some(self.expires_at_unix_secs)`, no revocation fields,
+    ///   and exact revision `self.revision + 2`.
+    /// - Direct `Active -> Reviewed*` transitions attributed to [`BreakGlassTermination::Revoked`]
+    ///   are rejected: revocation MUST first be persisted via `Active -> Revoked` (`+1`) so
+    ///   persisted history establishes revocation provenance before `Revoked -> Reviewed*` (`+1`).
+    ///
     /// # Errors
     ///
     /// Returns:
@@ -1479,13 +1499,15 @@ impl BreakGlassSession {
     /// - [`TenancyError::InvalidIdentifier`] (`field: "session_immutable_field"`) if any
     ///   immutable session attribute (`id`, requester identity, `org_scope`, `reason`, start or
     ///   expiration timestamps, `controls`, or `required_review_policy`) changed.
-    /// - [`TenancyError::Conflict`] if `next.revision() <= self.revision()`.
     /// - [`TenancyError::BreakGlassAlreadyReviewed`] if `self` is already in a terminal reviewed
     ///   state.
+    /// - [`TenancyError::Conflict`] if `self.revision()` overflows or `next.revision()` does not
+    ///   match the exact permitted revision delta for the transition.
     /// - [`TenancyError::BreakGlassAlreadyTerminated`] if `self` is already expired or revoked and
     ///   `next` attempts to revert or re-terminate instead of completing post-hoc review.
-    /// - [`TenancyError::InvalidIdentifier`] (`field: "termination_metadata"`) if prior
-    ///   termination or revocation attribution changed across a post-hoc review transition.
+    /// - [`TenancyError::InvalidIdentifier`] (`field: "termination_metadata"`) if termination or
+    ///   revocation attribution does not match the transition provenance or changed across a
+    ///   post-hoc review transition.
     pub fn validate_persisted_transition(&self, next: &Self) -> Result<(), TenancyError> {
         if next.is_unmodified_rehydration() {
             return Err(TenancyError::InvalidIdentifier {
@@ -1503,30 +1525,123 @@ impl BreakGlassSession {
             || next.reason != self.reason
             || next.started_at_unix_secs != self.started_at_unix_secs
             || next.expires_at_unix_secs != self.expires_at_unix_secs
+            || next.controls != self.controls
             || next.required_review_policy != self.required_review_policy
         {
             return Err(TenancyError::InvalidIdentifier {
                 field: "session_immutable_field",
             });
         }
-        if next.revision <= self.revision {
-            return Err(TenancyError::Conflict {
-                expected_revision: self.revision,
-                actual_revision: next.revision,
-            });
-        }
         if self.status.is_reviewed() {
             return Err(TenancyError::BreakGlassAlreadyReviewed);
         }
+        let rev_plus_1 = self.revision.checked_add(1).ok_or(TenancyError::Conflict {
+            expected_revision: self.revision,
+            actual_revision: u64::MAX,
+        })?;
         match self.status {
-            BreakGlassStatus::Active => {
-                if matches!(next.status, BreakGlassStatus::Active) {
+            BreakGlassStatus::Active => match next.status {
+                BreakGlassStatus::Active => {
                     return Err(TenancyError::InvalidIdentifier {
                         field: "session_transition",
                     });
                 }
-            }
+                BreakGlassStatus::Expired => {
+                    if next.revision != rev_plus_1 {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: rev_plus_1,
+                            actual_revision: next.revision,
+                        });
+                    }
+                    if next.termination != Some(BreakGlassTermination::Expired)
+                        || next.terminated_at_unix_secs != Some(self.expires_at_unix_secs)
+                        || next.revoked_by.is_some()
+                        || next.revoked_by_issuer.is_some()
+                        || next.revoked_by_subject.is_some()
+                        || next.revocation_reason.is_some()
+                    {
+                        return Err(TenancyError::InvalidIdentifier {
+                            field: "termination_metadata",
+                        });
+                    }
+                }
+                BreakGlassStatus::Revoked => {
+                    if next.revision != rev_plus_1 {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: rev_plus_1,
+                            actual_revision: next.revision,
+                        });
+                    }
+                    if next.termination != Some(BreakGlassTermination::Revoked)
+                        || next.terminated_at_unix_secs.is_none()
+                        || next.revoked_by.is_none()
+                        || next.revoked_by_issuer.is_none()
+                        || next.revoked_by_subject.is_none()
+                        || next.revocation_reason.is_none()
+                    {
+                        return Err(TenancyError::InvalidIdentifier {
+                            field: "termination_metadata",
+                        });
+                    }
+                }
+                BreakGlassStatus::ReviewedApproved | BreakGlassStatus::ReviewedFlagged => {
+                    match next.termination {
+                        Some(BreakGlassTermination::EndedByEarlyReview) => {
+                            if next.revision != rev_plus_1 {
+                                return Err(TenancyError::Conflict {
+                                    expected_revision: rev_plus_1,
+                                    actual_revision: next.revision,
+                                });
+                            }
+                            let valid_early_ts = next.terminated_at_unix_secs.is_some_and(|ts| {
+                                ts >= self.started_at_unix_secs && ts < self.expires_at_unix_secs
+                            });
+                            if !valid_early_ts
+                                || next.revoked_by.is_some()
+                                || next.revoked_by_issuer.is_some()
+                                || next.revoked_by_subject.is_some()
+                                || next.revocation_reason.is_some()
+                            {
+                                return Err(TenancyError::InvalidIdentifier {
+                                    field: "termination_metadata",
+                                });
+                            }
+                        }
+                        Some(BreakGlassTermination::Expired) => {
+                            let valid_rev = next.revision == rev_plus_1
+                                || self.revision.checked_add(2) == Some(next.revision);
+                            if !valid_rev {
+                                return Err(TenancyError::Conflict {
+                                    expected_revision: rev_plus_1,
+                                    actual_revision: next.revision,
+                                });
+                            }
+                            if next.terminated_at_unix_secs != Some(self.expires_at_unix_secs)
+                                || next.revoked_by.is_some()
+                                || next.revoked_by_issuer.is_some()
+                                || next.revoked_by_subject.is_some()
+                                || next.revocation_reason.is_some()
+                            {
+                                return Err(TenancyError::InvalidIdentifier {
+                                    field: "termination_metadata",
+                                });
+                            }
+                        }
+                        Some(BreakGlassTermination::Revoked) | None => {
+                            return Err(TenancyError::InvalidIdentifier {
+                                field: "termination_metadata",
+                            });
+                        }
+                    }
+                }
+            },
             BreakGlassStatus::Expired | BreakGlassStatus::Revoked => {
+                if next.revision != rev_plus_1 {
+                    return Err(TenancyError::Conflict {
+                        expected_revision: rev_plus_1,
+                        actual_revision: next.revision,
+                    });
+                }
                 if !next.status.is_reviewed() {
                     return Err(TenancyError::BreakGlassAlreadyTerminated);
                 }
@@ -1708,8 +1823,17 @@ impl BreakGlassSession {
 
     /// Transition an active session to [`BreakGlassStatus::Expired`] if its TTL has elapsed.
     ///
-    /// Returns `Ok(true)` if the status transitioned to `Expired` (advancing [`Self::revision`]),
-    /// or `Ok(false)` if no transition occurred.
+    /// Returns `Ok(true)` if the status transitioned to `Expired` (advancing [`Self::revision`] by
+    /// `+1`), or `Ok(false)` if no transition occurred.
+    ///
+    /// # Trusted Clock Boundary
+    ///
+    /// `now_unix_secs` MUST originate from a trusted server/database clock — never an untrusted
+    /// client timestamp. Persistence adapters implementing
+    /// [`crate::ports::BreakGlassRepository::save_session`] MUST additionally validate expiration
+    /// transitions against authoritative database time (for example
+    /// `EXTRACT(EPOCH FROM clock_timestamp()) >= expires_at_unix_secs`) before committing so an
+    /// erroneously advanced caller clock cannot terminate a live session early.
     ///
     /// # Errors
     ///
@@ -5978,7 +6102,7 @@ mod tests {
                         });
                     }
                     (Some(expected), Some(existing)) => {
-                        if existing.revision != expected || session.revision() <= expected {
+                        if existing.revision != expected {
                             return Err(TenancyError::Conflict {
                                 expected_revision: expected,
                                 actual_revision: existing.revision,
@@ -7339,7 +7463,7 @@ mod tests {
             })
         );
 
-        // Non-advancing revision is rejected with Conflict.
+        // Non-advancing revision is rejected with Conflict (expected exact successor 3).
         let mut stale_rev_rec = session_v1.to_record();
         stale_rev_rec.revision = 1;
         let mut rev2_from_v1 = BreakGlassSession::restore(stale_rev_rec)?;
@@ -7347,7 +7471,7 @@ mod tests {
         assert_eq!(
             revoked.validate_persisted_transition(&rev2_from_v1),
             Err(TenancyError::Conflict {
-                expected_revision: 2,
+                expected_revision: 3,
                 actual_revision: 2,
             })
         );
@@ -7513,6 +7637,291 @@ mod tests {
                 "expected single termination metadata mutation `{label}` to fail"
             );
         }
+
+        // Active -> Reviewed* provenance and exact revision-delta enforcement:
+        // 1. Direct Active -> ReviewedApproved before expiry (EndedByEarlyReview, +1) succeeds.
+        let mut early_direct = BreakGlassSession::restore(session_v1.to_record())?;
+        early_direct.record_post_hoc_review(
+            BreakGlassReviewPolicy::default_policy(),
+            &[
+                AuthenticatedReviewer {
+                    identity: &bob,
+                    binding: &bob_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &carol,
+                    binding: &carol_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+            ],
+            None,
+            4_200,
+        )?;
+        assert_eq!(
+            early_direct.termination(),
+            Some(BreakGlassTermination::EndedByEarlyReview)
+        );
+        session_v1.validate_persisted_transition(&early_direct)?;
+
+        // Skipped revision (+2) on EndedByEarlyReview fails with Conflict.
+        let mut early_skipped = early_direct.clone();
+        early_skipped.revision = 3;
+        assert_eq!(
+            session_v1.validate_persisted_transition(&early_skipped),
+            Err(TenancyError::Conflict {
+                expected_revision: 2,
+                actual_revision: 3,
+            })
+        );
+
+        // 2. Direct Active -> ReviewedApproved at/after expiry (Expired, +1) succeeds.
+        let mut post_expiry_direct = BreakGlassSession::restore(session_v1.to_record())?;
+        post_expiry_direct.record_post_hoc_review(
+            BreakGlassReviewPolicy::default_policy(),
+            &[
+                AuthenticatedReviewer {
+                    identity: &bob,
+                    binding: &bob_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &carol,
+                    binding: &carol_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+            ],
+            None,
+            4_700,
+        )?;
+        assert_eq!(
+            post_expiry_direct.termination(),
+            Some(BreakGlassTermination::Expired)
+        );
+        assert_eq!(post_expiry_direct.revision(), 2);
+        session_v1.validate_persisted_transition(&post_expiry_direct)?;
+
+        // 3. Combined expire_if_elapsed (+1) followed by record_post_hoc_review (+1 -> delta +2)
+        //    succeeds for Expired termination, while +3 fails closed with Conflict.
+        let mut expire_then_review = BreakGlassSession::restore(session_v1.to_record())?;
+        assert!(expire_then_review.expire_if_elapsed(4_700)?);
+        expire_then_review.record_post_hoc_review(
+            BreakGlassReviewPolicy::default_policy(),
+            &[
+                AuthenticatedReviewer {
+                    identity: &bob,
+                    binding: &bob_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+                AuthenticatedReviewer {
+                    identity: &carol,
+                    binding: &carol_b,
+                    decision: BreakGlassReviewOutcome::Approved,
+                },
+            ],
+            None,
+            4_800,
+        )?;
+        assert_eq!(expire_then_review.revision(), 3);
+        session_v1.validate_persisted_transition(&expire_then_review)?;
+
+        let mut expire_review_gap = expire_then_review.clone();
+        expire_review_gap.revision = 4;
+        assert_eq!(
+            session_v1.validate_persisted_transition(&expire_review_gap),
+            Err(TenancyError::Conflict {
+                expected_revision: 2,
+                actual_revision: 4,
+            })
+        );
+
+        // 4. Direct Active -> Reviewed* attributed to Revoked is REJECTED: revocation must be
+        //    persisted first via Active -> Revoked (+1) to establish persisted provenance.
+        assert_eq!(
+            session_v1.validate_persisted_transition(&reviewed),
+            Err(TenancyError::InvalidIdentifier {
+                field: "termination_metadata",
+            })
+        );
+
+        // 5. Skipped revisions on Active -> Expired, Active -> Revoked, Revoked -> Reviewed*, and
+        //    u64::MAX overflow boundary all fail closed with Conflict.
+        let mut expired_v2 = BreakGlassSession::restore(session_v1.to_record())?;
+        assert!(expired_v2.expire_if_elapsed(4_700)?);
+        session_v1.validate_persisted_transition(&expired_v2)?;
+        let mut expired_gap = expired_v2.clone();
+        expired_gap.revision = 3;
+        assert_eq!(
+            session_v1.validate_persisted_transition(&expired_gap),
+            Err(TenancyError::Conflict {
+                expected_revision: 2,
+                actual_revision: 3,
+            })
+        );
+
+        let mut revoked_gap = revoked.clone();
+        revoked_gap.revision = 3;
+        assert_eq!(
+            session_v1.validate_persisted_transition(&revoked_gap),
+            Err(TenancyError::Conflict {
+                expected_revision: 2,
+                actual_revision: 3,
+            })
+        );
+
+        let mut reviewed_gap = reviewed.clone();
+        reviewed_gap.revision = 4;
+        assert_eq!(
+            revoked.validate_persisted_transition(&reviewed_gap),
+            Err(TenancyError::Conflict {
+                expected_revision: 3,
+                actual_revision: 4,
+            })
+        );
+
+        let expired_term_mutations: Vec<(&str, BreakGlassSession)> = vec![
+            ("expired_wrong_termination", {
+                let mut s = expired_v2.clone();
+                s.termination = Some(BreakGlassTermination::Revoked);
+                s
+            }),
+            ("expired_wrong_terminated_at", {
+                let mut s = expired_v2.clone();
+                s.terminated_at_unix_secs = Some(session_v1.expires_at_unix_secs() - 1);
+                s
+            }),
+            ("expired_spurious_revoked_by", {
+                let mut s = expired_v2.clone();
+                s.revoked_by = Some(bob.principal_id().clone());
+                s
+            }),
+            ("expired_spurious_revoked_by_issuer", {
+                let mut s = expired_v2.clone();
+                s.revoked_by_issuer = Some(IssuerId::parse("https://other.idp.invalid")?);
+                s
+            }),
+            ("expired_spurious_revoked_by_subject", {
+                let mut s = expired_v2.clone();
+                s.revoked_by_subject = Some(SubjectId::parse("other-revoker")?);
+                s
+            }),
+            ("expired_spurious_revocation_reason", {
+                let mut s = expired_v2.clone();
+                s.revocation_reason = Some("spurious".to_owned());
+                s
+            }),
+            ("revoked_wrong_termination", {
+                let mut s = revoked.clone();
+                s.termination = Some(BreakGlassTermination::Expired);
+                s
+            }),
+            ("revoked_missing_terminated_at", {
+                let mut s = revoked.clone();
+                s.terminated_at_unix_secs = None;
+                s
+            }),
+            ("revoked_missing_revoked_by", {
+                let mut s = revoked.clone();
+                s.revoked_by = None;
+                s
+            }),
+            ("revoked_missing_revoked_by_issuer", {
+                let mut s = revoked.clone();
+                s.revoked_by_issuer = None;
+                s
+            }),
+            ("revoked_missing_revoked_by_subject", {
+                let mut s = revoked.clone();
+                s.revoked_by_subject = None;
+                s
+            }),
+            ("revoked_missing_revocation_reason", {
+                let mut s = revoked.clone();
+                s.revocation_reason = None;
+                s
+            }),
+            ("early_review_missing_terminated_at", {
+                let mut s = early_direct.clone();
+                s.terminated_at_unix_secs = None;
+                s
+            }),
+            ("early_review_before_start", {
+                let mut s = early_direct.clone();
+                s.terminated_at_unix_secs = Some(session_v1.started_at_unix_secs() - 1);
+                s
+            }),
+            ("early_review_at_expiry", {
+                let mut s = early_direct.clone();
+                s.terminated_at_unix_secs = Some(session_v1.expires_at_unix_secs());
+                s
+            }),
+            ("early_review_spurious_revoked_by", {
+                let mut s = early_direct.clone();
+                s.revoked_by = Some(bob.principal_id().clone());
+                s
+            }),
+            ("early_review_spurious_revoked_by_issuer", {
+                let mut s = early_direct.clone();
+                s.revoked_by_issuer = Some(IssuerId::parse("https://other.idp.invalid")?);
+                s
+            }),
+            ("early_review_spurious_revoked_by_subject", {
+                let mut s = early_direct.clone();
+                s.revoked_by_subject = Some(SubjectId::parse("other-revoker")?);
+                s
+            }),
+            ("early_review_spurious_revocation_reason", {
+                let mut s = early_direct;
+                s.revocation_reason = Some("spurious".to_owned());
+                s
+            }),
+            ("post_expiry_review_wrong_terminated_at", {
+                let mut s = post_expiry_direct.clone();
+                s.terminated_at_unix_secs = Some(session_v1.expires_at_unix_secs() - 1);
+                s
+            }),
+            ("post_expiry_review_spurious_revoked_by", {
+                let mut s = post_expiry_direct.clone();
+                s.revoked_by = Some(bob.principal_id().clone());
+                s
+            }),
+            ("post_expiry_review_spurious_revoked_by_issuer", {
+                let mut s = post_expiry_direct.clone();
+                s.revoked_by_issuer = Some(IssuerId::parse("https://other.idp.invalid")?);
+                s
+            }),
+            ("post_expiry_review_spurious_revoked_by_subject", {
+                let mut s = post_expiry_direct.clone();
+                s.revoked_by_subject = Some(SubjectId::parse("other-revoker")?);
+                s
+            }),
+            ("post_expiry_review_spurious_revocation_reason", {
+                let mut s = post_expiry_direct;
+                s.revocation_reason = Some("spurious".to_owned());
+                s
+            }),
+        ];
+        for (label, mutated) in expired_term_mutations {
+            assert_eq!(
+                session_v1.validate_persisted_transition(&mutated),
+                Err(TenancyError::InvalidIdentifier {
+                    field: "termination_metadata",
+                }),
+                "expected active transition mutation `{label}` to fail"
+            );
+        }
+
+        let mut max_active = session_v1.clone();
+        max_active.revision = u64::MAX;
+        let mut max_target = expired_v2;
+        max_target.revision = u64::MAX;
+        assert_eq!(
+            max_active.validate_persisted_transition(&max_target),
+            Err(TenancyError::Conflict {
+                expected_revision: u64::MAX,
+                actual_revision: u64::MAX,
+            })
+        );
         Ok(())
     }
 }

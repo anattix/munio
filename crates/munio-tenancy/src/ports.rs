@@ -20,10 +20,14 @@
 //!      be granted membership in the other, and adapters MUST verify catalog role and RLS posture
 //!      via [`munio_contracts::tenancy::ResolverRlsDdl::role_disjointness_check_sql`] and
 //!      [`munio_contracts::tenancy::ResolverRlsDdl::rls_posture_check_sql`].
-//!   2. **Read-only privileges & RLS default-deny on writes:** revoke all table privileges and
-//!      grant `SELECT` only (`REVOKE ALL` + `GRANT SELECT`), attaching only `FOR SELECT` policies
-//!      (`AS RESTRICTIVE` + `AS PERMISSIVE`) so all writes fail closed, and verifying cross-bundle
-//!      policy-name uniqueness with
+//!   2. **Read-only privileges & RLS default-deny on writes:** revoke direct table privileges from
+//!      the resolver role and grant `SELECT` only (`REVOKE ALL` + `GRANT SELECT`), attaching only
+//!      `FOR SELECT` policies (`AS RESTRICTIVE` + `AS PERMISSIVE`) whose normalized catalog
+//!      predicates match the expected lookup scope (`polwithcheck IS NULL`), verifying zero
+//!      effective table- or column-level `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` privileges
+//!      (including via `PUBLIC` or inherited roles) and zero permissive write policies via
+//!      [`munio_contracts::tenancy::ResolverRlsDdl::rls_posture_check_sql`], and verifying
+//!      cross-bundle policy-name uniqueness with
 //!      [`munio_contracts::tenancy::validate_table_policy_uniqueness`].
 //!   3. **Mode-discriminated verified lookup scoping:** bind all required
 //!      [`munio_contracts::tenancy::ResolverContextGucStatement`] values transaction-locally from
@@ -57,7 +61,8 @@
 //!   5. Paired `AS PERMISSIVE` policies grant the intended CRUD access to the application role
 //!      (restrictive policies alone deny all access in PostgreSQL).
 //!   6. Adapters verify live PostgreSQL catalog posture (table RLS flags, expected restrictive and
-//!      permissive policies, non-owner `NOSUPERUSER NOBYPASSRLS` application role) using
+//!      permissive policies and their exact normalized `USING`/`WITH CHECK` predicates via
+//!      `pg_catalog.pg_get_expr`, non-owner `NOSUPERUSER NOBYPASSRLS` application role) using
 //!      [`munio_contracts::tenancy::TenantRlsDdl::rls_posture_check_sql`].
 
 use alloc::vec::Vec;
@@ -158,7 +163,8 @@ pub trait PrincipalBindingRepository {
     ///   `permission_change.is_none()`; MUST fail with [`TenancyError::Conflict`]
     ///   (`expected_revision: 0`) if a binding already exists for `binding.binding_key()`.
     /// - `expected_revision == Some(expected)`: compare-and-swap update requiring an existing
-    ///   binding at `expected`, `binding.revision() > expected`, and
+    ///   binding at `expected`, `binding.revision() == expected + 1` (checked, rejecting gaps and
+    ///   `u64::MAX` overflow), and
     ///   `current.validate_persisted_transition(binding, permission_change)?` (requiring a
     ///   matching [`BreakGlassPermissionChange`] receipt from
     ///   [`PrincipalBinding::update_break_glass_permissions`] whenever break-glass permissions
@@ -206,7 +212,8 @@ pub trait DelegationRepository {
     ///   [`TenancyError::Conflict`] if a delegation already exists for
     ///   `(grantor_tenant_id, delegation.id())`.
     /// - `expected_revision == Some(expected)`: compare-and-swap update requiring an existing
-    ///   delegation at `expected`, `delegation.revision() > expected`, and
+    ///   delegation at `expected`, `delegation.revision() == expected + 1` (checked, rejecting
+    ///   gaps and `u64::MAX` overflow), and
     ///   `current.validate_persisted_transition(delegation)?`; MUST fail with
     ///   [`TenancyError::Conflict`] if absent or persisted at any other revision so a stale or
     ///   forged save can never overwrite or resurrect a concurrent revocation.
@@ -247,9 +254,10 @@ pub trait OrgHierarchyRepository {
     ///   fail with [`TenancyError::Conflict`] (`expected_revision: 0`) if a unit already exists
     ///   for `(unit.tenant_id(), unit.id())` or if `unit.revision() != 1`.
     /// - `expected_revision == Some(expected)`: compare-and-swap update requiring an existing unit
-    ///   at `expected` and `unit.revision() > expected`; MUST fail with [`TenancyError::Conflict`]
-    ///   if the unit is absent (`actual_revision: 0`) or persisted at any other revision so
-    ///   concurrent edits are never silently overwritten.
+    ///   at `expected` and `unit.revision() == expected + 1` (checked, rejecting revision gaps and
+    ///   `u64::MAX` overflow); MUST fail with [`TenancyError::Conflict`] if the unit is absent
+    ///   (`actual_revision: 0`) or persisted at any other revision so concurrent edits are never
+    ///   silently overwritten.
     ///
     /// # Atomic Hierarchy Validation & Serialization Contract
     ///
@@ -296,9 +304,10 @@ pub trait SiteRepository {
     ///   fail with [`TenancyError::Conflict`] (`expected_revision: 0`) if a site already exists
     ///   for `(site.tenant_id(), site.id())` or if `site.revision() != 1`.
     /// - `expected_revision == Some(expected)`: compare-and-swap update requiring an existing site
-    ///   at `expected` and `site.revision() > expected`; MUST fail with [`TenancyError::Conflict`]
-    ///   if the site is absent (`actual_revision: 0`) or persisted at any other revision so
-    ///   concurrent administrative edits cannot be lost.
+    ///   at `expected` and `site.revision() == expected + 1` (checked, rejecting revision gaps and
+    ///   `u64::MAX` overflow); MUST fail with [`TenancyError::Conflict`] if the site is absent
+    ///   (`actual_revision: 0`) or persisted at any other revision so concurrent administrative
+    ///   edits cannot be lost.
     ///
     /// # Errors
     ///
@@ -334,10 +343,23 @@ pub trait BreakGlassRepository {
     ///   [`TenancyError::Conflict`] if a session already exists for
     ///   `(session.tenant_id(), session.id())`.
     /// - `expected_revision == Some(expected)`: compare-and-swap update requiring an existing
-    ///   session at `expected`, `session.revision() > expected`, and
-    ///   `current.validate_persisted_transition(session)?`; MUST fail with
-    ///   [`TenancyError::Conflict`] if absent or persisted at any other revision so concurrent
-    ///   revocation, expiration, or post-hoc review transitions cannot be lost or forged.
+    ///   session at `expected` and `current.validate_persisted_transition(session)?`, which
+    ///   enforces exact checked revision steps (`expected + 1` for single-step transitions and
+    ///   direct early/post-expiry review, or `expected + 2` exclusively for combined in-memory
+    ///   `Active -> Expired -> Reviewed*`, while requiring explicit revocations to be persisted
+    ///   before review); MUST fail with [`TenancyError::Conflict`] if absent or persisted at any
+    ///   other revision so concurrent revocation, expiration, or post-hoc review transitions cannot
+    ///   be lost or forged.
+    ///
+    /// # Trusted Clock Verification for Expiration Transitions
+    ///
+    /// Because [`BreakGlassSession::expire_if_elapsed`] is an IO-free domain method, any adapter
+    /// persisting an `Active -> Expired` transition (or a post-expiry `Active -> Reviewed*`
+    /// transition attributed to [`crate::break_glass::BreakGlassTermination::Expired`]) MUST
+    /// verify against a trusted server or database transaction clock (for example PostgreSQL
+    /// `EXTRACT(EPOCH FROM clock_timestamp())` / `statement_timestamp()`) that the current trusted
+    /// time is at least `session.expires_at_unix_secs()` before committing, preventing a buggy or
+    /// clock-skewed caller from prematurely closing an active break-glass window.
     ///
     /// # Errors
     ///
@@ -365,12 +387,13 @@ mod tests {
     use munio_contracts::tenancy::{
         ContextGucStatement, RESOLVER_LOOKUP_MODE_TENANT_BY_ID,
         RESOLVER_LOOKUP_MODE_TENANT_BY_SLUG, RLS_RESTRICTIVE_TENANT_PREDICATE,
-        ResolverContextGucStatement, ResolverLookupScope, ResolverRlsDdl, TenantId, TenantRlsDdl,
+        RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED, ResolverContextGucStatement,
+        ResolverLookupScope, ResolverRlsDdl, TenantId, TenantRlsDdl,
         validate_table_policy_uniqueness,
     };
 
     use super::*;
-    use crate::break_glass::BreakGlassSessionRecord;
+    use crate::break_glass::{BreakGlassSessionRecord, BreakGlassStatus, BreakGlassTermination};
     use crate::hierarchy::{
         InheritanceMode, IpPrefix, MAX_ORG_HIERARCHY_DEPTH, OrgUnitId, OrgUnitKind, OrgUnitRecord,
         SiteId, SiteRecord,
@@ -378,13 +401,17 @@ mod tests {
     use crate::tenant::TenantRecord;
 
     /// Models the PostgreSQL RLS deployment state and execution-role posture checked by storage
-    /// adapter conformance suites.
+    /// adapter conformance suites, including catalog-normalized policy predicates.
     #[derive(Debug, Clone, Copy)]
     struct RlsTableDeployment {
         rls_enabled: bool,
         force_rls: bool,
         has_restrictive_policy: bool,
         has_permissive_policy: bool,
+        restrictive_using_expr: &'static str,
+        restrictive_with_check_expr: &'static str,
+        permissive_using_expr: &'static str,
+        permissive_with_check_expr: &'static str,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -438,6 +465,7 @@ mod tests {
     struct InMemoryRlsStore {
         deployment: RlsTableDeployment,
         tx: Mutex<SimulatedTxContext>,
+        trusted_clock_unix_secs: Mutex<Option<i64>>,
         tenants: Mutex<BTreeMap<TenantId, TenantRecord>>,
         policy_reduction_audits: Mutex<Vec<BreakGlassPolicyReductionAudit>>,
         bindings: Mutex<BTreeMap<PrincipalBindingKey, PrincipalBinding>>,
@@ -452,6 +480,7 @@ mod tests {
             Self {
                 deployment,
                 tx: Mutex::new(tx),
+                trusted_clock_unix_secs: Mutex::new(None),
                 tenants: Mutex::new(BTreeMap::new()),
                 policy_reduction_audits: Mutex::new(Vec::new()),
                 bindings: Mutex::new(BTreeMap::new()),
@@ -460,6 +489,15 @@ mod tests {
                 org_units: Mutex::new(BTreeMap::new()),
                 sites: Mutex::new(BTreeMap::new()),
             }
+        }
+
+        fn set_trusted_clock(&self, now_unix_secs: Option<i64>) -> Result<(), TenancyError> {
+            let mut guard = self
+                .trusted_clock_unix_secs
+                .lock()
+                .map_err(|_| TenancyError::Repository("clock mutex poisoned".to_owned()))?;
+            *guard = now_unix_secs;
+            Ok(())
         }
 
         fn set_tx(&self, tx: SimulatedTxContext) -> Result<(), TenancyError> {
@@ -486,15 +524,30 @@ mod tests {
             if !self.deployment.rls_enabled
                 || !self.deployment.force_rls
                 || !self.deployment.has_restrictive_policy
+                || self.deployment.restrictive_using_expr
+                    != RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED
+                || self.deployment.restrictive_with_check_expr
+                    != RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED
             {
                 return Err(TenancyError::Repository(
                     "table violates ENABLE/FORCE/RESTRICTIVE RLS deployment contract".to_owned(),
                 ));
             }
             // PostgreSQL denies all access when restrictive policies exist without any permissive
-            // policy granting access.
+            // policy granting access, and permissive predicates must also match the canonical
+            // tenant-isolation expression verified via pg_catalog.pg_get_expr.
             if !self.deployment.has_permissive_policy {
                 return Err(TenancyError::CrossTenantAccessDenied);
+            }
+            if self.deployment.permissive_using_expr
+                != RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED
+                || self.deployment.permissive_with_check_expr
+                    != RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED
+            {
+                return Err(TenancyError::Repository(
+                    "permissive RLS predicate drifted from canonical tenant isolation expression"
+                        .to_owned(),
+                ));
             }
             // All ContextGucStatement entries must be bound in the active transaction.
             for &stmt in ContextGucStatement::all() {
@@ -571,10 +624,22 @@ mod tests {
                             actual_revision: 0,
                         });
                     };
-                    if actual != expected || unit.revision() <= expected {
+                    if actual != expected {
                         return Err(TenancyError::Conflict {
                             expected_revision: expected,
                             actual_revision: actual,
+                        });
+                    }
+                    let Some(next_revision) = expected.checked_add(1) else {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: expected,
+                            actual_revision: unit.revision(),
+                        });
+                    };
+                    if unit.revision() != next_revision {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: next_revision,
+                            actual_revision: unit.revision(),
                         });
                     }
                 }
@@ -646,10 +711,22 @@ mod tests {
                             actual_revision: 0,
                         });
                     };
-                    if actual != expected || site.revision() <= expected {
+                    if actual != expected {
                         return Err(TenancyError::Conflict {
                             expected_revision: expected,
                             actual_revision: actual,
+                        });
+                    }
+                    let Some(next_revision) = expected.checked_add(1) else {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: expected,
+                            actual_revision: site.revision(),
+                        });
+                    };
+                    if site.revision() != next_revision {
+                        return Err(TenancyError::Conflict {
+                            expected_revision: next_revision,
+                            actual_revision: site.revision(),
                         });
                     }
                 }
@@ -977,6 +1054,24 @@ mod tests {
                     }
                     let existing = BreakGlassSession::restore(existing_rec.clone())?;
                     existing.validate_persisted_transition(session)?;
+                    // Verify trusted server/database clock before committing any expiration
+                    // transition out of Active so skewed callers cannot prematurely expire an
+                    // active emergency session.
+                    let transitioning_by_expiry = existing.status() == BreakGlassStatus::Active
+                        && (session.status() == BreakGlassStatus::Expired
+                            || session.termination() == Some(BreakGlassTermination::Expired));
+                    if transitioning_by_expiry {
+                        let trusted_now = *self.trusted_clock_unix_secs.lock().map_err(|_| {
+                            TenancyError::Repository("clock mutex poisoned".to_owned())
+                        })?;
+                        if let Some(now) = trusted_now
+                            && now < existing.expires_at_unix_secs()
+                        {
+                            return Err(TenancyError::InvalidIdentifier {
+                                field: "session_expiration_clock",
+                            });
+                        }
+                    }
                 }
             }
             guard.insert(key, session.to_record());
@@ -990,6 +1085,10 @@ mod tests {
             force_rls: true,
             has_restrictive_policy: true,
             has_permissive_policy: true,
+            restrictive_using_expr: RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED,
+            restrictive_with_check_expr: RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED,
+            permissive_using_expr: RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED,
+            permissive_with_check_expr: RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED,
         }
     }
 
@@ -1309,6 +1408,12 @@ mod tests {
         member_of_privileged_role: bool,
         member_of_app_role: bool,
         has_select_policy: bool,
+        restrictive_using_override: Option<&'static str>,
+        restrictive_with_check_expr: Option<&'static str>,
+        permissive_using_override: Option<&'static str>,
+        permissive_with_check_expr: Option<&'static str>,
+        has_column_insert_or_update_privilege: bool,
+        has_permissive_write_policy: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -1403,9 +1508,11 @@ mod tests {
                 || tx.role.bypass_rls
                 || tx.role.member_of_privileged_role
                 || tx.role.member_of_app_role
+                || tx.role.has_column_insert_or_update_privilege
+                || tx.role.has_permissive_write_policy
             {
                 return Err(TenancyError::Repository(
-                    "resolver role violates disjoint non-owner NOSUPERUSER NOBYPASSRLS contract"
+                    "resolver role violates disjoint non-owner read-only NOSUPERUSER NOBYPASSRLS contract"
                         .to_owned(),
                 ));
             }
@@ -1419,6 +1526,21 @@ mod tests {
                 .collect();
             if matching.is_empty() {
                 return Err(TenancyError::CrossTenantAccessDenied);
+            }
+            for ddl in &matching {
+                let expected_expr = ddl.expected_pg_normalized_predicate();
+                let restrictive_using = tx.role.restrictive_using_override.unwrap_or(expected_expr);
+                let permissive_using = tx.role.permissive_using_override.unwrap_or(expected_expr);
+                if restrictive_using != expected_expr
+                    || permissive_using != expected_expr
+                    || tx.role.restrictive_with_check_expr.is_some()
+                    || tx.role.permissive_with_check_expr.is_some()
+                {
+                    return Err(TenancyError::Repository(
+                        "resolver RLS policy predicate drifted from canonical scope expression"
+                            .to_owned(),
+                    ));
+                }
             }
             let mut all_restrictive_pass = true;
             let mut any_permissive_pass = false;
@@ -1663,6 +1785,18 @@ mod tests {
             assert!(rls_posture_sql.contains("c.relforcerowsecurity"));
             assert!(rls_posture_sql.contains(ddl.restrictive_policy_name()));
             assert!(rls_posture_sql.contains(ddl.permissive_policy_name()));
+            assert!(rls_posture_sql.contains("pg_catalog.pg_get_expr(pol.polqual, pol.polrelid)"));
+            assert!(rls_posture_sql.contains("pol.polwithcheck IS NULL"));
+            assert!(
+                rls_posture_sql
+                    .contains("NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT')")
+            );
+            assert!(
+                rls_posture_sql
+                    .contains("NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'UPDATE')")
+            );
+            assert!(rls_posture_sql.contains("NOT EXISTS ("));
+            assert!(rls_posture_sql.contains("wpol.polcmd IN ('*', 'a', 'w', 'd')"));
             assert!(!ddl.to_sql_script().contains("FOR ALL"));
             assert!(!ddl.to_sql_script().contains("FOR INSERT"));
             assert!(!ddl.to_sql_script().contains("FOR UPDATE"));
@@ -1674,6 +1808,10 @@ mod tests {
             assert!(app_posture_sql.contains("c.relforcerowsecurity"));
             assert!(app_posture_sql.contains(app_ddl.restrictive_policy_name()));
             assert!(app_posture_sql.contains(app_ddl.permissive_policy_name()));
+            assert!(app_posture_sql.contains("pg_catalog.pg_get_expr(pol.polqual, pol.polrelid)"));
+            assert!(
+                app_posture_sql.contains("pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid)")
+            );
         }
 
         let tenant_a_id = TenantId::from_bytes([0x31; 16]);
@@ -1747,6 +1885,12 @@ mod tests {
             member_of_privileged_role: false,
             member_of_app_role: false,
             has_select_policy: true,
+            restrictive_using_override: None,
+            restrictive_with_check_expr: None,
+            permissive_using_override: None,
+            permissive_with_check_expr: None,
+            has_column_insert_or_update_privilege: false,
+            has_permissive_write_policy: false,
         };
 
         let mut tenants = BTreeMap::new();
@@ -1972,6 +2116,30 @@ mod tests {
             },
             ResolverRolePosture {
                 member_of_app_role: true,
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
+                restrictive_using_override: Some("true"),
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
+                permissive_using_override: Some("true"),
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
+                restrictive_with_check_expr: Some("true"),
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
+                permissive_with_check_expr: Some("true"),
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
+                has_column_insert_or_update_privilege: true,
+                ..compliant_resolver
+            },
+            ResolverRolePosture {
+                has_permissive_write_policy: true,
                 ..compliant_resolver
             },
         ] {
@@ -2229,6 +2397,198 @@ mod tests {
             20_100,
         )?;
         store.save_session(&loaded_session, Some(1))?;
+        Ok(())
+    }
+
+    #[test]
+    fn rls_posture_rejects_tampered_tenant_policy_predicates_and_revision_gaps()
+    -> Result<(), TenancyError> {
+        use munio_contracts::ids::PrincipalId;
+
+        use crate::break_glass::{BreakGlassEntitlement, BreakGlassSessionId};
+        use crate::identity::{
+            AuthAssurance, BreakGlassPermissions, IssuerId, OrgScope, PrincipalKind, SubjectId,
+            VerifiedIdentity,
+        };
+        use crate::tenant::{DataResidencyPolicy, RegionId, TenantQuotas};
+
+        let tenant_id = TenantId::from_bytes([0x71; 16]);
+
+        // 1. Tampering with any of the four tenant RLS policy expressions (restrictive USING,
+        //    restrictive WITH CHECK, permissive USING, permissive WITH CHECK) fails closed.
+        for tampered_deployment in [
+            RlsTableDeployment {
+                restrictive_using_expr: "true",
+                ..compliant_deployment()
+            },
+            RlsTableDeployment {
+                restrictive_with_check_expr: "true",
+                ..compliant_deployment()
+            },
+            RlsTableDeployment {
+                permissive_using_expr: "true",
+                ..compliant_deployment()
+            },
+            RlsTableDeployment {
+                permissive_with_check_expr: "true",
+                ..compliant_deployment()
+            },
+        ] {
+            let tampered_store = InMemoryRlsStore::new(
+                tampered_deployment,
+                SimulatedTxContext::bound_for_tenant(app_role(), &tenant_id),
+            );
+            assert!(matches!(
+                tampered_store.load_hierarchy(&tenant_id),
+                Err(TenancyError::Repository(_))
+            ));
+        }
+
+        // 2. OrgUnit and Site repositories reject revision gaps (+2) and u64::MAX overflow.
+        let store = InMemoryRlsStore::new(
+            compliant_deployment(),
+            SimulatedTxContext::bound_for_tenant(app_role(), &tenant_id),
+        );
+        let unit = OrgUnit::new(
+            OrgUnitId::parse("ou-gap")?,
+            tenant_id.clone(),
+            None,
+            OrgUnitKind::Organisation,
+            "Root",
+            InheritanceMode::Inherit,
+        )?;
+        store.save_unit(&unit, None)?;
+        let mut unit_gap = unit.clone();
+        unit_gap.rename("Renamed Alpha")?;
+        unit_gap.rename("Renamed Beta")?;
+        assert_eq!(unit_gap.revision(), 3);
+        assert_eq!(
+            store.save_unit(&unit_gap, Some(1)),
+            Err(TenancyError::Conflict {
+                expected_revision: 2,
+                actual_revision: 3,
+            })
+        );
+
+        let site = Site::new(
+            SiteId::parse("site-gap")?,
+            tenant_id.clone(),
+            None,
+            "Gap Site",
+            vec![IpPrefix::parse("10.40.0.0/16")?],
+            vec![],
+        )?;
+        store.save_site(&site, None)?;
+        let mut site_gap = site.clone();
+        site_gap.rename("Renamed Alpha")?;
+        site_gap.rename("Renamed Beta")?;
+        assert_eq!(site_gap.revision(), 3);
+        assert_eq!(
+            store.save_site(&site_gap, Some(1)),
+            Err(TenancyError::Conflict {
+                expected_revision: 2,
+                actual_revision: 3,
+            })
+        );
+
+        // Overflow boundary on OrgUnit and Site at u64::MAX.
+        {
+            let mut max_unit_rec = unit.to_record();
+            max_unit_rec.revision = u64::MAX;
+            let mut guard = store
+                .org_units
+                .lock()
+                .map_err(|_| TenancyError::Repository("org_units mutex poisoned".to_owned()))?;
+            guard.insert((tenant_id.clone(), unit.id().clone()), max_unit_rec);
+        }
+        assert_eq!(
+            store.save_unit(&unit_gap, Some(u64::MAX)),
+            Err(TenancyError::Conflict {
+                expected_revision: u64::MAX,
+                actual_revision: 3,
+            })
+        );
+        {
+            let mut max_site_rec = site.to_record();
+            max_site_rec.revision = u64::MAX;
+            let mut guard = store
+                .sites
+                .lock()
+                .map_err(|_| TenancyError::Repository("sites mutex poisoned".to_owned()))?;
+            guard.insert((tenant_id.clone(), site.id().clone()), max_site_rec);
+        }
+        assert_eq!(
+            store.save_site(&site_gap, Some(u64::MAX)),
+            Err(TenancyError::Conflict {
+                expected_revision: u64::MAX,
+                actual_revision: 3,
+            })
+        );
+
+        // 3. Trusted DB clock enforcement rejects premature Active -> Expired persistence.
+        let eu = RegionId::parse("eu-west-fr")?;
+        let residency = DataResidencyPolicy::new(eu.clone(), vec![eu], true)?;
+        let quotas = TenantQuotas::new(100, 100, 16, 10)?;
+        let mut tenant = Tenant::new_provisioning(
+            tenant_id.clone(),
+            CanonicalSlug::parse("hospital-clock-guard")?,
+            "Hospital Clock Guard",
+            None,
+            residency,
+            quotas,
+        )?;
+        tenant.activate()?;
+        let principal_id = PrincipalId::parse("alice@hospital-clock.invalid")
+            .map_err(|_| TenancyError::InvalidIdentifier { field: "principal" })?;
+        let issuer = IssuerId::parse("https://idp.hospital-clock.invalid")?;
+        let subject = SubjectId::parse("sub-alice-clock")?;
+        let mut binding = PrincipalBinding::new(
+            tenant_id.clone(),
+            principal_id.clone(),
+            PrincipalKind::Human,
+            issuer.clone(),
+            subject.clone(),
+            true,
+            OrgScope::whole_tenant(),
+        )?;
+        let _ = binding.update_break_glass_permissions(BreakGlassPermissions::INITIATOR)?;
+        let identity = VerifiedIdentity::new(
+            principal_id,
+            PrincipalKind::Human,
+            issuer,
+            subject,
+            AuthAssurance::HardwareAttested,
+        )?;
+        let (session, _) = BreakGlassSession::initiate(
+            BreakGlassSessionId::parse("bg-clock-01")?,
+            &tenant,
+            &identity,
+            BreakGlassEntitlement::DirectBinding(&binding),
+            OrgScope::whole_tenant(),
+            None,
+            "Trusted DB clock verification",
+            30_000,
+            600,
+        )?;
+        store.save_session(&session, None)?;
+
+        let mut caller_expired = store
+            .get_session(&tenant_id, session.id())?
+            .ok_or(TenancyError::TenantNotFound)?;
+        assert!(caller_expired.expire_if_elapsed(30_600)?);
+
+        // Trusted DB clock is still at 30_599 (< 30_600): adapter MUST reject premature expiry.
+        store.set_trusted_clock(Some(30_599))?;
+        assert_eq!(
+            store.save_session(&caller_expired, Some(1)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "session_expiration_clock",
+            })
+        );
+
+        // Once trusted DB clock reaches expires_at (30_600), persistence succeeds.
+        store.set_trusted_clock(Some(30_600))?;
+        store.save_session(&caller_expired, Some(1))?;
         Ok(())
     }
 }
