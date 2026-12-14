@@ -5944,6 +5944,15 @@ mod capacity_unit_tests {
                 Ok(())
             }
         }
+        impl crate::MergeAdjudicationVerifier for AcceptAll {
+            fn verify_merge_adjudication(
+                &self,
+                _adjudication: &MergeAdjudication,
+                _auth_evidence_ref: &str,
+            ) -> Result<(), InventoryError> {
+                Ok(())
+            }
+        }
         impl SafetyRequesterAuthenticator for AcceptAll {
             fn authenticate_safety_requester(
                 &self,
@@ -6037,7 +6046,7 @@ mod capacity_unit_tests {
                 asset_id: a1.clone(),
                 acknowledged_quarantine_peers: BTreeSet::from([a2]),
                 requested_by: actor.clone(),
-                approver,
+                approver: approver.clone(),
                 issued_at_unix: now,
                 expires_at_unix: now + 3_600,
                 justification: "attempt clearance while alias still collides".to_owned(),
@@ -6100,7 +6109,7 @@ mod capacity_unit_tests {
         clock.set(now + 30);
         let merged = store.adjudicate_merge(MergeAdjudicationRequest {
             tenant_id: tenant.clone(),
-            survivor_asset_id: m_surv,
+            survivor_asset_id: m_surv.clone(),
             retired_asset_ids: BTreeSet::from([m_ret]),
             carry_aliases: true,
             actor: auth_actor("merge-actor-proof-1")?,
@@ -6118,6 +6127,79 @@ mod capacity_unit_tests {
         assert_eq!(
             peer_after_merge.map(|a| a.lifecycle_state),
             Some(AssetLifecycleState::Quarantined)
+        );
+
+        // Pre-quarantined survivor with an existing Some(reason) colliding with a new peer on merge
+        // must update quarantine_reason to the merge collision detail (covering `!conflicting_peers.is_empty()`
+        // independently of `survivor.quarantine_reason.is_none()`).
+        let m_ret2 = AssetId::parse("22222222-2222-4222-8222-222222222214")?;
+        let m_peer2 = AssetId::parse("22222222-2222-4222-8222-222222222215")?;
+        let m_shared2 = make_alias("cert-seeded-merge-2", now + 20, Some(now + 300))?;
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: tenant.clone(),
+            proposed_asset_id: m_ret2.clone(),
+            display_name: "MergeRet2".to_owned(),
+            hostname: None,
+            aliases: vec![make_alias("cert-mret2", now - 10, None)?, m_shared2],
+            actor: actor.clone(),
+            observed_at_unix: now + 30,
+        })?;
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: tenant.clone(),
+            proposed_asset_id: m_peer2.clone(),
+            display_name: "MergePeer2".to_owned(),
+            hostname: None,
+            aliases: vec![make_alias("cert-mpeer2", now - 10, None)?],
+            actor: actor.clone(),
+            observed_at_unix: now + 30,
+        })?;
+        if let Some(st) = store.tenants.get_mut(&tenant) {
+            st.tenant_safety_authorities.insert(approver.clone());
+            if let Some(surv) = st.assets.get_mut(&m_surv) {
+                surv.asset_mut().quarantine_reason =
+                    Some("pre-existing quarantine reason".to_owned());
+            }
+            if let Some(peer2) = st.assets.get_mut(&m_peer2) {
+                peer2
+                    .asset_mut()
+                    .aliases
+                    .push(make_alias("cert-seeded-merge-2", now - 10, None)?);
+            }
+            st.rebuild_authoritative_alias_index();
+        }
+        let merge2_adj = VerifiedMergeAdjudication::verify(
+            MergeAdjudication {
+                tenant_id: tenant.clone(),
+                survivor_asset_id: m_surv.clone(),
+                retired_asset_ids: BTreeSet::from([m_ret2.clone()]),
+                approval_id: "merge-seeded-preq-1".to_owned(),
+                acknowledged_quarantined_assets: BTreeSet::from([m_surv.clone()]),
+                acknowledged_quarantine_peers: BTreeSet::from([m_peer]),
+                requested_by: actor.clone(),
+                approver,
+                issued_at_unix: now + 30,
+                expires_at_unix: now + 3_630,
+                justification: "merge into already-quarantined survivor with new alias collision"
+                    .to_owned(),
+            },
+            "merge-seeded-preq-proof-1",
+            &AcceptAll,
+        )?;
+        let merged2 = store.adjudicate_merge(MergeAdjudicationRequest {
+            tenant_id: tenant.clone(),
+            survivor_asset_id: m_surv,
+            retired_asset_ids: BTreeSet::from([m_ret2]),
+            carry_aliases: true,
+            actor: auth_actor("merge-actor-proof-2")?,
+            occurred_at_unix: now + 30,
+            reason: "merge seeded collision on already-quarantined survivor".to_owned(),
+            merge_adjudication: Some(merge2_adj),
+            safety_reconciliation: None,
+        })?;
+        assert_eq!(merged2.lifecycle_state, AssetLifecycleState::Quarantined);
+        assert_eq!(
+            merged2.quarantine_reason.as_deref(),
+            Some("quarantined after merge due to overlapping authoritative alias collision")
         );
 
         // Seed a fresh pair for split collision quarantine defense-in-depth

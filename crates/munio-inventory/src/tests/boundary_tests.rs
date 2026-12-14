@@ -4295,3 +4295,50 @@ fn inventory_error_debug_is_escaped_and_bounded_and_duplicate_software_id_is_has
     assert!(!debug.contains(secret_product));
     Ok(())
 }
+
+#[test]
+fn validate_not_future_skewed_accepts_exact_boundary_and_rejects_plus_one() -> TestResult {
+    let now = 1_797_070_000u64;
+    let (_clock, mut store) = clocked_store(now);
+    let t = tenant_a()?;
+    let actor = principal("operator@hospital.example")?;
+    let a1 = asset_id(0xFA)?;
+    store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "SkewBoundaryHost".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(&t, "ek-skew-rel-boundary", now, None)?],
+        actor,
+        observed_at_unix: now,
+    })?;
+
+    // Exact boundary (now + MAX_SNAPSHOT_CLOCK_SKEW_SECS) must succeed.
+    store.add_relationship(Relationship {
+        tenant_id: t.clone(),
+        edge_id: "edge-skew-exact".to_owned(),
+        kind: RelationshipKind::Runs,
+        source: RelationshipEndpoint::Asset(a1.clone()),
+        target: RelationshipEndpoint::Service("svc-skew-exact".to_owned()),
+        evidence_refs: BTreeSet::from(["ev-skew-exact".to_owned()]),
+        observed_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS,
+    })?;
+
+    // Exceeding boundary by 1 second must fail closed.
+    assert!(matches!(
+        store.add_relationship(Relationship {
+            tenant_id: t,
+            edge_id: "edge-skew-over".to_owned(),
+            kind: RelationshipKind::Runs,
+            source: RelationshipEndpoint::Asset(a1),
+            target: RelationshipEndpoint::Service("svc-skew-over".to_owned()),
+            evidence_refs: BTreeSet::from(["ev-skew-over".to_owned()]),
+            observed_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS + 1,
+        }),
+        Err(InventoryError::InvalidField {
+            field: "relationship.observed_at_unix",
+            ..
+        })
+    ));
+    Ok(())
+}

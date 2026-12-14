@@ -575,6 +575,7 @@ fn graph_strict_schema_predicate_nodes_top_k_and_wall_clock_governors() -> TestR
     let v1_full = AssetQueryView::new(&rec1, Some(&prof1), Some(&snap1_valid), &empty_rels)?;
     assert_eq!(v1_full.asset().asset_id, a1);
     assert!(v1_full.safety_profile().is_some());
+    assert_eq!(v1_full.latest_authenticated_snapshot(), Some(&snap1_valid));
     assert!(v1_full.latest_snapshot().is_some());
     assert!(v1_full.relationship_kinds().is_empty());
     assert_eq!(GroupPurpose::Campaign.as_str(), "campaign");
