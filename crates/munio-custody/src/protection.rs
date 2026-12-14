@@ -12,9 +12,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use munio_contracts::digest::Sha512Digest;
-use munio_contracts::envelope_frame::{
-    ChunkKind, MAX_CHUNKS, check_component_order, read_lp_at, write_lp,
-};
+use munio_contracts::envelope_frame::{check_component_order, read_lp_at, write_lp};
 use munio_contracts::ids::{MunioExitCode, TenantId};
 use munio_contracts::protection::{
     AssertedCustodySeal, EncryptedEnvelopeRef, MNE3_SUITE_ID, PayloadClass, ProtectedClass,
@@ -35,8 +33,8 @@ use munio_crypto::verify::{
 use crate::kdf::SHA512_DIGEST_LEN;
 use crate::keyset::{CustodyKeysetError, RecipientCustodyStore, RecipientKeySet};
 use crate::mne::{
-    AeadCipher, CustodyEnvelopeError, EncryptedEnvelope, KemComponent, MAX_CHUNK_PLAINTEXT_LEN,
-    RecipientSecretComponent, expected_ciphertext_len, open_envelope,
+    AeadCipher, CustodyEnvelopeError, EncryptedEnvelope, KemComponent, RecipientSecretComponent,
+    expected_ciphertext_len, open_envelope,
 };
 use crate::secret::SecretVec;
 
@@ -432,26 +430,7 @@ fn validate_sealed_envelope_structure(
         return Err(invalid());
     }
 
-    let chunk_count = u64::try_from(envelope.chunks.len()).map_err(|_| invalid())?;
-    if chunk_count > MAX_CHUNKS {
-        return Err(invalid());
-    }
-    let max_chunk_len = u64::try_from(MAX_CHUNK_PLAINTEXT_LEN).map_err(|_| invalid())?;
-    for (idx, chunk) in envelope.chunks.iter().enumerate() {
-        let expected_index = u64::try_from(idx).map_err(|_| invalid())?;
-        let expected_kind = if idx + 1 == envelope.chunks.len() {
-            ChunkKind::Final
-        } else {
-            ChunkKind::Intermediate
-        };
-        if chunk.index != expected_index
-            || chunk.kind != expected_kind
-            || chunk.plaintext_len > max_chunk_len
-            || u64::try_from(chunk.ciphertext.len()).map_err(|_| invalid())? != chunk.plaintext_len
-        {
-            return Err(invalid());
-        }
-    }
+    let _ = envelope.validate_chunk_structure().map_err(|_| invalid())?;
 
     Ok(())
 }
@@ -1363,7 +1342,7 @@ mod tests {
     use alloc::format;
     use alloc::vec;
 
-    use munio_contracts::envelope_frame::MAX_LP_LEN;
+    use munio_contracts::envelope_frame::{ChunkKind, MAX_CHUNKS, MAX_LP_LEN};
     use munio_contracts::ids::TenantIdError;
     use munio_contracts::protection::{
         Backup, BundleAtRest, EscrowSecret, EvidenceWithPii, PayloadClass, PlanWithSealedRefs,
@@ -1381,7 +1360,8 @@ mod tests {
     use crate::keyset::InMemoryCustodyStore;
     use crate::mne::test_adapters::{DeterministicTestAead, DeterministicTestKem};
     use crate::mne::{
-        ML_KEM_768_CIPHERTEXT_LEN, RecipientPublicComponent, X25519_CIPHERTEXT_LEN, seal_envelope,
+        MAX_CHUNK_PLAINTEXT_LEN, ML_KEM_768_CIPHERTEXT_LEN, RecipientPublicComponent,
+        X25519_CIPHERTEXT_LEN, seal_envelope,
     };
     use crate::sign::{
         CustodySignError, SignatureSigner, SigningComponentKey, sign_cosignature_envelope,

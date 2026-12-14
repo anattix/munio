@@ -163,6 +163,70 @@ impl<T: TrustedClock + ?Sized> TrustedClock for Arc<T> {
     }
 }
 
+/// Default maximum forward clock jump (`24` hours) admitted in a single observation before
+/// rejecting a suspected forward-clock fault without poisoning monotonic high-water state.
+pub const DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS: u64 = 86_400;
+
+/// Absolute maximum configurable forward clock jump (`365` days) for [`ClockJumpPolicy`].
+pub const MAX_FORWARD_CLOCK_JUMP_SECS: u64 = 365 * 86_400;
+
+/// Bounded forward-jump admission policy for monotonic clock ratchets.
+///
+/// Rejects single-step forward clock jumps exceeding `max_forward_jump_secs` **without** mutating
+/// the underlying monotonic high-water mark, preventing a transient far-future NTP/VM clock fault
+/// from permanently wedging live leases, wrap stores, authentication caches, or storage KEK rings.
+/// Legitimate long idle periods exceeding `max_forward_jump_secs` are admitted explicitly via the
+/// component's `acknowledge_idle_clock_advance` operation without ever allowing clock rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockJumpPolicy {
+    max_forward_jump_secs: u64,
+}
+
+impl ClockJumpPolicy {
+    /// Standard bounded forward-jump policy (`24` hours per observation).
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            max_forward_jump_secs: DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS,
+        }
+    }
+
+    /// Construct a bounded forward-jump policy within `1..=MAX_FORWARD_CLOCK_JUMP_SECS`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_forward_jump_secs` is zero or exceeds
+    /// [`MAX_FORWARD_CLOCK_JUMP_SECS`].
+    pub fn new(max_forward_jump_secs: u64) -> Result<Self, SecretsError> {
+        if max_forward_jump_secs == 0 || max_forward_jump_secs > MAX_FORWARD_CLOCK_JUMP_SECS {
+            return Err(SecretsError::AuthPolicyViolation(
+                "clock jump policy max_forward_jump_secs must be within 1..=31536000 seconds",
+            ));
+        }
+        Ok(Self {
+            max_forward_jump_secs,
+        })
+    }
+
+    /// Maximum admitted forward jump (seconds) in a single clock observation.
+    #[must_use]
+    pub const fn max_forward_jump_secs(self) -> u64 {
+        self.max_forward_jump_secs
+    }
+
+    /// Return `true` iff `candidate_secs` does not exceed `baseline_secs + max_forward_jump_secs`.
+    #[must_use]
+    pub(crate) const fn admits_forward_step(self, baseline_secs: u64, candidate_secs: u64) -> bool {
+        candidate_secs <= baseline_secs.saturating_add(self.max_forward_jump_secs)
+    }
+}
+
+impl Default for ClockJumpPolicy {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
 /// Non-short-circuiting branchless accumulator check that returns `true` iff every byte in
 /// `bytes` is `0` (hardened with [`core::hint::black_box`] against short-circuiting).
 #[inline]
@@ -1031,41 +1095,57 @@ fn check_aggregate_with_reserved_headroom(
     Ok(())
 }
 
-/// Thread-safe, bounded in-memory [`AuthoritativeWrapStore`] keyed exclusively by SHA-256 digests
-/// of 256-bit bearer tokens, backed by a store-owned [`TrustedClock`] so expiry and reclamation
+/// Internal locked state of [`InMemoryWrapStore`], keyed by SHA-256 digests of 256-bit bearer
+/// tokens with a bounded monotonic clock watermark.
 struct WrapStoreState {
     entries: BTreeMap<Sha256Digest, StoredWrapEntry>,
-    last_now_secs: u64,
+    last_now_secs: Option<u64>,
 }
 
 impl WrapStoreState {
     const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
-            last_now_secs: 0,
+            last_now_secs: None,
         }
     }
 
-    fn effective_now(&mut self, sampled_now: u64) -> u64 {
-        let effective = sampled_now.max(self.last_now_secs);
-        self.last_now_secs = effective;
-        effective
+    fn effective_now(
+        &mut self,
+        sampled_now: u64,
+        policy: ClockJumpPolicy,
+    ) -> Result<u64, SecretsError> {
+        if let Some(last_now) = self.last_now_secs {
+            if !policy.admits_forward_step(last_now, sampled_now) {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "authoritative wrap store clock forward jump exceeds configured ClockJumpPolicy ceiling",
+                ));
+            }
+            let effective = sampled_now.max(last_now);
+            self.last_now_secs = Some(effective);
+            Ok(effective)
+        } else {
+            self.last_now_secs = Some(sampled_now);
+            Ok(sampled_now)
+        }
     }
 }
 
 /// Authoritative in-memory [`AuthoritativeWrapStore`] tracking single-use wrapped bootstrap
 /// payloads, atomic redemption tombstones, and TTL expiration against an authoritative
-/// [`TrustedClock`] with a monotonic high-water clock guard.
+/// [`TrustedClock`] with a bounded-jump monotonic high-water clock guard.
 ///
 /// All expiration checks and tombstone reclamation use `clock.now_secs().max(last_now_secs)`
 /// inside the store lock so a backward clock jump can never revive expired or reclaimed wrap
-/// tokens, and caller-supplied timestamps are never trusted.
+/// tokens, caller-supplied timestamps are never trusted, and transient far-future clock jumps
+/// exceeding [`ClockJumpPolicy`] are rejected without poisoning `last_now_secs`.
 ///
 /// Enforces aggregate, reserved-tenant headroom, per-tenant, and per-principal (issuer and
 /// recipient) entry quotas so one noisy tenant or group of unreserved tenants cannot saturate
 /// reserved wrap-store capacity for protected tenants.
 pub struct InMemoryWrapStore<'a> {
     clock: &'a dyn TrustedClock,
+    clock_jump_policy: ClockJumpPolicy,
     max_entries: usize,
     max_entries_per_tenant: usize,
     max_entries_per_principal: usize,
@@ -1081,6 +1161,7 @@ impl<'a> InMemoryWrapStore<'a> {
     pub const fn new(clock: &'a dyn TrustedClock) -> Self {
         Self {
             clock,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             max_entries: DEFAULT_MAX_WRAP_ENTRIES,
             max_entries_per_tenant: DEFAULT_MAX_WRAP_ENTRIES_PER_TENANT,
             max_entries_per_principal: DEFAULT_MAX_WRAP_ENTRIES_PER_PRINCIPAL,
@@ -1109,12 +1190,61 @@ impl<'a> InMemoryWrapStore<'a> {
         }
         Ok(Self {
             clock,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             max_entries,
             max_entries_per_tenant: DEFAULT_MAX_WRAP_ENTRIES_PER_TENANT.min(max_entries),
             max_entries_per_principal: DEFAULT_MAX_WRAP_ENTRIES_PER_PRINCIPAL.min(max_entries),
             reserved_tenants: BTreeSet::new(),
             entries: Mutex::new(WrapStoreState::new()),
         })
+    }
+
+    /// Configure the [`ClockJumpPolicy`] guarding single-step forward clock observations.
+    #[must_use]
+    pub const fn with_clock_jump_policy(mut self, policy: ClockJumpPolicy) -> Self {
+        self.clock_jump_policy = policy;
+        self
+    }
+
+    /// Active [`ClockJumpPolicy`] for this wrap store.
+    #[must_use]
+    pub const fn clock_jump_policy(&self) -> ClockJumpPolicy {
+        self.clock_jump_policy
+    }
+
+    /// Current observed monotonic clock high-water mark (`None` before any clock observation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if the internal store lock is poisoned.
+    pub fn observed_clock_high_water_secs(&self) -> Result<Option<u64>, SecretsError> {
+        let guard = self.entries.lock().map_err(|_| {
+            SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
+        })?;
+        Ok(guard.last_now_secs)
+    }
+
+    /// Explicitly admit a legitimate forward clock advance exceeding [`Self::clock_jump_policy`]
+    /// (for example after prolonged idle downtime) without permitting backward clock rollback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if the internal store lock is poisoned or if
+    /// the current clock reading is earlier than the previously observed high-water mark.
+    pub fn acknowledge_idle_clock_advance(&self) -> Result<u64, SecretsError> {
+        let mut guard = self.entries.lock().map_err(|_| {
+            SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
+        })?;
+        let sampled_now = self.clock.now_secs();
+        if let Some(last_now) = guard.last_now_secs
+            && sampled_now < last_now
+        {
+            return Err(SecretsError::AuthPolicyViolation(
+                "authoritative wrap store idle clock advance cannot move backward",
+            ));
+        }
+        guard.last_now_secs = Some(sampled_now);
+        Ok(sampled_now)
     }
 
     /// Override the per-tenant maximum unexpired wrap entries within `1..=max_entries`.
@@ -1144,7 +1274,7 @@ impl<'a> InMemoryWrapStore<'a> {
             let mut guard = self.entries.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
             })?;
-            let now_secs = guard.effective_now(self.clock.now_secs());
+            let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
             let _ = Self::reclaim_expired_in_place(&mut guard.entries, now_secs);
             check_reserved_occupancy_fit(
                 &self.reserved_tenants,
@@ -1197,7 +1327,7 @@ impl<'a> InMemoryWrapStore<'a> {
             let mut guard = self.entries.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
             })?;
-            let now_secs = guard.effective_now(self.clock.now_secs());
+            let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
             let _ = Self::reclaim_expired_in_place(&mut guard.entries, now_secs);
             check_reserved_occupancy_fit(
                 &next_reserved_set,
@@ -1285,7 +1415,7 @@ impl<'a> InMemoryWrapStore<'a> {
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
-        let now_secs = guard.effective_now(self.clock.now_secs());
+        let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
         Ok(Self::reclaim_expired_in_place(&mut guard.entries, now_secs))
     }
 
@@ -1348,7 +1478,7 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
-        let store_now_secs = guard.effective_now(self.clock.now_secs());
+        let store_now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
         if expires_at_secs <= issued_at_secs
             || expires_at_secs.saturating_sub(issued_at_secs) > MAX_RESPONSE_WRAP_TTL_SECS
             || expires_at_secs <= store_now_secs
@@ -1436,7 +1566,7 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
-        let now_secs = guard.effective_now(self.clock.now_secs());
+        let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
         let expired = {
             let entry =
                 guard
@@ -1484,7 +1614,7 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
-        let now_secs = guard.effective_now(self.clock.now_secs());
+        let now_secs = guard.effective_now(self.clock.now_secs(), self.clock_jump_policy)?;
         let expired = {
             let entry =
                 guard
@@ -1544,6 +1674,7 @@ struct VerifierAuthorityState {
     authority_id: u64,
     clock: Arc<dyn TrustedClock>,
     observed_clock_high_water_secs: AtomicU64,
+    max_forward_clock_jump_secs: AtomicU64,
     edit_generation: AtomicU64,
     tenant_generations: Mutex<BTreeMap<TenantId, u64>>,
     spiffe_trust_domains: Mutex<BTreeMap<String, BTreeSet<String>>>,
@@ -1556,6 +1687,10 @@ impl fmt::Debug for VerifierAuthorityState {
             .field(
                 "observed_clock_high_water_secs",
                 &self.observed_clock_high_water_secs,
+            )
+            .field(
+                "max_forward_clock_jump_secs",
+                &self.max_forward_clock_jump_secs,
             )
             .field("edit_generation", &self.edit_generation)
             .field("tenant_generations", &self.tenant_generations)
@@ -1572,25 +1707,83 @@ impl VerifierAuthorityState {
             authority_id,
             clock,
             observed_clock_high_water_secs: AtomicU64::new(initial_now_secs),
+            max_forward_clock_jump_secs: AtomicU64::new(
+                ClockJumpPolicy::standard().max_forward_jump_secs(),
+            ),
             edit_generation: AtomicU64::new(1),
             tenant_generations: Mutex::new(BTreeMap::new()),
             spiffe_trust_domains: Mutex::new(BTreeMap::new()),
         }
     }
 
+    fn clock_jump_policy(&self) -> ClockJumpPolicy {
+        ClockJumpPolicy {
+            max_forward_jump_secs: self.max_forward_clock_jump_secs.load(Ordering::Acquire),
+        }
+    }
+
+    fn set_clock_jump_policy(&self, policy: ClockJumpPolicy) {
+        self.max_forward_clock_jump_secs
+            .store(policy.max_forward_jump_secs(), Ordering::Release);
+    }
+
+    fn current_clock_high_water_secs(&self) -> u64 {
+        self.observed_clock_high_water_secs.load(Ordering::Acquire)
+    }
+
     /// Read the verifier's authoritative clock and monotonically advance the verifier-wide
-    /// observed high-water mark, returning `(raw_authority_now, high_water_authority_now)`.
+    /// observed high-water mark subject to [`ClockJumpPolicy`], returning
+    /// `(raw_authority_now, high_water_authority_now)`.
     ///
     /// Evaluating both values preserves pre-issuance rejection (via `raw_authority_now`) while
-    /// preventing clock-rewind revival of leases or bootstrap capabilities that were once observed
-    /// past expiry (via `high_water_authority_now`). Only the verifier's authoritative clock ever
-    /// advances this high-water mark; untrusted caller clocks cannot poison shared verifier state.
-    fn observe_clock(&self) -> (u64, u64) {
+    /// preventing clock-rewind revival of leases, authentication credentials, or bootstrap
+    /// capabilities that were once observed past expiry (via `high_water_authority_now`).
+    /// Forward jumps exceeding [`ClockJumpPolicy`] are rejected **without** mutating
+    /// `observed_clock_high_water_secs` so a transient far-future clock fault cannot wedge the
+    /// verifier; only the verifier's authoritative clock ever advances this high-water mark.
+    fn observe_clock(&self) -> Result<(u64, u64), SecretsError> {
         let raw_now = self.clock.now_secs();
-        let prev_high_water = self
-            .observed_clock_high_water_secs
-            .fetch_max(raw_now, Ordering::AcqRel);
-        (raw_now, prev_high_water.max(raw_now))
+        let policy = self.clock_jump_policy();
+        loop {
+            let current_hw = self.observed_clock_high_water_secs.load(Ordering::Acquire);
+            if !policy.admits_forward_step(current_hw, raw_now) {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "verifier authoritative clock forward jump exceeds configured ClockJumpPolicy ceiling",
+                ));
+            }
+            if raw_now <= current_hw {
+                return Ok((raw_now, current_hw));
+            }
+            if self
+                .observed_clock_high_water_secs
+                .compare_exchange(current_hw, raw_now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok((raw_now, raw_now));
+            }
+        }
+    }
+
+    fn acknowledge_idle_clock_advance(&self) -> Result<u64, SecretsError> {
+        let raw_now = self.clock.now_secs();
+        loop {
+            let current_hw = self.observed_clock_high_water_secs.load(Ordering::Acquire);
+            if raw_now < current_hw {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "verifier idle clock advance cannot move backward below observed high-water mark",
+                ));
+            }
+            if raw_now == current_hw {
+                return Ok(raw_now);
+            }
+            if self
+                .observed_clock_high_water_secs
+                .compare_exchange(current_hw, raw_now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(raw_now);
+            }
+        }
     }
 
     fn set_spiffe_trust_domain(
@@ -1838,7 +2031,7 @@ impl TrustedBootstrapIssuer {
             ));
         }
         let (authority_raw_now_secs, authority_high_water_now_secs) =
-            self.authority_state.observe_clock();
+            self.authority_state.observe_clock()?;
         self.check_fresh_at(authority_raw_now_secs)?;
         self.check_fresh_at(authority_high_water_now_secs)?;
         let caller_now_secs = clock.now_secs();
@@ -2417,6 +2610,16 @@ pub enum WorkloadIdentityCredential<'a> {
     /// policy, atomic single-use response-wrapped redemption against an [`AuthoritativeWrapStore`],
     /// and constant-time verification against the verifier's authoritative issued SecretID
     /// credential registry.
+    ///
+    /// # Issuer / consumer separation model
+    ///
+    /// Because AppRole uses a single-use bearer [`ResponseWrappedToken`] rather than an asymmetric
+    /// consumer proof-of-possession key, issuer-versus-consumer separation relies on out-of-band
+    /// delivery of the wrapped token to the consumer workload together with deployment source-IP
+    /// CIDR isolation (`AppRoleBootstrap::allowed_cidrs`) preventing the issuer network segment
+    /// from redeeming credentials intended for the consumer network segment. Workloads requiring
+    /// cryptographic proof-of-possession at redemption should authenticate via
+    /// [`Self::SpiffeX509Svid`].
     AppRole {
         /// Transport-observed redemption peer IP checked against the registered policy's
         /// `allowed_cidrs`.
@@ -2460,15 +2663,40 @@ struct IssuedAppRoleSecretIdRecord {
 #[derive(Default)]
 struct AppRoleSecretIdState {
     records: BTreeMap<Sha256Digest, IssuedAppRoleSecretIdRecord>,
-    last_now_secs: u64,
+    last_now_secs: Option<u64>,
 }
 
 impl AppRoleSecretIdState {
-    fn effective_now(&mut self, sampled_now: u64) -> u64 {
-        let effective = sampled_now.max(self.last_now_secs);
-        self.last_now_secs = effective;
-        effective
+    fn effective_now(
+        &mut self,
+        sampled_now: u64,
+        policy: ClockJumpPolicy,
+    ) -> Result<u64, SecretsError> {
+        if let Some(last_now) = self.last_now_secs {
+            if !policy.admits_forward_step(last_now, sampled_now) {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "AppRole SecretID registry clock forward jump exceeds configured ClockJumpPolicy ceiling",
+                ));
+            }
+            let effective = sampled_now.max(last_now);
+            self.last_now_secs = Some(effective);
+            Ok(effective)
+        } else {
+            self.last_now_secs = Some(sampled_now);
+            Ok(sampled_now)
+        }
     }
+}
+
+struct PreviousPopMacKey {
+    key: SecretBytes<32>,
+    valid_until_secs: u64,
+}
+
+#[derive(Default)]
+struct PopMacKeyRing {
+    current: Option<SecretBytes<32>>,
+    previous: Option<PreviousPopMacKey>,
 }
 
 /// RAII cleanup guard ensuring a pending AppRole SecretID reservation is always removed on error
@@ -2548,7 +2776,7 @@ pub struct CryptographicWorkloadVerifier<'a> {
     max_approle_secret_ids: usize,
     max_approle_secret_ids_per_tenant: usize,
     max_approle_secret_ids_per_principal: usize,
-    pop_mac_key: Mutex<Option<SecretBytes<32>>>,
+    pop_mac_key: Mutex<PopMacKeyRing>,
     pop_consumed_nonces: Mutex<PopReplayTableState>,
     max_pop_challenges: usize,
     max_pop_challenges_per_tenant: usize,
@@ -2589,7 +2817,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             max_approle_secret_ids: DEFAULT_MAX_APPROLE_SECRET_IDS,
             max_approle_secret_ids_per_tenant: DEFAULT_MAX_APPROLE_SECRET_IDS_PER_TENANT,
             max_approle_secret_ids_per_principal: DEFAULT_MAX_APPROLE_SECRET_IDS_PER_PRINCIPAL,
-            pop_mac_key: Mutex::new(None),
+            pop_mac_key: Mutex::new(PopMacKeyRing::default()),
             pop_consumed_nonces: Mutex::new(PopReplayTableState::default()),
             max_pop_challenges: DEFAULT_MAX_POP_CHALLENGES,
             max_pop_challenges_per_tenant: DEFAULT_MAX_POP_CHALLENGES_PER_TENANT,
@@ -2597,6 +2825,144 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             max_pop_challenges_per_channel: DEFAULT_MAX_POP_CHALLENGES_PER_CHANNEL,
             authority_state,
         }
+    }
+
+    /// Configure the bounded forward-jump admission [`ClockJumpPolicy`] enforced across the
+    /// verifier's authoritative clock ratchet and AppRole SecretID registry.
+    #[must_use]
+    pub fn with_clock_jump_policy(self, policy: ClockJumpPolicy) -> Self {
+        self.authority_state.set_clock_jump_policy(policy);
+        self
+    }
+
+    /// Active [`ClockJumpPolicy`] governing verifier authoritative clock observations.
+    #[must_use]
+    pub fn clock_jump_policy(&self) -> ClockJumpPolicy {
+        self.authority_state.clock_jump_policy()
+    }
+
+    /// Current read-only verifier-wide observed monotonic clock high-water mark (Unix seconds).
+    #[must_use]
+    pub fn observed_clock_high_water_secs(&self) -> u64 {
+        self.authority_state.current_clock_high_water_secs()
+    }
+
+    /// Explicitly admit a legitimate forward clock advance exceeding [`Self::clock_jump_policy`]
+    /// (for example after prolonged idle downtime) without permitting clock rollback.
+    ///
+    /// Advances both the verifier-wide authority high-water mark and the AppRole SecretID
+    /// monotonic clock watermark to the current authoritative clock reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if the current authoritative clock reading
+    /// is earlier than the previously observed high-water mark or if an internal lock is poisoned.
+    pub fn acknowledge_idle_clock_advance(&self) -> Result<u64, SecretsError> {
+        let advanced_secs = self.authority_state.acknowledge_idle_clock_advance()?;
+        let mut approle_guard = self.approle_secret_ids.lock().map_err(|_| {
+            SecretsError::AuthPolicyViolation("AppRole SecretID registry lock poisoned")
+        })?;
+        approle_guard.last_now_secs = Some(
+            approle_guard
+                .last_now_secs
+                .map_or(advanced_secs, |last| last.max(advanced_secs)),
+        );
+        Ok(advanced_secs)
+    }
+
+    /// Explicitly initialize the verifier's stateless SPIFFE proof-of-possession HMAC key from
+    /// `entropy` before any challenge is issued.
+    ///
+    /// Calling this at verifier construction gives the verifier explicit ownership of its MAC key
+    /// lifecycle instead of relying on lazy first-use initialization; combine with
+    /// [`Self::rotate_spiffe_pop_mac_key`] for zero-downtime key rotation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `entropy` fails, yields all-zero bytes,
+    /// or the internal MAC key lock is poisoned.
+    pub fn with_initial_spiffe_pop_mac_key(
+        self,
+        entropy: &dyn AuthEntropySource,
+    ) -> Result<Self, SecretsError> {
+        let fresh_key = SecretBytes::<32>::try_from_filled(|dst| entropy.fill_random(dst))?;
+        if is_all_zero_ct(fresh_key.as_slice()) {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession MAC key must not be all-zero",
+            ));
+        }
+        let mut key_guard = self.pop_mac_key.lock().map_err(|_| {
+            SecretsError::AuthPolicyViolation("SPIFFE proof-of-possession MAC key lock poisoned")
+        })?;
+        key_guard.current = Some(fresh_key);
+        key_guard.previous = None;
+        drop(key_guard);
+        Ok(self)
+    }
+
+    /// Rotate the verifier's stateless SPIFFE proof-of-possession HMAC key with an explicit
+    /// bounded verification overlap window (`overlap_secs`).
+    ///
+    /// Newly issued challenges are authenticated exclusively with the new key, while in-flight
+    /// challenges issued under the immediately preceding key remain verifiable until
+    /// `high_water_now_secs + overlap_secs` (at least [`MAX_SPIFFE_POP_CHALLENGE_TTL_SECS`] so
+    /// active challenges are not abruptly invalidated, and capped at
+    /// [`MAX_LEASE_TOTAL_LIFETIME_SECS`]). External entropy I/O runs outside the MAC key mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `overlap_secs` is outside
+    /// `MAX_SPIFFE_POP_CHALLENGE_TTL_SECS..=MAX_LEASE_TOTAL_LIFETIME_SECS`, clock observation
+    /// rejects a forward jump, expiry overflows, entropy fails or repeats an active/overlap key,
+    /// or the internal lock is poisoned.
+    pub fn rotate_spiffe_pop_mac_key(
+        &self,
+        entropy: &dyn AuthEntropySource,
+        overlap_secs: u64,
+    ) -> Result<(), SecretsError> {
+        if !(MAX_SPIFFE_POP_CHALLENGE_TTL_SECS..=MAX_LEASE_TOTAL_LIFETIME_SECS)
+            .contains(&overlap_secs)
+        {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession MAC key overlap_secs must be within 60..=86400 seconds",
+            ));
+        }
+        let (_raw_now, high_water_now) = self.authority_state.observe_clock()?;
+        let valid_until_secs =
+            high_water_now
+                .checked_add(overlap_secs)
+                .ok_or(SecretsError::AuthPolicyViolation(
+                    "SPIFFE proof-of-possession MAC key overlap expiry overflow",
+                ))?;
+        let fresh_key = SecretBytes::<32>::try_from_filled(|dst| entropy.fill_random(dst))?;
+        if is_all_zero_ct(fresh_key.as_slice()) {
+            return Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession MAC key must not be all-zero",
+            ));
+        }
+        let mut key_guard = self.pop_mac_key.lock().map_err(|_| {
+            SecretsError::AuthPolicyViolation("SPIFFE proof-of-possession MAC key lock poisoned")
+        })?;
+        if key_guard
+            .current
+            .as_ref()
+            .is_some_and(|cur| ct_eq_slices(cur.as_slice(), fresh_key.as_slice()))
+            || key_guard
+                .previous
+                .as_ref()
+                .is_some_and(|prev| ct_eq_slices(prev.key.as_slice(), fresh_key.as_slice()))
+        {
+            return Err(SecretsError::AuthPolicyViolation(
+                "rotated SPIFFE proof-of-possession MAC key must not reuse active or overlap key",
+            ));
+        }
+        let previous = key_guard.current.take().map(|key| PreviousPopMacKey {
+            key,
+            valid_until_secs,
+        });
+        key_guard.previous = previous;
+        key_guard.current = Some(fresh_key);
+        Ok(())
     }
 
     /// Current monotonic verifier-wide edit counter incremented whenever any existing trust
@@ -2659,7 +3025,10 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         let guard = self.oidc_consumed_jtis.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("OIDC JWT replay cache lock poisoned")
         })?;
-        let now_secs = self.clock.now_secs();
+        let now_secs = self
+            .clock
+            .now_secs()
+            .max(self.authority_state.current_clock_high_water_secs());
         let active_entries = guard.get(issuer).map_or(0, |issuer_state| {
             let effective_now = now_secs.max(issuer_state.last_pruned_at_secs);
             issuer_state
@@ -2688,7 +3057,11 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         let guard = self.pop_consumed_nonces.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("SPIFFE proof-of-possession replay lock poisoned")
         })?;
-        let effective_now = self.clock.now_secs().max(guard.last_pruned_at_secs);
+        let effective_now = self
+            .clock
+            .now_secs()
+            .max(self.authority_state.current_clock_high_water_secs())
+            .max(guard.last_pruned_at_secs);
         Ok(guard
             .entries
             .values()
@@ -2857,10 +3230,10 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ) -> Result<(), SecretsError> {
         const ERR_MSG: &str =
             "OIDC JWT replay cache reserved tenant capacity exceeds max_oidc_jti_entries";
+        let (_raw_now, now_secs) = self.authority_state.observe_clock()?;
         let mut guard = self.oidc_consumed_jtis.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("OIDC JWT replay cache lock poisoned")
         })?;
-        let now_secs = self.clock.now_secs();
         for issuer_state in guard.values_mut() {
             let prune_now = now_secs.max(issuer_state.last_pruned_at_secs);
             issuer_state.last_pruned_at_secs = prune_now;
@@ -2891,10 +3264,10 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ) -> Result<(), SecretsError> {
         const ERR_MSG: &str =
             "OIDC JWT replay cache reserved tenant capacity exceeds max_oidc_jti_entries";
+        let (_raw_now, now_secs) = self.authority_state.observe_clock()?;
         let mut guard = self.oidc_consumed_jtis.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("OIDC JWT replay cache lock poisoned")
         })?;
-        let now_secs = self.clock.now_secs();
         if let Some(issuer_state) = guard.get_mut(issuer) {
             let prune_now = now_secs.max(issuer_state.last_pruned_at_secs);
             issuer_state.last_pruned_at_secs = prune_now;
@@ -2921,10 +3294,11 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         const ERR_MSG: &str =
             "AppRole SecretID registry reserved tenant capacity exceeds max_approle_secret_ids";
         check_reserved_capacity_fit(reserved_tenants.len(), max_entries, max_per_tenant, ERR_MSG)?;
+        let (_raw_now, authority_hw) = self.authority_state.observe_clock()?;
         let mut guard = self.approle_secret_ids.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("AppRole SecretID registry lock poisoned")
         })?;
-        let now_secs = guard.effective_now(self.clock.now_secs());
+        let now_secs = guard.effective_now(authority_hw, self.clock_jump_policy())?;
         guard
             .records
             .retain(|_, record| now_secs < record.expires_at_secs);
@@ -2953,10 +3327,11 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         const ERR_MSG: &str =
             "SPIFFE proof-of-possession reserved tenant capacity exceeds max_pop_challenges";
         check_reserved_capacity_fit(reserved_tenants.len(), max_entries, max_per_tenant, ERR_MSG)?;
+        let (_raw_now, authority_hw) = self.authority_state.observe_clock()?;
         let mut guard = self.pop_consumed_nonces.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("SPIFFE proof-of-possession replay lock poisoned")
         })?;
-        let prune_now = self.clock.now_secs().max(guard.last_pruned_at_secs);
+        let prune_now = authority_hw.max(guard.last_pruned_at_secs);
         guard.last_pruned_at_secs = prune_now;
         guard
             .entries
@@ -3826,7 +4201,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             .ok_or(SecretsError::AuthPolicyViolation(
                 "bootstrap issuer capability expiry timestamp overflow",
             ))?;
-        let (raw_now_secs, high_water_now_secs) = self.authority_state.observe_clock();
+        let (raw_now_secs, high_water_now_secs) = self.authority_state.observe_clock()?;
         if raw_now_secs < auth.authenticated_at_secs
             || raw_now_secs >= expires_at_secs
             || high_water_now_secs >= expires_at_secs
@@ -3860,6 +4235,13 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     /// inside this verifier, and return its single-use [`ResponseWrappedToken`] registered in the
     /// bound [`AuthoritativeWrapStore`].
     ///
+    /// # Issuer / consumer trust boundary
+    ///
+    /// The returned [`ResponseWrappedToken`] is a single-use bearer handle delivered out-of-band
+    /// to `consumer_role`. Because no asymmetric consumer key is bound to the token, separation
+    /// between `issuer` and `consumer_role` relies on deployment network/CIDR isolation enforced
+    /// via [`AppRoleBootstrap::allowed_cidrs`] during [`Self::authenticate`].
+    ///
     /// The internal SecretID registry lock is never held across external [`AuthoritativeWrapStore`]
     /// calls: a pending reservation is inserted before releasing the lock, finalized on success,
     /// and rolled back cleanly if wrap registration fails.
@@ -3882,11 +4264,14 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         let tenant_id = registered.policy.tenant_id();
         let issuer_role = registered.policy.issuer_role();
         let issued_policy_generation = self.tenant_trust_policy_generation(tenant_id)?;
+        let (raw_now_secs, high_water_now_secs) = self.authority_state.observe_clock()?;
+        issuer.check_fresh_at(raw_now_secs)?;
+        issuer.check_fresh_at(high_water_now_secs)?;
         let issued_at_secs = {
             let mut guard = self.approle_secret_ids.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation("AppRole SecretID registry lock poisoned")
             })?;
-            guard.effective_now(self.clock.now_secs())
+            guard.effective_now(high_water_now_secs, self.clock_jump_policy())?
         };
         issuer.check_fresh_at(issued_at_secs)?;
         let expires_at_secs = issued_at_secs
@@ -3921,10 +4306,12 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         // calling the external AuthoritativeWrapStore. An RAII guard guarantees cleanup even if
         // the external store returns an error or panics while unwinding.
         {
+            let (_raw_now, high_water_now) = self.authority_state.observe_clock()?;
             let mut guard = self.approle_secret_ids.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation("AppRole SecretID registry lock poisoned")
             })?;
-            let prune_now_secs = guard.effective_now(self.clock.now_secs().max(issued_at_secs));
+            let prune_now_secs = guard
+                .effective_now(high_water_now.max(issued_at_secs), self.clock_jump_policy())?;
             guard
                 .records
                 .retain(|_, record| prune_now_secs < record.expires_at_secs);
@@ -4060,7 +4447,13 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 "SPIFFE proof-of-possession challenge TTL must be within 1..=60 seconds",
             ));
         }
-        let issued_at_secs = self.clock.now_secs();
+        let (raw_now_secs, high_water_now_secs) = self.authority_state.observe_clock()?;
+        if raw_now_secs < high_water_now_secs {
+            return Err(SecretsError::AuthPolicyViolation(
+                "verifier authoritative clock regressed below observed high-water mark",
+            ));
+        }
+        let issued_at_secs = raw_now_secs;
         let expires_at_secs =
             issued_at_secs
                 .checked_add(ttl_secs)
@@ -4080,7 +4473,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                     "SPIFFE proof-of-possession MAC key lock poisoned",
                 )
             })?;
-            if let Some(mac_key) = key_guard.as_ref() {
+            if let Some(mac_key) = key_guard.current.as_ref() {
                 Some(compute_spiffe_pop_challenge_mac(
                     mac_key,
                     &challenge_nonce,
@@ -4108,7 +4501,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                         "SPIFFE proof-of-possession MAC key lock poisoned",
                     )
                 })?;
-                let mac_key = key_guard.get_or_insert(fresh_key);
+                let mac_key = key_guard.current.get_or_insert(fresh_key);
                 compute_spiffe_pop_challenge_mac(
                     mac_key,
                     &challenge_nonce,
@@ -4146,7 +4539,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 "authenticated workload tenant_id must not be nil",
             ));
         }
-        let now_secs = self.clock.now_secs();
+        let (raw_now_secs, high_water_now_secs) = self.authority_state.observe_clock()?;
         match credential {
             WorkloadIdentityCredential::SpiffeX509Svid {
                 leaf_cert_pem,
@@ -4160,7 +4553,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 proof_of_possession,
                 tenant_id,
                 principal_id,
-                now_secs,
+                raw_now_secs,
+                high_water_now_secs,
             ),
             WorkloadIdentityCredential::OidcJwt {
                 compact_jws,
@@ -4170,7 +4564,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 expected_audience,
                 tenant_id,
                 principal_id,
-                now_secs,
+                raw_now_secs,
+                high_water_now_secs,
             ),
             WorkloadIdentityCredential::AppRole {
                 source_ip,
@@ -4208,10 +4603,16 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 let wrap_token_sha256 = hash_wrap_token(wrapped_secret_id.expose_bearer_token())?;
                 let current_tenant_gen = self.tenant_trust_policy_generation(&tenant_id)?;
                 {
+                    let (check_raw_now, check_high_water_now) =
+                        self.authority_state.observe_clock()?;
                     let mut guard = self.approle_secret_ids.lock().map_err(|_| {
                         SecretsError::AuthPolicyViolation("AppRole SecretID registry lock poisoned")
                     })?;
-                    let check_now_secs = guard.effective_now(self.clock.now_secs().max(now_secs));
+                    let check_high_water = guard.effective_now(
+                        check_high_water_now.max(high_water_now_secs),
+                        self.clock_jump_policy(),
+                    )?;
+                    let check_raw = check_raw_now.min(raw_now_secs);
                     let Some(record) = guard.records.values().find(|entry| {
                         entry.wrap_token_sha256.is_some_and(|digest| {
                             ct_eq_slices(digest.as_bytes(), wrap_token_sha256.as_bytes())
@@ -4227,7 +4628,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                         expected_issuer,
                         &principal_id,
                         current_tenant_gen,
-                        check_now_secs,
+                        check_raw,
+                        check_high_water,
                     )?;
                 }
                 // 4. Atomically redeem the single-use wrapped SecretID and verify the unwrapped
@@ -4242,10 +4644,16 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 let observed_sha256 = try_sha256(secret_id.expose_bytes()).map_err(|_| {
                     SecretsError::AuthPolicyViolation("failed to hash unwrapped AppRole SecretID")
                 })?;
+                let (commit_raw_now, commit_high_water_now) =
+                    self.authority_state.observe_clock()?;
                 let mut guard = self.approle_secret_ids.lock().map_err(|_| {
                     SecretsError::AuthPolicyViolation("AppRole SecretID registry lock poisoned")
                 })?;
-                let commit_now_secs = guard.effective_now(self.clock.now_secs().max(now_secs));
+                let commit_now_secs = guard.effective_now(
+                    commit_high_water_now.max(high_water_now_secs),
+                    self.clock_jump_policy(),
+                )?;
+                let commit_raw = commit_raw_now.min(raw_now_secs);
                 let Some(record) = guard.records.get_mut(&observed_sha256) else {
                     return Err(SecretsError::AuthPolicyViolation(
                         "AppRole SecretID is not recognized by authoritative credential registry",
@@ -4272,6 +4680,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                     expected_issuer,
                     &principal_id,
                     current_tenant_gen,
+                    commit_raw,
                     commit_now_secs,
                 )?;
                 record.consumed = true;
@@ -4298,7 +4707,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         expected_issuer: &PrincipalId,
         principal_id: &PrincipalId,
         current_tenant_gen: u64,
-        now_secs: u64,
+        raw_now_secs: u64,
+        high_water_now_secs: u64,
     ) -> Result<(), SecretsError> {
         if record.pending {
             return Err(SecretsError::AuthPolicyViolation(
@@ -4321,7 +4731,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 "AppRole SecretID predates current verifier trust-policy generation",
             ));
         }
-        if now_secs < record.issued_at_secs || now_secs >= record.expires_at_secs {
+        if raw_now_secs < record.issued_at_secs || high_water_now_secs >= record.expires_at_secs {
             return Err(SecretsError::LeaseExpired);
         }
         Ok(())
@@ -4329,7 +4739,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "SPIFFE X.509-SVID verification explicitly binds leaf PEM, CA chain, transport channel binding, PoP, tenant, principal, and clock"
+        reason = "SPIFFE X.509-SVID verification explicitly binds leaf PEM, CA chain, transport channel binding, PoP, tenant, principal, and clock bounds"
     )]
     fn verify_spiffe_svid(
         &self,
@@ -4339,7 +4749,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         proof_of_possession: SpiffeProofOfPossession<'_>,
         tenant_id: TenantId,
         principal_id: PrincipalId,
-        now_secs: u64,
+        raw_now_secs: u64,
+        high_water_now_secs: u64,
     ) -> Result<VerifiedWorkloadAuth, SecretsError> {
         if is_all_zero_ct(&observed_channel_binding) {
             return Err(SecretsError::AuthPolicyViolation(
@@ -4365,7 +4776,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         self.verify_spiffe_pop_challenge_precheck(
             &observed_channel_binding,
             proof_of_possession,
-            now_secs,
+            raw_now_secs,
+            high_water_now_secs,
         )?;
         if ca_chain_pem.is_empty() || ca_chain_pem.len() > MAX_SVID_CA_CHAIN_LEN {
             return Err(SecretsError::AuthPolicyViolation(
@@ -4408,10 +4820,13 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
 
         // Enforce cheap leaf validity window and pinned root CA anchor digest BEFORE parsing the
         // full CA chain or executing expensive asymmetric chain signature verification.
-        let now_i64 = i64::try_from(now_secs).map_err(|_| {
+        let raw_now_i64 = i64::try_from(raw_now_secs).map_err(|_| {
             SecretsError::AuthPolicyViolation("authentication clock exceeds signed timestamp range")
         })?;
-        if now_i64 < leaf.not_before_secs || now_i64 >= leaf.not_after_secs {
+        let high_water_now_i64 = i64::try_from(high_water_now_secs).map_err(|_| {
+            SecretsError::AuthPolicyViolation("authentication clock exceeds signed timestamp range")
+        })?;
+        if raw_now_i64 < leaf.not_before_secs || high_water_now_i64 >= leaf.not_after_secs {
             return Err(SecretsError::LeaseExpired);
         }
 
@@ -4448,8 +4863,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             &parsed_cas,
             &domain_cfg.allowed_signature_algorithms,
             true,
-            now_secs,
-            now_secs,
+            raw_now_secs,
+            high_water_now_secs,
             self.signature_verifier,
         )
         .map_err(|err| match err {
@@ -4492,7 +4907,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             &tenant_id,
             &principal_id,
             leaf.not_after_secs,
-            now_secs,
+            raw_now_secs,
+            high_water_now_secs,
         )?;
         let commit_now_i64 = i64::try_from(commit_now_secs).map_err(|_| {
             SecretsError::AuthPolicyViolation("authentication clock exceeds signed timestamp range")
@@ -4521,7 +4937,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         &self,
         observed_channel_binding: &[u8; 32],
         proof: SpiffeProofOfPossession<'_>,
-        now_secs: u64,
+        raw_now_secs: u64,
+        high_water_now_secs: u64,
     ) -> Result<(), SecretsError> {
         if proof.expires_at_secs <= proof.issued_at_secs
             || proof.expires_at_secs - proof.issued_at_secs > MAX_SPIFFE_POP_CHALLENGE_TTL_SECS
@@ -4530,31 +4947,46 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 "SPIFFE X.509-SVID proof-of-possession challenge validity window is invalid",
             ));
         }
-        if now_secs < proof.issued_at_secs || now_secs >= proof.expires_at_secs {
+        if raw_now_secs < proof.issued_at_secs || high_water_now_secs >= proof.expires_at_secs {
             return Err(SecretsError::LeaseExpired);
         }
         // Authenticate the stateless challenge MAC against the transport-observed channel binding
         // before parsing untrusted X.509 chains or touching mutable replay state.
-        let expected_mac = {
+        let mac_matches = {
             let key_guard = self.pop_mac_key.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation(
                     "SPIFFE proof-of-possession MAC key lock poisoned",
                 )
             })?;
-            let Some(mac_key) = key_guard.as_ref() else {
+            let Some(current_key) = key_guard.current.as_ref() else {
                 return Err(SecretsError::AuthPolicyViolation(
                     "SPIFFE X.509-SVID proof-of-possession challenge was not issued by this verifier",
                 ));
             };
-            compute_spiffe_pop_challenge_mac(
-                mac_key,
+            let current_mac = compute_spiffe_pop_challenge_mac(
+                current_key,
                 &proof.challenge_nonce,
                 observed_channel_binding,
                 proof.issued_at_secs,
                 proof.expires_at_secs,
-            )?
+            )?;
+            let current_ok = ct_eq_slices(&current_mac, &proof.challenge_mac);
+            let previous_ok = match key_guard.previous.as_ref() {
+                Some(previous) if high_water_now_secs < previous.valid_until_secs => {
+                    let previous_mac = compute_spiffe_pop_challenge_mac(
+                        &previous.key,
+                        &proof.challenge_nonce,
+                        observed_channel_binding,
+                        proof.issued_at_secs,
+                        proof.expires_at_secs,
+                    )?;
+                    ct_eq_slices(&previous_mac, &proof.challenge_mac)
+                }
+                _ => false,
+            };
+            current_ok || previous_ok
         };
-        if !ct_eq_slices(&expected_mac, &proof.challenge_mac) {
+        if !mac_matches {
             return Err(SecretsError::AuthPolicyViolation(
                 "SPIFFE X.509-SVID proof-of-possession challenge MAC verification failed",
             ));
@@ -4562,15 +4994,15 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         // Read-only replay precheck rejects already-consumed nonces or challenges predating the
         // monotonic prune watermark before asymmetric chain verification without mutating replay
         // state.
+        let (obs_raw_now, obs_high_water_now) = self.authority_state.observe_clock()?;
         let replay_guard = self.pop_consumed_nonces.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("SPIFFE proof-of-possession replay lock poisoned")
         })?;
-        let effective_now = self
-            .clock
-            .now_secs()
-            .max(now_secs)
+        let effective_raw = raw_now_secs.min(obs_raw_now);
+        let effective_high_water = high_water_now_secs
+            .max(obs_high_water_now)
             .max(replay_guard.last_pruned_at_secs);
-        if effective_now < proof.issued_at_secs || effective_now >= proof.expires_at_secs {
+        if effective_raw < proof.issued_at_secs || effective_high_water >= proof.expires_at_secs {
             return Err(SecretsError::LeaseExpired);
         }
         if replay_guard.entries.contains_key(&proof.challenge_nonce) {
@@ -4612,6 +5044,10 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "consuming a SPIFFE PoP nonce binds channel, proof, tenant, principal, leaf expiry, and authoritative clock bounds"
+    )]
     fn consume_spiffe_pop_nonce(
         &self,
         observed_channel_binding: &[u8; 32],
@@ -4619,26 +5055,27 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         tenant_id: &TenantId,
         principal_id: &PrincipalId,
         leaf_not_after_secs: i64,
-        now_secs: u64,
+        raw_now_secs: u64,
+        high_water_now_secs: u64,
     ) -> Result<u64, SecretsError> {
         // Record the single-use nonce ONLY after challenge MAC, leaf-key PoP signature, and
         // verifier-owned tenant/principal binding checks have succeeded. Re-read the authoritative
         // clock under the replay lock and advance the monotonic prune watermark so a concurrent
         // thread pruning at t1 >= expires_at_secs can never allow an earlier-started verification
         // holding stale t0 to bypass replay or expiry checks.
+        let (obs_raw_now, obs_high_water_now) = self.authority_state.observe_clock()?;
         let mut guard = self.pop_consumed_nonces.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("SPIFFE proof-of-possession replay lock poisoned")
         })?;
-        let commit_now_secs = self
-            .clock
-            .now_secs()
-            .max(now_secs)
+        let effective_raw = raw_now_secs.min(obs_raw_now);
+        let commit_now_secs = high_water_now_secs
+            .max(obs_high_water_now)
             .max(guard.last_pruned_at_secs);
         guard.last_pruned_at_secs = commit_now_secs;
         guard
             .entries
             .retain(|_, entry| commit_now_secs < entry.expires_at_secs);
-        if commit_now_secs < proof.issued_at_secs || commit_now_secs >= proof.expires_at_secs {
+        if effective_raw < proof.issued_at_secs || commit_now_secs >= proof.expires_at_secs {
             return Err(SecretsError::LeaseExpired);
         }
         let commit_now_i64 = i64::try_from(commit_now_secs).map_err(|_| {
@@ -4715,7 +5152,8 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         expected_audience: &str,
         tenant_id: TenantId,
         principal_id: PrincipalId,
-        now_secs: u64,
+        raw_now_secs: u64,
+        high_water_now_secs: u64,
     ) -> Result<VerifiedWorkloadAuth, SecretsError> {
         let jwt = parse_oidc_compact_jws(compact_jws)?;
         validate_oidc_issuer_url(&jwt.iss)?;
@@ -4760,11 +5198,11 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 "OIDC JWT cryptographic signature verification failed",
             ));
         }
-        if now_secs >= jwt.exp {
+        if high_water_now_secs >= jwt.exp {
             return Err(SecretsError::LeaseExpired);
         }
         if let Some(nbf) = jwt.nbf
-            && now_secs < nbf
+            && raw_now_secs < nbf
         {
             return Err(SecretsError::LeaseExpired);
         }
@@ -4773,7 +5211,9 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 "OIDC JWT must include an iat claim",
             ));
         };
-        if iat > now_secs || iat >= jwt.exp {
+        // Since `raw_now_secs <= high_water_now_secs < jwt.exp`, rejecting `iat > raw_now_secs`
+        // also guarantees `iat < jwt.exp`.
+        if iat > raw_now_secs {
             return Err(SecretsError::AuthPolicyViolation(
                 "OIDC JWT iat claim is in the future or not before exp",
             ));
@@ -4806,14 +5246,14 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         // t1 >= jwt.exp can never let an earlier-started verification holding stale t0 bypass
         // expiry or replay checks.
         let commit_now_secs = {
+            let (obs_raw_now, obs_high_water_now) = self.authority_state.observe_clock()?;
+            let effective_raw = raw_now_secs.min(obs_raw_now);
             let mut guard = self.oidc_consumed_jtis.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation("OIDC JWT replay cache lock poisoned")
             })?;
             let issuer_state = guard.entry(jwt.iss).or_default();
-            let commit_now_secs = self
-                .clock
-                .now_secs()
-                .max(now_secs)
+            let commit_now_secs = high_water_now_secs
+                .max(obs_high_water_now)
                 .max(issuer_state.last_pruned_at_secs);
             issuer_state.last_pruned_at_secs = commit_now_secs;
             issuer_state
@@ -4823,9 +5263,14 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 return Err(SecretsError::LeaseExpired);
             }
             if let Some(nbf) = jwt.nbf
-                && commit_now_secs < nbf
+                && effective_raw < nbf
             {
                 return Err(SecretsError::LeaseExpired);
+            }
+            if iat > effective_raw {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "OIDC JWT iat claim is in the future or not before exp",
+                ));
             }
             if issuer_state.entries.contains_key(&jti) {
                 return Err(SecretsError::AuthPolicyViolation(
@@ -5408,7 +5853,7 @@ impl IssuedLease {
         policy: LeaseRenewalPolicy,
     ) -> Result<(), SecretsError> {
         let (authority_raw_now_secs, authority_high_water_now_secs) =
-            self.authority_state.observe_clock();
+            self.authority_state.observe_clock()?;
         let now_secs = reauth.authenticated_at_secs;
         for check_secs in [
             authority_raw_now_secs,
@@ -5605,6 +6050,12 @@ impl WorkloadCallerContext {
         &self.allowed_path_prefixes
     }
 
+    /// Observe the verifier authority's raw and monotonic high-water timestamps for provider
+    /// freshness and certificate validity enforcement.
+    pub(crate) fn observe_authoritative_time(&self) -> Result<(u64, u64), SecretsError> {
+        self.lease.authority_state.observe_clock()
+    }
+
     /// Enforce lease validity, live verifier trust-policy generation, tenant match, purpose
     /// allowlist, and segment-boundary path prefix match for `secret_ref` using `clock`.
     ///
@@ -5619,7 +6070,7 @@ impl WorkloadCallerContext {
         clock: &dyn TrustedClock,
     ) -> Result<(), SecretsError> {
         let (authority_raw_now_secs, authority_high_water_now_secs) =
-            self.lease.authority_state.observe_clock();
+            self.lease.authority_state.observe_clock()?;
         for now_secs in [
             authority_raw_now_secs,
             authority_high_water_now_secs,
@@ -5671,7 +6122,7 @@ impl WorkloadCallerContext {
         clock: &dyn TrustedClock,
     ) -> Result<(), SecretsError> {
         let (authority_raw_now_secs, authority_high_water_now_secs) =
-            self.lease.authority_state.observe_clock();
+            self.lease.authority_state.observe_clock()?;
         for now_secs in [
             authority_raw_now_secs,
             authority_high_water_now_secs,
@@ -7071,14 +7522,14 @@ mod unit_tests {
         };
         assert!(matches!(
             CryptographicWorkloadVerifier::validate_approle_secret_id_record(
-                &rec, &tenant_a, &issuer, &consumer, 1, 10_010,
+                &rec, &tenant_a, &issuer, &consumer, 1, 10_010, 10_010,
             ),
             Err(SecretsError::TokenAlreadyUnwrapped)
         ));
         rec.consumed = false;
         assert!(matches!(
             CryptographicWorkloadVerifier::validate_approle_secret_id_record(
-                &rec, &tenant_b, &issuer, &consumer, 1, 10_010,
+                &rec, &tenant_b, &issuer, &consumer, 1, 10_010, 10_010,
             ),
             Err(SecretsError::TenantMismatch)
         ));
@@ -7200,6 +7651,7 @@ mod unit_tests {
             &consumer,
             20_000,
             10_000,
+            10_000,
         )?;
         assert!(matches!(
             verifier.consume_spiffe_pop_nonce(
@@ -7208,7 +7660,8 @@ mod unit_tests {
                 &tenant_a,
                 &consumer,
                 20_000,
-                10_000
+                10_000,
+                10_000,
             ),
             Err(SecretsError::AuthPolicyViolation(_))
         ));
@@ -7875,7 +8328,8 @@ mod unit_tests {
                 &tenant,
                 &principal,
                 20_000,
-                10_000
+                10_000,
+                10_000,
             ),
             Err(SecretsError::LeaseExpired)
         );
@@ -7885,7 +8339,7 @@ mod unit_tests {
         //     both precheck and consume MUST still reject `pop_a` against the monotonic watermark.
         clock.set(10_000);
         assert_eq!(
-            verifier.verify_spiffe_pop_challenge_precheck(&[0xA1; 32], pop_a, 10_000),
+            verifier.verify_spiffe_pop_challenge_precheck(&[0xA1; 32], pop_a, 10_000, 10_000),
             Err(SecretsError::LeaseExpired)
         );
         assert_eq!(
@@ -7895,7 +8349,8 @@ mod unit_tests {
                 &tenant,
                 &principal,
                 20_000,
-                10_000
+                10_000,
+                10_000,
             ),
             Err(SecretsError::LeaseExpired)
         );
@@ -7914,7 +8369,8 @@ mod unit_tests {
                 &tenant,
                 &principal,
                 10_050,
-                10_040
+                10_040,
+                10_040,
             ),
             Err(SecretsError::LeaseExpired)
         );
@@ -7928,7 +8384,8 @@ mod unit_tests {
                 &tenant,
                 &principal,
                 10_051,
-                10_040
+                10_040,
+                10_040,
             )?,
             10_050
         );
@@ -7950,7 +8407,8 @@ mod unit_tests {
                 &tenant,
                 &principal,
                 20_000,
-                10_050
+                10_050,
+                10_050,
             ),
             Err(SecretsError::LeaseExpired)
         );
@@ -8925,6 +9383,76 @@ mod unit_tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn spiffe_pop_precheck_overlap_key_boundary_is_strictly_half_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = AtomicClock::new(10_000);
+        let wrap_store = InMemoryWrapStore::new(&clock);
+        let verifier = CryptographicWorkloadVerifier::new(
+            &NoopSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock.clone()),
+        );
+        let prev_key = SecretBytes::from_array([0x41; 32]);
+        let cur_key = SecretBytes::from_array([0x42; 32]);
+        let valid_until_secs = 10_020;
+        {
+            let mut key_guard = verifier
+                .pop_mac_key
+                .lock()
+                .map_err(|_| SecretsError::AuthPolicyViolation("lock poisoned"))?;
+            key_guard.current = Some(cur_key);
+            key_guard.previous = Some(PreviousPopMacKey {
+                key: SecretBytes::from_array([0x41; 32]),
+                valid_until_secs,
+            });
+        }
+        let nonce = [0x91; 32];
+        let channel = [0x92; 32];
+        let issued_at_secs = 10_000;
+        let expires_at_secs = 10_060;
+        let mac = compute_spiffe_pop_challenge_mac(
+            &prev_key,
+            &nonce,
+            &channel,
+            issued_at_secs,
+            expires_at_secs,
+        )?;
+        let proof = SpiffeProofOfPossession {
+            challenge_nonce: nonce,
+            channel_binding: channel,
+            issued_at_secs,
+            expires_at_secs,
+            challenge_mac: mac,
+            signature: &[0xAA; 64],
+        };
+        // Strictly before `valid_until_secs`: previous overlap key is still accepted.
+        clock.set(valid_until_secs - 1);
+        verifier.verify_spiffe_pop_challenge_precheck(
+            &channel,
+            proof,
+            valid_until_secs - 1,
+            valid_until_secs - 1,
+        )?;
+        // Exactly at `valid_until_secs`: overlap window is half-open, so previous key is rejected
+        // even while the challenge TTL itself has not yet expired.
+        clock.set(valid_until_secs);
+        assert_eq!(
+            verifier
+                .verify_spiffe_pop_challenge_precheck(
+                    &channel,
+                    proof,
+                    valid_until_secs,
+                    valid_until_secs,
+                )
+                .err(),
+            Some(SecretsError::AuthPolicyViolation(
+                "SPIFFE X.509-SVID proof-of-possession challenge MAC verification failed"
+            ))
+        );
         Ok(())
     }
 }

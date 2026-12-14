@@ -1033,7 +1033,15 @@ fn resolve_via_transport<T: OpenBaoTransport>(
     }
     verify_pinned_transport(transport, expected_endpoint)?;
     let payload = transport.get_secret_payload(&api_path)?;
-    extract_kv_v2_secret_from_bytes(payload.as_bytes(), secret_ref.version(), clock.now_secs())
+    let (authority_raw_now_secs, authority_high_water_now_secs) =
+        caller.observe_authoritative_time()?;
+    if authority_raw_now_secs < authority_high_water_now_secs {
+        return Err(SecretsError::AuthPolicyViolation(
+            "verifier authoritative clock regressed below observed high-water mark",
+        ));
+    }
+    let effective_now_secs = authority_high_water_now_secs.max(clock.now_secs());
+    extract_kv_v2_secret_from_bytes(payload.as_bytes(), secret_ref.version(), effective_now_secs)
 }
 
 #[expect(
@@ -1101,10 +1109,23 @@ fn issue_leaf_via_transport<T: OpenBaoTransport>(
 
     let api_path = format!("/v1/{}/sign/{}", mounts.pki_mount(), mounts.pki_role());
     verify_pinned_transport(transport, expected_endpoint)?;
-    let request_sent_at_secs = clock.now_secs();
+    let (auth_sent_raw_secs, auth_sent_high_water_secs) = caller.observe_authoritative_time()?;
+    if auth_sent_raw_secs < auth_sent_high_water_secs {
+        return Err(SecretsError::AuthPolicyViolation(
+            "verifier authoritative clock regressed below observed high-water mark",
+        ));
+    }
+    let caller_sent_at_secs = clock.now_secs();
     let response = transport.post_json(&api_path, &JsonValue::Object(body))?;
-    let response_received_at_secs = clock.now_secs();
-    let timing = IssuanceTimingWindow::new(request_sent_at_secs, response_received_at_secs)?;
+    let (auth_recv_raw_secs, auth_recv_high_water_secs) = caller.observe_authoritative_time()?;
+    if auth_recv_raw_secs < auth_recv_high_water_secs {
+        return Err(SecretsError::AuthPolicyViolation(
+            "verifier authoritative clock regressed during PKI issuance",
+        ));
+    }
+    let caller_recv_at_secs = clock.now_secs();
+    let authority_timing = IssuanceTimingWindow::new(auth_sent_raw_secs, auth_recv_raw_secs)?;
+    let caller_timing = IssuanceTimingWindow::new(caller_sent_at_secs, caller_recv_at_secs)?;
 
     let JsonValue::Object(root) = response else {
         return Err(SecretsError::TransportFailure(
@@ -1178,19 +1199,35 @@ fn issue_leaf_via_transport<T: OpenBaoTransport>(
         SecretsError::TransportFailure("OpenBao PKI sign response `data.expiration` must be >= 0")
     })?;
 
-    policy.verify_issued_leaf_certificate_with_validated_csr(
+    let issued = policy.verify_issued_leaf_certificate_with_validated_csr(
         request,
         &validated_csr,
         cert_pem,
         issuing_ca_pem,
-        ca_chain_pem,
+        ca_chain_pem.clone(),
         mounts.pinned_ca_anchor(),
         serial,
         Some(reported_expiration),
         mounts.trust_bundle_epoch(),
         verifier,
-        timing,
-    )
+        authority_timing,
+    )?;
+    if caller_timing != authority_timing {
+        let _ = policy.verify_issued_leaf_certificate_with_validated_csr(
+            request,
+            &validated_csr,
+            cert_pem,
+            issuing_ca_pem,
+            ca_chain_pem,
+            mounts.pinned_ca_anchor(),
+            serial,
+            Some(reported_expiration),
+            mounts.trust_bundle_epoch(),
+            verifier,
+            caller_timing,
+        )?;
+    }
+    Ok(issued)
 }
 
 #[cfg(test)]

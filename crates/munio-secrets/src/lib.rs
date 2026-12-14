@@ -79,14 +79,15 @@ mod tests {
     };
 
     use crate::auth::{
-        AppRoleBootstrap, AppRoleCidrBreadthPolicy, AuthEntropySource,
-        CryptographicWorkloadVerifier, DEFAULT_MAX_APPROLE_SECRET_IDS, DEFAULT_MAX_POP_CHALLENGES,
+        AppRoleBootstrap, AppRoleCidrBreadthPolicy, AuthEntropySource, ClockJumpPolicy,
+        CryptographicWorkloadVerifier, DEFAULT_MAX_APPROLE_SECRET_IDS,
+        DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS, DEFAULT_MAX_POP_CHALLENGES,
         DEFAULT_MAX_POP_CHALLENGES_PER_CHANNEL, DEFAULT_MAX_WRAP_ENTRIES, InMemoryWrapStore,
         IssuedLease, LeaseRenewalPolicy, LeaseRevocationHandle, LeaseState,
-        MAX_LEASE_TOTAL_LIFETIME_SECS, MAX_OIDC_CREDENTIAL_LIFETIME_SECS,
-        MAX_RESPONSE_WRAP_TTL_SECS, MAX_SECRET_ID_TTL_SECS, MAX_SECRET_ID_USES,
-        MAX_SPIFFE_POP_CHALLENGE_TTL_SECS, MAX_WORKLOAD_TOKEN_TTL_SECS, ObservedPeerIp,
-        OidcIssuerTrustConfig, OidcReplayCacheOccupancy, OidcVerificationKey,
+        MAX_FORWARD_CLOCK_JUMP_SECS, MAX_LEASE_TOTAL_LIFETIME_SECS,
+        MAX_OIDC_CREDENTIAL_LIFETIME_SECS, MAX_RESPONSE_WRAP_TTL_SECS, MAX_SECRET_ID_TTL_SECS,
+        MAX_SECRET_ID_USES, MAX_SPIFFE_POP_CHALLENGE_TTL_SECS, MAX_WORKLOAD_TOKEN_TTL_SECS,
+        ObservedPeerIp, OidcIssuerTrustConfig, OidcReplayCacheOccupancy, OidcVerificationKey,
         RESPONSE_WRAP_TOKEN_BYTES, ResponseWrappedToken, SpiffePopChallenge,
         SpiffeProofOfPossession, SpiffeTrustDomainConfig, TrustedBootstrapIssuer, TrustedClock,
         VerifiedWorkloadAuth, WorkloadAuthClass, WorkloadAuthMethod, WorkloadCallerContext,
@@ -3017,10 +3018,12 @@ mod tests {
             600,
             BTreeSet::from([String::from("10.0.0.0/16")]),
         )?;
+        let near_max_clock = AtomicClock::new(u64::MAX - 10);
+        let near_max_wrap_store = InMemoryWrapStore::new(&near_max_clock);
         let mut near_max_verifier = CryptographicWorkloadVerifier::new(
             &HmacSignatureVerifier,
-            &wrap_store,
-            Arc::new(wrap_clock.clone()),
+            &near_max_wrap_store,
+            Arc::new(near_max_clock.clone()),
         );
         near_max_verifier.register_approle_identity(
             near_max_policy,
@@ -3028,13 +3031,12 @@ mod tests {
             default_test_non_pki_purposes(),
             default_test_prefixes(),
         )?;
-        wrap_clock.set(u64::MAX - 10);
         let near_max_issuer = authorize_test_bootstrap_issuer(
             &mut near_max_verifier,
             &ta,
             &issuer,
             &consumer,
-            &wrap_clock,
+            &near_max_clock,
         )?;
         let near_max_wrap_1 = near_max_verifier.issue_approle_secret_id(
             &near_max_issuer,
@@ -3048,18 +3050,7 @@ mod tests {
             &wrap_entropy,
             10,
         )?;
-        wrap_clock.set(u64::MAX - 1);
-        let auth_overflow_ttl = near_max_verifier.authenticate(
-            WorkloadIdentityCredential::AppRole {
-                source_ip: peer_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)))?,
-                wrapped_secret_id: &near_max_wrap_1,
-                expected_issuer: &issuer,
-            },
-            ta.clone(),
-            consumer.clone(),
-        )?;
-        assert!(IssuedLease::issue(auth_overflow_ttl, "l", 10).is_err());
-        wrap_clock.set(u64::MAX - 5);
+        near_max_clock.set(u64::MAX - 5);
         let auth_overflow_max = near_max_verifier.authenticate(
             WorkloadIdentityCredential::AppRole {
                 source_ip: peer_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)))?,
@@ -3070,6 +3061,17 @@ mod tests {
             consumer.clone(),
         )?;
         assert!(IssuedLease::issue_with_max_lifetime(auth_overflow_max, "l", 2, 20).is_err());
+        near_max_clock.set(u64::MAX - 1);
+        let auth_overflow_ttl = near_max_verifier.authenticate(
+            WorkloadIdentityCredential::AppRole {
+                source_ip: peer_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)))?,
+                wrapped_secret_id: &near_max_wrap_1,
+                expected_issuer: &issuer,
+            },
+            ta.clone(),
+            consumer.clone(),
+        )?;
+        assert!(IssuedLease::issue(auth_overflow_ttl, "l", 10).is_err());
 
         assert!(
             IssuedLease::issue_with_max_lifetime(
@@ -8620,10 +8622,10 @@ mod tests {
 
         // Lease capped to policy.token_ttl_secs() (601s rejected, 600s succeeds with fresh single-use witness).
         assert!(IssuedLease::issue(app_auth, "lease-over", 601).is_err());
-        wrap_clock.set(TEST_ISSUED_AT);
+        wrap_clock.set(TEST_ISSUED_AT + 12);
         let wrapped_ok =
             verifier.issue_approle_secret_id(&trusted_issuer, &consumer, &entropy, 60)?;
-        wrap_clock.set(TEST_ISSUED_AT + 10);
+        wrap_clock.set(TEST_ISSUED_AT + 22);
         let app_auth_ok = verifier.authenticate(
             WorkloadIdentityCredential::AppRole {
                 source_ip: peer_ip(IpAddr::V4(Ipv4Addr::new(10, 20, 1, 5)))?,
@@ -8634,13 +8636,12 @@ mod tests {
             consumer.clone(),
         )?;
         let lease = IssuedLease::issue(app_auth_ok, "lease-ok", 600)?;
-        assert_eq!(lease.expires_at_secs(), TEST_ISSUED_AT + 610);
+        assert_eq!(lease.expires_at_secs(), TEST_ISSUED_AT + 622);
 
         // Wrong issuer, wrong consumer, disallowed CIDR, nil tenant, and unregistered SecretID all fail closed.
-        wrap_clock.set(TEST_ISSUED_AT);
         let fresh_wrap =
             verifier.issue_approle_secret_id(&trusted_issuer, &consumer, &entropy, 60)?;
-        wrap_clock.set(TEST_ISSUED_AT + 10);
+        wrap_clock.set(TEST_ISSUED_AT + 32);
         assert!(
             verifier
                 .authenticate(
@@ -8697,10 +8698,9 @@ mod tests {
         // A disallowed CIDR check runs after non-destructive wrap verification so callers cannot
         // probe CIDRs with invalid tokens AND a disallowed source IP never burns a valid single-use
         // wrapped SecretID before the legitimate consumer redeems it.
-        wrap_clock.set(TEST_ISSUED_AT);
         let cidr_wrap =
             verifier.issue_approle_secret_id(&trusted_issuer, &consumer, &entropy, 60)?;
-        wrap_clock.set(TEST_ISSUED_AT + 10);
+        wrap_clock.set(TEST_ISSUED_AT + 42);
         assert!(
             verifier
                 .authenticate(
@@ -8743,16 +8743,15 @@ mod tests {
         );
 
         // Directly wrapped arbitrary payload not minted by the verifier's SecretID registry fails closed.
-        wrap_clock.set(TEST_ISSUED_AT);
         let bad_secret_wrap = trusted_issuer.issue_wrapped_token(
             &wrap_store,
             &entropy,
             consumer.clone(),
-            &FixedClock::new(TEST_ISSUED_AT),
+            &FixedClock::new(TEST_ISSUED_AT + 42),
             60,
             SecretMaterial::new(b"0123456789abcdef0123456789abcdef".to_vec())?,
         )?;
-        wrap_clock.set(TEST_ISSUED_AT + 10);
+        wrap_clock.set(TEST_ISSUED_AT + 52);
         assert!(
             verifier
                 .authenticate(
@@ -9575,7 +9574,7 @@ mod tests {
                 .register_spiffe_trust_domain("bad..domain", valid_td_cfg.clone())
                 .is_err()
         );
-        verifier.register_spiffe_trust_domain("munio.example", valid_td_cfg)?;
+        verifier.register_spiffe_trust_domain("munio.example", valid_td_cfg.clone())?;
         verifier.register_spiffe_identity(
             spiffe_api.clone(),
             ta.clone(),
@@ -9697,41 +9696,58 @@ mod tests {
                 )
                 .is_err()
         );
-        clock.set(TEST_ISSUED_AT + 300);
-        let expired_pop = valid_unverified_spiffe_pop(&verifier, &pop_entropy, [0xE1; 32])?;
-        assert_eq!(
-            verifier
-                .authenticate(
-                    WorkloadIdentityCredential::SpiffeX509Svid {
-                        leaf_cert_pem: &leaf_pem,
-                        ca_chain_pem: &chain_2ca,
-                        proof_of_possession: expired_pop.as_proof(),
-                        observed_channel_binding: expired_pop.channel_binding,
-                    },
-                    ta.clone(),
-                    workload.clone(),
-                )
-                .err(),
-            Some(SecretsError::LeaseExpired)
-        );
-        clock.set(TEST_ISSUED_AT - 1);
-        let early_pop = valid_unverified_spiffe_pop(&verifier, &pop_entropy, [0xE2; 32])?;
-        assert_eq!(
-            verifier
-                .authenticate(
-                    WorkloadIdentityCredential::SpiffeX509Svid {
-                        leaf_cert_pem: &leaf_pem,
-                        ca_chain_pem: &chain_2ca,
-                        proof_of_possession: early_pop.as_proof(),
-                        observed_channel_binding: early_pop.channel_binding,
-                    },
-                    ta.clone(),
-                    workload.clone(),
-                )
-                .err(),
-            Some(SecretsError::LeaseExpired)
-        );
-        clock.set(TEST_ISSUED_AT);
+        {
+            let window_clock = AtomicClock::new(TEST_ISSUED_AT - 1);
+            let window_wrap_store = InMemoryWrapStore::new(&window_clock);
+            let mut window_verifier = CryptographicWorkloadVerifier::new(
+                &HmacSignatureVerifier,
+                &window_wrap_store,
+                Arc::new(window_clock.clone()),
+            );
+            window_verifier.register_spiffe_trust_domain("munio.example", valid_td_cfg)?;
+            window_verifier.register_spiffe_identity(
+                spiffe_api.clone(),
+                ta.clone(),
+                workload.clone(),
+                default_test_purposes(),
+                default_test_prefixes(),
+            )?;
+            let early_pop =
+                valid_unverified_spiffe_pop(&window_verifier, &pop_entropy, [0xE2; 32])?;
+            assert_eq!(
+                window_verifier
+                    .authenticate(
+                        WorkloadIdentityCredential::SpiffeX509Svid {
+                            leaf_cert_pem: &leaf_pem,
+                            ca_chain_pem: &chain_2ca,
+                            proof_of_possession: early_pop.as_proof(),
+                            observed_channel_binding: early_pop.channel_binding,
+                        },
+                        ta.clone(),
+                        workload.clone(),
+                    )
+                    .err(),
+                Some(SecretsError::LeaseExpired)
+            );
+            window_clock.set(TEST_ISSUED_AT + 300);
+            let expired_pop =
+                valid_unverified_spiffe_pop(&window_verifier, &pop_entropy, [0xE1; 32])?;
+            assert_eq!(
+                window_verifier
+                    .authenticate(
+                        WorkloadIdentityCredential::SpiffeX509Svid {
+                            leaf_cert_pem: &leaf_pem,
+                            ca_chain_pem: &chain_2ca,
+                            proof_of_possession: expired_pop.as_proof(),
+                            observed_channel_binding: expired_pop.channel_binding,
+                        },
+                        ta.clone(),
+                        workload.clone(),
+                    )
+                    .err(),
+                Some(SecretsError::LeaseExpired)
+            );
+        }
         let foreign_td_leaf = build_x509_v3_cert_pem_custom(
             &[0x01, 0x03],
             0x17,
@@ -11510,7 +11526,7 @@ mod tests {
             &leaf_exts,
             false,
         );
-        let wrap_clock = AtomicClock::new(TEST_ISSUED_AT);
+        let wrap_clock = AtomicClock::new(TEST_ISSUED_AT - 1);
         let wrap_store = InMemoryWrapStore::new(&wrap_clock);
         let mut verifier = CryptographicWorkloadVerifier::new(
             &HmacSignatureVerifier,
@@ -11560,22 +11576,8 @@ mod tests {
             )?,
         )?;
 
-        // Exact CA not_before == now_secs succeeds; now_secs == ca.not_before - 1 fails LeaseExpired.
+        // now_secs == ca.not_before - 1 fails LeaseExpired; advancing to exact CA not_before succeeds.
         let pop_entropy = CounterEntropy::new(831);
-        let (_pop_ch, pop) =
-            sign_spiffe_pop(&verifier, &pop_entropy, &leaf_pem, &exact_clock, [0xD1; 32])?;
-        let dummy_pop = valid_unverified_spiffe_pop(&verifier, &pop_entropy, [0xD2; 32])?;
-        let _ = verifier.authenticate(
-            WorkloadIdentityCredential::SpiffeX509Svid {
-                leaf_cert_pem: &leaf_pem,
-                ca_chain_pem: std::slice::from_ref(&root_pem),
-                proof_of_possession: pop.as_proof(),
-                observed_channel_binding: pop.channel_binding,
-            },
-            ta.clone(),
-            workload.clone(),
-        )?;
-        wrap_clock.set(TEST_ISSUED_AT - 1);
         let before_ca_pop = valid_unverified_spiffe_pop(&verifier, &pop_entropy, [0xD3; 32])?;
         assert!(matches!(
             verifier.authenticate(
@@ -11591,6 +11593,19 @@ mod tests {
             Err(SecretsError::LeaseExpired)
         ));
         wrap_clock.set(TEST_ISSUED_AT);
+        let (_pop_ch, pop) =
+            sign_spiffe_pop(&verifier, &pop_entropy, &leaf_pem, &exact_clock, [0xD1; 32])?;
+        let dummy_pop = valid_unverified_spiffe_pop(&verifier, &pop_entropy, [0xD2; 32])?;
+        let _ = verifier.authenticate(
+            WorkloadIdentityCredential::SpiffeX509Svid {
+                leaf_cert_pem: &leaf_pem,
+                ca_chain_pem: std::slice::from_ref(&root_pem),
+                proof_of_possession: pop.as_proof(),
+                observed_channel_binding: pop.channel_binding,
+            },
+            ta.clone(),
+            workload.clone(),
+        )?;
 
         // CA chain length boundary: 8 passes length gate; 9 and 10 fail length gate.
         let chain_8 = vec![root_pem.clone(); 8];
@@ -12499,27 +12514,8 @@ mod tests {
                 .err(),
             Some(SecretsError::LeaseExpired)
         );
-        // Challenge used at exact expires_at (ch3 expires at t+25) -> LeaseExpired.
-        wrap_clock.set(TEST_ISSUED_AT + 25);
-        assert_eq!(
-            verifier
-                .authenticate(
-                    WorkloadIdentityCredential::SpiffeX509Svid {
-                        leaf_cert_pem: &leaf_pem,
-                        ca_chain_pem: std::slice::from_ref(&root_pem),
-                        proof_of_possession: SpiffeProofOfPossession::from_challenge(
-                            &ch3, &ch2_sig,
-                        ),
-                        observed_channel_binding: *ch3.channel_binding(),
-                    },
-                    ta.clone(),
-                    workload.clone(),
-                )
-                .err(),
-            Some(SecretsError::LeaseExpired)
-        );
-        // Wrong signing key and empty signature rejected without consuming challenge.
-        wrap_clock.set(TEST_ISSUED_AT);
+        // Wrong signing key and empty signature rejected without consuming challenge (ch2 still valid at t+10).
+        wrap_clock.set(TEST_ISSUED_AT + 10);
         for (bad_sig, expected_msg) in [
             (
                 &wrong_key_sig[..],
@@ -12569,13 +12565,32 @@ mod tests {
                     proof_of_possession: SpiffeProofOfPossession::from_challenge(&ch2, &ch2_sig),
                     observed_channel_binding: *ch2.channel_binding(),
                 },
-                ta,
-                workload,
+                ta.clone(),
+                workload.clone(),
             ),
             Err(SecretsError::AuthPolicyViolation(
                 "SPIFFE X.509-SVID proof-of-possession challenge has already been consumed"
             ))
         ));
+        // Challenge used at exact expires_at (ch3 expires at t+25) -> LeaseExpired.
+        wrap_clock.set(TEST_ISSUED_AT + 25);
+        assert_eq!(
+            verifier
+                .authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &leaf_pem,
+                        ca_chain_pem: std::slice::from_ref(&root_pem),
+                        proof_of_possession: SpiffeProofOfPossession::from_challenge(
+                            &ch3, &ch2_sig,
+                        ),
+                        observed_channel_binding: *ch3.channel_binding(),
+                    },
+                    ta,
+                    workload,
+                )
+                .err(),
+            Some(SecretsError::LeaseExpired)
+        );
         Ok(())
     }
 
@@ -23195,7 +23210,8 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         );
         assert_eq!(counting_sig.calls.load(Ordering::SeqCst), 0);
 
-        // 2. Expired challenge fails before any signature verification.
+        // 2. Expired challenge fails before MAC/PEM/signature work (even when MAC is forged), and
+        //    pre-issuance challenge also fails early before MAC/signature work.
         let (_expired_ch, expired_pop) =
             sign_spiffe_pop(&verifier, &entropy, &leaf_pem, &clock, [0x23; 32])?;
         clock.set(TEST_ISSUED_AT + 300);
@@ -23214,10 +23230,47 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 .err(),
             Some(SecretsError::LeaseExpired)
         );
+        assert_eq!(
+            verifier
+                .authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &leaf_pem,
+                        ca_chain_pem: std::slice::from_ref(&ca_pem),
+                        proof_of_possession: forged_pop,
+                        observed_channel_binding: forged_pop.channel_binding,
+                    },
+                    ta.clone(),
+                    role.clone(),
+                )
+                .err(),
+            Some(SecretsError::LeaseExpired)
+        );
+        let future_forged_pop = SpiffeProofOfPossession {
+            challenge_nonce: [0x12; 32],
+            channel_binding: [0x22; 32],
+            issued_at_secs: TEST_ISSUED_AT + 350,
+            expires_at_secs: TEST_ISSUED_AT + 380,
+            challenge_mac: [0x33; 32],
+            signature: &[0x44; 64],
+        };
+        assert_eq!(
+            verifier
+                .authenticate(
+                    WorkloadIdentityCredential::SpiffeX509Svid {
+                        leaf_cert_pem: &leaf_pem,
+                        ca_chain_pem: std::slice::from_ref(&ca_pem),
+                        proof_of_possession: future_forged_pop,
+                        observed_channel_binding: future_forged_pop.channel_binding,
+                    },
+                    ta.clone(),
+                    role.clone(),
+                )
+                .err(),
+            Some(SecretsError::LeaseExpired)
+        );
         assert_eq!(counting_sig.calls.load(Ordering::SeqCst), 0);
 
         // 3. Valid PoP succeeds (invokes verifier), then replay fails early with 0 extra calls.
-        clock.set(TEST_ISSUED_AT);
         let (_valid_ch, valid_pop) =
             sign_spiffe_pop(&verifier, &entropy, &leaf_pem, &clock, [0x24; 32])?;
         let _auth = verifier.authenticate(
@@ -26361,6 +26414,1169 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             Err(X509ChainError::Invalid(
                 "CA chain certificates must not reuse identical SubjectPublicKeyInfo"
             ))
+        ));
+        Ok(())
+    }
+
+    struct MutatingPostTransport {
+        inner: StubTransport,
+        on_post_clock: AtomicClock,
+        post_clock_target_secs: u64,
+    }
+
+    impl OpenBaoTransport for MutatingPostTransport {
+        fn pinned_endpoint(&self) -> &PinnedTransportEndpoint {
+            self.inner.pinned_endpoint()
+        }
+
+        fn get_json(&self, path: &str) -> Result<JsonValue, SecretsError> {
+            self.inner.get_json(path)
+        }
+
+        fn get_secret_payload(&self, path: &str) -> Result<SecretTransportPayload, SecretsError> {
+            self.inner.get_secret_payload(path)
+        }
+
+        fn post_json(&self, path: &str, body: &JsonValue) -> Result<JsonValue, SecretsError> {
+            self.on_post_clock.set(self.post_clock_target_secs);
+            self.inner.post_json(path, body)
+        }
+    }
+
+    #[test]
+    fn provider_authoritative_time_blocks_stale_kv_deletion_and_pki_freshness_under_divergent_caller_clock()
+    -> TestResult {
+        let ta = tenant_a()?;
+        let caller_principal = principal("workload:auth-time-check")?;
+        let spiffe_id = "spiffe://munio.example/ns/core/sa/auth-time";
+        let parsed_spiffe = ParsedSpiffeId::parse(spiffe_id)?;
+
+        // Shared mutable verifier-authoritative clock.
+        let auth_clock = AtomicClock::new(TEST_ISSUED_AT);
+        let wrap_store = InMemoryWrapStore::new(&auth_clock);
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(auth_clock.clone()),
+        );
+        let (svid_ca_pem, svid_ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let svid_leaf_pem = build_x509_v3_cert_pem(
+            &[0x61, 0x01],
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[0x61u8; 32],
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_san_ext(&[spiffe_id], None),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            ],
+        );
+        verifier.register_spiffe_trust_domain(
+            parsed_spiffe.trust_domain(),
+            SpiffeTrustDomainConfig::new(
+                svid_ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from(parsed_spiffe.path())]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        verifier.register_spiffe_identity(
+            parsed_spiffe,
+            ta.clone(),
+            caller_principal.clone(),
+            default_test_purposes(),
+            default_test_prefixes(),
+        )?;
+        let svid_chain = vec![svid_ca_pem];
+        let entropy = CounterEntropy::new(88_001);
+        let (_chal, pop) =
+            sign_spiffe_pop(&verifier, &entropy, &svid_leaf_pem, &auth_clock, [0x6A; 32])?;
+        let auth = verifier.authenticate(
+            WorkloadIdentityCredential::SpiffeX509Svid {
+                leaf_cert_pem: &svid_leaf_pem,
+                ca_chain_pem: &svid_chain,
+                proof_of_possession: pop.as_proof(),
+                observed_channel_binding: pop.channel_binding,
+            },
+            ta.clone(),
+            caller_principal,
+        )?;
+        // Lease remains valid across [TEST_ISSUED_AT, TEST_ISSUED_AT + 1800].
+        let lease = IssuedLease::issue(auth, "lease-auth-time-1", 1_800)?;
+        let caller = WorkloadCallerContext::from_lease(
+            lease,
+            BTreeSet::from([
+                SecretPurpose::DatabaseCredential,
+                SecretPurpose::TransportPki,
+            ]),
+            BTreeSet::from([String::from("db"), String::from("pki")]),
+        )?;
+
+        // KV v2 scheduled deletion vs lagging/divergent caller clock.
+        // TEST_ISSUED_AT = 2026-12-01T00:00:00Z. Scheduled deletion at +300s (00:05:00Z).
+        let deleted_body = br#"{"data":{"data":{"value":"stale-secret"},"metadata":{"version":1,"destroyed":false,"deletion_time":"2026-12-01T00:05:00Z"}}}"#;
+        let bao_ref = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::DatabaseCredential,
+            "db/rotating",
+            Some(1),
+        )?;
+        let vault_ref = SecretRef::new(
+            SecretProviderKind::VaultCompat,
+            ta.clone(),
+            SecretPurpose::DatabaseCredential,
+            "db/rotating",
+            Some(1),
+        )?;
+        let mount_path = format!(
+            "/v1/secret/data/tenants/{}/{}/db/rotating?version=1",
+            ta,
+            SecretPurpose::DatabaseCredential
+        );
+        let (_, default_ca_fp) = test_issuing_ca()?;
+        let pinned_endpoint = test_pinned_endpoint()?;
+        let make_vault_qual = || -> Result<VaultCompatQualification, SecretsError> {
+            Ok(VaultCompatQualification {
+                expected_vendor_version: String::from("1.17.2"),
+                expected_cluster_id: String::from("vault-ext-1"),
+                expected_cluster_name: String::from("vault-prod"),
+                expected_endpoint: pinned_endpoint.clone(),
+                mounts: OpenBaoMountConfig::standard(
+                    2,
+                    PinnedCaTrustAnchor::IssuingCaCertSha256(default_ca_fp),
+                )?,
+                secret_api_qualified: true,
+                pki_api_qualified: true,
+            })
+        };
+
+        // Baseline before scheduled deletion (+100s < +300s): secret resolves cleanly, proving
+        // the transport route and JSON payload are active before the authoritative clock advances.
+        auth_clock.set(TEST_ISSUED_AT + 100);
+        let lagging_caller_clock = FixedClock::new(TEST_ISSUED_AT + 100);
+        let mut bao_tr = StubTransport::healthy_openbao();
+        bao_tr
+            .secret_payload_responses
+            .insert(mount_path.clone(), Ok(deleted_body.to_vec()));
+        let bao_provider = OpenBaoProvider::new(bao_tr, standard_openbao_qualification(2)?)?;
+        let pre_del = bao_provider.resolve_secret(&caller, &bao_ref, &lagging_caller_clock)?;
+        assert_eq!(pre_del.expose_bytes(), b"stale-secret");
+
+        // Advance authoritative verifier clock to +600s (past deletion_time +300s, lease still valid),
+        // while per-call caller clock lags at +100s (before deletion_time).
+        auth_clock.set(TEST_ISSUED_AT + 600);
+        assert!(matches!(
+            bao_provider.resolve_secret(&caller, &bao_ref, &lagging_caller_clock),
+            Err(SecretsError::NotFound)
+        ));
+
+        let mut vault_tr = StubTransport::healthy_openbao();
+        vault_tr.set_native_health(true, false, false, "1.17.2", "vault-ext-1", "vault-prod");
+        vault_tr
+            .secret_payload_responses
+            .insert(mount_path.clone(), Ok(deleted_body.to_vec()));
+        let vault_provider = VaultCompatProvider::new(vault_tr, make_vault_qual()?)?;
+        assert!(matches!(
+            vault_provider.resolve_secret(&caller, &vault_ref, &lagging_caller_clock),
+            Err(SecretsError::NotFound)
+        ));
+
+        // Rewound authoritative clock (below previously observed high-water +600s) MUST fail closed.
+        auth_clock.set(TEST_ISSUED_AT + 100);
+        assert!(matches!(
+            bao_provider.resolve_secret(&caller, &bao_ref, &FixedClock::new(TEST_ISSUED_AT + 100)),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        auth_clock.set(TEST_ISSUED_AT + 600);
+
+        // PKI expired leaf at authoritative receipt time with lagging caller clock.
+        let (ca_pem, ca_fp) = test_issuing_ca()?;
+        let leaf_pk = [0x62u8; 32];
+        let csr_exts = vec![
+            der_basic_constraints_ext(false, None),
+            der_key_usage_ext(0x80),
+            der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            der_san_ext(&[spiffe_id], None),
+        ];
+        let (csr_der, csr_fp) = build_pkcs10_csr_der(&leaf_pk, &csr_exts, false)?;
+        let csr_req = PkiCsrRequest {
+            tenant_id: ta.clone(),
+            requested_ttl_secs: 600,
+            public_key_fingerprint: csr_fp,
+            csr_der_bytes: csr_der,
+        };
+        let pki_policy = PkiIssuancePolicy::new(
+            "munio.example",
+            BTreeSet::from([String::from("/ns/core/sa")]),
+            BTreeSet::from([CertEku::ClientAuth, CertEku::ServerAuth]),
+            PkiSignatureAlgorithm::default_allowed(),
+            1_800,
+        )?;
+        let pki_path = String::from("/v1/pki/sign/munio-workload-leaf");
+
+        // Leaf expires at +300s (00:05:00Z); auth_clock is at +600s, caller_clock lags at +100s.
+        let expired_leaf_pem = build_x509_v3_cert_pem(
+            &[0x62, 0x01],
+            0x17,
+            b"261201000000Z",
+            0x17,
+            b"261201000500Z",
+            &leaf_pk,
+            &csr_exts,
+        );
+        let make_pki_resp = |cert: String,
+                             ca: String,
+                             serial: &str,
+                             exp: u64|
+         -> Result<JsonValue, Box<dyn std::error::Error>> {
+            let mut data = BTreeMap::new();
+            data.insert(String::from("certificate"), JsonValue::String(cert));
+            data.insert(String::from("issuing_ca"), JsonValue::String(ca.clone()));
+            data.insert(
+                String::from("ca_chain"),
+                JsonValue::Array(vec![JsonValue::String(ca)]),
+            );
+            data.insert(
+                String::from("serial_number"),
+                JsonValue::String(String::from(serial)),
+            );
+            data.insert(
+                String::from("expiration"),
+                JsonValue::Int(i64::try_from(exp)?),
+            );
+            let mut root = BTreeMap::new();
+            root.insert(String::from("data"), JsonValue::Object(data));
+            Ok(JsonValue::Object(root))
+        };
+
+        let mut pki_bao_tr = StubTransport::healthy_openbao();
+        pki_bao_tr.post_json_responses.insert(
+            pki_path.clone(),
+            Ok(make_pki_resp(
+                expired_leaf_pem.clone(),
+                ca_pem.clone(),
+                "62:01",
+                TEST_ISSUED_AT + 300,
+            )?),
+        );
+        let pki_bao_provider =
+            OpenBaoProvider::new(pki_bao_tr, standard_openbao_qualification(2)?)?;
+        assert!(matches!(
+            pki_bao_provider.issue_leaf_certificate(
+                &caller,
+                &pki_policy,
+                &csr_req,
+                &HmacSignatureVerifier,
+                &lagging_caller_clock,
+            ),
+            Err(SecretsError::PkiConstraintViolation(_))
+        ));
+
+        let mut pki_vault_tr = StubTransport::healthy_openbao();
+        pki_vault_tr.set_native_health(true, false, false, "1.17.2", "vault-ext-1", "vault-prod");
+        pki_vault_tr.post_json_responses.insert(
+            pki_path.clone(),
+            Ok(make_pki_resp(
+                expired_leaf_pem,
+                ca_pem.clone(),
+                "62:01",
+                TEST_ISSUED_AT + 300,
+            )?),
+        );
+        let pki_vault_provider = VaultCompatProvider::new(pki_vault_tr, make_vault_qual()?)?;
+        assert!(matches!(
+            pki_vault_provider.issue_leaf_certificate(
+                &caller,
+                &pki_policy,
+                &csr_req,
+                &HmacSignatureVerifier,
+                &lagging_caller_clock,
+            ),
+            Err(SecretsError::PkiConstraintViolation(_))
+        ));
+
+        // Baseline valid PKI issuance and expired issuing CA at authoritative receipt time.
+        let (expiring_ca_pem, expiring_ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"261101000000Z",
+            0x17,
+            b"261201000500Z", // expires at +300s
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let fresh_leaf_pem = build_x509_v3_cert_pem(
+            &[0x62, 0x02],
+            0x17,
+            b"261201000900Z",
+            0x17,
+            b"261201001800Z",
+            &leaf_pk,
+            &csr_exts,
+        );
+        let mut ok_pki_tr = StubTransport::healthy_openbao();
+        ok_pki_tr.post_json_responses.insert(
+            pki_path.clone(),
+            Ok(make_pki_resp(
+                fresh_leaf_pem.clone(),
+                ca_pem.clone(),
+                "62:02",
+                TEST_ISSUED_AT + 1_080,
+            )?),
+        );
+        let ok_pki_provider = OpenBaoProvider::new(ok_pki_tr, standard_openbao_qualification(2)?)?;
+        let issued_ok = ok_pki_provider.issue_leaf_certificate(
+            &caller,
+            &pki_policy,
+            &csr_req,
+            &HmacSignatureVerifier,
+            &FixedClock::new(TEST_ISSUED_AT + 600),
+        )?;
+        assert_eq!(issued_ok.metadata().serial_number(), "6202");
+
+        let mut exp_ca_tr = StubTransport::healthy_openbao();
+        exp_ca_tr.post_json_responses.insert(
+            pki_path.clone(),
+            Ok(make_pki_resp(
+                fresh_leaf_pem.clone(),
+                expiring_ca_pem,
+                "62:02",
+                TEST_ISSUED_AT + 1_080,
+            )?),
+        );
+        let mut exp_ca_qual = standard_openbao_qualification(2)?;
+        exp_ca_qual.mounts = OpenBaoMountConfig::standard(
+            2,
+            PinnedCaTrustAnchor::IssuingCaCertSha256(expiring_ca_fp),
+        )?;
+        let exp_ca_provider = OpenBaoProvider::new(exp_ca_tr, exp_ca_qual)?;
+        assert!(matches!(
+            exp_ca_provider.issue_leaf_certificate(
+                &caller,
+                &pki_policy,
+                &csr_req,
+                &HmacSignatureVerifier,
+                &lagging_caller_clock,
+            ),
+            Err(SecretsError::PkiConstraintViolation(_))
+        ));
+
+        // PKI understated signing delay (auth clock jumps > max delay during post_json
+        // while caller clock stands still) ---
+        let mut delay_inner = StubTransport::healthy_openbao();
+        delay_inner.post_json_responses.insert(
+            pki_path.clone(),
+            Ok(make_pki_resp(
+                fresh_leaf_pem.clone(),
+                ca_pem.clone(),
+                "62:02",
+                TEST_ISSUED_AT + 1_080,
+            )?),
+        );
+        let delay_tr = MutatingPostTransport {
+            inner: delay_inner,
+            on_post_clock: auth_clock.clone(),
+            post_clock_target_secs: TEST_ISSUED_AT + 600 + DEFAULT_MAX_SIGNING_DELAY_SECS + 15,
+        };
+        let mut delay_qual = standard_openbao_qualification(2)?;
+        delay_qual.mounts =
+            OpenBaoMountConfig::standard(2, PinnedCaTrustAnchor::IssuingCaCertSha256(ca_fp))?;
+        let delay_provider = OpenBaoProvider::new(delay_tr, delay_qual)?;
+        assert!(matches!(
+            delay_provider.issue_leaf_certificate(
+                &caller,
+                &pki_policy,
+                &csr_req,
+                &HmacSignatureVerifier,
+                &FixedClock::new(TEST_ISSUED_AT + 600),
+            ),
+            Err(SecretsError::PkiConstraintViolation(_))
+        ));
+
+        // PKI authoritative clock rewind during post_json MUST fail closed.
+        let rewind_base = TEST_ISSUED_AT + 600 + DEFAULT_MAX_SIGNING_DELAY_SECS + 15;
+        auth_clock.set(rewind_base);
+        let mut rewind_inner = StubTransport::healthy_openbao();
+        rewind_inner.post_json_responses.insert(
+            pki_path,
+            Ok(make_pki_resp(
+                fresh_leaf_pem,
+                ca_pem,
+                "62:02",
+                TEST_ISSUED_AT + 1_080,
+            )?),
+        );
+        let rewind_tr = MutatingPostTransport {
+            inner: rewind_inner,
+            on_post_clock: auth_clock.clone(),
+            post_clock_target_secs: rewind_base - 5,
+        };
+        let mut rewind_qual = standard_openbao_qualification(2)?;
+        rewind_qual.mounts =
+            OpenBaoMountConfig::standard(2, PinnedCaTrustAnchor::IssuingCaCertSha256(ca_fp))?;
+        let rewind_provider = OpenBaoProvider::new(rewind_tr, rewind_qual)?;
+        assert_eq!(
+            rewind_provider
+                .issue_leaf_certificate(
+                    &caller,
+                    &pki_policy,
+                    &csr_req,
+                    &HmacSignatureVerifier,
+                    &FixedClock::new(rewind_base),
+                )
+                .err(),
+            Some(SecretsError::AuthPolicyViolation(
+                "verifier authoritative clock regressed during PKI issuance"
+            ))
+        );
+
+        // Pre-call authoritative clock rewind (already below high-water mark before transport call)
+        // MUST fail closed before `post_json` is invoked.
+        let mut pre_rewind_qual = standard_openbao_qualification(2)?;
+        pre_rewind_qual.mounts =
+            OpenBaoMountConfig::standard(2, PinnedCaTrustAnchor::IssuingCaCertSha256(ca_fp))?;
+        let pre_rewind_provider =
+            OpenBaoProvider::new(StubTransport::healthy_openbao(), pre_rewind_qual)?;
+        assert_eq!(
+            pre_rewind_provider
+                .issue_leaf_certificate(
+                    &caller,
+                    &pki_policy,
+                    &csr_req,
+                    &HmacSignatureVerifier,
+                    &FixedClock::new(rewind_base - 5),
+                )
+                .err(),
+            Some(SecretsError::AuthPolicyViolation(
+                "verifier authoritative clock regressed below observed high-water mark"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_clock_jump_policy_protects_all_four_ratchets_and_anchor_restore() -> TestResult {
+        // Policy constructor validation.
+        assert_eq!(MAX_FORWARD_CLOCK_JUMP_SECS, 31_536_000);
+        assert_eq!(ClockJumpPolicy::default(), ClockJumpPolicy::standard());
+        assert_eq!(
+            ClockJumpPolicy::standard().max_forward_jump_secs(),
+            DEFAULT_MAX_FORWARD_CLOCK_JUMP_SECS
+        );
+        assert!(matches!(
+            ClockJumpPolicy::new(0),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert!(matches!(
+            ClockJumpPolicy::new(MAX_FORWARD_CLOCK_JUMP_SECS + 1),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        let tight_policy = ClockJumpPolicy::new(600)?;
+        assert_eq!(tight_policy.max_forward_jump_secs(), 600);
+
+        let ta = tenant_a()?;
+        let issuer_role = principal("role:bootstrap-issuer")?;
+        let consumer_role = principal("role:bootstrap-consumer")?;
+
+        // --- Ratchet 1: InMemoryWrapStore ---
+        let wrap_clock = AtomicClock::new(TEST_ISSUED_AT);
+        let wrap_store = InMemoryWrapStore::new(&wrap_clock).with_clock_jump_policy(tight_policy);
+        assert_eq!(wrap_store.clock_jump_policy(), tight_policy);
+        assert_eq!(wrap_store.observed_clock_high_water_secs()?, None);
+        let mut verifier_wrap = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(wrap_clock.clone()),
+        )
+        .with_clock_jump_policy(tight_policy);
+        assert_eq!(verifier_wrap.clock_jump_policy(), tight_policy);
+        let approle_policy = AppRoleBootstrap::new(
+            ta.clone(),
+            issuer_role.clone(),
+            consumer_role.clone(),
+            MAX_SECRET_ID_TTL_SECS,
+            MAX_SECRET_ID_USES,
+            MAX_WORKLOAD_TOKEN_TTL_SECS,
+            BTreeSet::from([String::from("10.20.0.0/16")]),
+        )?;
+        verifier_wrap.register_approle_identity(
+            approle_policy,
+            BTreeSet::new(),
+            default_test_non_pki_purposes(),
+            default_test_prefixes(),
+        )?;
+        let trusted_issuer = authorize_test_bootstrap_issuer(
+            &mut verifier_wrap,
+            &ta,
+            &issuer_role,
+            &consumer_role,
+            &wrap_clock,
+        )?;
+        let entropy = CounterEntropy::new(91_001);
+        let wrapped1 = verifier_wrap.issue_approle_secret_id(
+            &trusted_issuer,
+            &consumer_role,
+            &entropy,
+            120,
+        )?;
+        assert_eq!(
+            wrap_store.observed_clock_high_water_secs()?,
+            Some(TEST_ISSUED_AT)
+        );
+        assert_eq!(
+            verifier_wrap.observed_clock_high_water_secs(),
+            TEST_ISSUED_AT
+        );
+
+        // Far-future jump (> 600s) MUST fail closed on wrap store AND verifier AND AppRole
+        // without mutating any floor.
+        wrap_clock.set(TEST_ISSUED_AT + 10_000);
+        assert!(matches!(
+            verifier_wrap.issue_approle_secret_id(&trusted_issuer, &consumer_role, &entropy, 120),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert!(matches!(
+            verifier_wrap.authenticate(
+                WorkloadIdentityCredential::AppRole {
+                    source_ip: peer_ip(IpAddr::V4(Ipv4Addr::new(10, 20, 1, 5)))?,
+                    wrapped_secret_id: &wrapped1,
+                    expected_issuer: &issuer_role,
+                },
+                ta.clone(),
+                consumer_role.clone(),
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert_eq!(
+            wrap_store.observed_clock_high_water_secs()?,
+            Some(TEST_ISSUED_AT)
+        );
+        assert_eq!(
+            verifier_wrap.observed_clock_high_water_secs(),
+            TEST_ISSUED_AT
+        );
+
+        // Return clock to normal (+10s): unpoisoned ratchets allow redemption to succeed!
+        wrap_clock.set(TEST_ISSUED_AT + 10);
+        let auth_ok = verifier_wrap.authenticate(
+            WorkloadIdentityCredential::AppRole {
+                source_ip: peer_ip(IpAddr::V4(Ipv4Addr::new(10, 20, 1, 5)))?,
+                wrapped_secret_id: &wrapped1,
+                expected_issuer: &issuer_role,
+            },
+            ta.clone(),
+            consumer_role.clone(),
+        )?;
+        assert_eq!(auth_ok.tenant_id(), &ta);
+        assert_eq!(
+            wrap_store.observed_clock_high_water_secs()?,
+            Some(TEST_ISSUED_AT + 10)
+        );
+        assert_eq!(
+            verifier_wrap.observed_clock_high_water_secs(),
+            TEST_ISSUED_AT + 10
+        );
+
+        // Legitimate long idle gap (+50_000s): explicit idle advance updates floors, is idempotent
+        // at the same timestamp, and rejects rollback.
+        wrap_clock.set(TEST_ISSUED_AT + 50_000);
+        assert_eq!(
+            wrap_store.acknowledge_idle_clock_advance()?,
+            TEST_ISSUED_AT + 50_000
+        );
+        assert_eq!(
+            wrap_store.acknowledge_idle_clock_advance()?,
+            TEST_ISSUED_AT + 50_000
+        );
+        assert_eq!(
+            verifier_wrap.acknowledge_idle_clock_advance()?,
+            TEST_ISSUED_AT + 50_000
+        );
+        assert_eq!(
+            verifier_wrap.observed_clock_high_water_secs(),
+            TEST_ISSUED_AT + 50_000
+        );
+        assert_eq!(
+            verifier_wrap.acknowledge_idle_clock_advance()?,
+            TEST_ISSUED_AT + 50_000
+        );
+        wrap_clock.set(TEST_ISSUED_AT + 40_000);
+        assert!(matches!(
+            wrap_store.acknowledge_idle_clock_advance(),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert!(matches!(
+            verifier_wrap.acknowledge_idle_clock_advance(),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+
+        // --- Ratchet 4: StorageKekRing (non-mutating is_rotation_due, bounded forward jump,
+        // anchor export/restore, idle advance without rollback revival) ---
+        let sig_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let (_gov_sign, gov_trusted_keys) = test_cosign_keypair(sig_suite, "gov-cjp", 0x95);
+        let gov_register =
+            GovernanceTrustRootRegister::from_configured_entries(vec![GovernanceTrustRootEntry {
+                root_epoch: 1,
+                governance_suite: sig_suite,
+                trusted_keys: gov_trusted_keys,
+            }])?;
+        let gov_root_binding = gov_register.active_root().binding();
+        let mut ring = StorageKekRing::new(
+            ta.clone(),
+            TEST_RING_INSTANCE_ID,
+            "storage/bounded-clock",
+            Box::new(SecretBytes::from_array([0x71; 32])),
+            StorageEncryptionControls::standard(86_400),
+            gov_root_binding,
+            &FixedClock::new(TEST_ISSUED_AT),
+        )?
+        .with_clock_jump_policy(tight_policy);
+        assert_eq!(ring.clock_jump_policy(), tight_policy);
+
+        // Observational `is_rotation_due` with far-future clock reports true WITHOUT mutating floor
+        // or exported restore anchor.
+        assert!(ring.is_rotation_due(&FixedClock::new(TEST_ISSUED_AT + 1_000_000)));
+        assert_eq!(ring.monotonic_clock_floor_secs(), TEST_ISSUED_AT);
+        let anchor_before = ring.export_restore_anchor()?;
+        assert_eq!(anchor_before.monotonic_clock_floor_secs, TEST_ISSUED_AT);
+
+        // Far-future jump (> 600s) on encrypt and rotate fails closed WITHOUT mutating floor/anchor.
+        let aead = TestAead;
+        let far_future = FixedClock::new(TEST_ISSUED_AT + 200_000);
+        assert!(matches!(
+            ring.wrap_unprotected_object(
+                &aead,
+                &entropy,
+                &far_future,
+                "obj-far",
+                PayloadClass::Unprotected,
+                b"payload",
+                None,
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert!(matches!(
+            ring.rotate(Box::new(SecretBytes::from_array([0x72; 32])), &far_future),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert_eq!(ring.monotonic_clock_floor_secs(), TEST_ISSUED_AT);
+        assert_eq!(
+            ring.export_restore_anchor()?.monotonic_clock_floor_secs,
+            TEST_ISSUED_AT
+        );
+
+        // Clock returns to normal (+30s): encrypt, rotate, and anchor export/restore all succeed.
+        let normal_clock = FixedClock::new(TEST_ISSUED_AT + 30);
+        let wrapped_obj = ring.wrap_unprotected_object(
+            &aead,
+            &entropy,
+            &normal_clock,
+            "obj-ok",
+            PayloadClass::Unprotected,
+            b"payload",
+            None,
+        )?;
+        assert_eq!(wrapped_obj.kek_version(), 1);
+        assert_eq!(ring.monotonic_clock_floor_secs(), TEST_ISSUED_AT + 30);
+        assert_eq!(
+            ring.export_restore_anchor()?.monotonic_clock_floor_secs,
+            TEST_ISSUED_AT + 30
+        );
+
+        // Legitimate long idle gap past auto_rotate_period_secs (200_000s > 86_400s):
+        // explicit idle advance commits the floor, is idempotent at the same timestamp, rejects
+        // rollback, keeps overdue key blocked from encrypting (no rollback revival), persists
+        // across anchor restore, and allows rotate.
+        assert_eq!(
+            ring.acknowledge_idle_clock_advance(&far_future)?,
+            TEST_ISSUED_AT + 200_000
+        );
+        assert_eq!(
+            ring.acknowledge_idle_clock_advance(&far_future)?,
+            TEST_ISSUED_AT + 200_000
+        );
+        assert!(matches!(
+            ring.acknowledge_idle_clock_advance(&normal_clock),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert!(matches!(
+            ring.wrap_unprotected_object(
+                &aead,
+                &entropy,
+                &far_future,
+                "obj-overdue",
+                PayloadClass::Unprotected,
+                b"payload",
+                None,
+            ),
+            Err(SecretsError::KeyRotationRequired(1))
+        ));
+        let anchor_idle = ring.export_restore_anchor()?;
+        assert_eq!(
+            anchor_idle.monotonic_clock_floor_secs,
+            TEST_ISSUED_AT + 200_000
+        );
+        let mut restored = StorageKekRing::restore(
+            ta,
+            TEST_RING_INSTANCE_ID,
+            "storage/bounded-clock",
+            ring.controls(),
+            gov_root_binding,
+            &anchor_idle,
+            BTreeMap::from([(
+                1,
+                RestoredKekVersion::Active {
+                    key: Box::new(SecretBytes::from_array([0x71; 32])),
+                    activated_at_secs: TEST_ISSUED_AT,
+                },
+            )]),
+            BTreeSet::new(),
+        )?;
+        assert_eq!(
+            restored.monotonic_clock_floor_secs(),
+            TEST_ISSUED_AT + 200_000
+        );
+        assert!(matches!(
+            restored.wrap_unprotected_object(
+                &aead,
+                &entropy,
+                &normal_clock,
+                "obj-revive",
+                PayloadClass::Unprotected,
+                b"payload",
+                None,
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert_eq!(
+            restored.rotate(Box::new(SecretBytes::from_array([0x72; 32])), &far_future)?,
+            2
+        );
+        let post_rotate_obj = restored.wrap_unprotected_object(
+            &aead,
+            &entropy,
+            &far_future,
+            "obj-fresh",
+            PayloadClass::Unprotected,
+            b"payload",
+            None,
+        )?;
+        assert_eq!(post_rotate_obj.kek_version(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn verifier_wide_authoritative_clock_rewind_blocks_expired_oidc_and_spiffe_credentials()
+    -> TestResult {
+        let ta = tenant_a()?;
+        let p_lease = principal("workload:lease-driver")?;
+        let p_oidc = principal("workload:oidc-rewind")?;
+        let p_spiffe = principal("workload:spiffe-rewind")?;
+        let spiffe_id = "spiffe://munio.example/ns/core/sa/rewind-target";
+        let parsed_spiffe = ParsedSpiffeId::parse(spiffe_id)?;
+
+        let auth_clock = AtomicClock::new(TEST_ISSUED_AT);
+        let wrap_store = InMemoryWrapStore::new(&auth_clock);
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(auth_clock.clone()),
+        );
+
+        // Register a separate lease driver issuer to advance ONLY the verifier-wide authority
+        // clock via `enforce_access` without touching the target OIDC/SPIFFE replay watermarks.
+        let driver_auth = oidc_auth_on_verifier(
+            &mut verifier,
+            &auth_clock,
+            ta.clone(),
+            p_lease,
+            TEST_ISSUED_AT,
+        )?;
+        let driver_lease = IssuedLease::issue(driver_auth, "lease-driver-1", 1_800)?;
+        let driver_caller = WorkloadCallerContext::from_lease(
+            driver_lease,
+            BTreeSet::from([SecretPurpose::DatabaseCredential]),
+            BTreeSet::from([String::from("db")]),
+        )?;
+        let db_ref = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::DatabaseCredential,
+            "db/driver",
+            Some(1),
+        )?;
+
+        // Register target OIDC issuer (separate from TEST_OIDC_ISSUER so its replay cache is empty).
+        let target_oidc_issuer = "https://oidc-rewind-target.munio.example";
+        let target_oidc_subject = "system:serviceaccount:core:rewind-oidc";
+        let oidc_binding = WorkloadIdentityBinding::new(
+            ta.clone(),
+            p_oidc.clone(),
+            BTreeSet::new(),
+            default_test_non_pki_purposes(),
+            default_test_prefixes(),
+        )?;
+        verifier.register_oidc_issuer(
+            target_oidc_issuer,
+            OidcIssuerTrustConfig::new(
+                BTreeSet::from([String::from(TEST_OIDC_AUDIENCE)]),
+                BTreeMap::from([(
+                    String::from(TEST_OIDC_KID),
+                    OidcVerificationKey {
+                        algorithm: PkiSignatureAlgorithm::Ed25519,
+                        public_key_bytes: TEST_OIDC_PK.to_vec(),
+                    },
+                )]),
+                BTreeMap::from([(String::from(target_oidc_subject), oidc_binding)]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        // OIDC JWT with future `iat` (`iat > raw_now_secs`, `iat < exp`, no `nbf`) MUST be rejected.
+        let future_iat_oidc_jwt = build_signed_oidc_jwt(
+            target_oidc_issuer,
+            target_oidc_subject,
+            TEST_OIDC_AUDIENCE,
+            TEST_ISSUED_AT + 10,
+            None,
+            TEST_ISSUED_AT + 300,
+        );
+        assert_eq!(
+            verifier
+                .authenticate(
+                    WorkloadIdentityCredential::OidcJwt {
+                        compact_jws: &future_iat_oidc_jwt,
+                        expected_audience: TEST_OIDC_AUDIENCE,
+                    },
+                    ta.clone(),
+                    p_oidc.clone(),
+                )
+                .err(),
+            Some(SecretsError::AuthPolicyViolation(
+                "OIDC JWT iat claim is in the future or not before exp"
+            ))
+        );
+
+        // OIDC JWT expires at +300s (unused, never seen by target issuer's replay cache).
+        let expired_oidc_jwt = build_signed_oidc_jwt(
+            target_oidc_issuer,
+            target_oidc_subject,
+            TEST_OIDC_AUDIENCE,
+            TEST_ISSUED_AT,
+            Some(TEST_ISSUED_AT),
+            TEST_ISSUED_AT + 300,
+        );
+
+        // Register target SPIFFE trust domain & identity (PoP replay cache completely empty).
+        let (svid_ca_pem, svid_ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"261101000000Z",
+            0x17,
+            b"271201000000Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        // SPIFFE leaf expires at +300s (00:05:00Z).
+        let expired_spiffe_leaf_pem = build_x509_v3_cert_pem(
+            &[0x63, 0x01],
+            0x17,
+            b"261201000000Z",
+            0x17,
+            b"261201000500Z",
+            &[0x63u8; 32],
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_san_ext(&[spiffe_id], None),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            ],
+        );
+        verifier.register_spiffe_trust_domain(
+            parsed_spiffe.trust_domain(),
+            SpiffeTrustDomainConfig::new(
+                svid_ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from(parsed_spiffe.path())]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        verifier.register_spiffe_identity(
+            parsed_spiffe,
+            ta.clone(),
+            p_spiffe.clone(),
+            default_test_purposes(),
+            default_test_prefixes(),
+        )?;
+        // Issue a SPIFFE PoP proof while clock is still at t0 (before advancing authority clock).
+        let entropy = CounterEntropy::new(92_001);
+        let (_chal, pre_issued_pop) = sign_spiffe_pop(
+            &verifier,
+            &entropy,
+            &expired_spiffe_leaf_pem,
+            &auth_clock,
+            [0x6B; 32],
+        )?;
+        let svid_chain = vec![svid_ca_pem];
+
+        // Advance verifier-wide authority high-water mark to +600s ONLY via `driver_caller.enforce_access`.
+        auth_clock.set(TEST_ISSUED_AT + 600);
+        driver_caller.enforce_access(&db_ref, &FixedClock::new(TEST_ISSUED_AT + 600))?;
+        assert_eq!(
+            verifier.observed_clock_high_water_secs(),
+            TEST_ISSUED_AT + 600
+        );
+        assert_eq!(verifier.pop_consumed_nonce_count()?, 0);
+
+        // Rewind authoritative clock back to +100s (before both credentials' +300s expiry).
+        auth_clock.set(TEST_ISSUED_AT + 100);
+
+        // 1. Unused expired OIDC JWT MUST be rejected because verifier-wide high-water mark
+        //    already passed exp (+600s >= +300s) even though raw clock was rewound to +100s.
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::OidcJwt {
+                    compact_jws: &expired_oidc_jwt,
+                    expected_audience: TEST_OIDC_AUDIENCE,
+                },
+                ta.clone(),
+                p_oidc,
+            ),
+            Err(SecretsError::LeaseExpired)
+        ));
+
+        // 2. Unused expired SPIFFE X.509-SVID MUST be rejected (challenge issuance fails closed on
+        //    clock rewind; authentication fails closed with LeaseExpired via high-water mark).
+        assert!(matches!(
+            verifier.issue_spiffe_pop_challenge(&entropy, [0x6C; 32], 30),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &expired_spiffe_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: pre_issued_pop.as_proof(),
+                    observed_channel_binding: pre_issued_pop.channel_binding,
+                },
+                ta,
+                p_spiffe,
+            ),
+            Err(SecretsError::LeaseExpired)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn spiffe_pop_mac_key_explicit_init_and_zero_downtime_rotation_with_overlap_expiry()
+    -> TestResult {
+        struct FixedEntropy([u8; 32]);
+        impl AuthEntropySource for FixedEntropy {
+            fn fill_random(&self, dst: &mut [u8]) -> Result<(), SecretsError> {
+                if dst.len() != self.0.len() {
+                    return Err(SecretsError::AuthPolicyViolation("unexpected entropy len"));
+                }
+                dst.copy_from_slice(&self.0);
+                Ok(())
+            }
+        }
+
+        let ta = tenant_a()?;
+        let caller_principal = principal("workload:pop-mac-rot")?;
+        let spiffe_id = "spiffe://munio.example/ns/core/sa/pop-mac-rot";
+        let parsed_spiffe = ParsedSpiffeId::parse(spiffe_id)?;
+        let auth_clock = AtomicClock::new(TEST_ISSUED_AT);
+        let wrap_store = InMemoryWrapStore::new(&auth_clock);
+
+        // Reject all-zero initial MAC key.
+        assert!(matches!(
+            CryptographicWorkloadVerifier::new(
+                &HmacSignatureVerifier,
+                &wrap_store,
+                Arc::new(auth_clock.clone()),
+            )
+            .with_initial_spiffe_pop_mac_key(&FixedEntropy([0u8; 32])),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+
+        let k1 = FixedEntropy([0x11u8; 32]);
+        let k2 = FixedEntropy([0x22u8; 32]);
+        let k3 = FixedEntropy([0x33u8; 32]);
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(auth_clock.clone()),
+        )
+        .with_initial_spiffe_pop_mac_key(&k1)?;
+
+        let (svid_ca_pem, svid_ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let svid_leaf_pem = build_x509_v3_cert_pem(
+            &[0x64, 0x01],
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[0x64u8; 32],
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_san_ext(&[spiffe_id], None),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            ],
+        );
+        verifier.register_spiffe_trust_domain(
+            parsed_spiffe.trust_domain(),
+            SpiffeTrustDomainConfig::new(
+                svid_ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from(parsed_spiffe.path())]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        verifier.register_spiffe_identity(
+            parsed_spiffe,
+            ta.clone(),
+            caller_principal.clone(),
+            default_test_purposes(),
+            default_test_prefixes(),
+        )?;
+        let svid_chain = vec![svid_ca_pem];
+        let nonce_entropy = CounterEntropy::new(93_001);
+
+        // Issue challenge C1 under K1 at t0.
+        let (_c1, pop1) = sign_spiffe_pop(
+            &verifier,
+            &nonce_entropy,
+            &svid_leaf_pem,
+            &auth_clock,
+            [0x71; 32],
+        )?;
+
+        // Rotation validation: reject overlap < 60s, > 86400s, all-zero key, and active key reuse.
+        assert!(matches!(
+            verifier.rotate_spiffe_pop_mac_key(&k2, MAX_SPIFFE_POP_CHALLENGE_TTL_SECS - 1),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert!(matches!(
+            verifier.rotate_spiffe_pop_mac_key(&k2, MAX_LEASE_TOTAL_LIFETIME_SECS + 1),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert!(matches!(
+            verifier.rotate_spiffe_pop_mac_key(
+                &FixedEntropy([0u8; 32]),
+                MAX_SPIFFE_POP_CHALLENGE_TTL_SECS
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert!(matches!(
+            verifier.rotate_spiffe_pop_mac_key(&k1, MAX_SPIFFE_POP_CHALLENGE_TTL_SECS),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+
+        // Rotate K1 -> K2 at t0 + 10 with overlap = 60s (valid until t0 + 70).
+        auth_clock.set(TEST_ISSUED_AT + 10);
+        verifier.rotate_spiffe_pop_mac_key(&k2, MAX_SPIFFE_POP_CHALLENGE_TTL_SECS)?;
+
+        // Reject reusing previous overlap key K1 immediately after rotation.
+        assert!(matches!(
+            verifier.rotate_spiffe_pop_mac_key(&k1, MAX_SPIFFE_POP_CHALLENGE_TTL_SECS),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+
+        // Issue C2 under K2 at t0 + 10. Both C1 (overlap K1) and C2 (active K2) authenticate cleanly!
+        let (_c2, pop2) = sign_spiffe_pop(
+            &verifier,
+            &nonce_entropy,
+            &svid_leaf_pem,
+            &auth_clock,
+            [0x72; 32],
+        )?;
+        let _auth1 = verifier.authenticate(
+            WorkloadIdentityCredential::SpiffeX509Svid {
+                leaf_cert_pem: &svid_leaf_pem,
+                ca_chain_pem: &svid_chain,
+                proof_of_possession: pop1.as_proof(),
+                observed_channel_binding: pop1.channel_binding,
+            },
+            ta.clone(),
+            caller_principal.clone(),
+        )?;
+        let _auth2 = verifier.authenticate(
+            WorkloadIdentityCredential::SpiffeX509Svid {
+                leaf_cert_pem: &svid_leaf_pem,
+                ca_chain_pem: &svid_chain,
+                proof_of_possession: pop2.as_proof(),
+                observed_channel_binding: pop2.channel_binding,
+            },
+            ta.clone(),
+            caller_principal.clone(),
+        )?;
+
+        // Issue C3 under K2 at t0 + 10 (expires t0 + 70), rotate K2 -> K3 at t0 + 15 with 60s
+        // overlap (overlap valid until t0 + 75), then issue C4 under K2? No: test overlap expiry by
+        // issuing C3 under K2 at t0 + 15 (challenge TTL = 60s -> expires at t0 + 75), rotating
+        // K2 -> K3 at t0 + 15 with 60s overlap (valid until t0 + 75), then verifying at t0 + 76
+        // OR rotating K2 -> K3 at t0 + 15 and rotating K3 -> K1 at t0 + 16 so K2 is evicted!
+        let (_c3, pop3) = sign_spiffe_pop(
+            &verifier,
+            &nonce_entropy,
+            &svid_leaf_pem,
+            &auth_clock,
+            [0x73; 32],
+        )?;
+        auth_clock.set(TEST_ISSUED_AT + 15);
+        verifier.rotate_spiffe_pop_mac_key(&k3, MAX_SPIFFE_POP_CHALLENGE_TTL_SECS)?;
+        // Rotate again to K1 at t0 + 20: K2 is now evicted from the single overlap slot, so C3
+        // (even though its challenge TTL is not yet expired at t0 + 20) MUST be rejected!
+        auth_clock.set(TEST_ISSUED_AT + 20);
+        verifier.rotate_spiffe_pop_mac_key(&k1, MAX_SPIFFE_POP_CHALLENGE_TTL_SECS)?;
+        assert!(matches!(
+            verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &svid_leaf_pem,
+                    ca_chain_pem: &svid_chain,
+                    proof_of_possession: pop3.as_proof(),
+                    observed_channel_binding: pop3.channel_binding,
+                },
+                ta,
+                caller_principal,
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
         ));
         Ok(())
     }

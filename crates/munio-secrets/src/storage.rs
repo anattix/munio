@@ -55,7 +55,7 @@ use munio_custody::protection::{
 };
 use munio_custody::secret::{SecretBytes, ct_eq_slices, scrub_bytes};
 
-use crate::auth::{TrustedClock, is_all_zero_ct};
+use crate::auth::{ClockJumpPolicy, TrustedClock, is_all_zero_ct};
 use crate::error::SecretsError;
 use crate::reference::{SecretMaterial, validate_secret_path};
 
@@ -315,7 +315,10 @@ fn validate_derived_wrap_material(
 pub struct StorageEncryptionControls {
     /// Lowest KEK version permitted to decrypt existing objects (`>= 1`).
     pub min_decryption_version: u64,
-    /// Lowest KEK version permitted to wrap new objects (`>= min_decryption_version`).
+    /// Policy compatibility floor requiring the active latest KEK version to be at least this
+    /// version (`min_decryption_version <= min_encryption_version <= latest_version`). Because
+    /// [`StorageKekRing`] always wraps new objects under `latest_version`, this acts as a
+    /// minimum-version admission floor rather than selecting an older encryption version.
     pub min_encryption_version: u64,
     /// Configured automatic rotation cadence in seconds (`> 0`).
     pub auto_rotate_period_secs: u64,
@@ -1515,6 +1518,7 @@ pub struct StorageKekRing {
     min_authority_revocation_epoch: u64,
     monotonic_clock_floor_secs: u64,
     observed_clock_high_water_secs: AtomicU64,
+    clock_jump_policy: ClockJumpPolicy,
     versions: BTreeMap<u64, KekVersionEntry>,
     consumed_approval_ids: BTreeSet<String>,
 }
@@ -1704,6 +1708,7 @@ impl StorageKekRing {
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: activated_at_secs,
             observed_clock_high_water_secs: AtomicU64::new(activated_at_secs),
+            clock_jump_policy: ClockJumpPolicy::standard(),
             versions,
             consumed_approval_ids: BTreeSet::new(),
         })
@@ -1775,21 +1780,85 @@ impl StorageKekRing {
             .saturating_add(self.controls.auto_rotate_period_secs)
     }
 
-    fn observe_clock_secs(&self, clock: &dyn TrustedClock) -> (u64, u64) {
-        let raw_now = clock.now_secs();
-        let prev = self
-            .observed_clock_high_water_secs
-            .fetch_max(raw_now, Ordering::AcqRel);
-        (raw_now, prev.max(raw_now))
+    /// Configure the bounded maximum single-step forward clock jump admitted by this ring's
+    /// monotonic clock ratchet.
+    #[must_use]
+    pub const fn with_clock_jump_policy(mut self, policy: ClockJumpPolicy) -> Self {
+        self.clock_jump_policy = policy;
+        self
     }
 
-    /// Return `true` iff the ring's monotonic observed clock (ratcheted from `clock.now_secs()`)
-    /// has reached or passed the active KEK's automatic rotation deadline
+    /// Active bounded forward clock-jump policy enforced on this ring's monotonic clock ratchet.
+    #[must_use]
+    pub const fn clock_jump_policy(&self) -> ClockJumpPolicy {
+        self.clock_jump_policy
+    }
+
+    /// Explicitly advance the ring's monotonic clock floor to `clock.now_secs()` after a deliberate
+    /// idle gap longer than [`ClockJumpPolicy::max_forward_jump_secs`].
+    ///
+    /// Rejects any clock reading strictly below the current [`Self::monotonic_clock_floor_secs`]
+    /// so idle-advance calls can never rewind the monotonic floor or revive an overdue KEK.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::StorageConfigurationError`] if `clock.now_secs()` is earlier than
+    /// the ring's current monotonic clock floor.
+    pub fn acknowledge_idle_clock_advance(
+        &mut self,
+        clock: &dyn TrustedClock,
+    ) -> Result<u64, SecretsError> {
+        let now_secs = clock.now_secs();
+        let current_floor = self.monotonic_clock_floor_secs();
+        if now_secs < current_floor {
+            return Err(SecretsError::StorageConfigurationError(
+                "trusted clock regressed below persisted storage KEK monotonic clock floor",
+            ));
+        }
+        self.observed_clock_high_water_secs
+            .fetch_max(now_secs, Ordering::AcqRel);
+        self.monotonic_clock_floor_secs = self.monotonic_clock_floor_secs.max(now_secs);
+        Ok(now_secs)
+    }
+
+    fn observe_clock_secs(&self, clock: &dyn TrustedClock) -> Result<(u64, u64), SecretsError> {
+        let raw_now = clock.now_secs();
+        let mut current = self.observed_clock_high_water_secs.load(Ordering::Acquire);
+        loop {
+            let baseline = current.max(self.monotonic_clock_floor_secs);
+            if raw_now <= current {
+                return Ok((raw_now, baseline));
+            }
+            if !self
+                .clock_jump_policy
+                .admits_forward_step(baseline, raw_now)
+            {
+                return Err(SecretsError::StorageConfigurationError(
+                    "trusted clock jumped forward beyond configured storage KEK clock jump policy",
+                ));
+            }
+            match self.observed_clock_high_water_secs.compare_exchange_weak(
+                current,
+                raw_now,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok((raw_now, raw_now.max(self.monotonic_clock_floor_secs))),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Return `true` iff the ring's monotonic clock floor or `clock.now_secs()` has reached or
+    /// passed the active KEK's automatic rotation deadline
     /// (`active_version_activated_at_secs + auto_rotate_period_secs`).
+    ///
+    /// Strictly observational: calling this method never mutates the ring's monotonic clock
+    /// high-water mark so transient or unauthenticated probes cannot poison ring state.
     #[must_use]
     pub fn is_rotation_due(&self, clock: &dyn TrustedClock) -> bool {
-        let (_raw_now, high_water_now) = self.observe_clock_secs(clock);
-        high_water_now >= self.active_version_rotation_due_at_secs()
+        self.monotonic_clock_floor_secs().max(clock.now_secs())
+            >= self.active_version_rotation_due_at_secs()
     }
 
     /// Activation timestamp (Unix seconds) of `version`, if present and not destroyed.
@@ -2103,6 +2172,7 @@ impl StorageKekRing {
             min_authority_revocation_epoch: anchor.min_authority_revocation_epoch,
             monotonic_clock_floor_secs: anchor.monotonic_clock_floor_secs,
             observed_clock_high_water_secs: AtomicU64::new(anchor.monotonic_clock_floor_secs),
+            clock_jump_policy: ClockJumpPolicy::standard(),
             versions: internal_versions,
             consumed_approval_ids,
         })
@@ -2153,7 +2223,7 @@ impl StorageKekRing {
                 "storage KEK ring has reached maximum supported version count (10000)",
             ));
         }
-        let (now_secs, high_water_now) = self.observe_clock_secs(clock);
+        let (now_secs, high_water_now) = self.observe_clock_secs(clock)?;
         let effective_floor = self.monotonic_clock_floor_secs.max(high_water_now);
         if now_secs < effective_floor {
             return Err(SecretsError::StorageConfigurationError(
@@ -2210,7 +2280,7 @@ impl StorageKekRing {
         min_authority_revocation_epoch: u64,
         clock: &dyn TrustedClock,
     ) -> Result<u64, SecretsError> {
-        let (now_secs, high_water_now) = self.observe_clock_secs(clock);
+        let (now_secs, high_water_now) = self.observe_clock_secs(clock)?;
         let effective_floor = self.monotonic_clock_floor_secs.max(high_water_now);
         validate_ceremony_monotonic_floors(
             min_authority_revocation_epoch,
@@ -2848,7 +2918,7 @@ impl StorageKekRing {
         &self,
         clock: &dyn TrustedClock,
     ) -> Result<(u64, &SecretBytes<32>), SecretsError> {
-        let (raw_now, high_water_now) = self.observe_clock_secs(clock);
+        let (raw_now, high_water_now) = self.observe_clock_secs(clock)?;
         if raw_now < self.monotonic_clock_floor_secs {
             return Err(SecretsError::StorageConfigurationError(
                 "trusted clock regressed below persisted storage KEK monotonic clock floor",
