@@ -3854,8 +3854,8 @@ fn verify_mutants_plan_and_ci_diff_scoping_fail_closed() -> Result<(), String> {
                 && full_json.contains(r#""mode":"full""#)
                 && full_json.contains(r#""reason":"full-workspace-requested""#)
                 && full_json.contains(r#""plan_digest":""#)
-                && full_json.contains(r#""0/24""#)
-                && full_json.contains(r#""23/24""#),
+                && full_json.contains(r#""0/48""#)
+                && full_json.contains(r#""47/48""#),
             "unexpected full plan JSON: {full_json}"
         );
     }
@@ -4003,7 +4003,7 @@ exit 2
         Ok(digest.to_owned())
     };
 
-    // 0. Hermetic full plan (no --diff-base) emits deterministic digest-bound 12-shard JSON.
+    // 0. Hermetic full plan (no --diff-base) emits deterministic digest-bound 48-shard JSON.
     let hermetic_full_out = Command::new(xtask_bin)
         .args(["verify-mutants", "--plan", "--root", repo_str])
         .env("PATH", &fake_path)
@@ -4024,8 +4024,8 @@ exit 2
             && hermetic_full_json.contains(r#""reason":"full-workspace-requested""#)
             && hermetic_full_json.contains(&format!(r#""head_oid":"{head_oid}""#))
             && hermetic_full_json.contains(r#""plan_digest":""#)
-            && hermetic_full_json.contains(r#""0/24""#)
-            && hermetic_full_json.contains(r#""23/24""#),
+            && hermetic_full_json.contains(r#""0/48""#)
+            && hermetic_full_json.contains(r#""47/48""#),
         "unexpected hermetic full plan JSON: {hermetic_full_json}"
     );
 

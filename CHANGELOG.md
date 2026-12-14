@@ -7,8 +7,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ### Fixed
 - Raised `DEFAULT_MUTANTS_TIMEOUT_SECONDS` in `xtask/src/mutants.rs` from `120` to `300` seconds
-  so cold unmutated full-workspace mutation baselines across expanding workspace crates complete
-  reliably on standard 4-vCPU CI runners without relaxing any mutation target or zero-timeout gate.
+  and `DEFAULT_FULL_MUTANT_SHARDS` in `xtask/src/cli.rs` from `24` to `48` so cold unmutated
+  full-workspace mutation baselines and full-workspace mutation shards across expanding workspace
+  crates complete reliably on standard 4-vCPU CI runners without relaxing any mutation target or
+  zero-timeout gate.
 - Contained `xtask/src/hygiene/git.rs` Git subprocess trees on Unix in dedicated process groups
   (`setpgid(0, 0)`, excluding descendants that call `setsid()`/`setpgid()`) with fallible
   `std::thread::Builder::spawn` detached bounded pipe I/O threads, exponential-backoff process
