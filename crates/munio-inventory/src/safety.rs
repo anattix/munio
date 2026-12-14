@@ -26,6 +26,10 @@ pub const DOMAIN_SAFETY_AUTHORITIES_SHA256: &[u8] =
 /// Maximum permitted assertion freshness window (24 hours in seconds).
 pub const MAX_ASSERTION_AGE_SECS: u64 = 86_400;
 
+/// Maximum permitted safety assertion validity window (`expires_at_unix - observed_at_unix`,
+/// 24 hours in seconds) so no admitted safety assertion or veto can persist indefinitely.
+pub const MAX_SAFETY_ASSERTION_TTL_SECS: u64 = 86_400;
+
 /// Maximum permitted override validity window (24 hours in seconds).
 pub const MAX_OVERRIDE_TTL_SECS: u64 = 86_400;
 
@@ -101,6 +105,16 @@ impl fmt::Display for ManagementPath {
     }
 }
 
+/// Explicit issuer and property policy for a required additional safety assertion source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdditionalSourcePolicy {
+    /// Non-empty set of principals authorized to report verified assertions for this source.
+    pub authorized_issuers: BTreeSet<PrincipalId>,
+    /// Non-empty set of [`SafetyProperty`] kinds that this source is authorized to attest and
+    /// satisfy during reconciliation.
+    pub permitted_properties: BTreeSet<SafetyProperty>,
+}
+
 /// Asset safety classification, ownership, vendor path constraints, and required assertion sources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSafetyProfile {
@@ -133,9 +147,9 @@ pub struct DeviceSafetyProfile {
     pub vendor_excluded_actions: BTreeSet<String>,
     /// Maximum tolerated assertion age in seconds (`1..=86_400`).
     pub max_assertion_age_secs: u64,
-    /// Additional external assertion source IDs mapped to the non-empty set of principals
-    /// authorized to report fresh verified `Safe` assertions for each source.
-    pub required_additional_sources: BTreeMap<String, BTreeSet<PrincipalId>>,
+    /// Additional external assertion source IDs mapped to their authorized issuers and permitted
+    /// safety properties.
+    pub required_additional_sources: BTreeMap<String, AdditionalSourcePolicy>,
 }
 
 impl DeviceSafetyProfile {
@@ -210,19 +224,25 @@ impl DeviceSafetyProfile {
         for action in &self.vendor_excluded_actions {
             validate_canonical_token(action, "safety_profile.vendor_excluded_actions")?;
         }
-        for (source, issuers) in &self.required_additional_sources {
+        for (source, policy) in &self.required_additional_sources {
             validate_canonical_token(source, "safety_profile.required_additional_sources")?;
-            if issuers.is_empty() {
+            if policy.authorized_issuers.is_empty() {
                 return Err(InventoryError::InvalidField {
                     field: "safety_profile.required_additional_sources",
                     detail: "each required additional source must declare at least one authorized issuer",
                 });
             }
-            if issuers.len() > MAX_AUTHORIZED_ASSERTION_ISSUERS {
+            if policy.authorized_issuers.len() > MAX_AUTHORIZED_ASSERTION_ISSUERS {
                 return Err(InventoryError::LimitExceeded {
                     limit: "safety_profile.required_additional_sources.issuers",
                     max: MAX_AUTHORIZED_ASSERTION_ISSUERS,
-                    found: issuers.len(),
+                    found: policy.authorized_issuers.len(),
+                });
+            }
+            if policy.permitted_properties.is_empty() {
+                return Err(InventoryError::InvalidField {
+                    field: "safety_profile.required_additional_sources",
+                    detail: "each required additional source must declare at least one permitted property",
                 });
             }
         }
@@ -311,8 +331,23 @@ impl DeviceSafetyProfile {
         };
 
         let mut additional_sources = BTreeMap::new();
-        for (source_id, issuers) in &self.required_additional_sources {
-            additional_sources.insert(source_id.clone(), encode_principals(issuers));
+        for (source_id, policy) in &self.required_additional_sources {
+            let mut props: Vec<String> = policy
+                .permitted_properties
+                .iter()
+                .map(|p| p.as_str().to_owned())
+                .collect();
+            props.sort();
+            let mut source_obj = BTreeMap::new();
+            source_obj.insert(
+                "authorized_issuers".to_owned(),
+                encode_principals(&policy.authorized_issuers),
+            );
+            source_obj.insert(
+                "permitted_properties".to_owned(),
+                JsonValue::Array(props.into_iter().map(JsonValue::String).collect()),
+            );
+            additional_sources.insert(source_id.clone(), JsonValue::Object(source_obj));
         }
 
         let mut paths: Vec<String> = self
@@ -504,11 +539,18 @@ pub fn safety_profile_update_requires_adjudication(
     }
     prev.required_additional_sources
         .iter()
-        .any(|(source, prev_issuers)| {
+        .any(|(source, prev_policy)| {
             proposed
                 .required_additional_sources
                 .get(source)
-                .is_none_or(|prop_issuers| !prop_issuers.is_subset(prev_issuers))
+                .is_none_or(|prop_policy| {
+                    !prop_policy
+                        .authorized_issuers
+                        .is_subset(&prev_policy.authorized_issuers)
+                        || !prop_policy
+                            .permitted_properties
+                            .is_subset(&prev_policy.permitted_properties)
+                })
         })
 }
 
@@ -1102,6 +1144,152 @@ impl VerifiedMergeAdjudication {
     }
 }
 
+/// Cryptographic verification port enforced when admitting
+/// [`SafetyAssertionClearanceAdjudication`] records that clear a retained `Unsafe` or `Unknown`
+/// safety veto after independent hazard resolution.
+///
+/// # Composition Contract
+///
+/// Implementations are trusted composition-root ports selected once during application
+/// construction and MUST NOT be caller-selectable across untrusted boundaries.
+pub trait SafetyAssertionClearanceAdjudicationVerifier {
+    /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
+    /// referenced by `auth_evidence_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::UnauthenticatedIngest`] (or a more specific [`InventoryError`])
+    /// if the adjudication cannot be cryptographically authenticated.
+    fn verify_safety_assertion_clearance_adjudication(
+        &self,
+        adjudication: &SafetyAssertionClearanceAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError>;
+}
+
+/// Independent governance adjudication clearing one retained `Unsafe` or `Unknown` safety veto
+/// after the underlying hazard has been independently resolved.
+///
+/// Clearing a veto removes only the matched retained assertion and never fabricates a `Safe`
+/// reading: the property remains unattested (`Unknown`) until fresh authorized `Safe` evidence is
+/// ingested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyAssertionClearanceAdjudication {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Target asset identifier holding the retained veto.
+    pub asset_id: AssetId,
+    /// Unique canonical approval identifier enforced single-use by the repository.
+    pub approval_id: String,
+    /// Safety property of the retained veto key.
+    pub property: SafetyProperty,
+    /// Issuing principal of the retained veto key.
+    pub issuer: PrincipalId,
+    /// Canonical source identifier of the retained veto key.
+    pub source_id: String,
+    /// Exact observation timestamp (`observed_at_unix`) of the retained veto being cleared.
+    pub expected_observed_at_unix: u64,
+    /// Expected veto value (`SafetyValue::Unsafe` or `SafetyValue::Unknown`; never `Safe`).
+    pub expected_value: SafetyValue,
+    /// Canonical evidence reference proving the underlying clinical, OT, or service hazard has
+    /// been resolved.
+    pub hazard_resolved_evidence_ref: String,
+    /// Authenticated requesting principal bound to this adjudication (must differ from `approver`).
+    pub requested_by: PrincipalId,
+    /// Current tenant safety authority approving veto clearance (must differ from `requested_by`).
+    pub approver: PrincipalId,
+    /// Issuance timestamp (Unix seconds).
+    pub issued_at_unix: u64,
+    /// Exclusive expiration timestamp (Unix seconds, bounded by [`MAX_ADJUDICATION_TTL_SECS`]).
+    pub expires_at_unix: u64,
+    /// Bounded justification recorded alongside the audit trail and domain event.
+    pub justification: String,
+}
+
+/// Move-only type-state wrapper proving a [`SafetyAssertionClearanceAdjudication`] passed
+/// [`SafetyAssertionClearanceAdjudicationVerifier`] verification at the governance boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedSafetyAssertionClearanceAdjudication {
+    adjudication: SafetyAssertionClearanceAdjudication,
+    auth_evidence_ref: String,
+}
+
+impl VerifiedSafetyAssertionClearanceAdjudication {
+    /// Verify `adjudication` via `verifier`, returning a move-only
+    /// [`VerifiedSafetyAssertionClearanceAdjudication`] proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`],
+    /// [`InventoryError::AdjudicationConflict`], or [`InventoryError::UnauthenticatedIngest`]
+    /// (or another verifier error) when validation or cryptographic verification fails.
+    pub fn verify(
+        adjudication: SafetyAssertionClearanceAdjudication,
+        auth_evidence_ref: impl Into<String>,
+        verifier: &dyn SafetyAssertionClearanceAdjudicationVerifier,
+    ) -> Result<Self, InventoryError> {
+        let auth_evidence_ref = auth_evidence_ref.into();
+        validate_canonical_token(
+            &auth_evidence_ref,
+            "safety_assertion_clearance_adjudication.auth_evidence_ref",
+        )?;
+        if adjudication.tenant_id.is_nil() {
+            return Err(InventoryError::NilTenant);
+        }
+        validate_canonical_token(
+            &adjudication.approval_id,
+            "safety_assertion_clearance_adjudication.approval_id",
+        )?;
+        validate_canonical_token(
+            &adjudication.source_id,
+            "safety_assertion_clearance_adjudication.source_id",
+        )?;
+        validate_canonical_token(
+            &adjudication.hazard_resolved_evidence_ref,
+            "safety_assertion_clearance_adjudication.hazard_resolved_evidence_ref",
+        )?;
+        if adjudication.expected_value == SafetyValue::Safe {
+            return Err(InventoryError::InvalidField {
+                field: "safety_assertion_clearance_adjudication.expected_value",
+                detail: "clearance adjudication may only target Unsafe or Unknown veto assertions",
+            });
+        }
+        validate_bounded_window(
+            adjudication.issued_at_unix,
+            adjudication.expires_at_unix,
+            MAX_ADJUDICATION_TTL_SECS,
+            "safety_assertion_clearance_adjudication.expires_at_unix",
+        )?;
+        validate_printable_bounded(
+            &adjudication.justification,
+            "safety_assertion_clearance_adjudication.justification",
+        )?;
+        if adjudication.approver == adjudication.requested_by {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety assertion clearance adjudication approver must differ from requested_by",
+            ));
+        }
+        verifier
+            .verify_safety_assertion_clearance_adjudication(&adjudication, &auth_evidence_ref)?;
+        Ok(Self {
+            adjudication,
+            auth_evidence_ref,
+        })
+    }
+
+    /// Borrow the verified [`SafetyAssertionClearanceAdjudication`].
+    #[must_use]
+    pub const fn adjudication(&self) -> &SafetyAssertionClearanceAdjudication {
+        &self.adjudication
+    }
+
+    /// Borrow the canonical authentication evidence reference token.
+    #[must_use]
+    pub fn auth_evidence_ref(&self) -> &str {
+        &self.auth_evidence_ref
+    }
+}
+
 fn validate_bounded_window(
     issued_at_unix: u64,
     expires_at_unix: u64,
@@ -1525,6 +1713,12 @@ impl VerifiedSafetyAssertion {
             return Err(InventoryError::NilTenant);
         }
         validate_canonical_token(&assertion.source_id, "safety_assertion.source_id")?;
+        validate_bounded_window(
+            assertion.observed_at_unix,
+            assertion.expires_at_unix,
+            MAX_SAFETY_ASSERTION_TTL_SECS,
+            "safety_assertion.expires_at_unix",
+        )?;
         verifier.verify_safety_assertion(&assertion, &auth_evidence_ref)?;
         Ok(Self {
             assertion,
@@ -1866,14 +2060,17 @@ pub(crate) fn evaluate_profile_safety_with_assertions(
         profile
             .required_additional_sources
             .iter()
-            .all(|(source_id, authorized_issuers)| {
+            .all(|(source_id, policy)| {
                 let mut acc = AdditionalSourceReconcileAcc::new();
                 for verified in assertions {
                     let assertion = verified.assertion();
                     acc = acc.observe(AdditionalSourceFact {
                         source_matches: assertion.source_id == *source_id,
+                        property_permitted: policy
+                            .permitted_properties
+                            .contains(&assertion.property),
                         fresh_and_verified: verified.is_fresh_for(profile, trusted_now_unix),
-                        issuer_authorized: authorized_issuers.contains(&assertion.issuer),
+                        issuer_authorized: policy.authorized_issuers.contains(&assertion.issuer),
                         issuer_distinct_from_requester: &assertion.issuer != requester_principal,
                         value: assertion.value,
                     });
@@ -2001,7 +2198,12 @@ pub(crate) const fn assertion_is_fresh_core(
     max_assertion_age_secs: u64,
     now_unix: u64,
 ) -> bool {
-    if !(tenant_matches && asset_matches && now_unix < expires_at_unix) {
+    if !(tenant_matches
+        && asset_matches
+        && observed_at_unix < expires_at_unix
+        && expires_at_unix - observed_at_unix <= MAX_SAFETY_ASSERTION_TTL_SECS
+        && now_unix < expires_at_unix)
+    {
         return false;
     }
     match value {
@@ -2097,6 +2299,7 @@ impl PropertyReconcileAcc {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AdditionalSourceFact {
     pub(crate) source_matches: bool,
+    pub(crate) property_permitted: bool,
     pub(crate) fresh_and_verified: bool,
     pub(crate) issuer_authorized: bool,
     pub(crate) issuer_distinct_from_requester: bool,
@@ -2118,7 +2321,7 @@ impl AdditionalSourceReconcileAcc {
     }
 
     const fn observe(mut self, fact: AdditionalSourceFact) -> Self {
-        if !fact.source_matches || !fact.fresh_and_verified {
+        if !fact.source_matches || !fact.property_permitted || !fact.fresh_and_verified {
             return self;
         }
         match fact.value {
@@ -2241,6 +2444,7 @@ mod kani_proofs {
     fn any_additional_source_fact() -> AdditionalSourceFact {
         AdditionalSourceFact {
             source_matches: kani::any(),
+            property_permitted: kani::any(),
             fresh_and_verified: kani::any(),
             issuer_authorized: kani::any(),
             issuer_distinct_from_requester: kani::any(),
@@ -2265,6 +2469,8 @@ mod kani_proofs {
         if fresh {
             assert!(tenant_ok);
             assert!(asset_ok);
+            assert!(observed < expires);
+            assert!(expires - observed <= MAX_SAFETY_ASSERTION_TTL_SECS);
             assert!(now < expires);
             if value == SafetyValue::Safe {
                 assert!(observed <= now);
@@ -2274,6 +2480,8 @@ mod kani_proofs {
             assert!(
                 !tenant_ok
                     || !asset_ok
+                    || observed >= expires
+                    || expires - observed > MAX_SAFETY_ASSERTION_TTL_SECS
                     || now >= expires
                     || (value == SafetyValue::Safe && (observed > now || now - observed > max_age))
             );
@@ -2284,6 +2492,13 @@ mod kani_proofs {
         );
         kani::cover!(!fresh && !tenant_ok);
         kani::cover!(!fresh && tenant_ok && asset_ok && now >= expires);
+        kani::cover!(
+            !fresh
+                && tenant_ok
+                && asset_ok
+                && observed < expires
+                && expires - observed > MAX_SAFETY_ASSERTION_TTL_SECS
+        );
     }
 
     #[kani::proof]
@@ -2354,11 +2569,13 @@ mod kani_proofs {
 
         let any_veto = facts.iter().any(|f| {
             f.source_matches
+                && f.property_permitted
                 && f.fresh_and_verified
                 && matches!(f.value, SafetyValue::Unsafe | SafetyValue::Unknown)
         });
         let any_authorized_safe = facts.iter().any(|f| {
             f.source_matches
+                && f.property_permitted
                 && f.fresh_and_verified
                 && f.issuer_authorized
                 && f.issuer_distinct_from_requester
@@ -2369,6 +2586,12 @@ mod kani_proofs {
         kani::cover!(verified);
         kani::cover!(!verified && any_veto);
         kani::cover!(!verified && !any_veto);
+        kani::cover!(
+            !verified
+                && facts
+                    .iter()
+                    .any(|f| f.source_matches && !f.property_permitted)
+        );
     }
 
     #[kani::proof]

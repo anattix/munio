@@ -17,10 +17,11 @@ use crate::graph::{
     evaluate_saved_query_with_clock,
 };
 use crate::{
-    ActionIntrusion, AliasAttestationVerifier, AliasAuthority, AliasCollisionKey,
-    AliasUniquenessScope, AmbiguityReason, AssetId, AssetLifecycleState, AssetObservationRequest,
-    AssetQueryView, AuthenticatedRequester, AuthenticatedSnapshot, AuthorityInheritancePolicy,
-    BootChainFacts, ClearQuarantineRequest, CorrelationOutcome, DOMAIN_SAFETY_PROFILE_SHA256,
+    ActionIntrusion, AdditionalSourcePolicy, AliasAttestationVerifier, AliasAuthority,
+    AliasCollisionKey, AliasUniquenessScope, AmbiguityReason, AssetId, AssetLifecycleState,
+    AssetObservationRequest, AssetQueryView, AuthenticatedRequester, AuthenticatedSnapshot,
+    AuthorityInheritancePolicy, BootChainFacts, ClearQuarantineRequest,
+    ClearSafetyAssertionRequest, CorrelationOutcome, DOMAIN_SAFETY_PROFILE_SHA256,
     DeviceCriticality, DeviceSafetyProfile, DynamicGroup, ExecutionGateAttestation,
     ExternalIdAlias, FixedTrustedClock, FreshnessState, GroupPurpose, HardwareOsFacts,
     IdentityHistoryAction, InMemoryInventoryStore, InventoryDomainEventKind, InventoryError,
@@ -34,14 +35,15 @@ use crate::{
     MAX_OVERRIDE_TTL_SECS, MAX_PROFILE_ACTIONS, MAX_QUERY_OUTBOX_EVENTS_PER_TENANT,
     MAX_QUERY_PREDICATE_DEPTH_CEILING, MAX_QUERY_PREDICATE_NODES_CEILING,
     MAX_QUERY_RESULTS_CEILING, MAX_QUERY_SCAN_CEILING, MAX_QUERY_WALL_CLOCK_MS_CEILING,
-    MAX_SAFETY_ASSERTIONS_PER_ASSET, MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET,
-    MAX_SNAPSHOT_CLOCK_SKEW_SECS, MAX_SNAPSHOT_HISTORY_PER_ASSET, MAX_SOFTWARE_ITEMS,
-    MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS, ManagementPath, MergeAdjudication,
-    MergeAdjudicationRequest, MergeAdjudicationVerifier, MergeSafetyReconciliation,
-    OpenGraphDocument, OpenGraphNode, OpenGraphPageCursor, OpenGraphPageRequest,
-    QuarantineClearanceAdjudication, QuarantineClearanceAdjudicationVerifier, QueryGovernorLimits,
-    QueryPredicate, RedundancyReservationAttestation, Relationship, RelationshipEndpoint,
-    RelationshipKind, SafetyAssertion, SafetyAttestationVerifier, SafetyDecision,
+    MAX_SAFETY_ASSERTION_TTL_SECS, MAX_SAFETY_ASSERTIONS_PER_ASSET,
+    MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET, MAX_SNAPSHOT_CLOCK_SKEW_SECS,
+    MAX_SNAPSHOT_HISTORY_PER_ASSET, MAX_SOFTWARE_ITEMS, MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS,
+    ManagementPath, MergeAdjudication, MergeAdjudicationRequest, MergeAdjudicationVerifier,
+    MergeSafetyReconciliation, OpenGraphDocument, OpenGraphNode, OpenGraphPageCursor,
+    OpenGraphPageRequest, QuarantineClearanceAdjudication, QuarantineClearanceAdjudicationVerifier,
+    QueryGovernorLimits, QueryPredicate, RedundancyReservationAttestation, Relationship,
+    RelationshipEndpoint, RelationshipKind, SafetyAssertion, SafetyAssertionClearanceAdjudication,
+    SafetyAssertionClearanceAdjudicationVerifier, SafetyAttestationVerifier, SafetyDecision,
     SafetyEvaluationRequest, SafetyGateAttestationVerifier, SafetyGateBlockReason, SafetyOverride,
     SafetyProfileAdjudication, SafetyProfileAdjudicationVerifier, SafetyProfileUpdateRequest,
     SafetyProperty, SafetyRequesterAuthenticator, SafetyValue, SavedQuery, SnapshotAuthStatus,
@@ -50,7 +52,8 @@ use crate::{
     TenantSafetyAuthorityAdjudication, TenantSafetyAuthorityAdjudicationVerifier,
     TrustedInventoryClock, VerifiedExecutionGates, VerifiedExternalIdAlias,
     VerifiedMergeAdjudication, VerifiedQuarantineClearanceAdjudication,
-    VerifiedRedundancyReservation, VerifiedSafetyAssertion, VerifiedSafetyOverride,
+    VerifiedRedundancyReservation, VerifiedSafetyAssertion,
+    VerifiedSafetyAssertionClearanceAdjudication, VerifiedSafetyOverride,
     VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
     VirtualizationKind, VirtualizationLineage, build_inventory_evidence_record,
     canonical_safety_authorities_digest, criticality_change_requires_adjudication,
@@ -359,6 +362,92 @@ impl QuarantineClearanceAdjudicationVerifier for RejectingQuarantineClearanceAdj
         _auth_evidence_ref: &str,
     ) -> Result<(), InventoryError> {
         Err(InventoryError::UnauthenticatedIngest)
+    }
+}
+
+struct AcceptingSafetyAssertionClearanceAdjudicationVerifier {
+    expected_prefix: &'static str,
+}
+
+impl SafetyAssertionClearanceAdjudicationVerifier
+    for AcceptingSafetyAssertionClearanceAdjudicationVerifier
+{
+    fn verify_safety_assertion_clearance_adjudication(
+        &self,
+        _adjudication: &SafetyAssertionClearanceAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        if auth_evidence_ref.starts_with(self.expected_prefix) {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+}
+
+struct RejectingSafetyAssertionClearanceAdjudicationVerifier;
+
+impl SafetyAssertionClearanceAdjudicationVerifier
+    for RejectingSafetyAssertionClearanceAdjudicationVerifier
+{
+    fn verify_safety_assertion_clearance_adjudication(
+        &self,
+        _adjudication: &SafetyAssertionClearanceAdjudication,
+        _auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        Err(InventoryError::UnauthenticatedIngest)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder mirrors SafetyAssertionClearanceAdjudication fields"
+)]
+fn verify_safety_assertion_clearance_adjudication(
+    tenant_id: &TenantId,
+    asset_id: &AssetId,
+    property: SafetyProperty,
+    issuer: PrincipalId,
+    source_id: &str,
+    expected_observed_at_unix: u64,
+    expected_value: SafetyValue,
+    requested_by: PrincipalId,
+    approver: PrincipalId,
+    justification: &str,
+    now_unix: u64,
+) -> Result<VerifiedSafetyAssertionClearanceAdjudication, Box<dyn std::error::Error>> {
+    let (approval_id, sig_ref) = next_adj_ids();
+    let verifier = AcceptingSafetyAssertionClearanceAdjudicationVerifier {
+        expected_prefix: "safety-adjudication-sig-",
+    };
+    let adj = SafetyAssertionClearanceAdjudication {
+        tenant_id: tenant_id.clone(),
+        asset_id: asset_id.clone(),
+        approval_id,
+        property,
+        issuer,
+        source_id: source_id.to_owned(),
+        expected_observed_at_unix,
+        expected_value,
+        hazard_resolved_evidence_ref: "hazard-resolved-ticket-01".to_owned(),
+        requested_by,
+        approver,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 300,
+        justification: justification.to_owned(),
+    };
+    Ok(VerifiedSafetyAssertionClearanceAdjudication::verify(
+        adj, &sig_ref, &verifier,
+    )?)
+}
+
+fn additional_source_policy(
+    issuers: impl IntoIterator<Item = PrincipalId>,
+    properties: impl IntoIterator<Item = SafetyProperty>,
+) -> AdditionalSourcePolicy {
+    AdditionalSourcePolicy {
+        authorized_issuers: issuers.into_iter().collect(),
+        permitted_properties: properties.into_iter().collect(),
     }
 }
 

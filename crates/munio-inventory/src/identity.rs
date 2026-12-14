@@ -248,8 +248,10 @@ impl ExternalIdAlias {
     ///   folding IPv4-mapped IPv6 addresses onto their IPv4 representation).
     /// - `"uuid"`, `"smbios-uuid"`: trimmed, validated as canonical 36-byte hyphenated hex UUID
     ///   (`8-4-4-4-12`) in lowercase.
-    /// - `"device-cert-thumbprint"`, `"tpm-ek-sha256"`: trimmed, optional `sha256:` prefix plus
-    ///   non-empty even-length lowercase ASCII hexadecimal digest.
+    /// - `"device-cert-thumbprint"`, `"tpm-ek-sha256"`: trimmed, normalized to one canonical
+    ///   SHA-256 representation (`sha256:<64-lowercase-hex>`). Inputs with or without a
+    ///   case-insensitive `sha256:` prefix and uppercase hex canonicalize to `sha256:<64-lower-hex>`;
+    ///   wrong-length or non-hex digests are rejected fail-closed.
     /// - All other namespaces (including `"serial"` and custom issuer-defined namespaces):
     ///   surrounding whitespace trimmed while preserving exact case so case-sensitive serial
     ///   numbers or opaque identifiers are never blanket-lowercased.
@@ -672,6 +674,8 @@ pub enum IdentityHistoryAction {
     LifecycleReconciled,
     /// Asset clinical/OT device safety profile was created or updated.
     SafetyProfileUpdated,
+    /// Retained safety veto assertion was cleared via independent governance adjudication.
+    SafetyAssertionCleared,
 }
 
 impl IdentityHistoryAction {
@@ -687,6 +691,7 @@ impl IdentityHistoryAction {
             Self::QuarantineCleared => "quarantine-cleared",
             Self::LifecycleReconciled => "lifecycle-reconciled",
             Self::SafetyProfileUpdated => "safety-profile-updated",
+            Self::SafetyAssertionCleared => "safety-assertion-cleared",
         }
     }
 }
@@ -1045,19 +1050,12 @@ fn canonicalize_uuid_value(trimmed: &str) -> Result<String, InventoryError> {
 
 fn canonicalize_thumbprint(trimmed: &str) -> Result<String, InventoryError> {
     let lower = trimmed.to_ascii_lowercase();
-    let (prefix, hex_part) = if let Some(rest) = lower.strip_prefix("sha256:") {
-        ("sha256:", rest)
-    } else {
-        ("", lower.as_str())
-    };
-    if hex_part.is_empty()
-        || !hex_part.len().is_multiple_of(2)
-        || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    let hex_part = lower.strip_prefix("sha256:").unwrap_or(lower.as_str());
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(InventoryError::InvalidField {
             field: "alias.value",
-            detail: "thumbprint alias must be even-length lowercase hexadecimal (with optional sha256: prefix)",
+            detail: "thumbprint alias must be a 64-digit SHA-256 hexadecimal digest (canonical form sha256:<64-lower-hex>)",
         });
     }
-    Ok(format!("{prefix}{hex_part}"))
+    Ok(format!("sha256:{hex_part}"))
 }

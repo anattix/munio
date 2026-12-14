@@ -8,7 +8,8 @@
 //!   ([`AliasAttestationVerifier`], [`SnapshotAuthenticator`], [`SafetyAttestationVerifier`],
 //!   [`SafetyGateAttestationVerifier`], [`SafetyProfileAdjudicationVerifier`],
 //!   [`TenantSafetyAuthorityAdjudicationVerifier`], [`QuarantineClearanceAdjudicationVerifier`],
-//!   [`MergeAdjudicationVerifier`], and [`SafetyRequesterAuthenticator`]) are composition-root
+//!   [`MergeAdjudicationVerifier`], [`SafetyAssertionClearanceAdjudicationVerifier`], and
+//!   [`SafetyRequesterAuthenticator`]) are composition-root
 //!   ports. Production services MUST bind them once during trusted application startup to
 //!   verified trust anchors and authenticated caller sessions, never to caller-selected adapters.
 //! - **Tenant admission:** [`InMemoryInventoryStore`] isolates state per [`munio_contracts::ids::TenantId`]
@@ -60,7 +61,7 @@
 //!         issuer: "munio-ca".to_owned(),
 //!         realm: "hospital-prod".to_owned(),
 //!         namespace: "device-cert-thumbprint".to_owned(),
-//!         value: "sha256:abcdef0123456789".to_owned(),
+//!         value: "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_owned(),
 //!         uniqueness_scope: AliasUniquenessScope::TenantWide,
 //!         authority: AliasAuthority::AuthoritativeEnrolled,
 //!         confidence_bps: 10_000,
@@ -121,11 +122,12 @@ pub use munio_kernel::device_safety::{
     SafetyValue, TargetSelection,
 };
 pub use repository::{
-    AssetObservationRequest, ClearQuarantineRequest, FixedTrustedClock, InMemoryInventoryStore,
-    InventoryDomainEvent, InventoryDomainEventKind, InventoryRepository,
-    LifecycleReconciliationRequest, MAX_ASSETS_PER_TENANT, MAX_CONSUMED_ADJUDICATIONS_PER_TENANT,
-    MAX_CONSUMED_OVERRIDES_PER_TENANT, MAX_HISTORY_PER_ASSET, MAX_OBSERVATION_AGE_SECS,
-    MAX_OUTBOX_EVENTS_PER_TENANT, MAX_QUERY_OUTBOX_EVENTS_PER_TENANT, MAX_RELATIONSHIPS_PER_TENANT,
+    AssetObservationRequest, ClearQuarantineRequest, ClearSafetyAssertionRequest,
+    FixedTrustedClock, InMemoryInventoryStore, InventoryDomainEvent, InventoryDomainEventKind,
+    InventoryRepository, LifecycleReconciliationRequest, MAX_ASSETS_PER_TENANT,
+    MAX_CONSUMED_ADJUDICATIONS_PER_TENANT, MAX_CONSUMED_OVERRIDES_PER_TENANT,
+    MAX_HISTORY_PER_ASSET, MAX_OBSERVATION_AGE_SECS, MAX_OUTBOX_EVENTS_PER_TENANT,
+    MAX_QUERY_OUTBOX_EVENTS_PER_TENANT, MAX_RELATIONSHIPS_PER_TENANT,
     MAX_SAFETY_ASSERTIONS_PER_ASSET, MAX_SAFETY_ASSERTIONS_PER_ISSUER_PER_ASSET,
     MAX_SAFETY_AUTHORITY_HISTORY_PER_TENANT, MAX_TENANT_SAFETY_AUTHORITIES, MAX_TENANTS,
     MergeAdjudicationRequest, MergeSafetyReconciliation, SafetyProfileAdjudication,
@@ -133,18 +135,20 @@ pub use repository::{
     TenantSafetyAuthoritiesUpdateRequest, TenantSafetyAuthorityHistoryEntry, TrustedInventoryClock,
 };
 pub use safety::{
-    AuthenticatedRequester, DOMAIN_SAFETY_AUTHORITIES_SHA256, DOMAIN_SAFETY_PROFILE_SHA256,
-    DeviceSafetyProfile, ExecutionGateAttestation, MAX_ADDITIONAL_SOURCES,
-    MAX_ADJUDICATION_TTL_SECS, MAX_ASSERTION_AGE_SECS, MAX_AUTHORIZED_ASSERTION_ISSUERS,
-    MAX_AUTHORIZED_OVERRIDE_APPROVERS, MAX_GATE_WITNESS_TTL_SECS, MAX_OVERRIDE_TTL_SECS,
-    MAX_PROFILE_ACTIONS, ManagementPath, MergeAdjudication, MergeAdjudicationVerifier,
-    QuarantineClearanceAdjudication, QuarantineClearanceAdjudicationVerifier,
-    RedundancyReservationAttestation, SafetyAssertion, SafetyAttestationVerifier,
-    SafetyEvaluationRequest, SafetyGateAttestationVerifier, SafetyOverride,
-    SafetyProfileAdjudicationVerifier, SafetyRequesterAuthenticator,
+    AdditionalSourcePolicy, AuthenticatedRequester, DOMAIN_SAFETY_AUTHORITIES_SHA256,
+    DOMAIN_SAFETY_PROFILE_SHA256, DeviceSafetyProfile, ExecutionGateAttestation,
+    MAX_ADDITIONAL_SOURCES, MAX_ADJUDICATION_TTL_SECS, MAX_ASSERTION_AGE_SECS,
+    MAX_AUTHORIZED_ASSERTION_ISSUERS, MAX_AUTHORIZED_OVERRIDE_APPROVERS, MAX_GATE_WITNESS_TTL_SECS,
+    MAX_OVERRIDE_TTL_SECS, MAX_PROFILE_ACTIONS, MAX_SAFETY_ASSERTION_TTL_SECS, ManagementPath,
+    MergeAdjudication, MergeAdjudicationVerifier, QuarantineClearanceAdjudication,
+    QuarantineClearanceAdjudicationVerifier, RedundancyReservationAttestation, SafetyAssertion,
+    SafetyAssertionClearanceAdjudication, SafetyAssertionClearanceAdjudicationVerifier,
+    SafetyAttestationVerifier, SafetyEvaluationRequest, SafetyGateAttestationVerifier,
+    SafetyOverride, SafetyProfileAdjudicationVerifier, SafetyRequesterAuthenticator,
     TenantSafetyAuthorityAdjudication, TenantSafetyAuthorityAdjudicationVerifier,
     VerifiedExecutionGates, VerifiedMergeAdjudication, VerifiedQuarantineClearanceAdjudication,
-    VerifiedRedundancyReservation, VerifiedSafetyAssertion, VerifiedSafetyOverride,
+    VerifiedRedundancyReservation, VerifiedSafetyAssertion,
+    VerifiedSafetyAssertionClearanceAdjudication, VerifiedSafetyOverride,
     VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
     canonical_safety_authorities_digest, criticality_change_requires_adjudication,
     evaluate_profile_safety, safety_profile_update_requires_adjudication,

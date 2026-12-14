@@ -37,14 +37,14 @@ use crate::identity::{
 use crate::safety::{
     AuthenticatedRequester, DeviceSafetyProfile, SafetyEvaluationRequest,
     VerifiedMergeAdjudication, VerifiedQuarantineClearanceAdjudication, VerifiedSafetyAssertion,
-    VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
-    adjudication_window_valid, canonical_safety_authorities_digest,
-    evaluate_profile_safety_with_assertions, safety_profile_update_requires_adjudication,
-    safety_profile_update_requires_tenant_authority,
+    VerifiedSafetyAssertionClearanceAdjudication, VerifiedSafetyProfileAdjudication,
+    VerifiedTenantSafetyAuthorityAdjudication, adjudication_window_valid,
+    canonical_safety_authorities_digest, evaluate_profile_safety_with_assertions,
+    safety_profile_update_requires_adjudication, safety_profile_update_requires_tenant_authority,
 };
 pub use crate::safety::{
-    MergeAdjudication, QuarantineClearanceAdjudication, SafetyProfileAdjudication,
-    TenantSafetyAuthorityAdjudication,
+    MergeAdjudication, QuarantineClearanceAdjudication, SafetyAssertionClearanceAdjudication,
+    SafetyProfileAdjudication, TenantSafetyAuthorityAdjudication,
 };
 use crate::snapshot::{
     AuthenticatedSnapshot, InventoryEvidenceSignature, InventorySnapshot,
@@ -179,6 +179,8 @@ pub enum InventoryDomainEventKind {
     InventoryChanged,
     /// Asset clinical/OT device safety profile was created or updated.
     SafetyProfileChanged,
+    /// Retained safety veto assertion was cleared via independent governance adjudication.
+    SafetyAssertionCleared,
     /// Tenant-level safety-authority set was bootstrapped or updated.
     SafetyAuthoritiesChanged,
     /// Read-only saved query produced a bounded result set.
@@ -197,6 +199,7 @@ impl InventoryDomainEventKind {
             Self::AssetQuarantineCleared => "asset.quarantine_cleared",
             Self::InventoryChanged => "inventory.changed",
             Self::SafetyProfileChanged => "safety_profile.changed",
+            Self::SafetyAssertionCleared => "safety_assertion.cleared",
             Self::SafetyAuthoritiesChanged => "safety_authorities.changed",
             Self::QueryResultAvailable => "query.result_available",
         }
@@ -354,6 +357,32 @@ pub struct ClearQuarantineRequest {
     /// Cryptographically verified one-shot adjudication approved by a current tenant safety
     /// authority distinct from `actor`, explicitly acknowledging every live quarantine peer.
     pub adjudication: VerifiedQuarantineClearanceAdjudication,
+}
+
+/// Attributed request payload for clearing one retained `Unsafe` or `Unknown` safety veto
+/// assertion after independent hazard resolution and governance adjudication.
+///
+/// Clearing removes only the matched retained veto without fabricating a `Safe` reading: the
+/// property remains unattested (`Unknown`) until fresh authorized `Safe` evidence is ingested.
+///
+/// Intentionally does not implement `Clone` because verified adjudications are single-use.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ClearSafetyAssertionRequest {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Target asset identifier holding the retained veto assertion.
+    pub asset_id: AssetId,
+    /// Cryptographically authenticated requester initiating veto clearance (tenant must match
+    /// `tenant_id` and principal must match `adjudication.requested_by`).
+    pub actor: AuthenticatedRequester,
+    /// Clearance timestamp (Unix seconds).
+    pub occurred_at_unix: u64,
+    /// Bounded operator justification recorded in history and outbox.
+    pub reason: String,
+    /// Cryptographically verified one-shot adjudication approved by a current tenant safety
+    /// authority distinct from `actor`, binding the exact assertion key, expected veto value,
+    /// observed timestamp, and hazard-resolved evidence reference.
+    pub adjudication: VerifiedSafetyAssertionClearanceAdjudication,
 }
 
 /// Immutable audit record capturing a bootstrap or adjudicated update to a tenant's
@@ -751,6 +780,25 @@ pub trait InventoryRepository {
         assertion: VerifiedSafetyAssertion,
     ) -> Result<(), InventoryError>;
 
+    /// Clear one retained `Unsafe` or `Unknown` safety veto assertion via independently
+    /// authorized, single-use governance adjudication bound to the tenant, asset, assertion key,
+    /// observed timestamp, expected veto value, and hazard-resolved evidence reference.
+    ///
+    /// Clearing removes only the matched retained veto and never fabricates a `Safe` reading;
+    /// the property remains unattested (`Unknown`) until fresh authorized `Safe` evidence is
+    /// ingested. Emits [`InventoryDomainEventKind::SafetyAssertionCleared`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError`] if tenant/actor validation fails, the asset is missing or
+    /// inactive, the adjudication is expired/replayed/unauthorized, or no live retained veto
+    /// matches the adjudicated `(property, issuer, source_id, expected_observed_at_unix,
+    /// expected_value)` tuple.
+    fn clear_safety_assertion(
+        &mut self,
+        request: ClearSafetyAssertionRequest,
+    ) -> Result<VerifiedSafetyAssertion, InventoryError>;
+
     /// Return all currently retained unexpired [`VerifiedSafetyAssertion`] records for a
     /// tenant-scoped asset in deterministic `(property, issuer, source_id)` order.
     ///
@@ -900,6 +948,13 @@ pub trait InventoryRepository {
         &mut self,
         tenant_id: &TenantId,
     ) -> Result<Vec<InventoryDomainEvent>, InventoryError>;
+}
+
+#[derive(Debug, Default)]
+struct MergeAdjudicationReplayBatch {
+    seen_ids: BTreeSet<String>,
+    seen_refs: BTreeSet<String>,
+    to_consume: Vec<(String, String, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -1224,6 +1279,466 @@ impl TenantInventoryState {
             ));
         }
         Ok(())
+    }
+
+    fn validate_merge_participants(
+        &self,
+        survivor_asset_id: &AssetId,
+        retired_asset_ids: &BTreeSet<AssetId>,
+        trusted_now: u64,
+    ) -> Result<(bool, BTreeSet<AssetId>), InventoryError> {
+        let Some(survivor_view) = self.assets.get(survivor_asset_id) else {
+            return Err(InventoryError::AssetNotFound(survivor_asset_id.to_string()));
+        };
+        let survivor_ref = survivor_view.asset();
+        if !matches!(
+            survivor_ref.lifecycle_state,
+            AssetLifecycleState::Active | AssetLifecycleState::Quarantined
+        ) {
+            return Err(InventoryError::AdjudicationConflict(
+                "merge survivor asset must be active or quarantined",
+            ));
+        }
+        let survivor_was_quarantined =
+            survivor_ref.lifecycle_state == AssetLifecycleState::Quarantined;
+        let mut involved_quarantined_assets = BTreeSet::new();
+        if survivor_was_quarantined {
+            involved_quarantined_assets.insert(survivor_asset_id.clone());
+        }
+        for retired_id in retired_asset_ids {
+            let Some(retired) = self.assets.get(retired_id) else {
+                return Err(InventoryError::AssetNotFound(retired_id.to_string()));
+            };
+            match retired.lifecycle_state() {
+                AssetLifecycleState::Active => {}
+                AssetLifecycleState::Quarantined => {
+                    involved_quarantined_assets.insert(retired_id.clone());
+                }
+                AssetLifecycleState::Retired
+                | AssetLifecycleState::Cloned
+                | AssetLifecycleState::Reimaged => {
+                    return Err(InventoryError::AdjudicationConflict(
+                        "merge retired asset must be active or quarantined",
+                    ));
+                }
+            }
+            // Refuse to retire an identity while it carries any unexpired non-safe safety veto
+            // so retiring the asset can never drop active clinical/OT protection.
+            if self.has_live_veto(retired_id, trusted_now) {
+                return Err(InventoryError::AdjudicationConflict(
+                    "cannot merge retired asset while it holds an unexpired non-safe safety veto",
+                ));
+            }
+        }
+        Ok((survivor_was_quarantined, involved_quarantined_assets))
+    }
+
+    fn compute_merged_aliases(
+        &self,
+        survivor_asset_id: &AssetId,
+        retired_asset_ids: &BTreeSet<AssetId>,
+        carry_aliases: bool,
+        occurred_at_unix: u64,
+    ) -> Result<
+        (
+            Vec<VerifiedExternalIdAlias>,
+            BTreeMap<AliasCollisionKey, u64>,
+        ),
+        InventoryError,
+    > {
+        let Some(survivor_view) = self.assets.get(survivor_asset_id) else {
+            return Err(InventoryError::AssetNotFound(survivor_asset_id.to_string()));
+        };
+        let survivor_ref = survivor_view.asset();
+        let mut carried_aliases: BTreeMap<AliasCollisionKey, VerifiedExternalIdAlias> =
+            survivor_ref
+                .aliases
+                .iter()
+                .map(|al| (al.collision_key(), al.clone()))
+                .collect();
+        let mut carried_alias_ts: BTreeMap<AliasCollisionKey, u64> = self
+            .alias_observed_at
+            .get(survivor_asset_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                survivor_ref
+                    .aliases
+                    .iter()
+                    .map(|al| (al.collision_key(), survivor_ref.updated_at_unix))
+                    .collect()
+            });
+
+        if !carry_aliases {
+            return Ok((survivor_ref.aliases.clone(), carried_alias_ts));
+        }
+
+        for retired_id in retired_asset_ids {
+            if let Some(retired_view) = self.assets.get(retired_id) {
+                let retired = retired_view.asset();
+                let retired_ts_map = self.alias_observed_at.get(retired_id);
+                for alias in &retired.aliases {
+                    let key = alias.collision_key();
+                    let retired_ts = retired_ts_map
+                        .and_then(|m| m.get(&key).copied())
+                        .unwrap_or(retired.updated_at_unix)
+                        .max(occurred_at_unix);
+                    if let Some(existing) = carried_aliases.get(&key) {
+                        if !InMemoryInventoryStore::is_authoritative_verified(existing)
+                            && InMemoryInventoryStore::is_authoritative_verified(alias)
+                        {
+                            carried_aliases.insert(key.clone(), alias.clone());
+                            carried_alias_ts.insert(key, retired_ts);
+                        }
+                    } else {
+                        carried_aliases.insert(key.clone(), alias.clone());
+                        carried_alias_ts.insert(key, retired_ts);
+                    }
+                }
+            }
+        }
+        if carried_aliases.len() > MAX_ALIASES_PER_ASSET {
+            return Err(InventoryError::LimitExceeded {
+                limit: "asset.aliases",
+                max: MAX_ALIASES_PER_ASSET,
+                found: carried_aliases.len(),
+            });
+        }
+        Ok((carried_aliases.into_values().collect(), carried_alias_ts))
+    }
+
+    fn rewrite_merge_relationships(
+        &self,
+        survivor_asset_id: &AssetId,
+        retired_asset_ids: &BTreeSet<AssetId>,
+    ) -> BTreeMap<String, Relationship> {
+        // Pre-compute rewritten relationship graph in O(E log E): leave edges unrelated to retired
+        // assets untouched; index existing `(kind, source, target)` triples to ordered candidate
+        // edge IDs so affected edges coalesce deterministically without scanning unrelated edges.
+        let mut rewritten_relationships: BTreeMap<String, Relationship> = BTreeMap::new();
+        let mut triple_index: BTreeMap<
+            (RelationshipKind, RelationshipEndpoint, RelationshipEndpoint),
+            BTreeSet<String>,
+        > = BTreeMap::new();
+        let mut affected_edges: Vec<&Relationship> = Vec::new();
+        for (edge_id, edge) in &self.relationships {
+            let touches_retired = edge
+                .source
+                .as_asset_id()
+                .is_some_and(|id| retired_asset_ids.contains(id))
+                || edge
+                    .target
+                    .as_asset_id()
+                    .is_some_and(|id| retired_asset_ids.contains(id));
+            if touches_retired {
+                affected_edges.push(edge);
+            } else {
+                triple_index
+                    .entry((edge.kind, edge.source.clone(), edge.target.clone()))
+                    .or_default()
+                    .insert(edge_id.clone());
+                rewritten_relationships.insert(edge_id.clone(), edge.clone());
+            }
+        }
+        for edge in affected_edges {
+            let rewritten_source = match edge.source.as_asset_id() {
+                Some(asset_id) if retired_asset_ids.contains(asset_id) => {
+                    RelationshipEndpoint::Asset(survivor_asset_id.clone())
+                }
+                _ => edge.source.clone(),
+            };
+            let rewritten_target = match edge.target.as_asset_id() {
+                Some(asset_id) if retired_asset_ids.contains(asset_id) => {
+                    RelationshipEndpoint::Asset(survivor_asset_id.clone())
+                }
+                _ => edge.target.clone(),
+            };
+            if rewritten_source == rewritten_target {
+                continue;
+            }
+            let triple = (edge.kind, rewritten_source, rewritten_target);
+            let coalesce_target = triple_index.get(&triple).and_then(|candidate_ids| {
+                candidate_ids.iter().find_map(|candidate_id| {
+                    let existing = rewritten_relationships.get(candidate_id)?;
+                    let additional = edge
+                        .evidence_refs
+                        .iter()
+                        .filter(|ev| !existing.evidence_refs.contains(*ev))
+                        .count();
+                    (existing.evidence_refs.len().saturating_add(additional)
+                        <= MAX_EVIDENCE_REFS_PER_EDGE)
+                        .then(|| candidate_id.clone())
+                })
+            });
+            match coalesce_target {
+                Some(target_edge_id) => {
+                    if let Some(existing) = rewritten_relationships.get_mut(&target_edge_id) {
+                        existing
+                            .evidence_refs
+                            .extend(edge.evidence_refs.iter().cloned());
+                        existing.observed_at_unix =
+                            existing.observed_at_unix.max(edge.observed_at_unix);
+                    }
+                }
+                None => {
+                    triple_index
+                        .entry(triple.clone())
+                        .or_default()
+                        .insert(edge.edge_id.clone());
+                    let (kind, source, target) = triple;
+                    rewritten_relationships.insert(
+                        edge.edge_id.clone(),
+                        Relationship {
+                            tenant_id: edge.tenant_id.clone(),
+                            edge_id: edge.edge_id.clone(),
+                            kind,
+                            source,
+                            target,
+                            evidence_refs: edge.evidence_refs.clone(),
+                            observed_at_unix: edge.observed_at_unix,
+                        },
+                    );
+                }
+            }
+        }
+        rewritten_relationships
+    }
+
+    fn validate_merge_quarantine_adjudication(
+        &self,
+        request: &MergeAdjudicationRequest,
+        actor_principal: &PrincipalId,
+        involved_quarantined_assets: &BTreeSet<AssetId>,
+        trusted_now: u64,
+        replay_batch: &mut MergeAdjudicationReplayBatch,
+    ) -> Result<(), InventoryError> {
+        let mut involved_quarantine_peers = BTreeSet::new();
+        for q_asset_id in involved_quarantined_assets {
+            involved_quarantine_peers.extend(self.live_quarantine_peers(q_asset_id));
+        }
+        if !involved_quarantined_assets.is_empty() && request.merge_adjudication.is_none() {
+            return Err(InventoryError::AdjudicationConflict(
+                "merging quarantined assets requires a verified merge adjudication",
+            ));
+        }
+        if let Some(verified_merge) = &request.merge_adjudication {
+            let adj = verified_merge.adjudication();
+            if adj.tenant_id != request.tenant_id {
+                return Err(InventoryError::TenantMismatch);
+            }
+            if adj.survivor_asset_id != request.survivor_asset_id {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication survivor_asset_id does not match request",
+                ));
+            }
+            if adj.retired_asset_ids != request.retired_asset_ids {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication retired_asset_ids does not match request",
+                ));
+            }
+            if &adj.acknowledged_quarantined_assets != involved_quarantined_assets {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication acknowledged_quarantined_assets does not match involved quarantined assets",
+                ));
+            }
+            if adj.acknowledged_quarantine_peers != involved_quarantine_peers {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication acknowledged_quarantine_peers does not match live quarantine peers",
+                ));
+            }
+            if !adjudication_window_valid(adj.issued_at_unix, adj.expires_at_unix, trusted_now) {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication is outside its valid time window",
+                ));
+            }
+            if self
+                .consumed_adjudication_ids
+                .contains_key(&adj.approval_id)
+            {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication approval_id was already consumed",
+                ));
+            }
+            if self
+                .consumed_adjudication_auth_refs
+                .contains_key(verified_merge.auth_evidence_ref())
+            {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication auth_evidence_ref was already consumed",
+                ));
+            }
+            if &adj.requested_by != actor_principal {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication requested_by does not match authenticated actor",
+                ));
+            }
+            if &adj.approver == actor_principal {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication approver must differ from actor",
+                ));
+            }
+            if !self.tenant_safety_authorities.contains(&adj.approver) {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge adjudication approver is not a current tenant safety authority",
+                ));
+            }
+            replay_batch.seen_ids.insert(adj.approval_id.clone());
+            replay_batch
+                .seen_refs
+                .insert(verified_merge.auth_evidence_ref().to_owned());
+            replay_batch.to_consume.push((
+                adj.approval_id.clone(),
+                verified_merge.auth_evidence_ref().to_owned(),
+                adj.expires_at_unix,
+            ));
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "merge safety reconciliation binds tenant, participants, actor, clock, reason, reconciliation payload, and batch replay trackers"
+    )]
+    fn prepare_merge_safety_reconciliation(
+        &self,
+        tenant_id: &TenantId,
+        survivor_asset_id: &AssetId,
+        retired_asset_ids: &BTreeSet<AssetId>,
+        actor_principal: &PrincipalId,
+        trusted_now: u64,
+        reason: &str,
+        safety_reconciliation: Option<MergeSafetyReconciliation>,
+        batch_seen_ids: &mut BTreeSet<String>,
+        batch_seen_refs: &mut BTreeSet<String>,
+        adjudications_to_consume: &mut Vec<(String, String, u64)>,
+    ) -> Result<Option<(DeviceSafetyProfile, u64, String)>, InventoryError> {
+        let Some(reconciliation) = safety_reconciliation else {
+            let survivor_profile = self.safety_profiles.get(survivor_asset_id);
+            for retired_id in retired_asset_ids {
+                let retired_profile = self.safety_profiles.get(retired_id);
+                match (survivor_profile, retired_profile) {
+                    (None, None) => {}
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(InventoryError::AdjudicationConflict(
+                            "merging profiled and unprofiled assets requires explicit safety_reconciliation",
+                        ));
+                    }
+                    (Some(surv), Some(ret)) => {
+                        if safety_profile_update_requires_adjudication(Some(ret), surv) {
+                            return Err(InventoryError::AdjudicationConflict(
+                                "merge survivor safety profile does not strictly dominate retired asset safety profile; explicit safety_reconciliation required",
+                            ));
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        };
+
+        reconciliation.reconciled_profile.validate()?;
+        if &reconciliation.reconciled_profile.tenant_id != tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        if &reconciliation.reconciled_profile.asset_id != survivor_asset_id {
+            return Err(InventoryError::InvalidField {
+                field: "merge.safety_reconciliation.reconciled_profile.asset_id",
+                detail: "reconciled profile asset_id must match survivor_asset_id",
+            });
+        }
+        let reconciled_digest = reconciliation.reconciled_profile.canonical_digest()?;
+        let mut involved_assets = retired_asset_ids.clone();
+        involved_assets.insert(survivor_asset_id.clone());
+
+        let mut adjudicated_assets = BTreeSet::new();
+        let mut approver_summary = Vec::new();
+        for verified in &reconciliation.adjudications {
+            let adj = verified.adjudication();
+            if !involved_assets.contains(&adj.asset_id) {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge safety adjudication references an asset not involved in the merge",
+                ));
+            }
+            if !adjudicated_assets.insert(adj.asset_id.clone()) {
+                return Err(InventoryError::AdjudicationConflict(
+                    "duplicate safety profile adjudication for the same asset in merge reconciliation",
+                ));
+            }
+            let existing = self.safety_profiles.get(&adj.asset_id);
+            let existing_rev = self
+                .safety_profile_revisions
+                .get(&adj.asset_id)
+                .copied()
+                .unwrap_or(0);
+            self.validate_verified_profile_adjudication(
+                tenant_id,
+                &adj.asset_id,
+                existing,
+                existing_rev,
+                &reconciliation.reconciled_profile,
+                reconciled_digest,
+                actor_principal,
+                trusted_now,
+                batch_seen_ids,
+                batch_seen_refs,
+                verified,
+            )?;
+            batch_seen_ids.insert(adj.approval_id.clone());
+            batch_seen_refs.insert(verified.auth_evidence_ref().to_owned());
+            adjudications_to_consume.push((
+                adj.approval_id.clone(),
+                verified.auth_evidence_ref().to_owned(),
+                adj.expires_at_unix,
+            ));
+            approver_summary.push(format!("{}={}", adj.asset_id, adj.approver));
+        }
+        for asset_id in &involved_assets {
+            let existing = self.safety_profiles.get(asset_id);
+            if safety_profile_update_requires_adjudication(
+                existing,
+                &reconciliation.reconciled_profile,
+            ) && !adjudicated_assets.contains(asset_id)
+            {
+                return Err(InventoryError::AdjudicationConflict(
+                    "merge safety reconciliation requires verified adjudication for every involved asset whose safety posture is initialized or relaxed",
+                ));
+            }
+        }
+        let current_survivor_rev = self
+            .safety_profile_revisions
+            .get(survivor_asset_id)
+            .copied()
+            .unwrap_or(0);
+        let bumped_rev =
+            current_survivor_rev
+                .checked_add(1)
+                .ok_or(InventoryError::LimitExceeded {
+                    limit: "asset.safety_profile_revision",
+                    max: usize::MAX,
+                    found: usize::MAX,
+                })?;
+
+        let old_survivor_crit = self
+            .safety_profiles
+            .get(survivor_asset_id)
+            .map_or(DeviceCriticality::Unknown, |p| p.criticality);
+        let detail = if approver_summary.is_empty() {
+            format!(
+                "merge safety profile reconciled {} -> {} by {actor_principal}: {reason}",
+                old_survivor_crit.as_str(),
+                reconciliation.reconciled_profile.criticality.as_str(),
+            )
+        } else {
+            format!(
+                "merge safety profile reconciled {} -> {} by {actor_principal} (adjudications: {}): {reason}",
+                old_survivor_crit.as_str(),
+                reconciliation.reconciled_profile.criticality.as_str(),
+                approver_summary.join(", "),
+            )
+        };
+        Ok(Some((
+            reconciliation.reconciled_profile,
+            bumped_rev,
+            detail,
+        )))
     }
 
     fn next_sequence(&mut self) -> Result<u64, InventoryError> {
@@ -2673,199 +3188,20 @@ impl InventoryRepository for InMemoryInventoryStore {
                 request.survivor_asset_id.to_string(),
             ));
         };
-        let Some(survivor_view) = state.assets.get(&request.survivor_asset_id) else {
-            return Err(InventoryError::AssetNotFound(
-                request.survivor_asset_id.to_string(),
-            ));
-        };
-        let survivor_ref = survivor_view.asset();
-        if !matches!(
-            survivor_ref.lifecycle_state,
-            AssetLifecycleState::Active | AssetLifecycleState::Quarantined
-        ) {
-            return Err(InventoryError::AdjudicationConflict(
-                "merge survivor asset must be active or quarantined",
-            ));
-        }
-        let survivor_was_quarantined =
-            survivor_ref.lifecycle_state == AssetLifecycleState::Quarantined;
-        let mut involved_quarantined_assets = BTreeSet::new();
-        if survivor_was_quarantined {
-            involved_quarantined_assets.insert(request.survivor_asset_id.clone());
-        }
-        for retired_id in &request.retired_asset_ids {
-            let Some(retired) = state.assets.get(retired_id) else {
-                return Err(InventoryError::AssetNotFound(retired_id.to_string()));
-            };
-            match retired.lifecycle_state() {
-                AssetLifecycleState::Active => {}
-                AssetLifecycleState::Quarantined => {
-                    involved_quarantined_assets.insert(retired_id.clone());
-                }
-                AssetLifecycleState::Retired
-                | AssetLifecycleState::Cloned
-                | AssetLifecycleState::Reimaged => {
-                    return Err(InventoryError::AdjudicationConflict(
-                        "merge retired asset must be active or quarantined",
-                    ));
-                }
-            }
-            // Refuse to retire an identity while it carries any unexpired non-safe safety veto
-            // so retiring the asset can never drop active clinical/OT protection.
-            if state.has_live_veto(retired_id, trusted_now) {
-                return Err(InventoryError::AdjudicationConflict(
-                    "cannot merge retired asset while it holds an unexpired non-safe safety veto",
-                ));
-            }
-        }
-
-        let mut carried_aliases: BTreeMap<AliasCollisionKey, VerifiedExternalIdAlias> =
-            survivor_ref
-                .aliases
-                .iter()
-                .map(|al| (al.collision_key(), al.clone()))
-                .collect();
-        let mut carried_alias_ts: BTreeMap<AliasCollisionKey, u64> = state
-            .alias_observed_at
-            .get(&request.survivor_asset_id)
-            .cloned()
-            .unwrap_or_else(|| {
-                survivor_ref
-                    .aliases
-                    .iter()
-                    .map(|al| (al.collision_key(), survivor_ref.updated_at_unix))
-                    .collect()
-            });
-
-        if request.carry_aliases {
-            for retired_id in &request.retired_asset_ids {
-                if let Some(retired_view) = state.assets.get(retired_id) {
-                    let retired = retired_view.asset();
-                    let retired_ts_map = state.alias_observed_at.get(retired_id);
-                    for alias in &retired.aliases {
-                        let key = alias.collision_key();
-                        let retired_ts = retired_ts_map
-                            .and_then(|m| m.get(&key).copied())
-                            .unwrap_or(retired.updated_at_unix)
-                            .max(request.occurred_at_unix);
-                        if let Some(existing) = carried_aliases.get(&key) {
-                            if !Self::is_authoritative_verified(existing)
-                                && Self::is_authoritative_verified(alias)
-                            {
-                                carried_aliases.insert(key.clone(), alias.clone());
-                                carried_alias_ts.insert(key, retired_ts);
-                            }
-                        } else {
-                            carried_aliases.insert(key.clone(), alias.clone());
-                            carried_alias_ts.insert(key, retired_ts);
-                        }
-                    }
-                }
-            }
-            if carried_aliases.len() > MAX_ALIASES_PER_ASSET {
-                return Err(InventoryError::LimitExceeded {
-                    limit: "asset.aliases",
-                    max: MAX_ALIASES_PER_ASSET,
-                    found: carried_aliases.len(),
-                });
-            }
-        }
-
-        let final_survivor_aliases: Vec<VerifiedExternalIdAlias> = if request.carry_aliases {
-            carried_aliases.into_values().collect()
-        } else {
-            survivor_ref.aliases.clone()
-        };
-
-        // Pre-compute rewritten relationship graph in O(E log E): leave edges unrelated to retired
-        // assets untouched; index existing `(kind, source, target)` triples to ordered candidate
-        // edge IDs so affected edges coalesce deterministically without scanning unrelated edges.
-        let mut rewritten_relationships: BTreeMap<String, Relationship> = BTreeMap::new();
-        let mut triple_index: BTreeMap<
-            (RelationshipKind, RelationshipEndpoint, RelationshipEndpoint),
-            BTreeSet<String>,
-        > = BTreeMap::new();
-        let mut affected_edges: Vec<&Relationship> = Vec::new();
-        for (edge_id, edge) in &state.relationships {
-            let touches_retired = edge
-                .source
-                .as_asset_id()
-                .is_some_and(|id| request.retired_asset_ids.contains(id))
-                || edge
-                    .target
-                    .as_asset_id()
-                    .is_some_and(|id| request.retired_asset_ids.contains(id));
-            if touches_retired {
-                affected_edges.push(edge);
-            } else {
-                triple_index
-                    .entry((edge.kind, edge.source.clone(), edge.target.clone()))
-                    .or_default()
-                    .insert(edge_id.clone());
-                rewritten_relationships.insert(edge_id.clone(), edge.clone());
-            }
-        }
-        for edge in affected_edges {
-            let rewritten_source = match edge.source.as_asset_id() {
-                Some(asset_id) if request.retired_asset_ids.contains(asset_id) => {
-                    RelationshipEndpoint::Asset(request.survivor_asset_id.clone())
-                }
-                _ => edge.source.clone(),
-            };
-            let rewritten_target = match edge.target.as_asset_id() {
-                Some(asset_id) if request.retired_asset_ids.contains(asset_id) => {
-                    RelationshipEndpoint::Asset(request.survivor_asset_id.clone())
-                }
-                _ => edge.target.clone(),
-            };
-            if rewritten_source == rewritten_target {
-                continue;
-            }
-            let triple = (edge.kind, rewritten_source, rewritten_target);
-            let coalesce_target = triple_index.get(&triple).and_then(|candidate_ids| {
-                candidate_ids.iter().find_map(|candidate_id| {
-                    let existing = rewritten_relationships.get(candidate_id)?;
-                    let additional = edge
-                        .evidence_refs
-                        .iter()
-                        .filter(|ev| !existing.evidence_refs.contains(*ev))
-                        .count();
-                    (existing.evidence_refs.len().saturating_add(additional)
-                        <= MAX_EVIDENCE_REFS_PER_EDGE)
-                        .then(|| candidate_id.clone())
-                })
-            });
-            match coalesce_target {
-                Some(target_edge_id) => {
-                    if let Some(existing) = rewritten_relationships.get_mut(&target_edge_id) {
-                        existing
-                            .evidence_refs
-                            .extend(edge.evidence_refs.iter().cloned());
-                        existing.observed_at_unix =
-                            existing.observed_at_unix.max(edge.observed_at_unix);
-                    }
-                }
-                None => {
-                    triple_index
-                        .entry(triple.clone())
-                        .or_default()
-                        .insert(edge.edge_id.clone());
-                    let (kind, source, target) = triple;
-                    rewritten_relationships.insert(
-                        edge.edge_id.clone(),
-                        Relationship {
-                            tenant_id: edge.tenant_id.clone(),
-                            edge_id: edge.edge_id.clone(),
-                            kind,
-                            source,
-                            target,
-                            evidence_refs: edge.evidence_refs.clone(),
-                            observed_at_unix: edge.observed_at_unix,
-                        },
-                    );
-                }
-            }
-        }
+        let (survivor_was_quarantined, involved_quarantined_assets) = state
+            .validate_merge_participants(
+                &request.survivor_asset_id,
+                &request.retired_asset_ids,
+                trusted_now,
+            )?;
+        let (final_survivor_aliases, carried_alias_ts) = state.compute_merged_aliases(
+            &request.survivor_asset_id,
+            &request.retired_asset_ids,
+            request.carry_aliases,
+            request.occurred_at_unix,
+        )?;
+        let rewritten_relationships = state
+            .rewrite_merge_relationships(&request.survivor_asset_id, &request.retired_asset_ids);
 
         // Determine whether any unresolved quarantine peer or overlapping authoritative alias
         // remains after retiring `request.retired_asset_ids`.
@@ -2893,223 +3229,29 @@ impl InventoryRepository for InMemoryInventoryStore {
             .collect();
 
         // Enforce verified merge adjudication whenever any involved asset is quarantined, and
-        // validate any supplied merge adjudication against replay and tenant safety authority.
+        // enforce fail-closed safety-profile reconciliation before committing merge mutations.
         state.prune_expired_adjudications(trusted_now);
-        let mut adjudications_to_consume: Vec<(String, String, u64)> = Vec::new();
-        let mut batch_seen_ids = BTreeSet::new();
-        let mut batch_seen_refs = BTreeSet::new();
-        let mut involved_quarantine_peers = BTreeSet::new();
-        for q_asset_id in &involved_quarantined_assets {
-            involved_quarantine_peers.extend(state.live_quarantine_peers(q_asset_id));
-        }
-        if !involved_quarantined_assets.is_empty() && request.merge_adjudication.is_none() {
-            return Err(InventoryError::AdjudicationConflict(
-                "merging quarantined assets requires a verified merge adjudication",
-            ));
-        }
-        if let Some(verified_merge) = &request.merge_adjudication {
-            let adj = verified_merge.adjudication();
-            if adj.tenant_id != request.tenant_id {
-                return Err(InventoryError::TenantMismatch);
-            }
-            if adj.survivor_asset_id != request.survivor_asset_id {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication survivor_asset_id does not match request",
-                ));
-            }
-            if adj.retired_asset_ids != request.retired_asset_ids {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication retired_asset_ids does not match request",
-                ));
-            }
-            if adj.acknowledged_quarantined_assets != involved_quarantined_assets {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication acknowledged_quarantined_assets does not match involved quarantined assets",
-                ));
-            }
-            if adj.acknowledged_quarantine_peers != involved_quarantine_peers {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication acknowledged_quarantine_peers does not match live quarantine peers",
-                ));
-            }
-            if !adjudication_window_valid(adj.issued_at_unix, adj.expires_at_unix, trusted_now) {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication is outside its valid time window",
-                ));
-            }
-            if state
-                .consumed_adjudication_ids
-                .contains_key(&adj.approval_id)
-            {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication approval_id was already consumed",
-                ));
-            }
-            if state
-                .consumed_adjudication_auth_refs
-                .contains_key(verified_merge.auth_evidence_ref())
-            {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication auth_evidence_ref was already consumed",
-                ));
-            }
-            if adj.requested_by != actor_principal {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication requested_by does not match authenticated actor",
-                ));
-            }
-            if adj.approver == actor_principal {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication approver must differ from actor",
-                ));
-            }
-            if !state.tenant_safety_authorities.contains(&adj.approver) {
-                return Err(InventoryError::AdjudicationConflict(
-                    "merge adjudication approver is not a current tenant safety authority",
-                ));
-            }
-            batch_seen_ids.insert(adj.approval_id.clone());
-            batch_seen_refs.insert(verified_merge.auth_evidence_ref().to_owned());
-            adjudications_to_consume.push((
-                adj.approval_id.clone(),
-                verified_merge.auth_evidence_ref().to_owned(),
-                adj.expires_at_unix,
-            ));
-        }
-
-        // Enforce fail-closed safety-profile reconciliation before committing merge mutations.
-        let mut next_survivor_profile_revision: Option<u64> = None;
-        let reconciled_profile_update: Option<(DeviceSafetyProfile, String)> = if let Some(
-            reconciliation,
-        ) =
-            request.safety_reconciliation
-        {
-            reconciliation.reconciled_profile.validate()?;
-            if reconciliation.reconciled_profile.tenant_id != request.tenant_id {
-                return Err(InventoryError::TenantMismatch);
-            }
-            if reconciliation.reconciled_profile.asset_id != request.survivor_asset_id {
-                return Err(InventoryError::InvalidField {
-                    field: "merge.safety_reconciliation.reconciled_profile.asset_id",
-                    detail: "reconciled profile asset_id must match survivor_asset_id",
-                });
-            }
-            let reconciled_digest = reconciliation.reconciled_profile.canonical_digest()?;
-            let mut involved_assets = request.retired_asset_ids.clone();
-            involved_assets.insert(request.survivor_asset_id.clone());
-
-            let mut adjudicated_assets = BTreeSet::new();
-            let mut approver_summary = Vec::new();
-            for verified in &reconciliation.adjudications {
-                let adj = verified.adjudication();
-                if !involved_assets.contains(&adj.asset_id) {
-                    return Err(InventoryError::AdjudicationConflict(
-                        "merge safety adjudication references an asset not involved in the merge",
-                    ));
-                }
-                if !adjudicated_assets.insert(adj.asset_id.clone()) {
-                    return Err(InventoryError::AdjudicationConflict(
-                        "duplicate safety profile adjudication for the same asset in merge reconciliation",
-                    ));
-                }
-                let existing = state.safety_profiles.get(&adj.asset_id);
-                let existing_rev = state
-                    .safety_profile_revisions
-                    .get(&adj.asset_id)
-                    .copied()
-                    .unwrap_or(0);
-                state.validate_verified_profile_adjudication(
-                    &request.tenant_id,
-                    &adj.asset_id,
-                    existing,
-                    existing_rev,
-                    &reconciliation.reconciled_profile,
-                    reconciled_digest,
-                    &actor_principal,
-                    trusted_now,
-                    &batch_seen_ids,
-                    &batch_seen_refs,
-                    verified,
-                )?;
-                batch_seen_ids.insert(adj.approval_id.clone());
-                batch_seen_refs.insert(verified.auth_evidence_ref().to_owned());
-                adjudications_to_consume.push((
-                    adj.approval_id.clone(),
-                    verified.auth_evidence_ref().to_owned(),
-                    adj.expires_at_unix,
-                ));
-                approver_summary.push(format!("{}={}", adj.asset_id, adj.approver));
-            }
-            for asset_id in &involved_assets {
-                let existing = state.safety_profiles.get(asset_id);
-                if safety_profile_update_requires_adjudication(
-                    existing,
-                    &reconciliation.reconciled_profile,
-                ) && !adjudicated_assets.contains(asset_id)
-                {
-                    return Err(InventoryError::AdjudicationConflict(
-                        "merge safety reconciliation requires verified adjudication for every involved asset whose safety posture is initialized or relaxed",
-                    ));
-                }
-            }
-            let current_survivor_rev = state
-                .safety_profile_revisions
-                .get(&request.survivor_asset_id)
-                .copied()
-                .unwrap_or(0);
-            let bumped_rev =
-                current_survivor_rev
-                    .checked_add(1)
-                    .ok_or(InventoryError::LimitExceeded {
-                        limit: "asset.safety_profile_revision",
-                        max: usize::MAX,
-                        found: usize::MAX,
-                    })?;
-            next_survivor_profile_revision = Some(bumped_rev);
-
-            let old_survivor_crit = state
-                .safety_profiles
-                .get(&request.survivor_asset_id)
-                .map_or(DeviceCriticality::Unknown, |p| p.criticality);
-            let detail = if approver_summary.is_empty() {
-                format!(
-                    "merge safety profile reconciled {} -> {} by {actor_principal}: {}",
-                    old_survivor_crit.as_str(),
-                    reconciliation.reconciled_profile.criticality.as_str(),
-                    request.reason
-                )
-            } else {
-                format!(
-                    "merge safety profile reconciled {} -> {} by {actor_principal} (adjudications: {}): {}",
-                    old_survivor_crit.as_str(),
-                    reconciliation.reconciled_profile.criticality.as_str(),
-                    approver_summary.join(", "),
-                    request.reason
-                )
-            };
-            Some((reconciliation.reconciled_profile, detail))
-        } else {
-            let survivor_profile = state.safety_profiles.get(&request.survivor_asset_id);
-            for retired_id in &request.retired_asset_ids {
-                let retired_profile = state.safety_profiles.get(retired_id);
-                match (survivor_profile, retired_profile) {
-                    (None, None) => {}
-                    (Some(_), None) | (None, Some(_)) => {
-                        return Err(InventoryError::AdjudicationConflict(
-                            "merging profiled and unprofiled assets requires explicit safety_reconciliation",
-                        ));
-                    }
-                    (Some(surv), Some(ret)) => {
-                        if safety_profile_update_requires_adjudication(Some(ret), surv) {
-                            return Err(InventoryError::AdjudicationConflict(
-                                "merge survivor safety profile does not strictly dominate retired asset safety profile; explicit safety_reconciliation required",
-                            ));
-                        }
-                    }
-                }
-            }
-            None
-        };
+        let mut replay_batch = MergeAdjudicationReplayBatch::default();
+        state.validate_merge_quarantine_adjudication(
+            &request,
+            &actor_principal,
+            &involved_quarantined_assets,
+            trusted_now,
+            &mut replay_batch,
+        )?;
+        let reconciled_profile_update = state.prepare_merge_safety_reconciliation(
+            &request.tenant_id,
+            &request.survivor_asset_id,
+            &request.retired_asset_ids,
+            &actor_principal,
+            trusted_now,
+            &request.reason,
+            request.safety_reconciliation,
+            &mut replay_batch.seen_ids,
+            &mut replay_batch.seen_refs,
+            &mut replay_batch.to_consume,
+        )?;
+        let adjudications_to_consume = replay_batch.to_consume;
 
         state.check_consumed_adjudications_capacity(adjudications_to_consume.len())?;
 
@@ -3265,15 +3407,13 @@ impl InventoryRepository for InMemoryInventoryStore {
             request.reason.clone(),
             request.retired_asset_ids,
         )?;
-        if let Some((reconciled_profile, safety_detail)) = reconciled_profile_update {
+        if let Some((reconciled_profile, bumped_rev, safety_detail)) = reconciled_profile_update {
             state
                 .safety_profiles
                 .insert(request.survivor_asset_id.clone(), reconciled_profile);
-            if let Some(bumped_rev) = next_survivor_profile_revision {
-                state
-                    .safety_profile_revisions
-                    .insert(request.survivor_asset_id.clone(), bumped_rev);
-            }
+            state
+                .safety_profile_revisions
+                .insert(request.survivor_asset_id.clone(), bumped_rev);
             state.record_history(
                 &request.survivor_asset_id,
                 IdentityHistoryAction::SafetyProfileUpdated,
@@ -4390,12 +4530,6 @@ impl InventoryRepository for InMemoryInventoryStore {
             inner.observed_at_unix,
             "safety_assertion.observed_at_unix",
         )?;
-        if inner.expires_at_unix <= inner.observed_at_unix {
-            return Err(InventoryError::InvalidField {
-                field: "safety_assertion.expires_at_unix",
-                detail: "expires_at_unix must be strictly greater than observed_at_unix",
-            });
-        }
         if inner.expires_at_unix <= trusted_now {
             return Err(InventoryError::InvalidField {
                 field: "safety_assertion.expires_at_unix",
@@ -4426,7 +4560,10 @@ impl InventoryRepository for InMemoryInventoryStore {
                 || profile
                     .required_additional_sources
                     .get(&inner.source_id)
-                    .is_some_and(|issuers| issuers.contains(&inner.issuer))
+                    .is_some_and(|policy| {
+                        policy.authorized_issuers.contains(&inner.issuer)
+                            && policy.permitted_properties.contains(&inner.property)
+                    })
                 || state.tenant_safety_authorities.contains(&inner.issuer)
         } else {
             state.tenant_safety_authorities.contains(&inner.issuer)
@@ -4537,6 +4674,145 @@ impl InventoryRepository for InMemoryInventoryStore {
 
         entries.insert(key, assertion);
         Ok(())
+    }
+
+    fn clear_safety_assertion(
+        &mut self,
+        request: ClearSafetyAssertionRequest,
+    ) -> Result<VerifiedSafetyAssertion, InventoryError> {
+        Self::require_non_nil_tenant(&request.tenant_id)?;
+        if request.actor.tenant_id() != &request.tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        let actor_principal = request.actor.principal().clone();
+        validate_printable_bounded(&request.reason, "clear_safety_assertion.reason")?;
+        self.validate_not_future_skewed(
+            request.occurred_at_unix,
+            "clear_safety_assertion.occurred_at_unix",
+        )?;
+        let trusted_now = self.clock.now_unix();
+        let Some(state) = self.tenants.get_mut(&request.tenant_id) else {
+            return Err(InventoryError::AssetNotFound(request.asset_id.to_string()));
+        };
+        let Some(asset_view) = state.assets.get(&request.asset_id) else {
+            return Err(InventoryError::AssetNotFound(request.asset_id.to_string()));
+        };
+        match asset_view.lifecycle_state() {
+            AssetLifecycleState::Active | AssetLifecycleState::Quarantined => {}
+            AssetLifecycleState::Retired
+            | AssetLifecycleState::Cloned
+            | AssetLifecycleState::Reimaged => {
+                return Err(InventoryError::AssetInactive(request.asset_id.to_string()));
+            }
+        }
+        state.prune_expired_adjudications(trusted_now);
+
+        let verified = &request.adjudication;
+        let adj = verified.adjudication();
+        if adj.tenant_id != request.tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        if adj.asset_id != request.asset_id {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety assertion clearance adjudication asset_id does not match target asset",
+            ));
+        }
+        if !adjudication_window_valid(adj.issued_at_unix, adj.expires_at_unix, trusted_now) {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety assertion clearance adjudication is outside its valid time window",
+            ));
+        }
+        if state
+            .consumed_adjudication_ids
+            .contains_key(&adj.approval_id)
+        {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety assertion clearance adjudication approval_id was already consumed",
+            ));
+        }
+        if state
+            .consumed_adjudication_auth_refs
+            .contains_key(verified.auth_evidence_ref())
+        {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety assertion clearance adjudication auth_evidence_ref was already consumed",
+            ));
+        }
+        if adj.requested_by != actor_principal {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety assertion clearance adjudication requested_by does not match authenticated actor",
+            ));
+        }
+        if !state.tenant_safety_authorities.contains(&adj.approver) {
+            return Err(InventoryError::AdjudicationConflict(
+                "safety assertion clearance adjudication approver is not a current tenant safety authority",
+            ));
+        }
+
+        let key: SafetyAssertionKey = (adj.property, adj.issuer.clone(), adj.source_id.clone());
+        let Some(stored) = state
+            .safety_assertions
+            .get(&request.asset_id)
+            .and_then(|entries| entries.get(&key))
+        else {
+            return Err(InventoryError::AdjudicationConflict(
+                "no retained safety veto matches the adjudicated assertion key",
+            ));
+        };
+        let stored_inner = stored.assertion();
+        if stored_inner.expires_at_unix <= trusted_now {
+            return Err(InventoryError::AdjudicationConflict(
+                "retained safety assertion is already expired at trusted clock",
+            ));
+        }
+        if stored_inner.value != adj.expected_value
+            || stored_inner.observed_at_unix != adj.expected_observed_at_unix
+        {
+            return Err(InventoryError::AdjudicationConflict(
+                "retained safety assertion does not match adjudicated value or observed_at_unix",
+            ));
+        }
+        let removed = stored.clone();
+
+        state.check_consumed_adjudications_capacity(1)?;
+        state.check_safety_outbox_capacity(1)?;
+        state.check_seq_capacity(2)?;
+
+        let detail = format!(
+            "safety assertion veto cleared for ({}, {}, {}) by {actor_principal} (adjudicated by {} [{}], hazard_resolved={}: {}): {}",
+            adj.property.as_str(),
+            adj.issuer,
+            adj.source_id,
+            adj.approver,
+            verified.auth_evidence_ref(),
+            adj.hazard_resolved_evidence_ref,
+            adj.justification,
+            request.reason
+        );
+        state.consume_adjudication(
+            &adj.approval_id,
+            verified.auth_evidence_ref(),
+            adj.expires_at_unix,
+        );
+        if let Some(entries) = state.safety_assertions.get_mut(&request.asset_id) {
+            entries.remove(&key);
+        }
+        state.record_history(
+            &request.asset_id,
+            IdentityHistoryAction::SafetyAssertionCleared,
+            actor_principal,
+            request.occurred_at_unix,
+            detail.clone(),
+            BTreeSet::new(),
+        )?;
+        state.emit_event_safety_bounded(
+            &request.tenant_id,
+            InventoryDomainEventKind::SafetyAssertionCleared,
+            Some(request.asset_id),
+            request.occurred_at_unix,
+            detail,
+        )?;
+        Ok(removed)
     }
 
     fn safety_assertions(

@@ -3265,16 +3265,54 @@ fn alias_value_canonicalization_strict_validation_and_interval_edges() -> TestRe
         ));
     }
 
-    // 5. Thumbprint canonicalization & invalid guards
+    // 5. Thumbprint canonicalization & invalid guards: one canonical `sha256:<64-lower-hex>` form
+    let hex_64_upper = "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB";
+    let hex_64_lower = "aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb";
+    let expected_canonical = format!("sha256:{hex_64_lower}");
     assert_eq!(
-        ExternalIdAlias::canonicalize_value("device-cert-thumbprint", "SHA256:AABBCCDD")?,
-        "sha256:aabbccdd"
+        ExternalIdAlias::canonicalize_value(
+            "device-cert-thumbprint",
+            &format!("SHA256:{hex_64_upper}"),
+        )?,
+        expected_canonical
     );
     assert_eq!(
-        ExternalIdAlias::canonicalize_value("tpm-ek-sha256", "DEADBEEF")?,
-        "deadbeef"
+        ExternalIdAlias::canonicalize_value("device-cert-thumbprint", hex_64_upper)?,
+        expected_canonical
     );
-    for bad_tp in ["sha256:", "abc", "sha256:zzzz"] {
+    assert_eq!(
+        ExternalIdAlias::canonicalize_value("tpm-ek-sha256", hex_64_lower)?,
+        expected_canonical
+    );
+    // Unprefixed raw 64-hex fails `ExternalIdAlias::validate()` because canonical form requires `sha256:`.
+    let unprefixed_tp = raw_weak_alias("device-cert-thumbprint", hex_64_lower);
+    assert!(matches!(
+        unprefixed_tp.validate(),
+        Err(InventoryError::InvalidField {
+            field: "alias.value",
+            ..
+        })
+    ));
+    // Canonical `sha256:<64-lower-hex>` passes validation and matches collision_key.
+    let canonical_tp = raw_weak_alias("device-cert-thumbprint", &expected_canonical);
+    canonical_tp.validate()?;
+    assert_eq!(
+        canonical_tp.collision_key(),
+        AliasCollisionKey::IssuerRealm {
+            issuer: "dhcp-sensor".to_owned(),
+            realm: "campus-east".to_owned(),
+            namespace: "device-cert-thumbprint".to_owned(),
+            value: expected_canonical,
+        }
+    );
+    for bad_tp in [
+        "sha256:",
+        "abc",
+        "sha256:aabbccdd",
+        "deadbeef",
+        "sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "sha256:aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb00",
+    ] {
         assert!(matches!(
             ExternalIdAlias::canonicalize_value("device-cert-thumbprint", bad_tp),
             Err(InventoryError::InvalidField {

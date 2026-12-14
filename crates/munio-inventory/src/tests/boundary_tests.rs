@@ -1,19 +1,53 @@
 use super::*;
 
-#[test]
-fn edge_cases_validation_and_error_paths() -> TestResult {
-    use crate::AssetQueryView;
-    use crate::graph::{evaluate_dynamic_group, evaluate_saved_query};
+fn seed_two_host_store(
+    t1: &TenantId,
+    t2: &TenantId,
+    actor: &PrincipalId,
+    now: u64,
+) -> Result<(InMemoryInventoryStore, AssetId, AssetId, AssetId), Box<dyn std::error::Error>> {
+    let (_clock, mut store) = clocked_store(now + 20);
+    let a1 = asset_id(0x71)?;
+    let a2 = asset_id(0x72)?;
+    let a_other = asset_id(0x73)?;
+    let _ = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a1.clone(),
+        display_name: "Host One".to_owned(),
+        hostname: Some("h1.hospital.example".to_owned()),
+        aliases: vec![auth_alias("h1-tpm", now, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    let _ = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t1.clone(),
+        proposed_asset_id: a2.clone(),
+        display_name: "Host Two".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias("h2-tpm", now, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    let _ = store.correlate_or_register_asset(AssetObservationRequest {
+        tenant_id: t2.clone(),
+        proposed_asset_id: a_other.clone(),
+        display_name: "Other Tenant Host".to_owned(),
+        hostname: None,
+        aliases: vec![auth_alias_for(t2, "other-tpm", now, None)?],
+        actor: actor.clone(),
+        observed_at_unix: now,
+    })?;
+    Ok((store, a1, a2, a_other))
+}
 
+#[test]
+fn opengraph_validation_and_error_matrix() -> TestResult {
     let t1 = tenant_a()?;
     let t2 = tenant_b()?;
-    let missing_tenant = TenantId::parse("33333333-3333-4333-8333-333333333333")?;
-    let empty_grp_tenant = TenantId::parse("44444444-4444-4444-8444-444444444444")?;
     let nil_t = TenantId::nil();
-    let actor = principal("auditor@hospital.example")?;
     let now = 1_796_206_400u64; // 2026-12-02T10:13:20Z
 
-    // 1. OpenGraph export/import validation and error matrix
+    // OpenGraph export/import validation and error matrix
     let empty_doc = OpenGraphDocument {
         tenant_id: nil_t.clone(),
         nodes: Vec::new(),
@@ -153,8 +187,21 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
             "expected OpenGraph import rejection for {raw}"
         );
     }
+    Ok(())
+}
 
-    // 2. SavedQuery and DynamicGroup direct validation, cross-tenant, depth, scan, non-match, and truncation
+#[test]
+fn query_and_group_validation_depth_scan_and_truncation() -> TestResult {
+    use crate::AssetQueryView;
+    use crate::graph::{evaluate_dynamic_group, evaluate_saved_query};
+
+    let t1 = tenant_a()?;
+    let t2 = tenant_b()?;
+    let nil_t = TenantId::nil();
+    let actor = principal("auditor@hospital.example")?;
+    let now = 1_796_206_400u64;
+
+    // SavedQuery and DynamicGroup direct validation, cross-tenant, depth, scan, non-match, and truncation
     let bad_q = SavedQuery {
         tenant_id: nil_t.clone(),
         query_id: "q-nil".to_owned(),
@@ -164,37 +211,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
     };
     assert!(matches!(bad_q.validate(), Err(InventoryError::NilTenant)));
 
-    let (_clock, mut store) = clocked_store(now + 20);
-    let a1 = asset_id(0x71)?;
-    let a2 = asset_id(0x72)?;
-    let a_other = asset_id(0x73)?;
-    let _ = store.correlate_or_register_asset(AssetObservationRequest {
-        tenant_id: t1.clone(),
-        proposed_asset_id: a1.clone(),
-        display_name: "Host One".to_owned(),
-        hostname: Some("h1.hospital.example".to_owned()),
-        aliases: vec![auth_alias("h1-tpm", now, None)?],
-        actor: actor.clone(),
-        observed_at_unix: now,
-    })?;
-    let _ = store.correlate_or_register_asset(AssetObservationRequest {
-        tenant_id: t1.clone(),
-        proposed_asset_id: a2.clone(),
-        display_name: "Host Two".to_owned(),
-        hostname: None,
-        aliases: vec![auth_alias("h2-tpm", now, None)?],
-        actor: actor.clone(),
-        observed_at_unix: now,
-    })?;
-    let _ = store.correlate_or_register_asset(AssetObservationRequest {
-        tenant_id: t2.clone(),
-        proposed_asset_id: a_other.clone(),
-        display_name: "Other Tenant Host".to_owned(),
-        hostname: None,
-        aliases: vec![auth_alias_for(&t2, "other-tpm", now, None)?],
-        actor: actor.clone(),
-        observed_at_unix: now,
-    })?;
+    let (store, a1, a2, a_other) = seed_two_host_store(&t1, &t2, &actor, now)?;
     let asset_t1_1 = store.get_asset_view(&t1, &a1)?.ok_or("missing a1")?;
     let asset_t1_2 = store.get_asset_view(&t1, &a2)?.ok_or("missing a2")?;
     let asset_t2 = store
@@ -277,8 +294,19 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
     grp.predicate = QueryPredicate::LifecycleEquals(AssetLifecycleState::Retired);
     let non_match_diff = evaluate_dynamic_group(&grp, &views, &BTreeSet::new(), now, 300)?;
     assert!(non_match_diff.members.is_empty());
+    Ok(())
+}
 
-    // 3. Snapshot validation, leap-year calendar edge cases, and evidence asset_id mismatch
+#[test]
+fn snapshot_validation_calendar_edges_and_evidence_mismatch() -> TestResult {
+    let t1 = tenant_a()?;
+    let t2 = tenant_b()?;
+    let actor = principal("auditor@hospital.example")?;
+    let now = 1_796_206_400u64;
+    let (store, a1, a2, _a_other) = seed_two_host_store(&t1, &t2, &actor, now)?;
+    let asset_t1_2 = store.get_asset_view(&t1, &a2)?.ok_or("missing a2")?;
+
+    // Snapshot validation, leap-year calendar edge cases, and evidence asset_id mismatch
     assert!(
         BootChainFacts {
             uefi_enabled: true,
@@ -411,8 +439,29 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
         &verifier,
     )?;
     assert_eq!(ocsf_no_host.manifest.class_uid, Some(5001));
+    Ok(())
+}
 
-    // 4. Repository error paths (unknown tenants/assets, quarantined/inactive guards, merge/split/reconcile edges)
+#[test]
+fn repository_error_matrix_inactive_quarantine_and_bidi_guards() -> TestResult {
+    let t1 = tenant_a()?;
+    let t2 = tenant_b()?;
+    let missing_tenant = TenantId::parse("33333333-3333-4333-8333-333333333333")?;
+    let empty_grp_tenant = TenantId::parse("44444444-4444-4444-8444-444444444444")?;
+    let actor = principal("auditor@hospital.example")?;
+    let now = 1_796_206_400u64;
+    let (mut store, a1, a2, _a_other) = seed_two_host_store(&t1, &t2, &actor, now)?;
+    let snap_a2 = auth_snapshot(sample_snapshot(
+        t1.clone(),
+        a2.clone(),
+        "snap-a2",
+        "2026-12-02T10:13:20Z",
+        now,
+        "linux",
+        Vec::new(),
+    )?)?;
+
+    // Repository error paths (unknown tenants/assets, quarantined/inactive guards, merge/split/reconcile edges)
     let missing_asset = asset_id(0x79)?;
     assert!(matches!(
         store.reconcile_lifecycle_event(LifecycleReconciliationRequest {
@@ -678,6 +727,15 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
         }),
         Err(InventoryError::AssetQuarantined(_))
     ));
+    let snap_a1 = auth_snapshot(sample_snapshot(
+        t1.clone(),
+        a1.clone(),
+        "snap-a1-quarantined",
+        "2026-12-02T10:13:20Z",
+        now,
+        "linux",
+        Vec::new(),
+    )?)?;
     assert!(matches!(
         store.ingest_snapshot(snap_a1),
         Err(InventoryError::AssetQuarantined(_))
@@ -882,7 +940,7 @@ fn edge_cases_validation_and_error_paths() -> TestResult {
 }
 
 #[test]
-fn exact_boundary_and_mutation_guards() -> TestResult {
+fn graph_and_query_governor_exact_limit_boundaries() -> TestResult {
     let tenant = tenant_a()?;
     let actor = principal("operator@hospital.example")?;
     let a1 = asset_id(1)?;
@@ -1104,6 +1162,28 @@ fn exact_boundary_and_mutation_guards() -> TestResult {
     // scanned never equals limit — wait: when scanned starts at 0 and increments by 1:
     // with views.len() == 1 and limit == 1, scanned == 1: `1 == 1` wrongly rejects!).
     // That's why we MUST also test views.len() == max_nodes_scanned (already tested above: 3 == 3)!
+    Ok(())
+}
+
+#[test]
+fn identity_and_alias_exact_capacity_boundaries() -> TestResult {
+    let tenant = tenant_a()?;
+    let actor = principal("operator@hospital.example")?;
+    let a1 = asset_id(1)?;
+    let a2 = asset_id(2)?;
+    let a3 = asset_id(3)?;
+    let (_clock, mut store) = clocked_store(500);
+    for (idx, aid) in [(1_u8, a1.clone()), (2_u8, a2), (3_u8, a3)] {
+        store.correlate_or_register_asset(AssetObservationRequest {
+            tenant_id: tenant.clone(),
+            proposed_asset_id: aid,
+            display_name: format!("Node {idx}"),
+            hostname: None,
+            aliases: vec![auth_alias(&format!("cert-q-{idx}"), 100, None)?],
+            actor: actor.clone(),
+            observed_at_unix: 200,
+        })?;
+    }
 
     // 3. identity.rs exact boundaries & has_active_authoritative_alias guards.
     let zero_len_valid_alias = raw_auth_alias("cert-zero-win", 500, Some(500));
@@ -1151,6 +1231,10 @@ fn exact_boundary_and_mutation_guards() -> TestResult {
         (
             InventoryDomainEventKind::SafetyProfileChanged,
             "safety_profile.changed",
+        ),
+        (
+            InventoryDomainEventKind::SafetyAssertionCleared,
+            "safety_assertion.cleared",
         ),
         (
             InventoryDomainEventKind::InventoryChanged,
@@ -1309,8 +1393,16 @@ fn exact_boundary_and_mutation_guards() -> TestResult {
         safety_reconciliation: None,
     })?;
     assert_eq!(merged.aliases.len(), MAX_ALIASES_PER_ASSET);
+    Ok(())
+}
 
-    // 5. safety.rs exact ceilings & exact expiry boundaries.
+#[test]
+fn safety_profile_assertion_and_override_exact_boundaries() -> TestResult {
+    let tenant = tenant_a()?;
+    let actor = principal("operator@hospital.example")?;
+    let a3 = asset_id(3)?;
+
+    // safety.rs exact ceilings & exact expiry boundaries.
     let mut exact_profile = sample_profile(
         tenant.clone(),
         a3.clone(),
@@ -1325,7 +1417,12 @@ fn exact_boundary_and_mutation_guards() -> TestResult {
         .map(|i| format!("excl-{i:03}"))
         .collect();
     exact_profile.required_additional_sources = (0..MAX_ADDITIONAL_SOURCES)
-        .map(|i| (format!("src-{i:02}"), BTreeSet::from([actor.clone()])))
+        .map(|i| {
+            (
+                format!("src-{i:02}"),
+                additional_source_policy([actor.clone()], [SafetyProperty::ServiceHealth]),
+            )
+        })
         .collect();
     exact_profile.validate()?;
 
@@ -1372,8 +1469,15 @@ fn exact_boundary_and_mutation_guards() -> TestResult {
         &[],
         1_500
     ));
+    Ok(())
+}
 
-    // 6. snapshot.rs: SoftwareItem::validate error path, evaluate_freshness exact boundaries,
+#[test]
+fn snapshot_and_rfc3339_exact_limit_boundaries() -> TestResult {
+    let tenant = tenant_a()?;
+    let a3 = asset_id(3)?;
+
+    // snapshot.rs: SoftwareItem::validate error path, evaluate_freshness exact boundaries,
     //    MAX_SOFTWARE_ITEMS exact, MAX_EVIDENCE_SIGNATURE_B64_BYTES exact & +2,
     //    parse_rfc3339_utc_seconds & is_leap_year boundaries.
     let mut bad_sw = sample_software("openssl");
@@ -1504,10 +1608,9 @@ fn exact_boundary_and_mutation_guards() -> TestResult {
 }
 
 #[test]
-fn mutation_boundary_and_quarantine_edge_invariants() -> TestResult {
+fn wire_id_page_request_issuer_cap_and_signature_size_boundaries() -> TestResult {
     let t = tenant_a()?;
     let actor = principal("auditor@hospital.example")?;
-    let now = 1_797_080_000_u64;
 
     // 1. RelationshipEndpoint::node_kind and exact 256/257-byte wire id boundaries.
     let a_ep = asset_id(0x80)?;
@@ -1613,8 +1716,13 @@ fn mutation_boundary_and_quarantine_edge_invariants() -> TestResult {
     let mut p_ok = base_profile.clone();
     p_ok.authorized_service_health_issuers = issuers_at_cap.clone();
     p_ok.authorized_redundancy_issuers = issuers_at_cap.clone();
-    p_ok.required_additional_sources
-        .insert("biomed-cap".to_owned(), issuers_at_cap);
+    p_ok.required_additional_sources.insert(
+        "biomed-cap".to_owned(),
+        AdditionalSourcePolicy {
+            authorized_issuers: issuers_at_cap,
+            permitted_properties: BTreeSet::from([SafetyProperty::ServiceHealth]),
+        },
+    );
     assert_eq!(p_ok.validate(), Ok(()));
 
     let mut p_bad_health = base_profile.clone();
@@ -1638,9 +1746,13 @@ fn mutation_boundary_and_quarantine_edge_invariants() -> TestResult {
     ));
 
     let mut p_bad_add = base_profile;
-    p_bad_add
-        .required_additional_sources
-        .insert("biomed-over".to_owned(), issuers_over_cap);
+    p_bad_add.required_additional_sources.insert(
+        "biomed-over".to_owned(),
+        AdditionalSourcePolicy {
+            authorized_issuers: issuers_over_cap,
+            permitted_properties: BTreeSet::from([SafetyProperty::ServiceHealth]),
+        },
+    );
     assert!(matches!(
         p_bad_add.validate(),
         Err(InventoryError::LimitExceeded {
@@ -1665,8 +1777,16 @@ fn mutation_boundary_and_quarantine_edge_invariants() -> TestResult {
             ..
         })
     ));
+    Ok(())
+}
 
-    // 5. Merge of already-quarantined survivor preserves original quarantine_reason without
+#[test]
+fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResult {
+    let t = tenant_a()?;
+    let actor = principal("auditor@hospital.example")?;
+    let now = 1_797_080_000_u64;
+
+    // Merge of already-quarantined survivor preserves original quarantine_reason without
     //    emitting duplicate AssetQuarantined events when no new collision occurs.
     let (_clock, mut store) = clocked_store(now + 200);
     let a_surv = asset_id(0x82)?;
@@ -1972,8 +2092,17 @@ fn mutation_boundary_and_quarantine_edge_invariants() -> TestResult {
         BTreeSet::from([a_clr_peer]),
     )?;
     assert_eq!(cleared.lifecycle_state, AssetLifecycleState::Active);
+    Ok(())
+}
 
-    // 7. Edge pagination deduplicates shared source node in page_nodes budget:
+#[test]
+fn opengraph_edge_pagination_deduplicates_shared_endpoints() -> TestResult {
+    let t = tenant_a()?;
+    let actor = principal("auditor@hospital.example")?;
+    let now = 1_797_080_000_u64;
+    let a_exp_src = asset_id(0x88)?;
+
+    // Edge pagination deduplicates shared source node in page_nodes budget:
     //    2 edges sharing the same source span 3 nodes and MUST fit in max_nodes=3, max_edges=2.
     let (_og_clock, mut og_store) = clocked_store(now);
     og_store.correlate_or_register_asset(AssetObservationRequest {
@@ -2697,7 +2826,7 @@ fn safety_veto_freshness_holds_for_future_and_aged_assertions() -> TestResult {
         value: SafetyValue::Unknown,
         issuer: owner.clone(),
         source_id: "ehr-bed-feed".to_owned(),
-        observed_at_unix: now - MAX_ASSERTION_AGE_SECS - 10,
+        observed_at_unix: now - p_t1_a1.max_assertion_age_secs - 10,
         expires_at_unix: now + 120,
     })?;
     assert!(aged_unknown.is_fresh_for(&p_t1_a1, now));

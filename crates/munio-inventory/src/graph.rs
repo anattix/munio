@@ -1039,24 +1039,24 @@ impl QueryPredicate {
     /// predicates, or [`InventoryError::QueryGovernorExceeded`] if depth or total node count
     /// exceeds the configured governor ceilings.
     pub fn validate_bounds(&self, limits: &QueryGovernorLimits) -> Result<(), InventoryError> {
-        let mut node_count = 0usize;
+        if limits.max_predicate_depth == 0 {
+            return Err(InventoryError::QueryGovernorExceeded {
+                metric: "predicate_depth",
+                limit: 0,
+                observed: 1,
+            });
+        }
+        if limits.max_predicate_nodes == 0 {
+            return Err(InventoryError::QueryGovernorExceeded {
+                metric: "predicate_nodes",
+                limit: 0,
+                observed: 1,
+            });
+        }
+        let mut visited_nodes = 0usize;
         let mut stack: Vec<(&Self, usize)> = vec![(self, 1)];
         while let Some((node, current_depth)) = stack.pop() {
-            if current_depth > limits.max_predicate_depth {
-                return Err(InventoryError::QueryGovernorExceeded {
-                    metric: "predicate_depth",
-                    limit: limits.max_predicate_depth,
-                    observed: current_depth,
-                });
-            }
-            node_count = node_count.saturating_add(1);
-            if node_count > limits.max_predicate_nodes {
-                return Err(InventoryError::QueryGovernorExceeded {
-                    metric: "predicate_nodes",
-                    limit: limits.max_predicate_nodes,
-                    observed: node_count,
-                });
-            }
+            visited_nodes = visited_nodes.saturating_add(1);
             let next_depth = current_depth.saturating_add(1);
             match node {
                 Self::CriticalityEquals(_)
@@ -1065,29 +1065,61 @@ impl QueryPredicate {
                 | Self::SoftwareProductPresent(_)
                 | Self::HasRelationshipKind(_)
                 | Self::FreshnessEquals(_) => {}
-                Self::And(children) => {
+                Self::And(children) | Self::Or(children) => {
                     if children.is_empty() {
+                        let field = if matches!(node, Self::And(_)) {
+                            "query_predicate.and"
+                        } else {
+                            "query_predicate.or"
+                        };
                         return Err(InventoryError::InvalidField {
-                            field: "query_predicate.and",
+                            field,
                             detail: "boolean combinator must contain at least one child predicate",
+                        });
+                    }
+                    if next_depth > limits.max_predicate_depth {
+                        return Err(InventoryError::QueryGovernorExceeded {
+                            metric: "predicate_depth",
+                            limit: limits.max_predicate_depth,
+                            observed: next_depth,
+                        });
+                    }
+                    let projected = visited_nodes
+                        .checked_add(stack.len())
+                        .and_then(|total| total.checked_add(children.len()));
+                    let total_nodes = projected.unwrap_or(usize::MAX);
+                    if total_nodes > limits.max_predicate_nodes {
+                        return Err(InventoryError::QueryGovernorExceeded {
+                            metric: "predicate_nodes",
+                            limit: limits.max_predicate_nodes,
+                            observed: total_nodes,
                         });
                     }
                     for child in children {
                         stack.push((child, next_depth));
                     }
                 }
-                Self::Or(children) => {
-                    if children.is_empty() {
-                        return Err(InventoryError::InvalidField {
-                            field: "query_predicate.or",
-                            detail: "boolean combinator must contain at least one child predicate",
+                Self::Not(inner) => {
+                    if next_depth > limits.max_predicate_depth {
+                        return Err(InventoryError::QueryGovernorExceeded {
+                            metric: "predicate_depth",
+                            limit: limits.max_predicate_depth,
+                            observed: next_depth,
                         });
                     }
-                    for child in children {
-                        stack.push((child, next_depth));
+                    let projected = visited_nodes
+                        .checked_add(stack.len())
+                        .and_then(|total| total.checked_add(1));
+                    let total_nodes = projected.unwrap_or(usize::MAX);
+                    if total_nodes > limits.max_predicate_nodes {
+                        return Err(InventoryError::QueryGovernorExceeded {
+                            metric: "predicate_nodes",
+                            limit: limits.max_predicate_nodes,
+                            observed: total_nodes,
+                        });
                     }
+                    stack.push((inner, next_depth));
                 }
-                Self::Not(inner) => stack.push((inner, next_depth)),
             }
         }
         Ok(())

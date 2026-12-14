@@ -1859,3 +1859,137 @@ fn opengraph_import_rejects_oversized_payload_before_json_parsing() -> TestResul
     ));
     Ok(())
 }
+
+#[test]
+fn predicate_validation_enforces_node_budget_before_enqueueing_wide_children() -> TestResult {
+    let t = tenant_a()?;
+    let leaf = QueryPredicate::LifecycleEquals(AssetLifecycleState::Active);
+
+    // Zero depth or zero node budget fails closed before traversing any node.
+    let zero_depth = SavedQuery {
+        tenant_id: t.clone(),
+        query_id: "q-zero-depth".to_owned(),
+        name: "zero depth".to_owned(),
+        predicate: leaf.clone(),
+        limits: QueryGovernorLimits {
+            max_predicate_depth: 0,
+            ..default_limits()
+        },
+    };
+    assert!(matches!(
+        zero_depth.validate(),
+        Err(InventoryError::InvalidField {
+            field: "query_limits.max_predicate_depth",
+            ..
+        })
+    ));
+    let limits_with =
+        |max_predicate_depth: usize, max_predicate_nodes: usize| QueryGovernorLimits {
+            max_predicate_depth,
+            max_predicate_nodes,
+            ..default_limits()
+        };
+    assert!(matches!(
+        leaf.validate_bounds(&limits_with(0, 4)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_depth",
+            limit: 0,
+            observed: 1,
+        })
+    ));
+    assert!(matches!(
+        leaf.validate_bounds(&limits_with(4, 0)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_nodes",
+            limit: 0,
+            observed: 1,
+        })
+    ));
+
+    // Exact node budget succeeds for And/Or/Not, and +1 child fails before enqueueing children.
+    let max_nodes = 4usize;
+    let exact_and = QueryPredicate::And(vec![leaf.clone(); max_nodes - 1]);
+    exact_and.validate_bounds(&limits_with(4, max_nodes))?;
+    let wide_and = QueryPredicate::And(vec![leaf.clone(); max_nodes]);
+    assert!(matches!(
+        wide_and.validate_bounds(&limits_with(4, max_nodes)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_nodes",
+            limit: 4,
+            observed: 5,
+        })
+    ));
+
+    let exact_or = QueryPredicate::Or(vec![leaf.clone(); max_nodes - 1]);
+    exact_or.validate_bounds(&limits_with(4, max_nodes))?;
+    let wide_or = QueryPredicate::Or(vec![leaf.clone(); max_nodes]);
+    assert!(matches!(
+        wide_or.validate_bounds(&limits_with(4, max_nodes)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_nodes",
+            limit: 4,
+            observed: 5,
+        })
+    ));
+
+    // Very wide composite predicate (1024 children) fails immediately on the root node.
+    let huge_and = QueryPredicate::And(vec![leaf.clone(); 1_024]);
+    assert!(matches!(
+        huge_and.validate_bounds(&limits_with(4, max_nodes)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_nodes",
+            limit: 4,
+            observed: 1_025,
+        })
+    ));
+    let huge_or = QueryPredicate::Or(vec![leaf.clone(); 1_024]);
+    assert!(matches!(
+        huge_or.validate_bounds(&limits_with(4, max_nodes)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_nodes",
+            limit: 4,
+            observed: 1_025,
+        })
+    ));
+
+    // Exact depth boundary succeeds for And/Or/Not, and exceeding depth by 1 fails fail-closed.
+    exact_and.validate_bounds(&limits_with(2, max_nodes))?;
+    assert!(matches!(
+        exact_and.validate_bounds(&limits_with(1, max_nodes)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_depth",
+            limit: 1,
+            observed: 2,
+        })
+    ));
+    exact_or.validate_bounds(&limits_with(2, max_nodes))?;
+    assert!(matches!(
+        exact_or.validate_bounds(&limits_with(1, max_nodes)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_depth",
+            limit: 1,
+            observed: 2,
+        })
+    ));
+
+    // Not counts its child against both depth and remaining node budgets before enqueueing.
+    let not_leaf = QueryPredicate::Not(Box::new(leaf));
+    not_leaf.validate_bounds(&limits_with(2, 2))?;
+    assert!(matches!(
+        not_leaf.validate_bounds(&limits_with(1, 2)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_depth",
+            limit: 1,
+            observed: 2,
+        })
+    ));
+    assert!(matches!(
+        not_leaf.validate_bounds(&limits_with(4, 1)),
+        Err(InventoryError::QueryGovernorExceeded {
+            metric: "predicate_nodes",
+            limit: 1,
+            observed: 2,
+        })
+    ));
+    Ok(())
+}
