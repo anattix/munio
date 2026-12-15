@@ -290,6 +290,14 @@ pub fn encode_protected_envelope_attestation_subject(
 /// registration, tenant-bound [`CustodyAttestationAuthority`], and a policy-verified custody
 /// co-signature attestation in [`SignatureDomain::CustodyAttestation`].
 ///
+/// # Authority Provenance & Validity Bounds
+///
+/// In addition to the verified envelope reference and canonical bytes, this witness carries the
+/// authenticated governance trust root, authority revocation epoch, and attestation/authority
+/// validity windows proven during verification. Downstream storage boundaries (such as
+/// `StorageKekRing::wrap_protected_envelope`) MUST recheck these fields against their current
+/// pinned governance trust root, monotonic revocation floor, and trusted clock before sealing.
+///
 /// Unattested construction is rejected at compile time:
 ///
 /// ```compile_fail,E0451
@@ -307,6 +315,10 @@ pub fn encode_protected_envelope_attestation_subject(
 pub struct VerifiedProtectedEnvelope {
     envelope_ref: EncryptedEnvelopeRef,
     canonical_bytes: Vec<u8>,
+    governance_trust_root: GovernanceTrustRootBinding,
+    authority_revocation_epoch: u64,
+    attestation_issued_at_unix_secs: u64,
+    attestation_expires_at_unix_secs: u64,
 }
 
 impl VerifiedProtectedEnvelope {
@@ -350,6 +362,54 @@ impl VerifiedProtectedEnvelope {
     #[must_use]
     pub fn canonical_bytes(&self) -> &[u8] {
         &self.canonical_bytes
+    }
+
+    /// Governance trust-root binding that authenticated the custody attestation authority.
+    #[must_use]
+    pub const fn governance_trust_root(&self) -> GovernanceTrustRootBinding {
+        self.governance_trust_root
+    }
+
+    /// Monotonic governance revocation epoch of the custody attestation authority.
+    #[must_use]
+    pub const fn authority_revocation_epoch(&self) -> u64 {
+        self.authority_revocation_epoch
+    }
+
+    /// Inclusive UTC Unix timestamp when the envelope's custody attestation became valid
+    /// (proven at verification time to lie within the registering authority's validity window).
+    #[must_use]
+    pub const fn attestation_issued_at_unix_secs(&self) -> u64 {
+        self.attestation_issued_at_unix_secs
+    }
+
+    /// Exclusive UTC Unix timestamp when the envelope's custody attestation expires
+    /// (proven at verification time to lie within the registering authority's validity window).
+    #[must_use]
+    pub const fn attestation_expires_at_unix_secs(&self) -> u64 {
+        self.attestation_expires_at_unix_secs
+    }
+
+    /// Returns `true` iff this witness satisfies `expected_trust_root`,
+    /// `min_authority_revocation_epoch`, and the verified attestation validity window at
+    /// `now_unix_secs`.
+    ///
+    /// Because [`verify_custody_attested_protected_envelope`] enforces that the attestation window
+    /// is contained within the authority's registration window, satisfying
+    /// `[attestation_issued_at_unix_secs, attestation_expires_at_unix_secs)` guarantees both
+    /// attestation and authority temporal freshness.
+    #[must_use]
+    pub fn is_valid_for_policy(
+        &self,
+        expected_trust_root: GovernanceTrustRootBinding,
+        min_authority_revocation_epoch: u64,
+        now_unix_secs: u64,
+    ) -> bool {
+        min_authority_revocation_epoch > 0
+            && self.governance_trust_root == expected_trust_root
+            && self.authority_revocation_epoch >= min_authority_revocation_epoch
+            && now_unix_secs >= self.attestation_issued_at_unix_secs
+            && now_unix_secs < self.attestation_expires_at_unix_secs
     }
 }
 
@@ -746,9 +806,34 @@ fn verify_sealed_protected_envelope<C: ProtectedClass>(
         ));
     }
 
+    let test_sig_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let test_keys: Vec<TrustedComponentKey> = test_sig_suite
+        .component_algorithms()
+        .iter()
+        .enumerate()
+        .map(|(idx, alg)| TrustedComponentKey {
+            algorithm: String::from(*alg),
+            key_id: alloc::format!("test-verify-sealed-gov-{idx}"),
+            public_key: alloc::vec![0x5Au8; 32],
+        })
+        .collect();
+    let test_gov_register =
+        munio_crypto::verify::GovernanceTrustRootRegister::from_configured_entries(alloc::vec![
+            munio_crypto::verify::GovernanceTrustRootEntry {
+                root_epoch: 1,
+                governance_suite: test_sig_suite,
+                trusted_keys: test_keys,
+            }
+        ])
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+
     Ok(VerifiedProtectedEnvelope {
         envelope_ref: env_ref.clone(),
         canonical_bytes,
+        governance_trust_root: test_gov_register.active_root().binding(),
+        authority_revocation_epoch: 1,
+        attestation_issued_at_unix_secs: 1,
+        attestation_expires_at_unix_secs: u64::MAX,
     })
 }
 
@@ -1177,6 +1262,10 @@ pub fn verify_custody_attested_protected_envelope(
     Ok(VerifiedProtectedEnvelope {
         envelope_ref,
         canonical_bytes,
+        governance_trust_root: authority.trust_root_binding(),
+        authority_revocation_epoch: authority.revocation_epoch(),
+        attestation_issued_at_unix_secs,
+        attestation_expires_at_unix_secs,
     })
 }
 
@@ -3527,7 +3616,24 @@ mod tests {
             auth_revocation_epoch,
             &DeterministicTestCustodyVerifier,
         )?;
-        assert_eq!(verified_attested, verified);
+        assert_eq!(verified_attested.envelope_ref(), verified.envelope_ref());
+        assert_eq!(
+            verified_attested.canonical_bytes(),
+            verified.canonical_bytes()
+        );
+        assert_eq!(verified_attested.governance_trust_root(), gov_root_binding);
+        assert_eq!(
+            verified_attested.authority_revocation_epoch(),
+            auth_revocation_epoch
+        );
+        assert_eq!(
+            verified_attested.attestation_issued_at_unix_secs(),
+            att_issued_at
+        );
+        assert_eq!(
+            verified_attested.attestation_expires_at_unix_secs(),
+            att_expires_at
+        );
 
         // Authority revocation epoch floor advancement or expiry rejects verification even when
         // the envelope attestation itself is still within its validity window.
@@ -4171,6 +4277,70 @@ mod tests {
                 ))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verified_protected_envelope_policy_recheck_enforces_root_epoch_and_window()
+    -> Result<(), ProtectedSealError> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let make_binding = |seed: u8| -> Result<GovernanceTrustRootBinding, ProtectedSealError> {
+            let sig_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+            let keys: Vec<TrustedComponentKey> = sig_suite
+                .component_algorithms()
+                .iter()
+                .enumerate()
+                .map(|(idx, alg)| TrustedComponentKey {
+                    algorithm: String::from(*alg),
+                    key_id: alloc::format!("policy-recheck-{seed}-{idx}"),
+                    public_key: alloc::vec![seed; 32],
+                })
+                .collect();
+            let reg = GovernanceTrustRootRegister::from_configured_entries(alloc::vec![
+                GovernanceTrustRootEntry {
+                    root_epoch: 3,
+                    governance_suite: sig_suite,
+                    trusted_keys: keys,
+                },
+            ])
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+            Ok(reg.active_root().binding())
+        };
+        let root_a = make_binding(0xA1)?;
+        let root_b = make_binding(0xB2)?;
+        let envelope_ref = EncryptedEnvelopeRef::new(
+            MNE3_SUITE_ID,
+            PayloadClass::EscrowSecret,
+            tenant,
+            String::from("ks-policy"),
+            1,
+            Sha512Digest::from_bytes([0x33; 64]),
+        )
+        .map_err(ProtectedSealError::Protection)?;
+        let witness = VerifiedProtectedEnvelope {
+            envelope_ref,
+            canonical_bytes: vec![0x01, 0x02],
+            governance_trust_root: root_a,
+            authority_revocation_epoch: 5,
+            attestation_issued_at_unix_secs: 1_000,
+            attestation_expires_at_unix_secs: 2_000,
+        };
+        assert_eq!(witness.governance_trust_root(), root_a);
+        assert_eq!(witness.authority_revocation_epoch(), 5);
+        assert_eq!(witness.attestation_issued_at_unix_secs(), 1_000);
+        assert_eq!(witness.attestation_expires_at_unix_secs(), 2_000);
+
+        // Exact inclusive lower bound, exact epoch match, and valid upper bound - 1 pass.
+        assert!(witness.is_valid_for_policy(root_a, 5, 1_000));
+        assert!(witness.is_valid_for_policy(root_a, 1, 1_999));
+
+        // Zero min_authority_revocation_epoch, wrong root, revoked epoch, and out-of-window timestamps fail.
+        assert!(!witness.is_valid_for_policy(root_a, 0, 1_500));
+        assert!(!witness.is_valid_for_policy(root_b, 5, 1_500));
+        assert!(!witness.is_valid_for_policy(root_a, 6, 1_500));
+        assert!(!witness.is_valid_for_policy(root_a, 5, 999));
+        assert!(!witness.is_valid_for_policy(root_a, 5, 2_000));
         Ok(())
     }
 }

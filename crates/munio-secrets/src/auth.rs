@@ -1558,39 +1558,50 @@ impl<'a> InMemoryWrapStore<'a> {
         Ok(guard.last_now_secs)
     }
 
-    /// Seed and validate this wrap store's initial monotonic clock high-water mark against an
-    /// externally persisted monotonic clock floor (`persisted_floor_secs`).
+    /// Seed and validate this wrap store's monotonic clock high-water mark against an externally
+    /// persisted monotonic clock floor (`persisted_floor_secs`).
     ///
-    /// Rejects startup clock rollback (`clock.now_secs() < persisted_floor_secs`) and unbounded
-    /// startup forward clock faults exceeding [`Self::clock_jump_policy`].
+    /// Rejects startup clock rollback (`clock.now_secs() < persisted_floor_secs`), regression below
+    /// any watermark already observed on this store (`persisted_floor_secs < last_now_secs`), and
+    /// unbounded forward clock faults exceeding [`Self::clock_jump_policy`].
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::AuthPolicyViolation`] if the current clock reading precedes
-    /// `persisted_floor_secs`, exceeds `persisted_floor_secs + max_forward_jump_secs`, or the
-    /// internal store lock is poisoned.
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `persisted_floor_secs` precedes an already
+    /// observed store watermark, the current clock reading precedes `persisted_floor_secs`, the
+    /// forward step exceeds `max_forward_jump_secs`, or the internal store lock is poisoned.
     pub fn with_persisted_clock_floor(
         self,
         persisted_floor_secs: u64,
     ) -> Result<Self, SecretsError> {
         let sampled_now = self.clock.now_secs();
-        if sampled_now < persisted_floor_secs {
-            return Err(SecretsError::AuthPolicyViolation(
-                "authoritative wrap store initial clock precedes persisted monotonic floor",
-            ));
-        }
-        if !self
-            .clock_jump_policy
-            .admits_forward_step(persisted_floor_secs, sampled_now)
-        {
-            return Err(SecretsError::AuthPolicyViolation(
-                "authoritative wrap store initial clock forward jump exceeds configured ClockJumpPolicy ceiling",
-            ));
-        }
         {
             let mut guard = self.entries.lock().map_err(|_| {
                 SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
             })?;
+            let baseline = if let Some(existing_hw) = guard.last_now_secs {
+                if persisted_floor_secs < existing_hw {
+                    return Err(SecretsError::AuthPolicyViolation(
+                        "authoritative wrap store persisted clock floor precedes observed high-water mark",
+                    ));
+                }
+                existing_hw
+            } else {
+                persisted_floor_secs
+            };
+            if sampled_now < persisted_floor_secs {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "authoritative wrap store initial clock precedes persisted monotonic floor",
+                ));
+            }
+            if !self
+                .clock_jump_policy
+                .admits_forward_step(baseline, sampled_now)
+            {
+                return Err(SecretsError::AuthPolicyViolation(
+                    "authoritative wrap store initial clock forward jump exceeds configured ClockJumpPolicy ceiling",
+                ));
+            }
             guard.last_now_secs = Some(sampled_now);
         }
         Ok(self)
@@ -1610,10 +1621,10 @@ impl<'a> InMemoryWrapStore<'a> {
     /// the current clock reading is earlier than the previously observed high-water mark, or if
     /// the jump exceeds [`ClockJumpPolicy::max_idle_advance_secs`].
     pub fn acknowledge_idle_clock_advance(&self) -> Result<IdleClockAdvanceAudit, SecretsError> {
+        let sampled_now = self.clock.now_secs();
         let mut guard = self.entries.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("authoritative wrap store lock poisoned")
         })?;
-        let sampled_now = self.clock.now_secs();
         let baseline = guard.last_now_secs.unwrap_or(sampled_now);
         if sampled_now < baseline {
             return Err(SecretsError::AuthPolicyViolation(
@@ -1968,9 +1979,6 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
             if now_secs >= entry.expires_at_secs {
                 true
             } else {
-                if matches!(entry.state, StoredWrapState::Redeemed) {
-                    return Err(SecretsError::TokenAlreadyUnwrapped);
-                }
                 if &entry.tenant_id != expected_tenant
                     || &entry.issuer_id != expected_issuer
                     || &entry.expected_recipient_id != caller_id
@@ -1978,6 +1986,9 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
                     return Err(SecretsError::AuthPolicyViolation(
                         "response-wrapped token binding mismatch",
                     ));
+                }
+                if matches!(entry.state, StoredWrapState::Redeemed) {
+                    return Err(SecretsError::TokenAlreadyUnwrapped);
                 }
                 if now_secs < entry.issued_at_secs {
                     return Err(SecretsError::LeaseExpired);
@@ -2017,9 +2028,6 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
             if now_secs >= entry.expires_at_secs {
                 true
             } else {
-                if matches!(entry.state, StoredWrapState::Redeemed) {
-                    return Err(SecretsError::TokenAlreadyUnwrapped);
-                }
                 if &entry.tenant_id != expected_tenant
                     || &entry.issuer_id != expected_issuer
                     || &entry.expected_recipient_id != caller_id
@@ -2027,6 +2035,9 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
                     return Err(SecretsError::AuthPolicyViolation(
                         "response-wrapped token binding mismatch",
                     ));
+                }
+                if matches!(entry.state, StoredWrapState::Redeemed) {
+                    return Err(SecretsError::TokenAlreadyUnwrapped);
                 }
                 if now_secs < entry.issued_at_secs {
                     return Err(SecretsError::LeaseExpired);
@@ -2630,8 +2641,7 @@ impl SpiffeTrustDomainConfig {
             ));
         }
         for prefix in &allowed_spiffe_path_prefixes {
-            let probe = format!("spiffe://probe.example{prefix}");
-            let _ = ParsedSpiffeId::parse(&probe).map_err(|_| {
+            crate::pki::validate_spiffe_path(prefix).map_err(|_| {
                 SecretsError::AuthPolicyViolation("SPIFFE trust domain path prefix is malformed")
             })?;
         }
@@ -3804,13 +3814,13 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         &self,
         issuer: &str,
     ) -> Result<OidcReplayCacheOccupancy, SecretsError> {
-        let guard = self.oidc_consumed_jtis.lock().map_err(|_| {
-            SecretsError::AuthPolicyViolation("OIDC JWT replay cache lock poisoned")
-        })?;
         let now_secs = self
             .clock
             .now_secs()
             .max(self.authority_state.current_clock_high_water_secs());
+        let guard = self.oidc_consumed_jtis.lock().map_err(|_| {
+            SecretsError::AuthPolicyViolation("OIDC JWT replay cache lock poisoned")
+        })?;
         let active_entries = guard.get(issuer).map_or(0, |issuer_state| {
             let effective_now = now_secs.max(issuer_state.last_pruned_at_secs);
             issuer_state
@@ -3836,14 +3846,14 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     /// Returns [`SecretsError::AuthPolicyViolation`] if the internal replay table lock is
     /// poisoned.
     pub fn pop_consumed_nonce_count(&self) -> Result<usize, SecretsError> {
+        let sampled_now = self
+            .clock
+            .now_secs()
+            .max(self.authority_state.current_clock_high_water_secs());
         let guard = self.pop_consumed_nonces.lock().map_err(|_| {
             SecretsError::AuthPolicyViolation("SPIFFE proof-of-possession replay lock poisoned")
         })?;
-        let effective_now = self
-            .clock
-            .now_secs()
-            .max(self.authority_state.current_clock_high_water_secs())
-            .max(guard.last_pruned_at_secs);
+        let effective_now = sampled_now.max(guard.last_pruned_at_secs);
         Ok(guard
             .entries
             .values()

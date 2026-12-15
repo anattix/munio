@@ -475,25 +475,74 @@ const HVS_TOKEN_PREFIX: &str = concat!("hvs", ".");
 const HVB_TOKEN_PREFIX: &str = concat!("hvb", ".");
 const HVR_TOKEN_PREFIX: &str = concat!("hvr", ".");
 
+#[derive(Clone, Copy)]
+enum SurfaceMarkerMode {
+    Substring,
+    UnambiguousTokenPrefix,
+    BoundaryTokenPrefix,
+}
+
 /// Known secret-bearing prefixes and markers forbidden on CLI arguments, plans, or evidence.
-const FORBIDDEN_SURFACE_MARKERS: &[(&str, &str)] = &[
-    (HVS_TOKEN_PREFIX, "OpenBao/Vault service token"),
-    (HVB_TOKEN_PREFIX, "OpenBao/Vault batch token"),
-    (HVR_TOKEN_PREFIX, "OpenBao/Vault recovery token"),
-    ("s.", "legacy service token prefix"),
-    (concat!("secret_id", "="), "AppRole SecretID assignment"),
-    (concat!("secret-id", "="), "AppRole SecretID assignment"),
-    (concat!("secret_id", ":"), "AppRole SecretID mapping"),
-    (concat!("secret-id", ":"), "AppRole SecretID mapping"),
-    (concat!("x-vault-", "token"), "Vault/OpenBao token header"),
-    (concat!("x-openbao-", "token"), "OpenBao token header"),
+const FORBIDDEN_SURFACE_MARKERS: &[(&str, &str, SurfaceMarkerMode)] = &[
+    (
+        HVS_TOKEN_PREFIX,
+        "OpenBao/Vault service token",
+        SurfaceMarkerMode::UnambiguousTokenPrefix,
+    ),
+    (
+        HVB_TOKEN_PREFIX,
+        "OpenBao/Vault batch token",
+        SurfaceMarkerMode::UnambiguousTokenPrefix,
+    ),
+    (
+        HVR_TOKEN_PREFIX,
+        "OpenBao/Vault recovery token",
+        SurfaceMarkerMode::UnambiguousTokenPrefix,
+    ),
+    (
+        "s.",
+        "legacy service token prefix",
+        SurfaceMarkerMode::BoundaryTokenPrefix,
+    ),
+    (
+        concat!("secret_id", "="),
+        "AppRole SecretID assignment",
+        SurfaceMarkerMode::Substring,
+    ),
+    (
+        concat!("secret-id", "="),
+        "AppRole SecretID assignment",
+        SurfaceMarkerMode::Substring,
+    ),
+    (
+        concat!("secret_id", ":"),
+        "AppRole SecretID mapping",
+        SurfaceMarkerMode::Substring,
+    ),
+    (
+        concat!("secret-id", ":"),
+        "AppRole SecretID mapping",
+        SurfaceMarkerMode::Substring,
+    ),
+    (
+        concat!("x-vault-", "token"),
+        "Vault/OpenBao token header",
+        SurfaceMarkerMode::Substring,
+    ),
+    (
+        concat!("x-openbao-", "token"),
+        "OpenBao token header",
+        SurfaceMarkerMode::Substring,
+    ),
     (
         concat!("bao_token", "="),
         "OpenBao token environment assignment",
+        SurfaceMarkerMode::Substring,
     ),
     (
         concat!("vault_token", "="),
         "Vault token environment assignment",
+        SurfaceMarkerMode::Substring,
     ),
 ];
 
@@ -541,15 +590,11 @@ fn scan_surface_text(text: &str) -> Result<(), SecretsError> {
             "PEM private key block",
         ));
     }
-    for &(marker, label) in FORBIDDEN_SURFACE_MARKERS {
-        let matched = if marker == HVS_TOKEN_PREFIX
-            || marker == HVB_TOKEN_PREFIX
-            || marker == HVR_TOKEN_PREFIX
-            || marker == "s."
-        {
-            has_token_prefix(&lower, marker)
-        } else {
-            lower.contains(marker)
+    for &(marker, label, mode) in FORBIDDEN_SURFACE_MARKERS {
+        let matched = match mode {
+            SurfaceMarkerMode::Substring => lower.contains(marker),
+            SurfaceMarkerMode::UnambiguousTokenPrefix => has_token_prefix(&lower, marker, false),
+            SurfaceMarkerMode::BoundaryTokenPrefix => has_token_prefix(&lower, marker, true),
         };
         if matched {
             return Err(SecretsError::SecretExposureDetected(label));
@@ -640,56 +685,55 @@ fn percent_decode_ascii_once(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Detect compact three-segment JWS/JWT strings (`eyJ<header>.<payload>.<signature>`) by scanning
-/// maximal runs of `[A-Za-z0-9_.-]` and trimming leading/trailing punctuation dots so arbitrary
-/// surrounding delimiters (`<...>`, `(...).`, `?t=...&x=1`, backticks) cannot hide a token.
+/// Detect compact three-segment JWS/JWT strings (`eyJ<header>.<payload>.<signature>`) anywhere in
+/// `text`, including when immediately preceded by an adjacent word/identifier prefix or wrapped in
+/// arbitrary delimiters (`jwt_eyJ...`, `prefixeyJ...`, `<eyJ...>`, `(eyJ...).`, `?t=eyJ...&x=1`).
 fn has_compact_jwt(text: &str) -> bool {
-    for slice in text.as_bytes().split(|&b| !is_jwt_run_byte(b)) {
-        if slice.is_empty() {
+    let bytes = text.as_bytes();
+    for (abs, _) in text.match_indices("eyJ") {
+        let rest = &bytes[abs..];
+        let header_len = rest.iter().take_while(|&&b| is_base64url_byte(b)).count();
+        if header_len < 10 || rest.get(header_len) != Some(&b'.') {
             continue;
         }
-        let Ok(raw_run) = core::str::from_utf8(slice) else {
+        let after_header = &rest[header_len + 1..];
+        let payload_len = after_header
+            .iter()
+            .take_while(|&&b| is_base64url_byte(b))
+            .count();
+        if payload_len < 10 || after_header.get(payload_len) != Some(&b'.') {
             continue;
-        };
-        let candidate = raw_run.trim_matches('.');
-        let mut parts = candidate.split('.');
-        let (Some(header), Some(payload), Some(sig), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if header.starts_with("eyJ")
-            && header.len() >= 10
-            && payload.len() >= 10
-            && sig.len() >= 16
-            && [header, payload, sig].into_iter().all(is_base64url_segment)
-        {
+        }
+        let after_payload = &after_header[payload_len + 1..];
+        let sig_len = after_payload
+            .iter()
+            .take_while(|&&b| is_base64url_byte(b))
+            .count();
+        if sig_len >= 16 {
             return true;
         }
     }
     false
 }
 
-const fn is_jwt_run_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+const fn is_base64url_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
 }
 
-fn is_base64url_segment(segment: &str) -> bool {
-    segment
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// Match token prefixes only at token boundaries followed by at least 12 token characters so
-/// ordinary English words like `"keys."` or `"docs."` never trigger false positives.
-fn has_token_prefix(lower: &str, prefix: &str) -> bool {
+/// Match token prefixes followed by at least 12 token characters. When `require_boundary` is
+/// `true` (used for the ambiguous legacy `"s."` prefix), matches preceded by an ASCII word
+/// character (`[A-Za-z0-9_-]`) are ignored so ordinary English words like `"keys."` or `"docs."`
+/// never trigger false positives. Unambiguous prefixes (`hvs.`, `hvb.`, `hvr.`) inspect embedded
+/// occurrences regardless of preceding characters.
+fn has_token_prefix(lower: &str, prefix: &str, require_boundary: bool) -> bool {
     let bytes = lower.as_bytes();
     let plen = prefix.len();
     for (abs, _) in lower.match_indices(prefix) {
-        let boundary_ok = abs.checked_sub(1).is_none_or(|prev_idx| {
-            let prev = bytes[prev_idx];
-            !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'-'
-        });
+        let boundary_ok = !require_boundary
+            || abs.checked_sub(1).is_none_or(|prev_idx| {
+                let prev = bytes[prev_idx];
+                !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'-'
+            });
         let after = &bytes[abs + plen..];
         let token_chars = after
             .iter()
@@ -809,5 +853,85 @@ mod tests {
         // Ordinary benign percent signs and shallow benign escapes remain allowed.
         assert_eq!(reject_secret_in_surface("100% healthy %ZZ"), Ok(()));
         assert_eq!(reject_secret_in_surface("hello%20world"), Ok(()));
+    }
+
+    #[test]
+    fn reject_secret_in_surface_catches_embedded_tokens_and_jwts_while_preserving_benign_words() {
+        let hvs_embedded = format!("prefix{}123456789012", HVS_TOKEN_PREFIX);
+        let hvb_embedded = format!("tok_{}123456789012", HVB_TOKEN_PREFIX);
+        let hvr_embedded = format!("auth-{}123456789012", HVR_TOKEN_PREFIX);
+        assert_eq!(
+            reject_secret_in_surface(&hvs_embedded),
+            Err(SecretsError::SecretExposureDetected(
+                "OpenBao/Vault service token"
+            ))
+        );
+        assert_eq!(
+            reject_secret_in_surface(&hvb_embedded),
+            Err(SecretsError::SecretExposureDetected(
+                "OpenBao/Vault batch token"
+            ))
+        );
+        assert_eq!(
+            reject_secret_in_surface(&hvr_embedded),
+            Err(SecretsError::SecretExposureDetected(
+                "OpenBao/Vault recovery token"
+            ))
+        );
+
+        // Short suffixes (< 12 token chars) after hvs./hvb./hvr. remain allowed.
+        for short in [
+            format!("{}12345678901", HVS_TOKEN_PREFIX),
+            format!("{}12345678901", HVB_TOKEN_PREFIX),
+            format!("{}12345678901", HVR_TOKEN_PREFIX),
+        ] {
+            assert_eq!(reject_secret_in_surface(&short), Ok(()));
+        }
+
+        // Legacy `s.` requires a word boundary so ordinary English words like `keys.` are allowed.
+        assert_eq!(reject_secret_in_surface("keys.0123456789abcdef"), Ok(()));
+        assert_eq!(reject_secret_in_surface("docs_s.0123456789abcdef"), Ok(()));
+        assert_eq!(reject_secret_in_surface("docs-s.0123456789abcdef"), Ok(()));
+        assert_eq!(
+            reject_secret_in_surface("token=s.0123456789abcdef"),
+            Err(SecretsError::SecretExposureDetected(
+                "legacy service token prefix"
+            ))
+        );
+
+        // Compact JWTs embedded behind word prefixes, underscores, hyphens, or dots are caught.
+        let jwt = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ0ZXN0In0.0123456789abcdef";
+        for wrapped in [
+            format!("bearer{jwt}"),
+            format!("jwt_{jwt}"),
+            format!("auth-{jwt}"),
+            format!("ns.{jwt}."),
+            format!("({jwt})"),
+        ] {
+            assert_eq!(
+                reject_secret_in_surface(&wrapped),
+                Err(SecretsError::SecretExposureDetected(
+                    "compact JWT bearer token"
+                ))
+            );
+        }
+
+        // Exact minimum segment length bounds (10, 10, 16) are caught as compact JWTs.
+        assert_eq!(
+            reject_secret_in_surface("eyJ1234567.eyJ1234567.0123456789abcdef"),
+            Err(SecretsError::SecretExposureDetected(
+                "compact JWT bearer token"
+            ))
+        );
+
+        // Short/malformed JWT-like shapes below exact segment length bounds remain allowed.
+        for non_jwt in [
+            "eyJ123456.eyJ1234567.0123456789abcdef",
+            "eyJ1234567.eyJ123456.0123456789abcdef",
+            "eyJ1234567.eyJ1234567.0123456789abcde",
+            "eyJ1234567-not-a-dot.eyJ1234567",
+        ] {
+            assert_eq!(reject_secret_in_surface(non_jwt), Ok(()));
+        }
     }
 }

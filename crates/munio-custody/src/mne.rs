@@ -253,6 +253,15 @@ pub trait KemComponent {
 }
 
 /// Pure-Rust provider adapter trait for AES-256-GCM chunk encryption and authentication.
+///
+/// # Trust Boundary & Cryptographic Qualification
+///
+/// Implementations injected through [`AeadCipher`] are trusted cryptographic dependencies of the
+/// process boundary. Checking [`Self::suite_id`] detects accidental suite misconfiguration (for
+/// example passing a ChaCha20-Poly1305 adapter where AES-256-GCM is required), but cannot defend
+/// against an untrusted or malicious implementation that falsely declares a suite identifier.
+/// Production deployments MUST supply only audited, FIPS/RFC-qualified AES-256-GCM adapters
+/// verified by known-answer tests at build/startup time.
 pub trait AeadCipher {
     /// Canonical authenticated-encryption suite identifier implemented by this provider
     /// (for example [`AEAD_SUITE_AES_256_GCM`]).

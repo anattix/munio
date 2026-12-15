@@ -535,9 +535,10 @@ fn parse_spki(spki_value: &[u8]) -> Result<(PkiSignatureAlgorithm, &[u8]), Secre
 
 /// Parsed extensions extracted from either a PKCS#10 `extensionRequest` or an X.509 v3 leaf
 /// certificate.
-pub(crate) struct ParsedPkixExtensions {
+pub(crate) struct ParsedPkixExtensions<'a> {
     pub(crate) uri_san: String,
     pub(crate) ekus: BTreeSet<CertEku>,
+    pub(crate) authority_key_identifier: Option<&'a [u8]>,
 }
 
 fn read_extension_critical_flag(ext: &mut DerReader<'_>) -> Result<bool, SecretsError> {
@@ -554,12 +555,15 @@ fn read_extension_critical_flag(ext: &mut DerReader<'_>) -> Result<bool, Secrets
     }
 }
 
-fn parse_csr_extensions(extensions_seq_value: &[u8]) -> Result<ParsedPkixExtensions, SecretsError> {
+fn parse_csr_extensions(
+    extensions_seq_value: &[u8],
+) -> Result<ParsedPkixExtensions<'_>, SecretsError> {
     let mut reader = DerReader::new(extensions_seq_value);
     let mut seen_oids: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut saw_key_usage = false;
     let mut uri_san: Option<String> = None;
     let mut ekus: Option<BTreeSet<CertEku>> = None;
+    let mut authority_key_identifier: Option<&[u8]> = None;
 
     while !reader.is_eof() {
         let ext_seq = reader.expect_tag(0x30)?;
@@ -591,14 +595,14 @@ fn parse_csr_extensions(extensions_seq_value: &[u8]) -> Result<ParsedPkixExtensi
                     "SubjectKeyIdentifier extension must be non-critical",
                 ));
             }
-            parse_subject_key_identifier(extn_value)?;
+            let _ = parse_subject_key_identifier(extn_value)?;
         } else if oid == OID_AUTHORITY_KEY_IDENTIFIER {
             if critical {
                 return Err(SecretsError::PkiConstraintViolation(
                     "AuthorityKeyIdentifier extension must be non-critical",
                 ));
             }
-            parse_authority_key_identifier(extn_value)?;
+            authority_key_identifier = parse_authority_key_identifier(extn_value)?;
         } else if oid == OID_NAME_CONSTRAINTS
             || oid == OID_POLICY_CONSTRAINTS
             || oid == OID_INHIBIT_ANY_POLICY
@@ -628,18 +632,23 @@ fn parse_csr_extensions(extensions_seq_value: &[u8]) -> Result<ParsedPkixExtensi
     let ekus = ekus.ok_or(SecretsError::PkiConstraintViolation(
         "missing required Extended Key Usage extension",
     ))?;
-    Ok(ParsedPkixExtensions { uri_san, ekus })
+    Ok(ParsedPkixExtensions {
+        uri_san,
+        ekus,
+        authority_key_identifier,
+    })
 }
 
 fn parse_issued_leaf_extensions(
     extensions_seq_value: &[u8],
     subject_empty: bool,
-) -> Result<ParsedPkixExtensions, SecretsError> {
+) -> Result<ParsedPkixExtensions<'_>, SecretsError> {
     let mut reader = DerReader::new(extensions_seq_value);
     let mut seen_oids: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut saw_key_usage = false;
     let mut uri_san: Option<String> = None;
     let mut ekus: Option<BTreeSet<CertEku>> = None;
+    let mut authority_key_identifier: Option<&[u8]> = None;
 
     while !reader.is_eof() {
         let ext_seq = reader.expect_tag(0x30)?;
@@ -684,14 +693,14 @@ fn parse_issued_leaf_extensions(
                     "SubjectKeyIdentifier extension must be non-critical",
                 ));
             }
-            parse_subject_key_identifier(extn_value)?;
+            let _ = parse_subject_key_identifier(extn_value)?;
         } else if oid == OID_AUTHORITY_KEY_IDENTIFIER {
             if critical {
                 return Err(SecretsError::PkiConstraintViolation(
                     "AuthorityKeyIdentifier extension must be non-critical",
                 ));
             }
-            parse_authority_key_identifier(extn_value)?;
+            authority_key_identifier = parse_authority_key_identifier(extn_value)?;
         } else if oid == OID_NAME_CONSTRAINTS
             || oid == OID_POLICY_CONSTRAINTS
             || oid == OID_INHIBIT_ANY_POLICY
@@ -721,7 +730,11 @@ fn parse_issued_leaf_extensions(
     let ekus = ekus.ok_or(SecretsError::PkiConstraintViolation(
         "missing required Extended Key Usage extension",
     ))?;
-    Ok(ParsedPkixExtensions { uri_san, ekus })
+    Ok(ParsedPkixExtensions {
+        uri_san,
+        ekus,
+        authority_key_identifier,
+    })
 }
 
 /// Extended Key Usage constraint parsed from a CA certificate's `extKeyUsage` extension.
@@ -747,15 +760,24 @@ impl CaEkuConstraint {
     }
 }
 
+struct ParsedCaExtensions<'a> {
+    path_len_constraint: Option<u32>,
+    eku_constraint: CaEkuConstraint,
+    subject_key_identifier: Option<&'a [u8]>,
+    authority_key_identifier: Option<&'a [u8]>,
+}
+
 fn parse_ca_extensions(
     extensions_seq_value: &[u8],
-) -> Result<(Option<u32>, CaEkuConstraint), SecretsError> {
+) -> Result<ParsedCaExtensions<'_>, SecretsError> {
     let mut reader = DerReader::new(extensions_seq_value);
     let mut seen_oids: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut saw_ca_basic_constraints = false;
     let mut path_len_constraint: Option<u32> = None;
     let mut saw_key_cert_sign = false;
     let mut eku_constraint: Option<CaEkuConstraint> = None;
+    let mut subject_key_identifier: Option<&[u8]> = None;
+    let mut authority_key_identifier: Option<&[u8]> = None;
 
     while !reader.is_eof() {
         let ext_seq = reader.expect_tag(0x30)?;
@@ -786,14 +808,14 @@ fn parse_ca_extensions(
                     "SubjectKeyIdentifier extension must be non-critical",
                 ));
             }
-            parse_subject_key_identifier(extn_value)?;
+            subject_key_identifier = Some(parse_subject_key_identifier(extn_value)?);
         } else if oid == OID_AUTHORITY_KEY_IDENTIFIER {
             if critical {
                 return Err(SecretsError::PkiConstraintViolation(
                     "AuthorityKeyIdentifier extension must be non-critical",
                 ));
             }
-            parse_authority_key_identifier(extn_value)?;
+            authority_key_identifier = parse_authority_key_identifier(extn_value)?;
         } else if oid == OID_NAME_CONSTRAINTS
             || oid == OID_POLICY_CONSTRAINTS
             || oid == OID_INHIBIT_ANY_POLICY
@@ -818,13 +840,15 @@ fn parse_ca_extensions(
             "issuing CA certificate missing required KeyUsage keyCertSign extension",
         ));
     }
-    Ok((
+    Ok(ParsedCaExtensions {
         path_len_constraint,
-        eku_constraint.unwrap_or(CaEkuConstraint::Unrestricted),
-    ))
+        eku_constraint: eku_constraint.unwrap_or(CaEkuConstraint::Unrestricted),
+        subject_key_identifier,
+        authority_key_identifier,
+    })
 }
 
-fn parse_subject_key_identifier(extn_value: &[u8]) -> Result<(), SecretsError> {
+fn parse_subject_key_identifier(extn_value: &[u8]) -> Result<&[u8], SecretsError> {
     let mut reader = DerReader::new(extn_value);
     let key_id = reader.expect_tag(0x04)?;
     reader.finish()?;
@@ -833,16 +857,16 @@ fn parse_subject_key_identifier(extn_value: &[u8]) -> Result<(), SecretsError> {
             "SubjectKeyIdentifier OCTET STRING must be non-empty",
         ));
     }
-    Ok(())
+    Ok(key_id.value)
 }
 
-fn parse_authority_key_identifier(extn_value: &[u8]) -> Result<(), SecretsError> {
+fn parse_authority_key_identifier(extn_value: &[u8]) -> Result<Option<&[u8]>, SecretsError> {
     let mut outer = DerReader::new(extn_value);
     let seq = outer.expect_tag(0x30)?;
     outer.finish()?;
 
     let mut inner = DerReader::new(seq.value);
-    let mut saw_key_id = false;
+    let mut key_id: Option<&[u8]> = None;
     let mut saw_issuer = false;
     let mut saw_serial = false;
 
@@ -850,7 +874,7 @@ fn parse_authority_key_identifier(extn_value: &[u8]) -> Result<(), SecretsError>
         let field = inner.read_tlv()?;
         match field.tag {
             0x80 => {
-                if saw_key_id || saw_issuer || saw_serial {
+                if key_id.is_some() || saw_issuer || saw_serial {
                     return Err(SecretsError::PkiConstraintViolation(
                         "duplicate or out-of-order AuthorityKeyIdentifier keyIdentifier field",
                     ));
@@ -860,7 +884,7 @@ fn parse_authority_key_identifier(extn_value: &[u8]) -> Result<(), SecretsError>
                         "AuthorityKeyIdentifier keyIdentifier must be non-empty",
                     ));
                 }
-                saw_key_id = true;
+                key_id = Some(field.value);
             }
             0xA1 => {
                 if saw_issuer || saw_serial {
@@ -914,7 +938,7 @@ fn parse_authority_key_identifier(extn_value: &[u8]) -> Result<(), SecretsError>
     }
     inner.finish()?;
 
-    if !saw_key_id && !saw_issuer && !saw_serial {
+    if key_id.is_none() && !saw_issuer && !saw_serial {
         return Err(SecretsError::PkiConstraintViolation(
             "AuthorityKeyIdentifier SEQUENCE must contain at least one field",
         ));
@@ -924,7 +948,7 @@ fn parse_authority_key_identifier(extn_value: &[u8]) -> Result<(), SecretsError>
             "AuthorityKeyIdentifier authorityCertIssuer and authorityCertSerialNumber must both be present when either is used",
         ));
     }
-    Ok(())
+    Ok(key_id)
 }
 
 fn validate_der_positive_serial_integer(value: &[u8]) -> Result<(), SecretsError> {
@@ -1207,6 +1231,24 @@ fn is_der_printable_string_byte(b: u8) -> bool {
         )
 }
 
+/// Reject ASCII/Unicode control characters plus Unicode bidirectional override, invisible
+/// zero-width/format, line/paragraph separator, and tag characters that can spoof X.509
+/// Distinguished Names in operator UIs or audit logs.
+fn is_forbidden_x509_utf8_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            u32::from(ch),
+            0x00AD
+                | 0x061C
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x2064
+                | 0x2066..=0x2069
+                | 0xFEFF
+                | 0x000E_0000..=0x000E_007F
+        )
+}
+
 /// Strictly validate the contents of an X.509 `Name` (`SEQUENCE OF RelativeDistinguishedName`)
 /// per RFC 5280 §4.1.2.4 and X.690 DER SET ordering rules.
 pub(crate) fn validate_der_x509_name(
@@ -1268,7 +1310,7 @@ pub(crate) fn validate_der_x509_name(
                             "malformed UTF8String value in X.509 Name",
                         ));
                     };
-                    if text.is_empty() || text.chars().any(char::is_control) {
+                    if text.is_empty() || text.chars().any(is_forbidden_x509_utf8_char) {
                         return Err(SecretsError::PkiConstraintViolation(
                             "malformed UTF8String value in X.509 Name",
                         ));
@@ -1385,54 +1427,37 @@ pub(crate) fn parse_pkcs10_csr(der: &[u8]) -> Result<ParsedPkcs10Csr<'_>, Secret
         ));
     }
 
-    // Parse Attributes ([0] IMPLICIT SET OF Attribute) in strict DER SET order, rejecting
-    // duplicate attribute OIDs, empty attribute value sets, and unsorted value sets.
+    // Parse Attributes ([0] IMPLICIT SET OF Attribute): only a single PKCS#9 `extensionRequest`
+    // attribute is permitted, so empty attribute sets, duplicate OIDs, and unrelated attribute
+    // OIDs are all rejected fail-closed.
     let mut attrs = DerReader::new(attrs_tlv.value);
-    let mut prev_attr_raw: Option<&[u8]> = None;
-    let mut seen_attr_oids = BTreeSet::new();
-    let mut parsed_exts: Option<ParsedPkixExtensions> = None;
-    while !attrs.is_eof() {
-        let attr_seq = attrs.expect_tag(0x30)?;
-        if let Some(prev_raw) = prev_attr_raw
-            && attr_seq.raw <= prev_raw
-        {
-            return Err(SecretsError::PkiConstraintViolation(
-                "CSR Attributes SET OF is not in canonical DER order",
-            ));
-        }
-        prev_attr_raw = Some(attr_seq.raw);
-
-        let mut attr = DerReader::new(attr_seq.value);
-        let attr_oid = decode_der_oid(attr.expect_tag(0x06)?.value)?;
-        if !seen_attr_oids.insert(attr_oid) {
-            return Err(SecretsError::PkiConstraintViolation(
-                "duplicate PKCS#10 CSR attribute OID",
-            ));
-        }
-        let attr_values = attr.expect_tag(0x31)?;
-        attr.finish()?;
-
-        if attr_values.value.is_empty() {
-            return Err(SecretsError::PkiConstraintViolation(
-                "CSR attribute value SET must not be empty",
-            ));
-        }
-
-        if attr_oid == OID_EXTENSION_REQUEST {
-            let mut vals = DerReader::new(attr_values.value);
-            let exts_seq = vals.expect_tag(0x30)?;
-            vals.finish()?;
-            parsed_exts = Some(parse_csr_extensions(exts_seq.value)?);
-        } else {
-            return Err(SecretsError::PkiConstraintViolation(
-                "unsupported PKCS#10 CSR attribute OID is forbidden; only PKCS#9 extensionRequest is permitted",
-            ));
-        }
+    if attrs.is_eof() {
+        return Err(SecretsError::PkiConstraintViolation(
+            "CSR missing required PKCS#9 extensionRequest attribute",
+        ));
     }
+    let attr_seq = attrs.expect_tag(0x30)?;
+    attrs.finish()?;
 
-    let exts = parsed_exts.ok_or(SecretsError::PkiConstraintViolation(
-        "CSR missing required PKCS#9 extensionRequest attribute",
-    ))?;
+    let mut attr = DerReader::new(attr_seq.value);
+    let attr_oid = decode_der_oid(attr.expect_tag(0x06)?.value)?;
+    let attr_values = attr.expect_tag(0x31)?;
+    attr.finish()?;
+
+    if attr_values.value.is_empty() {
+        return Err(SecretsError::PkiConstraintViolation(
+            "CSR attribute value SET must not be empty",
+        ));
+    }
+    if attr_oid != OID_EXTENSION_REQUEST {
+        return Err(SecretsError::PkiConstraintViolation(
+            "unsupported PKCS#10 CSR attribute OID is forbidden; only PKCS#9 extensionRequest is permitted",
+        ));
+    }
+    let mut vals = DerReader::new(attr_values.value);
+    let exts_seq = vals.expect_tag(0x30)?;
+    vals.finish()?;
+    let exts = parse_csr_extensions(exts_seq.value)?;
 
     Ok(ParsedPkcs10Csr {
         tbs_der: cri_tlv.raw,
@@ -1462,6 +1487,7 @@ pub(crate) struct ParsedX509Cert<'a> {
     pub(crate) public_key_bytes: &'a [u8],
     pub(crate) uri_san: String,
     pub(crate) ekus: BTreeSet<CertEku>,
+    pub(crate) authority_key_identifier: Option<&'a [u8]>,
 }
 
 /// Parsed X.509 v3 issuing or chain CA certificate fields used to cryptographically verify issued
@@ -1480,6 +1506,8 @@ pub(crate) struct ParsedX509CaCert<'a> {
     pub(crate) public_key_bytes: &'a [u8],
     pub(crate) path_len_constraint: Option<u32>,
     pub(crate) eku_constraint: CaEkuConstraint,
+    pub(crate) subject_key_identifier: Option<&'a [u8]>,
+    pub(crate) authority_key_identifier: Option<&'a [u8]>,
 }
 
 struct ParsedX509Base<'a> {
@@ -1686,6 +1714,7 @@ pub(crate) fn parse_x509_v3_cert(der: &[u8]) -> Result<ParsedX509Cert<'_>, Secre
         public_key_bytes: base.public_key_bytes,
         uri_san: exts.uri_san,
         ekus: exts.ekus,
+        authority_key_identifier: exts.authority_key_identifier,
     })
 }
 
@@ -1703,7 +1732,7 @@ pub(crate) fn parse_x509_v3_ca_cert(der: &[u8]) -> Result<ParsedX509CaCert<'_>, 
             "issuing CA certificate validity window is inverted or zero",
         ));
     }
-    let (path_len_constraint, eku_constraint) = parse_ca_extensions(base.exts_seq_value)?;
+    let exts = parse_ca_extensions(base.exts_seq_value)?;
 
     Ok(ParsedX509CaCert {
         tbs_der: base.tbs_der,
@@ -1716,8 +1745,10 @@ pub(crate) fn parse_x509_v3_ca_cert(der: &[u8]) -> Result<ParsedX509CaCert<'_>, 
         spki_der: base.spki_der,
         spki_algorithm: base.spki_algorithm,
         public_key_bytes: base.public_key_bytes,
-        path_len_constraint,
-        eku_constraint,
+        path_len_constraint: exts.path_len_constraint,
+        eku_constraint: exts.eku_constraint,
+        subject_key_identifier: exts.subject_key_identifier,
+        authority_key_identifier: exts.authority_key_identifier,
     })
 }
 
@@ -4067,6 +4098,132 @@ mod tests {
         assert_eq!(normalize_serial_hex("0a-1b-2c")?, "a1b2c");
         assert_eq!(normalize_serial_hex("a")?, "a");
         assert_eq!(normalize_serial_hex("000a1b2c")?, "a1b2c");
+
+        Ok(())
+    }
+
+    #[test]
+    fn key_usage_rejects_content_commitment_without_digital_signature_and_utf8_name_rejects_bidi_format_chars()
+    -> Result<(), SecretsError> {
+        // KeyUsage bit 1 (contentCommitment = 0x40) alone without bit 0 (digitalSignature = 0x80):
+        // minimal DER NamedBitList encoding has 6 unused trailing bits.
+        let content_commitment_only = [0x03, 0x02, 0x06, 0x40];
+        assert!(parse_csr_key_usage(&content_commitment_only).is_err());
+        assert!(parse_issued_leaf_key_usage(&content_commitment_only, true).is_err());
+
+        // DigitalSignature (0x80) + contentCommitment (0x40) together remains permitted.
+        let sig_and_cc = [0x03, 0x02, 0x06, 0xC0];
+        parse_csr_key_usage(&sig_and_cc)?;
+        parse_issued_leaf_key_usage(&sig_and_cc, true)?;
+
+        // X.509 UTF8String Distinguished Names reject Unicode bidi overrides, zero-width/format,
+        // line/paragraph separators, BOM, soft hyphen, and tag characters while admitting normal
+        // printable Unicode text and adjacent non-forbidden code points.
+        fn der_tlv(tag: u8, value: &[u8]) -> Result<Vec<u8>, SecretsError> {
+            let mut out = Vec::with_capacity(value.len() + 5);
+            out.push(tag);
+            if value.len() < 128 {
+                let len = u8::try_from(value.len())
+                    .map_err(|_| SecretsError::AuthPolicyViolation("der length overflow"))?;
+                out.push(len);
+            } else if value.len() <= 0xFF {
+                let len = u8::try_from(value.len())
+                    .map_err(|_| SecretsError::AuthPolicyViolation("der length overflow"))?;
+                out.push(0x81);
+                out.push(len);
+            } else {
+                let len = u16::try_from(value.len())
+                    .map_err(|_| SecretsError::AuthPolicyViolation("der length overflow"))?;
+                out.push(0x82);
+                out.extend_from_slice(&len.to_be_bytes());
+            }
+            out.extend_from_slice(value);
+            Ok(out)
+        }
+        let forbidden_codepoints: [u32; 14] = [
+            0x0000,
+            0x00AD,
+            0x061C,
+            0x200B,
+            0x200F,
+            0x2028,
+            0x202E,
+            0x2060,
+            0x2064,
+            0x2066,
+            0x2069,
+            0xFEFF,
+            0x000E_0000,
+            0x000E_007F,
+        ];
+        for cp in forbidden_codepoints {
+            let ch = char::from_u32(cp)
+                .ok_or(SecretsError::AuthPolicyViolation("invalid test codepoint"))?;
+            assert!(
+                is_forbidden_x509_utf8_char(ch),
+                "expected U+{cp:04X} to be forbidden",
+            );
+            let cn = format!("svc{ch}prod");
+            let atv = der_tlv(
+                0x30,
+                &[
+                    der_tlv(0x06, &[0x55, 0x04, 0x03])?,
+                    der_tlv(0x0C, cn.as_bytes())?,
+                ]
+                .concat(),
+            )?;
+            let rdn = der_tlv(0x31, &atv)?;
+            assert!(
+                validate_der_x509_name(&rdn, false).is_err(),
+                "X.509 UTF8String containing U+{cp:04X} must be rejected",
+            );
+        }
+        // Adjacent non-forbidden code points and normal multilingual CN remain valid.
+        for allowed_ch in [
+            'A',
+            '\u{00AC}',
+            '\u{00AE}',
+            '\u{061B}',
+            '\u{061D}',
+            '\u{200A}',
+            '\u{2010}',
+            '\u{2027}',
+            '\u{202F}',
+            '\u{205F}',
+            '\u{2065}',
+            '\u{206A}',
+            '\u{FEFE}',
+            '\u{DFFFF}',
+            '\u{E0080}',
+            'é',
+        ] {
+            assert!(
+                !is_forbidden_x509_utf8_char(allowed_ch),
+                "expected U+{:04X} to be permitted",
+                u32::from(allowed_ch)
+            );
+        }
+        let valid_cn = "Équipe Sécurité";
+        let valid_atv = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, &[0x55, 0x04, 0x03])?,
+                der_tlv(0x0C, valid_cn.as_bytes())?,
+            ]
+            .concat(),
+        )?;
+        let valid_rdn = der_tlv(0x31, &valid_atv)?;
+        validate_der_x509_name(&valid_rdn, false)?;
+
+        // SKI and AKI parsers return exact key identifier slices.
+        assert_eq!(
+            parse_subject_key_identifier(&[0x04, 0x03, 0xAA, 0xBB, 0xCC])?,
+            &[0xAA, 0xBB, 0xCC]
+        );
+        assert_eq!(
+            parse_authority_key_identifier(&[0x30, 0x05, 0x80, 0x03, 0x11, 0x22, 0x33])?,
+            Some(&[0x11, 0x22, 0x33][..])
+        );
 
         Ok(())
     }

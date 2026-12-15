@@ -54,7 +54,8 @@ pub(crate) enum X509ChainError {
 ///
 /// Enforces across every link (`leaf -> issuing_ca -> ... -> top_ca`):
 /// - CA validity across `[validity_window_start_secs, validity_window_end_secs]`
-/// - Issuer/subject DN linkage
+/// - Issuer/subject DN linkage and AuthorityKeyIdentifier/SubjectKeyIdentifier key-id linkage
+///   whenever both extensions are present on a link (including self-signed root self-linkage)
 /// - Distinct SubjectPublicKeyInfo across every child/issuer link (forbidding key reuse)
 /// - Policy-allowed signature algorithms
 /// - Child signature algorithm matching issuer SPKI algorithm (and self-signed root self-match)
@@ -114,6 +115,15 @@ pub(crate) fn verify_x509_chain(
                 "CA chain certificate issuer DN does not match parent subject DN",
             ));
         }
+        if let (Some(child_aki), Some(issuer_ski)) = (
+            child.authority_key_identifier,
+            issuer.subject_key_identifier,
+        ) && child_aki != issuer_ski
+        {
+            return Err(X509ChainError::Invalid(
+                "CA chain certificate AuthorityKeyIdentifier does not match parent SubjectKeyIdentifier",
+            ));
+        }
         if !allowed_signature_algorithms.contains(&child.signature_algorithm) {
             return Err(X509ChainError::Invalid(
                 "CA chain certificate signature algorithm is not permitted by policy",
@@ -162,6 +172,14 @@ pub(crate) fn verify_x509_chain(
 
     if let Some(top) = parsed_chain.last() {
         if top.issuer_der == top.subject_der {
+            if let (Some(top_aki), Some(top_ski)) =
+                (top.authority_key_identifier, top.subject_key_identifier)
+                && top_aki != top_ski
+            {
+                return Err(X509ChainError::Invalid(
+                    "self-signed root CA AuthorityKeyIdentifier does not match its SubjectKeyIdentifier",
+                ));
+            }
             if !allowed_signature_algorithms.contains(&top.signature_algorithm) {
                 return Err(X509ChainError::Invalid(
                     "self-signed root CA signature algorithm is not permitted by policy",
@@ -193,6 +211,15 @@ pub(crate) fn verify_x509_chain(
     if leaf.issuer_der != issuing_ca.subject_der {
         return Err(X509ChainError::Invalid(
             "leaf certificate issuer DN does not match issuing CA subject DN",
+        ));
+    }
+    if let (Some(leaf_aki), Some(issuer_ski)) = (
+        leaf.authority_key_identifier,
+        issuing_ca.subject_key_identifier,
+    ) && leaf_aki != issuer_ski
+    {
+        return Err(X509ChainError::Invalid(
+            "leaf certificate AuthorityKeyIdentifier does not match issuing CA SubjectKeyIdentifier",
         ));
     }
     if parsed_chain.iter().any(|ca| ca.spki_der == leaf.spki_der) {
@@ -485,7 +512,7 @@ fn validate_trust_domain(domain: &str) -> Result<(), SecretsError> {
     Ok(())
 }
 
-fn validate_spiffe_path(path: &str) -> Result<(), SecretsError> {
+pub(crate) fn validate_spiffe_path(path: &str) -> Result<(), SecretsError> {
     let Some(stripped) = path.strip_prefix('/') else {
         return Err(SecretsError::PkiConstraintViolation(
             "SPIFFE path must begin with /",

@@ -1442,16 +1442,26 @@ impl<'a> CanonicalByteReader<'a> {
 /// Independently persisted monotonic freshness and integrity anchor required by
 /// [`StorageKekRing::restore`].
 ///
-/// Persisting this non-secret anchor outside the KEK snapshot backup blocks stale-backup replay
-/// from rolling back `min_decryption_version`, rolling back `latest_version`, resurrecting
-/// previously destroyed KEK versions, substituting key material for retained versions, or
-/// substituting the pinned [`GovernanceTrustRootBinding`] used to authenticate key destruction.
+/// # Independent anchor store security boundary
+///
+/// `RestoredKekAnchor` is intentionally non-secret metadata rather than an internally MACed blob,
+/// because a signature alone cannot prevent replay of an older validly signed anchor. Production
+/// integrations MUST persist and serve this anchor from an independent, authenticated,
+/// access-controlled, monotonic control-plane store outside the KEK snapshot backup (for example,
+/// consensus-backed metadata, a signed append-only audit log with monotonic sequence checks, or an
+/// HSM/database monotonic counter) so an attacker who compromises or rolls back only the KEK
+/// snapshot backup cannot simultaneously replace or rewind the anchor. Persisting this anchor
+/// independently blocks stale-backup replay from rolling back `min_decryption_version` or
+/// `latest_version`, resurrecting previously destroyed KEK versions, substituting key material for
+/// retained versions, relaxing `clock_jump_policy`, or substituting the pinned
+/// [`GovernanceTrustRootBinding`] used to authenticate key destruction and protected-envelope
+/// wrapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredKekAnchor {
     /// Cryptographic AEAD suite pinned to this KEK ring.
     pub aead_suite: StorageAeadSuite,
-    /// Pinned governance trust-root binding for [`StorageKekRing::set_min_decryption_version`]
-    /// and [`StorageKekRing::destroy_version`].
+    /// Pinned governance trust-root binding for [`StorageKekRing::set_min_decryption_version`],
+    /// [`StorageKekRing::destroy_version`], and [`StorageKekRing::wrap_protected_envelope`].
     pub governance_trust_root: GovernanceTrustRootBinding,
     /// Minimum permitted `controls.min_decryption_version` (`>= 1`).
     pub min_decryption_floor: u64,
@@ -1465,13 +1475,17 @@ pub struct RestoredKekAnchor {
     /// snapshot so tampered restores cannot widen or exhaust the rotation deadline.
     pub auto_rotate_period_secs: u64,
     /// Persisted monotonic minimum approver revocation epoch (`>= 1`) enforced across all
-    /// [`StorageKekRing::set_min_decryption_version`] and [`StorageKekRing::destroy_version`]
-    /// ceremonies so stale callers or restores cannot accept revoked approver authority epochs.
+    /// [`StorageKekRing::set_min_decryption_version`], [`StorageKekRing::destroy_version`], and
+    /// [`StorageKekRing::wrap_protected_envelope`] checks so stale callers or restores cannot
+    /// accept revoked authority epochs.
     pub min_authority_revocation_epoch: u64,
     /// Persisted monotonic trusted-clock floor (Unix seconds, `>= active_key_activated_at_secs`)
     /// enforced across ceremonies, rotations, and active-key freshness checks so rewound clocks
     /// cannot reopen expired approvals or delay KEK rotation.
     pub monotonic_clock_floor_secs: u64,
+    /// Bounded forward clock-jump policy persisted across restarts so tightened jump or idle
+    /// advance bounds are preserved by [`StorageKekRing::restore`].
+    pub clock_jump_policy: ClockJumpPolicy,
     /// Cryptographic fingerprint of KEK version `1` computed at ring genesis and preserved across
     /// rotation and destruction so approvals cannot replay across a recreated ring reusing
     /// `(tenant_id, ring_instance_id, key_name)`.
@@ -1806,6 +1820,16 @@ impl fmt::Debug for RestoredKekVersion {
 /// Per-tenant, non-exportable storage KEK ring supporting rotation, `min_decryption_version`,
 /// HKDF-derived one-time DEK wrap subkeys, ciphertext-preserving DEK rewrap, revision-advancing
 /// re-encryption, and approved key destruction.
+///
+/// # Cryptographic dependency qualification (`AeadCipher`)
+///
+/// [`StorageKekRing`] checks [`AeadCipher::suite_id`] against its pinned [`StorageAeadSuite`] to
+/// catch accidental cross-suite wiring, but cannot distinguish a sound AEAD implementation from a
+/// broken stub at runtime. Production callers MUST treat the supplied [`AeadCipher`] as a trusted,
+/// qualified cryptographic dependency implementing genuine authenticated encryption for
+/// [`StorageAeadSuite::Aes256Gcm`] (NIST SP 800-38D / RFC 5116 AES-256-GCM with 256-bit keys,
+/// 96-bit nonces, 128-bit tags, full AAD authentication, constant-time tag verification, and zero
+/// plaintext release on authentication failure).
 ///
 /// Multi-node deployments must refresh ring state from persistent control-plane metadata so
 /// `min_decryption_version` advances and retired version destructions are observed promptly across
@@ -2174,32 +2198,27 @@ impl StorageKekRing {
         Ok(IdleClockAdvanceAudit::new(current_floor, now_secs))
     }
 
-    fn observe_clock_secs(&self, clock: &dyn TrustedClock) -> Result<(u64, u64), SecretsError> {
+    /// Sample `clock` and validate its forward step against [`Self::clock_jump_policy`] without
+    /// mutating the ring's monotonic high-water mark. Callers commit the observed timestamp via
+    /// [`Self::commit_clock_secs`] only after authorization, policy, and cryptographic validation
+    /// succeed (or clamp to the active KEK rotation deadline when an overdue key is detected).
+    fn sample_clock_secs(&self, clock: &dyn TrustedClock) -> Result<(u64, u64), SecretsError> {
         let raw_now = clock.now_secs();
-        let mut current = self.observed_clock_high_water_secs.load(Ordering::Acquire);
-        loop {
-            let baseline = current.max(self.monotonic_clock_floor_secs);
-            if raw_now <= current {
-                return Ok((raw_now, baseline));
-            }
-            if !self
-                .clock_jump_policy
-                .admits_forward_step(baseline, raw_now)
-            {
-                return Err(SecretsError::StorageConfigurationError(
-                    "trusted clock jumped forward beyond configured storage KEK clock jump policy",
-                ));
-            }
-            match self.observed_clock_high_water_secs.compare_exchange_weak(
-                current,
-                raw_now,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok((raw_now, raw_now.max(self.monotonic_clock_floor_secs))),
-                Err(observed) => current = observed,
-            }
+        let baseline = self.monotonic_clock_floor_secs();
+        if !self
+            .clock_jump_policy
+            .admits_forward_step(baseline, raw_now)
+        {
+            return Err(SecretsError::StorageConfigurationError(
+                "trusted clock jumped forward beyond configured storage KEK clock jump policy",
+            ));
         }
+        Ok((raw_now, baseline))
+    }
+
+    fn commit_clock_secs(&self, committed_secs: u64) {
+        self.observed_clock_high_water_secs
+            .fetch_max(committed_secs, Ordering::AcqRel);
     }
 
     /// Return `true` iff the ring's monotonic clock floor or `clock.now_secs()` has reached or
@@ -2279,7 +2298,7 @@ impl StorageKekRing {
         clock: &dyn TrustedClock,
     ) -> Result<(), SecretsError> {
         approval.validate()?;
-        if next_min_epoch == 0 || next_min_epoch < self.min_authority_revocation_epoch {
+        if next_min_epoch < self.min_authority_revocation_epoch {
             return Err(SecretsError::KeyRetirementUnapproved(
                 "minimum approver revocation epoch cannot regress below persisted ring floor",
             ));
@@ -2294,13 +2313,12 @@ impl StorageKekRing {
                 "governance trust root suite is not admitted for target crypto profile",
             ));
         }
-        let (now_secs, high_water_now) = self.observe_clock_secs(clock)?;
-        let effective_floor = self.monotonic_clock_floor_secs.max(high_water_now);
+        let (now_secs, current_floor) = self.sample_clock_secs(clock)?;
         validate_ceremony_monotonic_floors(
             next_min_epoch,
             self.min_authority_revocation_epoch,
             now_secs,
-            effective_floor,
+            current_floor,
         )?;
         if now_secs < approval.issued_at_secs || now_secs >= approval.expires_at_secs {
             return Err(SecretsError::KeyRetirementUnapproved(
@@ -2341,13 +2359,15 @@ impl StorageKekRing {
             )
         })?;
         self.min_authority_revocation_epoch = next_min_epoch;
+        self.commit_clock_secs(now_secs);
         self.monotonic_clock_floor_secs = self.monotonic_clock_floor_secs.max(now_secs);
         Ok(())
     }
 
-    /// Export a non-secret [`RestoredKekAnchor`] capturing the current monotonic floors, active
-    /// KEK activation timestamp, destroyed version set, and per-version KEK fingerprints for
-    /// independent control-plane persistence.
+    /// Export a non-secret [`RestoredKekAnchor`] capturing the current monotonic floors, clock
+    /// jump policy, active KEK activation timestamp, destroyed version set, and per-version KEK
+    /// fingerprints for persistence in an independent, authenticated, monotonic control-plane
+    /// anchor store outside the KEK snapshot backup.
     ///
     /// # Errors
     ///
@@ -2380,6 +2400,7 @@ impl StorageKekRing {
             auto_rotate_period_secs: self.controls.auto_rotate_period_secs,
             min_authority_revocation_epoch: self.min_authority_revocation_epoch,
             monotonic_clock_floor_secs: self.monotonic_clock_floor_secs(),
+            clock_jump_policy: self.clock_jump_policy,
             ring_genesis_fingerprint: self.ring_genesis_fingerprint,
             consumed_approval_ids_digest,
             destroyed_versions,
@@ -2628,7 +2649,7 @@ impl StorageKekRing {
             min_authority_revocation_epoch: anchor.min_authority_revocation_epoch,
             monotonic_clock_floor_secs: anchor.monotonic_clock_floor_secs,
             observed_clock_high_water_secs: AtomicU64::new(anchor.monotonic_clock_floor_secs),
-            clock_jump_policy: ClockJumpPolicy::standard(),
+            clock_jump_policy: anchor.clock_jump_policy,
             versions: internal_versions,
             destroyed_key_fingerprints: anchor.destroyed_key_fingerprints.clone(),
             consumed_approval_ids,
@@ -2680,9 +2701,8 @@ impl StorageKekRing {
                 "storage KEK ring has reached maximum supported version count (10000)",
             ));
         }
-        let (now_secs, high_water_now) = self.observe_clock_secs(clock)?;
-        let effective_floor = self.monotonic_clock_floor_secs.max(high_water_now);
-        if now_secs < effective_floor {
+        let (now_secs, current_floor) = self.sample_clock_secs(clock)?;
+        if now_secs < current_floor {
             return Err(SecretsError::StorageConfigurationError(
                 "trusted clock regressed before persisted storage KEK monotonic floor",
             ));
@@ -2740,6 +2760,7 @@ impl StorageKekRing {
             .insert(next_version, KekVersionEntry::active(next_key, now_secs));
         self.latest_version = next_version;
         self.active_activated_at_secs = now_secs;
+        self.commit_clock_secs(now_secs);
         self.monotonic_clock_floor_secs = self.monotonic_clock_floor_secs.max(now_secs);
         Ok(next_version)
     }
@@ -2753,13 +2774,12 @@ impl StorageKekRing {
         min_authority_revocation_epoch: u64,
         clock: &dyn TrustedClock,
     ) -> Result<u64, SecretsError> {
-        let (now_secs, high_water_now) = self.observe_clock_secs(clock)?;
-        let effective_floor = self.monotonic_clock_floor_secs.max(high_water_now);
+        let (now_secs, current_floor) = self.sample_clock_secs(clock)?;
         validate_ceremony_monotonic_floors(
             min_authority_revocation_epoch,
             self.min_authority_revocation_epoch,
             now_secs,
-            effective_floor,
+            current_floor,
         )?;
         if !authority.is_valid_at(now_secs, min_authority_revocation_epoch) {
             return Err(SecretsError::KeyRetirementUnapproved(
@@ -2889,6 +2909,7 @@ impl StorageKekRing {
         })?;
         self.controls.min_decryption_version = version;
         self.controls.min_encryption_version = self.controls.min_encryption_version.max(version);
+        self.commit_clock_secs(ceremony_now_secs);
         self.monotonic_clock_floor_secs = self.monotonic_clock_floor_secs.max(ceremony_now_secs);
         self.consumed_approval_ids
             .insert(approval.approval_record_id.clone());
@@ -3024,6 +3045,7 @@ impl StorageKekRing {
         }
         self.destroyed_key_fingerprints
             .insert(destroyed_material_fp);
+        self.commit_clock_secs(ceremony_now_secs);
         self.monotonic_clock_floor_secs = self.monotonic_clock_floor_secs.max(ceremony_now_secs);
         self.consumed_approval_ids
             .insert(approval.approval_record_id.clone());
@@ -3089,16 +3111,25 @@ impl StorageKekRing {
     /// `prior_revision = Some(existing_revision)` when overwriting an existing `object_id` so
     /// `object_revision` advances monotonically and blocks rollback to superseded ciphertexts.
     ///
+    /// # Shared governance root and revocation floor policy
+    ///
     /// Accepting only [`VerifiedProtectedEnvelope`] guarantees that arbitrary caller-fabricated
     /// bytes can never enter protected-class storage wrapping without first passing structural
-    /// `mne3` header, digest, suite, and custody-attestation verification.
+    /// `mne3` header, digest, suite, and custody-attestation verification. Because storage rings
+    /// and custody-authority attestations for a tenant share the same pinned
+    /// [`GovernanceTrustRootBinding`] and monotonic revocation epoch floor, this method additionally
+    /// revalidates `verified` against `self.governance_trust_root`,
+    /// `self.min_authority_revocation_epoch`, and the current trusted clock (and monotonic clock
+    /// floor) before sealing or advancing clock state.
     ///
     /// # Errors
     ///
     /// Returns [`SecretsError::TenantMismatch`] if `verified` belongs to another tenant,
-    /// [`SecretsError::KeyRotationRequired`] if the active KEK has reached or exceeded
-    /// `auto_rotate_period_secs`, [`SecretsError::StorageRevisionConflict`] if `prior_revision`
-    /// is `Some(0)` or overflows, or [`SecretsError::StorageConfigurationError`] /
+    /// [`SecretsError::AuthPolicyViolation`] if `verified` was attested under a different
+    /// governance trust root, a revoked authority epoch, or an expired/not-yet-valid custody
+    /// attestation window, [`SecretsError::KeyRotationRequired`] if the active KEK has reached or
+    /// exceeded `auto_rotate_period_secs`, [`SecretsError::StorageRevisionConflict`] if
+    /// `prior_revision` is `Some(0)` or overflows, or [`SecretsError::StorageConfigurationError`] /
     /// [`SecretsError::StorageIntegrityFailure`] / [`SecretsError::KeyVersionUnavailable`] on
     /// input, entropy, or cryptographic failure.
     pub fn wrap_protected_envelope(
@@ -3114,10 +3145,25 @@ impl StorageKekRing {
             return Err(SecretsError::TenantMismatch);
         }
         let next_revision = resolve_next_revision(prior_revision)?;
-        self.seal_object_inner(
+        let (raw_now, current_floor) = self.sample_clock_secs(clock)?;
+        if !verified.is_valid_for_policy(
+            self.governance_trust_root,
+            self.min_authority_revocation_epoch,
+            raw_now,
+        ) || !verified.is_valid_for_policy(
+            self.governance_trust_root,
+            self.min_authority_revocation_epoch,
+            raw_now.max(current_floor),
+        ) {
+            return Err(SecretsError::AuthPolicyViolation(
+                "verified protected envelope governance root, revocation epoch, or attestation validity window is not valid for this storage KEK ring",
+            ));
+        }
+        self.seal_object_inner_with_sample(
             aead,
             entropy,
-            clock,
+            raw_now,
+            current_floor,
             object_id,
             verified.payload_class(),
             next_revision,
@@ -3210,7 +3256,9 @@ impl StorageKekRing {
         verify_expected_object_binding(object, expected_object_id, expected_payload_class)?;
         verify_expected_revision(object, expected_revision)?;
         let dek = self.unwrap_dek_only(aead, object)?;
-        let (active_version, active_kek) = self.active_encryption_key(clock)?;
+        let (raw_now, current_floor) = self.sample_clock_secs(clock)?;
+        let (active_version, active_kek) =
+            self.active_encryption_key_from_sample(raw_now, current_floor)?;
         let raw_entropy = SecretBytes::<64>::try_boxed_from_filled(|dst| entropy.fill_random(dst))?;
         let new_wrap_salt = derive_rewrap_salt(
             &raw_entropy,
@@ -3247,6 +3295,7 @@ impl StorageKekRing {
         let (wrapped_dek, dek_wrap_tag) = aead
             .seal(&wrap_key, &wrap_nonce, &dek_aad, dek.as_slice())
             .map_err(|_| SecretsError::StorageIntegrityFailure("DEK rewrap AEAD seal failed"))?;
+        self.commit_clock_secs(raw_now);
         Ok(WrappedStorageObject {
             aead_suite: self.aead_suite,
             tenant_id: object.tenant_id.clone(),
@@ -3329,6 +3378,36 @@ impl StorageKekRing {
         plaintext: &[u8],
         protected_envelope_digest: Option<Sha512Digest>,
     ) -> Result<WrappedStorageObject, SecretsError> {
+        let (raw_now, current_floor) = self.sample_clock_secs(clock)?;
+        self.seal_object_inner_with_sample(
+            aead,
+            entropy,
+            raw_now,
+            current_floor,
+            object_id,
+            payload_class,
+            object_revision,
+            plaintext,
+            protected_envelope_digest,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal storage sealing helper keeps pre-sampled clock bounds, revision, and protected digest binding"
+    )]
+    fn seal_object_inner_with_sample(
+        &self,
+        aead: &dyn AeadCipher,
+        entropy: &dyn StorageEntropySource,
+        raw_now: u64,
+        current_floor: u64,
+        object_id: &str,
+        payload_class: PayloadClass,
+        object_revision: u64,
+        plaintext: &[u8],
+        protected_envelope_digest: Option<Sha512Digest>,
+    ) -> Result<WrappedStorageObject, SecretsError> {
         self.verify_aead_suite(aead)?;
         if object_id.is_empty() || object_id.len() > MAX_STORAGE_OBJECT_ID_LEN {
             return Err(SecretsError::StorageConfigurationError(
@@ -3340,7 +3419,7 @@ impl StorageKekRing {
                 "storage object plaintext must be non-empty and within 16 MiB",
             ));
         }
-        let (kek_version, kek) = self.active_encryption_key(clock)?;
+        let (kek_version, kek) = self.active_encryption_key_from_sample(raw_now, current_floor)?;
         // Relies on `StorageEntropySource` being backed by a non-repeating CSPRNG/HSM RNG so every
         // seal derives an independent `(DEK, object_nonce)` and KEK-wrap salt without unbounded
         // in-memory nonce tracking; `derive_object_key_material` rejects degenerate/duplicate draws
@@ -3409,6 +3488,7 @@ impl StorageKekRing {
         let (ciphertext, object_tag) = aead
             .seal(&dek, &object_nonce, &obj_aad, plaintext)
             .map_err(|_| SecretsError::StorageIntegrityFailure("object AEAD seal failed"))?;
+        self.commit_clock_secs(raw_now);
         Ok(WrappedStorageObject {
             aead_suite: self.aead_suite,
             tenant_id: self.tenant_id.clone(),
@@ -3453,28 +3533,31 @@ impl StorageKekRing {
         Ok(())
     }
 
-    fn active_encryption_key(
+    fn active_encryption_key_from_sample(
         &self,
-        clock: &dyn TrustedClock,
+        raw_now: u64,
+        current_floor: u64,
     ) -> Result<(u64, &SecretBytes<32>), SecretsError> {
-        let (raw_now, high_water_now) = self.observe_clock_secs(clock)?;
         if raw_now < self.monotonic_clock_floor_secs {
             return Err(SecretsError::StorageConfigurationError(
                 "trusted clock regressed below persisted storage KEK monotonic clock floor",
             ));
         }
         validate_rotation_freshness(
+            current_floor,
+            self.active_activated_at_secs,
+            self.controls.auto_rotate_period_secs,
+            self.latest_version,
+        )?;
+        if let Err(err) = validate_rotation_freshness(
             raw_now,
             self.active_activated_at_secs,
             self.controls.auto_rotate_period_secs,
             self.latest_version,
-        )?;
-        validate_rotation_freshness(
-            high_water_now,
-            self.active_activated_at_secs,
-            self.controls.auto_rotate_period_secs,
-            self.latest_version,
-        )?;
+        ) {
+            self.commit_clock_secs(self.active_version_rotation_due_at_secs());
+            return Err(err);
+        }
         if self.latest_version < self.controls.min_encryption_version {
             return Err(SecretsError::KeyVersionUnavailable(self.latest_version));
         }
@@ -4122,6 +4205,7 @@ mod tests {
             auto_rotate_period_secs: 86_400,
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             destroyed_versions: BTreeSet::new(),
             destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_v1)]),
@@ -4176,6 +4260,7 @@ mod tests {
             auto_rotate_period_secs: 86_400,
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             destroyed_versions: BTreeSet::new(),
             destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_v1)]),
@@ -4210,6 +4295,7 @@ mod tests {
             auto_rotate_period_secs: 86_400,
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_100,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             destroyed_versions: BTreeSet::from([1u64]),
             destroyed_key_fingerprints: BTreeSet::from([mat_fp_v1]),
             key_fingerprints: BTreeMap::from([(2u64, fp_v2)]),
@@ -4306,6 +4392,7 @@ mod tests {
             auto_rotate_period_secs: 86_400,
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_100,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             destroyed_versions: BTreeSet::new(),
             destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_v1), (2u64, fp_v2)]),
@@ -4342,6 +4429,7 @@ mod tests {
                 auto_rotate_period_secs: 86_400,
                 min_authority_revocation_epoch: 1,
                 monotonic_clock_floor_secs: 1_100,
+                clock_jump_policy: ClockJumpPolicy::standard(),
                 destroyed_versions: BTreeSet::from([1u64]),
                 destroyed_key_fingerprints: BTreeSet::from([mat_fp_v1]),
                 key_fingerprints: BTreeMap::from([(1u64, fp_v1), (2u64, fp_v2)]),
@@ -4361,6 +4449,7 @@ mod tests {
                 auto_rotate_period_secs: 86_400,
                 min_authority_revocation_epoch: 1,
                 monotonic_clock_floor_secs: 1_100,
+                clock_jump_policy: ClockJumpPolicy::standard(),
                 destroyed_versions: BTreeSet::new(),
                 destroyed_key_fingerprints: BTreeSet::new(),
                 key_fingerprints: BTreeMap::from([(1u64, fp_v1)]),
@@ -4454,6 +4543,7 @@ mod tests {
             auto_rotate_period_secs: 86_400,
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             destroyed_versions: max_destroyed,
             destroyed_key_fingerprints: max_destroyed_fps,
             key_fingerprints: BTreeMap::from([(max_count, max_active_fp)]),
@@ -4969,6 +5059,7 @@ mod tests {
             auto_rotate_period_secs: 86_400,
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             destroyed_versions: BTreeSet::new(),
             destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_11)]),
@@ -5012,6 +5103,7 @@ mod tests {
             auto_rotate_period_secs: 86_400,
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 1_000,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             destroyed_versions: BTreeSet::new(),
             destroyed_key_fingerprints: BTreeSet::new(),
             key_fingerprints: BTreeMap::from([(1u64, fp_22)]),
@@ -6778,6 +6870,7 @@ mod tests {
             auto_rotate_period_secs: 86_400,
             min_authority_revocation_epoch: 1,
             monotonic_clock_floor_secs: 10_000,
+            clock_jump_policy: ClockJumpPolicy::standard(),
             ring_genesis_fingerprint: ring.ring_genesis_fingerprint(),
             consumed_approval_ids_digest: compute_consumed_approval_ids_digest(&BTreeSet::new())?,
             destroyed_versions: BTreeSet::from([1u64]),
@@ -6888,6 +6981,189 @@ mod tests {
             Err(SecretsError::StorageIntegrityFailure(_))
         ));
         validate_derived_rewrap_salt(&good_a, &prior_salt)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_operations_do_not_poison_clock_floor_and_restore_preserves_clock_jump_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use munio_custody::mne::CustodyEnvelopeError;
+        use munio_custody::secret::SecretVec;
+        struct FailingSealAead;
+        impl AeadCipher for FailingSealAead {
+            fn suite_id(&self) -> &str {
+                AEAD_SUITE_AES_256_GCM
+            }
+            fn seal(
+                &self,
+                _key: &SecretBytes<32>,
+                _nonce: &[u8; 12],
+                _aad: &[u8],
+                _plaintext: &[u8],
+            ) -> Result<(Vec<u8>, [u8; 16]), CustodyEnvelopeError> {
+                Err(CustodyEnvelopeError::Integrity)
+            }
+            fn open(
+                &self,
+                _key: &SecretBytes<32>,
+                _nonce: &[u8; 12],
+                _aad: &[u8],
+                _ciphertext: &[u8],
+                _tag: &[u8; 16],
+            ) -> Result<SecretVec, CustodyEnvelopeError> {
+                Err(CustodyEnvelopeError::Integrity)
+            }
+        }
+
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let gov_binding = test_gov_root_binding(0x65)?;
+        let aead = FastStubAead;
+        let entropy = StepEntropy::new(0x71);
+
+        let mut ring = StorageKekRing::new(
+            tenant.clone(),
+            "ring-no-poison",
+            "tenant/no-poison",
+            boxed_kek(0x41)?,
+            StorageEncryptionControls::standard(MIN_AUTO_ROTATE_PERIOD_SECS),
+            gov_binding,
+            &FixedClock(1_000),
+        )?;
+        let obj = ring.wrap_unprotected_object(
+            &aead,
+            &entropy,
+            &FixedClock(1_500),
+            "obj/base",
+            PayloadClass::Unprotected,
+            b"initial",
+            None,
+        )?;
+        assert_eq!(ring.monotonic_clock_floor_secs(), 1_500);
+
+        // Failing AEAD seal at a later timestamp does not advance the monotonic clock floor.
+        assert!(matches!(
+            ring.wrap_unprotected_object(
+                &FailingSealAead,
+                &entropy,
+                &FixedClock(2_500),
+                "obj/fail-aead",
+                PayloadClass::Unprotected,
+                b"fail",
+                None,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        assert_eq!(ring.monotonic_clock_floor_secs(), 1_500);
+
+        // Failed rotate (zero key and reused active key) at a later timestamp does not advance floor.
+        assert!(matches!(
+            ring.rotate(
+                Box::new(SecretBytes::from_array([0u8; 32])),
+                &FixedClock(2_600)
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert_eq!(ring.monotonic_clock_floor_secs(), 1_500);
+        assert!(matches!(
+            ring.rotate(boxed_kek(0x41)?, &FixedClock(2_700)),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert_eq!(ring.monotonic_clock_floor_secs(), 1_500);
+
+        // Repeated overdue calls far past due_at (1_000 + 3_600 = 4_600) clamp the clock floor
+        // strictly at due_at (4_600) and never ratchet it to 50_000 or 100_000.
+        for future_ts in [50_000u64, 80_000u64] {
+            assert_eq!(
+                ring.wrap_unprotected_object(
+                    &aead,
+                    &entropy,
+                    &FixedClock(future_ts),
+                    "obj/overdue-probe",
+                    PayloadClass::Unprotected,
+                    b"probe",
+                    None,
+                )
+                .err(),
+                Some(SecretsError::KeyRotationRequired(1))
+            );
+            assert_eq!(ring.monotonic_clock_floor_secs(), 4_600);
+            assert_eq!(
+                ring.rewrap_dek(
+                    &aead,
+                    &entropy,
+                    &FixedClock(future_ts),
+                    &obj,
+                    "obj/base",
+                    PayloadClass::Unprotected,
+                    1,
+                )
+                .err(),
+                Some(SecretsError::KeyRotationRequired(1))
+            );
+            assert_eq!(ring.monotonic_clock_floor_secs(), 4_600);
+        }
+
+        // Because rejected overdue probes never ratcheted past due_at, an honest rotate at due_at succeeds.
+        assert_eq!(ring.rotate(boxed_kek(0x42)?, &FixedClock(4_600))?, 2);
+        assert_eq!(ring.monotonic_clock_floor_secs(), 4_600);
+
+        // Custom tightened ClockJumpPolicy is exported in RestoredKekAnchor and enforced after restore.
+        let tight_policy = ClockJumpPolicy::new(60)?;
+        let ring = ring.with_clock_jump_policy(tight_policy);
+        let exported_anchor = ring.export_restore_anchor()?;
+        assert_eq!(exported_anchor.clock_jump_policy, tight_policy);
+        let restored = StorageKekRing::restore(
+            tenant,
+            "ring-no-poison",
+            "tenant/no-poison",
+            ring.controls(),
+            gov_binding,
+            &exported_anchor,
+            BTreeMap::from([
+                (
+                    1u64,
+                    RestoredKekVersion::DecryptOnly {
+                        key: boxed_kek(0x41)?,
+                        activated_at_secs: 1_000,
+                    },
+                ),
+                (
+                    2u64,
+                    RestoredKekVersion::Active {
+                        key: boxed_kek(0x42)?,
+                        activated_at_secs: 4_600,
+                    },
+                ),
+            ]),
+            BTreeSet::new(),
+        )?;
+        assert_eq!(restored.clock_jump_policy(), tight_policy);
+        assert_eq!(restored.monotonic_clock_floor_secs(), 4_600);
+        // Step within 60s succeeds; jump of 61s beyond floor is rejected fail-closed without mutating floor.
+        assert!(matches!(
+            restored.wrap_unprotected_object(
+                &aead,
+                &entropy,
+                &FixedClock(4_661),
+                "obj/jump-reject",
+                PayloadClass::Unprotected,
+                b"too-far",
+                None,
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert_eq!(restored.monotonic_clock_floor_secs(), 4_600);
+        let ok_after_restore = restored.wrap_unprotected_object(
+            &aead,
+            &entropy,
+            &FixedClock(4_660),
+            "obj/jump-ok",
+            PayloadClass::Unprotected,
+            b"within-limit",
+            None,
+        )?;
+        assert_eq!(ok_after_restore.kek_version(), 2);
+        assert_eq!(restored.monotonic_clock_floor_secs(), 4_660);
         Ok(())
     }
 }
